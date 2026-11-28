@@ -12,6 +12,7 @@
 #include "core/global_track.hpp"
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
+#include "core/source_failure.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
 #include "source/source_prober.hpp"
@@ -85,11 +86,12 @@ public:
     template <class Pool, class ResetFn>
     Status handle_failure( const EncodedFrame& f, Pool& pool, ResetFn&& reset_source ) noexcept
     {
-        const bool recoverable = f.st.code() == Errc::Lost;
+        const SourceFailure what = classify_source_failure( f.st.code(), f.src, srcs_.size() );
+        const bool recoverable = what == SourceFailure::Detach;
         log_.warn() << "source: " << f.st << ( recoverable ? " (recoverable)" : " (fatal)" ) << '\n';
-        if ( !recoverable )
+        if ( what == SourceFailure::Fatal )
             return f.st;
-        if ( f.src < 0 || f.src >= srcs_.size() )
+        if ( what == SourceFailure::BadChannel )
         {
             log_.error() << "source: invalid channel index " << f.src << " (" << srcs_.size() << " configured)\n";
             return make_status( Errc::Failed, "source: invalid channel index" );

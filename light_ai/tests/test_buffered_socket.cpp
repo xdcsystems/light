@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -262,9 +263,22 @@ namespace
         ::close( efd );  // after the socket's destructor
     }
 
+    // net.ipv4.tcp_abort_on_overflow reads as non-zero; false also when the file cannot be read.
+    bool abort_on_overflow()
+    {
+        std::ifstream f( "/proc/sys/net/ipv4/tcp_abort_on_overflow" );
+        int v = 0;
+        return static_cast<bool>( f >> v ) && v != 0;
+    }
+
     void wake_fd_ends_blocked_connect( TestRun& t )
     {
         // A listener whose accept queue is full drops the next SYN, so connect() stays in poll() until woken.
+        // Precondition: tcp_abort_on_overflow is 0 (the default) or unreadable; the case is left out otherwise. The
+        // sysctl lets the kernel answer an overflow with RST (it acts on the last ACK of a handshake). This is a
+        // precaution, not a seen failure: 5.10.226 in a netns also dropped the new SYN with 1.
+        if ( abort_on_overflow() )
+            return;
         const int efd = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
         CHECK( t, efd >= 0 );
         {

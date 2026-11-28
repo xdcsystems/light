@@ -45,17 +45,32 @@ namespace
         return end - s == std::strlen( "chunked" ) && line_scan::starts_with_ci( e + s, end - s, "chunked" );
     }
 
+    // The end of the list element that starts at v[s]: the first ',' outside a quoted-string (RFC 9110 s. 5.6.4),
+    // n when there is none. Inside quotes '\' takes the next byte with it; an unterminated string runs to n.
+    size_t list_element_end( const uint8_t* v, size_t s, size_t n ) noexcept
+    {
+        bool in_quotes = false;
+        size_t e = s;
+        while ( e < n && ( in_quotes || v[e] != ',' ) )
+        {
+            if ( v[e] == '"' )
+                in_quotes = !in_quotes;
+            if ( in_quotes && v[e] == '\\' && e + 1 < n )
+                ++e;  // onto the escaped byte: an escaped '"' does not close the string
+            ++e;
+        }
+        return e;
+    }
+
     // A Transfer-Encoding field line v[0, n) whose comma-separated list names the chunked coding (RFC 9112 s. 6.1):
-    // the whole coding name, so "x-chunked" or a parameter value "chunked" is another thing.
+    // the whole coding name, so "x-chunked" or a parameter value "chunked" (quoted, commas and all) is another thing.
     bool chunked_coding_line( const uint8_t* v, size_t n )
     {
         if ( !line_scan::starts_with_ci( v, n, "transfer-encoding:" ) )
             return false;
         for ( size_t s = std::strlen( "transfer-encoding:" ); s < n; )
         {
-            size_t e = s;
-            while ( e < n && v[e] != ',' )
-                ++e;
+            const size_t e = list_element_end( v, s, n );
             if ( names_chunked( v + s, e - s ) )
                 return true;
             s = e + 1;

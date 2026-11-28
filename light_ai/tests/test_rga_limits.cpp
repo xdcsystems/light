@@ -42,6 +42,10 @@ void test_rga_limits( TestRun& t )
     CHECK( t, !two_pass_ratio_ok( 2048, 8200, 512, 1024, 128, 256 ) );   // pass 1 over 8x in height
     CHECK( t, !two_pass_ratio_ok( 2048, 2048, 1032, 1024, 128, 256 ) );  // pass 2 over 8x in width
     CHECK( t, !two_pass_ratio_ok( 2048, 4096, 512, 2056, 128, 256 ) );   // pass 2 over 8x in height
+    CHECK( t, !two_pass_ratio_ok( 100, 100, 801, 100, 800, 100 ) );      // pass 1 over 8x up in width
+    CHECK( t, !two_pass_ratio_ok( 100, 100, 100, 801, 100, 800 ) );      // pass 1 over 8x up in height
+    CHECK( t, !two_pass_ratio_ok( 100, 100, 100, 100, 801, 100 ) );      // pass 2 over 8x up in width
+    CHECK( t, !two_pass_ratio_ok( 100, 100, 100, 100, 100, 801 ) );      // pass 2 over 8x up in height
     CHECK( t, !two_pass_ratio_ok( 1152, 2304, 0, 1024, 128, 256 ) );
 
     // Aux sides: half, rounded up to even (an odd half would break NV12).

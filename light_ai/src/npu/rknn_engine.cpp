@@ -12,8 +12,8 @@
 
 namespace
 {
-    // Ctor only (a throwing ctor runs no dtor): destroys the context of a
-    // successful rknn_init unless release() hands it over to ~RknnEngine().
+    // Both ctors (a throwing ctor runs no dtor): destroys the context of a successful rknn_init or
+    // rknn_dup_context unless release() hands it over to ~RknnEngine().
     class RknnCtxGuard
     {
     public:

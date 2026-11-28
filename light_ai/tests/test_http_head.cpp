@@ -132,6 +132,25 @@ namespace
         CHECK( t, boundary_is( parse( head( ct + "\r\nX-Note: chunked" ) ), "frame" ) );
     }
 
+    // ',' inside a quoted-string (RFC 9110 s. 5.6.4) does not split the transfer-coding list.
+    void chunked_quoted( TestRun& t )
+    {
+        const char* const why = "chunked Transfer-Encoding is not supported";
+        const std::string te = "Content-Type: multipart/x-mixed-replace;boundary=frame\r\nTransfer-Encoding: ";
+        CHECK( t, boundary_is( parse( head( te + R"(ext;p="a, chunked ;b")" ) ), "frame" ) );
+        // An escaped '"' does not close the string.
+        CHECK( t, boundary_is( parse( head( te + R"(ext;p="a\", chunked ;b")" ) ), "frame" ) );
+        // An escaped '\' does not escape the closing '"': the ',' after it splits.
+        CHECK( t, error_is( parse( head( te + R"(ext;p="a\\", chunked)" ) ), why ) );
+        CHECK( t, error_is( parse( head( te + R"(ext;p="a,b", chunked)" ) ), why ) );
+        // Empty list elements and an empty string do not hide the coding after them.
+        CHECK( t, error_is( parse( head( te + ", , chunked" ) ), why ) );
+        CHECK( t, error_is( parse( head( te + R"(ext;p="", chunked)" ) ), why ) );
+        // Unterminated, also with a '\' as the last byte of the line: the string runs to the end of the line.
+        CHECK( t, boundary_is( parse( head( te + R"(ext;p="a, chunked)" ) ), "frame" ) );
+        CHECK( t, boundary_is( parse( head( te + R"(ext;p="a\)" ) ), "frame" ) );
+    }
+
     // The phone's real response head (IP Webcam), recorded once: see tests/data/README.
     void recorded( TestRun& t )
     {
@@ -164,5 +183,6 @@ void test_http_head( TestRun& t )
     unquoted_boundary_ws( t );
     need_more( t );
     chunked_rejected( t );
+    chunked_quoted( t );
     recorded( t );
 }

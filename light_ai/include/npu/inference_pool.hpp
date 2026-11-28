@@ -54,8 +54,9 @@ struct PoolOptions
 
 namespace inference_pool_detail
 {
-    // engines[0] owns the shared input dma-bufs: destroy the importers first, so their
-    // rknn_destroy_mem() runs while the owner is still alive (vector's own order is front to back).
+    // engines[0] owns the model weights shared by its rknn_dup_context() duplicates and the shared input
+    // dma-bufs: destroy in reverse (vector's own order is front to back), so engines[0] stays alive until
+    // the rknn_destroy_mem() and rknn_destroy() calls of every duplicate have completed.
     template <typename Engine>
     void destroy_in_reverse( std::vector<Engine>& engines ) noexcept
     {
