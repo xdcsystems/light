@@ -99,7 +99,7 @@ ffplay -fflags nobuffer -rtbufsize 100k tcp://<board-ip>:1234
 6. **Startup time:** `~0.73 s` (TCP connect + wait for next IDR keyframe).
 7. **Never use `--untimed` for live `tcp://` diagnostics:** `--untimed` consumes faster than real time, hits the live edge, and triggers periodic `(Buffering)` every `2–3 s`.
 8. **Overlay stats (`i` or `Shift+I`):** Absence of `(hw)` after the codec name confirms software decode; `"Context: direct3d"` or `"Context: d3d11"` indicates the VO render context, and `Total Cache` / `Dropped Frames` confirm zero-backlog streaming.
-9. **Board-side stream health (`master`):** With `TCP_NODELAY`, `64 KiB` `SO_SNDBUF`, `16 KiB` `TCP_NOTSENT_LOWAT`, `5 s` send timeout, `max_delay=0`, `flush_packets=1`, `+pat_pmt_at_frames+resend_headers`, `300 ms` `BasicPacketQueue` with `SessionPtsFilter` muxer-space flush rebase, and `2000 kbps / gop 50` multi-view defaults, timed mode with `--demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096 --framedrop=vo` runs with **zero** `(Buffering)` stalls (`~8–11 KiB` / `0.0 s` cache) and **zero** dropped frames.
+9. **Board-side stream health (`master`):** With `TCP_NODELAY`, `64 KiB` `SO_SNDBUF`, `16 KiB` `TCP_NOTSENT_LOWAT`, `5 s` send timeout, `max_delay=0`, `flush_packets=1`, `+pat_pmt_at_frames+resend_headers`, `omit_video_pes_length=0` (video PES carry their length when it fits in 16 bits, so a `libavformat` demuxer no longer waits for the next frame's PES start to emit a packet: one frame less of demuxer hold), `300 ms` `BasicPacketQueue` with `SessionPtsFilter` muxer-space flush rebase, and `2000 kbps / gop 50` multi-view defaults, timed mode with `--demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096 --framedrop=vo` runs with **zero** `(Buffering)` stalls (`~8–11 KiB` / `0.0 s` cache) and **zero** dropped frames.
 10. **Render path A/B (`mpv` 0.41, `640x480` @ `20 FPS`):** `gpu-next/d3d11` (`~10.7–11.5 ms` fresh, `~1.5 ms` redraw) vs `gpu/opengl` (`~4.0–4.1 ms` fresh, `~0.15–0.26 ms` redraw); both are well within the `50 ms` budget with `0` dropped frames, while `--vo=direct3d` provides the lowest-overhead default across 32-bit/64-bit `mpv` builds.
 
 ## Diagnostic Cheat Sheet (PowerShell)
@@ -117,6 +117,11 @@ New-Item -ItemType Directory -Force C:\mpv64
 
 # Decode + network only (no video output)
 mpv.com --no-config --vo=null --profile=low-latency --demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096 tcp://<board-ip>:1234
+
+# Probe the VFR MPEG-TS stream without false "non monotonically increasing dts" warnings
+# (SPS carries nominal_fps=25, so a default "-f null" output gets tbn=1/25 and VFR steps < 40 ms collide;
+#  use :1236 when connecting through modules/ts_fanout; -fps_mode needs FFmpeg 5.1 or newer, checked with the board's 8.1)
+ffmpeg -i tcp://<board-ip>:1234 -fps_mode passthrough -enc_time_base:v demux -f null -
 
 # Software GDI fallback (no GPU)
 mpv.com --no-config --vo=gdi --profile=low-latency --demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096 tcp://<board-ip>:1234
