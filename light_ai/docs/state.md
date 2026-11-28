@@ -1897,3 +1897,116 @@ cache keyed by fd without a measured gain.
 `6,209/6,209`; `rules_lint.sh` PASS (`246` files, `0` findings); 2-pass `clang-tidy` `0` findings; `ts_fanout` builds
 with `-Wall -Wextra -Werror`. Layer A: `dcdd7d98869860f8`, byte-identical to `reference/ref_evening.csv` (`1063`
 frames, `--pool 3`). Layer B is the `reference_chain` unit suite.
+
+## PR-Polish + RK3588 IRQ affinity A/B + 2-cam live validation (2026-11-28, `fix/polish-and-irq-ab`)
+
+### Commit 1: PR #155 MINORs and edge-case tests
+
+- Unit checks `10,419` -> `10,442` (`72` suites), TSan `6,209` (`11` suites), `rules_lint` `246` -> `247` files.
+- Not taken, the CRTP tag tidy rule (`Tag == Derived`): the pinned clang-tidy `23.1.4` has no `canonicalDecl()` matcher
+  in its dynamic registry (`Matcher not found`). With `equalsBoundNode` a correct tag is not recognised when the class
+  has an earlier forward declaration, also a class template with one.
+- `SourceSupervisor::handle_failure()`: its policy is now `core/source_failure.hpp` with host tests; the side effects
+  (discard, detach, reconnect count) still need the SDK types.
+- Final gate: green; Layer A `PASS`, `1063` frames, byte-identical to `reference/ref_evening.csv`
+  (`dcdd7d98869860f8`); `modules/ts_fanout` rebuilt with `-Wall -Wextra -Werror`, no warnings.
+- `tcp_abort_on_overflow`: the blocked-connect test leaves its case out when the sysctl is non-zero. This is a
+  precaution only: on `5.10.226`, in a separate network namespace, a new SYN to a full accept queue was dropped
+  (`connect()` timed out) with `0` and with `1`.
+- Left as is: an unterminated quoted-string hides a following `chunked` (the specified behaviour); `POLLERR` on the
+  quit eventfd of `SignalWaiter` still ends the loop without `stop_.request()`.
+
+### IRQ affinity A/B (the last deferred P2 of the audit, `scripts/isolate_rt.sh`): baseline A kept
+
+Primary sources (Rule 9; these pages describe the current kernel, the board runs `5.10.226-preempt`):
+
+- <https://docs.kernel.org/core-api/irq/irq-affinity.html>: "if an IRQ controller does not support IRQ affinity then
+  the value will not change from the default of all CPUs."
+- <https://docs.kernel.org/admin-guide/kernel-parameters.html> (`isolcpus=`, `irqaffinity=`, `nohz_full=`,
+  `rcu_nocbs=`): `irqaffinity=` sets the default IRQ mask; of the `isolcpus=` flags only `managed_irq` concerns
+  interrupts, and only managed ones.
+- <https://docs.kernel.org/timers/no_hz.html>: "Additional configuration is required to deal with other sources of OS
+  jitter, including interrupts."
+
+Known anti-patterns avoided:
+
+- Expecting `isolcpus` / `nohz_full` to move device interrupts: each IRQ is set through `/proc/irq/*`.
+- Trusting the written mask: `effective_affinity_list` and the `/proc/interrupts` deltas were checked. With the mask
+  `0-3` all seven IRQs were delivered to CPU `0` only.
+- Benchmarking through `run_bench.sh`: `run.sh` re-applies layout A on each start, so the layout under test was written
+  after it, and read back after `cyclictest`.
+- One run per variant or several changes at once: three alternating pairs, only the IRQ layout differs.
+
+Setup: 1 camera (USB `s0`), `--pool 3 --net --net-h264` on port `1235` with a local `ffmpeg` consumer, Re-ID model
+loaded (`0` crops: nobody in view), RT isolation of `run.sh`; `cyclictest -t4 -a 4-7 -p 90 -m -i 1000 -d 0 -l 15000`.
+A: `rga3`, `rga2`, `jpegd` -> CPU `4`, the three `fdab0000.npu` IRQs -> CPUs `5`, `6`, `7`. B: all of them -> `0-3`.
+
+| Run | cyc max, us (T0 T1 T2 T3) | `step_p99` / `step_max`, ms | `dec` / `rga` / `infer`, ms (sum) | FPS | miss, min/majflt | IRQs on 0-3 / 4-7 |
+|---|---|---|---|---|---|---|
+| A1 | 61 (61 19 32 20) | 52.1 / 52.1 | 1.4 / 1.1 / 25.1 (27.6) | 19.36 | 0, 0/0 | 0 / 2112 |
+| B1 | 59 (59 54 47 54) | 52.0 / 52.0 | 1.5 / 1.1 / 25.2 (27.8) | 19.11 | 0, 0/0 | 2114 / 0 |
+| A2 | 74 (51 60 58 74) | 52.1 / 52.1 | 1.5 / 1.1 / 25.1 (27.7) | 19.44 | 0, 0/0 | 0 / 2114 |
+| B2 | 32 (25 31 32 30) | 52.0 / 52.0 | 1.5 / 1.1 / 25.2 (27.8) | 19.30 | 0, 0/0 | 2114 / 0 |
+| A3 | 36 (36 34 33 19) | 52.0 / 52.0 | 1.5 / 1.1 / 25.2 (27.8) | 19.25 | 0, 0/0 | 0 / 2114 |
+| B3 | 138 (38 138 135 130) | 52.0 / 52.0 | 1.4 / 1.1 / 25.2 (27.7) | 19.21 | 0, 0/0 | 2114 / 0 |
+| median A | 61 | 52.1 | (27.7) | 19.36 | | |
+| median B | 59 | 52.0 | (27.8) | 19.21 | | |
+
+- Limits: FPS and `step_p99` follow the camera (`100` frames per 5 s window = 20 FPS; the FPS column includes startup);
+  `2` post-warmup `[perf]` windows per run; `rga2` raised no interrupt under this load. All six runs: `fence: khr`,
+  `375` frames admitted to the encoder, `eagain` / `clamp` / `qflush` / `ftmo` `0`, `VmRSS` about `314` MiB.
+- Criterion: take B only for a median jitter at least `20 us` lower (or a clearly lower `step_p99`) with the
+  `dec + rga + infer` sum at most `0.3 ms` worse and no FPS loss. The median gain is `2 us`, less than the spread inside
+  each variant and `step_p99` is the same. FPS is bound by the camera (`[timing] TOTAL` reads `wall ~20.1` in all six
+  runs; the `19.11`-`19.44` of the table counts the startup too). **Not met: `isolate_rt.sh` is unchanged** and the
+  live affinity was returned to layout A.
+- The cyclictest note of the `soft-rtos` section above (peaks from accelerator hardirqs pinned to CPUs `4`-`7`) gets no
+  support here (another load): B3 reached `138 us` with none of the seven IRQs on CPUs `4`-`7`.
+
+### 2-cam live validation (`s0` USB + `s1` phone, 90 s, binary of commit 1)
+
+`./scripts/run.sh --box-log build/live2_box.csv` (both sources, `pool 3`, Re-ID and the H.264 profile of the local INI;
+`--box-log` adds a synchronous CSV write and moves the smoother of non-person classes to a frame counter). Consumers on
+the fan-out port `1236`: a local `ffmpeg` and an `mpv` window on a LAN PC (2.4 GHz Wi-Fi), whose window was captured
+three times; the phone was on 5 GHz. One person walked in front of the cameras.
+
+- `light_ai` exit status `0` (the `systemd-run` summary). The wrapper itself did not finish: after `light_ai` had
+  stopped, the local `ffmpeg` did not leave on one `SIGTERM` while the relay kept its connection open, an outer
+  `timeout` ended the wrapper and its `EXIT` trap cleaned up.
+- `fence: khr`, `0` fence timeouts, no CPU fallback, `0` warning or error lines.
+- `4403` frames in `89.258 s` = `49.33` FPS in total; per 5 s window after the first: `s0` `99`-`100` frames (20 FPS),
+  `s1` `141`-`151` (28-30 FPS).
+- `step_p99`: first window `65.0 ms` with `3` deadline misses; the other `16` windows `48.1`-`51.9 ms`,
+  `deadline_miss 0`. `minflt` / `majflt` `0/0` in all `17` windows. `VmRSS` `334788` kB at `t` = 30, 60 and 88 s.
+- `dec` / `rga` / `infer` `1.2` / `1.0` / `25.6 ms` (medians; `[timing] enc` reads `0.0`). Encoder: `1682` frames
+  admitted in the `17` `[perf]` windows (the last seconds fall outside a window), `h264_max 1.9 ms`, `cmp_max 1.7`,
+  `sync_max 2.2`, `dt_max 75.9`, `eagain` / `clamp` / `qflush` / `ftmo` `0`.
+  `s1` `dq_max` `90`-`245 ms`, `0`-`9` MJPEG parts skipped per window.
+- Local consumer: `1764` frames, `88.08 s` of stream; `27` "non monotonically increasing dts" messages of the null
+  muxer (the direct consumers of the A/B runs print the same message, `10`-`11` per run).
+- Re-ID: `[perf] reid` sums `crops=92 drops=0 matches=19`, `ms_max=18.8`.
+- Cross-camera linkage is partial. `ConsoleReporter` (every 15th frame): `350` track entries, `183` with a global id,
+  `4` global ids: `1` and `4` only on `s0`, `2` only on `s1`, **`3` on both** (`s0` `15` entries, `s1` `66`). In the
+  viewer captures: near `t` = 50 s `s1` draws a box `#3` with a trail on a dark doorway with no person visible; near
+  70 s the same `#3` on both views; near 86 s `#1` on `s0` while `s1` draws two boxes, `#11` and `#12`, on the one
+  person. These two are local ids without a global one: the log has `s1` `id=11` and `id=12`, both confirmed at frames
+  `2610` and `2625`, so two tracks followed one person.
+- `s1` Wi-Fi ping (`ping -i 0.02 -c 1500 -w 35`, from about `t` = 12 s, real send interval `21.0 ms`): `1500` replies
+  to `1504` requests; sequence numbers `20`, `557` and `840` were lost and `1504` had no reply when `ping` ended
+  (`3` of `1503` = `0.20 %`; the summary of `ping` says `0.27 %`). RTT min / p50 / p95 / p99 / max
+  `1.47` / `2.58` / `39.1` / `73.2` / `188.0 ms`; pauses over `50 ms`: `41` (`56` replies), over `100 ms`: `2`
+  (`6` replies). No `102.4 ms` power-save period under this load (about `48` pings/s plus the MJPEG stream): RTT
+  autocorrelation at `105 ms` `+0.02`, none of `51` gaps between
+  spike onsets within `12 ms` of 1, 2 or 3 times `102.4 ms`.
+- `s1` RTSP probe, after the run and outside the HTTP MJPEG path that `light_ai` reads (5 s `ffprobe`,
+  `h264_ulaw.sdp` and `h264_pcm.sdp`, both over UDP, no TCP fallback needed): H.264
+  High, level `3.2`, `720x1280`, `has_b_frames=0`, `30/1` FPS; audio `pcm_mulaw` 8 kHz / `pcm_s16be` 44.1 kHz. The
+  first probe printed one macroblock decode error.
+- `tools/person_jitter.cpp` on the box logs, **an offline proxy**: it assumes the fixed `kStepUs = 47037 us`
+  (21.26 FPS), while `s0` ran at about 20 FPS and `s1` at about 29, both variable. Pixels in the scene; "lag" is the
+  distance from the drawn centre to the raw box centre, not a time; "still" is a posterior speed under `20 px/s`.
+
+| Source (CSV frames) | displayed box: median / mean / p90 jitter | centre median | lag median / `lag_p90` | still, displayed: mean / p90 (pairs) |
+|---|---|---|---|---|
+| `s0` (`1774`) | 6.75 / 7.86 / 15.22 | 4.56 | 3.99 / 11.49 | 0.81 / 1.71 (74) |
+| `s1` (`2629`) | 7.28 / 8.46 / 16.34 | 5.16 | 4.28 / 10.94 | 1.35 / 3.13 (196) |

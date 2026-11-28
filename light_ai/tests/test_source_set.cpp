@@ -18,6 +18,7 @@
 
 #include "check.hpp"
 #include "core/log.hpp"
+#include "core/source_failure.hpp"
 #include "source/source_channel.hpp"
 #include "source/source_set.hpp"
 #include "source/usb_node_locator.hpp"
@@ -342,11 +343,26 @@ namespace
         ::close( p0[0] );
         ::close( p0[1] );
     }
+
+    // The policy of SourceSupervisor::handle_failure(): only Errc::Lost on a configured channel detaches.
+    void failure_policy( TestRun& t )
+    {
+        CHECK( t, classify_source_failure( Errc::Lost, 0, 2 ) == SourceFailure::Detach );
+        CHECK( t, classify_source_failure( Errc::Lost, 1, 2 ) == SourceFailure::Detach );
+        CHECK( t, classify_source_failure( Errc::Lost, -1, 2 ) == SourceFailure::BadChannel );
+        CHECK( t, classify_source_failure( Errc::Lost, 2, 2 ) == SourceFailure::BadChannel );
+        CHECK( t, classify_source_failure( Errc::Lost, 0, 0 ) == SourceFailure::BadChannel );
+        // Any other code is fatal whatever channel it names.
+        for ( const Errc code : { Errc::Absent, Errc::Busy, Errc::Timeout, Errc::Invalid, Errc::Failed } )
+            CHECK( t, classify_source_failure( code, 0, 2 ) == SourceFailure::Fatal );
+        CHECK( t, classify_source_failure( Errc::Failed, -1, 2 ) == SourceFailure::Fatal );
+    }
 }  // namespace
 
 void test_source_set( TestRun& t )
 {
     configure( t );
+    failure_policy( t );
     round_robin( t );
     errno_mapping( t );
     stall_detector( t );
