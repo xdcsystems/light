@@ -2010,3 +2010,68 @@ three times; the phone was on 5 GHz. One person walked in front of the cameras.
 |---|---|---|---|---|
 | `s0` (`1774`) | 6.75 / 7.86 / 15.22 | 4.56 | 3.99 / 11.49 | 0.81 / 1.71 (74) |
 | `s1` (`2629`) | 7.28 / 8.46 / 16.34 | 5.16 | 4.28 / 10.94 | 1.35 / 3.13 (196) |
+
+## Video PES packet length in the MPEG-TS muxer (2026-11-28, `fix/mux-pes-length`)
+
+One muxer option in `MuxSession::setup_stream()`: `omit_video_pes_length=0` (the FFmpeg default is `1`). The two docs
+fixes of the same change: the VFR `ffmpeg` probe flags (`docs/viewer.md`) and the USB camera exposure wording
+(`docs/architecture.md`). Not in this change: the `dequeue -> PTS` and `EncodePacer` `fastest` items, and the `mpv`
+`+noparse+nofillin` option (probed only; the recommended viewer command is unchanged). No issue: the plan was approved
+by the user directly. Tier 2 (net / muxer) with an explicit fuzzer exception: one `AVDictionary` option, no new parser,
+lock or state machine.
+
+Rule 9 primary sources:
+
+- FFmpeg formats documentation, `mpegts` muxer, `omit_video_pes_length`: <https://ffmpeg.org/ffmpeg-formats.html#mpegts-1>
+- [`libavformat/mpegtsenc.c`](https://github.com/FFmpeg/FFmpeg/blob/master/libavformat/mpegtsenc.c): `AV_OPT_TYPE_BOOL`,
+  default `1`. `PES_packet_length` = payload + header data length + 3, written as `0` above `65535`. Here `pts == dts`
+  (`max_b_frames = 0`, `src/net/h264_encoder.cpp`), so the field is payload + 8: the payload limit is `65527` bytes, or
+  `65521` bytes of raw H.264 when the muxer adds the 6-byte AUD (this assumes IDR frames already carry in-band
+  SPS/PPS, which `ParamSetCache` ensures; extradata added by the muxer would lower the limit).
+- [ITU-T Rec. H.222.0 / ISO/IEC 13818-1](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-201206-S!!PDF-E&type=items):
+  `PES_packet_length` `0` is the unbounded form, allowed for video in a transport stream.
+- [`libavformat/mpegts.c`](https://github.com/FFmpeg/FFmpeg/blob/master/libavformat/mpegts.c): with a non-zero length the
+  demuxer calls `new_pes_packet()` and sets `stop_parse = 1` as soon as the PES is complete, without waiting for the
+  next PUSI. A PES left short by a lost TS packet (UDP) is emitted at the next PUSI with `AV_PKT_FLAG_CORRUPT` and the
+  warning `PES packet size mismatch`.
+- `modules/ts_fanout/ts_fanout.cpp` (`find_ts_sync`, `feed_client_sync`) syncs on 188-byte TS packets (three `0x47`)
+  and does not rewrite PES headers.
+- The installed FFmpeg fork (build `129a3cf0d7`) was checked for the muxer and demuxer behaviour above.
+
+Known anti-patterns we avoid: keeping the default `omit_video_pes_length=1` (one more frame held in every `libavformat`
+viewer); truncating or rejecting frames over `65535` bytes (the `mpegtsenc` fallback to length `0` covers them); adding
+FFmpeg to the SDK-free host unit tests (`tests/CMakeLists.txt`). As a consequence no automated test fails if the
+option is removed.
+
+Checks on the board:
+
+- Full gate `rc=0`, no compiler warnings: `72` unit suites / `10,442` checks, `11` TSan suites / `6,209` checks, both
+  tidy passes `0` findings; `rules_lint.sh`: `247` files, `0` findings, `6` allowlisted.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- Live, one USB camera at `640x480`, about 20 FPS, 12 s raw capture of the TCP port (`500` frames, exit `0`, no warning
+  or error lines): `220` complete video PES, all with `PES_packet_length` `> 0` and equal to the real byte count; AUD on
+  all of them; largest frame `28022` bytes of raw H.264, `0` TS continuity errors, `0` non-monotonic DTS (`ffprobe`).
+  **The fallback for frames over `65521` bytes did not occur live**; it rests on the source reading above.
+  `ffprobe` and `ffmpeg` report `PES packet size mismatch` for one PES, the last one, which the end of the capture cut
+  (`3482` of `9993` bytes); with it removed, `ffmpeg` reports `0` mismatch and `0` corrupt messages.
+- Demuxer hold, board `ffprobe -fflags nobuffer -show_packets` fed through a pipe at the PTS intervals: time from the
+  last TS packet of a frame to the packet line. Control: a copy of the same capture that differs only in the two length
+  bytes of each video PES, set to `0`.
+
+| Same capture | measured | hold p50 / p95 / max |
+|---|---|---|
+| length `0` (old behaviour) | `176` of `178` | `100.2` / `100.4` / `104.2 ms` |
+| length set (this change) | `177` of `178` | `52.1` / `52.2` / `52.4 ms` |
+
+  That is `-48.1 ms` p50 and `-48.2 ms` p95. The remaining hold of about one frame was attributed to the H.264 parser in
+  the earlier receiver-side A/B (`+noparse+nofillin`); that was not measured again here. This is a `libavformat` demux
+  measurement on the board, not a glass-to-glass or `mpv` latency; 30 FPS was not measured.
+- VFR probe flags of `docs/viewer.md`: on a two-camera capture recorded before this change, `ffmpeg -f null -` prints
+  `12` "non monotonically increasing dts" lines and the command with `-fps_mode passthrough -enc_time_base:v demux`
+  prints `0`. The new one-camera capture prints `0` both ways, so it does not tell the two apart.
+- Headless `mpv` on the legacy Windows laptop through `ts_fanout` (`--vo=null`, one run each): the recommended
+  low-latency options (`12 s`) and the same with `--demuxer-lavf-o-add=fflags=+nobuffer+noparse+nofillin` after
+  `--profile=low-latency` (`10 s`). Both started, played to `--end` and exited `0`, with `0` decoder error or PPS lines,
+  `0` buffering events (`low-latency` also sets `cache-pause=no`) and `0` VO or decoder drops. The second run shows only
+  that the option works through the fan-out: its latency, picture and timestamps were not checked, so it stays out of
+  the viewer command.
