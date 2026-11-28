@@ -64,12 +64,14 @@ public:
     // pts is the publish time read here (a deferred multi-view frame: the
     // flush_dirty() time); < 0 = none, the 25 fps grid.
     // Ignored in the fixed-fps mode.
+    // dq_us (the dequeue time, us of steady_clock since its epoch; -1 = none)
+    // feeds only the [perf] lat window: dequeue -> encode entry.
     // No session: returns at once (no viewer, no output work). The first
     // publish of a session resets the multi-view canvas gray; the session's
     // first frame is encoded once every source cell has a picture of this
     // session, or 200 ms after its start (core/session_warmup.hpp).
     void publish( int tensor_fd, const LbGeom& band, int64_t ts_us = -1, int src_idx = 0,
-                  bool defer_encode = false, OverlayDrawHook overlay = {} ) noexcept;
+                  bool defer_encode = false, OverlayDrawHook overlay = {}, int64_t dq_us = -1 ) noexcept;
 
     // NO SIGNAL publish (idle): RGA-copies the pre-rendered idle canvas
     // (gray + the plate) into the ring slot / composite canvas cells of
@@ -100,8 +102,8 @@ private:
     Status timed_compose( Compose&& compose, double base_ms = 0.0 ) noexcept;
     int acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noexcept;
     template <typename Compose>
-    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, Compose&& compose,
-                             double prior_cmp_ms = 0.0 ) noexcept;
+    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
+                             Compose&& compose, double prior_cmp_ms = 0.0 ) noexcept;
     void sync_flush_backpressure( uint32_t epoch ) noexcept;
     void run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept;
 
@@ -137,6 +139,7 @@ private:
     int64_t ts_us_ = -1;
     bool canvas_dirty_ = false;
     int64_t dirty_ts_us_ = -1;  // the ts_us flag of the deferred canvas (flush_dirty)
+    int64_t dirty_dq_us_ = -1;  // the dq_us of the last tile of the deferred canvas (flush_dirty)
     // The [perf] enc window (take_perf): the interval between encodes of one
     // session (enc_lap_ restarts on a new epoch) and the codec counter deltas.
     EncPerfWindow perf_ {};

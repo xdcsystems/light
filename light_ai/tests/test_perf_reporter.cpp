@@ -127,13 +127,15 @@ namespace
 
         CHECK_STR_EQ( t, out.str(),
                       "[perf] src step_max=12.5 | s0 f=2 dq_max=33.3 eagain=3 dec_max=4.6 or_cnt=0 or_max=0.0 skip=5"
-                      " | s1 f=1 dq_max=0.0 eagain=0 dec_max=7.0 or_cnt=2 or_max=120.6 skip=0\n"
+                      " pub_avg=0.0 pub_max=0.0"
+                      " | s1 f=1 dq_max=0.0 eagain=0 dec_max=7.0 or_cnt=2 or_max=120.6 skip=0 pub_avg=0.0 pub_max=0.0\n"
                       "[perf] enc admit=120 skip=3 idle_a=2 idle_s=1 dt_max=300.0 dt_hist=[2,1,1,1,1,1] h264_max=6.8"
-                      " cmp_max=2.3 eagain=4 clamp=1 qflush=2 | ovl gpu_max=1.2 sync_max=0.5 ftmo=1\n"
+                      " cmp_max=2.3 eagain=4 clamp=1 qflush=2 lat_avg=0.0 lat_max=0.0 | ovl gpu_max=1.2 sync_max=0.5 ftmo=1\n"
                       "[perf] src step_max=0.0 | s0 f=1 dq_max=4966.7 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=4"
-                      " | s1 f=0 dq_max=0.0 eagain=6 dec_max=0.0 or_cnt=0 or_max=0.0 skip=2\n"
+                      " pub_avg=0.0 pub_max=0.0"
+                      " | s1 f=0 dq_max=0.0 eagain=6 dec_max=0.0 or_cnt=0 or_max=0.0 skip=2 pub_avg=0.0 pub_max=0.0\n"
                       "[perf] enc admit=0 skip=0 idle_a=0 idle_s=0 dt_max=0.0 dt_hist=[0,0,0,0,0,0] h264_max=0.0"
-                      " cmp_max=0.0 eagain=0 clamp=0 qflush=0 | ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n" );
+                      " cmp_max=0.0 eagain=0 clamp=0 qflush=0 lat_avg=0.0 lat_max=0.0 | ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n" );
         CHECK_EQ( t, sink.takes, 2 );
         CHECK( t, err.str().empty() );
 
@@ -173,7 +175,8 @@ namespace
         sink.ovl.sync_cpu_ms_max = 2.71;
         perf.tick( at_us( 5000000 ), srcs, sink );
         CHECK_STR_EQ( t, out.str(),
-                      "[perf] src step_max=41.1 | s0 f=150 dq_max=66.7 eagain=12 dec_max=3.3 or_cnt=0 or_max=0.0 skip=1\n"
+                      "[perf] src step_max=41.1 | s0 f=150 dq_max=66.7 eagain=12 dec_max=3.3 or_cnt=0 or_max=0.0 skip=1"
+                      " pub_avg=0.0 pub_max=0.0\n"
                       "[perf] ovl gpu_max=0.0 sync_max=2.7 ftmo=0\n" );
     }
 
@@ -192,6 +195,7 @@ namespace
         perf.frame( 0, at_us( 2000 ) );
         perf.decode( 0, 1.0 );
         perf.orient( 0, 1.0 );
+        perf.publish_latency( 0, 1.0 );
         perf.step_done( at_us( 0 ), at_us( 6000000 ), srcs, sink );
         perf.tick( at_us( 20000000 ), srcs, sink );
         CHECK( t, out.str().empty() && err.str().empty() );
@@ -220,7 +224,8 @@ namespace
         perf.tick( at_us( 5000000 ), srcs, sink );
 
         const std::string expected =
-            "[perf] src step_max=15.0 | s0 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0\n"
+            "[perf] src step_max=15.0 | s0 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0"
+            " pub_avg=0.0 pub_max=0.0\n"
             "[perf] ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n"
             "[perf] rt step_p99=15.0 deadline_miss=1 minflt=3 majflt=0\n";
         CHECK_STR_EQ( t, out.str(), expected );
@@ -243,11 +248,85 @@ namespace
         perf.tick( at_us( 5000000 ), srcs, sink );
 
         const std::string expected =
-            "[perf] src step_max=0.0 | s0 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0\n"
+            "[perf] src step_max=0.0 | s0 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0"
+            " pub_avg=0.0 pub_max=0.0\n"
             "[perf] ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n"
             "[perf] reid crops=17 drops=3 matches=4 ms_max=7.4\n";
         CHECK_STR_EQ( t, out.str(), expected );
         CHECK( t, err.str().empty() );
+    }
+
+    // dequeue -> publish: the mean and the maximum per source, an untracked source ignored, a fresh window each time.
+    void publish_latency_windows( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        PerfReporter perf( true, log );
+        FakeSrcs srcs;
+        FakeSink sink;
+        sink.has_enc = false;
+        perf.start( at_us( 0 ) );
+        perf.publish_latency( 0, 10.0 );
+        perf.publish_latency( 0, 20.0 );
+        perf.publish_latency( 0, 60.0 );
+        perf.publish_latency( 1, 5.25 );
+        perf.publish_latency( -1, 900.0 );  // out of range: ignored
+        perf.publish_latency( PerfReporter::kMaxSources, 900.0 );
+        perf.tick( at_us( 5000000 ), srcs, sink );
+        CHECK_STR_EQ( t, out.str(),
+                      "[perf] src step_max=0.0 | s0 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0"
+                      " pub_avg=30.0 pub_max=60.0"
+                      " | s1 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0 pub_avg=5.2 pub_max=5.2\n"
+                      "[perf] ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n" );
+
+        out.str( "" );
+        perf.publish_latency( 1, 8.0 );  // s0: nothing this window
+        perf.tick( at_us( 10000000 ), srcs, sink );
+        CHECK_STR_EQ( t, out.str(),
+                      "[perf] src step_max=0.0 | s0 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0"
+                      " pub_avg=0.0 pub_max=0.0"
+                      " | s1 f=0 dq_max=0.0 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=0 pub_avg=8.0 pub_max=8.0\n"
+                      "[perf] ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n" );
+        CHECK( t, err.str().empty() );
+    }
+
+    // LatencyStat: add, merge, an empty window; the encoder window merges its own and prints it.
+    void encode_latency_merge( TestRun& t )
+    {
+        CHECK_EQ( t, LatencyStat {}.avg(), 0.0 );  // cnt == 0: no division
+        EncPerfWindow a;
+        a.lat.add( 40.0 );
+        a.lat.add( 50.0 );
+        EncPerfWindow b;
+        b.lat.add( 90.0 );
+        EncPerfWindow sum;
+        sum.merge( a );
+        sum.merge( b );
+        sum.merge( EncPerfWindow {} );  // an empty window changes nothing
+        CHECK_EQ( t, sum.lat.cnt, 3U );
+        CHECK_EQ( t, sum.lat.sum, 180.0 );
+        CHECK_EQ( t, sum.lat.max, 90.0 );
+        CHECK_EQ( t, sum.lat.avg(), 60.0 );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        PerfReporter perf( true, log );
+        FakeSrcs srcs;
+        srcs.n = 1;
+        FakeSink sink;
+        sink.enc = sum;
+        perf.start( at_us( 0 ) );
+        perf.tick( at_us( 5000000 ), srcs, sink );
+        CHECK( t, out.str().find( " qflush=0 lat_avg=60.0 lat_max=90.0 | ovl " ) != std::string::npos );
+
+        out.str( "" );
+        perf.tick( at_us( 10000000 ), srcs, sink );  // the sink handed its window out
+        CHECK( t, out.str().find( " qflush=0 lat_avg=0.0 lat_max=0.0 | ovl " ) != std::string::npos );
+        sum.reset();
+        CHECK_EQ( t, sum.lat.cnt, 0U );
+        CHECK_EQ( t, sum.lat.avg(), 0.0 );
     }
 }  // namespace
 
@@ -258,4 +337,6 @@ void test_perf_reporter( TestRun& t )
     disabled( t );
     rt_telemetry( t );
     reid_telemetry( t );
+    publish_latency_windows( t );
+    encode_latency_merge( t );
 }

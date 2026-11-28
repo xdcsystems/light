@@ -44,6 +44,7 @@ struct InferJob
     bool rga_ok = false; // false: the tensor holds no valid frame, the NPU is skipped
     LbGeom lb {};        // letterbox band of this frame in the tensor
     FrameTrace tr {};    // cam/dec/rga filled at dispatch
+    int64_t dq_us = -1;  // dequeue time, us of steady_clock since its epoch ([perf] latency); -1 = none
 };
 
 // What a worker produces for one job.
