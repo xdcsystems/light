@@ -60,7 +60,7 @@ namespace
     // name is a whole entry of the space-separated extension list: a longer name that contains it does not count.
     bool has( const char *exts, const char *name )
     {
-        if ( exts == nullptr )
+        if ( exts == nullptr || name == nullptr || name[0] == '\0' )
             return false;
         const std::string_view list( exts );
         const std::string_view want( name );

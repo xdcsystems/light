@@ -196,8 +196,8 @@ Status RgaResizer::downscale_to_aux( const ResizeSrc& src_img, int src_fmt_rk, c
 {
     if ( aux.fd < 0 || aux.w <= 0 || aux.h <= 0 )
     {
-        log_.error() << "RGA: two-pass needed but aux_fd < 0\n";
-        return make_status( Errc::Failed, "RGA: two-pass needed but aux_fd < 0" );
+        log_.error() << "RGA: two-pass needed but aux buffer invalid: fd=" << aux.fd << " w=" << aux.w << " h=" << aux.h << '\n';
+        return make_status( Errc::Failed, "RGA: two-pass needed but aux buffer invalid" );
     }
     const rga_buffer_t src = wrap( src_img.fd, src_img.w, src_img.h, resolve_stride( src_img.w_stride, src_img.w ),
                                    resolve_stride( src_img.h_stride, src_img.h ), src_fmt_rk );

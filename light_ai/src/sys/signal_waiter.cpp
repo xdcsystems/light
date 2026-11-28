@@ -135,7 +135,10 @@ void SignalWaiter::loop() noexcept
                 on_signal( static_cast<int>( si.ssi_signo ) );
         }
         if ( ( pfds[0].revents & k_bad ) != 0 )
+        {
+            stop_.request();  // the same invariant as for a failed poll()
             break;
+        }
     }
 }
 
