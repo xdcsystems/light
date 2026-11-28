@@ -298,11 +298,14 @@ Status MuxSession::setup_stream( AVFormatContext* fc, AVStream** st_out, int64_t
     st->time_base = cfg_.vfr() ? AVRational { 1, 90000 } : AVRational { 1, cfg_.fps };
     st->avg_frame_rate = cfg_.vfr() ? AVRational { 0, 1 } : AVRational { cfg_.fps, 1 };
 
-    // Live-stream patch: repeat PAT/PMT/SDT in the stream so a receiver
-    // can join at any point, not only at stream startup.
+    // Live-stream patch: repeat PAT/PMT/SDT so a receiver can join mid-stream,
+    // and populate 16-bit PES_packet_length (<= 65535 B; larger frames fall back
+    // to 0 in mpegtsenc) so the libavformat mpegts demuxer completes a PES
+    // without waiting for the next PUSI.
     AVDictionary* mux_opts = nullptr;
     av_dict_set( &mux_opts, "mpegts_flags", "+pat_pmt_at_frames+resend_headers", 0 );
     av_dict_set( &mux_opts, "sdt_period", "0.25", 0 );
+    av_dict_set( &mux_opts, "omit_video_pes_length", "0", 0 );
     const int ret2 = avformat_write_header( fc, &mux_opts );
     av_dict_free( &mux_opts );
     if ( ret2 < 0 )
