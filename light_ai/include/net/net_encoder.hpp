@@ -16,7 +16,7 @@
 #include "core/geometry.hpp"           // LbGeom: band geometry arrives as one object
 #include "core/net_perf.hpp"           // EncPerfWindow: zero-heap telemetry
 #include "core/non_copyable.hpp"       // NonMovable: no copy, no move
-#include "core/perf_clock.hpp"         // Lap, CounterDelta: the encode interval, the codec counter deltas
+#include "core/perf_clock.hpp"         // steady_us (the publish clock), Lap, CounterDelta (encode interval, codec deltas)
 #include "core/session_gate.hpp"       // NetSessionGate: the session hand-over
 #include "core/session_warmup.hpp"     // SessionWarmup: when a session's first frame is encoded
 #include "core/status.hpp"             // Status: a compose result
@@ -59,7 +59,7 @@ public:
     // dma-buf of the clean NPU input tensor (RGB888, w x h).
     // If overlay.fn is non-null, it is invoked after RGA places the tile into
     // the RGB888 output canvas and before RGA converts the canvas to NV12.
-    // ts_us (the frame's dequeue time) is only a flag in follow-source
+    // ts_us (the frame time: capture stamp, else dequeue time) is only a flag in follow-source
     // mode (--net-fps 0, VFR): >= 0 = the frame has a timestamp, and its
     // pts is the publish time read here (a deferred multi-view frame: the
     // flush_dirty() time); < 0 = none, the 25 fps grid.

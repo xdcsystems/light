@@ -2091,7 +2091,8 @@ Rule 9: POD telemetry only. Not in this change: the `EncodePacer` `fastest` / `n
 | `[perf] enc` | `lat_avg=` `lat_max=` | dequeue -> `encode_entry`, ms |
 
 `encode_entry` is the clock read on entry of `NetEncoder::publish()` or `flush_dirty()`, the same value that becomes
-the VFR PTS; the compose and H.264 times come after it. Only encodes that carry a frame are counted. A multi-view
+the VFR PTS; the compose and H.264 times come after it. Only encodes that carry a frame are counted, at the entry:
+also one whose compose or H.264 encode then fails (that ends the session) or whose session is already gone. A multi-view
 `flush_dirty()` encode is counted once, from `dirty_dq_us_`: the **last** tile it deferred, so older tiles of the same
 picture are not in the figure. Idle `NO SIGNAL` encodes are not counted. A window without samples prints `0.0`.
 
@@ -2123,7 +2124,7 @@ handed off at `42.5 ms` with a `50 ms` frame period (about `2.5 ms` to submit pl
 latency is this wait. This is derived from the code and the stage averages: the completion time of a frame is not
 instrumented, and no change of the wait was measured. In 2-cam the frames of the other source end the wait more often
 (lower `pub_avg`). In 1-cam `lat` is within `0.1 ms` of `pub`: the output thread adds next to nothing before the encode
-entry. In 2-cam `lat` is above `pub`; it covers the encoded frames only, including deferred `flush_dirty()` ones (the
+entry. In 2-cam `lat` is above `pub`; it covers only frames that reach the encode entry, deferred `flush_dirty()` ones too (the
 telemetry does not split the two).
 
 Read-only probe of `mpv --demuxer-lavf-o-add=fflags=+nobuffer+noparse+nofillin` for a mid-GOP reconnect (headless

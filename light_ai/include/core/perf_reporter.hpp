@@ -4,8 +4,9 @@
 //          | s1 ...
 //   [perf] enc admit=.. skip=.. idle_a=.. idle_s=.. dt_max=.. dt_hist=[..] h264_max=.. cmp_max=.. eagain=.. clamp=..
 //          qflush=.. lat_avg=.. lat_max=.. | ovl gpu_max=.. sync_max=.. ftmo=..   (no encoder: "[perf] ovl ...")
-// pub: dequeue -> publish (the hand-off to the output stage). lat: dequeue -> encode entry of the encoded frames
-// (a flush_dirty() encode: of the last tile it deferred; idle NO SIGNAL encodes are not counted).
+// pub: dequeue -> publish (the hand-off to the output stage). lat: dequeue -> encode entry of the frames that reach
+// it, counted there also if the compose or the encode then fails (a flush_dirty() encode: of the last tile it
+// deferred; idle NO SIGNAL encodes are not counted).
 // The line format is fixed: the board and the #105 latency work read these
 // lines, and test_perf_reporter pins them byte for byte.
 //

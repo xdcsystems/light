@@ -96,7 +96,8 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
 {
     canvas_dirty_ = false;
     dirty_dq_us_ = -1;
-    // [perf] lat: dequeue -> encode entry (now_us, read on entry of the publisher).
+    // [perf] lat: dequeue -> encode entry (now_us, read on entry of the publisher). Counted before the compose:
+    // also when the compose or the encode then fails (the session ends) or the session is gone (frame dropped).
     if ( dq_us >= 0 && now_us >= dq_us )
         perf_.lat.add( static_cast<double>( now_us - dq_us ) / 1000.0 );
     ts_us_ = ( ts_flag >= 0 ) ? now_us : -1;
@@ -110,7 +111,7 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
 
 // The publish clock (steady_us): one read per publish, used by the session
 // warmup, the pacer and as the VFR pts of a timestamped frame. The frame's
-// ts_us (its dequeue time, may be -1) is only checked for >= 0.
+// ts_us (its capture stamp, else its dequeue time; may be -1) is only checked for >= 0.
 void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int src_idx, bool defer_encode,
                           OverlayDrawHook overlay, int64_t dq_us ) noexcept
 {
