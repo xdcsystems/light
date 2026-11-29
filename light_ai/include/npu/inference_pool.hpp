@@ -14,10 +14,19 @@
 // from work_q_ (under work_mx_), bind the slot's tensor into their own engine,
 // and run with their own Decode copy.
 //
+// Completion wakeup: a worker adds 1 to the done_fd() eventfd after every
+// finish_work(), so the pipeline thread can poll() it next to the source fds.
+// The caller's order is clear_done_fd(), then collect what is ready, then
+// poll(): a completion after the clear leaves the fd readable. Best effort:
+// without the eventfd (done_fd() == -1) the caller's poll timeout applies.
+//
 // Destruction stops the work queue, closes every slot, and joins the workers
-// before the engines die.
+// before done_fd() is closed and the engines die.
 
 #pragma once
+
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <array>
 #include <chrono>
@@ -114,6 +123,7 @@ public:
         for ( int w = 1; w < n_workers_; ++w )
             throw_on( engines_[static_cast<size_t>( w )].setup_io_shared( shared, false ), "rknn setup_io_shared" );
         set_core_masks( cfg.core );
+        done_fd_ = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );  // best effort: -1 leaves the pipeline on its poll timeout
         start_workers();  // last: nothing below may throw with workers running
         guard.release();
     }
@@ -138,6 +148,18 @@ public:
     }
 
     // --- pipeline thread -------------------------------------------------
+
+    // Readable once a worker has finished a slot since the last clear_done_fd(); -1 if eventfd() failed.
+    int done_fd() const noexcept { return done_fd_; }
+
+    // Resets the completion counter (EAGAIN when it is already zero). Call before looking for ready results.
+    void clear_done_fd() const noexcept
+    {
+        if ( done_fd_ < 0 )
+            return;
+        uint64_t val = 0;
+        static_cast<void>( ::read( done_fd_, &val, sizeof( val ) ) );
+    }
 
     int pending() const { return fifo_.size(); }  // submitted, not collected yet
     bool empty() const { return fifo_.empty(); }
@@ -386,6 +408,11 @@ private:
             slot.close();
         for ( int w = 0; w < n_workers_; ++w )
             workers_[static_cast<size_t>( w )].join();
+        if ( done_fd_ >= 0 )  // after the joins: no worker can write to it any more
+        {
+            ::close( done_fd_ );
+            done_fd_ = -1;
+        }
     }
 
     bool next_work_slot( int& out_slot ) noexcept
@@ -418,6 +445,11 @@ private:
             if ( eng.bind_input_slot( k ).ok() )
                 run_job( eng, dec, job, out );
             slot.finish_work( out );
+            if ( done_fd_ >= 0 )  // after finish_work(): a woken pipeline thread sees the slot Done
+            {
+                constexpr uint64_t one = 1;
+                static_cast<void>( ::write( done_fd_, &one, sizeof( one ) ) );
+            }
         }
     }
 
@@ -459,5 +491,6 @@ private:
     PodRing<int, kMaxSlots> fifo_ {};  // slot indices in submit order; pipeline thread only
     mutable int next_slot_ = 0;
     std::array<LbGeom, kMaxSlots> last_lb_ {};
+    int done_fd_ = -1;  // before workers_: open while they run, closed by stop_workers() after the joins
     std::array<JoiningThread, kMaxWorkers> workers_ {};  // last: joined before everything above dies
 };
