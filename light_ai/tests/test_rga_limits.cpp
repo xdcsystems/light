@@ -1,5 +1,10 @@
 // core/rga_limits.hpp: the RK3588 RGA limits shared by RgaResizer,
-// SourceChannel, Pipeline and RknnEngine (M-9, M-11).
+// SourceChannel, AnalyticsStage and RknnEngine (M-9, M-11).
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <limits>
 
 #include "core/rga_limits.hpp"
 #include "check.hpp"
@@ -34,6 +39,53 @@ void test_rga_limits( TestRun& t )
     CHECK( t, reid_crop_needs_aux( 513, 640, 64, 80 ) );     // over 8x in width
     CHECK( t, reid_crop_needs_aux( 640, 648, 128, 80 ) );    // over 8x in height
     CHECK( t, reid_crop_needs_aux( 1280, 1280, 128, 256 ) ); // a 1280 detector into OSNet
+
+    // Two-pass Re-ID: the whole tensor within 64x on each side.
+    CHECK( t, reid_crop_fits_two_pass( 1280, 1280, 128, 256 ) );
+    CHECK( t, reid_crop_fits_two_pass( 8192, 16384, 128, 256 ) );  // exactly 64x on both sides
+    CHECK( t, !reid_crop_fits_two_pass( 8193, 256, 128, 256 ) );
+    CHECK( t, !reid_crop_fits_two_pass( 256, 16385, 128, 256 ) );
+    CHECK( t, !reid_crop_fits_two_pass( 0, 640, 128, 256 ) && !reid_crop_fits_two_pass( 640, 0, 128, 256 ) );
+    CHECK( t, !reid_crop_fits_two_pass( 640, 640, 0, 256 ) && !reid_crop_fits_two_pass( 640, 640, 128, -1 ) );
+    // Near INT_MAX no product overflows.
+    constexpr int big = std::numeric_limits<int>::max();
+    CHECK( t, reid_crop_fits_two_pass( big, big, big, big ) );
+    CHECK( t, !reid_crop_fits_two_pass( big, big, 128, 256 ) );
+    CHECK( t, ratio_ok( big, big ) && !ratio_ok( big, 128 ) && !ratio_ok( 128, big ) );
+    CHECK( t, !needs_two_pass( big, big, big, big, false ) );
+
+    // Re-ID aux side: 1:1 within 8x, halved over it, capped at 8x of the dst side.
+    CHECK( t, reid_aux_side( 80, 128 ) == 80 );
+    CHECK( t, reid_aux_side( 40, 256 ) == 40 );
+    CHECK( t, reid_aux_side( 640, 128 ) == 640 );
+    CHECK( t, reid_aux_side( 1024, 128 ) == 1024 );  // exactly 8x: still 1:1
+    CHECK( t, reid_aux_side( 1280, 128 ) == 640 );
+    CHECK( t, reid_aux_side( 1025, 128 ) == 512 );   // 512.5 -> 512
+    CHECK( t, reid_aux_side( 4096, 128 ) == 1024 );
+    CHECK( t, reid_aux_side( 8192, 128 ) == 1024 );
+    CHECK( t, reid_aux_side( 0, 128 ) == 0 && reid_aux_side( 128, 0 ) == 0 && reid_aux_side( -2, 128 ) == 0 );
+    CHECK( t, reid_aux_side( big, big ) == big );
+
+    // Both passes stay within 8x for even crops from 8x upscale to 64x downscale.
+    struct Crop
+    {
+        int w;
+        int h;
+    };
+    constexpr std::array<Crop, 8> crops { { { 16, 32 }, { 68, 68 }, { 1024, 2048 }, { 1026, 40 },
+                                             { 1088, 40 }, { 1280, 1280 }, { 40, 2050 }, { 8192, 16384 } } };
+    CHECK( t, std::all_of( crops.begin(), crops.end(), []( const Crop& c ) {
+        return two_pass_ratio_ok( c.w, c.h, reid_aux_side( c.w, 128 ), reid_aux_side( c.h, 256 ), 128, 256 );
+    } ) );
+
+    // The aux buffer: the largest aux side per axis, 16-aligned, RGB888.
+    CHECK( t, reid_aux_max_side( 1280, 128 ) == 1024 && reid_aux_max_side( 1280, 256 ) == 1280 );
+    CHECK( t, reid_aux_max_side( 0, 128 ) == 0 && reid_aux_max_side( 1280, 0 ) == 0 );
+    CHECK( t, reid_aux_max_side( big, big ) == big );
+    CHECK( t, reid_aux_bytes( 1280, 1280, 128, 256 ) == static_cast<size_t>( 1024 ) * 1280 * 3 );
+    CHECK( t, reid_aux_bytes( 1000, 1290, 128, 256 ) == static_cast<size_t>( 1008 ) * 1296 * 3 );  // 16-aligned
+    CHECK( t, reid_aux_bytes( 0, 1280, 128, 256 ) == 0 );
+    CHECK( t, reid_aux_bytes( big, 16, big, 256 ) == ( static_cast<size_t>( big ) + 1U ) * 16 * 3 );
 
     // Two passes src -> aux -> dst: each one within 8x per axis, down or up.
     CHECK( t, two_pass_ratio_ok( 1152, 2304, 512, 1024, 128, 256 ) );    // 2.25x, then 4x

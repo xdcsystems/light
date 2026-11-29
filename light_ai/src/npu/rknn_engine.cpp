@@ -1,15 +1,13 @@
 #include <cstdint>
-#include <fcntl.h>
 #include <ios>
-#include <linux/dma-heap.h>
 #include <stdexcept>
 #include <string>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include "npu/rknn_engine.hpp"
 #include "core/rga_limits.hpp"  // rgb888_stride_ok: the input rows every consumer reads
+#include "media/dma_heap.hpp"
 
 namespace
 {
@@ -155,17 +153,9 @@ namespace
     int alloc_dma32_buf( size_t aligned, void*& out_ptr ) noexcept
     {
         out_ptr = nullptr;
-        const int heap = ::open( "/dev/dma_heap/system-dma32", O_RDWR | O_CLOEXEC );
-        if ( heap < 0 )
+        const int fd = dma::alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", aligned );
+        if ( fd < 0 )
             return -1;
-        dma_heap_allocation_data req {};
-        req.len = aligned;
-        req.fd_flags = O_RDWR | O_CLOEXEC;
-        const int rc = ::ioctl( heap, DMA_HEAP_IOCTL_ALLOC, &req );
-        ::close( heap );
-        if ( rc < 0 )
-            return -1;
-        const int fd = static_cast<int>( req.fd );
         void* const ptr = ::mmap( nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
         if ( ptr == reinterpret_cast<void*>( -1 ) )
         {

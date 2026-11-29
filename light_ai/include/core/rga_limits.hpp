@@ -1,13 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 // RK3588 RGA hardware limits as pure functions (SDK-free: host-tested in
-// test_rga_limits). RgaResizer, SourceChannel, Pipeline and RknnEngine share
-// them, so the aux-buffer decision and its size cannot drift apart.
-//  - RGA3 (the core every job is pinned to) rejects any side < 68 px
-//    (hardware probe: 64x64 -> st=0).
+// test_rga_limits). RgaResizer, SourceChannel, AnalyticsStage and RknnEngine
+// share them, so the aux-buffer decision and its size cannot drift apart.
+//  - RGA3 (the core of every job but the small crop_resize() ones, which go
+//    to RGA2) rejects any side < 68 px (hardware probe: 64x64 -> st=0).
 //  - One pass scales at most 8x per axis (down or up).
 //  - RGB888 buffers need a 16-aligned width stride ("width stride should
 //    be 16 aligned"); YUV420SP/422SP rects need even sizes.
@@ -33,10 +34,11 @@ namespace rga_limits
         return w >= kMinPx && h >= kMinPx;
     }
 
-    // One axis of one pass: src -> dst within 1/8x .. 8x.
+    // One axis of one pass: src -> dst within 1/8x .. 8x. 64-bit products: any int side is safe.
     constexpr bool ratio_ok( int src, int dst ) noexcept
     {
-        return src > 0 && dst > 0 && src <= kMaxRatio * dst && dst <= kMaxRatio * src;
+        return src > 0 && dst > 0 && src <= static_cast<int64_t>( kMaxRatio ) * dst &&
+               dst <= static_cast<int64_t>( kMaxRatio ) * src;
     }
 
     // A two-pass job src -> aux -> dst: each pass is within the 8x limit on each axis.
@@ -51,17 +53,29 @@ namespace rga_limits
     {
         const int ew = swap_wh ? h_src : w_src;
         const int eh = swap_wh ? w_src : h_src;
-        return ew > kMaxRatio * w_dst || eh > kMaxRatio * h_dst;
+        return ew > static_cast<int64_t>( kMaxRatio ) * w_dst || eh > static_cast<int64_t>( kMaxRatio ) * h_dst;
     }
 
-    // Re-ID crops (Pipeline::run_reid_stage) come from the detector tensor
-    // (model_w x model_h) in one crop_resize pass, with no aux buffer: the
-    // largest crop, the whole tensor, must fit the 8x downscale into the
-    // Re-ID input (reid_w x reid_h). True: some crops would fail -- Re-ID
-    // stays off (the Pipeline ctor). YOLO 640x640 into OSNet 128x256 fits.
+    // Re-ID crops (AnalyticsStage::run_reid_stage) come from the detector tensor
+    // (model_w x model_h) through crop_resize into the Re-ID input (reid_w x
+    // reid_h). True: the largest crop, the whole tensor, is over the 8x
+    // downscale of one pass, so AnalyticsStage::start_reid allocates an RGB888
+    // aux buffer. YOLO 640x640 into OSNet 128x256 fits one pass.
     constexpr bool reid_crop_needs_aux( int model_w, int model_h, int reid_w, int reid_h ) noexcept
     {
         return needs_two_pass( model_w, model_h, reid_w, reid_h, false );
+    }
+
+    // The downscale limit of a two-pass job: 8x per pass.
+    constexpr int kMaxTwoPassRatio = kMaxRatio * kMaxRatio;
+
+    // The whole detector tensor reaches the Re-ID input in two passes (<= 64x
+    // on each side); over that, Re-ID stays off. False for a non-positive side.
+    constexpr bool reid_crop_fits_two_pass( int model_w, int model_h, int reid_w, int reid_h ) noexcept
+    {
+        return model_w > 0 && model_h > 0 && reid_w > 0 && reid_h > 0 &&
+               model_w <= static_cast<int64_t>( kMaxTwoPassRatio ) * reid_w &&
+               model_h <= static_cast<int64_t>( kMaxTwoPassRatio ) * reid_h;
     }
 
     // The aux (pass-1) side for a source side: half, rounded up to even
@@ -76,6 +90,37 @@ namespace rga_limits
     constexpr size_t aux_bytes( int w, int h ) noexcept
     {
         return static_cast<size_t>( align16( aux_side( w ) ) ) * static_cast<size_t>( align16( aux_side( h ) ) ) * 2;
+    }
+
+    // The Re-ID pass-1 side on one axis of crop_side -> aux -> dst_side. Within
+    // 8x the axis stays 1:1, so a narrow side is not shrunk below kMinPx.
+    // Over 8x: aux_side(), capped at 8x of dst_side; both passes then stay
+    // within 8x up to a 64x crop. 0 for a non-positive side.
+    constexpr int reid_aux_side( int crop_side, int dst_side ) noexcept
+    {
+        if ( crop_side <= 0 || dst_side <= 0 )
+            return 0;
+        const int64_t lim = static_cast<int64_t>( kMaxRatio ) * dst_side;
+        if ( crop_side <= lim )
+            return crop_side;
+        return static_cast<int>( std::min<int64_t>( aux_side( crop_side ), lim ) );
+    }
+
+    // The largest reid_aux_side() of any crop of a model_side axis; 0 for a non-positive side.
+    constexpr int reid_aux_max_side( int model_side, int reid_side ) noexcept
+    {
+        if ( model_side <= 0 || reid_side <= 0 )
+            return 0;
+        return static_cast<int>( std::min<int64_t>( model_side, static_cast<int64_t>( kMaxRatio ) * reid_side ) );
+    }
+
+    // Bytes of the RGB888 Re-ID aux buffer, 16-aligned strides (rga_resizer.hpp
+    // contract). Aligned in size_t: a side near INT_MAX does not overflow.
+    constexpr size_t reid_aux_bytes( int model_w, int model_h, int reid_w, int reid_h ) noexcept
+    {
+        const size_t mw = ( static_cast<size_t>( reid_aux_max_side( model_w, reid_w ) ) + 15U ) & ~size_t { 15 };
+        const size_t mh = ( static_cast<size_t>( reid_aux_max_side( model_h, reid_h ) ) + 15U ) & ~size_t { 15 };
+        return mw * mh * 3U;
     }
 
     // An RGB888 tensor row of stride_bytes, width w px, is usable by RGA:
