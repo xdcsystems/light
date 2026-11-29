@@ -56,6 +56,35 @@ namespace
         std::string last_why;
     };
 
+    // Errc::Failed (a truncated MJPEG fragment): 3 in a row then a good frame reset the streak, 4 in a row are Lost.
+    void failed_decode_streak( TestRun& t )
+    {
+        Rig r( SourceKind::NetMjpeg );
+        CHECK( t, r.attach( false ) == Attach::Live );
+        EncodedFrame f {};
+        Status err;
+        for ( int round = 0; round < 2; ++round )
+        {
+            r.dec.decode_rc = 3;
+            for ( int k = 0; k < 3; ++k )
+            {
+                CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame );
+                CHECK( t, r.ch.decode( f, &err ) == -1 && err.ok() );
+            }
+            r.dec.decode_rc = 0;
+            CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame );
+            CHECK( t, r.ch.decode( f, &err ) == 7 && err.ok() );
+        }
+        r.dec.decode_rc = 3;
+        for ( int k = 0; k < 3; ++k )
+        {
+            CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame );
+            CHECK( t, r.ch.decode( f, &err ) == -1 && err.ok() );
+        }
+        CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame );
+        CHECK( t, r.ch.decode( f, &err ) == -1 && err.code() == Errc::Lost );
+    }
+
     void aux_stride_sizing( TestRun& t )
     {
         // Stride forwarding and 16-aligned aux_fd stride sizing.
@@ -318,6 +347,7 @@ void test_source_channel( TestRun& t )
         r.dec.decode_rc = 0;
         CHECK( t, r.attach( true ) == Attach::Live && r.dec.inits == 2 );
     }
+    failed_decode_streak( t );
     aux_stride_sizing( t );
     band_is_oriented_band_geom( t );
     reattach_new_geometry( t );
