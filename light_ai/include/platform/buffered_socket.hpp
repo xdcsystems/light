@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -22,6 +23,18 @@
 #include "core/byte_window.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
+
+// connect()'s budget for the next address: rem_ms is what is left of the whole deadline, remaining counts the
+// addresses not yet tried, this one included. The last one gets all of it, any other an equal share (1 ms at
+// least); 0 = nothing left.
+inline long long connect_slice_ms( long long rem_ms, int remaining ) noexcept
+{
+    if ( rem_ms <= 0 )
+        return 0;
+    if ( remaining <= 1 )
+        return rem_ms;
+    return std::max<long long>( 1, rem_ms / remaining );
+}
 
 class BufferedSocket : private NonMovable<BufferedSocket>
 {
@@ -59,10 +72,12 @@ public:
     // (gai_cancel: EAI_NOTCANCELED) keeps its request in this object: the next
     // connect() first waits for it (same bound), the destructor without one.
     // The addresses of the lookup are tried in order (ai_next); one kConnectMs
-    // deadline, started after the lookup, covers all of them. A Timeout (cancel
-    // included) ends the walk: an address that never answers uses up the whole
-    // deadline, only a faster failure moves on. Not ok: the socket is closed and
-    // the Status says why (of the last address tried):
+    // deadline, started after the lookup, covers all of them. Each address gets
+    // an equal share of what is left (connect_slice_ms(); the last one all of
+    // it), so one that never answers cannot use up the whole deadline; time an
+    // address leaves unused goes to the later ones. Only cancel or a spent
+    // deadline ends the walk early. Not ok: the socket is closed and the Status
+    // says why ("cancelled", else of the last address tried):
     //   Absent  -- "addr resolution failed"; "connect: <errno>" refused / unreachable;
     //   Timeout -- "connect: timeout" (kConnectMs); "connect: cancelled";
     //              "addr resolution: timeout" / "addr resolution: cancelled";

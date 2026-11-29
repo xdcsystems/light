@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <string>
@@ -316,12 +317,22 @@ int NetMjpegSource::skip_buffered_parts( int slot, uint32_t& n )
         uint32_t next_n = 0;
         rx_slot_ = scratch;
         const Read sr = step_nonblocking_part( scratch, 0, &next_n );
+        // Oversized / Desync are bad parts like a corrupt JPEG. Defensive: with kSlotBytes above
+        // BufferedSocket::kWindow a part that is wholly buffered fits the slot and needs no fill.
         if ( sr == Read::Oversized )
+        {
+            ++tail_bad;
+            ++skip_parts_cnt_;
+            pull_queued();
             continue;
+        }
         if ( sr != Read::Part )
         {
             if ( sr == Read::Desync )
+            {
+                ++tail_bad;
                 drop_window();
+            }
             break;
         }
         if ( frame_ok( pool_.data( scratch ), next_n, width_, height_ ) )
@@ -397,8 +408,9 @@ Status NetMjpegSource::dequeue( int& index, uint32_t& size, int timeout_ms ) noe
         log_.warn() << "net-src: corrupt/incomplete JPEG frame (" << n << " bytes, streak " << err_streak_ << ") dropped\n";
         return dequeue_status( ( err_streak_ >= kErrStreakMax ) ? EIO : EAGAIN );
     }
-    // The delivered frame is good: only the bad parts behind it stay in the streak.
-    err_streak_ = tail_bad;
+    // The delivered frame is good: only the bad parts behind it stay in the streak, capped below the
+    // limit so that the next call still reads (a good frame may be buffered behind them).
+    err_streak_ = std::min( tail_bad, kErrStreakMax - 1 );
     last_cap_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now().time_since_epoch() )
                        .count();

@@ -2294,3 +2294,50 @@ were not controlled. Ranges are the per-window values; `max` is the largest over
 - Not run: the added wakeups' CPU load and power, `[perf] rt`, unplug / replug and `SIGINT` live tests, more than two
   live sources, a failing `eventfd()` (the `-1` fallback has no test), a wire-bitrate capture, a real-display viewer,
   a long soak, a repeated A/B in alternating order, and the fuzzer (excluded above).
+
+## Reliability bug batch (branch `fix/reliability-bugs-batch`, 2026-11-29)
+
+Four local fixes, no new class or file, one new pure inline function (`connect_slice_ms()`). No issue: the plan was
+approved by the user directly. Tier 2 with an explicit exception from the fuzzer: no new parser or network protocol.
+
+- `MppDecoder::make_packet()`: an invalid input and an MJPEG fragment without SOI/EOI return `Errc::Failed`
+  (`mpp_decode: invalid input` / `mpp_decode: truncated MJPEG fragment`) instead of `Ok` with `fd = -1`. They now count in
+  `SourceChannel::dec_err_streak_`: `4` in a row (`kDecErrMax`) are `Errc::Lost` -> `detach()` -> reconnect; `1-3` are
+  survived, a valid frame resets the streak. `Ok` with `fd = -1` is left to `apply_info_change()` and `frame_fd()`.
+- `NetMjpegSource::skip_buffered_parts()` / `dequeue()`: after a delivered good frame the streak is
+  `min( tail_bad, kErrStreakMax - 1 )`, so `{ good, 4 x corrupt, good }` (`kSkipMax == kErrStreakMax`) delivers both
+  good frames with no `EIO` between them; a 5th corrupt part in a row is still `EIO`. A burst with no good frame is
+  counted without the cap. `Oversized` and `Desync` inside the skip loop count in `tail_bad` too. Both branches are
+  defensive: the loop reads only a wholly buffered part, and `kSlotBytes` (`1 MiB`) is above the receive window
+  (`256 KiB`), so neither result can occur there with the current constants.
+- `BufferedSocket::connect()`: each `ai_next` address gets `connect_slice_ms()` of what is left of `kConnectMs`
+  (an equal share; the last one all of it), so a silent first address no longer uses up the whole budget. A per-address
+  timeout moves on; cancel still ends the walk with `connect: cancelled`. `AF_INET` only, as before.
+- `SignalWaiter::loop()`: `POLLERR` / `POLLHUP` / `POLLNVAL` on `quit_fd_` without `quit_` or `POLLIN` calls
+  `stop_.request()` before leaving the loop, as for `sig_fd_` and a failed `poll()`.
+
+Rule 9 primary sources: [`connect(2)`](https://man7.org/linux/man-pages/man2/connect.2.html),
+[`poll(2)`](https://man7.org/linux/man-pages/man2/poll.2.html),
+[`eventfd(2)`](https://man7.org/linux/man-pages/man2/eventfd.2.html). Ablation: N/A (no new system call, no priority,
+affinity or timer change).
+
+**Known anti-patterns avoided:**
+
+- a silent `Ok` with `fd = -1` for a broken input, which kept a dying camera attached;
+- a false `EIO` from `kSkipMax == kErrStreakMax` while a good frame is still buffered;
+- the first `ai_next` address using up all of `kConnectMs`, and losing `connect: cancelled` once a per-address timeout
+  no longer ends the walk;
+- `SignalWaiter` leaving on a `POLLERR` of `quit_fd_` without `stop_.request()` (later signals would stay unseen).
+
+Checks on the board:
+
+- Full gate (`BUILD_ON_A76=1`) `rc=0`, no compiler warnings: `72` unit suites / `10,544` checks, `11` TSan suites /
+  `6,213` checks, both tidy passes `0` findings; `rules_lint.sh`: `247` files, `0` findings, `6` allowlisted.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- New tests: `SourceChannel` on `Errc::Failed` (`3` then a good frame, twice; `4` in a row are `Lost`);
+  `{ good, 4 x bad, good }` and `{ good, 5 x bad }` (the first one replaces the `{ good, 4 x bad } -> EIO` case);
+  `connect_slice_ms()` bounds.
+- Not run: `MppDecoder` itself (SDK-bound, not in the host tests; the channel test uses the fake decoder);
+  `Oversized` / `Desync` inside `skip_buffered_parts()` (unreachable through the public interface, see above); a walk
+  over several `ai_next` addresses on a real resolver; `POLLERR` on the private `quit_fd_` (no test without breaking
+  encapsulation); live camera and network runs, unplug / replug, a long soak, and the fuzzer (excluded above).

@@ -293,16 +293,28 @@ Status BufferedSocket::connect( const std::string& host, int port )
     AddrList res;
     if ( Status rst = resolve( host, port_str, res.head ); !rst.ok() )
         return rst;
-    // One deadline for every address of the lookup.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( kConnectMs );
+    // One deadline for every address of the lookup, shared among those not yet tried.
+    using clk = std::chrono::steady_clock;
+    const auto deadline = clk::now() + std::chrono::milliseconds( kConnectMs );
     Status last_err = make_status( Errc::Absent, "addr resolution failed" );
-    for ( const addrinfo* ai = res.head; ai != nullptr; ai = ai->ai_next )
+    int remaining = 0;
+    for ( const addrinfo* p = res.head; p != nullptr; p = p->ai_next )
+        ++remaining;
+    for ( const addrinfo* ai = res.head; ai != nullptr; ai = ai->ai_next, --remaining )
     {
         if ( is_cancelled() )
             return make_status( Errc::Timeout, "connect: cancelled" );
-        const Status st = connect_one( *ai, deadline );
-        if ( st.ok() || st.code() == Errc::Timeout )
+        const auto now = clk::now();
+        const long long rem = std::chrono::duration_cast<std::chrono::milliseconds>( deadline - now ).count();
+        if ( rem <= 0 )
+            return make_status( Errc::Timeout, "connect: timeout" );
+        const long long slice = connect_slice_ms( rem, remaining );
+        const auto addr_deadline = ( remaining > 1 ) ? ( now + std::chrono::milliseconds( slice ) ) : deadline;
+        const Status st = connect_one( *ai, addr_deadline );
+        if ( st.ok() )
             return st;
+        if ( is_cancelled() )
+            return make_status( Errc::Timeout, "connect: cancelled" );
         last_err = st;
     }
     return last_err;
