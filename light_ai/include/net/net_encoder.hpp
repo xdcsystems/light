@@ -62,7 +62,7 @@ public:
     // ts_us (the frame time: capture stamp, else dequeue time) is only a flag in follow-source
     // mode (--net-fps 0, VFR): >= 0 = the frame has a timestamp, and its
     // pts is the publish time read here (a deferred multi-view frame: the
-    // flush_dirty() time); < 0 = none, the 25 fps grid.
+    // flush_dirty() time); < 0 = none, the 30 fps grid.
     // Ignored in the fixed-fps mode.
     // dq_us (the dequeue time, us of steady_clock since its epoch; -1 = none)
     // feeds only the [perf] latency windows, dequeue -> encode entry: lat for an

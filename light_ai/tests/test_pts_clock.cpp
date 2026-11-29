@@ -119,16 +119,21 @@ namespace
         // advance() does not touch the VFR pts.
         c.advance();
         CHECK( t, c.next( 5100000, 5 ) == 9000 );
-        // No timestamp: the 25 fps grid over the frames sent so far (not per session).
-        CHECK( t, c.next( -1, 10 ) == 36000 );
+        // No timestamp: the 30 fps grid over the frames sent so far (not per session).
+        CHECK( t, c.next( -1, 10 ) == 30000 );
         // Monotonic guard continues across mixed ts_us >= 0 and ts_us < 0.
-        CHECK( t, c.next( 5110000, 6 ) == 36001 );  // 9900 <= 36000 -> clamped to 36001
-        CHECK( t, c.next( -1, 1 ) == 36002 );       // fallback 3600 <= 36001 -> clamped
+        CHECK( t, c.next( 5110000, 6 ) == 30001 );  // 9900 <= 30000 -> clamped to 30001
+        CHECK( t, c.next( -1, 1 ) == 30002 );       // fallback 3000 <= 30001 -> clamped
         // A new session: a new base, and the monotonic clamp starts over.
         c.restart( 1 );
         CHECK( t, c.next( 9000000, 11 ) == 0 );
         CHECK( t, c.next( 9010000, 12 ) == 900 );
         CHECK( t, c.packet_ts( 900 ) == 900 );
+        // A queue flush before any step was observed rebases by the nominal 30 fps step.
+        c.restart( 1 );
+        CHECK( t, c.next( 1000000, 0 ) == 0 );
+        c.on_queue_flush();
+        CHECK( t, c.next( 1600000, 1 ) == 3000 );
     }
     void queue_flush_continuity( TestRun& t )
     {

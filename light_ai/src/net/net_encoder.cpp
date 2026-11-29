@@ -69,7 +69,7 @@ Status NetEncoder::timed_compose( Compose&& compose, double base_ms ) noexcept
 }
 
 // The encoded tail of every publisher, in this order: the canvas is no
-// longer dirty, the codec timestamp (the publish time, or -1 for the 25 fps
+// longer dirty, the codec timestamp (the publish time, or -1 for the 30 fps
 // grid), the next ring slot, the timed compose( slot, out ) into it, then a
 // failed compose ends THIS session only (serve() reopens the stream path),
 // and a good one is encoded.

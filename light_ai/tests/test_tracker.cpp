@@ -1,4 +1,5 @@
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 
@@ -354,6 +355,55 @@ namespace
         }
         CHECK( t, ok );
     }
+    // The |v| clamp follows the frame diagonal: 500 px/s at 1280x960 (#10).
+    void check_v_clamp_scale( TestRun& t )
+    {
+        CHECK( t, tracker_v_clamp_pxs( 1280, 960 ) == 500.0f );
+        CHECK( t, tracker_v_clamp_pxs( 960, 1280 ) == 500.0f );
+        CHECK( t, tracker_v_clamp_pxs( 640, 480 ) == 250.0f );
+        CHECK( t, tracker_v_clamp_pxs( 2560, 1920 ) == 1000.0f );
+        CHECK( t, tracker_v_clamp_pxs( 3840, 2160 ) > 1300.0f );
+        CHECK( t, tracker_v_clamp_pxs( 0, 0 ) == 500.0f );
+        CHECK( t, tracker_v_clamp_pxs( -1, 960 ) == 500.0f );
+        CHECK( t, tracker_v_clamp_pxs( 1280, 0 ) == 500.0f );
+        CHECK( t, tracker_v_clamp_pxs( 16, 16 ) == 100.0f );
+        CHECK( t, tracker_v_clamp_pxs( 100000, 100000 ) == 4000.0f );
+        CHECK( t, tracker_v_clamp_pxs( INT_MAX, INT_MAX ) == 4000.0f );
+    }
+
+    // vx after a 600x1000 person stands 3 frames and jumps 300 px in one frame
+    // (IoU 1/3: still a round-1 match; the unclamped velocity is above 500 px/s).
+    float jump_vx( int frame_w, int frame_h )
+    {
+        Tracker trk;
+        TrajList out;
+        int64_t ts = 0;
+        for ( int i = 0; i < 3; ++i, ts += kFrameUs )
+            trk.update( one( person( 1000, 800, 600, 1000 ) ), ts, out, frame_w, frame_h );
+        trk.update( one( person( 1300, 800, 600, 1000 ) ), ts, out, frame_w, frame_h );
+        return ( out.n == 1 && out.d[0].id == 1 ) ? out.d[0].vx : -1.0f;
+    }
+
+    void check_v_clamp_update( TestRun& t )
+    {
+        const float vx_small = jump_vx( 640, 480 );
+        const float vx_ref = jump_vx( 1280, 960 );
+        const float vx_big = jump_vx( 2560, 1920 );
+        CHECK( t, vx_small == 250.0f );
+        CHECK( t, vx_ref == 500.0f );
+        CHECK( t, vx_big > 500.0f && vx_big <= 1000.0f );
+        CHECK( t, vx_small < vx_big );
+        CHECK( t, jump_vx( 0, 0 ) == vx_ref );
+
+        // The clamp belongs to the call: dimensions are not remembered by the next one.
+        Tracker trk;
+        TrajList out;
+        int64_t ts = 0;
+        for ( int i = 0; i < 3; ++i, ts += kFrameUs )
+            trk.update( one( person( 1000, 800, 600, 1000 ) ), ts, out, 2560, 1920 );
+        trk.update( one( person( 1300, 800, 600, 1000 ) ), ts, out );
+        CHECK( t, out.n == 1 && out.d[0].vx == 500.0f );
+    }
 }  // namespace
 
 void test_tracker( TestRun& t )
@@ -472,4 +522,6 @@ void test_tracker( TestRun& t )
     check_trail_restart( t );
     check_ch10_dead_eviction( t );
     check_ch11_clipped_ramp( t );
+    check_v_clamp_scale( t );
+    check_v_clamp_update( t );
 }

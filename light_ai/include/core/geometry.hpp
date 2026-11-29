@@ -20,4 +20,4 @@ struct LbGeom
 
 // Single-owner letterbox geometry: one formula for the RGA crop,
 // the encoder crop and the postprocess scale. Integer truncation.
-LbGeom band_geom( int w_src, int h_src, int w_dst, int h_dst );
+LbGeom band_geom( int w_src, int h_src, int w_dst, int h_dst ) noexcept;

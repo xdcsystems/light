@@ -4,15 +4,29 @@
 #include "core/tracker.hpp"
 #include "core/box_math.hpp"
 
+float tracker_v_clamp_pxs( int frame_w, int frame_h ) noexcept
+{
+    constexpr float ref_diag_px = 1600.0f;  // hypot( 1280, 960 ), exact
+    constexpr float min_pxs = 100.0f;       // degenerate tiny frames
+    constexpr float max_pxs = 4000.0f;      // degenerate huge frames
+    const float ref_pxs = static_cast<float>( Tracker::kVClampPxs );
+    if ( frame_w <= 0 || frame_h <= 0 )
+        return ref_pxs;
+    const float diag = std::hypot( static_cast<float>( frame_w ), static_cast<float>( frame_h ) );
+    return std::clamp( ref_pxs * ( diag / ref_diag_px ), min_pxs, max_pxs );
+}
+
 void Tracker::reset() noexcept
 {
     tracks_ = {};
     next_id_ = 1;
+    vmax_ = static_cast<float>( kVClampPxs );
 }
 
-void Tracker::update( const DetList& dets, int64_t ts_us, TrajList& out ) noexcept
+void Tracker::update( const DetList& dets, int64_t ts_us, TrajList& out, int frame_w, int frame_h ) noexcept
 {
     out.clear();
+    vmax_ = tracker_v_clamp_pxs( frame_w, frame_h );
     predict_all( ts_us );
     evict_trails( ts_us );
 
@@ -147,9 +161,8 @@ void Tracker::measure( Track& t, float cx, float cy, float bw, float bh, bool tr
         update_height_prior( t, bh );
     const float cy_meas = anchor_clipped( t, cy, bh, trust_size );
     const float r = static_cast<float>( kRMeas );
-    const float vmax = static_cast<float>( kVClampPxs );
-    t.fx.update( cx, r, vmax );
-    t.fy.update( cy_meas, r, vmax );
+    t.fx.update( cx, r, vmax_ );
+    t.fy.update( cy_meas, r, vmax_ );
     if ( trust_size )
     {
         const float a = static_cast<float>( kSizeEma ) / 100.0f;
