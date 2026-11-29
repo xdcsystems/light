@@ -20,11 +20,11 @@ namespace
     }
 }  // namespace
 
-LbGeom initial_enc_band( int src_w, int src_h, int model_w, int model_h ) noexcept
+LbGeom initial_enc_band( int src_w, int src_h, int model_w, int model_h, bool rot_auto ) noexcept
 {
-    if ( src_w > 0 && src_h > 0 )
-        return band_geom( src_w, src_h, model_w, model_h );
-    return band_geom( model_w, model_h * 3 / 4, model_w, model_h );
+    if ( src_w <= 0 || src_h <= 0 || ( rot_auto && src_h > src_w ) )
+        return band_geom( model_w, model_h * 3 / 4, model_w, model_h );
+    return band_geom( src_w, src_h, model_w, model_h );
 }
 
 StreamLayout make_stream_layout( int model_w, int model_h, const LbGeom& band, int nsrc )

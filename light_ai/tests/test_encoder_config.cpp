@@ -42,9 +42,9 @@ namespace
     }
 
     // The single-view stream built from the initial band: its size and the kept band.
-    bool initial_is( int src_w, int src_h, const LbGeom& band, int w, int h )
+    bool initial_is( int src_w, int src_h, const LbGeom& band, int w, int h, bool rot_auto = false )
     {
-        const LbGeom g = initial_enc_band( src_w, src_h, 640, 640 );
+        const LbGeom g = initial_enc_band( src_w, src_h, 640, 640, rot_auto );
         const StreamLayout l = make_stream_layout( 640, 640, g, 1 );
         const bool bands = same( g, band.left, band.w, band.top, band.h ) && same( l.band, band.left, band.w, band.top, band.h );
         return bands && l.w == w && l.h == h;
@@ -61,6 +61,12 @@ namespace
         // 9:16, a portrait source or a 1280x720 one after --src-rot 90 / 270 (effective 720x1280):
         // the band is 360x640, the stream width is 16-aligned.
         CHECK( t, initial_is( 720, 1280, LbGeom { 140, 360, 0, 640 }, 368, 640 ) );
+        // AutoOrient may turn a portrait frame to landscape later: 4:3. With rot_auto off
+        // (an explicit --src-rot 0) the same source keeps its 9:16 band.
+        CHECK( t, initial_is( 720, 1280, kBand43, 640, 480, true ) );
+        CHECK( t, initial_is( 720, 1280, LbGeom { 140, 360, 0, 640 }, 368, 640, false ) );
+        // A landscape source keeps its own aspect with AutoOrient on.
+        CHECK( t, initial_is( 1280, 720, wide, 640, 360, true ) );
         // Offline at startup (any side <= 0): the 4:3 fallback.
         CHECK( t, initial_is( 0, 0, kBand43, 640, 480 ) );
         CHECK( t, initial_is( -1, 720, kBand43, 640, 480 ) );

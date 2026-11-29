@@ -100,17 +100,20 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
     sources_.attach_initial( model_w, model_h );
 
     // g.w / g.h: the scene size after --src-rot 90 / 270. An AutoOrient turn
-    // comes later and is letterboxed into this layout. Multi-view uses 4:3 cells,
-    // an offline source has no geometry yet: both take the 4:3 fallback.
+    // comes later and is letterboxed into this layout, so a portrait source with
+    // AutoOrient takes the 4:3 fallback. So do multi-view (4:3 cells) and an
+    // offline source (no geometry yet).
     int enc_src_w = 0;
     int enc_src_h = 0;
+    bool enc_rot_auto = false;
     if ( sources_.size() == 1 && sources_[0].live() )
     {
         const SourceGeom& g = sources_[0].geom();
         enc_src_w = g.w;
         enc_src_h = g.h;
+        enc_rot_auto = sources_[0].rot_auto();
     }
-    const LbGeom enc_lb = initial_enc_band( enc_src_w, enc_src_h, model_w, model_h );
+    const LbGeom enc_lb = initial_enc_band( enc_src_w, enc_src_h, model_w, model_h, enc_rot_auto );
     output_.init( cfg_.stream, tensors, model_w, model_h, enc_lb, sources_.size() );
 }
 
