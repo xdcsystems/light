@@ -1,18 +1,21 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Werror
-TARGET := light-ai-fanout
+BIN := light-ai-fanout
+OUT_DIR ?= .
+TARGET := $(OUT_DIR)/$(BIN)
 PREFIX ?= /usr/local/bin
 
 .PHONY: all clean install
 
 all: $(TARGET)
 
-$(TARGET): ts_fanout.cpp
+$(TARGET): ts_fanout.cpp ts_framing.hpp
+	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
 install: $(TARGET)
 	install -d $(PREFIX)
-	install -m 0755 $(TARGET) $(PREFIX)/$(TARGET)
+	install -m 0755 $(TARGET) $(PREFIX)/$(BIN)
 
 clean:
 	rm -f $(TARGET)

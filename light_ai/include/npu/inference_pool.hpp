@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,7 @@
 #include "core/non_copyable.hpp"
 #include "core/pod_list.hpp"
 #include "core/pod_ring.hpp"
+#include "core/status.hpp"  // ErrnoText
 #include "core/throw_on.hpp"
 #include "core/timings.hpp"  // Timings::clk, ms()
 #include "npu/dup_context_tag.hpp"
@@ -124,6 +126,11 @@ public:
             throw_on( engines_[static_cast<size_t>( w )].setup_io_shared( shared, false ), "rknn setup_io_shared" );
         set_core_masks( cfg.core );
         done_fd_ = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );  // best effort: -1 leaves the pipeline on its poll timeout
+        if ( done_fd_ < 0 )
+        {
+            const int err = errno;
+            log_.warn() << "pool: eventfd() failed (" << ErrnoText { err } << "); falling back to poll timeout\n";
+        }
         start_workers();  // last: nothing below may throw with workers running
         guard.release();
     }

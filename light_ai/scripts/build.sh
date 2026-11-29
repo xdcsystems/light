@@ -53,6 +53,10 @@ cmake -S "$PROJ_ROOT" -B "$BUILD_DIR" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE
       -DCMAKE_RULE_LAUNCH_COMPILE="$LAUNCH"
 cmake --build "$BUILD_DIR" -j"$JOBS"
 
+# The ts_fanout relay (modules/ts_fanout, its own Makefile): built into build/, the module directory stays clean.
+echo "==> modules/ts_fanout:"
+${LAUNCH:+"$LAUNCH"} make -C "$PROJ_ROOT/modules/ts_fanout" OUT_DIR="$BUILD_DIR/ts_fanout"
+
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
     echo "==> unit tests gate (SKIP_TESTS=1 to skip):"
     bash "$PROJ_ROOT/scripts/test.sh" || {

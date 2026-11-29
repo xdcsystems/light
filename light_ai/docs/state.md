@@ -2358,3 +2358,45 @@ Docs only, no GitHub Issue (the plan was approved by the user directly). Tier 1:
   PRs #142-#162 in the roadmap; the audit status update; one row moved into the pure-infer figure registry.
 - `bash scripts/rules_lint.sh`: PASS (`247` files, `0` findings, `6` allowlisted).
 - Not run: no C++, test, CMake or script change, so no rebuild, unit / TSan / tidy gate, Layer A or live run.
+
+## `ts_fanout` packet boundary and PR #161 polish (branch `fix/ts-fanout-and-pr161-polish`, 2026-11-29)
+
+No GitHub Issue (the plan was approved by the user directly). Tier 2.
+
+- `ts_fanout`: an upstream close could leave a client's TCP stream inside a 188-byte packet. Now the cut packet is
+  completed with `0xFF` stuffing (`tx_mod` counts the sent bytes). The sync / padding code moved to the SDK-free
+  `modules/ts_fanout/ts_framing.hpp`; `scripts/build.sh` builds the relay into `build/ts_fanout/`.
+- `SourceSupervisor`: a full pool waits on `done_fd()` and the wake fd (`BasicSourceSet::wait_extra_fd()`, up to 20 ms)
+  instead of a 1 ms sleep; the sleep stays as the fallback (no eventfd, `poll()` error, `POLLERR` / `POLLHUP` /
+  `POLLNVAL`). `NetEncoder::compose_and_encode()` takes `EncodeLatKind` (no `bool` -> `double` slip).
+  `InferencePool` warns with `ErrnoText` when `eventfd()` fails.
+- Gate scope: `rules_lint.sh` now scans the headers under `modules/` (self-test fixture in `tidy_probe/lint/modules/`).
+  Both tidy passes already reported findings in `ts_framing.hpp` through the test's `../modules/...` include path
+  (checked with planted violations), so their header filters are unchanged. `tidy_run.sh` is unchanged.
+
+Rule 9 (references of the approved plan, not fetched again in this session):
+[`poll(2)`](https://man7.org/linux/man-pages/man2/poll.2.html),
+[`eventfd(2)`](https://man7.org/linux/man-pages/man2/eventfd.2.html),
+[ITU-T H.222.0](https://www.itu.int/rec/T-REC-H.222.0) / ISO/IEC 13818-1 (188-byte packet, sync `0x47`, stuffing `0xFF`).
+
+- Anti-patterns avoided: `std::strerror(errno)` in the threaded code (`ErrnoText`, `errno` saved right after the call);
+  `sleep_for(1 ms)` polling of a full pool, and a busy-spin on a broken `extra_fd`; an implicit `bool` -> `double`
+  next to defaulted parameters; ending a client's session off the 188-byte boundary.
+- Ablation: no priority, affinity or timer change. The relay still forwards raw chunks; the padding runs only on an
+  upstream close with `tx_mod != 0`. No latency or CPU figure was measured in this change.
+
+Checks on the board:
+
+- Full gate (`BUILD_ON_A76=1`) `rc=0`, `0` compiler warnings: `73` unit suites / `10,624` checks, `11` TSan suites /
+  `6,213` checks, both tidy passes `0` findings; `rules_lint.sh`: `249` files, `0` findings, `6` allowlisted.
+  `build/ts_fanout/light-ai-fanout` rebuilt from clean by the `build.sh` step (`-Werror`, `0` warnings).
+- Standalone `bash scripts/test.sh`: `rc=0`, the same totals.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- Fuzzer (fixed seed, `50,000` steps): `2370` sessions on the client's stream, `2563` closes that owed stuffing, `989`
+  with a blocked pad, `93` repeated closes with a pad still queued. With the padding disabled the suite fails.
+- Loopback smoke of the daemon binary (private ports, `5` upstream sessions, `4` cut inside a packet): `0` cells without
+  `0x47`, `407` of `407` stuffing bytes; the `master` build: `157` such cells.
+- Not run: a live run with cameras; reinstall or restart of `light-ai-fanout.service` (the installed
+  `/usr/local/bin/light-ai-fanout` is the old build); a player on the padded stream; a forced `eventfd()` failure and a
+  full-pool wait inside the running pipeline (no unit test reaches either).
+

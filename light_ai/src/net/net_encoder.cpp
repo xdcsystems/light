@@ -92,15 +92,15 @@ int NetEncoder::acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noex
 
 template <typename Compose>
 void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
-                                     Compose&& compose, double prior_cmp_ms, bool is_dirty ) noexcept
+                                     Compose&& compose, EncodeLatKind lat_kind, double prior_cmp_ms ) noexcept
 {
     canvas_dirty_ = false;
     dirty_dq_us_ = -1;
-    // [perf] lat, or dlat for flush_dirty() (is_dirty): dequeue -> encode entry (now_us, read on entry of the
+    // [perf] lat, or dlat for flush_dirty() (EncodeLatKind::Dirty): dequeue -> encode entry (now_us, read on entry of the
     // publisher). Counted before the compose: also when the compose or the encode then fails (the session ends)
     // or the session is gone (frame dropped).
     if ( dq_us >= 0 && now_us >= dq_us )
-        ( is_dirty ? perf_.dirty_lat : perf_.lat ).add( static_cast<double>( now_us - dq_us ) / 1000.0 );
+        ( lat_kind == EncodeLatKind::Dirty ? perf_.dirty_lat : perf_.lat ).add( static_cast<double>( now_us - dq_us ) / 1000.0 );
     ts_us_ = ( ts_flag >= 0 ) ? now_us : -1;
     if ( !timed_compose( [&] { return compose( slot, ring_.buf( slot ) ); }, prior_cmp_ms ).ok() )
     {
@@ -183,7 +183,7 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     {
         compose_and_encode(
             enc_slot, epoch, now_us, ts_us, dq_us,
-            [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, tile_ms );
+            [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, EncodeLatKind::Direct, tile_ms );
         return;
     }
     record_compose_ms( tile_ms );
@@ -221,7 +221,7 @@ void NetEncoder::flush_dirty() noexcept
     ++perf_.enc_admit;
     compose_and_encode(
         enc_slot, epoch, now_us, dirty_ts_us_, dirty_dq_us_,
-        [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, 0.0, true );
+        [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, EncodeLatKind::Dirty );
 }
 
 // NO SIGNAL publish (idle): mirrors publish() -- encode under the gate,
@@ -278,9 +278,9 @@ void NetEncoder::publish_idle( int64_t ts_us, const bool* absent, int nabs ) noe
             queue_.fail( epoch );
         return;
     }
-    compose_and_encode( enc_slot, epoch, now_us, ts_us, -1, [&]( int slot, MppBuffer out ) {
-        return composer_.compose_idle( absent, nabs, slot, out );
-    } );
+    compose_and_encode(
+        enc_slot, epoch, now_us, ts_us, -1,
+        [&]( int slot, MppBuffer out ) { return composer_.compose_idle( absent, nabs, slot, out ); }, EncodeLatKind::Direct );
 }
 
 void NetEncoder::run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept
