@@ -13,9 +13,9 @@
 #include <cstddef>
 
 // Same include form as mpp_decoder.hpp: <rockchip/rk_mpi.h> resolves to
-// the self-built /usr/local/include/rockchip headers. The quoted form
-// "rk_mpi.h" hits the distro /usr/include/rockchip instead, and the two
-// header sets redefine the same MppFrame enums (build failure).
+// the self-built /usr/local/include/rockchip headers. A bare "rk_mpi.h"
+// does not resolve (no rockchip/ directory is on the include path); the
+// distro /usr/include/rockchip headers must never be put on it.
 #include <rockchip/rk_mpi.h>
 
 #include "core/non_copyable.hpp"

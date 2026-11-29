@@ -24,7 +24,7 @@ sudo make install   # installs /usr/local/bin/light-ai-fanout
 
 ## Checks
 
-- [`ts_framing.hpp`](ts_framing.hpp) is covered by [`tests/test_ts_fanout.cpp`](../../tests/test_ts_fanout.cpp) (unit tests and a deterministic `50,000`-step fuzzer, `bash scripts/test.sh`). It passes both `clang-tidy` passes through that test (the test includes it as `../modules/...`, which the header filters match) and `scripts/rules_lint.sh`, which scans the headers under `modules/`.
+- [`ts_framing.hpp`](ts_framing.hpp) is covered by [`tests/test_ts_fanout.cpp`](../../tests/test_ts_fanout.cpp) (unit tests and a deterministic `50,000`-step fuzzer, `bash scripts/test.sh`). It passes both `clang-tidy` passes through that test (the test includes it; the header filters of `.clang-tidy`, `tests/.clang-tidy` and `scripts/tidy_rules.yaml` list `modules/`) and `scripts/rules_lint.sh`, which scans the headers under `modules/`.
 - `ts_fanout.cpp` itself is outside `scripts/tidy_run.sh` and `rules_lint.sh`: it is only compiled, with `-Wall -Wextra -Werror`.
 
 ## CLI Options

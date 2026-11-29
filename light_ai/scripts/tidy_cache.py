@@ -22,10 +22,16 @@ The key covers every input of the run:
     the file list, so it changes the key as well.
 
 With TIDY_PP_CACHE_DIR set (tidy_run.sh: emptied at the start of every run, under its run lock) the digest
-of a TU is computed once and reused by the second pass. It is stored with the stat stamps of the files it
-read; a changed stamp (such a file edited between the passes) computes it again, so the stale digest does not
-key the result of the new content. The stamps cover only the files read: a file created or removed between the
-passes that changes how an include resolves is not seen (do not move headers while the gate runs).
+of a TU is computed once and reused by the second pass. It is stored with two sets of stat stamps, and a changed
+one computes it again, so the stale digest does not key the result of the new content:
+  - "stamps": the files read (the source and the headers): such a file edited between the passes;
+  - "dir_stamps": the include search directories -- those of -I / -isystem / -iquote, the source's own and those
+    of the project files read: a header created or removed there between the passes can change how an include
+    resolves. A search directory that does not exist is stored as null and matches only while it stays absent.
+The limit is POSIX: a directory's mtime / ctime is not recursive. A file added to an already existing
+subdirectory of a search directory, one that is not listed itself, leaves the listed directory unchanged and is
+not seen. The compiler's built-in system directories are not listed either (do not move headers while the gate
+runs).
 """
 import hashlib
 import json
@@ -38,6 +44,8 @@ import sys
 MARKER = re.compile(rb'^# \d+ "((?:[^"\\]|\\.)*)"')
 DROP_WITH_ARG = {"-o", "-MF", "-MT", "-MQ"}
 DROP = {"-c", "-MD", "-MMD"}
+SEARCH_FLAGS = ("-I", "-isystem", "-iquote")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
 def tool_version(argv0, saved_env):
@@ -60,8 +68,12 @@ def db_entry(db_dir, source):
     return None
 
 
+def entry_args(entry):
+    return entry["arguments"] if "arguments" in entry else shlex.split(entry["command"])
+
+
 def preprocess_argv(entry, clangxx):
-    args = entry["arguments"] if "arguments" in entry else shlex.split(entry["command"])
+    args = entry_args(entry)
     out, skip = [clangxx], False
     for a in args[1:]:
         if skip:
@@ -83,8 +95,35 @@ def file_stamp(path):
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
+def dir_stamp(path):
+    """file_stamp of an include search directory; None while it does not exist."""
+    try:
+        return file_stamp(path)
+    except FileNotFoundError:
+        return None
+
+
+def search_dirs(entry):
+    """The -I / -isystem / -iquote directories of the command (joined and split forms) and the source's own."""
+    dirs, split_flag = [], False
+    for a in entry_args(entry)[1:]:
+        if split_flag:
+            dirs.append(a)
+            split_flag = False
+        elif a in SEARCH_FLAGS:
+            split_flag = True
+        else:
+            dirs.extend(a[len(flag):] for flag in SEARCH_FLAGS if a.startswith(flag))
+    out = [os.path.normpath(os.path.join(entry["directory"], d)) for d in dirs]
+    out.append(os.path.dirname(os.path.realpath(os.path.join(entry["directory"], entry["file"]))))
+    return out
+
+
 def compute_pp_digest(entry, clangxx):
-    """(digest, {path: stamp}) of the TU's preprocessed form and included files; None if the preprocessor fails."""
+    """(digest, {file: stamp}, {dir: stamp}) of the TU's preprocessed form and included files; None if the
+    preprocessor fails."""
+    # before the preprocessor: a header created while it resolves the includes changes the stamp
+    dir_stamps = {d: dir_stamp(d) for d in search_dirs(entry)}
     pp = subprocess.run(preprocess_argv(entry, clangxx), cwd=entry["directory"], capture_output=True, check=False)
     if pp.returncode != 0 or not pp.stdout:
         return None
@@ -99,31 +138,37 @@ def compute_pp_digest(entry, clangxx):
     for name in sorted(files):
         path = os.path.join(entry["directory"], name)
         stamps[path] = file_stamp(path)  # before the read: an edit during it changes the stamp
+        parent = os.path.dirname(path)
+        if parent not in dir_stamps and os.path.realpath(path).startswith(PROJECT_ROOT + os.sep):
+            dir_stamps[parent] = dir_stamp(parent)
         with open(path, "rb") as f:
             add_part(h, name.encode(), f.read())
-    return h.hexdigest(), stamps
+    return h.hexdigest(), stamps, dir_stamps
 
 
 def memo_lookup(memo):
-    """The stored digest, or None: no memo, an unreadable one, or one of its files changed."""
+    """The stored digest, or None: no memo, an unreadable one, or one of its files or directories changed."""
     try:
         with open(memo, encoding="utf-8") as f:
             saved = json.load(f)
         if not isinstance(saved, dict) or not isinstance(saved["stamps"], dict) or not isinstance(saved["digest"], str):
             return None
-        if all(file_stamp(path) == stamp for path, stamp in saved["stamps"].items()):
+        if not isinstance(saved.get("dir_stamps"), dict):
+            return None
+        files_same = all(file_stamp(path) == stamp for path, stamp in saved["stamps"].items())
+        if files_same and all(dir_stamp(path) == stamp for path, stamp in saved["dir_stamps"].items()):
             return saved["digest"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return None
 
 
-def memo_store(memo, digest, stamps):
+def memo_store(memo, digest, stamps, dir_stamps):
     """Atomic; a failed write only costs the next pass the preprocessing."""
     tmp = "%s.%d" % (memo, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"digest": digest, "stamps": stamps}, f)
+            json.dump({"digest": digest, "stamps": stamps, "dir_stamps": dir_stamps}, f)
         os.replace(tmp, memo)
     except OSError:
         pass
