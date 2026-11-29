@@ -8,6 +8,7 @@
 #include "app/pipeline.hpp"
 #include "core/frame_view.hpp"
 #include "core/geometry.hpp"
+#include "core/perf_clock.hpp"
 #include "core/status.hpp"
 #include "core/timings.hpp"
 #include "npu/yolo_postprocess.hpp"
@@ -238,8 +239,9 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
     const int64_t ts_us = f.cap_us >= 0
                               ? std::max<int64_t>( 0, f.cap_us - t0_cap_us_ )
                               : std::chrono::duration_cast<std::chrono::microseconds>( t1 - t0_ ).count();
+    const int64_t dq_us = steady_us( t1 );
     pre_.frame_dispatch( pool_, slot, f.src, sources_[f.src], analytics_.next_frame_index( f.src ), fd_src, ts_us,
-                         ms( t0, t1 ), ms( t1, t2 ) );
+                         ms( t0, t1 ), ms( t1, t2 ), dq_us );
     if ( pool_.size() == 1 )
         ok += publish_oldest();
     step_done_perf( t0 );
@@ -258,7 +260,7 @@ Status Pipeline::run()
     pin_current_thread_rt( "pipeline main", 4, 80, log_ );
 
     t0_ = clk::now();
-    t0_cap_us_ = std::chrono::duration_cast<std::chrono::microseconds>( t0_.time_since_epoch() ).count();
+    t0_cap_us_ = steady_us( t0_ );
     perf_.start( t0_ );
     perf_.enable_rt( 60.0 );
     {
@@ -308,9 +310,14 @@ int Pipeline::publish_oldest() noexcept
         view.src_w = res_.job.src_w;
         view.src_h = res_.job.src_h;
         view.ts_us = res_.job.ts_us;
+        view.dq_us = res_.job.dq_us;
 
         analytics_.process( res_, view, pre_.rga() );
         const bool defer_enc = sources_.size() > 1 && pool_.front_done();
+        // [perf] pub: dequeue -> the hand-off to the output stage.
+        const int64_t pub_now_us = steady_us( clk::now() );
+        if ( res_.job.dq_us >= 0 && pub_now_us >= res_.job.dq_us )
+            perf_.publish_latency( res_.job.src_idx, static_cast<double>( pub_now_us - res_.job.dq_us ) / 1000.0 );
         enc_ms = output_.publish_frame( res_.job.frame, view, analytics_.dets(), analytics_.trajs(),
                                         analytics_.tracker( res_.job.src_idx ), sources_.size(), defer_enc );
     }

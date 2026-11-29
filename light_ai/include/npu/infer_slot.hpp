@@ -40,10 +40,11 @@ struct InferJob
     int src_w = 0;       // source geometry snapshot: the worker scales boxes with it
     int src_h = 0;
     int frame = -1;      // per-source frame index (logs, box CSV)
-    int64_t ts_us = -1;  // dequeue time, us from run() start
+    int64_t ts_us = -1;  // frame time, us from run() start: the source's capture stamp, else the dequeue time
     bool rga_ok = false; // false: the tensor holds no valid frame, the NPU is skipped
     LbGeom lb {};        // letterbox band of this frame in the tensor
     FrameTrace tr {};    // cam/dec/rga filled at dispatch
+    int64_t dq_us = -1;  // dequeue time, us of steady_clock since its epoch ([perf] latency); -1 = none
 };
 
 // What a worker produces for one job.

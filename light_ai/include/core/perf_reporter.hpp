@@ -1,8 +1,12 @@
 // PerfReporter: the source-side [perf] window of the pipeline and the owner
 // of its 5-second lines (--net active only; #110, plus [perf] rt when enable_rt() is active):
-//   [perf] src step_max=.. | s0 f=.. dq_max=.. eagain=.. dec_max=.. or_cnt=.. or_max=.. skip=.. | s1 ...
+//   [perf] src step_max=.. | s0 f=.. dq_max=.. eagain=.. dec_max=.. or_cnt=.. or_max=.. skip=.. pub_avg=.. pub_max=..
+//          | s1 ...
 //   [perf] enc admit=.. skip=.. idle_a=.. idle_s=.. dt_max=.. dt_hist=[..] h264_max=.. cmp_max=.. eagain=.. clamp=..
-//          qflush=.. | ovl gpu_max=.. sync_max=.. ftmo=..   (no encoder: "[perf] ovl ...")
+//          qflush=.. lat_avg=.. lat_max=.. | ovl gpu_max=.. sync_max=.. ftmo=..   (no encoder: "[perf] ovl ...")
+// pub: dequeue -> publish (the hand-off to the output stage). lat: dequeue -> encode entry of the frames that reach
+// it, counted there also if the compose or the encode then fails (a flush_dirty() encode: of the last tile it
+// deferred; idle NO SIGNAL encodes are not counted).
 // The line format is fixed: the board and the #105 latency work read these
 // lines, and test_perf_reporter pins them byte for byte.
 //
@@ -61,6 +65,8 @@ public:
     void frame( int src, PerfClock::time_point tp ) noexcept;
     // The decode time of a frame of src.
     void decode( int src, double ms ) noexcept;
+    // The dequeue -> publish latency of a frame of src.
+    void publish_latency( int src, double ms ) noexcept;
     // One auto-orient probe batch of src.
     void orient( int src, double ms ) noexcept;
     void record_reid( const ReidPerfWindow& rw ) noexcept;

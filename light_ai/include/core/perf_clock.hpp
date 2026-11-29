@@ -1,5 +1,6 @@
 // Small timing helpers for the [perf] telemetry and the per-stage timings (#110):
 //   ms_between / ms_since -- elapsed milliseconds between steady-clock stamps;
+//   steady_us    -- a steady-clock stamp as integer microseconds;
 //   MaxMs        -- the largest sample of a window, read and cleared by take();
 //   CounterDelta -- a monotonic counter as per-window deltas;
 //   Lap          -- the time since the previous event, none before the first one.
@@ -22,6 +23,12 @@ inline double ms_between( PerfClock::time_point a, PerfClock::time_point b ) noe
 inline double ms_since( PerfClock::time_point t0 ) noexcept
 {
     return ms_between( t0, PerfClock::now() );
+}
+
+// tp as microseconds since the steady clock's epoch (truncated toward zero).
+inline int64_t steady_us( PerfClock::time_point tp ) noexcept
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>( tp.time_since_epoch() ).count();
 }
 
 // The window maximum: note() keeps the larger sample (a NaN never replaces

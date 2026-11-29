@@ -24,6 +24,13 @@ void PerfReporter::decode( int src, double ms ) noexcept
     sp.dec_ms_max = std::max( sp.dec_ms_max, ms );
 }
 
+void PerfReporter::publish_latency( int src, double ms ) noexcept
+{
+    if ( !tracked( src ) )
+        return;
+    src_[static_cast<size_t>( src )].pub.add( ms );
+}
+
 void PerfReporter::orient( int src, double ms ) noexcept
 {
     if ( !tracked( src ) )
@@ -58,7 +65,8 @@ void PerfReporter::log_src_line( int n ) noexcept
         line << " | s" << s << " f=" << sp.frames << " dq_max=" << Fixed { sp.max_dq_gap_ms, 1 }
              << " eagain=" << sp.eagain_cnt << " dec_max=" << Fixed { sp.dec_ms_max, 1 }
              << " or_cnt=" << sp.orient_probe_cnt << " or_max=" << Fixed { sp.orient_probe_ms_max, 1 }
-             << " skip=" << sp.skip_parts_cnt;
+             << " skip=" << sp.skip_parts_cnt
+             << " pub_avg=" << Fixed { sp.pub.avg(), 1 } << " pub_max=" << Fixed { sp.pub.max, 1 };
         sp.reset();
     }
     line << '\n';
@@ -79,7 +87,8 @@ void PerfReporter::log_enc_line( const EncPerfWindow* ep, const OverlayPerfWindo
              << " h264_max=" << Fixed { ep->h264_ms_max, 1 }
              << " cmp_max=" << Fixed { ep->compose_ms_max, 1 }
              << " eagain=" << ep->eagain_cnt << " clamp=" << ep->pts_clamp_cnt
-             << " qflush=" << ep->q_flush_cnt << " | ";
+             << " qflush=" << ep->q_flush_cnt
+             << " lat_avg=" << Fixed { ep->lat.avg(), 1 } << " lat_max=" << Fixed { ep->lat.max, 1 } << " | ";
     }
     line << "ovl gpu_max=" << Fixed { op.gpu_draw_ms_max, 1 }
          << " sync_max=" << Fixed { op.sync_cpu_ms_max, 1 }
