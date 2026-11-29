@@ -222,6 +222,9 @@ only `NOLINT` / `NOLINTNEXTLINE`, never a `NOLINTBEGIN` / `NOLINTEND` range.
 - Control flow (gate): no `if` / `else if` ladders (`if constexpr` too; `switch`, tables, early returns,
   independent `if`s), no loop with an empty body, no `for (;;)` / `while (true)`: every loop states its exit condition.
 - Comments match the code and docs (review); max line length `140` (`.clang-format`; gate).
+- Code reuse first (review): reuse or adapt existing types, helpers, and functions (never via inheritance);
+  introduce a new entity or function only when existing abstractions cannot cleanly cover the need within layer
+  boundaries (`core/` stays SDK-free) — does not block file-local helpers needed for complexity (`<= 20`) limits.
 
 ## Completed refactoring stages (0–7, `fix/audit-p0` @ `3ccd8ae`, merged in PR #73)
 Full milestone history and A/B records live in [docs/roadmap.md](docs/roadmap.md) and [docs/state.md](docs/state.md).
