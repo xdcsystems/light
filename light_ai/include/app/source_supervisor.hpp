@@ -63,7 +63,7 @@ public:
             }
             if ( pool.size() > 1 && pool.full() )
             {
-                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+                wait_pool_slot( pool, drain_done, idle_tick );
                 continue;
             }
             const FrameStatus st = blocking ? srcs_.next_blocking( f ) : srcs_.next( 0, f );
@@ -103,6 +103,18 @@ public:
         reset_source( f.src );
         log_.info() << "source s" << f.src << ": detached - the prober will re-attach\n";
         return {};
+    }
+
+private:
+    // A full pool takes no frame: waits up to 20 ms for a finished slot (or the wake fd).
+    template <class Pool, class DrainFn, class IdleFn>
+    void wait_pool_slot( const Pool& pool, DrainFn& drain_done, IdleFn& idle_tick ) noexcept
+    {
+        pool.clear_done_fd();  // before drain_done(): a slot finished after this keeps done_fd() readable
+        drain_done();
+        idle_tick();
+        if ( pool.full() && !srcs_.wait_extra_fd( 20, pool.done_fd() ) )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
     }
 
 private:

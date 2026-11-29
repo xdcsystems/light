@@ -77,3 +77,4 @@ void test_reid_worker_tsan( TestRun& t );
 void test_pi_mutex( TestRun& t );
 void test_sd_watchdog( TestRun& t );
 void test_non_copyable( TestRun& t );
+void test_ts_fanout( TestRun& t );

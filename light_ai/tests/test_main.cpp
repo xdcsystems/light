@@ -83,6 +83,7 @@ int main( int argc, char** argv )
         { "reid_worker_tsan", &test_reid_worker_tsan },
         { "pi_mutex", &test_pi_mutex },
         { "sd_watchdog", &test_sd_watchdog },
+        { "ts_fanout", &test_ts_fanout },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }
