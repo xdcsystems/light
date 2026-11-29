@@ -130,12 +130,14 @@ namespace
                       " pub_avg=0.0 pub_max=0.0"
                       " | s1 f=1 dq_max=0.0 eagain=0 dec_max=7.0 or_cnt=2 or_max=120.6 skip=0 pub_avg=0.0 pub_max=0.0\n"
                       "[perf] enc admit=120 skip=3 idle_a=2 idle_s=1 dt_max=300.0 dt_hist=[2,1,1,1,1,1] h264_max=6.8"
-                      " cmp_max=2.3 eagain=4 clamp=1 qflush=2 lat_avg=0.0 lat_max=0.0 | ovl gpu_max=1.2 sync_max=0.5 ftmo=1\n"
+                      " cmp_max=2.3 eagain=4 clamp=1 qflush=2 lat_avg=0.0 lat_max=0.0 dlat_avg=0.0 dlat_max=0.0"
+                      " | ovl gpu_max=1.2 sync_max=0.5 ftmo=1\n"
                       "[perf] src step_max=0.0 | s0 f=1 dq_max=4966.7 eagain=0 dec_max=0.0 or_cnt=0 or_max=0.0 skip=4"
                       " pub_avg=0.0 pub_max=0.0"
                       " | s1 f=0 dq_max=0.0 eagain=6 dec_max=0.0 or_cnt=0 or_max=0.0 skip=2 pub_avg=0.0 pub_max=0.0\n"
                       "[perf] enc admit=0 skip=0 idle_a=0 idle_s=0 dt_max=0.0 dt_hist=[0,0,0,0,0,0] h264_max=0.0"
-                      " cmp_max=0.0 eagain=0 clamp=0 qflush=0 lat_avg=0.0 lat_max=0.0 | ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n" );
+                      " cmp_max=0.0 eagain=0 clamp=0 qflush=0 lat_avg=0.0 lat_max=0.0 dlat_avg=0.0 dlat_max=0.0"
+                      " | ovl gpu_max=0.0 sync_max=0.0 ftmo=0\n" );
         CHECK_EQ( t, sink.takes, 2 );
         CHECK( t, err.str().empty() );
 
@@ -298,8 +300,10 @@ namespace
         EncPerfWindow a;
         a.lat.add( 40.0 );
         a.lat.add( 50.0 );
+        a.dirty_lat.add( 5.0 );
         EncPerfWindow b;
         b.lat.add( 90.0 );
+        b.dirty_lat.add( 25.0 );
         EncPerfWindow sum;
         sum.merge( a );
         sum.merge( b );
@@ -308,6 +312,10 @@ namespace
         CHECK_EQ( t, sum.lat.sum, 180.0 );
         CHECK_EQ( t, sum.lat.max, 90.0 );
         CHECK_EQ( t, sum.lat.avg(), 60.0 );
+        CHECK_EQ( t, sum.dirty_lat.cnt, 2U );  // counted apart from lat
+        CHECK_EQ( t, sum.dirty_lat.sum, 30.0 );
+        CHECK_EQ( t, sum.dirty_lat.max, 25.0 );
+        CHECK_EQ( t, sum.dirty_lat.avg(), 15.0 );
 
         std::ostringstream out;
         std::ostringstream err;
@@ -319,14 +327,15 @@ namespace
         sink.enc = sum;
         perf.start( at_us( 0 ) );
         perf.tick( at_us( 5000000 ), srcs, sink );
-        CHECK( t, out.str().find( " qflush=0 lat_avg=60.0 lat_max=90.0 | ovl " ) != std::string::npos );
+        CHECK( t, out.str().find( " qflush=0 lat_avg=60.0 lat_max=90.0 dlat_avg=15.0 dlat_max=25.0 | ovl " ) != std::string::npos );
 
         out.str( "" );
         perf.tick( at_us( 10000000 ), srcs, sink );  // the sink handed its window out
-        CHECK( t, out.str().find( " qflush=0 lat_avg=0.0 lat_max=0.0 | ovl " ) != std::string::npos );
+        CHECK( t, out.str().find( " qflush=0 lat_avg=0.0 lat_max=0.0 dlat_avg=0.0 dlat_max=0.0 | ovl " ) != std::string::npos );
         sum.reset();
         CHECK_EQ( t, sum.lat.cnt, 0U );
         CHECK_EQ( t, sum.lat.avg(), 0.0 );
+        CHECK_EQ( t, sum.dirty_lat.cnt, 0U );
     }
 }  // namespace
 

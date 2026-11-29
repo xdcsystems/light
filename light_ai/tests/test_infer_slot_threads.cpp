@@ -1,3 +1,5 @@
+#include <poll.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -247,10 +249,58 @@ namespace
         CHECK( t, collected > 0 );
         CHECK( t, npu.runs.load( std::memory_order_relaxed ) > 3 );
     }
+
+    // The pipeline thread's order against 3 running workers: clear_done_fd(), collect what is ready, then poll().
+    // A lost wakeup shows as a poll() that times out with work pending.
+    void test_pool_done_fd_threads( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        InferConfig cfg {};
+        cfg.pool = 3;
+        PoolOptions opts {};
+        opts.pin_workers = false;
+
+        FakeNpu npu;
+        Pool pool( cfg, FakeDecode {}, log, opts, engine_arg( npu ) );
+        CHECK( t, pool.done_fd() >= 0 );
+
+        constexpr int jobs = 600;
+        int submitted = 0;
+        int collected = 0;
+        int lost_wakeups = 0;
+        bool all_ok = true;
+        InferResult res {};
+        while ( collected < jobs && lost_wakeups == 0 && all_ok )
+        {
+            const int k = submitted < jobs ? pool.try_acquire() : -1;
+            if ( k >= 0 )
+            {
+                all_ok = pool.submit( k, make_job( submitted, submitted % 2 ) );
+                ++submitted;
+            }
+            pool.clear_done_fd();
+            while ( pool.front_done() )
+            {
+                all_ok = pool.collect( res ) && res.npu_ok && all_ok;
+                ++collected;
+            }
+            const bool must_wait = pool.full() || ( submitted == jobs && !pool.empty() );
+            if ( !must_wait )
+                continue;
+            pollfd pfd { pool.done_fd(), POLLIN, 0 };
+            lost_wakeups += static_cast<int>( ::poll( &pfd, 1, 1000 ) != 1 );
+        }
+        CHECK( t, all_ok );
+        CHECK_EQ( t, collected, jobs );
+        CHECK_EQ( t, lost_wakeups, 0 );
+    }
 }  // namespace
 
 void test_infer_slot_threads( TestRun& t )
 {
+    test_pool_done_fd_threads( t );
     InferSlot slot;
     constexpr int rounds = 1000;
 

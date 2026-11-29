@@ -71,9 +71,10 @@ public:
                 return st;
             if ( blocking )
                 continue;
+            pool.clear_done_fd();  // before drain_done(): a slot finished after this keeps done_fd() readable
             drain_done();
             idle_tick();
-            if ( !srcs_.wait_any( 20 ) )
+            if ( !srcs_.wait_any( 20, pool.done_fd() ) )
                 std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
         }
         return FrameStatus::Stopped;
