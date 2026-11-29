@@ -2400,3 +2400,55 @@ Checks on the board:
   `/usr/local/bin/light-ai-fanout` is the old build); a player on the padded stream; a forced `eventfd()` failure and a
   full-pool wait inside the running pipeline (no unit test reaches either).
 
+
+## Build hygiene: `pkg-config`, build type, tidy memo and header filters (branch `fix/build-cmake-and-tidy-cache`, 2026-11-29)
+
+No GitHub Issue (the plan was approved by the user directly). Tier 2 by the `>5 files` escalation of `CLAUDE.md`; the
+`50k`-`100k` step fuzzer is waived explicitly: no C++ logic, concurrency, RT or network code changes (the one C++ edit
+is a comment).
+
+- `CMakeLists.txt`: the hardcoded `-I/usr/include/rockchip` is gone; `MPP` / `RGA` include and library directories
+  come from pkg-config; `/usr/local/lib/pkgconfig` is prepended to `PKG_CONFIG_PATH`, which is unset for the `AV`
+  check only (it would beat `-DFFMPEG_PKGCONF_DIR`); the forced `-O3` is gone, so `CMAKE_BUILD_TYPE` sets the level.
+- `scripts/tidy_cache.py`: the per-run memo also stores `dir_stamps` of the include search directories (a missing one
+  as `null`); a memo without the key misses. Limits: see the module docstring.
+- Header filters of `.clang-tidy`, `tests/.clang-tidy` and `scripts/tidy_rules.yaml` list `modules/`.
+  `modules/ts_fanout/Makefile` keeps `-std=c++17 -Wall -Wextra -Werror` under a command-line `CXXFLAGS` (`override`).
+- `.claude/settings.json`: allow rules for `BUILD_ON_A76=1 ./scripts/build.sh` (with and without arguments),
+  `bash tools/ref_replay.sh misc/* build/*` and `bash scripts/rules_lint.sh`. The `*` of such a rule is a text match,
+  not a path check: it narrows the replay command but does not confine its output path to `build/`.
+- Comments and docs that named `-I/usr/include/rockchip` are updated: a bare `<rk_mpi.h>` no longer compiles (checked
+  with `g++ -E`).
+
+Rule 9 (no new driver call; references not fetched in this session, the behaviour was checked on the board):
+[`pkg-config(1)`](https://linux.die.net/man/1/pkg-config),
+[GNU make `override`](https://www.gnu.org/software/make/manual/html_node/Override-Directive.html),
+[`inode(7)`](https://man7.org/linux/man-pages/man7/inode.7.html) (directory timestamps).
+
+- Anti-patterns avoided: a hardcoded SDK include path that adds the distro headers; a forced `-O` level that overrides
+  the build type; `PKG_CONFIG_PATH` silently beating a `PKG_CONFIG_LIBDIR` override; treating a directory timestamp
+  as recursive.
+- Ablation: no priority, affinity or timer change.
+
+Checks on the board:
+
+- Direct `cmake` without `PKG_CONFIG_PATH` in a fresh directory: `MPP` `1.3.10` and `RGA` `1.10.6`, include and
+  library directories under `/usr/local`; no distro `rockchip` or `rga` directory in `compile_commands.json` (CMake
+  emits no `-I` for the implicit `/usr/local/include`).
+- `FFMPEG_PKGCONF_DIR` override with `PKG_CONFIG_PATH` set: a marked `libavutil.pc` copy (`99.99.99`) was picked up.
+  Plain `pkg-config` with that copy in `PKG_CONFIG_LIBDIR` returns the installed version while `PKG_CONFIG_PATH` names
+  `/usr/local/lib/pkgconfig`, and `99.99.99` without it: the reason for the `unset`.
+- `compile_commands.json`: `Release` has `-O3 -DNDEBUG` on `63` of `63` TUs; against the `master` build each TU lost
+  only `-I/usr/include/rockchip` and the second `-O3`. `RelWithDebInfo`: `-O2 -g -DNDEBUG`, no `-O3`, `63` of `63`.
+- `ldd` of `build/light_ai` equals the `master` build's, and the two `Release` binaries are byte-identical.
+- `make -C modules/ts_fanout CXXFLAGS="-O1"`: the compiler line has `-O1 -std=c++17 -Wall -Wextra -Werror`.
+- `tidy_cache.py` throwaway test (not in the tree), `25` checks, `0` failures: hit with unchanged directories, miss
+  after a create or remove, a missing `-I` directory (no crash, miss once it appears), joined and split flag forms, an
+  old memo, a shadowing header changing the digest. After the gate all `133` memos still hit.
+- Full gate (`BUILD_ON_A76=1`) `rc=0`, `0` compiler warnings, `light_ai` and a from-scratch
+  `build/ts_fanout/light-ai-fanout` built: `73` unit suites / `10,624` checks, `11` TSan suites / `6,213` checks, both
+  tidy passes `0` findings on a cold result cache (`0` hits of `266`); `rules_lint.sh`: `249` files, `0` findings,
+  `6` allowlisted.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- Not run: a live run with cameras; any restart or reinstall of `light-ai-fanout.service`; a `Debug` configure; the new
+  allow rules in a restarted agent session.

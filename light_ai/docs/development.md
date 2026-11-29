@@ -60,7 +60,7 @@ BUILD_ON_A76=1 ./scripts/build.sh
 - **Cached launcher:** the CMake cache keeps the launcher until the next run of the scripts. Without `BUILD_ON_A76=1` in the environment `a76_slot.sh` runs the command unpinned, so a manual `cmake --build`, `make` or IDE build does not reach cores `4-7` without a preflight.
 
 `scripts/build.sh` runs three gates in sequence and fails on the first error:
-1. **Release CMake build** (`build/light_ai`, C++17, `-O3 -Wall -Wextra`).
+1. **Release CMake build** (`build/light_ai`, C++17, `-Wall -Wextra`; the `-O` level comes from `CMAKE_BUILD_TYPE`, `BUILD_TYPE=...` for `build.sh`: `Release`, the default, gives `-O3 -DNDEBUG`, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `Debug` `-g`).
 2. **Host unit tests + ThreadSanitizer** (`scripts/test.sh`; `light_ai_tests` builds at `-O2`, the TSan binary at `-O1 -g`; skip tests with `SKIP_TESTS=1`, skip only TSan with `SKIP_TSAN=1`).
 3. **Two-pass `clang-tidy` gate** (`scripts/tidy_run.sh`; skip with `SKIP_TIDY=1`).
 
@@ -79,7 +79,7 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
 
 - **Logs & hangs:** `build/tidy/{src,tests}/<path>.log`, `build/tidy/rules/{src,tests}/<path>.log`, `build/tidy/selftest/` (self-test and lint), `build/tidy/HANGS.txt`.
 - **Cache & parallelism:** Result cache in `build/tidy-cache` (`scripts/tidy_cache.py`; disable with `TIDY_NO_CACHE=1`), parallel jobs via `TIDY_JOBS=N` (defaults to `min(nproc, MemAvailable / 400 MB)`; `4` instead of `nproc` with `BUILD_ON_A76=1`).
-- **Per-run memo (`build/tidy/pp-cache`):** emptied at the start of every run, under the run lock. The `main` pass stores each TU's preprocessor digest and the `rules` pass reuses it instead of preprocessing again; the digest comes with the `stat` stamps of the files it read, so a file edited between the passes is preprocessed anew (a header created or removed between the passes, changing how an include resolves, is not seen). The `--version` outputs are taken once per run (compiler) and once per pass (`clang-tidy`).
+- **Per-run memo (`build/tidy/pp-cache`):** emptied at the start of every run, under the run lock. The `main` pass stores each TU's preprocessor digest and the `rules` pass reuses it instead of preprocessing again; the digest comes with the `stat` stamps of the files it read and, as `dir_stamps`, of the include search directories (`-I` / `-isystem` / `-iquote`, the source's own and those of the project headers read), so a file edited, or a header created or removed there, between the passes gets the TU preprocessed anew (a directory `mtime` is not recursive: a file added to an existing, unlisted subdirectory is not seen, and neither are the compiler's built-in system directories). The `--version` outputs are taken once per run (compiler) and once per pass (`clang-tidy`).
 - **Subset run (`TIDY_FILES`):** `TIDY_FILES="src/a.cpp tests/b.cpp" bash scripts/tidy_run.sh` runs the self-test, lint, and both passes on only those translation units (`src/**/*.cpp`, `tests/*.cpp`; a header or missing file exits with `2`), updating only their logs. Quick check while editing only — `scripts/build.sh` always runs every TU.
 - **Rules pass & config verification:** The `rules` pass invokes `venv/bin/clang-tidy` (`23.1.4`) with `--experimental-custom-checks` on `scripts/tidy_rules.yaml`, and `clang-tidy --verify-config` runs on `scripts/tidy_rules.yaml` (verified against [`tests/tidy_probe/verify_typo.yaml`](../tests/tidy_probe/verify_typo.yaml)) so mistyped option keys cannot silently pass.
 
