@@ -1,5 +1,5 @@
 // core/rga_limits.hpp: the RK3588 RGA limits shared by RgaResizer,
-// SourceChannel, Pipeline and RknnEngine (M-9, M-11).
+// SourceChannel, AnalyticsStage and RknnEngine (M-9, M-11).
 
 #include <algorithm>
 #include <array>

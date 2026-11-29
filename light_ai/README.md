@@ -154,7 +154,7 @@ All **28 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
 
 - **`--net-src` DNS resolution:** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
-- **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` are skipped). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.
+- **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` fail and count as drops). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.
 
 </details>
 

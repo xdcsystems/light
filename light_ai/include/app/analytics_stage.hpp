@@ -49,6 +49,7 @@ private:
         ~ReidAuxBuf() { reset(); }
         void reset() noexcept;
 
+    public:
         int fd = -1;
         bool dma32 = false;  // from system-dma32: usable by RGA2
     };

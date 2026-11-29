@@ -3,15 +3,13 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <fcntl.h>
-#include <linux/dma-heap.h>
 #include <string>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "app/analytics_stage.hpp"
 #include "core/rga_limits.hpp"
 #include "core/status.hpp"
+#include "media/dma_heap.hpp"
 
 namespace
 {
@@ -24,22 +22,6 @@ namespace
         const size_t dot = path.rfind( '.' );
         const std::string suf = "_s" + std::to_string( idx );
         return dot == std::string::npos ? path + suf : path.substr( 0, dot ) + suf + path.substr( dot );
-    }
-
-    // A dma-buf of bytes from the heap at path, never mapped; -1 with errno set: no heap or no memory.
-    int alloc_dma_heap_fd( const char* path, size_t bytes ) noexcept
-    {
-        const int heap = ::open( path, O_RDWR | O_CLOEXEC );
-        if ( heap < 0 )
-            return -1;
-        dma_heap_allocation_data req {};
-        req.len = bytes;
-        req.fd_flags = O_RDWR | O_CLOEXEC;
-        const int rc = ::ioctl( heap, DMA_HEAP_IOCTL_ALLOC, &req );
-        const int err = errno;
-        ::close( heap );
-        errno = err;
-        return rc < 0 ? -1 : static_cast<int>( req.fd );
     }
 
     // The aux image of one Re-ID crop, sized from the even ROI sides crop_resize uses; {} with no aux buffer.
@@ -120,12 +102,12 @@ void AnalyticsStage::start_reid( const InferConfig& cfg, int pool_size )
 
 bool AnalyticsStage::alloc_reid_aux( size_t bytes ) noexcept
 {
-    reid_aux_.fd = alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", bytes );
+    reid_aux_.fd = dma::alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", bytes );
     reid_aux_.dma32 = reid_aux_.fd >= 0;
     if ( reid_aux_.dma32 )
         return true;
     const int err32 = errno;
-    reid_aux_.fd = alloc_dma_heap_fd( "/dev/dma_heap/system", bytes );
+    reid_aux_.fd = dma::alloc_dma_heap_fd( "/dev/dma_heap/system", bytes );
     if ( reid_aux_.fd < 0 )
     {
         const int err = errno;

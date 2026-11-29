@@ -2800,7 +2800,9 @@ Not run:
 - Rule 9 primary sources:
   [RGA Developer Guide](https://github.com/airockchip/librga/blob/main/docs/Rockchip_Developer_Guide_RGA_EN.md) (per-core
   scale limits), [RGA FAQ](https://github.com/airockchip/librga/blob/main/docs/Rockchip_FAQ_RGA_EN.md) (RGA3 `1/8 ~ 8`;
-  RGA2 maps only memory under 4 GiB), Linux dma-heap UAPI `include/uapi/linux/dma-heap.h` (`DMA_HEAP_IOCTL_ALLOC`).
+  RGA2 maps only memory under 4 GiB), Linux
+  [dma-heap UAPI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/dma-heap.h)
+  (`DMA_HEAP_IOCTL_ALLOC`; one helper, `media/dma_heap.hpp`, now serves `RknnEngine` and `AnalyticsStage`).
 - Known anti-patterns we avoid: reusing the NV12 `aux_fd` for RGB888 crops; sending a non-DMA32 aux to RGA2; mapping or
   CPU-copying the aux pixels (pass 1 writes and pass 2 reads it, both `IM_SYNC`).
 - Full gate (`BUILD_ON_A76=1`): `rc=0`, `0` compiler warnings, `73` unit suites / `10,706` checks, `11` TSan suites /

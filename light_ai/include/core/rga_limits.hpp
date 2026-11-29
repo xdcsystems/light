@@ -7,8 +7,8 @@
 // RK3588 RGA hardware limits as pure functions (SDK-free: host-tested in
 // test_rga_limits). RgaResizer, SourceChannel, AnalyticsStage and RknnEngine
 // share them, so the aux-buffer decision and its size cannot drift apart.
-//  - RGA3 (the core every job is pinned to) rejects any side < 68 px
-//    (hardware probe: 64x64 -> st=0).
+//  - RGA3 (the core of every job but the small crop_resize() ones, which go
+//    to RGA2) rejects any side < 68 px (hardware probe: 64x64 -> st=0).
 //  - One pass scales at most 8x per axis (down or up).
 //  - RGB888 buffers need a 16-aligned width stride ("width stride should
 //    be 16 aligned"); YUV420SP/422SP rects need even sizes.
