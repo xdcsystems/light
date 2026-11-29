@@ -2863,3 +2863,91 @@ Not run:
   use different clocks, so this is not a quality comparison.
 - No fuzzer: no new parser of untrusted network or binary input, no new lock, queue or SDK call; the new parser is in
   a host-only offline tool, checked on malformed inputs. No live camera run: the replay covers the wiring.
+
+## Research notes, live tails and night recount (branch `docs/research-and-valgrind-tail`, 2026-11-29)
+
+Tier 1, docs only. The live probes used the existing binary of the `--box-log-ts` change (`sha256` `06a78e36bd09a78d`;
+`light_ai/` is identical at its branch head and in the squash merge), on the USB camera, `1280x960`, without `--config`,
+with no viewer. Lighting was neither controlled nor observed.
+
+**Not run: `valgrind`.** It is not installed on the board and no package was installed. The structural RAII guarantee on
+the throw paths is verified by review only: `RkmppDrmPool::alloc()` releases its partial allocation before it returns an
+error; `EncoderFramePool` calls `release()` before its own `throw`; `H264Encoder` frees the codec context before it
+throws on a failed `avcodec_open2`, and `AvDictGuard` frees the options; a throw from `codec_` then destroys
+`composer_` (`canvas_`, `idle_`) and `ring_` (frames, then buffers). The review covers ownership and unwinding, not
+leaks or memory errors inside the SDK libraries; no `avcodec_open2` failure was provoked.
+
+**A, USB replug** (`light-usb-replug cycle`, `5 s` off, `40 s` run, `--pool 3`, H.264 preview on):
+
+- One detach and one re-attach, `camera disconnects recovered: 1`; exit `124` (the timer). The `[perf]` window with the
+  outage has `step_max 6373.9 ms`; the five windows after the re-attach hold `483` frames (`645` processed in total).
+  The first window's `step_max 476.9 ms` is not attributed to the unplug: run B's first window reads `490.2 ms`.
+- No decoder warning besides `info_change`. `dec_err_streak_` has no log line of its own.
+- Live Re-ID ran before the unplug: `6` person detection lines, `reid crops=5 drops=0 matches=0 ms_max=6.0`. A `640x640`
+  tensor into the `128x256` Re-ID input fits one pass, so the two-pass crop was not exercised.
+
+**B, `--box-log-ts` and `person_jitter --ts`** (`20 s`):
+
+- Sidecar: `376` lines for `376` frames, contiguous from `0`, strictly increasing `ts_us`, all `1280x960`; steps min /
+  median / max `48.0 / 52.0 / 52.0 ms`. The 4-TU `-Werror` build and `person_jitter --ts` exit `0`, with real
+  timestamps and sizes on `376 / 376` frames.
+- **No person in this run** (`0` person pairs, `0` lag samples, `reid crops=0`): the tool's person figures say nothing,
+  and live person jitter is still not measured.
+- **The scaled velocity clamp cannot be told apart on this camera:** `tracker_v_clamp_pxs( 1280, 960 )` is `500 px/s` by
+  the formula, equal to the previous constant. Nothing logs the clamp; it was not observed live.
+
+**C, DVFS hypothesis** (two `15 s` runs without `--net`; clocks read once a second, `15` and `16` samples):
+
+| mode | `infer`, ms | `sum`, ms | TOTAL line FPS | processed FPS |
+|---|---|---|---|---|
+| `--pool 1 --core 7` (core mask `0x7`, three NPU cores) | `16.9` | `49.8` | `~20.1` | `18.861` |
+| `--pool 3` | `25.1` | `75.3` | `~20.1` | `19.086` |
+
+- Every sample of both runs reads the same, all governors `performance`: NPU `1.0 GHz`, DMC `2.4 GHz`, CPU policies
+  `0` / `4` / `6` at `1.800` / `2.256` / `2.304 GHz`. In this setup frequency scaling was not seen.
+- The 2026-10-30 `~29` -> `~22 ms` dark / light step was not reproduced (the light was not varied, and the kernel has
+  changed since). The DVFS hypothesis for it is neither confirmed nor refuted; closed as not testable on the present
+  setup. The rule stays: do not compare those figures across the two periods.
+
+**Script and permission checks (no edit):**
+
+- `scripts/tidy_cache.py`: `dir_stamp()` returns `None` only for an absent path; on `/dev/null/sub` it raises
+  `NotADirectoryError`. `memo_lookup()` turns that into a miss. End to end (`clang++-11`), `-I/dev/null/sub` exits `1`
+  with empty stdout and stderr, with and without `TIDY_PP_CACHE_DIR`; the control run exits `0` with a key, and a memo
+  edited to hold such a directory is recomputed. `PermissionError` / `EIO` were not provoked (also `OSError`). Catching
+  `OSError` in `dir_stamp()` would store "absent" for an unreadable directory and risk a false cache hit.
+- `.claude/settings.json`: `Bash(bash tools/ref_replay.sh misc/* build/*)` is limited to that script and the `misc/`,
+  `build/` argument prefixes. It is a text pattern, not a path sandbox.
+
+**Remaining notes:**
+
+- `cmp_max` bimodality (#117 A/B): both binaries showed both modes, and the two base runs differed more (`7` / `13`
+  windows over `5 ms`) than either base / head pair. Accepted as variance, no regression. **The root cause was not
+  established:** scheduling and RGA contention are untested hypotheses.
+- `4:2:2` on the two-pass RGA path: the JPEG that `ffmpeg -pix_fmt yuvj422p` writes (`2x2:1x2:1x2`) was rejected by the
+  MPP decoder; whether that limit is in hardware or in MPP is not established. Other `4:2:2` samplings were not tried on
+  this path. The `4:2:0` two-pass A/B was byte-identical. Accepted coverage gap.
+- Failed `mpp_buffer_get` in `info_change` (review of `mpp_decoder.cpp` and `source_channel.hpp`): no
+  `INFO_CHANGE_READY`, `out_frame_` unchanged, the decoder is flushed and the packet dropped, `NoMemory` is returned.
+  `SourceChannel` clears `dec_ready_` and reports `Lost` to the pipeline; on a detach the next attach runs
+  `MppDecoder::init()`, which tears the old decoder down. So the pipeline does not rely on MPP signalling `info_change`
+  again on that instance. No SDK fault was injected: accepted boundary.
+- RGA3 `68x2` against `68x68`: the capability table of the librga developer guide (`2b32edc`,
+  `docs/Rockchip_Developer_Guide_RGA_EN.md`) gives the RK3588 RGA3 minimum as **`68x2`**, source and destination.
+  `rga_limits::kMinPx = 68` is applied to both sides: for the height this is **stricter than the guide**, a conservative
+  project choice. The recorded probe (`64x64` rejected) does not show which side failed, so RGA3 with a height under
+  `68` is not established either way. No code change.
+
+**Night recount, v3 / v4 / mmse** (resolves the "unverified one-offs" of the 2026-10-30 night A/B). The models are the
+untracked copies in `artifacts/` (`sha256` v3 `3741e9145e6287d8`, v4 `cc972e2db8c8e8bf`, mmse `69756b238d44e5e0`);
+`tools/ab_run.py --gamma 2.0 --conf 0.18` on the `50` frames of `dataset_mix`:
+
+- Reproduced: detections `102 / 106 / 98`, frames with a detection `48 / 47 / 49`; `n2_cal_0040` `cls 56` scores v3
+  `0.3574`, mmse `0.3808`, v4 none. Frames without a detection: v3 `n2_cal_0096`, `n2_cal_0152`; v4 these and
+  `n2_cal_0040`; mmse `n2_cal_0096`.
+- **Corrected IoU v3-vs-v4: `95` matched, `7` v3-only, `11` v4-only** (recorded: `98`, `7`, `8`). `95` holds for
+  one-to-one matching at IoU over `0.3`, `0.45` and `0.5`, with and without the same-class rule.
+- **Corrected band claim:** two one-offs are above `0.24`, not one: `n2_cal_0040` (v3 only, `cls 56`, `0.3574`) and
+  `n2_cal_0112` (v4 only, `cls 56`, `0.304`; both models also have a stronger `cls 56` box there). The other `16` are in
+  `0.18`-`0.24`; `7` of the v4-only ones are `cls 39` on `n1` frames.
+- The 23-frame zone trace was not recounted. These models are historical (v5 is the working model).
