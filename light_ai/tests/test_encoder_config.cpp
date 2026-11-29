@@ -77,6 +77,12 @@ namespace
         CHECK( t, initial_is( 720, 1280, LbGeom { 140, 360, 0, 640 }, 368, 640, false ) );
         // A landscape source keeps its own aspect with AutoOrient on.
         CHECK( t, initial_is( 1280, 720, wide, 640, 360, true ) );
+        // A square source is not portrait: the whole square tensor, with AutoOrient on or off.
+        const LbGeom square { 0, 640, 0, 640 };
+        CHECK( t, initial_is( 640, 640, square, 640, 640, false ) );
+        CHECK( t, initial_is( 640, 640, square, 640, 640, true ) );
+        CHECK( t, initial_is( 1000, 1000, square, 640, 640, false ) );
+        CHECK( t, initial_is( 1000, 1000, square, 640, 640, true ) );
         // Offline at startup (any side <= 0): the 4:3 fallback.
         CHECK( t, initial_is( 0, 0, kBand43, 640, 480 ) );
         CHECK( t, initial_is( -1, 720, kBand43, 640, 480 ) );

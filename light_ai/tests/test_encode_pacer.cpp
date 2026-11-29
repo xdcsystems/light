@@ -98,6 +98,78 @@ namespace
         CHECK( t, p.admit( 46000, 0, 3 ) );
     }
 
+    // Publishes `frames` frames of source src, dt us apart from 0; returns the last stamp.
+    int64_t publish_every( EncodePacer& p, int src, int64_t dt, int frames = 4 )
+    {
+        for ( int k = 0; k < frames; ++k )
+            p.observe_source( src, static_cast<int64_t>( k ) * dt );
+        return static_cast<int64_t>( frames - 1 ) * dt;
+    }
+
+    // The step of one source after 3 intervals of dt us.
+    int64_t solo_period( int64_t dt )
+    {
+        EncodePacer p( 1, 0 );
+        const int64_t last = publish_every( p, 0, dt );
+        return p.fastest_period_us( last );
+    }
+
+    // The step with a source of period dt (3 intervals) beside one at 50 ms, asked at the latter's last stamp.
+    int64_t period_beside_50ms( int64_t dt )
+    {
+        EncodePacer p( 2, 0 );
+        publish_every( p, 0, dt );
+        const int64_t last = publish_every( p, 1, 50000 );
+        return p.fastest_period_us( last );
+    }
+
+    // Both sources go stale one after the other: the step follows the fresh one, then the 33.3 ms default.
+    void both_sources_stale( TestRun& t )
+    {
+        EncodePacer p( 2, 0 );
+        publish_every( p, 1, 36000 );      // s1: last at 108000
+        publish_every( p, 0, 50000, 13 );  // s0: last at 600000
+        CHECK_EQ( t, p.fastest_period_us( 600000 ), 36000 );
+        CHECK_EQ( t, p.fastest_period_us( 1108001 ), 50000 );  // s1 silent for more than 1 s
+        CHECK_EQ( t, p.fastest_period_us( 1600001 ), 33333 );  // s0 too: the default, neither period
+    }
+
+    // The sample window [10 ms, 500 ms] and the step clamp [33.3 ms, 200 ms]. The lower clamp equals the
+    // no-source default (33333), so the 50 ms neighbour tells a clamped sample from an ignored one.
+    void fastest_period_limits( TestRun& t )
+    {
+        CHECK_EQ( t, solo_period( 20000 ), 33333 );
+        CHECK_EQ( t, period_beside_50ms( 20000 ), 33333 );
+        CHECK_EQ( t, solo_period( 300000 ), 200000 );
+        CHECK_EQ( t, period_beside_50ms( 9999 ), 50000 );   // under 10 ms: ignored
+        CHECK_EQ( t, period_beside_50ms( 10000 ), 33333 );  // 10 ms counts
+        CHECK_EQ( t, solo_period( 500000 ), 200000 );       // 500 ms counts
+        CHECK_EQ( t, solo_period( 500001 ), 33333 );        // over 500 ms: ignored, the default
+    }
+
+    // Head age alone (depth 0) raises the multi-view VFR step to 40 ms. Every call is within 80 ms of the
+    // first one, which starts the step-down hold, so the backpressure level stays 0.
+    void heavy_age_step( TestRun& t )
+    {
+        EncodePacer p( 2, 0 );
+        CHECK( t, p.admit( 0, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK( t, !p.admit( 39999, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK( t, p.admit( 40000, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK_EQ( t, p.backpressure_level(), 0 );
+        // 1 us younger: the 33.3 ms step stays.
+        EncodePacer young( 2, 0 );
+        CHECK( t, young.admit( 0, 0, 1, EncodePacer::kHeavyAgeUs - 1 ) );
+        CHECK( t, young.admit( 33333, 0, 1, EncodePacer::kHeavyAgeUs - 1 ) );
+        // A fastest source at 50 ms keeps its step: 40 ms is a floor, not a replacement.
+        EncodePacer slow( 2, 0 );
+        const int64_t t0 = publish_every( slow, 0, 50000 );
+        CHECK( t, slow.admit( t0, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK( t, !slow.admit( t0 + 40000, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK( t, !slow.admit( t0 + 49999, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK( t, slow.admit( t0 + 50000, 0, 1, EncodePacer::kHeavyAgeUs ) );
+        CHECK_EQ( t, slow.backpressure_level(), 0 );
+    }
+
     void fastest_source_and_grid( TestRun& t )
     {
         // s0 at 20 fps (50 ms), s1 at ~30 fps (33.3 ms) with a 189 ms Wi-Fi spike:
@@ -142,6 +214,7 @@ namespace
         // Out-of-order timestamp behind grid is rejected without advancing grid.
         CHECK( t, p.admit( t1 + 300000, 0, 1 ) );
         CHECK( t, !p.admit( t1 + 290000, 0, 1 ) );
+        both_sources_stale( t );
     }
 
     // Backpressure levels 1..3 floor the multi-view step over the fastest source's 33.3 ms.
@@ -282,6 +355,8 @@ void test_encode_pacer( TestRun& t )
     epochs( t );
     idle( t );
     fastest_source_and_grid( t );
+    fastest_period_limits( t );
+    heavy_age_step( t );
     backpressure_over_fastest( t );
     perf_buckets( t );
     backpressure_hysteresis( t );

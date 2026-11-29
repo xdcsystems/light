@@ -188,6 +188,36 @@ namespace
         return r;
     }
 
+    // Equal display ids: (id, gen) decide. gen runs against id here, so an order by gen alone fails.
+    void check_display_id_ties( TestRun& t )
+    {
+        // All four show global id 5. Expected (id, gen): (2, 20), (4, 10), (4, 11), (6, 5).
+        const std::array<TrackState, 4> tracks { {
+            { 4, TRACK_CONF, 600.0f, 400.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 5, 11 },
+            { 6, TRACK_CONF, 630.0f, 405.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 5, 5 },
+            { 4, TRACK_CONF, 660.0f, 400.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 5, 10 },
+            { 2, TRACK_CONF, 690.0f, 395.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 5, 20 },
+        } };
+        const TwoFrames base = run_order( tracks, { 0, 1, 2, 3 } );
+        CHECK( t, base.first.n == 4 && base.second.n == 4 && base.hist.entries.n == 4 );
+        const auto& h = base.hist.entries.d;
+        CHECK( t, h[0].id == 2 && h[0].gen == 20 );
+        CHECK( t, h[1].id == 4 && h[1].gen == 10 );
+        CHECK( t, h[2].id == 4 && h[2].gen == 11 );
+        CHECK( t, h[3].id == 6 && h[3].gen == 5 );
+
+        std::array<int, 4> order { 0, 1, 2, 3 };
+        int others = 0;
+        while ( std::next_permutation( order.begin(), order.end() ) )
+        {
+            ++others;
+            const TwoFrames r = run_order( tracks, order );
+            CHECK( t, same_layout( base.first, r.first ) && same_layout( base.second, r.second ) &&
+                          same_history( base.hist, r.hist ) );
+        }
+        CHECK_EQ( t, others, 23 );
+    }
+
     // Placement is greedy, so its order must come from the track identity, not from
     // the position in trajs (the tracker's slot reuse).
     void check_permutation_invariance( TestRun& t )
@@ -215,6 +245,7 @@ namespace
             CHECK( t, same_layout( base.second, r.second ) );
             CHECK( t, same_history( base.hist, r.hist ) );
         }
+        check_display_id_ties( t );
     }
 }  // namespace
 

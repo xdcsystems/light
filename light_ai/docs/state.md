@@ -2820,3 +2820,22 @@ Not run:
 - Live run (USB camera, `--pool 3`, OSNet MSMT17, 25 s): `472` frames, about `20 FPS`, Re-ID active, no error or warning
   lines. No `person` was in view, so no live Re-ID crop ran and tracking under the scaled velocity clamp was not
   observed. The detector is `640x640`, so the live path is one-pass; the `system` heap fallback was not exercised.
+
+## Host unit-test gaps (branch `feat/host-unit-test-gaps`, 2026-11-29)
+
+- Tier 1, tests and docs only: no file under `src/` or `include/` changed.
+- Tracker: spawn dedupe against coasting `CONF` and `TENT` tracks (IoU `0.156` suppressed, `0.143` spawns), no dedupe by
+  a `DEAD` ghost, exact `1000 px/s` clamp at `2560x1920`, `500 px/s` after `reset()`.
+- Callout order with equal display ids follows `(id, gen)` in all `24` permutations.
+- `EncodePacer`: sample window `[10 ms, 500 ms]`, step clamp `[33.3 ms, 200 ms]`, the `40 ms` head-age floor at
+  backpressure level `0`, both sources stale. `kMinVfrStepUs` equals the no-source default, so the lower clamp is
+  checked beside a `50 ms` source.
+- Square source keeps the full `640x640` band with and without AutoOrient; `throw_on` passes `ok` and throws
+  `std::runtime_error` with the exact `<context>: <status>` text.
+- Temporary mutation check on copies of the sources (`9` mutants): `8` fail the new checks. Removing the `vmax_`
+  assignment from `Tracker::reset()` passes `test_tracker`: every `update()` sets the clamp again, so the public API does
+  not show that line.
+- Full gate (`BUILD_ON_A76=1`): `rc=0`, `73` unit suites / `10,780` checks, `11` TSan suites / `6,213` checks, tidy `0`
+  findings in both passes (all results from the content cache, filled for the changed tests by the preceding
+  `TIDY_FILES` runs), `rules_lint` `250` files / `0` findings. The first compile of the changed tests had `0` warnings.
+- Layer A (`ref_replay.sh`) and live runs skipped: `src/` and `include/` are untouched.
