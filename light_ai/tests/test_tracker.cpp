@@ -355,7 +355,7 @@ namespace
         }
         CHECK( t, ok );
     }
-    // The |v| clamp follows the frame diagonal: 500 px/s at 1280x960 (#10).
+    // The |v| clamp follows the frame diagonal: 500 px/s at 1280x960.
     void check_v_clamp_scale( TestRun& t )
     {
         CHECK( t, tracker_v_clamp_pxs( 1280, 960 ) == 500.0f );

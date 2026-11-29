@@ -189,7 +189,7 @@ namespace
     }
 
     // Placement is greedy, so its order must come from the track identity, not from
-    // the position in trajs (the tracker's slot reuse) (#10).
+    // the position in trajs (the tracker's slot reuse).
     void check_permutation_invariance( TestRun& t )
     {
         // { id, state, cx, cy, vx, vy, bw, bh, n_pts, global_id, gen }: heavily
