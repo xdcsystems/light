@@ -152,6 +152,8 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
     first errors, and FPS/TOTAL figures; never edits code or touches git.
   - `gate-fixer`: mechanical gate failures (includes, naming, const, casts) with an obvious local fix.
     Anything touching logic, threads, or interfaces stays in the main session.
+  - `commit-reviewer`: clean-context review of each commit's diff, project rules and hygiene before it is pushed
+    or added to a PR ([.claude/agents/commit-reviewer.md](.claude/agents/commit-reviewer.md)); never edits files or touches git.
 - Branch switching for A/B runs stays in the main session: check out, then ask `board-check` to measure;
   keep baseline logs (`build/run_*.log`) to avoid re-measuring.
 

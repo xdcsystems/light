@@ -135,3 +135,4 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
   - [`tools/oracle_check.py`](../tools/oracle_check.py) — C++ `--box-log` vs. Python RKNNLite parity verifier over `--cal` PPM dumps.
   - [`tools/ab_run.py`](../tools/ab_run.py), [`tools/compare.py`](../tools/compare.py), [`tools/list_missed.py`](../tools/list_missed.py) — offline model A/B comparison scripts.
   - [`tools/bench_npu.c`](../tools/bench_npu.c), [`tools/bench_npu_pool.cpp`](../tools/bench_npu_pool.cpp) — pure NPU throughput microbenchmarks.
+  - [`tools/gen_glyph_font.py`](../tools/gen_glyph_font.py) — bakes the callout label font (DejaVu Sans) into the generated `include/core/glyph_font_table.hpp`.

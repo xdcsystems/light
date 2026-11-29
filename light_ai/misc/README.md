@@ -1,6 +1,6 @@
 # `misc/` — Untracked Local Artifacts
 
-This directory holds local binary artifacts (RKNN models, Python wheels, reference clips, and ad-hoc CSV logs) that are excluded from Git by [`.gitignore`](../.gitignore). Only this `README.md` is tracked.
+This directory holds local binary artifacts (RKNN models, Python wheels, reference clips) that [`.gitignore`](../.gitignore) excludes from Git. Tracked here: this `README.md` and 11 historical measurement CSV logs (`git ls-files misc/`).
 
 For model conversion/licensing details, see [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
 
