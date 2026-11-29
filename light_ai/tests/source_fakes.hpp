@@ -89,7 +89,7 @@ private:
 struct FakeDecoderCtl
 {
     int init_rc = 0;
-    int decode_rc = 0;  // 0: Ok, 1: Timeout, 2: NoMemory
+    int decode_rc = 0;  // 0: Ok, 1: Timeout, 2: NoMemory, 3: Failed
     int decode_fd = 7;  // < 0: decode error
     int aux_rc = 9;     // aux fd, -1 = alloc failure
     int hor_stride = 0;
@@ -116,6 +116,8 @@ public:
             return make_status( Errc::Timeout, "fake decode timeout" );
         if ( c_.decode_rc == 2 )
             return make_status( Errc::NoMemory, "fake decode oom" );
+        if ( c_.decode_rc == 3 )
+            return make_status( Errc::Failed, "fake decode failed" );
         fd = c_.decode_fd;
         return {};
     }

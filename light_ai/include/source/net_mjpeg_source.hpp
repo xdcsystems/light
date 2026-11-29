@@ -96,9 +96,10 @@ public:
     // ENODEV = closed by teardown, EAGAIN = no frame ready within timeout_ms.
     // Corrupt/incomplete frames are dropped with EAGAIN (or EIO once the
     // streak reaches kErrStreakMax); the streak survives across calls. A
-    // delivered clean frame restarts it at the number of corrupt frames that
-    // followed that frame in the same buffered burst (usually 0); a
-    // successful setup_device() clears it.
+    // delivered clean frame restarts it at the number of bad parts that
+    // followed that frame in the same buffered burst (usually 0), capped at
+    // kErrStreakMax - 1: the next call reads again before it can report EIO.
+    // A successful setup_device() clears it.
     // timeout_ms < 0: the blocking single-source mode (the 2 s watchdog).
     Status dequeue( int& index, uint32_t& size, int timeout_ms = -1 ) noexcept;
     void requeue( int index ) noexcept;
@@ -130,7 +131,8 @@ private:
     // slot 0 (primed_len_ > 0), handed out once.
     Status take_primed( int& index, uint32_t& size );
     // Replaces the part in slot by the freshest good one already buffered (kSkipMax parts at most). Returns the
-    // number of corrupt parts after the last good one among those it read (all of them when none was good).
+    // number of bad parts (corrupt JPEG, Oversized, Desync) after the last good one among those it read (all of
+    // them when none was good).
     int skip_buffered_parts( int slot, uint32_t& n );
     // A Desync / Oversized result counts one err_streak_ step (a Desync also
     // drops the window); true for those, false for any other result.

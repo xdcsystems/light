@@ -124,8 +124,13 @@ void SignalWaiter::loop() noexcept
             stop_.request();
             break;
         }
-        if ( ( pfds[1].revents & ( POLLIN | k_bad ) ) != 0 || quit_.load( std::memory_order_acquire ) )
+        if ( quit_.load( std::memory_order_acquire ) || ( pfds[1].revents & POLLIN ) != 0 )
             break;
+        if ( ( pfds[1].revents & k_bad ) != 0 )
+        {
+            stop_.request();  // the same invariant as for sig_fd_ and a failed poll()
+            break;
+        }
         if ( ( pfds[0].revents & POLLIN ) != 0 )
         {
             // One signal per poll() round: the fd stays readable while another one is pending.

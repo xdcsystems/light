@@ -385,10 +385,20 @@ namespace
         const Status refused = s.connect( "localhost", port );
         CHECK( t, refused.code() == Errc::Absent && refused.sys() == ECONNREFUSED );
     }
+
+    // The per-address share of the connect budget (a pure function: the walk over several ai_next needs a resolver).
+    void connect_budget_slices( TestRun& t )
+    {
+        CHECK( t, connect_slice_ms( 0, 3 ) == 0 && connect_slice_ms( -7, 1 ) == 0 );
+        CHECK( t, connect_slice_ms( 5000, 1 ) == 5000 && connect_slice_ms( 5000, 0 ) == 5000 );
+        CHECK( t, connect_slice_ms( 5000, 2 ) == 2500 && connect_slice_ms( 5000, 3 ) == 1666 );
+        CHECK( t, connect_slice_ms( 2, 3 ) == 1 && connect_slice_ms( 1, 2 ) == 1 );
+    }
 }  // namespace
 
 void test_buffered_socket( TestRun& t )
 {
+    connect_budget_slices( t );
     connect_and_receive( t );
     full_window( t );
     connect_failures( t );

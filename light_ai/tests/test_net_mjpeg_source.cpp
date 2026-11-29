@@ -213,9 +213,21 @@ namespace
         Bytes f;
         r.src.requeue( r.dequeue( 1000, err, f ) );
 
-        // { good, 4 x bad }: the good frame is delivered, the streak of 4 makes the next call EIO.
-        r.send( parts( { v1, no_eoi, no_eoi, no_eoi, no_eoi }, true ) );
+        // { good, 4 x bad, good }: both good frames are delivered, no EIO between them.
+        r.send( parts( { v1, no_eoi, no_eoi, no_eoi, no_eoi, v2 }, true ) );
         int idx = r.dequeue( 1000, err, f );
+        CHECK( t, idx >= 0 && err == 0 && f == v1 );
+        r.src.requeue( idx );
+        idx = r.dequeue( 1000, err, f );
+        CHECK( t, idx >= 0 && err == 0 && f == v2 );
+        r.src.requeue( idx );
+
+        // { good, 5 x bad }: the good frame is delivered with the streak capped at 3, the 5th bad part makes it EIO.
+        CHECK( t, r.open( kHead + parts( { a }, false ), why ) == 0 );
+        r.src.start();
+        r.src.requeue( r.dequeue( 1000, err, f ) );
+        r.send( parts( { v1, no_eoi, no_eoi, no_eoi, no_eoi, no_eoi }, true ) );
+        idx = r.dequeue( 1000, err, f );
         CHECK( t, idx >= 0 && err == 0 && f == v1 );
         r.src.requeue( idx );
         CHECK( t, r.dequeue( 1000, err, f ) == -1 && err == EIO );

@@ -35,10 +35,11 @@ public:
     Status init( int w, int h );
 
     // Decode one packet. Ok with fd >= 0: the dma-buf of a decoded frame.
-    // Ok with fd = -1: this call has no publishable frame (bad input, no
-    // SOI, an errinfo / discard frame) -- normal on the recovery paths.
-    // A failure Status: broken decoder state (Timeout: a poll wait,
-    // NoMemory: a buffer, Failed: an SDK step); fd is -1 then.
+    // Ok with fd = -1: this call has no publishable frame (an info_change,
+    // errinfo or discard frame, or one without a buffer) -- normal on the
+    // recovery paths. A failure Status, fd is -1 then: Failed on an invalid
+    // input (or a decoder that is not initialized), a fragment without
+    // SOI/EOI or a failed SDK step; Timeout: a poll wait; NoMemory: a buffer.
     Status decode( const uint8_t* data, size_t size, int& fd ) noexcept;
 
     // Extra dma-buf from the same DRM pool: intermediate buffer for
@@ -59,10 +60,10 @@ private:
     // by exactly one phase at a time --
     // validation + packet creation, hand-off to the decoder,
     // retrieval of the decoded frame.
-    // A phase returns Ok with fd = -1 when the call simply has no frame
-    // (bad input, no SOI, an errinfo / discard frame), and a failure
-    // Status when the decoder state is broken (Timeout / Failed / NoMemory;
-    // make_packet(): NoMemory without a packet buffer, Failed on an MPP buffer or packet call).
+    // Ok with fd = -1 (no frame in this call) comes from the output steps only:
+    // apply_info_change() and frame_fd(). A failure Status is Timeout / Failed /
+    // NoMemory; make_packet(): Failed on an invalid input, a fragment without
+    // SOI/EOI or a failed MPP buffer or packet call, NoMemory without a packet buffer.
     Status make_packet( const uint8_t* data, size_t size );
     Status submit_input();
     Status retrieve_output( int& fd );
