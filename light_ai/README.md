@@ -144,7 +144,7 @@ All **29 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--net-port` | `1..65535` — Preview TCP listen port or UDP destination port *(default: `1234`)*. |
 | `--net-host` | `<ip/host>` — Optional UDP push destination (H.264 push); unset = TCP pull server *(default: `""`)*. |
 | `--net-fps` | `0..120` — Preview stream FPS; `0` = VFR follow-source timestamps *(default: `25`)*. |
-| `--net-gop` | `0..300` — H.264 GOP size in frames; `0` = auto 1 s at configured/nominal FPS *(default: `0`)*. |
+| `--net-gop` | `0..300` — H.264 GOP size in frames; `0` = auto 1 s (`--net-fps` in CFR mode, or `30` frames in VFR `--net-fps 0` mode at `nominal_fps=30`) *(default: `0`)*. |
 | `--net-bitrate` | `1000..100000` — H.264 encoder CBR bitrate in kbps (`1500–3000` is plenty for `640×480`) *(default: `12000`)*. |
 | `--cpu-draw` | Force CPU box/trail/callout drawing (`A/B` baseline vs. Mali GPU drawer) *(default: `false`)*. |
 | `--cal` | `1..10000` — Save up to `N` model-input frames (`cal_%04d.ppm`) for INT8 calibration *(default: `0`, off)*. |
@@ -152,7 +152,7 @@ All **29 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--cal-dir` | `<path>` — Redirect directory for `--cal` series and `--dump-cal` (requires `--cal` or `--dump-cal`) *(default: `dataset/` & `build/`)*. |
 | `--dump-cal` | Dump first eligible model-input frame to `build/cal.ppm` (or `<cal-dir>/cal.ppm`) *(default: `false`)*. |
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
-| `--box-log-ts` | Also write the `<box-log>.ts` sidecar (`frame,ts_us,src_w,src_h` per frame) for `tools/person_jitter.cpp --ts`; requires `--box-log` *(default: off)*. |
+| `--box-log-ts` | Also write the `<box-log>.ts` sidecar (`frame,ts_us,src_w,src_h` per frame) for `tools/person_jitter.cpp --ts`; requires `--box-log` *(default: `false`)*. |
 
 - **`--net-src` DNS resolution:** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
 - **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` fail and count as drops). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.

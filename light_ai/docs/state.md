@@ -2549,7 +2549,7 @@ that used it; the network camera is a native portrait `720x1280` MJPEG source ov
 (`crops=0` in every `[perf] reid` window of all seven live runs), so no figure here includes Re-ID load.
 `[perf]` rates are the count divided by `5.0` (mean line spacing `5.0 s` in the 2A / 2B runs); the first window of a
 run is dropped. TS frame rates are `(N - 1) / pts_span` of the video packets, without the first `5 s` in 2A / 2B.
-Raw JSON, logs and the measurement scripts stayed in the git-ignored `build/pr168/`.
+Raw JSON, logs and the measurement scripts stayed in the git-ignored `build/` tree.
 
 ### 2-camera output below 30 fps: where it is lost
 
@@ -2772,7 +2772,7 @@ Not run:
   glass-to-glass latency.
 - Re-ID under load (no crop ran) and a scene with people; a USB camera at `25` or `30 fps`; a landscape network source.
 - Repeats: each live configuration ran once, including the fixed-step control. No longer soak than `5 min`.
-- A live run of any changed pacer: the replay covers the unmodified code with a follow-source or fixed step only.
+- A live run of any changed pacer: the live runs cover the unmodified code with a follow-source or fixed step only.
 - A backpressure run slower than the `50 KiB/s` target, including the send-timeout path.
 
 ## Tracker velocity clamp by frame size and callout placement order (branch `fix/tracker-vclamp-and-callout-order`, 2026-11-29)
@@ -2862,7 +2862,8 @@ Not run:
   chair `0.95 / 1.87 px`, displayed person `p90` `19.61 px` on `558` pairs (fixed step: `18.51 px`, `582`). The two
   use different clocks, so this is not a quality comparison.
 - No fuzzer: no new parser of untrusted network or binary input, no new lock, queue or SDK call; the new parser is in
-  a host-only offline tool, checked on malformed inputs. No live camera run: the replay covers the wiring.
+  a host-only offline tool, checked on malformed inputs. No live camera run: the replay covers the wiring. The per-source
+  sidecar naming with several sources was not run (the replay has one source).
 
 ## Research notes, live tails and night recount (branch `docs/research-and-valgrind-tail`, 2026-11-29)
 
@@ -2952,3 +2953,11 @@ untracked copies in `artifacts/` (`sha256` v3 `3741e9145e6287d8`, v4 `cc972e2db8
   `n2_cal_0112` (v4 only, `cls 56`, `0.304`; both models also have a stronger `cls 56` box there). The other `16` are in
   `0.18`-`0.24`; `7` of the v4-only ones are `cls 39` on `n1` frames.
 - The 23-frame zone trace was not recounted. These models are historical (v5 is the working model).
+
+## Final docs sync after the wave (branch `docs/final-sync-after-wave`, 2026-11-29)
+
+Tier 1, docs only (`.md` files). Roadmap and audit status brought up to `PR #173`, with small wording, path and rule
+fixes. Counters: `109` headers, `63` translation units and `29` CLI options (plus `--help`), recounted in this change;
+`rules_lint.sh` `250` files / `0` findings, run in this change; `73` unit suites / `10,796` checks and `11` TSan suites /
+`6,213` checks, carried over from the full gate of the `--box-log-ts` change and not rerun. No C++ build, unit, TSan or
+clang-tidy gate, Layer A or live run.
