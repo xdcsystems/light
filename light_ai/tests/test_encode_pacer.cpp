@@ -98,56 +98,77 @@ namespace
         CHECK( t, p.admit( 46000, 0, 3 ) );
     }
 
-    // The encoder's perf histograms (net_perf.hpp): an edge value opens the next bucket of the < table and closes
-    // its bucket of the <= table; NaN lands in the last bucket of both.
-    void slowest_source_and_grid( TestRun& t )
+    void fastest_source_and_grid( TestRun& t )
     {
-        // s0 at 25 fps (40 ms), s1 at ~30 fps (33.3 ms) with a 189 ms Wi-Fi spike:
-        // median rejects the spike and paces to s0 (40 ms = 25 fps).
+        // s0 at 20 fps (50 ms), s1 at ~30 fps (33.3 ms) with a 189 ms Wi-Fi spike:
+        // median rejects the spike and paces to the faster s1.
         EncodePacer p( 2, 0 );
         for ( int k = 0; k < 6; ++k )
-            p.observe_source( 0, static_cast<int64_t>( k ) * 40000 );
+            p.observe_source( 0, static_cast<int64_t>( k ) * 50000 );
         const int64_t s1_ts[6] = { 0, 33333, 66666, 255666, 288999, 322332 };
         for ( const int64_t ts : s1_ts )
             p.observe_source( 1, ts );
-        CHECK_EQ( t, p.slowest_period_us( 322332 ), 40000 );
+        CHECK_EQ( t, p.fastest_period_us( 322332 ), 33333 );
         CHECK( t, p.admit( 322332, 0, 1 ) );
-        CHECK( t, !p.admit( 362331, 0, 1 ) );
-        // Late tick (+2 ms): grid stays phase-locked at 362332, so next tick is 402332 (38 ms later).
-        CHECK( t, p.admit( 364332, 0, 1 ) );
-        CHECK( t, !p.admit( 402331, 0, 1 ) );
-        CHECK( t, p.admit( 402332, 0, 1 ) );
+        CHECK( t, !p.admit( 355664, 0, 1 ) );
+        // Late tick (+2 ms): grid stays phase-locked at 355665, so next tick is 388998 (31.3 ms later).
+        CHECK( t, p.admit( 357665, 0, 1 ) );
+        CHECK( t, !p.admit( 388997, 0, 1 ) );
+        CHECK( t, p.admit( 388998, 0, 1 ) );
         // Stall (>1 full period late): resyncs grid without a catch-up burst.
         CHECK( t, p.admit( 520000, 0, 1 ) );
-        CHECK( t, !p.admit( 559999, 0, 1 ) );
-        CHECK( t, p.admit( 560000, 0, 1 ) );
-        // Night-mode s0 slows to 20 fps (50 ms); pacer follows to 50 ms.
-        int64_t t0 = 600000;
-        for ( int k = 0; k < 5; ++k )
+        CHECK( t, !p.admit( 553332, 0, 1 ) );
+        CHECK( t, p.admit( 553333, 0, 1 ) );
+        // s0 stays fresh at 50 ms while s1 goes silent after 322332 us.
+        int64_t t0 = 300000;
+        for ( int k = 0; k < 20; ++k )
         {
             t0 += 50000;
             p.observe_source( 0, t0 );
         }
-        CHECK_EQ( t, p.slowest_period_us( t0 ), 50000 );
-        // Silent s0 (>1 s stale) no longer holds back live s1 (~33.3 ms).
-        int64_t t1 = t0 + 1100000;
-        for ( int k = 0; k < 4; ++k )
-        {
-            t1 += 33333;
-            p.observe_source( 1, t1 );
-        }
-        CHECK_EQ( t, p.slowest_period_us( t1 ), 33333 );
-        // Reconnecting s0 after >1 s stale pause resets its old 50 ms history.
-        t1 += 1500000;
-        p.observe_source( 0, t1 );
-        p.observe_source( 0, t1 + 33333 );
-        p.observe_source( 0, t1 + 66666 );
-        CHECK_EQ( t, p.slowest_period_us( t1 + 66666 ), 33333 );
+        // s1 still counts at exactly 1 s of silence; 1 us later it is stale and the step falls back to s0.
+        CHECK_EQ( t, p.fastest_period_us( 1322332 ), 33333 );
+        CHECK_EQ( t, p.fastest_period_us( 1322333 ), 50000 );
+        // Both sources stale: default step.
+        CHECK_EQ( t, p.fastest_period_us( t0 + 1000001 ), 33333 );
+        // s0 returns at 15 fps after a >1 s pause: old 50 ms history is dropped, so two intervals
+        // are below kMinSamples (default step) and the third one yields the new median.
+        const int64_t t1 = t0 + 1500000;
+        for ( int k = 0; k < 3; ++k )
+            p.observe_source( 0, t1 + static_cast<int64_t>( k ) * 66666 );
+        CHECK_EQ( t, p.fastest_period_us( t1 + 133332 ), 33333 );
+        p.observe_source( 0, t1 + 199998 );
+        CHECK_EQ( t, p.fastest_period_us( t1 + 199998 ), 66666 );
         // Out-of-order timestamp behind grid is rejected without advancing grid.
-        CHECK( t, p.admit( t1 + 100000, 0, 1 ) );
-        CHECK( t, !p.admit( t1 + 90000, 0, 1 ) );
+        CHECK( t, p.admit( t1 + 300000, 0, 1 ) );
+        CHECK( t, !p.admit( t1 + 290000, 0, 1 ) );
     }
 
+    // Backpressure levels 1..3 floor the multi-view step over the fastest source's 33.3 ms.
+    void backpressure_over_fastest( TestRun& t )
+    {
+        EncodePacer p( 2, 0 );
+        for ( int k = 0; k < 5; ++k )
+        {
+            p.observe_source( 0, static_cast<int64_t>( k ) * 50000 );
+            p.observe_source( 1, 66668 + static_cast<int64_t>( k ) * 33333 );
+        }
+        CHECK_EQ( t, p.fastest_period_us( 200000 ), 33333 );
+        CHECK( t, p.admit( 200000, 0, 1 ) );
+        p.observe_flush( 200000, 1 );  // level 1: 50 ms
+        CHECK( t, !p.admit( 249999, 0, 1 ) );
+        CHECK( t, p.admit( 250000, 0, 1 ) );
+        p.observe_flush( 250000, 1 );  // level 2: 80 ms
+        CHECK( t, !p.admit( 329999, 0, 1 ) );
+        CHECK( t, p.admit( 330000, 0, 1 ) );
+        p.observe_flush( 330000, 1 );  // level 3: 150 ms
+        CHECK_EQ( t, p.backpressure_level(), 3 );
+        CHECK( t, !p.admit( 479999, 0, 1 ) );
+        CHECK( t, p.admit( 480000, 0, 1 ) );
+    }
+
+    // The encoder's perf histograms (net_perf.hpp): an edge value opens the next bucket of the < table and closes
+    // its bucket of the <= table; NaN lands in the last bucket of both.
     void perf_buckets( TestRun& t )
     {
         const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -260,7 +281,8 @@ void test_encode_pacer( TestRun& t )
     multi_vfr( t );
     epochs( t );
     idle( t );
-    slowest_source_and_grid( t );
+    fastest_source_and_grid( t );
+    backpressure_over_fastest( t );
     perf_buckets( t );
     backpressure_hysteresis( t );
 }

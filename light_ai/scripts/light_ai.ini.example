@@ -21,10 +21,10 @@ net = true
 net_h264 = true
 net_port = 1234
 net_fps = 0
-# RC uses nominal 25 fps; at 20 fps VFR multi-view, 2000 kbps yields ~1600 kbps ES (~1.7 Mbps wire)
+# RC uses nominal 30 fps; VFR output scales with the paced rate: 2000 kbps ES at 30 fps, ~1333 kbps at 20 fps
 net_bitrate = 2000
-# H.264 keyframe interval in frames (0 = auto 1s); 50 halves periodic IDR bursts (~2.5s @ 20 fps)
-net_gop = 50
+# H.264 keyframe interval in frames (0 = auto 1s); 75 keeps periodic IDR bursts at ~2.5s @ 30 fps
+net_gop = 75
 label_lang = ru
 
 # Diagnostics (debug | info | warn | error | off)

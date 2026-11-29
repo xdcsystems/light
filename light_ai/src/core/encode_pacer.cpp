@@ -88,10 +88,10 @@ void EncodePacer::observe_flush( int64_t ts_us, uint32_t epoch ) noexcept
         bp_last_down_us_ = ts_us;
 }
 
-int64_t EncodePacer::slowest_period_us( int64_t now_us ) const noexcept
+int64_t EncodePacer::fastest_period_us( int64_t now_us ) const noexcept
 {
     const int n = std::min( nsrc_, static_cast<int>( kMaxSources ) );
-    int64_t slowest = 0;
+    int64_t fastest = 0;  // 0 = no usable source yet
     for ( int s = 0; s < n; ++s )
     {
         const SourceCadence& sc = cadence_[static_cast<size_t>( s )];
@@ -99,11 +99,13 @@ int64_t EncodePacer::slowest_period_us( int64_t now_us ) const noexcept
             continue;
         if ( now_us >= 0 && ( now_us - sc.last_us ) > kStaleSourceUs )
             continue;
-        slowest = std::max( slowest, median_period_us( sc.dts, sc.count ) );
+        const int64_t period = median_period_us( sc.dts, sc.count );
+        if ( fastest == 0 || period < fastest )
+            fastest = period;
     }
-    if ( slowest <= 0 )
+    if ( fastest <= 0 )
         return kDefaultVfrStepUs;
-    return std::clamp( slowest, kMinVfrStepUs, kMaxVfrStepUs );
+    return std::clamp( fastest, kMinVfrStepUs, kMaxVfrStepUs );
 }
 
 void EncodePacer::enter( uint32_t epoch ) noexcept
@@ -212,7 +214,7 @@ bool EncodePacer::admit( int64_t ts_us, int queue_depth, uint32_t epoch, int64_t
     }
     if ( ts_us < last_ts_us_ )
         return false;
-    const int64_t base_step_us = ( fps_ > 0 ) ? ( 1000000 / fps_ ) : ( ( nsrc_ > 1 ) ? slowest_period_us( ts_us ) : 0 );
+    const int64_t base_step_us = ( fps_ > 0 ) ? ( 1000000 / fps_ ) : ( ( nsrc_ > 1 ) ? fastest_period_us( ts_us ) : 0 );
     const int64_t min_step_us = effective_step_us( base_step_us, queue_depth, head_age_us );
     const bool enc = ( ts_us - last_ts_us_ ) >= min_step_us;
     if ( enc )
