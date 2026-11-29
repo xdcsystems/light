@@ -1,7 +1,7 @@
 // throw_on: the one bridge from a Status to an exception, for the startup path
 // only (README, "Rules of the project", Errors: exceptions only at startup).
 // The text is "<context>: <status>"; main() prints it as "Fatal: <text>".
-// Not in core/: core/ code never throws.
+// Startup-only bridge in core/: frame-path core/ code never throws.
 
 #pragma once
 

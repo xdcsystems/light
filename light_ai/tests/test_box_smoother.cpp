@@ -1,6 +1,9 @@
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <sstream>
+#include <string>
 
 #include "render/box_smoother.hpp"
 #include "check.hpp"
@@ -25,6 +28,88 @@ namespace
     bool toward( float v, float from, float to )
     {
         return ( v >= from && v < to ) || ( v <= from && v > to );
+    }
+
+    // A file in the working directory (build/tests), removed on entry and on scope exit.
+    class TempFile
+    {
+    public:
+        explicit TempFile( const char* path ) : path_( path ) { std::remove( path_ ); }
+        ~TempFile() { std::remove( path_ ); }
+        TempFile( const TempFile& ) = delete;
+        TempFile& operator=( const TempFile& ) = delete;
+        const char* path() const { return path_; }
+        bool exists() const { return std::ifstream( path_ ).good(); }
+        std::string text() const
+        {
+            const std::ifstream in( path_ );
+            std::ostringstream os;
+            os << in.rdbuf();
+            return os.str();
+        }
+
+    private:
+        const char* path_;
+    };
+
+    // set_ts_log: silent on an empty path, a warning on an unopenable one.
+    void test_ts_log_open( TestRun& t )
+    {
+        std::ostringstream lout;
+        std::ostringstream lerr;
+        const Log log( lout, lerr );
+        BoxSmoother sm;
+        sm.set_ts_log( "", log );
+        CHECK( t, lerr.str().empty() );
+        sm.set_ts_log( "/nonexistent-dir/box.csv.ts", log );
+        CHECK( t, lerr.str() == "smoother: box-log-ts open failed for '/nonexistent-dir/box.csv.ts' - timestamp sidecar disabled\n" );
+        sm.log_frame( 0, DetList {}, DetList {}, 5, 640, 480 );  // nothing open: a no-op
+        CHECK( t, lout.str().empty() && !sm.has_log() );
+    }
+
+    // The sidecar alone: one "frame,ts_us,src_w,src_h" line per frame; has_log() stays false.
+    void test_ts_log_alone( TestRun& t )
+    {
+        std::ostringstream lout;
+        std::ostringstream lerr;
+        const Log log( lout, lerr );
+        const TempFile ts( "light_ai_tests_box_alone.csv.ts" );
+        {
+            BoxSmoother sm;
+            sm.set_ts_log( ts.path(), log );
+            CHECK( t, !sm.has_log() );
+            const DetList raw = one( det( 1, 2, 3, 4, 56 ) );
+            sm.log_frame( 7, raw, raw, 123456789012LL, 1280, 720 );
+            sm.log_frame( 8, raw, raw );  // the defaults
+        }  // closes the file
+        CHECK( t, ts.text() == "7,123456789012,1280,720\n8,-1,0,0\n" );
+        CHECK( t, lerr.str().empty() );
+    }
+
+    // The CSV is the same with and without the sidecar, and only set_ts_log creates a .ts file.
+    void test_ts_log_with_csv( TestRun& t )
+    {
+        std::ostringstream lout;
+        std::ostringstream lerr;
+        const Log log( lout, lerr );
+        const TempFile csv( "light_ai_tests_box_plain.csv" );
+        const TempFile no_ts( "light_ai_tests_box_plain.csv.ts" );
+        const TempFile both_csv( "light_ai_tests_box_both.csv" );
+        const TempFile both_ts( "light_ai_tests_box_both.csv.ts" );
+        {
+            BoxSmoother plain;
+            plain.set_log( csv.path(), log );
+            BoxSmoother both;
+            both.set_log( both_csv.path(), log );
+            both.set_ts_log( both_ts.path(), log );
+            const DetList raw = one( det( 1, 2, 3, 4, 56 ) );
+            plain.log_frame( 3, raw, raw, 1000, 640, 480 );
+            both.log_frame( 3, raw, raw, 1000, 640, 480 );
+        }
+        const std::string rows = "3,1,1\nraw,56,0.9,1,2,3,4\nsm,56,0.9,1,2,3,4\n";
+        CHECK( t, csv.text() == rows && both_csv.text() == rows );
+        CHECK( t, both_ts.text() == "3,1000,640,480\n" );
+        CHECK( t, !no_ts.exists() );
     }
 
     void test_filter_and_coast( TestRun& t )
@@ -277,6 +362,9 @@ void test_box_smoother( TestRun& t )
         sm.log_frame( 0, one( det( 1, 1, 1, 1, 0 ) ), out );  // no CSV open: a no-op
         CHECK( t, lout.str().empty() );
     }
+    test_ts_log_open( t );
+    test_ts_log_alone( t );
+    test_ts_log_with_csv( t );
     test_filter_and_coast( t );
     test_slow_ramp( t );
     test_wall_clock_expire( t );
