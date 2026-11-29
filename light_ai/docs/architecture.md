@@ -4,7 +4,7 @@ Deep technical reference for [`light_ai`](../README.md): module/header layout, e
 
 ## Modules & Headers
 
-The codebase contains **108 headers** under [`include/`](../include/) and **63 translation units** (62 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
+The codebase contains **109 headers** under [`include/`](../include/) and **63 translation units** (62 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
 
 ### Pipeline & Hardware Modules (`include/<folder>/`, `src/<folder>/`)
 
