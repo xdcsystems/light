@@ -15,6 +15,9 @@ anything (checkout, merge, commit, push, stash, reset).
 ## Commands (run from /mnt/nvme_data/linaro/Projects/light/light_ai)
 - Full gate (build + unit tests + TSan + clang-tidy):
       ./scripts/build.sh > build/gate.log 2>&1; echo rc=$?
+- Faster gate on the A76 cores, only with `light_ai` stopped, boot-time `isolcpus=4-7` active and cores 4-7 free
+  (CLAUDE.md, "Workflow"; do not start `light_ai` while it builds):
+      BUILD_ON_A76=1 ./scripts/build.sh > build/gate.log 2>&1; echo rc=$?
 - Narrower: SKIP_TIDY=1, SKIP_TSAN=1, and/or SKIP_TESTS=1 in front of ./scripts/build.sh.
 - Unit tests + TSan only: bash scripts/test.sh > build/test.log 2>&1; echo rc=$?
 - Live run (the main session gives the flags; default below):

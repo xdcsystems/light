@@ -76,7 +76,7 @@ One frame's path: V4L2 or HTTP MJPEG → `MppDecoder` (dma-buf YUV) → `RgaResi
 - **Canonical stream canvases (`NetEncoder`):** `1` source → `640×480` (letterbox band cropped 1:1 from NPU tensor); `2` sources → `1280×480` (`2×1`); `3–4` sources → `1280×960` (`2×2`, unused 4th cell stays gray). Multi-view sessions start on a gray canvas and hold frame `0` (IDR) until all configured tiles refresh or `200 ms` elapses (`SessionWarmup`).
 - **Thread & CPU affinity (`Pipeline`):** `AsyncLogSink` runs on Cortex-A55 (`cpu 0–3`), `SourceProber` runs on a dedicated background thread spawned before `Pipeline::run()` pins RT threads to Cortex-A76 (`cpu 4–7`, `cpu_affinity.hpp`): `pipeline main` (`cpu 4`, `SCHED_FIFO 80`), NPU pool workers (`--pool 3`, `cpu 5–7`, `SCHED_FIFO 70`), and `StreamOutput` (`A76`, `SCHED_FIFO 60`), with `mlockall`/`mallopt` and automatic `SCHED_OTHER` fallback when unprivileged. With `--reid-model`, `ReidWorker` (`BasicReidQueue`) runs an additional `SCHED_OTHER` async RKNN thread for person crops.
 
-For the full module & header map (107 headers / 62 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
+For the full module & header map (108 headers / 63 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
 
 ## Measured Performance
 
@@ -138,7 +138,7 @@ All **28 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--iou` | `0.0..1.0` — NMS IoU threshold *(default: `0.45`)*. |
 | `--core` | `0\|1\|2\|3\|4\|7` — NPU core mask (`0` auto, `1/2/4` = core 0/1/2, `3` = 0+1, `7` = 0+1+2; ignored when `--pool > 1`) *(default: `0`)*. |
 | `--pool` | `0\|1\|3` — NPU context pool (`0\|1` = single context, `3` = 3 parallel engines across cores 0–2) *(default: `0`)*. |
-| `--frames` | `>= 1` — Stop cleanly after `N` frames; `0` runs until `SIGINT`/`SIGTERM` *(default: `0`)*. |
+| `--frames` | `>= 1` — Stop cleanly after `N` frames. Omit the flag to run until `SIGINT`/`SIGTERM`; an explicit `--frames 0` is rejected *(default: `0`, no limit)*. |
 | `--net` | Enable network preview server (raw RGB24 NUT unless `--net-h264`) *(default: `false`)*. |
 | `--net-h264` | Encode preview with `h264_rkmpp` inside MPEG-TS *(default: `false`)*. |
 | `--net-port` | `1..65535` — Preview TCP listen port or UDP destination port *(default: `1234`)*. |
@@ -162,7 +162,7 @@ All **28 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 
 | Document | Scope |
 |---|---|
-| [`docs/architecture.md`](docs/architecture.md) | 104-header / 62-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
+| [`docs/architecture.md`](docs/architecture.md) | 108-header / 63-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
 | [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 72 test suites, and `scripts/` + `tools/` index. |
 | [`modules/ts_fanout/README.md`](modules/ts_fanout/README.md) | Standalone A55 MPEG-TS multi-viewer TCP fan-out relay (`:1234 → :1236`). |
 | [`docs/viewer.md`](docs/viewer.md) | Legacy Windows laptop `mpv` viewer guide and latency notes. |
