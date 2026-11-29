@@ -2598,7 +2598,9 @@ The reference is `min(30.0, native network fps) = 30.0`. The gap is `0.84 fps` b
   `24.5 s` of overlap, about `23.5 s` after the `1 s` warm-up. Queue depth is `0`; `hold_for_peer`, RGA / encode time and backpressure are not modelled; the interval
   between `flush_dirty()` polls is a model parameter (the real spacing was not measured; showing `4 ms` first is a
   choice). The traces come from other runs than 2A. The two loss columns come from a mirror of `advance_grid()` inside
-  the replay tool; they are an exact split of `30 - output` for that variant, not a prediction of what a change gains.
+  the replay tool. They split `30 - output` for that variant except for the lag of the admits behind the grid at the two
+  ends of the window: at most `0.001 fps` in five of the six two-trace variants and `0.016 fps` with the fixed step at a
+  `20 ms` poll (`30 - 29.36 = 0.64` against `0.66`). They are not a prediction of what a change gains.
 
 | Replay, both traces | output fps, mean (`4 ms` poll: min–max over offsets) | loss: step above `33333 us` | loss: phase reset |
 |---|---|---|---|
@@ -2613,7 +2615,7 @@ The reference is `min(30.0, native network fps) = 30.0`. The gap is `0.84 fps` b
     also leaves intervals under `10 ms` out of the samples (`14.0 %` of the network trace), which should raise the
     median too; that was not measured separately. A fixed step gains `0.48`–`0.50 fps` net (with more phase resets).
   - Phase reset: `advance_grid()` drops the grid phase once an admit is a full step late, and the missed ticks are not
-    caught up. With a fixed step this is the whole remaining loss (`0.29`–`0.66 fps`, depending on the poll interval).
+    caught up. With a fixed step this is the only loss term (`0.29`–`0.66 fps` in that column, depending on the poll interval).
     The network camera delivers in bursts (2B: `47.6 %` of intervals under `30 ms`, `dq_max` up to `242 ms`).
   - `publish()` / `flush_dirty()`: coarser polling raises the loss (`29.22` at `1 ms`, `28.89` at `20 ms`). With the
     network trace alone in the multi-view pacer the replay gives only `24.3`–`25.4 fps` (both steps), so the USB
