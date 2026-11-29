@@ -1,10 +1,12 @@
 #include <cerrno>
 #include <cstring>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include "check.hpp"
 #include "core/status.hpp"
+#include "core/throw_on.hpp"
 #include "suites.hpp"
 
 namespace
@@ -14,6 +16,30 @@ namespace
         std::ostringstream os;
         os << s;
         return os.str();
+    }
+
+    // what() of the std::runtime_error that throw_on() raises, or "(no throw)".
+    std::string thrown_text( const Status& st, const std::string& context )
+    {
+        try
+        {
+            throw_on( st, context );
+        }
+        catch ( const std::runtime_error& e )
+        {
+            return e.what();
+        }
+        return "(no throw)";
+    }
+
+    // throw_on: ok passes, every kind of failure throws "<context>: <status>".
+    void check_throw_on( TestRun& t )
+    {
+        CHECK_EQ( t, thrown_text( Status {}, "ctx" ), std::string( "(no throw)" ) );
+        CHECK_STR_EQ( t, thrown_text( make_status( Errc::Invalid, "bad arg" ), "init" ), "init: bad arg" );
+        CHECK_STR_EQ( t, thrown_text( errno_status( Errc::Busy, "bind", EADDRINUSE ), "net" ),
+                      std::string( "net: bind: " ) + std::strerror( EADDRINUSE ) );
+        CHECK_STR_EQ( t, thrown_text( sdk_status( Errc::Failed, "rknn_run", -5 ), "npu" ), "npu: rknn_run (rc -5)" );
     }
 }  // namespace
 
@@ -39,4 +65,6 @@ void test_status( TestRun& t )
     std::ostringstream os;
     os << ErrnoText { ENODEV } << '|' << ErrnoText { 9999 };
     CHECK_EQ( t, os.str(), std::string( std::strerror( ENODEV ) ) + '|' + std::strerror( 9999 ) );
+
+    check_throw_on( t );
 }

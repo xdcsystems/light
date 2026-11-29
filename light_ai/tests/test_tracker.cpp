@@ -253,6 +253,73 @@ namespace
         }
     }
 
+    // Only track 1 is alive in `life`, and no detection has moved or resized it.
+    bool only_untouched( const TrajList& out, TrackLife life )
+    {
+        return out.n == 1 && out.d[0].id == 1 && out.d[0].state == life && out.d[0].cx == 500.0f && out.d[0].bw == 100.0f;
+    }
+
+    // Spawn dedupe (kSpawnDedupeGate = Associator::kIoUGate / 2 = 15) against a coasting CONF track: a still
+    // 100x200 person misses 1..4 frames (gap <= 160 ms, under kConfMaxAgeMs).
+    void check_coasting_conf_dedupe( TestRun& t )
+    {
+        Tracker trk;
+        TrajList out;
+        const int64_t ts = stand( trk, out, 5, 0 );  // last match at 160 ms
+        trk.update( DetList {}, ts, out );
+        CHECK( t, only_untouched( out, TRACK_CONF ) );
+        // 320x200: 320 % of the track width fails both size gates (200 %, 300 %), and the area is over 1.15x
+        // the track's, so no containment dedupe: the IoU 20000 / 64000 = 0.3125 alone suppresses it.
+        trk.update( one( person( 500, 400, 320, 200 ) ), ts + kFrameUs, out );
+        CHECK( t, only_untouched( out, TRACK_CONF ) );
+        // Squeezed 30x200: 30 % of the width, under kSizeMin (40 %). IoU 0.30; it is nested too (IoA 1.0).
+        trk.update( one( person( 500, 400, 30, 200 ) ), ts + 2 * kFrameUs, out );
+        CHECK( t, only_untouched( out, TRACK_CONF ) );
+        // 75 px aside: IoU 25 / 175 = 0.143 is under the round-2 and dedupe gates, IoA 0.25: a second person.
+        trk.update( one( person( 575, 400, 100, 200 ) ), ts + 3 * kFrameUs, out );
+        CHECK( t, out.n == 2 );
+        CHECK( t, out.d[0].id == 1 && out.d[0].state == TRACK_CONF && out.d[0].cx == 500.0f );
+        CHECK( t, out.d[1].id == 2 && out.d[1].state == TRACK_TENT );
+    }
+
+    // A 100x200 track seen once, one missed frame, then the same box `dx` px aside.
+    TrajList beside_coasting_tent( float dx )
+    {
+        Tracker trk;
+        TrajList out;
+        trk.update( one( person( 500, 400, 100, 200 ) ), 0, out );
+        trk.update( DetList {}, kFrameUs, out );
+        trk.update( one( person( 500.0f + dx, 400, 100, 200 ) ), 2 * kFrameUs, out );
+        return out;
+    }
+
+    // Round 2 never pairs a TENT track: a size-consistent box with 0.15 <= IoU < 0.30 misses round 1 and
+    // meets only the spawn dedupe.
+    void check_coasting_tent_dedupe( TestRun& t )
+    {
+        CHECK( t, only_untouched( beside_coasting_tent( 60.0f ), TRACK_TENT ) );  // IoU 40 / 160 = 0.25
+        CHECK( t, only_untouched( beside_coasting_tent( 73.0f ), TRACK_TENT ) );  // IoU 27 / 173 = 0.156
+        const TrajList apart = beside_coasting_tent( 75.0f );                     // IoU 25 / 175 = 0.143
+        CHECK( t, apart.n == 2 );
+        CHECK( t, apart.d[0].id == 1 && apart.d[0].state == TRACK_TENT && apart.d[0].cx == 500.0f );
+        CHECK( t, apart.d[1].id == 2 && apart.d[1].state == TRACK_TENT );
+    }
+
+    // A DEAD ghost does not own its spot: a person at the very same place spawns at once.
+    void check_dead_ghost_respawn( TestRun& t )
+    {
+        Tracker trk;
+        TrajList out;
+        stand( trk, out, 5, 0 );                // last match at 160 ms
+        trk.update( DetList {}, 600000, out );  // a 440 ms gap, over kConfMaxAgeMs
+        // The spawn point of the trail is younger than 4 s: the ghost stays in out.
+        CHECK( t, out.n == 1 && out.d[0].id == 1 && out.d[0].state == TRACK_DEAD && out.d[0].n_pts > 0 );
+        trk.update( one( person( 500, 400, 100, 200 ) ), 640000, out );
+        CHECK( t, out.n == 2 );
+        CHECK( t, out.d[0].id == 1 && out.d[0].state == TRACK_DEAD );
+        CHECK( t, out.d[1].id == 2 && out.d[1].state == TRACK_TENT );
+    }
+
     // M-14: a non-finite or empty person det neither spawns nor updates a
     // track; the live track keeps a finite state.
     void check_unusable_dets( TestRun& t )
@@ -372,7 +439,7 @@ namespace
     }
 
     // vx after a 600x1000 person stands 3 frames and jumps 300 px in one frame
-    // (IoU 1/3: still a round-1 match; the unclamped velocity is above 500 px/s).
+    // (IoU 1/3: still a round-1 match; the unclamped velocity is about 1180 px/s).
     // The frame size only sets the clamp: the boxes need not fit inside it.
     float jump_vx( int frame_w, int frame_h )
     {
@@ -392,7 +459,7 @@ namespace
         const float vx_big = jump_vx( 2560, 1920 );
         CHECK( t, vx_small == 250.0f );
         CHECK( t, vx_ref == 500.0f );
-        CHECK( t, vx_big > 500.0f && vx_big <= 1000.0f );
+        CHECK( t, vx_big == 1000.0f );
         CHECK( t, vx_small < vx_big );
         CHECK( t, jump_vx( 0, 0 ) == vx_ref );
 
@@ -404,6 +471,21 @@ namespace
             trk.update( one( person( 1000, 800, 600, 1000 ) ), ts, out, 2560, 1920 );
         trk.update( one( person( 1300, 800, 600, 1000 ) ), ts, out );
         CHECK( t, out.n == 1 && out.d[0].vx == 500.0f );
+    }
+
+    // After a 2560x1920 session and reset(), default updates clamp at 500 px/s again. update() sets the
+    // clamp on every call, so this pins the behaviour, not the assignment inside reset().
+    void check_v_clamp_reset( TestRun& t )
+    {
+        Tracker trk;
+        TrajList out;
+        trk.update( one( person( 1000, 800, 600, 1000 ) ), 0, out, 2560, 1920 );
+        trk.reset();
+        int64_t ts = 0;
+        for ( int i = 0; i < 3; ++i, ts += kFrameUs )
+            trk.update( one( person( 1000, 800, 600, 1000 ) ), ts, out );
+        trk.update( one( person( 1300, 800, 600, 1000 ) ), ts, out );
+        CHECK( t, out.n == 1 && out.d[0].id == 1 && out.d[0].vx == 500.0f );
     }
 }  // namespace
 
@@ -495,6 +577,9 @@ void test_tracker( TestRun& t )
         CHECK_NEAR( t, out.d[0].bw, 100.0f, 1e-2f );  // the squeezed box never reached the filter
     }
     check_spawn_gates( t );
+    check_coasting_conf_dedupe( t );
+    check_coasting_tent_dedupe( t );
+    check_dead_ghost_respawn( t );
     // Capacity: 16 track slots; the 17th person is dropped.
     {
         Tracker trk;
@@ -525,4 +610,5 @@ void test_tracker( TestRun& t )
     check_ch11_clipped_ramp( t );
     check_v_clamp_scale( t );
     check_v_clamp_update( t );
+    check_v_clamp_reset( t );
 }
