@@ -2150,3 +2150,66 @@ log time of `playback restart complete`.
 - The fan-out unit logs at most `6` lines per `60 s` (`LogRateLimitBurst=6`), so its journal shows no later events.
 - Latency, picture quality and timestamp behaviour with the flags were not checked. The viewer command of
   `docs/viewer.md` and the client settings are unchanged.
+
+---
+
+## Multi-view pacing by the fastest source, `nominal_fps=30`, `net_gop=75` (2026-11-29, `feat/pacer-fastest-multiview`)
+
+Three settings that change together:
+
+- `EncodePacer::slowest_period_us()` is now `fastest_period_us()`: in multi-view VFR the grid step is the smallest
+  rolling-median period among the active sources (not stale, at least 3 samples), clamped to `[33.3 ms, 200 ms]`; with
+  no usable source it stays `33.3 ms`. A fast source that goes silent for more than `1 s` drops out, and the step falls
+  back to the slower one. The backpressure floors (`50` / `80` / `150 ms`), the pause and the `40 ms` heavy-backlog
+  floor are unchanged and still apply on top.
+- `EncoderConfig::nominal_fps()` in VFR is `30` (was `25`). `h264_rkmpp` CBR budgets `bit_rate / nominal_fps` per
+  frame (see the VFR encoder pitfall in `architecture.md`), so `25` at a `30 fps` pace would overshoot to about `120%`
+  of `net_bitrate`. The auto GOP becomes `30` frames. **Single view is affected too:** at an unchanged pace each frame
+  now gets `66.7` instead of `80 kbit`; at `25 fps` that is about `1667 kbps` (derived; the 1-cam bitrate was not
+  measured).
+- `net_gop = 75` in `scripts/light_ai.ini.example` (was `50`): IDR period about `2.5 s` at `30 fps`.
+
+No issue: the plan was approved by the user directly. Tier 2 (pacing / rate control) with an explicit exception from the
+fuzzer: no new parser, lock, queue, or OS / driver API. Rule 9 rests on the `h264_rkmpp` CBR behaviour recorded in
+`architecture.md` and on the live comparison below. **After the merge, set `net_gop = 75` in the local, untracked
+`build/light_ai.ini`;** the runs below passed `--net-gop 75` on the command line.
+
+Checks on the board:
+
+- Full gate `rc=0`, no compiler warnings: `72` unit suites / `10,467` checks, `11` TSan suites / `6,209` checks, both
+  tidy passes `0` findings; `rules_lint.sh`: `247` files, `0` findings, `6` allowlisted.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+
+Live, `scripts/run.sh --net-gop 75` (`pool=3`, VFR), viewer on the fan-out, no warning or error lines. 2-cam: USB `s0`
+(`25 fps`) + MJPEG `s1` (about `30 fps`), windows 2-5; ranges are per window, `max` is the largest. "Before" is the
+`PR #158` run (`gop 50`, `1500` frames), "after" this branch (`1800` frames). The runs are sequential, not simultaneous:
+the scene and the Wi-Fi channel were not controlled.
+
+| 2-cam | before (`PR #158`) | after |
+|---|---|---|
+| output FPS (`admit` / 5 s) | `25.0-25.4` | `28.0-28.8` |
+| `admit` / `skip` per window | `125-127` / `204-223` | `140-144` / `185-196` |
+| `s0` `pub_avg` / `pub_max`, ms | `35.4-36.1` / `60.4` | `35.0-35.9` / `62.5` |
+| `s1` `pub_avg` / `pub_max`, ms | `33.9-35.1` / `64.8` | `32.6-34.7` / `60.0` |
+| `lat_avg` / `lat_max`, ms | `40.8-42.6` / `66.4` | `39.1-40.9` / `67.2` |
+| `dt_max`, ms | `58.0-60.8` | `53.6-58.7` |
+| `qflush` / `clamp` / `eagain` (enc) | `0` / `0` / `0` | `0` / `0` / `0` |
+| bitrate on wire, Mbit/s | `1.61` (not re-measured) | `2.03` |
+| largest IDR vs `65521` B | not measured | `43055` B (below) |
+
+- The output stays below the `~30 fps` of `s1`; the cause of the gap was not isolated. The latency differences are small
+  and are not claimed as an improvement. The higher wire bitrate is the expected cost of the faster pace and the new
+  budget.
+- Capture of the first `18 s` (raw TCP from the fan-out, `4,559,000` bytes, PTS span `17.93 s`, `28.2 fps`): `2.03 Mbit/s`
+  on wire, `1869 kbps` elementary stream (`2000 * 28.2 / 30` = `1880`). IDR: `7`, average `37010`, largest `43055` B;
+  P: average `7894`, largest `20959` B; IDR period `2.59-2.74 s`. `506` complete video PES: `PES_packet_length` `> 0`
+  and equal to the byte count on all, `0` over `65521` B, `0` continuity errors on the video PID; `ffprobe` printed
+  nothing on stderr.
+- 1-cam USB `s0`, `800` frames, windows 2-6: `25.0 fps`, `admit 125` / `skip 0`, `lat_avg` / `lat_max` `40.0-40.1` /
+  `42.6 ms`, `dt_max 42.5 ms`, `qflush 0`; the `PR #158` run had the same rate and latency (`lat_max 42.7`).
+- A headless `mpv` on a Windows client (`--vo=null --ao=null --cache=no --profile=low-latency
+  --demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096`, `300` frames of a live 2-cam session): `rc=0`,
+  `playback restart complete` at `0.12 s`, `0` VO and decoder drops, `0` decoder error lines before or after it. With
+  no display output this covers transport and decode only. After the client left, `admit` fell to `0`.
+- Not run: a long viewer soak with `gop 75`, a real-display viewer, induced backpressure on the live link (the levels
+  over the new base step are covered by unit tests), a 1-cam bitrate capture.

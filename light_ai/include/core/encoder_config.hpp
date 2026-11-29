@@ -78,9 +78,9 @@ struct EncoderConfig
 {
     bool vfr() const { return fps <= 0; }  // --net-fps 0: follow the source, pts from publish times
     // Rate-control fps: VFR still needs a number (0/1 reaches MPP as the auto marker and the
-    // CBR per-frame budget collapses): nominal 25 (h264_rkmpp CBR budgets bit_rate / 25 per frame,
-    // so VFR pacing below 25 fps scales output proportionally, e.g. ~80% at 20 fps multi-view).
-    int nominal_fps() const { return vfr() ? 25 : fps; }
+    // CBR per-frame budget collapses): nominal 30, the multi-view pacing cap (h264_rkmpp CBR budgets
+    // bit_rate / 30 per frame, so output scales with the paced rate, e.g. ~2/3 of bit_rate at 20 fps).
+    int nominal_fps() const { return vfr() ? 30 : fps; }
     // GOP size in frames: gop_override > 0 uses the configured value; 0 = auto 1 s.
     int gop() const { return gop_override > 0 ? gop_override : ( vfr() ? nominal_fps() : fps ); }
     // The bitrate the encoder and the stream header use: bitrate_kbps <= 0

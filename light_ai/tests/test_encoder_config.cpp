@@ -127,15 +127,15 @@ namespace
         c.layout = make_stream_layout( 640, 640, kBand43, 1 );
         c.fps = 30;
         CHECK( t, !c.vfr() && c.nominal_fps() == 30 && c.gop() == 30 );
-        c.fps = 0;  // follow the source: nominal 25 for rate control, GOP 1 s of it
-        CHECK( t, c.vfr() && c.nominal_fps() == 25 && c.gop() == 25 );
+        c.fps = 0;  // follow the source: nominal 30 for rate control, GOP 1 s of it
+        CHECK( t, c.vfr() && c.nominal_fps() == 30 && c.gop() == 30 );
         c.layout = make_stream_layout( 640, 640, kBand43, 3 );
-        CHECK( t, c.nominal_fps() == 25 && c.gop() == 25 );
+        CHECK( t, c.nominal_fps() == 30 && c.gop() == 30 );
         c.fps = 25;
         CHECK( t, c.nominal_fps() == 25 && c.gop() == 25 );
         c.fps = 0;
-        c.gop_override = 50;
-        CHECK( t, c.nominal_fps() == 25 && c.gop() == 50 );
+        c.gop_override = 75;
+        CHECK( t, c.nominal_fps() == 30 && c.gop() == 75 );
         c.fps = 30;
         c.gop_override = 60;
         CHECK( t, c.nominal_fps() == 30 && c.gop() == 60 );

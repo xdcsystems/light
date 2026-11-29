@@ -51,16 +51,17 @@ H264Encoder::H264Encoder( const EncoderConfig& cfg, const Log& log ) : log_( log
     ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
     // net-fps 0 = follow the source. The codec gets the native
     // MPEG-TS time base (1/90000) and stamps pts from the real publish
-    // times (VFR): night ~25, day up to 30 — no fixed ceiling. The GOP
-    // stays 25 so a late joiner still waits at most about one second.
+    // times (VFR): single view follows every publish, multi-view the fastest
+    // source up to ~30 (EncodePacer). The auto GOP is 30 frames (about one
+    // second at 30 fps) for a late joiner; --net-gop overrides it.
     // CFR keeps the legacy 1/fps setup verbatim.
     ctx->time_base = cfg.vfr() ? AVRational { 1, 90000 } : AVRational { 1, cfg.fps };
     // VFR: rc still needs a numeric fps — 0/1 reaches MPP as the auto
     // marker (65535) and the CBR per-frame budget collapses (stream
-    // dries to ~83 kbps). EncoderConfig::nominal_fps() stays at 25 for
-    // rate control so h264_rkmpp allocates bit_rate / 25 per frame; when
-    // VFR pacing runs below 25 fps (e.g. ~20 fps multi-view), actual CBR
-    // output scales proportionally (~20/25 = 80% of net_bitrate).
+    // dries to ~83 kbps). EncoderConfig::nominal_fps() is 30 for rate
+    // control, so h264_rkmpp allocates bit_rate / 30 per frame: output
+    // holds about net_bitrate at 30 fps and scales with the paced rate
+    // below it (e.g. ~20/30 = 2/3 of net_bitrate at 20 fps).
     ctx->framerate = AVRational { cfg.nominal_fps(), 1 };
     ctx->bit_rate = cfg.bit_rate();
     // gop_size reaches MPP as rc:gop (rkmpp_set_enc_cfg):

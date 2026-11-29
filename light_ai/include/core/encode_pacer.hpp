@@ -4,9 +4,10 @@
 //   multi-view: frames of different sources finish at their own native rates;
 //     a frame before the next phase-locked grid tick only updates its tile in
 //     the composite canvas. The grid step is 1/fps in CFR, or in follow-source
-//     mode (fps <= 0) the rolling-median period of the slowest active source
-//     (clamped to [33.3 ms, 200 ms], at least 40 ms while the packet queue
-//     holds kHeavyDepth packets or head age reaches kHeavyAgeUs);
+//     mode (fps <= 0) the rolling-median period of the fastest active source
+//     (clamped to [33.3 ms, 200 ms], so at most ~30 fps; at least 40 ms while
+//     the packet queue holds kHeavyDepth packets or head age reaches
+//     kHeavyAgeUs);
 //   transport backpressure (Stage 10): tracks PacketQueue depth and oldest
 //     packet age (aligned with PacketQueue::kDefaultMaxAgeUs = 300 ms) plus
 //     overflow flushes across levels 0..3 with hysteresis (fast step-down on
@@ -49,14 +50,14 @@ public:
 public:
     EncodePacer( int nsrc, int fps ) noexcept : nsrc_( nsrc ), fps_( fps ) {}
 
-    // Record a source publish time so multi-view VFR paces to the slowest active source.
+    // Record a source publish time so multi-view VFR paces to the fastest active source.
     void observe_source( int src_idx, int64_t ts_us ) noexcept;
 
     // Record a PacketQueue overflow flush to escalate backpressure immediately.
     void observe_flush( int64_t ts_us, uint32_t epoch ) noexcept;
 
-    // Estimated step (us) of the slowest active source in multi-view VFR.
-    int64_t slowest_period_us( int64_t now_us ) const noexcept;
+    // Estimated step (us) of the fastest active source in multi-view VFR.
+    int64_t fastest_period_us( int64_t now_us ) const noexcept;
 
     int backpressure_level() const noexcept { return bp_level_; }
     bool backpressure_paused() const noexcept { return bp_paused_; }
