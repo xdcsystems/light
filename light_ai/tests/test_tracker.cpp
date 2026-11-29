@@ -67,8 +67,8 @@ namespace
         CHECK( t, out.d[0].n_pts > 10 );
 
         std::array<TrajPoint, 20> pts {};
-        const int n = trk.recent_points( 1, 1, pts.data(), 20 );
-        CHECK( t, n == 20 );  // capped by dst_cap
+        const int n = trk.recent_points( 1, 1, pts );
+        CHECK( t, n == 20 );  // capped by the buffer size
         bool ordered = true;
         for ( int k = 1; k < n; ++k )
             ordered = ordered && pts[k].ts_us > pts[k - 1].ts_us && pts[k].x > pts[k - 1].x;
@@ -76,14 +76,17 @@ namespace
         CHECK_NEAR( t, pts[n - 1].x, cx, 20.0f );  // the newest point is always included
 
         std::array<TrajPoint, 20> sparse {};
-        const int ns = trk.recent_points( 1, 4, sparse.data(), 20 );
+        const int ns = trk.recent_points( 1, 4, sparse );
         CHECK( t, ns == ( out.d[0].n_pts + 3 ) / 4 || ns == 20 );
         CHECK( t, sparse[ns - 1].ts_us == pts[n - 1].ts_us );  // stride keeps the newest
 
-        CHECK( t, trk.recent_points( 99, 1, pts.data(), 20 ) == 0 );  // unknown id
-        CHECK( t, trk.recent_points( 1, 0, pts.data(), 20 ) == 0 );   // bad stride
-        CHECK( t, trk.recent_points( 1, 1, nullptr, 20 ) == 0 );
-        CHECK( t, trk.recent_points( 1, 1, pts.data(), 0 ) == 0 );
+        std::array<TrajPoint, 2> tail {};
+        CHECK( t, trk.recent_points( 1, 1, tail ) == 2 );  // truncated to N: the two newest, oldest first
+        CHECK( t, tail[0].ts_us == pts[n - 2].ts_us && tail[1].ts_us == pts[n - 1].ts_us );
+
+        CHECK( t, trk.recent_points( 99, 1, pts ) == 0 );  // unknown id
+        CHECK( t, trk.recent_points( 1, 0, pts ) == 0 );   // bad stride
+        CHECK( t, trk.recent_points( 1, -1, pts ) == 0 );
     }
 
     void check_ch10_dead_eviction( TestRun& t )

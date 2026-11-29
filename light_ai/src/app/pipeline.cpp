@@ -273,12 +273,18 @@ Status Pipeline::run()
     watchdog_.notify_ready();
     watchdog_.ping_now( t0_ );
 
+    // A fatal step leaves the loop like a stop: in-flight frames are drained and
+    // the summaries printed before its Status is returned.
+    Status fatal_st;
     for ( int i = 0; ( cfg_.frames <= 0 || i < cfg_.frames ) && !stop_.requested(); )
     {
         Status fst;
         const Step r = step( ok, fst );
         if ( r == Step::Fatal )
-            return fst;
+        {
+            fatal_st = fst;
+            break;
+        }
         if ( r == Step::Stop )
             break;
         i += r == Step::Dispatched ? 1 : 0;
@@ -286,12 +292,14 @@ Status Pipeline::run()
     watchdog_.notify_stopping();
     if ( stop_.requested() )
         log_.info() << "stop: signal received, draining and flushing...\n";
+    if ( !fatal_st.ok() )
+        log_.info() << "stop: fatal error, draining and flushing...\n";
     while ( !pool_.empty() )
         ok += publish_oldest();
     output_.drain();
     t_.report_total();
     output_.summary( ok, std::chrono::duration<double>( clk::now() - t0_ ).count(), sources_.reconnects() );
-    return {};
+    return fatal_st;
 }
 
 int Pipeline::publish_oldest() noexcept
