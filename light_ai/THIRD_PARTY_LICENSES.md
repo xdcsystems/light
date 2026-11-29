@@ -6,7 +6,7 @@
 
 | Layer | Component | License | Distributed in Git | Key Obligations / Notes |
 |---|---|---|---|---|
-| **Project source** | `light_ai` (`include/`, `src/`, `tests/`, `scripts/`, `tools/`) | **MIT** | Yes | Retain copyright and MIT permission notice ([LICENSE](LICENSE)) |
+| **Project source** | `light_ai` (`include/`, `src/`, `modules/`, `tests/`, `scripts/`, `tools/`) | **MIT** | Yes | Retain copyright and MIT permission notice ([LICENSE](LICENSE)) |
 | **Vendored C/C++** | [`externals/inih`](externals/inih/LICENSE.txt) (`ini.c`, `ini.h`) | **BSD-3-Clause** (New BSD) | Yes | Retain Ben Hoyt copyright notice and BSD-3 disclaimer |
 | **Font glyph data** | [`include/core/glyph_font_table.hpp`](include/core/glyph_font_table.hpp): DejaVu Sans 2.37 (`fonts-dejavu-core`) rasterized at 22 px by [`tools/gen_glyph_font.py`](tools/gen_glyph_font.py) | **Bitstream Vera Fonts license + DejaVu changes (public domain)** | Yes (bitmap data only, no font file) | Keep the copyright, trademark and permission notice ([`externals/fonts/DejaVu-LICENSE`](externals/fonts/DejaVu-LICENSE)) with every copy; modified fonts may not use the Bitstream / Vera names |
 | **System SDK (OS)** | `rockchip_mpp` (`rk_mpi.h`) | **Apache-2.0** | No (system lib) | Apache-2.0 notice and patent grant |

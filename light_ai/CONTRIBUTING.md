@@ -31,12 +31,13 @@ Each rule is marked **(gate)**, **(review)** or both. **(gate)** means `scripts/
 - **Startup-only exceptions** (review)**:** `std::runtime_error` (via [`throw_on`](include/core/throw_on.hpp) when wrapping a `Status`) is permitted only on the startup path (constructors and `Pipeline` initialization).
 - **`noexcept` frame path & threads** (`catch (...)`: gate, `custom-no-catch-all`; the rest: review)**:** Frame processing and thread bodies are `noexcept`: no exceptions are thrown and there is no `catch (...)` in the frame path. Exactly one `catch (...)` exists, a startup thread-launch rethrow (`InferencePool::start_workers`), allowlisted with `NOLINT(custom-no-catch-all): <reason>`.
 
-  Legitimate `catch (const std::exception&)` sites outside the frame path:
+  The legitimate typed `catch` sites:
   - [`src/main.cpp`](src/main.cpp): top-level startup `try`/`catch` logs `Fatal:` and returns exit code `3`.
   - [`include/platform/log_sink.hpp`](include/platform/log_sink.hpp): `AsyncLogSink` flusher thread is `noexcept` and catches `const std::exception&` around stream `write`/`flush`/drop-notice formatting.
   - [`include/platform/pi_mutex.hpp`](include/platform/pi_mutex.hpp): `PiMutex` constructor catches `const std::exception&` around its `PTHREAD_PRIO_INHERIT` fallback warning.
   - [`src/sys/cpu_affinity.cpp`](src/sys/cpu_affinity.cpp): `pin_current_thread_rt`, `lock_process_memory`, and `configure_rt_allocator` are `noexcept` and catch `const std::exception&` from their `Log` stream (the line is dropped, the best-effort RT setup stands).
-  `MediaSource` catches `std::bad_variant_access` only on the startup `emplace`.
+  - [`include/platform/joining_thread.hpp`](include/platform/joining_thread.hpp): `JoiningThread::join() noexcept` catches `const std::system_error&` around `joinable()` / `join()`.
+  - [`include/source/media_source.hpp`](include/source/media_source.hpp): the 9 `std::visit` dispatchers of `MediaSource` (6 are frame-path calls: `dequeue`, `requeue`, `buffer`, `poll_fd`, `last_cap_us` and `skip_parts_cnt`; `width`, `height` and `teardown`, used only on attach / detach, are outside it) catch `const std::bad_variant_access&`. It is reachable only on a variant left valueless by a failed startup `use_net()` `emplace`; each handler maps it to the method's fallback result or does nothing.
 
 ## Output Side vs. Recognition Invariant (review)
 

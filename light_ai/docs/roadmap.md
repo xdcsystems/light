@@ -388,7 +388,9 @@ under `README.md`. References map to [Platform constraints](architecture.md#veri
       format flags — ffplay autodetects MPEG-TS. Follow-up if backlog
       ever accumulates: source pts from
       camera wallclock instead of the fixed 3600-tick step (21-26 real
-      FPS vs 25 declared); muxer omit_video_pes_length stays untouched.
+      FPS vs 25 declared); muxer omit_video_pes_length stayed untouched at
+      that time. Closed 2026-11-28 by PR #157: the MPEG-TS muxer now sets
+      `omit_video_pes_length=0`.
       2026-10-31, from the mpv viewer session: the next latency front is
       the board encoder — GOP 25 frames or shorter (start and post-drop
       recovery are keyframe-bound), B-frames off, UDP/RTP instead of TCP
@@ -760,3 +762,14 @@ Completed on `fix/audit-p0` (up to `3ccd8ae`, PR #71; merged into `master` in PR
       Replaced idle `sleep_for(1 ms)` V4L2 polling in `SourceSet`/`SourceSupervisor` with event-driven `::poll(2)` (`wait_any()`, dropping `/dev/video20` `eagain` from `~1500/5 s` to `0` across 2- and 4-source runs) and added zero-alloc lock-free `[perf] reid` counters (`crops / drops / matches / ms_max`).
 - [x] **Multi-viewer MPEG-TS fan-out relay (`694e35d`, PR `#141`):**
       Added standalone single-file C++17 `epoll_pwait` relay in [`modules/ts_fanout/`](../modules/ts_fanout/README.md) (`127.0.0.1:1234 -> 0.0.0.0:1236`, A55 `cpu 0-3`, `0.1%` CPU, on-demand upstream with `1500 ms` idle grace preserving `enc=0.0 ms`, `188 B` `0x47` packet alignment, per-client `256 KiB` ring buffers with zero HoL-blocking).
+
+## Post-#141: Hardening, Code Audit and Latency Cycle (`PR #142`–`#162`)
+
+- [x] **Hardening and tracker tuning (`PR #142`–`#146`):** V4L2 `O_NONBLOCK` and Stage 10 backpressure aligned with the 300 ms `PacketQueue` (`#142`); RT/network/CV/RK3588 hardening from a 6-domain engineering audit (`#143`); `eventfd` instead of the `SIGUSR1` poll wakeup, P3 hardening, `modules/` moved under `light_ai/` (`#144`); immediate non-blocking CPU fallback on a GPU fence failure (`#145`); Optuna Kalman and person-box filter parameters to cut lag (`#146`).
+- [x] **Code audit refactors (`PR #147`–`#149`):** RAII, diagnostics and include cleanup (`#147`); deduplication (`#148`); `NonCopyable<T>` / `NonMovable<T>` bases (`#149`).
+- [x] **Code audit fixes (`PR #150`–`#156`):** 4 P0 (`#150`); 15 P1 (`#151`); `BUILD_ON_A76=1` build launcher (`#152`); `signalfd` waiter and `BufferedSocket` DNS hardening (`#153`); 12 P2 (`#154`); review MINORs with 4 P3, and 4 P2 (`#155`); polish items, IRQ affinity A/B (baseline kept) and 2-camera live validation (`#156`).
+- [x] **MPEG-TS video PES length (`PR #157`):** `omit_video_pes_length=0`, so video PES packets that fit carry `PES_packet_length` (closes the muxer note of M3.9).
+- [x] **Latency telemetry and pacing (`PR #158`, `#159`):** dequeue -> publish and dequeue -> encode-entry latency in the `[perf]` lines (`#158`); multi-view VFR pacing by the fastest active source, VFR rate control at `nominal_fps=30`, `net_gop=75` in `light_ai.ini.example` (`#159`).
+- [x] **Code-reuse rule (`PR #160`):** reuse existing types, helpers and functions before introducing new ones ([`CONTRIBUTING.md`](../CONTRIBUTING.md#coding-rules)).
+- [x] **NPU done wakeup (`PR #161`):** the `InferencePool` completion `eventfd` (`done_fd_`) wakes `wait_any()`; `[perf] enc` reports `flush_dirty()` encodes separately as `dlat_avg` / `dlat_max`.
+- [x] **Reliability bug batch (`PR #162`):** a truncated MJPEG fragment counts as a decode error, the net-source skip streak no longer raises a false `EIO` after a good frame, `connect()` shares its time budget among the resolved addresses, and a `quit_fd_` poll error requests stop. Records and `Not run` lists of this cycle: [state.md](state.md).
