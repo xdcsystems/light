@@ -37,7 +37,7 @@ Each rule is marked **(gate)**, **(review)** or both. **(gate)** means `scripts/
   - [`include/platform/pi_mutex.hpp`](include/platform/pi_mutex.hpp): `PiMutex` constructor catches `const std::exception&` around its `PTHREAD_PRIO_INHERIT` fallback warning.
   - [`src/sys/cpu_affinity.cpp`](src/sys/cpu_affinity.cpp): `pin_current_thread_rt`, `lock_process_memory`, and `configure_rt_allocator` are `noexcept` and catch `const std::exception&` from their `Log` stream (the line is dropped, the best-effort RT setup stands).
   - [`include/platform/joining_thread.hpp`](include/platform/joining_thread.hpp): `JoiningThread::join() noexcept` catches `const std::system_error&` around `joinable()` / `join()`.
-  - [`include/source/media_source.hpp`](include/source/media_source.hpp): the 9 `std::visit` dispatchers of `MediaSource` (`dequeue` and `requeue` are frame-path calls) catch `const std::bad_variant_access&`. It is reachable only on a variant left valueless by a failed startup `use_net()` `emplace`; each handler maps it to the method's fallback result or does nothing.
+  - [`include/source/media_source.hpp`](include/source/media_source.hpp): the 9 `std::visit` dispatchers of `MediaSource` (6 are frame-path calls: `dequeue`, `requeue`, `buffer`, `poll_fd`, `last_cap_us` and `skip_parts_cnt`; `width`, `height` and `teardown`, used only on attach / detach, are outside it) catch `const std::bad_variant_access&`. It is reachable only on a variant left valueless by a failed startup `use_net()` `emplace`; each handler maps it to the method's fallback result or does nothing.
 
 ## Output Side vs. Recognition Invariant (review)
 

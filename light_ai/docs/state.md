@@ -510,7 +510,7 @@ are the pure figures; prod steady-state [timing] figures are NOT pure
 | CPU \~8% user (vmstat) | pool + h264 stream live | — | prod | 11-02 | VERIFIED live: whole pipeline incl. encoder muxes on \~8% user CPU across cores; consistent with 18.6 s/600f registry row | 
 | GPU practically idle | debugfs mali0 dvfs_utilization | — | prod | 11-02 | VERIFIED live: busy/idle ticks never fire (batch draw per frame is below the DVFS tick granularity), cur_freq stays 1 GHz in performance; boxes render (visual confirmation) — counter-blind, not draw-dead |
 | -mcpu=cortex-a76 -mtune=cortex-a76.cortex-a55 | CMakeLists TARGET_CPU_FLAGS A/B | int8_mmse_v5, 960p | prod, h264 pull, viewer attached | 11-02 | NO EFFECT vs -mcpu=cortex-a76: sum 95.2-95.8 ms / \~20.0 FPS both — camera-bound, inference lives on the NPU. Kept as documentation of intent. The dot form is legal only in -mtune (GCC 10.2 rejects -mcpu=cortex-a76+cortex-a55: "+" there means a feature modifier) |
-| sum \~39.7-40.1 ms / \~25.2 FPS, both runs | fp16-reference check, DAY half, [timing] | int8_mmse_v5 vs fp16, 960p | prod, live /dev/video20, 600 frames each, --core 7, pool 1, viewer attached | 2026-11-04 | sum under steady CFR \~39.7-40.1 ms is pacing, infer + mirrored cam is the load signal (infer v5 23.5-23.8 vs fp16 27.4-27.5 ms; cam 12.8-13.6 vs 8.2-8.3 ms) |
+| sum \~39.7-40.1 ms / \~25.2 FPS, both runs | fp16-reference check, DAY half, [timing] | int8_mmse_v5 vs fp16, 960p | prod, live /dev/video20, 600 frames each, --core 7, pool 1, viewer attached | 11-04 | sum under steady CFR \~39.7-40.1 ms is pacing, infer + mirrored cam is the load signal (infer v5 23.5-23.8 vs fp16 27.4-27.5 ms; cam 12.8-13.6 vs 8.2-8.3 ms) |
 
 ## Shutdown observations (2026-11-02): MPP prints on the graceful exit — CLOSED (b8b0bab, 7c0d6d9, 6fa82ac; verified 2026-11-09)
 
@@ -2352,8 +2352,9 @@ Docs only, no GitHub Issue (the plan was approved by the user directly). Tier 1:
   `.claude/agents/board-check.md`, `docs/roadmap.md`, `AUDIT_REPORT.md`, `misc/README.md`,
   `THIRD_PARTY_LICENSES.md`, `docs/development.md`, `docs/state.md`.
 - Main points: 108 headers / 63 translation units and 3 headers added to the module map; the `crop_resize` RGA core
-  choice; `--frames`; the typed `catch` sites (`MediaSource::dequeue` / `requeue` are frame-path calls, so
-  `docs/architecture.md` no longer says that the frame path catches nothing); `commit-reviewer` and `BUILD_ON_A76=1`;
+  choice; `--frames`; the typed `catch` sites (6 of the 9 `MediaSource` dispatchers are frame-path calls: `dequeue`,
+  `requeue`, `buffer`, `poll_fd`, `last_cap_us`, `skip_parts_cnt`, so `docs/architecture.md` no longer says that the
+  frame path catches nothing); `commit-reviewer` and `BUILD_ON_A76=1`;
   PRs #142-#162 in the roadmap; the audit status update; one row moved into the pure-infer figure registry.
 - `bash scripts/rules_lint.sh`: PASS (`247` files, `0` findings, `6` allowlisted).
 - Not run: no C++, test, CMake or script change, so no rebuild, unit / TSan / tidy gate, Layer A or live run.
