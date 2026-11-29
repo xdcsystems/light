@@ -2880,11 +2880,12 @@ leaks or memory errors inside the SDK libraries; no `avcodec_open2` failure was 
 **A, USB replug** (`light-usb-replug cycle`, `5 s` off, `40 s` run, `--pool 3`, H.264 preview on):
 
 - One detach and one re-attach, `camera disconnects recovered: 1`; exit `124` (the timer). The `[perf]` window with the
-  outage has `step_max 6373.9 ms`; the five windows after the re-attach hold `483` frames (`645` processed in total).
+  outage has `step_max 6373.9 ms`; it and the four windows after it hold `483` frames (`645` processed in total).
   The first window's `step_max 476.9 ms` is not attributed to the unplug: run B's first window reads `490.2 ms`.
-- No decoder warning besides `info_change`. `dec_err_streak_` has no log line of its own.
+- The log has no `dec:` line (no decoder warning, no `info_change`); the source error is the dequeue `EIO` at the
+  unplug. `dec_err_streak_` has no log line of its own.
 - Live Re-ID ran before the unplug: `6` person detection lines, `reid crops=5 drops=0 matches=0 ms_max=6.0`. A `640x640`
-  tensor into the `128x256` Re-ID input fits one pass, so the two-pass crop was not exercised.
+  tensor into the `128x256` Re-ID input never exceeds the `8x` one-pass limit, so the two-pass crop was not exercised.
 
 **B, `--box-log-ts` and `person_jitter --ts`** (`20 s`):
 
@@ -2914,8 +2915,8 @@ leaks or memory errors inside the SDK libraries; no `avcodec_open2` failure was 
 - `scripts/tidy_cache.py`: `dir_stamp()` returns `None` only for an absent path; on `/dev/null/sub` it raises
   `NotADirectoryError`. `memo_lookup()` turns that into a miss. End to end (`clang++-11`), `-I/dev/null/sub` exits `1`
   with empty stdout and stderr, with and without `TIDY_PP_CACHE_DIR`; the control run exits `0` with a key, and a memo
-  edited to hold such a directory is recomputed. `PermissionError` / `EIO` were not provoked (also `OSError`). Catching
-  `OSError` in `dir_stamp()` would store "absent" for an unreadable directory and risk a false cache hit.
+  edited to hold such a directory is recomputed. Other `OSError` cases (`PermissionError`, `EIO`) were not provoked.
+  Catching `OSError` in `dir_stamp()` would store "absent" for an unreadable directory and risk a false cache hit.
 - `.claude/settings.json`: `Bash(bash tools/ref_replay.sh misc/* build/*)` is limited to that script and the `misc/`,
   `build/` argument prefixes. It is a text pattern, not a path sandbox.
 
