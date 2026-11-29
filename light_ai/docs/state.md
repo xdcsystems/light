@@ -2486,3 +2486,46 @@ Checks on the board:
 - Not run: a live run with cameras; `--cal` on a live camera; an incompatible Re-ID model on the real RKNN runtime; a
   forced fatal step on the board (the new drain path has no unit test); the new output type and overflow rejections of
   `setup_outputs()` (no unit test: `src/npu` needs the SDK).
+
+## Stream layout from the live source and per-session pts counter (branch `fix/stream-layout-and-session-pts`, 2026-11-29)
+
+No GitHub Issue (the plan was approved by the user directly). Tier 2 (output / stream path); the `50k`-`100k` step
+fuzzer is waived explicitly: `H264Encoder` is SDK-dependent, `PtsClock` is covered by host tests, and there is no new
+parser, queue, lock or protocol (the output path got the live run below). No new OS or driver call.
+
+1. `H264Encoder`: `frames_sent_` is split in two. `total_frames_sent_` is never reset, is incremented right after a
+   successful `avcodec_send_frame()` and gates the EOF drain of `drain()`, so a failing `avcodec_receive_packet()` on
+   the first frame or a last session without an encoded frame cannot skip the flush. `session_frames_sent_` is reset
+   in `prepare_frame_idr()` on a new session epoch, counts successful `encode()` calls and feeds the VFR fallback pts
+   grid of `next_frame_pts()`.
+2. `initial_enc_band()` (`core/encoder_config`, host-tested) replaces the fixed 4:3 band of the `Pipeline` ctor. One
+   source that is live at startup gives its effective geometry (after `--src-rot 90` / `270`); multi-view and a source
+   that is offline at startup keep 4:3. The layout is set once. Limitation: a rotation chosen at run time
+   (`AutoOrient`, EXIF) is not part of `SourceGeom`; such a frame, like a re-attach with another aspect, is
+   letterboxed into the startup layout. A quarter turn then uses less of a 16:9 or 9:16 canvas than of the former
+   4:3 one (a turned 16:9 frame: about `202x360` in `640x360`, was `270x480` in `640x480`). Seen on the board, and a
+   regression against the 4:3 layout: a network source that delivers portrait `720x1280` and that `AutoOrient` locks
+   at `270` deg shows about `360x202` inside the `368x640` stream (was `640x360` inside `640x480` by the same
+   formula). An explicit `--src-rot 90|270` is known at startup and gives `640x360`. Open: a user decision.
+3. `Pipeline` ctor order: `analytics_.init()`, `sources_.attach_initial()`, then `output_.init()` (before:
+   `output_.init()` first, the attach last).
+
+Checks on the board:
+
+- Full gate (`BUILD_ON_A76=1`) `rc=0`, `0` compiler warnings: `73` unit suites / `10,635` checks, `11` TSan suites /
+  `6,213` checks, both tidy passes `0` findings; `rules_lint.sh`: `249` files, `0` findings. `light-ai-fanout` was up
+  to date in the gate run; a forced from-scratch compile (`make -B`, into `build/`) had `0` warnings.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- Live `--net --net-h264 --net-fps 0` on loopback port `1237`, pool 3, no ini file; every capture: IDR first
+  (NAL type 5), strictly increasing wire PTS / DTS, first PTS `126000`, all packets decode with `0` error lines;
+  every run: exit code `0`, drain `EOF reached`, `0` error lines and `0` MPP teardown warnings in the app log:
+  - USB `1280x960`: stream `640x480`, two viewer sessions in a row (reconnect), `60` frames each.
+  - Network source, native portrait `720x1280`: stream `368x640`, `90` frames; `AutoOrient` locked `270` deg in this
+    run (see the limitation in item 2; one captured frame was checked by eye: gray bars above and below the image).
+  - The same source with `--src-rot 90` (effective `1280x720`): stream `640x360`, `88` frames.
+- The decode check needs `-fps_mode passthrough -enc_time_base 1/90000`. The first live run used the default `null`
+  output, whose `1/fps` grid collided VFR timestamps (`8` muxer dts lines on the portrait capture; the same file gave
+  `0` lines and `90` decoded frames with passthrough). That run also expected 16:9 from the then portrait source.
+- Not run: a native landscape 16:9 source (16:9 was reached by rotating the portrait one); a source offline at
+  startup and multi-view; the VFR fallback grid on the board (live frames carry publish times, so the pts above do
+  not exercise the counter reset); a forced `send_frame` / `receive_packet` failure; a UDP push session.

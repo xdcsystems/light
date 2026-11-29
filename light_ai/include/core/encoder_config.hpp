@@ -33,6 +33,11 @@ public:
     LbGeom band {};   // visible letterbox band of the tensor, clamped into it
 };
 
+// Initial letterbox band for StreamLayout before the first frame arrives:
+// uses the real source aspect (src_w x src_h) when live, or falls back to
+// 4:3 when offline at startup (src_w <= 0 || src_h <= 0).
+LbGeom initial_enc_band( int src_w, int src_h, int model_w, int model_h ) noexcept;
+
 // nsrc <= 1: single view; nsrc > kMaxTiles is clamped to kMaxTiles
 // (the caller logs the clamp).
 StreamLayout make_stream_layout( int model_w, int model_h, const LbGeom& band, int nsrc );

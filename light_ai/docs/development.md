@@ -95,7 +95,7 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
 
 [`tests/CMakeLists.txt`](../tests/CMakeLists.txt) is an independent host CMake project requiring only a C++17 compiler and `pthread` (zero Rockchip/FFmpeg/EGL dependencies — runs identically on the board and on x86_64/arm64 hosts).
 
-- **Unit binary (`build/tests/light_ai_tests`):** **73 suites, 10,628 checks**.
+- **Unit binary (`build/tests/light_ai_tests`):** **73 suites, 10,635 checks**.
 - **ThreadSanitizer binary (`build/tests/light_ai_tests_tsan`, `-fsanitize=thread`):** **11 threaded suites, 6,213 checks** (`source_threads`, `source_prober_threads`, `preview_ring_threads`, `packet_queue_threads`, `session_gate_threads`, `reid_worker_tsan`, `pi_mutex`, `async_log_sink_threads`, `infer_slot_threads`, `stream_output_threads`, `tcp_pull_threads`).
 - **Custom runner options ([`tests/suite_runner.hpp`](../tests/suite_runner.hpp)):**
   ```bash
@@ -104,12 +104,12 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
   ```
   Exits `0` on pass, `1` on check failure, `2` on invalid runner argument.
 
-### Covered Test Suites (72 Total in `tests/test_main.cpp`)
+### Covered Test Suites (73 Total in `tests/test_main.cpp`)
 
 - **Core & Containers:** `check_harness`, `pod_containers`, `geometry`, `fp16`, `box_math`, `rga_limits`, `fixed_fmt`, `status`, `stop_flag`, `joining_thread`, `non_copyable`, `log`, `async_log_sink_threads` *(TSan)*, `timings`, `perf_clock`, `perf_reporter`
 - **Detection, Tracking, Labels, Re-ID & Reference:** `yolo_decoder`, `yolo_head_shape`, `box_filter`, `box_smoother`, `kalman_axis`, `associator`, `auto_orient`, `trail_window`, `tracker`, `glyph_font`, `callout_layout`, `overlay_raster`, `box_mapper`, `global_track`, `reid_worker_tsan` *(TSan)*, `reference_chain` (Layer B golden check; see [`tests/data/README`](../tests/data/README))
 - **Config, CLI, Signals, Affinity & Platform:** `config`, `signals`, `cpu_affinity`, `pi_mutex` *(TSan)*, `sd_watchdog`, `console_reporter`, `cal_dumper`
-- **Inference Pool & Output:** `inference_pool`, `infer_slot_threads` *(TSan)*, `stream_output_threads` *(TSan)*
+- **Inference Pool & Output:** `inference_pool`, `infer_slot_threads` *(TSan)*, `stream_output_threads` *(TSan)*, `ts_fanout`
 - **Sources & HTTP MJPEG:** `jpeg_probe`, `byte_window`, `http_url`, `http_head`, `multipart_reader`, `line_scan`, `buffered_socket`, `mjpeg_slot_pool`, `net_mjpeg_source`, `usb_node_locator`, `source_channel`, `source_threads` *(TSan)*, `source_set`, `source_prober`, `source_prober_threads` *(TSan)*
 - **Encoder, Session & Transport:** `tcp_retry`, `tcp_send`, `tcp_pull_threads` *(TSan)*, `encoder_config`, `param_set_cache`, `pts_clock`, `encode_pacer`, `session_warmup`, `idle_plate`, `preview_ring`, `preview_ring_threads` *(TSan)*, `packet_queue`, `packet_queue_threads` *(TSan)*, `session_gate`, `session_gate_threads` *(TSan)*
 

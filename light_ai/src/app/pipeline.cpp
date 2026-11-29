@@ -6,6 +6,7 @@
 #include <string>
 
 #include "app/pipeline.hpp"
+#include "core/encoder_config.hpp"
 #include "core/frame_view.hpp"
 #include "core/geometry.hpp"
 #include "core/perf_clock.hpp"
@@ -91,13 +92,26 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
     pre_.init( cfg_.cal, model_w, model_h, eng.input_stride_bytes(), tensors );
     sources_.configure( cfg_.sources, model_w, model_h );
 
-    const LbGeom enc_lb = band_geom( model_w, model_h * 3 / 4, model_w, model_h );
-    output_.init( cfg_.stream, tensors, model_w, model_h, enc_lb, sources_.size() );
     analytics_.init( cfg_.infer, model_w, model_h, pool_.size() );
 
-    // Last, so run() starts at the live edge: STREAMON / socket drain happen
-    // after the encoder and the GPU drawer are up.
+    // Before output_.init(): a single view live at startup gives the stream its
+    // real aspect. output_.init() then takes ~150 ms after STREAMON / connect:
+    // V4L2 discards 3 warm-up frames, NetMjpeg drains its backlog on read.
     sources_.attach_initial( model_w, model_h );
+
+    // g.w / g.h: the scene size after --src-rot 90 / 270. An AutoOrient turn
+    // comes later and is letterboxed into this layout. Multi-view uses 4:3 cells,
+    // an offline source has no geometry yet: both take the 4:3 fallback.
+    int enc_src_w = 0;
+    int enc_src_h = 0;
+    if ( sources_.size() == 1 && sources_[0].live() )
+    {
+        const SourceGeom& g = sources_[0].geom();
+        enc_src_w = g.w;
+        enc_src_h = g.h;
+    }
+    const LbGeom enc_lb = initial_enc_band( enc_src_w, enc_src_h, model_w, model_h );
+    output_.init( cfg_.stream, tensors, model_w, model_h, enc_lb, sources_.size() );
 }
 
 int64_t Pipeline::now_us() const noexcept

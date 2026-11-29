@@ -107,10 +107,10 @@ void H264Encoder::drain()
     // Without the flush the wrapper tears down its pools first and
     // then runs mpp_frame_deinit on the leftovers — "non-positive
     // ref_count" / "invalid mem pool ptr" at exit.
-    // Drain only if frames were actually encoded: EOF on an idle
+    // Drain only if the codec ever accepted a frame: EOF on an idle
     // encoder makes the wrapper's flush path touch an already-torn-down
     // MPP pool ("invalid mem pool ptr" at exit, idle-run case).
-    if ( frames_sent_ == 0 )
+    if ( total_frames_sent_ == 0 )
         return;
     // AV_CODEC_FLAG_LOW_DELAY is already set before avcodec_open2(), so rkmppenc
     // drains synchronously (MPP_TIMEOUT_BLOCK) without mutating ctx_->flags post-open.
@@ -194,7 +194,7 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
     prepare_frame_idr( s );
     const bool forcing_idr = force_idr_;
     int64_t fpts = 0;
-    fr->pts = pts_.next_frame_pts( ts_us, frames_sent_, fpts, forcing_idr );
+    fr->pts = pts_.next_frame_pts( ts_us, session_frames_sent_, fpts, forcing_idr );
 
     // Force an IDR frame through standard FFmpeg AVFrame::pict_type
     // (handled directly by h264_rkmpp via MPP_ENC_SET_IDR_FRAME), with the
@@ -244,13 +244,14 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
         // Queue still full with no output to drain: drop the frame
         // instead of tearing the session. IDR on the next frame keeps
         // the stream decodable; advance() keeps the CFR pts monotonic,
-        // frames_sent_ stays put (the frame was never encoded).
+        // session_frames_sent_ stays put (the frame was never encoded).
         log_.warn() << "enc: send_frame: input queue full, frame dropped, IDR next frame\n";
         force_idr_ = true;
         pts_.on_submit_failed( forcing_idr );
         pts_.advance();
         return {};
     }
+    ++total_frames_sent_;  // before receive: a failure there still leaves MPP busy
 
     ret = avcodec_receive_packet( ctx_, pkt );
     while ( ret >= 0 )  // drains the burst; EAGAIN/EOF end it
@@ -266,7 +267,7 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
     prev_fpts_ = fpts;
     has_prev_fpts_ = true;
     pts_.advance();
-    ++frames_sent_;
+    ++session_frames_sent_;
     return {};
 }
 
@@ -301,6 +302,7 @@ void H264Encoder::prepare_frame_idr( const NetSessionGate::Session& s ) noexcept
     {
         seen_epoch_ = s.epoch;
         pts_.on_epoch( s.frame_step );
+        session_frames_sent_ = 0;
         force_idr_ = true;
         has_flush_idr_ = false;
         pending_flush_idr_ = false;
