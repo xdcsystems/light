@@ -81,6 +81,15 @@ int CliOptions::validate() const
                         "    light_ai --cal 5 --cal-interval 60 --cal-dir build/calrun\n";
         return 2;
     }
+    // --box-log-ts is a sidecar of the --box-log CSV and takes its name from it.
+    // Post-parse for the same reason as --net-h264.
+    if ( cfg_.box_log_ts && cfg_.box_log.empty() )
+    {
+        log_.error() << "--box-log-ts: --box-log is not set, there is no CSV to add a sidecar to.\n"
+                        "  --box-log-ts writes <box-log>.ts next to the --box-log CSV, e.g.:\n"
+                        "    light_ai --box-log build/boxes.csv --box-log-ts\n";
+        return 2;
+    }
     if ( cfg_.sources.size() > 4 )
     {
         log_.error() << "too many video sources (" << cfg_.sources.size()

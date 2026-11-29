@@ -21,6 +21,24 @@ A stage 6 rewrite may, in rare cases, flip a last printed digit when a value sit
 at a rounding boundary: a rounding artifact to explain (show the two values),
 not a behavior change. Anything else that differs is a behavior change.
 
+## Real timestamps: the `--box-log-ts` sidecar
+The layer A CSV carries no time. `--box-log-ts` (with `--box-log`; INI `box_log_ts = true`; rejected without
+`--box-log`) also writes `<box-log>.ts`, one `frame,ts_us,src_w,src_h` line per frame block, no header: the frame
+timestamp the tracker consumed (us since the start of the run) and the source size. With several sources every
+per-source CSV gets its own sidecar (`boxes_s1.csv.ts`). It is opt-in and the CSV format is unchanged, so
+`ref_evening.csv` and its `cmp` are not affected: without the flag no `.ts` file is written, and a replay with
+`EXTRA="--box-log-ts"` is still `cmp`-identical to the reference.
+
+`tools/person_jitter.cpp` (build line in its header) takes the sidecar with `--ts <sidecar.csv>` and feeds the real
+timestamps to the tracker and the display filter; the frame size comes from the sidecar, or from `--size <WxH>`, which
+wins. Without `--ts` it uses `frame * 47037 us` and no frame size, with the same figures as before.
+
+- A sidecar records the clock of **its own run**. On a replay that is the server pacing (`FPS`, default 10: steps of
+  about 100 ms), not the clip's camera period of 47 ms, so those figures are not comparable with the fixed-clock ones.
+  For real camera timing, record the CSV and the sidecar on a live run.
+- `ref_replay.sh` removes an old `OUT.csv` but not an old `OUT.csv.ts`: after a run without the flag, a `.ts` file
+  of an earlier run under the same name stays and does not belong to the new CSV.
+
 ## The clip
 | | |
 |---|---|

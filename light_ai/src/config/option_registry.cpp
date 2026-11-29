@@ -225,6 +225,8 @@ OptionRegistry::OptionRegistry( const Log& log )
   : table_ { {
         { "--box-log",      { true, "per-frame box CSV for jitter A/B (raw vs smoothed)", nullptr,
                               +[]( Config& c, const char* v ) { return set_str( v, c.box_log ); } } },
+        { "--box-log-ts",   { false, "write <box-log>.ts sidecar (frame,ts_us,src_w,src_h) alongside --box-log", nullptr,
+                              +[]( Config& c, const char* ) { return set_flag( c.box_log_ts ); } } },
         { "--cal",          { true, "calibration frames 1..10000", "1..10000",
                               +[]( Config& c, const char* v ) { return set_int( v, 1, 10000, c.cal.frames ); } } },
         { "--cal-dir",      { true, "directory for the --cal series and --dump-cal (default: dataset/, build/)", "non-empty path",

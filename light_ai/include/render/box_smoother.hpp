@@ -62,9 +62,14 @@ public:
     // through log and disables the CSV.
     void set_log( const std::string& path, const Log& log );
     bool has_log() const noexcept { return log_.is_open(); }
+    // Opens the --box-log-ts sidecar (empty path: none); a failure is reported
+    // through log and disables the sidecar. Independent of the CSV: has_log() ignores it.
+    void set_ts_log( const std::string& path, const Log& log );
     void reset() noexcept;
     void update( const DetList& in, DetList& out, int64_t ts_us = -1 ) noexcept;
-    void log_frame( int frame, const DetList& raw, const DetList& smooth );
+    // Appends the frame to whichever of the two files is open; ts_us and the
+    // source size go only to the sidecar, as one "frame,ts_us,src_w,src_h" line.
+    void log_frame( int frame, const DetList& raw, const DetList& smooth, int64_t ts_us = -1, int src_w = 0, int src_h = 0 );
 
 private:
     float iou( const BoxTrack& t, const Detection& d ) const noexcept;
@@ -82,4 +87,5 @@ private:
     std::array<Pair, kMaxPairs> pairs_ {};
     std::array<BoxTrack, kTrackCount> tracks_ {};
     std::ofstream log_;
+    std::ofstream ts_log_;
 };
