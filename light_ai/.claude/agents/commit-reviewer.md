@@ -28,7 +28,9 @@ that change anything (add, commit, checkout, merge, stash, reset, push).
    Status / outcome-enum usage, header layout (functions, then a fresh label for data), dependencies
    injected by reference, `const` by default where misc-const-correctness is blind (member function /
    constructor / lambda parameters, dependent locals in templates, `const` methods, `const&` instead of a
-   copy), preallocated outputs cleared by the callee, branch tables.
+   copy), preallocated outputs cleared by the callee, branch tables, code reuse first (flag redundant new
+   types, helpers, or functions when existing abstractions can be reused or adapted cleanly within layer
+   boundaries, without blocking file-local decomposition helpers needed for cognitive complexity <= 20).
    A `#else` branch for another arch is invisible to the gate on this board: review it for every rule.
    Every new or changed `NOLINT(...)`: its reason after `: ` is true for the code at that line, and a
    NOLINT(custom-...) or NOLINT(misc-const-correctness) site is described in CONTRIBUTING.md (its allowlist
