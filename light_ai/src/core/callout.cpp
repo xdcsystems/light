@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <string_view>
+#include <tuple>
 
 #include "core/callout.hpp"
 
@@ -293,6 +294,9 @@ namespace
         item.b = pal[idx][2];
     }
 
+    // The candidates come out ordered by track identity (display id, id, gen), not
+    // by their position in trajs: placement is greedy, and the tracker's slot reuse
+    // must not decide which label is placed first.
     int collect_track_cands( const TrajList& trajs,
                              const LbGeom& lb,
                              const CalloutRect& crop,
@@ -310,6 +314,11 @@ namespace
             if ( map_track_box( tr, lb, crop, sx, sy, box ) )
                 cands[nc++] = { k, box };
         }
+        std::sort( cands.begin(), cands.begin() + nc, [&trajs]( const TrackCand& a, const TrackCand& b ) {
+            const TrackState& ta = trajs.d[a.track_idx];
+            const TrackState& tb = trajs.d[b.track_idx];
+            return std::make_tuple( ta.display_id(), ta.id, ta.gen ) < std::make_tuple( tb.display_id(), tb.id, tb.gen );
+        } );
         return nc;
     }
 

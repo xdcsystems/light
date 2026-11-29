@@ -72,7 +72,7 @@ void AnalyticsStage::process( const InferResult& res, const FrameView& view, con
     ss.smoother.log_frame( res.job.frame, res.dets, dets_ );
     // Anti-jitter stage 1: the Kalman tracker consumes RAW person detections;
     // dets_ stays the BoxSmoother output for non-person drawing and --box-log.
-    ss.tracker.update( res.dets, res.job.ts_us, trajs_ );
+    ss.tracker.update( res.dets, res.job.ts_us, trajs_, view.src_w, view.src_h );
     if ( reid_worker_ )
         run_reid_stage( view, res.job.rga_ok, rga );
 }

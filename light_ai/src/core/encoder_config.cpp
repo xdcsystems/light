@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "core/encoder_config.hpp"
+#include "core/rga_limits.hpp"
 
 namespace
 {
@@ -22,9 +23,14 @@ namespace
 
 LbGeom initial_enc_band( int src_w, int src_h, int model_w, int model_h, bool rot_auto ) noexcept
 {
-    if ( src_w <= 0 || src_h <= 0 || ( rot_auto && src_h > src_w ) )
-        return band_geom( model_w, model_h * 3 / 4, model_w, model_h );
-    return band_geom( src_w, src_h, model_w, model_h );
+    if ( src_w > 0 && src_h > 0 && !( rot_auto && src_h > src_w ) )
+    {
+        // An extreme source aspect leaves a band side under the RGA3 minimum (or 0).
+        const LbGeom g = band_geom( src_w, src_h, model_w, model_h );
+        if ( rga_limits::rga3_size_ok( g.w, g.h ) )
+            return g;
+    }
+    return band_geom( model_w, model_h * 3 / 4, model_w, model_h );
 }
 
 StreamLayout make_stream_layout( int model_w, int model_h, const LbGeom& band, int nsrc )

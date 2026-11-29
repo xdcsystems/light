@@ -30,6 +30,16 @@
 
 class Tracker
 {
+public:
+    // |v| clamp, px/s, at the 1280x960 reference geometry: a single wild
+    // measurement must not give the filter an unphysical speed.
+    // tracker_v_clamp_pxs() scales it to the frame size.
+    enum
+    {
+        kVClampPxs = 500
+    };
+
+private:
     // Tuning/limits: private x100 integer constants, one place to tune.
     enum
     {
@@ -59,9 +69,6 @@ class Tracker
         kDtMaxMs = 500,     // dt clamp, ms
         kQAccel = 4000,     // process noise, px/s^2 (tuning knob)
         kRMeas = 10,        // measurement noise, px^2 (tuning knob)
-        kVClampPxs = 500,   // |v| clamp, px/s: a single wild
-                            // measurement must not give the filter
-                            // an unphysical speed
         kMissVDrop = 90,    // per-miss velocity decay x100 (x0.90
                             // per miss tick): damps coasting so a
                             // missed streak cannot extrapolate the
@@ -141,7 +148,9 @@ public:
     // Consumes the person detections (cls==0 only, others ignored),
     // predicts, associates, updates the filters and the trajectories,
     // ages unmatched tracks; fills out with all alive tracks.
-    void update( const DetList& dets, int64_t ts_us, TrajList& out ) noexcept;
+    // frame_w x frame_h: the size of the scene the detections live in; it sets
+    // this call's velocity clamp (tracker_v_clamp_pxs; a non-positive side = unknown).
+    void update( const DetList& dets, int64_t ts_us, TrajList& out, int frame_w = 0, int frame_h = 0 ) noexcept;
 
     // Copies every `stride`-th point of track `id`'s ring into
     // dst, oldest first, newest always included; at most N points.
@@ -177,6 +186,12 @@ private:
 private:
     std::array<Track, kMaxTracks> tracks_ {};
     Associator assoc_ {};
+    float vmax_ = static_cast<float>( kVClampPxs );  // this update()'s |v| clamp, px/s
     int next_id_ = 1;       // monotonic across slot reuse (box colors follow)
     uint32_t next_gen_ = 1; // monotonic across track init for async Re-ID validation
 };
+
+// Velocity clamp scaled linearly with the frame diagonal against the 1280x960
+// reference geometry (diagonal 1600 px -> exactly Tracker::kVClampPxs), limited
+// to [100, 4000] px/s. Non-positive dimensions give Tracker::kVClampPxs.
+float tracker_v_clamp_pxs( int frame_w, int frame_h ) noexcept;

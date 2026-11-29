@@ -52,6 +52,16 @@ namespace
 
     void initial_band( TestRun& t )
     {
+        static_assert( noexcept( band_geom( 1280, 960, 640, 640 ) ), "band_geom must stay noexcept" );
+        // Extreme aspects: a band side under the RGA3 minimum (68 px) or 0 -> 4:3.
+        CHECK( t, initial_is( 10000, 10, kBand43, 640, 480 ) );
+        CHECK( t, initial_is( 10, 10000, kBand43, 640, 480 ) );
+        CHECK( t, initial_is( 10000, 100, kBand43, 640, 480 ) );
+        // The boundary: 68 px is kept, 67 px is not (both orientations).
+        CHECK( t, initial_is( 640, 68, LbGeom { 0, 640, 286, 68 }, 640, 68 ) );
+        CHECK( t, initial_is( 640, 67, kBand43, 640, 480 ) );
+        CHECK( t, initial_is( 68, 640, LbGeom { 286, 68, 0, 640 }, 80, 640 ) );
+        CHECK( t, initial_is( 67, 640, kBand43, 640, 480 ) );
         // 4:3 live source.
         CHECK( t, initial_is( 1280, 960, kBand43, 640, 480 ) );
         // 16:9: no 4:3 bars in the stream.
