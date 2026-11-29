@@ -82,9 +82,13 @@ private:
     bool has_prev_fpts_ = false;     // true once at least one frame submitted in this epoch
     int64_t prev_fpts_ = 0;          // session-relative fpts of previously submitted frame
     uint32_t seen_epoch_ = 0;        // the session the state above belongs to
-    // Frames encoded; gates the destructor drain in both modes (the CFR
-    // counter alone would be 0 in VFR and skip the flush).
-    uint64_t frames_sent_ = 0;
+    // Frames accepted by avcodec_send_frame over the encoder's lifetime, never
+    // reset: gates the EOF drain of drain(), so the destructor releases the MPP
+    // buffers even when the last session ended with no encoded frame.
+    uint64_t total_frames_sent_ = 0;
+    // Frames encoded successfully in the current viewer session: reset on a new
+    // session epoch (prepare_frame_idr), the VFR fallback pts grid.
+    uint64_t session_frames_sent_ = 0;
     uint64_t eagain_cnt_ = 0;
     uint64_t q_flush_cnt_ = 0;
 };
