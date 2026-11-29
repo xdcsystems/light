@@ -92,14 +92,15 @@ int NetEncoder::acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noex
 
 template <typename Compose>
 void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
-                                     Compose&& compose, double prior_cmp_ms ) noexcept
+                                     Compose&& compose, double prior_cmp_ms, bool is_dirty ) noexcept
 {
     canvas_dirty_ = false;
     dirty_dq_us_ = -1;
-    // [perf] lat: dequeue -> encode entry (now_us, read on entry of the publisher). Counted before the compose:
-    // also when the compose or the encode then fails (the session ends) or the session is gone (frame dropped).
+    // [perf] lat, or dlat for flush_dirty() (is_dirty): dequeue -> encode entry (now_us, read on entry of the
+    // publisher). Counted before the compose: also when the compose or the encode then fails (the session ends)
+    // or the session is gone (frame dropped).
     if ( dq_us >= 0 && now_us >= dq_us )
-        perf_.lat.add( static_cast<double>( now_us - dq_us ) / 1000.0 );
+        ( is_dirty ? perf_.dirty_lat : perf_.lat ).add( static_cast<double>( now_us - dq_us ) / 1000.0 );
     ts_us_ = ( ts_flag >= 0 ) ? now_us : -1;
     if ( !timed_compose( [&] { return compose( slot, ring_.buf( slot ) ); }, prior_cmp_ms ).ok() )
     {
@@ -218,9 +219,9 @@ void NetEncoder::flush_dirty() noexcept
     if ( !pacer_.admit( now_us, bl.depth, epoch, bl.head_age_us ) )
         return;
     ++perf_.enc_admit;
-    compose_and_encode( enc_slot, epoch, now_us, dirty_ts_us_, dirty_dq_us_, [this]( int /*slot*/, MppBuffer out ) {
-        return composer_.flush_canvas( out );
-    } );
+    compose_and_encode(
+        enc_slot, epoch, now_us, dirty_ts_us_, dirty_dq_us_,
+        [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, 0.0, true );
 }
 
 // NO SIGNAL publish (idle): mirrors publish() -- encode under the gate,

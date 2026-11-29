@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -344,6 +345,87 @@ namespace
         ::close( p0[1] );
     }
 
+    int64_t elapsed_ms( clk::time_point t0 )
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>( clk::now() - t0 ).count();
+    }
+
+    bool signal_efd( int fd )
+    {
+        const uint64_t one = 1;
+        return ::write( fd, &one, sizeof( one ) ) == static_cast<ssize_t>( sizeof( one ) );
+    }
+
+    bool drain_efd( int fd )
+    {
+        uint64_t val = 0;
+        return ::read( fd, &val, sizeof( val ) ) == static_cast<ssize_t>( sizeof( val ) );
+    }
+
+    void wait_any_extra_fd( TestRun& t )
+    {
+        Rig r;
+        r.live( 2 );
+        const int extra = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        const int wake = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        CHECK( t, extra >= 0 && wake >= 0 );
+        CHECK( t, !r.set.wait_any( 1, extra ) );  // a Live source without a pollable fd: the fallback stands
+
+        int p0[2] { -1, -1 };
+        int p1[2] { -1, -1 };
+        CHECK( t, ::pipe2( p0, O_CLOEXEC ) == 0 && ::pipe2( p1, O_CLOEXEC ) == 0 );
+        r.dev[0].poll_fd = p0[0];
+        r.dev[1].poll_fd = p1[0];
+
+        // Signalled before the call, with s0 ready too: returns at once and the cursor stays.
+        const char b = 1;
+        CHECK( t, ::write( p0[1], &b, 1 ) == 1 && signal_efd( extra ) );
+        auto t0 = clk::now();
+        CHECK( t, r.set.wait_any( 500, extra ) );
+        CHECK( t, elapsed_ms( t0 ) < 250 );
+        r.dev[0].poll_fd = -1;  // next( 0 ) now dequeues in cursor order
+        r.dev[1].poll_fd = -1;
+        EncodedFrame f {};
+        CHECK( t, r.set.next( 0, f ) == FrameStatus::Frame && f.src == 1 );  // a moved cursor would give s0
+        r.dev[0].poll_fd = p0[0];
+        r.dev[1].poll_fd = p1[0];
+        char drain = 0;
+        CHECK( t, ::read( p0[0], &drain, 1 ) == 1 && drain_efd( extra ) );
+
+        // Signalled by a second thread during the wait.
+        bool wrote = false;
+        t0 = clk::now();
+        std::thread signaller(
+            [&]
+            {
+                std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+                wrote = signal_efd( extra );
+            } );
+        CHECK( t, r.set.wait_any( 500, extra ) );
+        const int64_t woken_ms = elapsed_ms( t0 );
+        signaller.join();
+        CHECK( t, wrote && woken_ms < 250 );
+        CHECK( t, drain_efd( extra ) );
+
+        // The wake fd and extra_fd are indexed independently: either one alone ends the wait.
+        r.set.set_wake_fd( wake );
+        CHECK( t, signal_efd( extra ) );
+        t0 = clk::now();
+        CHECK( t, r.set.wait_any( 500, extra ) );
+        CHECK( t, elapsed_ms( t0 ) < 250 );
+        CHECK( t, drain_efd( extra ) && signal_efd( wake ) );
+        t0 = clk::now();
+        CHECK( t, r.set.wait_any( 500, extra ) );
+        CHECK( t, elapsed_ms( t0 ) < 250 );
+        CHECK( t, drain_efd( wake ) );
+        t0 = clk::now();
+        CHECK( t, r.set.wait_any( 30, extra ) );  // both idle: only the timeout ends it
+        CHECK( t, elapsed_ms( t0 ) >= 29 );
+
+        for ( const int fd : { extra, wake, p0[0], p0[1], p1[0], p1[1] } )
+            ::close( fd );
+    }
+
     // The policy of SourceSupervisor::handle_failure(): only Errc::Lost on a configured channel detaches.
     void failure_policy( TestRun& t )
     {
@@ -373,4 +455,5 @@ void test_source_set( TestRun& t )
     wait_any_poll( t );
     wait_any_round_robin( t );
     wait_any_wake_fd( t );
+    wait_any_extra_fd( t );
 }

@@ -88,7 +88,8 @@ void PerfReporter::log_enc_line( const EncPerfWindow* ep, const OverlayPerfWindo
              << " cmp_max=" << Fixed { ep->compose_ms_max, 1 }
              << " eagain=" << ep->eagain_cnt << " clamp=" << ep->pts_clamp_cnt
              << " qflush=" << ep->q_flush_cnt
-             << " lat_avg=" << Fixed { ep->lat.avg(), 1 } << " lat_max=" << Fixed { ep->lat.max, 1 } << " | ";
+             << " lat_avg=" << Fixed { ep->lat.avg(), 1 } << " lat_max=" << Fixed { ep->lat.max, 1 }
+             << " dlat_avg=" << Fixed { ep->dirty_lat.avg(), 1 } << " dlat_max=" << Fixed { ep->dirty_lat.max, 1 } << " | ";
     }
     line << "ovl gpu_max=" << Fixed { op.gpu_draw_ms_max, 1 }
          << " sync_max=" << Fixed { op.sync_cpu_ms_max, 1 }

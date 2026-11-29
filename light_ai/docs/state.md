@@ -2213,3 +2213,84 @@ the scene and the Wi-Fi channel were not controlled.
   no display output this covers transport and decode only. After the client left, `admit` fell to `0`.
 - Not run: a long viewer soak with `gop 75`, a real-display viewer, induced backpressure on the live link (the levels
   over the new base step are covered by unit tests), a 1-cam bitrate capture.
+
+---
+
+## NPU done wakeup of `wait_any` and a separate `dlat` in `[perf] enc` (2026-11-29, `feat/npu-done-wake`)
+
+- `InferencePool` owns a completion `eventfd` (`done_fd_`, `EFD_NONBLOCK | EFD_CLOEXEC`, best effort). A worker adds `1`
+  right after `finish_work()`; `stop_workers()` closes the fd after the joins.
+- `BasicSourceSet::wait_any( timeout_ms, extra_fd = -1 )` polls the source fds, the stop wake fd and `extra_fd`. The two
+  service fds are indexed independently; either one, like a timeout, returns `true` and leaves the cursor.
+- `SourceSupervisor::next_frame()`: `clear_done_fd()` -> `drain_done()` -> `idle_tick()` ->
+  `wait_any( 20, pool.done_fd() )`. This removes the wait measured as `dequeue -> publish` in the section above: a
+  finished NPU slot no longer waits for the next camera frame or the `20 ms` timeout. A wait that returns `false` (a Live
+  source without a pollable fd) still sleeps `1 ms`.
+- `[perf] enc` gains `dlat_avg=` `dlat_max=` after `lat_max=` (`EncPerfWindow::dirty_lat`, a second `LatencyStat`).
+  `lat` now covers only the encodes of `publish()`; `dlat` the `flush_dirty()` encodes (the last deferred tile). **`lat`
+  of this and later runs is not comparable with the mixed `lat` of earlier ones in multi-view.**
+
+No issue: the plan was approved by the user directly. Tier 2 (event-driven wakeup and a telemetry field) with an explicit
+exception from the fuzzer: no new parser, network protocol, or dynamic memory.
+
+Rule 9 primary sources: [`eventfd(2)`](https://man7.org/linux/man-pages/man2/eventfd.2.html) (an 8-byte counter, readable
+while it is greater than `0`; a read resets it, `EAGAIN` at zero when non-blocking) and
+[`poll(2)`](https://man7.org/linux/man-pages/man2/poll.2.html). Ablation: the wakeup is the only change of behaviour; the
+`dlat` split is telemetry. No priority, affinity, or timer change.
+
+**Known anti-patterns avoided:**
+
+- a lost wakeup from `clear_done_fd()` *after* `drain_done()`: the clear comes first, so a later completion keeps the fd
+  readable, and an earlier one is collected by the drain;
+- closing `done_fd_` *before* `workers_.join()` (a worker could write to a closed or reused descriptor);
+- a `pollfd` index that assumes `wake_fd_ >= 0` for the entry after it;
+- the silent `bool` -> `double` conversion of `compose_and_encode( ..., lambda, true )` (it would set
+  `prior_cmp_ms = 1.0` and leave `is_dirty` false): `flush_dirty()` passes `0.0, true`.
+
+Checks on the board:
+
+- Full gate `rc=0`, no compiler warnings: `72` unit suites / `10,512` checks, `11` TSan suites / `6,213` checks, both
+  tidy passes `0` findings; `rules_lint.sh`: `247` files, `0` findings, `6` allowlisted.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- New tests: `done_fd()` readiness in pool modes 1 and 3; `600` jobs against 3 workers in the pipeline's order under
+  TSan with no `poll()` timeout; `wait_any( 500, extra_fd )` signalled before and during the call, with and without the
+  wake fd, cursor unchanged; `lat` and `dirty_lat` counted, merged, printed and reset apart.
+
+Live, `scripts/run.sh` (`pool=3`, VFR, `net_gop = 75` from the local ini), local `ffmpeg -c copy` consumer on the
+fan-out port `1236`, `0` warning or error lines in all four runs. The USB camera ran at about `20 FPS` in this session
+(`25 FPS` in the recorded `PR #159` runs), so the direct comparison is a **same-session A/B**: "before" is a binary of
+`master@4c9e8e3` built in `build/`, started by a copy of `run.sh` with only the binary path changed. The runs are
+sequential (order: branch 1-cam; branch 2-cam; master 1-cam; master 2-cam), one of each; the scene and the Wi-Fi channel
+were not controlled. Ranges are the per-window values; `max` is the largest over the same windows.
+
+| 1-cam USB `s0`, `800` frames, windows 2-6 | `PR #159` (recorded, `25 FPS`) | before (`master`) | after |
+|---|---|---|---|
+| `pub_avg` / `pub_max`, ms | `40.0-40.1` / `42.6` (`PR #158`) | `42.5` / `43.0` | `28.1` / `28.8` |
+| `lat_avg` / `lat_max`, ms | `40.0-40.1` / `42.6` | `42.5` / `43.0` | `28.1-28.2` / `28.8` |
+| `dlat_avg` / `dlat_max`, ms | - | - | `0.0` / `0.0` (no `flush_dirty()` in single view) |
+| `admit` / `skip` per window | `125` / `0` | `100` / `0` | `100` / `0` |
+| `dt_max`, ms | `42.5` | `52.0-52.1` | `52.5-62.5` (`62.5` in window 2 only) |
+| `step_max`, ms | - | `52.0` | `52.0-52.1` |
+| `qflush` / `clamp` / `eagain` (enc) | `qflush 0` | `0` / `0` / `0` | `0` / `0` / `0` |
+| whole run, processed FPS | - | `19.57` | `19.66` |
+
+| 2-cam USB `s0` + MJPEG `s1`, `1800` frames, windows 2-5 | `PR #159` (recorded) | before (`master`) | after |
+|---|---|---|---|
+| output FPS (`admit` / 5 s) | `28.0-28.8` | `28.2-29.0` | `29.0-29.4` |
+| `admit` / `skip` per window | `140-144` / `185-196` | `141-145` / `153-172` | `145-147` / `168-188` |
+| `s0` `pub_avg` / `pub_max`, ms | `35.0-35.9` / `62.5` | `35.5-37.1` / `49.7` | `28.3-28.7` / `45.9` |
+| `s1` `pub_avg` / `pub_max`, ms | `32.6-34.7` / `60.0` | `33.4-34.5` / `56.4` | `28.2-28.3` / `48.0` |
+| `lat_avg` / `lat_max`, ms | `39.1-40.9` / `67.2` (mixed) | `38.6-41.4` / `70.6` (mixed) | `28.1-28.3` / `29.3` (`publish()` only) |
+| `dlat_avg` / `dlat_max`, ms | - | - | `41.9-45.2` / `71.0` |
+| `dt_max`, ms | `53.6-58.7` | `56.8-59.8` | `52.4-54.3` |
+| `qflush` / `clamp` / `eagain` (enc) | `0` / `0` / `0` | `0` / `0` / `0` | `0` / `0` / `0` |
+| whole run, processed FPS | - | `49.42` | `49.29` |
+
+- 1-cam: `pub_avg` is `14.4 ms` lower in the same session, in line with the `12-14.5 ms` derived before. The "before"
+  `42.5 ms` equals the earlier `20 FPS` run of `PR #158`.
+- 2-cam: `pub_avg` is lower on both sources. The deferred encodes (`dlat`) still wait about `42-45 ms`; the mixed
+  average of the branch was not computed (the line has no per-field counts), so no change of `lat` is claimed. The
+  small FPS and `dt_max` differences come from one pair of runs and are not claimed as an effect.
+- Not run: the added wakeups' CPU load and power, `[perf] rt`, unplug / replug and `SIGINT` live tests, more than two
+  live sources, a failing `eventfd()` (the `-1` fallback has no test), a wire-bitrate capture, a real-display viewer,
+  a long soak, a repeated A/B in alternating order, and the fuzzer (excluded above).

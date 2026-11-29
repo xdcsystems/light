@@ -120,9 +120,11 @@ public:
     // (a stall: the source still streams nothing). NotReady when the whole round had nothing.
     // Event-driven wait across all Live sources using poll(2). Returns false
     // if any Live source lacks a pollable fd (e.g. buffered net frame or test fake).
-    bool wait_any( int timeout_ms ) noexcept
+    // The wake fd and extra_fd (-1 = none; the caller reads it) also end the wait:
+    // then, as on a timeout, the cursor stays.
+    bool wait_any( int timeout_ms, int extra_fd = -1 ) noexcept
     {
-        std::array<struct pollfd, N + 1> fds {};
+        std::array<struct pollfd, N + 2> fds {};
         std::array<int, N> idx_map {};
         nfds_t nfds = 0;
         for ( int k = 0; k < n_; ++k )
@@ -140,12 +142,26 @@ public:
         if ( nfds == 0 )
             return false;
         nfds_t poll_cnt = nfds;
+        int wake_idx = -1;
         if ( wake_fd_ >= 0 )
+        {
+            wake_idx = static_cast<int>( poll_cnt );
             fds[poll_cnt++] = pollfd { wake_fd_, POLLIN, 0 };
+        }
+        int extra_idx = -1;
+        if ( extra_fd >= 0 )
+        {
+            extra_idx = static_cast<int>( poll_cnt );
+            fds[poll_cnt++] = pollfd { extra_fd, POLLIN, 0 };
+        }
         const int rc = ::poll( fds.data(), poll_cnt, timeout_ms );
         if ( rc < 0 )
             return errno == EINTR;
-        if ( rc == 0 || ( wake_fd_ >= 0 && ( fds[nfds].revents & ( POLLIN | POLLERR | POLLHUP | POLLNVAL ) ) != 0 ) )
+        const auto triggered = [&]( int idx ) noexcept
+        {
+            return idx >= 0 && ( fds[static_cast<std::size_t>( idx )].revents & ( POLLIN | POLLERR | POLLHUP | POLLNVAL ) ) != 0;
+        };
+        if ( rc == 0 || triggered( wake_idx ) || triggered( extra_idx ) )
             return true;
         for ( nfds_t i = 0; i < nfds; ++i )
         {

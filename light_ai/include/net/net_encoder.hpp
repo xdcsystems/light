@@ -65,7 +65,8 @@ public:
     // flush_dirty() time); < 0 = none, the 25 fps grid.
     // Ignored in the fixed-fps mode.
     // dq_us (the dequeue time, us of steady_clock since its epoch; -1 = none)
-    // feeds only the [perf] lat window: dequeue -> encode entry.
+    // feeds only the [perf] latency windows, dequeue -> encode entry: lat for an
+    // encode of publish() itself, dlat for the flush_dirty() of a deferred tile.
     // No session: returns at once (no viewer, no output work). The first
     // publish of a session resets the multi-view canvas gray; the session's
     // first frame is encoded once every source cell has a picture of this
@@ -103,7 +104,7 @@ private:
     int acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noexcept;
     template <typename Compose>
     void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
-                             Compose&& compose, double prior_cmp_ms = 0.0 ) noexcept;
+                             Compose&& compose, double prior_cmp_ms = 0.0, bool is_dirty = false ) noexcept;
     void sync_flush_backpressure( uint32_t epoch ) noexcept;
     void run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept;
 

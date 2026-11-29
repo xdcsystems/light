@@ -5,6 +5,8 @@
 // The fake engine replaces RknnEngine through the pool's template parameter --
 // no virtuals, no SDK.
 
+#include <poll.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -640,6 +642,38 @@ namespace
         }  // destructor: closes the slots, joins the workers -- must return
         CHECK( t, npu.runs.load() <= 6 );
     }
+
+    // poll() on one fd for POLLIN: 1 readable, 0 timeout.
+    int poll_in( int fd, int timeout_ms )
+    {
+        pollfd pfd { fd, POLLIN, 0 };
+        return ::poll( &pfd, 1, timeout_ms );
+    }
+
+    void done_fd_wakeup( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        FakeNpu npu;
+        for ( const int mode : { 1, 3 } )
+        {
+            Pool p( pool_cfg( mode ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+            CHECK( t, p.done_fd() >= 0 );
+            CHECK_EQ( t, poll_in( p.done_fd(), 0 ), 0 );  // no work yet
+            p.clear_done_fd();                            // a zero counter: returns at once
+            npu.hold();
+            CHECK( t, p.submit( p.try_acquire(), job( 1 ) ) );
+            CHECK_EQ( t, poll_in( p.done_fd(), 0 ), 0 );  // submitted, not finished
+            npu.release();
+            CHECK_EQ( t, poll_in( p.done_fd(), 200 ), 1 );
+            CHECK( t, p.front_done() );  // signalled after finish_work(): the slot is already Done
+            p.clear_done_fd();
+            CHECK_EQ( t, poll_in( p.done_fd(), 0 ), 0 );
+            InferResult r;
+            CHECK( t, p.collect( r ) && r.job.frame == 1 );
+        }
+    }
 }  // namespace
 
 void test_inference_pool( TestRun& t )
@@ -655,4 +689,5 @@ void test_inference_pool( TestRun& t )
     wedged_engine( t );
     discard_by_source( t );
     shutdown_with_work_in_flight( t );
+    done_fd_wakeup( t );
 }

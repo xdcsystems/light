@@ -75,6 +75,7 @@ struct EncPerfWindow
         pts_clamp_cnt += o.pts_clamp_cnt;
         q_flush_cnt += o.q_flush_cnt;
         lat.merge( o.lat );
+        dirty_lat.merge( o.dirty_lat );
     }
 
     void reset() noexcept { *this = EncPerfWindow {}; }
@@ -91,7 +92,8 @@ public:
     uint32_t eagain_cnt = 0;
     uint32_t pts_clamp_cnt = 0;
     uint32_t q_flush_cnt = 0;
-    LatencyStat lat {};  // dequeue -> encode entry
+    LatencyStat lat {};        // dequeue -> encode entry (publish)
+    LatencyStat dirty_lat {};  // dequeue -> encode entry (flush_dirty)
 };
 
 struct OverlayPerfWindow
