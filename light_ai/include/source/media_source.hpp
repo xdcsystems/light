@@ -9,9 +9,10 @@
 #include "core/non_copyable.hpp"
 #include "source/net_mjpeg_source.hpp"
 
-// Dispatch: the uniform per-kind methods (dequeue, requeue, buffer,
-// width, height, teardown) use std::visit with a generic lambda --
-// alternatives are derived, not named, so a new source kind edits the
+// Dispatch: the 9 uniform per-kind methods use std::visit with a generic lambda:
+//   6 on the frame path: dequeue, requeue, buffer, poll_fd, last_cap_us, skip_parts_cnt;
+//   3 on attach / detach only: width, height, teardown.
+// Alternatives are derived, not named, so a new source kind edits the
 // variant list only. visit throws bad_variant_access on a valueless
 // variant (reachable only after a failed use_net() emplace, startup
 // only); the narrow catch in each dispatch maps it to the method's

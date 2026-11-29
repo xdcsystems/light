@@ -40,7 +40,7 @@ class BoxMapper
 public:
     enum
     {
-        kTrailSamples = 20,  // trail points read per track (the recent_points dst_cap)
+        kTrailSamples = 20,  // trail points read per track (the size of samp_)
         kTrailBlend = 6,     // newest trail points bent onto the displayed box
     };
 

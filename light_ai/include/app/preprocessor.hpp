@@ -83,7 +83,8 @@ public:
                              SlotResize& out ) noexcept;
 
     // RGA resize into the slot's tensor, optional cal dump, one-time letterbox
-    // drift check, then submit the job to the pool.
+    // drift check, then submit the job to the pool. The dump and the check run
+    // while the slot is still ours (before submit) and outside the rga time.
     template <class Pool>
     void frame_dispatch( Pool& pool, int slot, int src, const SourceChannel& ch, int frame_idx, int fd_src,
                          int64_t ts_us, double cam_ms, double dec_ms, int64_t dq_us = -1 ) noexcept
@@ -92,9 +93,9 @@ public:
         SlotResize rs {};
         const TensorRef tn = pool.tensor( slot );
         const Status rga_st = resize_into_slot( slot, ch, fd_src, tn, orient_[static_cast<size_t>( src )].cur_rot, rs );
+        const auto t3b = Timings::clk::now();
         if ( rga_st.ok() )
             after_resize_ok( src, frame_idx, tn, rs );
-        const auto t3b = Timings::clk::now();
 
         InferJob job {};
         job.src_idx = src;

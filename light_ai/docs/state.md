@@ -2452,3 +2452,37 @@ Checks on the board:
 - Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
 - Not run: a live run with cameras; any restart or reinstall of `light-ai-fanout.service`; a `Debug` configure; the new
   allow rules in a restarted agent session.
+
+## Core runtime validation: fatal drain, config and NPU output checks (branch `fix/core-runtime-validation`, 2026-11-29)
+
+No GitHub Issue (the plan was approved by the user directly). Tier 2 (`pipeline`, `config`, `npu`, `core`, `render`);
+the `50k`-`100k` step fuzzer is waived explicitly: no new parser, queue, lock or protocol, and no network output
+change. No new OS or driver call.
+
+1. `Pipeline::run()`: a fatal step no longer returns at once. It breaks out of the loop, runs the normal shutdown
+   (`notify_stopping`, pool and output drain, `TOTAL` and output summaries) and then returns the saved `Status`
+   (exit code `1` as before).
+2. `--config ""` is a parse error (`empty value for option: --config`), also next to `--help`; before, the file layer
+   was skipped silently.
+3. `RknnEngine`: `tensor_elem_bytes()` lists the whole-byte types of the board's `rknn_api.h` and returns `0` for
+   `INT4` and unknown values (was: `1`). `setup_outputs()` then fails with `Errc::Unsupported` (kept native type) or
+   `Errc::Invalid` (size overflow, both the native and the FP16 branch).
+4. Re-ID: `make_reid_engine()` rejects at startup an output type that `extract_embedding()` cannot convert (accepted:
+   `FLOAT32`, `FLOAT16`, `INT8`, `UINT8`).
+5. `Preprocessor::frame_dispatch()`: the `rga` time ends right after the resize. `after_resize_ok()` (the `--cal` /
+   `--dump-cal` disk write and the letterbox check) still runs before `submit`; its time is no longer in `rga`.
+6. `Tracker::recent_points()` takes `std::array<TrajPoint, N>&`; the pointer and capacity form is private
+   (`recent_points_into`).
+7. `BoxSmoother`: the five `const float` members are `constexpr` values in an anonymous namespace of
+   `box_smoother.cpp`; no behaviour change.
+8. `media_source.hpp`: the header comment names all `9` `std::visit` methods (`6` frame path, `3` attach / detach).
+
+Checks on the board:
+
+- Full gate (`BUILD_ON_A76=1`) `rc=0`, `0` compiler warnings: `73` unit suites / `10,628` checks, `11` TSan suites /
+  `6,213` checks, both tidy passes `0` findings; `rules_lint.sh`: `249` files, `0` findings. `light-ai-fanout` was up
+  to date in the gate run; a forced from-scratch compile (`make -B`) was run separately with `0` warnings.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+- Not run: a live run with cameras; `--cal` on a live camera; an incompatible Re-ID model on the real RKNN runtime; a
+  forced fatal step on the board (the new drain path has no unit test); the new output type and overflow rejections of
+  `setup_outputs()` (no unit test: `src/npu` needs the SDK).

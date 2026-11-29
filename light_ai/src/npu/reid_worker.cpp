@@ -26,6 +26,21 @@ namespace
         return static_cast<unsigned>( RKNN_NPU_CORE_2 );
     }
 
+    // The output types extract_embedding() converts: keep the two in step.
+    bool is_supported_reid_output_type( rknn_tensor_type tp ) noexcept
+    {
+        switch ( tp )
+        {
+            case RKNN_TENSOR_FLOAT32:
+            case RKNN_TENSOR_FLOAT16:
+            case RKNN_TENSOR_INT8:
+            case RKNN_TENSOR_UINT8:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     RknnEngine make_reid_engine( const char* model_path, int pool_size, int infer_core, const Log& log )
     {
         RknnEngine eng( model_path, log );
@@ -43,6 +58,8 @@ namespace
         const auto& outs = eng.output_attrs();
         if ( outs.size() != 1 || outs[0].n_elems == 0 || outs[0].n_elems > reid_cfg::kReidDimMax )
             throw std::runtime_error( "reid: unsupported output tensor count or dimension" );
+        if ( !is_supported_reid_output_type( outs[0].type ) )
+            throw std::runtime_error( "reid: unsupported output tensor type" );
 
         const int out_dim = static_cast<int>( outs[0].n_elems );
         log.info() << "reid: active (" << eng.input_width() << 'x' << eng.input_height()
