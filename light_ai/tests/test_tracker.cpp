@@ -373,6 +373,7 @@ namespace
 
     // vx after a 600x1000 person stands 3 frames and jumps 300 px in one frame
     // (IoU 1/3: still a round-1 match; the unclamped velocity is above 500 px/s).
+    // The frame size only sets the clamp: the boxes need not fit inside it.
     float jump_vx( int frame_w, int frame_h )
     {
         Tracker trk;

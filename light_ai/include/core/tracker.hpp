@@ -149,7 +149,7 @@ public:
     // predicts, associates, updates the filters and the trajectories,
     // ages unmatched tracks; fills out with all alive tracks.
     // frame_w x frame_h: the size of the scene the detections live in; it sets
-    // this call's velocity clamp (tracker_v_clamp_pxs; 0 x 0 = unknown).
+    // this call's velocity clamp (tracker_v_clamp_pxs; a non-positive side = unknown).
     void update( const DetList& dets, int64_t ts_us, TrajList& out, int frame_w = 0, int frame_h = 0 ) noexcept;
 
     // Copies every `stride`-th point of track `id`'s ring into
