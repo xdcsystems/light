@@ -2075,3 +2075,78 @@ Checks on the board:
   `0` buffering events (`low-latency` also sets `cache-pause=no`) and `0` VO or decoder drops. The second run shows only
   that the option works through the fan-out: its latency, picture and timestamps were not checked, so it stays out of
   the viewer command.
+
+## `[perf]` dequeue latency telemetry and a read-only `mpv` reconnect probe (2026-11-29, `feat/perf-dequeue-latency`)
+
+Two new latencies in the 5 s `[perf]` lines, both from one stamp: the dequeue time of a frame (`t1` in
+`Pipeline::step()`) as `steady_clock` microseconds, carried as `dq_us` through `InferJob` and `FrameView`. It is not
+`ts_us`, which on a USB source is the V4L2 capture time. Shared POD `LatencyStat` (`core/net_perf.hpp`) and
+`steady_us()` (`core/perf_clock.hpp`); no new OS or driver call, lock, queue or allocation. No issue: the plan was
+approved by the user directly. Tier 2 (more than 5 files, net path) with an explicit exception from the fuzzer and
+Rule 9: POD telemetry only. Not in this change: the `EncodePacer` `fastest` / `nominal_fps` / `net_gop` work.
+
+| Line | New fields | Meaning |
+|---|---|---|
+| `[perf] src`, per source | `pub_avg=` `pub_max=` | dequeue -> publish (the hand-off to the output stage), ms |
+| `[perf] enc` | `lat_avg=` `lat_max=` | dequeue -> `encode_entry`, ms |
+
+`encode_entry` is the clock read on entry of `NetEncoder::publish()` or `flush_dirty()`, the same value that becomes
+the VFR PTS; the compose and H.264 times come after it. Only encodes that carry a frame are counted, at the entry:
+also one whose compose or H.264 encode then fails (that ends the session) or whose session is already gone. A multi-view
+`flush_dirty()` encode is counted once, from `dirty_dq_us_`: the **last** tile it deferred, so older tiles of the same
+picture are not in the figure. Idle `NO SIGNAL` encodes are not counted. A window without samples prints `0.0`.
+
+Checks on the board:
+
+- Full gate `rc=0`, no compiler warnings: `72` unit suites / `10,456` checks, `11` TSan suites / `6,209` checks, both
+  tidy passes `0` findings; `rules_lint.sh`: `247` files, `0` findings, `6` allowlisted.
+- Layer A replay (pool 3): `1063` frames, `cmp`-identical to `reference/ref_evening.csv` (`dcdd7d98869860f8`).
+
+Live, `scripts/run.sh` (`pool=3`, VFR) with a local `ffmpeg` viewer on the fan-out, no warning or error lines.
+Ranges are the per-window `avg`; `max` is the largest over the same windows. The first window of each run is left out
+(1-cam: `max` `82.7`; 2-cam: `102.9`). The camera ran at about `25 FPS` in these runs.
+
+| Run | windows | `pub_avg` / `pub_max`, ms | `lat_avg` / `lat_max`, ms |
+|---|---|---|---|
+| 1-cam USB `s0`, `800` frames, `24.333 FPS` | 2-6 | `s0` `40.0-40.1` / `42.6` | `40.0-40.1` / `42.7` |
+| 2-cam USB `s0` + MJPEG `s1`, `1500` frames, `54.183 FPS` | 2-5 | `s0` `35.4-36.1` / `60.4` | `40.8-42.6` / `66.4` |
+| | | `s1` `33.9-35.1` / `64.8` | (one figure for both) |
+
+An earlier pair of runs of this branch, before the `LatencyStat` / `steady_us()` refactor (same measurement points),
+had the camera at about `20 FPS`: 1-cam `pub_avg` `42.5` / `pub_max` `42.7`; 2-cam `s0` `35.2-37.0` / `51.9`, `s1`
+`34.3-35.0` / `60.3`, `lat` `41.1-43.2` / `74.5`.
+
+`wait_any(20 ms)`: `SourceSupervisor::next_frame()` takes finished NPU slots only between waits on the source fds, and
+an NPU completion does not end that wait (its extra wake fd is the `StopFlag` one). From the 1-cam stage averages
+(`dec` `1.4` + `rga` `1.1` + `infer` `25.3` + `post` `0.3 ms`) a result is ready about `28 ms` after dequeue. It was
+handed off at `42.5 ms` with a `50 ms` frame period (about `2.5 ms` to submit plus two `20 ms` timeouts) and at
+`40.1 ms` with a `40 ms` period (the next camera frame ends the wait first). So about `12-14.5 ms` of the 1-cam
+latency is this wait. This is derived from the code and the stage averages: the completion time of a frame is not
+instrumented, and no change of the wait was measured. In 2-cam the frames of the other source end the wait more often
+(lower `pub_avg`). In 1-cam `lat` is within `0.1 ms` of `pub`: the output thread adds next to nothing before the encode
+entry. In 2-cam `lat` is above `pub`; it covers only frames that reach the encode entry, deferred `flush_dirty()` ones too (the
+telemetry does not split the two).
+
+Read-only probe of `mpv --demuxer-lavf-o-add=fflags=+nobuffer+noparse+nofillin` for a mid-GOP reconnect (headless
+`mpv` on a Windows client through `ts_fanout`; three connections in one client session, `1 s` apart, below
+`--idle-grace-ms 1500`; `--no-config --vo=null --ao=null --cache=no --profile=low-latency
+--demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096`). The board kept one encoder session across all three.
+"Failed frames" counts `Error while decoding frame!`, each with `non-existing PPS 0 referenced`; the start is the `mpv`
+log time of `playback restart complete`.
+
+| Variant | #1 | #2 | #3 |
+|---|---|---|---|
+| flags, `--end=8` (planned) | `rc=0`, start `0.10 s` | `rc=2`, no video, `8` failed | `rc=2`, no video, `24` failed |
+| no flags, `--end=8` (control) | `rc=0`, start `0.11 s` | `rc=2`, no video, `9` failed | `rc=2`, no video, `24` failed |
+| flags, `--frames=160` | `rc=0`, `0.10 s`, PTS `0.0` | `rc=0`, `0.19 s`, PTS `8.5`, `3` failed | `rc=0`, `0.41 s`, PTS `16.5`, `9` failed |
+
+- The control and the `--frames=160` run were added to the planned probe to find the cause of `rc=2`.
+- `rc=2` occurs with and without the flags, so they are not its cause. With a frame-count limit all three play, and the
+  late joiners start at stream times `8.5 s` and `16.5 s`, already past `8`. The inference is that `--end=8` ended the
+  planned late joins before the first picture; those runs logged no start timestamp, so it was not observed directly.
+- The decode errors before the first picture of a late join are consistent with waiting for the next IDR, on which
+  SPS/PPS are repeated. The control for them exists only with `--end=8`; there is no `--frames=160` run without flags.
+- A repeat of the planned flags run gave no client data (the SSH session to the client dropped) and is not counted.
+- The fan-out unit logs at most `6` lines per `60 s` (`LogRateLimitBurst=6`), so its journal shows no later events.
+- Latency, picture quality and timestamp behaviour with the flags were not checked. The viewer command of
+  `docs/viewer.md` and the client settings are unchanged.

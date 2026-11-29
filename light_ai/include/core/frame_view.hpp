@@ -33,4 +33,5 @@ struct FrameView
     int src_w = 0;       // source geometry: scene -> tensor box scale
     int src_h = 0;
     int64_t ts_us = -1;  // pts, us from run() start
+    int64_t dq_us = -1;  // dequeue time, us of steady_clock since its epoch ([perf] latency); -1 = none
 };

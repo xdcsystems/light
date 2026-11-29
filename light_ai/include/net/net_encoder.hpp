@@ -16,7 +16,7 @@
 #include "core/geometry.hpp"           // LbGeom: band geometry arrives as one object
 #include "core/net_perf.hpp"           // EncPerfWindow: zero-heap telemetry
 #include "core/non_copyable.hpp"       // NonMovable: no copy, no move
-#include "core/perf_clock.hpp"         // Lap, CounterDelta: the encode interval, the codec counter deltas
+#include "core/perf_clock.hpp"         // steady_us (the publish clock), Lap, CounterDelta (encode interval, codec deltas)
 #include "core/session_gate.hpp"       // NetSessionGate: the session hand-over
 #include "core/session_warmup.hpp"     // SessionWarmup: when a session's first frame is encoded
 #include "core/status.hpp"             // Status: a compose result
@@ -59,17 +59,19 @@ public:
     // dma-buf of the clean NPU input tensor (RGB888, w x h).
     // If overlay.fn is non-null, it is invoked after RGA places the tile into
     // the RGB888 output canvas and before RGA converts the canvas to NV12.
-    // ts_us (the frame's dequeue time) is only a flag in follow-source
+    // ts_us (the frame time: capture stamp, else dequeue time) is only a flag in follow-source
     // mode (--net-fps 0, VFR): >= 0 = the frame has a timestamp, and its
     // pts is the publish time read here (a deferred multi-view frame: the
     // flush_dirty() time); < 0 = none, the 25 fps grid.
     // Ignored in the fixed-fps mode.
+    // dq_us (the dequeue time, us of steady_clock since its epoch; -1 = none)
+    // feeds only the [perf] lat window: dequeue -> encode entry.
     // No session: returns at once (no viewer, no output work). The first
     // publish of a session resets the multi-view canvas gray; the session's
     // first frame is encoded once every source cell has a picture of this
     // session, or 200 ms after its start (core/session_warmup.hpp).
     void publish( int tensor_fd, const LbGeom& band, int64_t ts_us = -1, int src_idx = 0,
-                  bool defer_encode = false, OverlayDrawHook overlay = {} ) noexcept;
+                  bool defer_encode = false, OverlayDrawHook overlay = {}, int64_t dq_us = -1 ) noexcept;
 
     // NO SIGNAL publish (idle): RGA-copies the pre-rendered idle canvas
     // (gray + the plate) into the ring slot / composite canvas cells of
@@ -100,8 +102,8 @@ private:
     Status timed_compose( Compose&& compose, double base_ms = 0.0 ) noexcept;
     int acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noexcept;
     template <typename Compose>
-    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, Compose&& compose,
-                             double prior_cmp_ms = 0.0 ) noexcept;
+    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
+                             Compose&& compose, double prior_cmp_ms = 0.0 ) noexcept;
     void sync_flush_backpressure( uint32_t epoch ) noexcept;
     void run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept;
 
@@ -137,6 +139,7 @@ private:
     int64_t ts_us_ = -1;
     bool canvas_dirty_ = false;
     int64_t dirty_ts_us_ = -1;  // the ts_us flag of the deferred canvas (flush_dirty)
+    int64_t dirty_dq_us_ = -1;  // the dq_us of the last tile of the deferred canvas (flush_dirty)
     // The [perf] enc window (take_perf): the interval between encodes of one
     // session (enc_lap_ restarts on a new epoch) and the codec counter deltas.
     EncPerfWindow perf_ {};

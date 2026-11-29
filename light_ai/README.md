@@ -39,7 +39,7 @@ Sample output frames captured directly from the encoded H.264 preview stream on 
 Run from `light_ai/`:
 
 ```bash
-# 1. Release build + host unit tests (72 suites / 10,442 checks) + TSan (11 suites / 6,209 checks) + 2-pass clang-tidy
+# 1. Release build + host unit tests (72 suites / 10,456 checks) + TSan (11 suites / 6,209 checks) + 2-pass clang-tidy
 ./scripts/build.sh
 
 # 2. Host unit + TSan tests standalone (no Rockchip/FFmpeg/EGL SDKs needed)

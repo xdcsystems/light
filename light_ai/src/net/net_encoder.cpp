@@ -8,18 +8,6 @@
 #include "core/session_warmup.hpp"
 #include "net/net_encoder.hpp"
 
-namespace
-{
-    // The publish clock: one read per publish, used by the session warmup,
-    // the pacer and as the VFR pts of a timestamped frame. The frame's
-    // ts_us (its dequeue time, may be -1) is only checked for >= 0.
-    int64_t steady_now_us()
-    {
-        return std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch() ).count();
-    }
-}  // namespace
-
 // Members in declaration order (net_encoder.hpp): the network layer, the
 // frame ring, the composer (logs the stream layout), the codec (opens and
 // logs), the queue, the gate, the serve session. The body starts the serve
@@ -59,6 +47,7 @@ bool NetEncoder::enter_session( uint32_t epoch, int64_t now_us ) noexcept
         return false;
     composer_.reset_canvas();
     canvas_dirty_ = false;
+    dirty_dq_us_ = -1;
     return true;
 }
 
@@ -102,10 +91,15 @@ int NetEncoder::acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noex
 }
 
 template <typename Compose>
-void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, Compose&& compose,
-                                     double prior_cmp_ms ) noexcept
+void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
+                                     Compose&& compose, double prior_cmp_ms ) noexcept
 {
     canvas_dirty_ = false;
+    dirty_dq_us_ = -1;
+    // [perf] lat: dequeue -> encode entry (now_us, read on entry of the publisher). Counted before the compose:
+    // also when the compose or the encode then fails (the session ends) or the session is gone (frame dropped).
+    if ( dq_us >= 0 && now_us >= dq_us )
+        perf_.lat.add( static_cast<double>( now_us - dq_us ) / 1000.0 );
     ts_us_ = ( ts_flag >= 0 ) ? now_us : -1;
     if ( !timed_compose( [&] { return compose( slot, ring_.buf( slot ) ); }, prior_cmp_ms ).ok() )
     {
@@ -115,19 +109,23 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
     run_encoded( epoch, PerfClock::now() );
 }
 
+// The publish clock (steady_us): one read per publish, used by the session
+// warmup, the pacer and as the VFR pts of a timestamped frame. The frame's
+// ts_us (its capture stamp, else its dequeue time; may be -1) is only checked for >= 0.
 void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int src_idx, bool defer_encode,
-                          OverlayDrawHook overlay ) noexcept
+                          OverlayDrawHook overlay, int64_t dq_us ) noexcept
 {
     if ( !gate_.active() )
     {
         canvas_dirty_ = false;
+        dirty_dq_us_ = -1;
         return;
     }
     // The session this publish belongs to: loaded after active(), so a
     // session seen live is seen with its own epoch (NetSessionGate::open
     // stores the epoch first). The pacer and a fail() use it.
     const uint32_t epoch = gate_.epoch();
-    const int64_t now_us = steady_now_us();
+    const int64_t now_us = steady_us( PerfClock::now() );
     // A new session starts on a gray canvas and holds its first encode
     // until every source cell has a picture of this session, or 200 ms
     // (core/session_warmup.hpp). The cell is the one place_tile writes.
@@ -173,6 +171,7 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     {
         record_compose_ms( tile_ms );
         canvas_dirty_ = false;
+        dirty_dq_us_ = -1;
         queue_.fail( epoch );
         return;
     }
@@ -182,8 +181,8 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     if ( do_enc )
     {
         compose_and_encode(
-            enc_slot, epoch, now_us, ts_us, [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); },
-            tile_ms );
+            enc_slot, epoch, now_us, ts_us, dq_us,
+            [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, tile_ms );
         return;
     }
     record_compose_ms( tile_ms );
@@ -191,6 +190,7 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     {
         canvas_dirty_ = true;
         dirty_ts_us_ = ts_us;
+        dirty_dq_us_ = dq_us;
     }
 }
 
@@ -201,10 +201,11 @@ void NetEncoder::flush_dirty() noexcept
     if ( !gate_.active() )
     {
         canvas_dirty_ = false;
+        dirty_dq_us_ = -1;
         return;
     }
     const uint32_t epoch = gate_.epoch();
-    const int64_t now_us = steady_now_us();
+    const int64_t now_us = steady_us( PerfClock::now() );
     if ( enter_session( epoch, now_us ) )
         return;
     if ( !warmup_.ready( now_us ) )
@@ -217,7 +218,7 @@ void NetEncoder::flush_dirty() noexcept
     if ( !pacer_.admit( now_us, bl.depth, epoch, bl.head_age_us ) )
         return;
     ++perf_.enc_admit;
-    compose_and_encode( enc_slot, epoch, now_us, dirty_ts_us_, [this]( int /*slot*/, MppBuffer out ) {
+    compose_and_encode( enc_slot, epoch, now_us, dirty_ts_us_, dirty_dq_us_, [this]( int /*slot*/, MppBuffer out ) {
         return composer_.flush_canvas( out );
     } );
 }
@@ -240,7 +241,7 @@ void NetEncoder::publish_idle( int64_t ts_us, const bool* absent, int nabs ) noe
     if ( !gate_.active() )
         return;
     const uint32_t epoch = gate_.epoch();  // see publish()
-    const int64_t now_us = steady_now_us();
+    const int64_t now_us = steady_us( PerfClock::now() );
     enter_session( epoch, now_us );
     bool any = false;
     for ( int s = 0; s < lay.nsrc; ++s )
@@ -276,7 +277,7 @@ void NetEncoder::publish_idle( int64_t ts_us, const bool* absent, int nabs ) noe
             queue_.fail( epoch );
         return;
     }
-    compose_and_encode( enc_slot, epoch, now_us, ts_us, [&]( int slot, MppBuffer out ) {
+    compose_and_encode( enc_slot, epoch, now_us, ts_us, -1, [&]( int slot, MppBuffer out ) {
         return composer_.compose_idle( absent, nabs, slot, out );
     } );
 }
@@ -308,7 +309,7 @@ void NetEncoder::sync_flush_backpressure( uint32_t epoch ) noexcept
     if ( cur_qf > last_q_flush_ )
     {
         last_q_flush_ = cur_qf;
-        pacer_.observe_flush( steady_now_us(), epoch );
+        pacer_.observe_flush( steady_us( PerfClock::now() ), epoch );
     }
 }
 

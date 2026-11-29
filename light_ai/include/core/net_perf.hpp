@@ -6,6 +6,32 @@
 #include <array>
 #include <cstdint>
 
+// The latency samples of one window, ms: sum, maximum and count.
+struct LatencyStat
+{
+    void add( double ms ) noexcept
+    {
+        sum += ms;
+        max = std::max( max, ms );
+        ++cnt;
+    }
+
+    // 0.0 for a window without samples.
+    double avg() const noexcept { return cnt > 0 ? sum / static_cast<double>( cnt ) : 0.0; }
+
+    void merge( const LatencyStat& o ) noexcept
+    {
+        sum += o.sum;
+        max = std::max( max, o.max );
+        cnt += o.cnt;
+    }
+
+public:
+    double sum = 0.0;
+    double max = 0.0;
+    uint32_t cnt = 0;
+};
+
 struct SourcePerfWindow
 {
     void reset() noexcept { *this = SourcePerfWindow {}; }
@@ -18,6 +44,7 @@ public:
     uint32_t orient_probe_cnt = 0;
     uint32_t skip_parts_cnt = 0;
     uint32_t frames = 0;
+    LatencyStat pub {};  // dequeue -> publish
 };
 
 struct EncPerfWindow
@@ -47,6 +74,7 @@ struct EncPerfWindow
         eagain_cnt += o.eagain_cnt;
         pts_clamp_cnt += o.pts_clamp_cnt;
         q_flush_cnt += o.q_flush_cnt;
+        lat.merge( o.lat );
     }
 
     void reset() noexcept { *this = EncPerfWindow {}; }
@@ -63,6 +91,7 @@ public:
     uint32_t eagain_cnt = 0;
     uint32_t pts_clamp_cnt = 0;
     uint32_t q_flush_cnt = 0;
+    LatencyStat lat {};  // dequeue -> encode entry
 };
 
 struct OverlayPerfWindow

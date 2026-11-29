@@ -86,7 +86,7 @@ public:
     // drift check, then submit the job to the pool.
     template <class Pool>
     void frame_dispatch( Pool& pool, int slot, int src, const SourceChannel& ch, int frame_idx, int fd_src,
-                         int64_t ts_us, double cam_ms, double dec_ms ) noexcept
+                         int64_t ts_us, double cam_ms, double dec_ms, int64_t dq_us = -1 ) noexcept
     {
         const auto t3 = Timings::clk::now();
         SlotResize rs {};
@@ -107,6 +107,7 @@ public:
         job.tr.cam = cam_ms;
         job.tr.dec = dec_ms;
         job.tr.rga = ms( t3, t3b );
+        job.dq_us = dq_us;
         static_cast<void>( pool.submit( slot, job ) );
     }
 

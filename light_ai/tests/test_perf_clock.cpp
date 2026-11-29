@@ -40,6 +40,13 @@ namespace
         CHECK_EQ( t, m.take(), 0.25 );
     }
 
+    void steady_microseconds( TestRun& t )
+    {
+        CHECK_EQ( t, steady_us( PerfClock::time_point {} ), int64_t { 0 } );
+        const PerfClock::time_point tp( std::chrono::nanoseconds( 12345999 ) );
+        CHECK_EQ( t, steady_us( tp ), int64_t { 12345 } );  // truncated, not rounded
+    }
+
     void counter_delta( TestRun& t )
     {
         CounterDelta d;
@@ -72,6 +79,7 @@ namespace
 void test_perf_clock( TestRun& t )
 {
     elapsed( t );
+    steady_microseconds( t );
     max_ms( t );
     counter_delta( t );
     lap( t );
