@@ -92,6 +92,7 @@ add_executable(light_ai_tests
     test_packet_queue.cpp
     test_session_gate.cpp
     test_infer_slot_threads.cpp
+    test_ts_fanout.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp

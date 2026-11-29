@@ -2,7 +2,8 @@
 # rules_lint.sh: the project rules that clang-tidy cannot see (AST matchers have no #include), part of the tidy
 # gate (scripts/tidy_run.sh runs it after its self-test; #93). Stdlib python, the whole tree, well under 1 s.
 # Usage: bash scripts/rules_lint.sh [root]   (default: the project root; the self-test passes tests/tidy_probe/lint)
-# Scans <root>/{src,include,tests}/**/*.{cpp,hpp,h}, never <root>/tests/tidy_probe/ (the self-test fixtures).
+# Scans <root>/{src,include,tests}/**/*.{cpp,hpp,h} and the headers <root>/modules/**/*.{hpp,h} (shared with tests/; the
+# stand-alone .cpp of a module stays out), never <root>/tests/tidy_probe/ (the self-test fixtures).
 # Rules (CONTRIBUTING.md, Coding Rules):
 #   line-length      a line longer than 140 columns (.clang-format ColumnLimit; UTF-8 counts characters)
 #   header-ext       a .h header: headers use .hpp (#112 renamed the last legacy .h)
@@ -153,7 +154,9 @@ def check_file(rel, path):
 
 
 files = 0
-for top in ("src", "include", "tests"):
+HEADERS = (".hpp", ".h")
+SOURCES = (".cpp",) + HEADERS
+for top, suffixes in (("src", SOURCES), ("include", SOURCES), ("tests", SOURCES), ("modules", HEADERS)):
     base = os.path.join(root, top)
     for dirpath, dirs, names in os.walk(base):
         rel_dir = os.path.relpath(dirpath, root)
@@ -162,7 +165,7 @@ for top in ("src", "include", "tests"):
             continue
         dirs.sort()
         for name in sorted(names):
-            if name.endswith((".cpp", ".hpp", ".h")):
+            if name.endswith(suffixes):
                 files += 1
                 rel = os.path.join(rel_dir, name)
                 check_file(rel, os.path.join(dirpath, name))

@@ -1,7 +1,7 @@
 // SourceSet over SourceChannels + fakes: configure, the round-robin from the
 // cursor, non-Live channels skipped, errno -> FrameStatus, the 2 s stall
 // detector, reset_stall_clocks, the blocking single-source dequeue, the
-// absent mask and the busy-node list.
+// absent mask, the busy-node list and the poll() waits (wait_any(), wait_extra_fd()).
 
 #include <array>
 #include <cerrno>
@@ -426,6 +426,63 @@ namespace
             ::close( fd );
     }
 
+    void wait_extra_fd_only( TestRun& t )
+    {
+        Rig r;
+        r.live( 1 );
+        const int extra = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        const int wake = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        int src[2] { -1, -1 };
+        CHECK( t, extra >= 0 && wake >= 0 && ::pipe2( src, O_CLOEXEC ) == 0 );
+        CHECK( t, !r.set.wait_extra_fd( 2000, -1 ) );
+
+        // A ready source does not end this wait: only the timeout does.
+        r.dev[0].poll_fd = src[0];
+        const char b = 1;
+        CHECK( t, ::write( src[1], &b, 1 ) == 1 );
+        auto t0 = clk::now();
+        CHECK( t, r.set.wait_extra_fd( 30, extra ) );
+        CHECK( t, elapsed_ms( t0 ) >= 29 );
+
+        // extra_fd signalled by a second thread during the wait.
+        bool wrote = false;
+        t0 = clk::now();
+        std::thread signaller(
+            [&]
+            {
+                std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+                wrote = signal_efd( extra );
+            } );
+        CHECK( t, r.set.wait_extra_fd( 2000, extra ) );
+        const int64_t woken_ms = elapsed_ms( t0 );
+        signaller.join();
+        CHECK( t, wrote && woken_ms < 500 );
+        CHECK( t, drain_efd( extra ) );
+
+        // The wake fd ends the wait while extra_fd is idle.
+        r.set.set_wake_fd( wake );
+        CHECK( t, signal_efd( wake ) );
+        t0 = clk::now();
+        CHECK( t, r.set.wait_extra_fd( 2000, extra ) );
+        CHECK( t, elapsed_ms( t0 ) < 500 );
+        CHECK( t, drain_efd( wake ) );
+
+        // A broken extra_fd: false, so the caller paces itself. POLLHUP, POLLERR, then POLLNVAL.
+        int hup[2] { -1, -1 };
+        int err[2] { -1, -1 };
+        CHECK( t, ::pipe2( hup, O_CLOEXEC ) == 0 && ::pipe2( err, O_CLOEXEC ) == 0 );
+        ::close( hup[1] );
+        ::close( err[0] );
+        CHECK( t, !r.set.wait_extra_fd( 2000, hup[0] ) );
+        CHECK( t, !r.set.wait_extra_fd( 2000, err[1] ) );
+        const int closed_fd = hup[0];
+        ::close( closed_fd );
+        CHECK( t, !r.set.wait_extra_fd( 2000, closed_fd ) );
+
+        for ( const int fd : { extra, wake, src[0], src[1], err[1] } )
+            ::close( fd );
+    }
+
     // The policy of SourceSupervisor::handle_failure(): only Errc::Lost on a configured channel detaches.
     void failure_policy( TestRun& t )
     {
@@ -456,4 +513,5 @@ void test_source_set( TestRun& t )
     wait_any_round_robin( t );
     wait_any_wake_fd( t );
     wait_any_extra_fd( t );
+    wait_extra_fd_only( t );
 }

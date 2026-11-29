@@ -174,6 +174,22 @@ public:
         return true;
     }
 
+    // The full-pool wait: extra_fd (the pool's done fd) and the wake fd only. No source fd: a ready frame cannot
+    // be submitted then, and it would end every wait at once. True when the wait itself did the pacing (an fd
+    // fired, the timeout passed, EINTR). False when the caller has to pace: no extra_fd, poll() failed, or
+    // extra_fd reports POLLERR / POLLHUP / POLLNVAL (it would end every following wait at once).
+    bool wait_extra_fd( int timeout_ms, int extra_fd ) const noexcept
+    {
+        if ( extra_fd < 0 )
+            return false;
+        std::array<struct pollfd, 2> fds { { { extra_fd, POLLIN, 0 }, { wake_fd_, POLLIN, 0 } } };
+        const nfds_t nfds = wake_fd_ >= 0 ? 2 : 1;
+        const int rc = ::poll( fds.data(), nfds, timeout_ms );
+        if ( rc < 0 )
+            return errno == EINTR;
+        return ( fds[0].revents & ( POLLERR | POLLHUP | POLLNVAL ) ) == 0;
+    }
+
     bool fd_not_ready( const Chan& c, int wait_ms ) const noexcept
     {
         const int fd = ( wait_ms == 0 ) ? c.poll_fd() : -1;

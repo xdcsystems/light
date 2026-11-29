@@ -17,12 +17,14 @@
 #include <string>
 #include <vector>
 
+#include "ts_framing.hpp"
+
 namespace {
+
+using ts_framing::kTsPacketSize;
 
 constexpr std::size_t kChunkSize = 16384;
 constexpr std::size_t kClientBufSize = 262144;  // 256 KiB per-client isolation buffer
-constexpr std::size_t kTsPacketSize = 188;
-constexpr uint8_t kTsSyncByte = 0x47;
 constexpr int kSendBufSize = 65536;
 constexpr int kNotsentLowat = 16384;
 constexpr int kRetryIntervalMs = 250;
@@ -184,12 +186,11 @@ struct Client {
     bool active = false;
     uint64_t id = 0;
     int fd = -1;
-    bool synced = false;
+    ts_framing::SyncGate sync{};
     bool epoll_out = false;
     std::size_t head = 0;
     std::size_t len = 0;
-    std::size_t sync_len = 0;
-    std::array<uint8_t, 4 * kTsPacketSize> sync_buf{};
+    std::size_t tx_mod = 0;  // bytes sent on this connection, modulo kTsPacketSize
     std::array<uint8_t, kClientBufSize> buf{};
 
     bool push_bytes(const uint8_t* data, std::size_t n) noexcept {
@@ -216,6 +217,7 @@ bool flush_client(Client& c) noexcept {
             const std::size_t usent = static_cast<std::size_t>(sent);
             c.head = (c.head + usent) % kClientBufSize;
             c.len -= usent;
+            c.tx_mod = ts_framing::advance_tx_mod(c.tx_mod, usent);
             if (c.len == 0) {
                 c.head = 0;
             }
@@ -243,7 +245,9 @@ bool enqueue_client_data(Client& c, const uint8_t* data, std::size_t n) noexcept
         while (offset < n) {
             const ssize_t sent = ::send(c.fd, data + offset, n - offset, MSG_DONTWAIT | MSG_NOSIGNAL);
             if (sent > 0) {
-                offset += static_cast<std::size_t>(sent);
+                const std::size_t usent = static_cast<std::size_t>(sent);
+                offset += usent;
+                c.tx_mod = ts_framing::advance_tx_mod(c.tx_mod, usent);
             } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 break;
             } else if (sent < 0 && errno == EINTR) {
@@ -259,57 +263,11 @@ bool enqueue_client_data(Client& c, const uint8_t* data, std::size_t n) noexcept
     return true;
 }
 
-std::size_t find_ts_sync(const uint8_t* data, std::size_t n) noexcept {
-    if (n > 2 * kTsPacketSize) {
-        const std::size_t limit3 = n - 2 * kTsPacketSize;
-        for (std::size_t i = 0; i < limit3; ++i) {
-            if (data[i] == kTsSyncByte &&
-                data[i + kTsPacketSize] == kTsSyncByte &&
-                data[i + 2 * kTsPacketSize] == kTsSyncByte) {
-                return i;
-            }
-        }
-    }
-    return n;
-}
-
-bool feed_client_sync(Client& c, const uint8_t* data, std::size_t n) noexcept {
-    if (c.sync_len == 0 && n > 2 * kTsPacketSize) {
-        const std::size_t off = find_ts_sync(data, n);
-        if (off < n) {
-            c.synced = true;
-            return enqueue_client_data(c, data + off, n - off);
-        }
-    }
-    // Accumulate small or unaligned chunks until 3 consecutive 0x47 sync bytes, 188 B apart, appear.
-    const std::size_t cap = c.sync_buf.size();
-    std::size_t pos = 0;
-    while (pos < n) {
-        const std::size_t take = std::min(n - pos, cap - c.sync_len);
-        std::memcpy(c.sync_buf.data() + c.sync_len, data + pos, take);
-        c.sync_len += take;
-        pos += take;
-        const std::size_t off = find_ts_sync(c.sync_buf.data(), c.sync_len);
-        if (off < c.sync_len) {
-            c.synced = true;
-            const bool ok1 = enqueue_client_data(c, c.sync_buf.data() + off, c.sync_len - off);
-            c.sync_len = 0;
-            if (!ok1) {
-                return false;
-            }
-            if (pos < n) {
-                return enqueue_client_data(c, data + pos, n - pos);
-            }
-            return true;
-        }
-        if (c.sync_len == cap) {
-            // Keep trailing 2 * kTsPacketSize bytes for cross-chunk sync detection.
-            const std::size_t keep = 2 * kTsPacketSize;
-            std::memmove(c.sync_buf.data(), c.sync_buf.data() + (cap - keep), keep);
-            c.sync_len = keep;
-        }
-    }
-    return true;
+// The next upstream bytes of one client, through its sync gate. Returns false if the client must be dropped.
+bool feed_client(Client& c, const uint8_t* data, std::size_t n) noexcept {
+    return c.sync.feed(data, n, [&c](const uint8_t* p, std::size_t len) noexcept {
+        return enqueue_client_data(c, p, len);
+    });
 }
 
 // deadline < 0: none yet.
@@ -379,8 +337,8 @@ struct Relay {
         c.fd = -1;
         c.len = 0;
         c.head = 0;
-        c.synced = false;
-        c.sync_len = 0;
+        c.sync.reset();
+        c.tx_mod = 0;
         c.epoll_out = false;
         --active_clients;
         std::fprintf(stderr, "[ts_fanout] client fd=%d disconnected (%s), active=%zu\n",
@@ -402,15 +360,23 @@ struct Relay {
         up_state = UpstreamState::Disconnected;
         idle_deadline_ms = 0;
         connect_deadline_ms = 0;
-        // The next upstream session starts mid-packet: drop what is still queued and realign every client.
-        for (auto& c : clients) {
+        // The next upstream session starts mid-packet: drop what is still queued and realign every client. A client
+        // whose sent stream stops inside a packet gets it completed, so the next session starts on a boundary.
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            Client& c = clients[i];
             if (!c.active) {
                 continue;
             }
             c.head = 0;
             c.len = 0;
-            c.synced = false;
-            c.sync_len = 0;
+            c.sync.reset();
+            const bool ok = ts_framing::close_pad(c.tx_mod, [&c](const uint8_t* p, std::size_t len) noexcept {
+                return enqueue_client_data(c, p, len);
+            });
+            if (!ok) {
+                drop_client_at(i, "upstream close pad error");
+                continue;
+            }
             update_client_epoll(c);
         }
     }
@@ -535,11 +501,11 @@ struct Relay {
             slot->active = true;
             slot->id = cid;
             slot->fd = cfd;
-            slot->synced = false;
+            slot->sync.reset();
             slot->epoll_out = false;
             slot->head = 0;
             slot->len = 0;
-            slot->sync_len = 0;
+            slot->tx_mod = 0;
             ++active_clients;
             idle_deadline_ms = 0;
 
@@ -606,10 +572,7 @@ struct Relay {
                     if (!c.active) {
                         continue;
                     }
-                    const bool ok = c.synced
-                        ? enqueue_client_data(c, chunk.data(), un)
-                        : feed_client_sync(c, chunk.data(), un);
-                    if (!ok) {
+                    if (!feed_client(c, chunk.data(), un)) {
                         drop_client_at(i, "slow consumer or send error");
                         continue;
                     }
