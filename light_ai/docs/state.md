@@ -2537,3 +2537,238 @@ Checks on the board:
   tests only); a source offline at startup and multi-view; the VFR fallback grid on the board (live frames carry
   publish times, so the pts above do not exercise the counter reset); a forced `send_frame` / `receive_packet`
   failure; a UDP push session.
+
+## Board 30 fps verification: 2-camera gap, soak, backpressure and MPEG-TS (2026-11-29, `docs/board-live-30fps-verification`)
+
+Docs only: no C++, CMake, script or test file changed. Binary: `master` at `d061a05`, rebuilt after the previous merge
+with the full gate (`BUILD_ON_A76=1`, warm caches): `rc=0`, `0` compiler warnings, `73` unit suites / `10,638` checks,
+`11` TSan suites / `6,213` checks, tidy `0` findings. All runs: loopback port `1237`, sequential, one run per
+configuration, `--pool 3 --net --net-h264 --net-bitrate 2000 --net-gop 75 --net-fps 0` unless stated, YOLOv5s INT8 and
+`--reid-model ./misc/osnet_x1_0_imagenet.rknn`. The `/dev/video20` USB camera delivered `20 fps` (not 30) in every run
+that used it; the network camera is a native portrait `720x1280` MJPEG source over HTTP. **No Re-ID crop ran**
+(`crops=0` in every `[perf] reid` window of all seven live runs), so no figure here includes Re-ID load.
+`[perf]` rates are the count divided by `5.0` (mean line spacing `5.0 s` in the 2A / 2B runs); the first window of a
+run is dropped. TS frame rates are `(N - 1) / pts_span` of the video packets, without the first `5 s` in 2A / 2B.
+Raw JSON, logs and the measurement scripts stayed in the git-ignored `build/pr168/`.
+
+### 2-camera output below 30 fps: where it is lost
+
+2A: both cameras, `60 s`, `1280x480`, `10` full windows. 2B: the network camera alone, `30 s`, same session, `4` full
+windows (it is `s0` there). "Native" counts consumed and skipped MJPEG parts (`(f + skip) / 50 s` or `/ 20 s`).
+
+| | 2A | 2B |
+|---|---|---|
+| network camera native / consumed fps | `30.10` / `29.90` | `30.05` / `30.00` |
+| network camera `skip` (latest-frame collapse) | `10` parts (`0.20 fps`) | `1` part |
+| USB consumed fps | `19.98` | none |
+| output: `admit` / 5 s, mean (per window) | `29.16` (`28.6`–`29.6`) | `30.00` (`29.8`–`30.2`) |
+| output: TS fps (frames) | `29.087` (`1567`) | `29.948` (`736`) |
+| PTS `dt` p50 / p95 / p99 / max, ms | `33.17` / `48.77` / `52.62` / `55.40` | `30.70` / `93.21` / `154.36` / `242.26` |
+| `dt` above `33.33` / above `40.0 ms` | `47.96 %` / `23.05 %` | `39.59 %` / `19.05 %` |
+| network `dq_max` / `dec_max` per window, ms | `138.7`–`210.8` / `1.2`–`1.5` | `154.4`–`242.3` / `1.2`–`5.0` |
+| `step_max`, ms; AutoOrient probes (`or_cnt` / `or_max`) | `51.9`–`52.1`; `0` / `0` | `154.5`–`242.5`; `0` / `0` |
+| `pub_avg` / `pub_max`, network camera, ms | `28.6`–`29.3` / `49.7` max | `28.2`–`28.5` / `45.5` max |
+| `[perf] enc` `admit` / `skip` sums | `1458` / `1909` | `600` / `0` |
+| `lat_avg` / `lat_max`; `dlat_avg` / `dlat_max`, ms | `28.2`–`28.9` / `47.4`; `42.3`–`47.7` / `72.0` | `28.2`–`28.5` / `45.5`; none |
+| `dt_hist` sums (`<10`, `10-30`, `30-50`, `50-100`, `100-250`, `>=250 ms`) | `6, 441, 962, 49, 0, 0` | `86, 205, 262, 19, 28, 0` |
+| `dt_max` / `h264_max` / `cmp_max`, ms | `54.7` / `1.8` / `1.9` | `242.4` / `1.3` / `1.5` |
+| `qflush` / `clamp` / `eagain`; mux `ww` / `pq_max` | `0` / `0` / `0`; `0` / `1` | `0` / `0` / `0`; `0` / `1` |
+| `[perf] reid` `crops` / `drops` / `ms_max` | `0` / `0` / `0.0` | `0` / `0` / `0.0` |
+
+Decode of both captures (`ffmpeg -fps_mode passthrough -enc_time_base:v demux -f null -`): `rc=0`, `0` error lines.
+In 2A `admit + skip` exceeds the dequeued frames because a canvas deferred by `publish()` is counted again when
+`flush_dirty()` encodes it. From that difference, about `873` of `1458` admits (`60 %`) came from `flush_dirty()`. This
+is an estimate without a counter of its own, probably biased low: a publish replaced in the drop-oldest hand-off to the
+output thread counts in neither `admit` nor `skip`.
+
+The reference is `min(30.0, native network fps) = 30.0`. The gap is `0.84 fps` by `admit` (`0.91 fps` by the TS).
+
+- Camera: no part of the gap is a native shortfall (`30.10 fps` native in 2A). The `0.20 fps` of skipped parts is the
+  latest-frame collapse in the MJPEG source stage of `light_ai`, not a camera loss; it is not an additive term of the
+  output gap, because the output draws on both sources.
+- NPU, compose, encode, mux: the counters show no sign of overload (`qflush`, `eagain` and `ww` are `0`, `pq_max` is
+  `1`, `h264_max` and `cmp_max` stay under `2 ms`; `lat_avg` is `28.2`–`28.9` against `28.2`–`28.5 ms` in 2B).
+  `lat_avg` does not cover the `flush_dirty()` encodes (`dlat`). 2B is not a control for the multi-view path: with one
+  source, `fps=0` and no backpressure `admit()` always returns true, there is no grid, `flush_dirty()` or
+  `hold_for_peer`, the canvas is `640x480`, and about `30` frames/s are handled against about `50` in 2A. So 2B shows
+  what the camera delivers; it does not rule out a multi-view pipeline loss. The drop-oldest hand-off has no counter.
+- `EncodePacer`: attributed by an offline replay. The unmodified `src/core/encode_pacer.cpp` was fed the publish times
+  of the network camera (2B PTS) and of the USB camera (the 1-camera USB capture below), first `5 s` dropped, `20`
+  phase offsets (`2.5 ms` steps, not independent samples). One trace pair (`736` network and `513` USB publish times),
+  `24.5 s` of overlap, about `23.5 s` after the `1 s` warm-up. Queue depth is `0`; `hold_for_peer`, RGA / encode time and backpressure are not modelled; the interval
+  between `flush_dirty()` polls is a model parameter (the real spacing was not measured; showing `4 ms` first is a
+  choice). The traces come from other runs than 2A. The two loss columns come from a mirror of `advance_grid()` inside
+  the replay tool; they are an exact split of `30 - output` for that variant, not a prediction of what a change gains.
+
+| Replay, both traces | output fps, mean (`4 ms` poll: min–max over offsets) | loss: step above `33333 us` | loss: phase reset |
+|---|---|---|---|
+| follow-source (`fps=0`, current), `4 ms` poll | `29.16` (`29.03`–`29.27`) | `0.63` | `0.21` |
+| fixed `33333 us` step (`fps=30`), `4 ms` poll | `29.66` (`29.41`–`29.81`) | `0` | `0.34` |
+| follow-source, `1 ms` / `20 ms` poll (means) | `29.22` / `28.89` | `0.63` / `0.60` | `0.15` / `0.51` |
+| fixed step, `1 ms` / `20 ms` poll (means) | `29.71` / `29.36` | `0` / `0` | `0.29` / `0.66` |
+
+  - Step estimate: the grid step is the smallest per-source median of the last `7` publish intervals (at least `3`
+    samples), clamped from below at `33333 us`. The clamp cuts the short side of the jitter and lets the long side
+    through: the mean step in the replay is `34.16 ms`, above `33333 us` at `37.9 %` of publishes. `observe_source()`
+    also leaves intervals under `10 ms` out of the samples (`14.0 %` of the network trace), which should raise the
+    median too; that was not measured separately. A fixed step gains `0.48`–`0.50 fps` net (with more phase resets).
+  - Phase reset: `advance_grid()` drops the grid phase once an admit is a full step late, and the missed ticks are not
+    caught up. With a fixed step this is the whole remaining loss (`0.29`–`0.66 fps`, depending on the poll interval).
+    The network camera delivers in bursts (2B: `47.6 %` of intervals under `30 ms`, `dq_max` up to `242 ms`).
+  - `publish()` / `flush_dirty()`: coarser polling raises the loss (`29.22` at `1 ms`, `28.89` at `20 ms`). With the
+    network trace alone in the multi-view pacer the replay gives only `24.3`–`25.4 fps` (both steps), so the USB
+    publishes fill much of the bursty source's gaps.
+  - Bounded catch-up, replay only: a copy of `encode_pacer.cpp` in `build/` with one condition changed, the reset at
+    `N` steps late instead of `1`. With `N=1` the copy reproduces the unmodified replay. With both traces `N=3` differs
+    from `N=2` by at most `0.04 fps`; with the network trace alone it recovers up to about `2.2 fps` more than `N=2`, so
+    `2` steps may be too few when the second source publishes little (modelled only by removing that trace).
+
+| Replay output fps, `1` / `4` / `20 ms` poll | follow-source step | fixed `33333 us` step |
+|---|---|---|
+| reset at `1` step (current code) | `29.22` / `29.16` / `28.89` | `29.71` / `29.66` / `29.36` |
+| reset at `2` steps | `29.36` / `29.35` / `29.37` | `30.00` / `30.00` / `29.97` |
+
+    Against the current pacer the reset change alone gains `0.13`–`0.48 fps` and both changes together gain
+    `0.77`–`1.09 fps`. The cost: the current pacer already emits intervals down to `1.6`–`2.2 ms` and at most `31`
+    encodes in any `1 s`; with `N=2` the minimum is `0.01`–`0.41 ms` and the maximum `32`. At `1`–`4 ms` polls the share
+    of intervals under `30 ms` goes from `5.8`–`6.0 %` to `9.6`–`10.1 %` with both changes (at a `20 ms` poll, from
+    `27.6 %` to `31.8 %`).
+- Live control on the board: the same 2A command with `--net-fps 30` (fixed `33333 us` step; this also selects CFR PTS,
+  so only `[perf]` rates are compared), `60 s`: output `29.62 fps` by `admit` (network camera native `30.04`, USB
+  `20.00`), `+0.46 fps` against 2A. The replay predicted `29.36`–`29.71` for the fixed step and `28.89`–`29.22` for
+  follow-source. One run each (`10` windows, standard deviation about `0.3 fps` per window), so camera jitter differs
+  between the two and the runs cannot tell `0.46` from `0.50`.
+
+**Verdict on a follow-up code change (`fix/2cam-30fps-gap`): recommended.** The live gap is `0.84 fps` (`0.90` in the
+soak below), and the replay of the current pacer loses about as much (`0.78`–`1.11 fps`, depending on the poll). The
+removable C++ cause over the `0.5 fps` threshold is shown **in the replay**: the fixed step together with the reset at
+`2` steps recovers `0.77`–`1.09 fps` with an ideal fixed `33333 us` step (an upper-bound case). With the current follow-source step
+the reset change alone gives `0.13`–`0.48 fps`, under the threshold; an unbiased estimator that still follows slower
+sources has not been replayed. What is not confirmed:
+
+- Live, only the step part was measured: `+0.46 fps`, under the threshold on its own and not separable from it with one
+  run each (`0.48`–`0.50` in the replay). The reset change and the combination have never run on the board.
+- The replay is one trace pair without `hold_for_peer`, the drop-oldest hand-off, encode time or backpressure.
+
+So the follow-up has to show the combined gain live before it is merged. It also has to decide whether the extra
+back-to-back encodes are acceptable for the transport, and how to remove the step bias while still following sources
+slower than `30 fps` (the purpose of the estimate), with its own research and tests. The latest earlier record (the NPU
+done wakeup entry above) was `29.0`–`29.4 fps` per window (`28.0`–`28.8` is an older figure from before it); this
+session's 2A windows (`28.6`–`29.6`, mean `29.16`) and soak mean (`29.10`) are close to it.
+
+### Loopback soak, 5 minutes, 2 cameras
+
+`300 s` run (`rc=124`, the timer), consumer `ffmpeg -v warning` with VFR passthrough into the `null` muxer: `ffmpeg`
+`rc=0`, `0` stderr lines; `0` warning or error lines in the app log; `14893` frames processed.
+
+| `58` full `5 s` windows | value |
+|---|---|
+| output fps (`admit` / 5 s): min / median / mean / max | `28.2` / `29.2` / `29.10` / `29.6` |
+| network camera native / consumed fps; skipped parts | `30.03` / `29.86`; `50` |
+| USB consumed fps | `19.98` |
+| `qflush` / `clamp` / `eagain`, totals | `0` / `0` / `0` |
+| `lat_avg` range / `lat_max`, ms | `28.2`–`29.1` / `53.3` |
+| `dlat_avg` range / `dlat_max`, ms | `40.8`–`48.2` / `74.8` |
+| `dt_max` / `h264_max`, ms | `58.0` / `2.8` |
+| mux `ww` total / `pq_max` | `0` / `1` |
+| `VmRSS` at `15 s` and at `295 s`, kB | `325812`, `325824` (`+12`) |
+
+Against `min(30.0, 30.03)` the soak gap is `0.90 fps`, in line with 2A.
+
+### Measured 1-camera bitrate (USB, `640x480`, `gop 75`, `nominal_fps=30`)
+
+A `31.5 s` raw TCP capture; `614` frames, every video PES complete (nothing had to be trimmed), `613` intervals over
+`30.65 s`: **`20.00 fps`**. USB `1280x960` input.
+
+| | measured |
+|---|---|
+| H.264 elementary stream (`sum(pkt_size) * 8 / pts_span`) | **`1337.6 kbps`** |
+| TCP wire (`total_bytes * 8 / pts_span`; MPEG-TS bytes, without TCP/IP headers) | **`1451.2 kbps`** (`1.45 Mbps`) |
+| MPEG-TS overhead (`total - ES`) | `8.50 %` of ES (`7.83 %` of the stream) |
+| IDR: count, mean / max bytes | `9`, `24169` / `25829` |
+| IDR period (`75` frames), s: mean (min–max) | `3.75` (`3.70`–`3.76`) |
+| P frames: count, mean / max bytes | `605`, `8111` / `11029` |
+| formula `2000 * fps / 30` | `1333.3 kbps`: ES is `+0.32 %`, wire `+8.84 %` |
+
+Both bitrates divide the bytes of `N` frames by the span of `N - 1` intervals (about `0.16 %` high at `614` frames).
+The formula is confirmed at `20 fps` only: the camera did not run at `25` or `30 fps`.
+
+### Live backpressure over the follow-source pacing (2 cameras)
+
+`72 s` run. The client set `SO_RCVBUF=16384` before `connect()` (effective `32768`): full speed `12 s`
+(`249.9 KiB/s`), throttled `18 s` (target `50`, measured `48.2 KiB/s`, `2048`-byte reads every `40 ms`), full speed
+`35 s` (`161.2 KiB/s` over the phase, `255.6 KiB/s` over its last `10 s`). One viewer session; it ended when the client
+closed after its last phase: `0` send timeouts or write failures. `qflush` and `clamp` were `0` in all windows. The
+`50 KiB/s` target already triggered backpressure, so no slower run was made.
+
+`enc` window end is in seconds since `connect()`; the `mux` windows have their own clock and are paired by order (they
+end up to `0.7 s` later).
+
+| enc end, s | phase | output fps | `admit` / `skip` | `dt_max`, ms | mux `pkts` | `ww` | `pq_max` | `mw_hist` (`<=5`, `5-20`, `20-100`, `>100 ms`) |
+|---|---|---|---|---|---|---|---|---|
+| `5.0` | full (warm-up) | `27.4` | `137` / `167` | `80.4` | `137` | `2` | `1` | `137,0,0,0` |
+| `10.1` | full | `29.4` | `147` / `199` | `52.6` | `147` | `3` | `1` | `147,0,0,0` |
+| `15.1` | full -> throttled | `16.0` | `80` / `208` | `1589.2` | `78` | `10` | `7` | `70,0,0,8` |
+| `20.1` | throttled | `4.6` | `23` / `240` | `769.2` | `24` | `13` | `3` | `12,0,0,12` |
+| `25.1` | throttled | `6.2` | `31` / `244` | `338.9` | `31` | `16` | `3` | `15,0,0,16` |
+| `30.0` | throttled | `5.4` | `27` / `233` | `360.8` | `32` | `14` | `3` | `19,0,0,13` |
+| `35.1` | recovery | `6.8` | `34` / `236` | `169.0` | `34` | `2` | `1` | `34,0,0,0` |
+| `40.1` | recovery | `9.0` | `45` / `233` | `156.9` | `49` | `0` | `1` | `49,0,0,0` |
+| `45.1` | recovery | `12.4` | `62` / `233` | `96.4` | `63` | `0` | `1` | `63,0,0,0` |
+| `50.1` | recovery | `18.6` | `93` / `236` | `94.0` | `98` | `2` | `1` | `98,0,0,0` |
+| `55.1` | recovery | `21.8` | `109` / `226` | `58.8` | `115` | `2` | `1` | `115,0,0,0` |
+| `60.1` | recovery | `28.8` | `144` / `190` | `53.9` | `145` | `4` | `1` | `145,0,0,0` |
+| `65.1` | recovery | `29.2` | `146` / `198` | `53.5` | `127` | `4` | `1` | `127,0,0,0` |
+
+- The `mux` columns of the last row are the partial window (about `4.4 s`) flushed when the session ended: `127`
+  packets against `146` admits is not a loss, and this row is the exception to the pairing note above.
+- The app logged `49` `mux_write stalled` warnings, all from `12.4` to `30.0 s` (longest `679 ms`, queue at most `5`).
+- The largest gap between encodes was `1.59 s`, in the window where the throttle started.
+- Output was back near the baseline rate in the windows ending `60.1` and `65.1 s`; the first of them ends `30 s`
+  after the throttle ended. `bp_level` is not logged: the `3 -> 0` steps are inferred from the rates and the `8 s` recovery hold.
+
+### Demuxer hold at about 29 fps (`omit_video_pes_length=0`)
+
+Same method as the 20 fps measurement above: `ffprobe -fflags nobuffer -show_packets` (with `stdbuf -oL`) fed through a
+pipe at the PTS intervals; hold = packet line minus the write of the frame's last TS packet. A is the 2A capture (all
+`1713` video PES complete with a length; `29.09 fps` over the whole file); B is a byte copy in which only the two
+`PES_packet_length` bytes of each video PES are `0` (`3418` bytes differ, all in those fields). Writer lateness: p95
+`0.11 ms`, max `0.3 ms`.
+
+| Same capture | measured | hold p50 / p95 / max, ms |
+|---|---|---|
+| B, length `0` | `1558` of `1713` | `69.3` / `82.5` / `101.1` |
+| A, length set | `1559` of `1713` | `33.4` / `49.1` / `55.6` |
+
+- A - B: `-35.9 ms` p50, `-33.4 ms` p95, `-45.5 ms` max; median of the per-frame differences (`1558` frames)
+  `-33.2 ms`. At about 20 fps the earlier result was `100.2 -> 52.1 ms` p50 (`-48.1 ms`).
+- Not measured: the first `153` frames (`5.21 s`), which this `ffprobe` command does not print for either file even
+  without pacing (its stream probe), plus the last `1` (A) or `2` (B) frames, not printed before the pipe closed.
+- A's p50 and p95 are close to the PTS `dt` of the capture (the 2A row, which skips `5 s`: `33.17` / `48.77 ms`), as
+  expected if one frame interval of hold remains. The earlier attribution to the H.264 parser was not measured again.
+
+### `PES_packet_length = 0` fallback for large frames, live
+
+2 cameras, `15 s`, `--net-bitrate 10000 --net-gop 30` (first attempt). In every video PES here `pts == dts`
+(PTS only, header data length `5`) and the payload starts with the 6-byte AUD, so the length field is `payload + 8` and
+must be `0` above a wire payload of `65527` bytes (raw H.264 above `65521` bytes).
+
+| `406` video PES, all complete | result |
+|---|---|
+| payload above `65527` bytes | `16` (`13` of the `14` IDRs and `3` P frames): all with length `0` |
+| largest | `110134` bytes of wire payload (`110128` of raw H.264) |
+| payload at most `65527` bytes | `390`: all with length `3 + 5 + payload`, none `0`; largest `60134` |
+| video PID continuity errors / TS sync errors | `0` / `0` |
+| decode (VFR passthrough), `ffmpeg -v error` | `rc=0`, `0` lines |
+
+The fallback is now observed live (the earlier entry had it from the source only). No frame fell between `60134` and
+`67757` bytes, so the exact boundary was not exercised.
+
+Not run:
+
+- A real Windows viewer or `mpv` on a monitor over 2.4 GHz Wi-Fi; `light-ai-fanout` and its port; UDP push;
+  glass-to-glass latency.
+- Re-ID under load (no crop ran) and a scene with people; a USB camera at `25` or `30 fps`; a landscape network source.
+- Repeats: each live configuration ran once, including the fixed-step control. No longer soak than `5 min`.
+- A live run of any changed pacer: the replay covers the unmodified code with a follow-source or fixed step only.
+- A backpressure run slower than the `50 KiB/s` target, including the send-timeout path.
