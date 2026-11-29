@@ -4,6 +4,10 @@
   "permissions": {
     "allow": [
       "Bash(./scripts/build.sh *)",
+      "Bash(BUILD_ON_A76=1 ./scripts/build.sh)",
+      "Bash(BUILD_ON_A76=1 ./scripts/build.sh *)",
+      "Bash(bash tools/ref_replay.sh misc/* build/*)",
+      "Bash(bash scripts/rules_lint.sh)",
       "Bash(bash scripts/test.sh)",
       "Bash(bash scripts/tidy_run.sh *)",
       "Bash(TIDY_FILES=* bash scripts/tidy_run.sh *)",

@@ -1,5 +1,6 @@
 CXX ?= g++
-CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Werror
+CXXFLAGS ?= -O2
+override CXXFLAGS += -std=c++17 -Wall -Wextra -Werror
 BIN := light-ai-fanout
 OUT_DIR ?= .
 TARGET := $(OUT_DIR)/$(BIN)

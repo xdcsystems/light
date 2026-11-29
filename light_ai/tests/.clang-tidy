@@ -2,7 +2,7 @@
 # Everything comes from the root .clang-tidy; only what differs for tests is here.
 InheritParentConfig: true
 # The tests' own helpers (check.hpp, loopback.hpp, mjpeg_stream.hpp, ...) are checked too.
-HeaderFilterRegex: '.*/light_ai/(src|include|tests)/.*'
+HeaderFilterRegex: '.*/light_ai/(src|include|tests|modules)/.*'
 
 CheckOptions:
   # readability-function-size: a suite is one table-driven function, one CHECK per case, so it is long, has many

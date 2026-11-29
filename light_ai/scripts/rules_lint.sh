@@ -13,8 +13,8 @@
 #                    <cstdint>, not <stdint.h>) and core/* (SDK-free core: host tests)
 #   sdk-include      an SDK header outside the vendor include paths: <rga/...> (the distro librga 2.2.0 headers,
 #                    against the vendor 1.10.6 library: <im2d.h>, <rga.h>) or a bare MPP header (<rk_*.h>,
-#                    <vpu.h>, <vpu_api.h>, <mpp_*.h>: the distro 1.5.0 headers through -I/usr/include/rockchip;
-#                    <rockchip/...> resolves in /usr/local/include)
+#                    <vpu.h>, <vpu_api.h>, <mpp_*.h>: names that would reach the distro 1.5.0 headers of
+#                    /usr/include/rockchip if it got onto the include path; <rockchip/...> resolves in /usr/local/include)
 #   nolint           a NOLINT / NOLINTNEXTLINE whose check list switches a project rule off: an entry matching a
 #                    custom-* name of scripts/tidy_rules.yaml or misc-const-correctness (#94; it must be enabled in
 #                    the Checks of that file) as clang-tidy globs it ('*' the only wildcard: '*', 'cust*',

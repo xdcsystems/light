@@ -36,9 +36,9 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   distro FFmpeg cannot leak in.
 - MPP `mpp/`: `HermanChen/mpp` `develop` @ `20959ec3`, no local commits; Release, shared, prefix `/usr/local` (headers
   in `/usr/local/include/rockchip/`, `rockchip_mpp.pc` 1.3.10, installed 2026-11-03; file list in
-  `mpp/install_manifest.txt`). `CMakeLists.txt` also adds `-I/usr/include/rockchip` (the distro 1.5.0 headers):
-  harmless while every include is `<rockchip/...>` (resolved in `/usr/local/include`), but a bare
-  `#include <rk_mpi.h>` would pick the distro header.
+  `mpp/install_manifest.txt`). The distro 1.5.0 headers stay in `/usr/include/rockchip`, which is not on the include
+  path: every include is `<rockchip/...>` (resolved in `/usr/local/include`), and a bare `#include <rk_mpi.h>` does
+  not compile.
 - RGA `librga/`: `airockchip/librga` 1.10.6_[3] (`2b32edc`). The vendor's prebuilt `libs/Linux/gcc-aarch64/librga.so`
   is copied to `/usr/local/lib` (`librga.so.2` links to it; hand-written `librga.pc`, `-I/usr/local/include`), and its
   headers are installed flat in `/usr/local/include/` (`im2d*.h`, `rga.h`, `drmrga.h`, `RgaApi.h`, ...; identical to
@@ -47,10 +47,11 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   included as `<im2d.h>` / `<rga.h>` (resolved in `/usr/local/include`, searched first; today only
   `include/media/rga_status.hpp`, `src/media/rga_resizer.cpp` and `src/net/frame_composer.cpp`), but `#include <rga/im2d.h>` would pick the 2.2.0 headers
   against the 1.10.6 library.
-- Include paths: of the pkg-config `MPP` / `RGA` / `AV` sets, only `AV_INCLUDE_DIRS` reaches
-  `target_include_directories` (`CMakeLists.txt`; `MPP_INCLUDE_DIRS` / `RGA_INCLUDE_DIRS` are not passed, only their
-  libraries are linked). The `/usr/local` headers come from `AV_INCLUDE_DIRS` or the default `/usr/local/include`, so
-  the `-I` of the hand-written `librga.pc` plays no part.
+- Include and library paths: `CMakeLists.txt` passes the `*_INCLUDE_DIRS` and `*_LIBRARY_DIRS` of the pkg-config
+  `MPP` / `RGA` / `AV` sets. It prepends `/usr/local/lib/pkgconfig` to `PKG_CONFIG_PATH`, so a direct `cmake` call finds
+  the `/usr/local` `.pc` files too; the `AV` check runs with `PKG_CONFIG_PATH` unset, or it would beat
+  `-DFFMPEG_PKGCONF_DIR`. All three resolve to `/usr/local/include`, a default compiler directory, so CMake emits no
+  `-I` for it. `pkg_check_modules` results are cached in `CMakeCache.txt`: check a path change in a fresh build directory.
 - RKNN `rknn_model_zoo/`: V2.5.0 (`837db8e`); `/usr/lib/librknnrt.so` (2.5.0) is a copy of its
   `3rdparty/rknpu2/Linux/aarch64/librknnrt.so`. `rknn_api.h` exists only in that checkout: `CMakeLists.txt` finds it
   through the `HINTS` path `/mnt/nvme_data/work/rknn_model_zoo/3rdparty/rknpu2/include`, so the checkout is a build

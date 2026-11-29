@@ -13,6 +13,17 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# The self-built MPP / RGA .pc files of /usr/local win over the distro ones, also for a direct cmake call (the same
+# prepend as scripts/build.sh). PKG_CONFIG_PATH only prepends: the distro .pc files stay visible for egl / glesv2.
+set(LOCAL_PKGCONF_DIR "/usr/local/lib/pkgconfig")
+if(IS_DIRECTORY "${LOCAL_PKGCONF_DIR}" AND NOT "$ENV{PKG_CONFIG_PATH}" MATCHES "^${LOCAL_PKGCONF_DIR}(:|$)")
+    if("$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+        set(ENV{PKG_CONFIG_PATH} "${LOCAL_PKGCONF_DIR}")
+    else()
+        set(ENV{PKG_CONFIG_PATH} "${LOCAL_PKGCONF_DIR}:$ENV{PKG_CONFIG_PATH}")
+    endif()
+endif()
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPP REQUIRED rockchip_mpp)
 pkg_check_modules(RGA REQUIRED librga)
@@ -38,8 +49,16 @@ if(NOT EXISTS "${FFMPEG_PKGCONF_DIR}/libavformat.pc")
         "  make -j$(nproc) && sudo make install && sudo ldconfig")
 endif()
 set(ENV{PKG_CONFIG_LIBDIR} "${FFMPEG_PKGCONF_DIR}")
+# PKG_CONFIG_PATH is searched before PKG_CONFIG_LIBDIR and would beat the FFMPEG_PKGCONF_DIR override: unset it
+# for the AV check only.
+set(SAVED_PKG_CONFIG_PATH "$ENV{PKG_CONFIG_PATH}")
+unset(ENV{PKG_CONFIG_PATH})
 
 pkg_check_modules(AV REQUIRED libavformat libavcodec libavutil)
+
+if(NOT SAVED_PKG_CONFIG_PATH STREQUAL "")
+    set(ENV{PKG_CONFIG_PATH} "${SAVED_PKG_CONFIG_PATH}")
+endif()
 
 # --- RKNN runtime -----------------------------------------------------------
 # rknn_api.h and librknnrt.so are located via standard CMake find calls.
@@ -146,7 +165,8 @@ target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
 target_include_directories(light_ai PRIVATE
     include
     externals/inih
-    /usr/include/rockchip
+    ${MPP_INCLUDE_DIRS}
+    ${RGA_INCLUDE_DIRS}
     ${RKNN_API_INCLUDE_DIR}
     ${AV_INCLUDE_DIRS}
     ${EGL_INCLUDE_DIRS}
@@ -163,7 +183,7 @@ target_link_libraries(light_ai PRIVATE
     dl
 )
 
-target_link_directories(light_ai PRIVATE ${AV_LIBRARY_DIRS})
+target_link_directories(light_ai PRIVATE ${MPP_LIBRARY_DIRS} ${RGA_LIBRARY_DIRS} ${AV_LIBRARY_DIRS})
 
 # --- CPU flags (RK3588: 4x Cortex-A76 cpu4-7 + 4x Cortex-A55 cpu0-3) --------
 #
@@ -196,8 +216,9 @@ endif()
 # spaces -> semicolons so CMake passes each flag to the compiler as a separate argument
 string(REPLACE " " ";" TARGET_CPU_FLAGS_LIST "${TARGET_CPU_FLAGS}")
 
+# No -O level here: CMAKE_BUILD_TYPE sets it (Release, the default: -O3 -DNDEBUG; RelWithDebInfo: -O2 -g -DNDEBUG;
+# Debug: -g).
 target_compile_options(light_ai PRIVATE
     ${TARGET_CPU_FLAGS_LIST}
-    -O3
     -Wall -Wextra
 )

@@ -17,14 +17,14 @@
 # check here goes with a change of the probe.
 # Suppression: NOLINT(custom-...) and NOLINT(misc-const-correctness) only with a reason and only at the sites of
 # scripts/rules_allow.txt (scripts/rules_lint.sh fails on any other), never a NOLINTBEGIN / NOLINTEND range.
-# Scopes: every check covers src/, include/ and tests/ (the header filter), except:
+# Scopes: every check covers src/, include/, tests/ and the headers under modules/ (the header filter), except:
 #   custom-no-printf, custom-no-std-stream  not in the test harness (a file directly in tests/: check.hpp,
 #                                           test_main.cpp, ... print with them); custom-no-std-stream also not in
 #                                           src/main.cpp, the one owner of std::cout / std::cerr.
 #   (clang-query takes a regex string as written: "[.]" for a dot, never "\\.")
 Checks: '-*,readability-function-cognitive-complexity,misc-const-correctness,custom-*'
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*/light_ai/(src|include|tests)/.*'
+HeaderFilterRegex: '.*/light_ai/(src|include|tests|modules)/.*'
 CheckOptions:
   - { key: readability-function-cognitive-complexity.Threshold,    value: '20' }  # flag functions above this
   - { key: readability-function-cognitive-complexity.IgnoreMacros, value: true }  # code expanded from a macro is not counted
