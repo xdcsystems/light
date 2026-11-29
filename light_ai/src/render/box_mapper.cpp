@@ -119,7 +119,7 @@ void BoxMapper::trail_points( const Tracker& tracker, const TrackState& t, const
     // per-frame pushes; over a sparse ring it both skips path
     // vertices (disconnected trail) and re-randomizes the sampled
     // subset on every new push (residual swarming).
-    const int ns = tracker.recent_points( t.id, 1, samp_.data(), kTrailSamples );
+    const int ns = tracker.recent_points( t.id, 1, samp_ );
     const int64_t max_age_us = tracker.trail_max_age_us();
     PrevDot prev {};
     for ( int j = 0; j < ns; ++j )

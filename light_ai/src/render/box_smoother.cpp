@@ -3,6 +3,19 @@
 #include "render/box_smoother.hpp"
 #include "core/box_math.hpp"
 
+namespace
+{
+    // Named constants, one place to tune.
+    constexpr float kMatchThr = 0.3f;
+    constexpr float kInstantConf = 0.35f;
+    // The filter steps once per update() with a nominal frame period, not the
+    // frame time: the --box-log of a replay (layer A, reference/README.md) must not
+    // depend on the dequeue timing. 0.05 s ~ the 20-22 FPS of the USB camera.
+    constexpr float kFrameDtS = 0.05f;  // nominal fallback when ts_us < 0 (deterministic replay)
+    constexpr float kMinDtS = 0.005f;
+    constexpr float kMaxDtS = 1.0f;  // > kRawBoxParams.max_dt_s (0.5 s) so long gaps reset BoxFilter
+}  // namespace
+
 void BoxSmoother::set_log( const std::string& path, const Log& log )
 {
     if ( path.empty() )

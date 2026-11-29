@@ -98,8 +98,8 @@ int CliOptions::validate() const
 // Pre-pass: locate --config and --help before anything else. The file
 // layer applies BEFORE the CLI loop, so later CLI flags override it
 // (defaults < config file < CLI). --help skips the load: help must never
-// depend on a file. A --config without its value is an error even after
-// --help (the scan stops there, as before).
+// depend on a file. A --config without its value, or with an empty one, is
+// an error even after --help (the scan stops there).
 CliOptions::ParseStatus CliOptions::prepass( int argc, char** argv, std::string& config_path ) const
 {
     bool want_help = false;
@@ -110,6 +110,11 @@ CliOptions::ParseStatus CliOptions::prepass( int argc, char** argv, std::string&
             if ( i + 1 >= argc )
             {
                 log_.error() << "missing value for option: --config\n";
+                return ParseStatus::Error;
+            }
+            if ( argv[i + 1][0] == '\0' )
+            {
+                log_.error() << "empty value for option: --config\n";
                 return ParseStatus::Error;
             }
             config_path = argv[++i];

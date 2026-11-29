@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 
 #include "core/associator.hpp"    // Associator, TrackBox
@@ -142,11 +144,18 @@ public:
     void update( const DetList& dets, int64_t ts_us, TrajList& out ) noexcept;
 
     // Copies every `stride`-th point of track `id`'s ring into
-    // dst, oldest first, newest always included; at most dst_cap points.
-    // Unknown/free id -> returns 0.
-    int recent_points( int id, int stride, TrajPoint* dst, int dst_cap ) const noexcept;
+    // dst, oldest first, newest always included; at most N points.
+    // Unknown/free id or stride <= 0 -> returns 0.
+    template <std::size_t N>
+    int recent_points( int id, int stride, std::array<TrajPoint, N>& dst ) const noexcept
+    {
+        static_assert( N <= static_cast<std::size_t>( INT_MAX ), "dst buffer too large" );
+        return recent_points_into( id, stride, dst.data(), static_cast<int>( N ) );
+    }
 
 private:
+    int recent_points_into( int id, int stride, TrajPoint* dst, int dst_cap ) const noexcept;
+
     // update(), in order:
     void predict_all( int64_t ts_us );
     void evict_trails( int64_t ts_us );

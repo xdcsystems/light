@@ -389,7 +389,7 @@ TrackState Tracker::state_of( const Track& t ) const
     return s;
 }
 
-int Tracker::recent_points( int id, int stride, TrajPoint* dst, int dst_cap ) const noexcept
+int Tracker::recent_points_into( int id, int stride, TrajPoint* dst, int dst_cap ) const noexcept
 {
     if ( stride <= 0 || dst == nullptr || dst_cap <= 0 )
         return 0;

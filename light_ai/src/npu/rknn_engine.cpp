@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <fcntl.h>
 #include <ios>
 #include <linux/dma-heap.h>
@@ -175,17 +176,58 @@ namespace
         return fd;
     }
 
+    // Bytes per element; 0: unknown or sub-byte (INT4), no whole-byte size.
     uint32_t tensor_elem_bytes( rknn_tensor_type tp ) noexcept
     {
         switch ( tp )
         {
-            case RKNN_TENSOR_FLOAT32:
-                return sizeof( float );
+            case RKNN_TENSOR_INT8:
+            case RKNN_TENSOR_UINT8:
+            case RKNN_TENSOR_BOOL:
+                return sizeof( uint8_t );
             case RKNN_TENSOR_FLOAT16:
+            case RKNN_TENSOR_BFLOAT16:
+            case RKNN_TENSOR_INT16:
+            case RKNN_TENSOR_UINT16:
                 return sizeof( uint16_t );
+            case RKNN_TENSOR_FLOAT32:
+            case RKNN_TENSOR_INT32:
+            case RKNN_TENSOR_UINT32:
+                return sizeof( uint32_t );
+            case RKNN_TENSOR_INT64:
+                return sizeof( uint64_t );
             default:
-                return 1;
+                return 0;
         }
+    }
+
+    // The attr output idx is bound with. Without keep_native_outputs it is
+    // switched to FP16; with it the queried type stays and size only grows to
+    // hold n_elems of that type.
+    Status prepare_output_attr( rknn_tensor_attr& attr, bool keep_native_outputs, size_t idx, const Log& log ) noexcept
+    {
+        const bool to_fp16 = !keep_native_outputs && attr.type != RKNN_TENSOR_FLOAT16;
+        const rknn_tensor_type type = keep_native_outputs ? attr.type : RKNN_TENSOR_FLOAT16;
+        const uint32_t eb = tensor_elem_bytes( type );
+        if ( eb == 0 )
+        {
+            log.error() << "rknn: output " << idx << " has unsupported tensor type " << static_cast<int>( type ) << '\n';
+            return make_status( Errc::Unsupported, "unsupported output tensor type" );
+        }
+        if ( attr.n_elems > UINT32_MAX / eb )
+        {
+            log.error() << "rknn: output " << idx << " size overflow (n_elems=" << attr.n_elems << ")\n";
+            return make_status( Errc::Invalid, "output tensor size overflow" );
+        }
+        const uint32_t need = attr.n_elems * eb;
+        if ( to_fp16 )
+        {
+            attr.type = RKNN_TENSOR_FLOAT16;
+            attr.size = need;
+        }
+        if ( keep_native_outputs && attr.size < need )
+            attr.size = need;
+        return {};
     }
 }  // namespace
 
@@ -194,17 +236,8 @@ Status RknnEngine::setup_outputs( bool keep_native_outputs )
     out_mems_.assign( out_attrs_.size(), nullptr );
     for ( size_t i = 0; i < out_attrs_.size(); ++i )
     {
-        if ( !keep_native_outputs && out_attrs_[i].type != RKNN_TENSOR_FLOAT16 )
-        {
-            out_attrs_[i].type = RKNN_TENSOR_FLOAT16;
-            out_attrs_[i].size = out_attrs_[i].n_elems * sizeof( uint16_t );
-        }
-        if ( keep_native_outputs )
-        {
-            const uint32_t need = out_attrs_[i].n_elems * tensor_elem_bytes( out_attrs_[i].type );
-            if ( out_attrs_[i].size < need )
-                out_attrs_[i].size = need;
-        }
+        if ( Status st = prepare_output_attr( out_attrs_[i], keep_native_outputs, i, log_ ); !st.ok() )
+            return st;
         out_mems_[i] = rknn_create_mem( ctx_, out_attrs_[i].size );
         if ( !out_mems_[i] )
         {

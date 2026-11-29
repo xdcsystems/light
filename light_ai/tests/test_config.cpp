@@ -91,6 +91,10 @@ namespace
         CHECK( t, error_text( { "--no-such-option" }, "unknown option: --no-such-option\n" ) );
         CHECK( t, error_text( { "--frames" }, "missing value for option: --frames\n" ) );
         CHECK( t, error_text( { "--config" }, "missing value for option: --config\n" ) );
+        // An empty value is an error, not a skipped file layer; --help on either side does not excuse it.
+        CHECK( t, error_text( { "--config", "" }, "empty value for option: --config\n" ) );
+        CHECK( t, error_text( { "--config", "", "--help" }, "empty value for option: --config\n" ) );
+        CHECK( t, error_text( { "--help", "--config", "" }, "empty value for option: --config\n" ) );
         CHECK( t, error_text( { "--frames", "0" }, "invalid value for --frames: '0' (expected >= 1)\n" ) );
         CHECK( t, error_text( { "--cal", "0" }, "invalid value for --cal: '0' (expected 1..10000)\n" ) );
         CHECK( t, error_text( { "--cal-interval", "x" }, "invalid value for --cal-interval: 'x' (expected 1..10000)\n" ) );

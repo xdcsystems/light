@@ -15,7 +15,7 @@
 // through unsmoothed without consuming track slots, since BoxMapper draws persons
 // solely from Tracker while Tracker consumes raw detections directly.
 // Global greedy IoU matching: pairs sorted by IoU, best-first;
-// class must match. Tuning constants live in the class.
+// class must match. Tuning constants: the enum below and box_smoother.cpp.
 // Confirmed tracks coast across short dropouts (up to kMaxMiss = 6 frames)
 // so stationary objects do not blink on 1-6 frame NPU drops; weak single-frame
 // detections (< kInstantConf) require kCoastMinHits confirmations to suppress flashes.
@@ -77,16 +77,6 @@ private:
     void spawn( const Detection& d, int64_t ts_us );
 
 private:
-    // Named constants, one place to tune.
-    const float kMatchThr = 0.3f;
-    const float kInstantConf = 0.35f;
-    // The filter steps once per update() with a nominal frame period, not the
-    // frame time: the --box-log of a replay (layer A, reference/README.md) must not
-    // depend on the dequeue timing. 0.05 s ~ the 20-22 FPS of the USB camera.
-    const float kFrameDtS = 0.05f;  // nominal fallback when ts_us < 0 (deterministic replay)
-    const float kMinDtS = 0.005f;
-    const float kMaxDtS = 1.0f;  // > kRawBoxParams.max_dt_s (0.5 s) so long gaps reset BoxFilter
-
     // Preallocated member: the ~48 KB matching array used to live on
     // update()'s stack, once per call.
     std::array<Pair, kMaxPairs> pairs_ {};
