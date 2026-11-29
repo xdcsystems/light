@@ -107,4 +107,6 @@ struct Config
     int frames = 0;
     // Per-frame box CSV for the jitter A/B (raw vs smoothed), --box-log.
     std::string box_log;
+    // --box-log-ts: also write <box-log>.ts (frame,ts_us,src_w,src_h); needs box_log.
+    bool box_log_ts = false;
 };

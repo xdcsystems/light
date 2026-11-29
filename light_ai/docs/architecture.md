@@ -51,7 +51,7 @@ core  <-  platform, config, media  <-  sys  <-  source, npu, net  <-  render  <-
 
 ### Configuration, Source & Network Building Blocks
 
-- **`include/config/`, `src/config/`:** `config.hpp` (`Config`, `InferConfig`, `CalConfig`, `StreamConfig`, `LabelLang`), `option_registry.hpp` (28-entry `std::array` registry), `cli.hpp`, `config_file.hpp` (`inih`-backed INI loader).
+- **`include/config/`, `src/config/`:** `config.hpp` (`Config`, `InferConfig`, `CalConfig`, `StreamConfig`, `LabelLang`), `option_registry.hpp` (29-entry `std::array` registry), `cli.hpp`, `config_file.hpp` (`inih`-backed INI loader).
 - **`include/source/`, `src/source/`:** `source_types.hpp` (`SourceKind`, `SourceEndpoint` with `rot_deg`/`rot_auto`, `SourceGeom`), `source_channel.hpp` (`NeverAttached` / `Detached` / `Live`, `quarter_turn`, `needs_aux`), `source_set.hpp` (round-robin + `::poll(2)` `wait_any()` + `2 s` stall detection), `source_prober.hpp` (`2 s` background re-attach), `usb_node_locator.hpp` (USB + `device_caps` capture filtering), `mjpeg_slot_pool.hpp`.
 - **`include/net/`, `src/net/`:** `network_init.hpp` (one instance, held by `OverlaySink` for `NetEncoder` and `NetPreview`), `encoder_frame_pool.hpp` (4-slot NV12 DRM ring), `frame_composer.hpp` (RGA tile/band compositor), `h264_encoder.hpp` (`h264_rkmpp` wrapper), `av_packet.hpp`, `av_packet_queue.hpp`, `mux_session.hpp`.
 

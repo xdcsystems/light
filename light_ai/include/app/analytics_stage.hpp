@@ -62,8 +62,9 @@ public:
     // starts the optional Re-ID worker when enabled and within RGA limits.
     void init( const InferConfig& cfg, int model_w, int model_h, int pool_size );
 
-    // Opens per-source --box-log files at run() start.
-    void init_box_logs( const std::string& box_log, int nsrc );
+    // Opens per-source --box-log files at run() start; write_ts adds the
+    // <file>.ts sidecar of each (--box-log-ts).
+    void init_box_logs( const std::string& box_log, int nsrc, bool write_ts = false );
 
     // Updates seen_attach_seq for src; returns true when a new attach was observed.
     bool sync_attach_seq( int src, uint32_t seq ) noexcept;

@@ -25,23 +25,32 @@
 //     with the highest IoU (> kLagMinIou) with the posterior box; a track with
 //     no such box in the frame (coasting) gives no sample.
 //
-// Timestamps: frame * kStepUs, the clip's frame period (as Layer B). Host only,
-// no SDK, not in the gate. Disposable probe: tools/ is exempt from the statics
-// rule and owns its std::cout.
+// Timestamps: by default frame * kStepUs, the clip's frame period (as Layer B),
+// with no frame size. --ts reads real ones from a sidecar (light_ai --box-log-ts
+// writes <box-log>.ts): "frame,ts_us" or "frame,ts_us,src_w,src_h" lines, empty
+// lines and '#' comments skipped; every frame of the CSV needs one. The frame
+// size (for the tracker's resolution-aware clamp) is --size if given, else the
+// sidecar's src_w,src_h, else 0x0 (unknown). Exit codes: 0 done, 1 unreadable or
+// bad input file, 2 bad command line.
+// Host only, no SDK, not in the gate. Disposable probe: tools/ is exempt from
+// the statics rule and owns its std::cout.
 //
 // Build and run (from light_ai/):
-//   g++ -std=gnu++17 -O2 -Wall -Wextra -Iinclude -o build/person_jitter tools/person_jitter.cpp
+//   g++ -std=gnu++17 -O2 -Wall -Wextra -Werror -Iinclude -o build/person_jitter tools/person_jitter.cpp
 //       src/core/tracker.cpp src/core/associator.cpp src/core/trail_window.cpp   (one command line)
+//   ./build/person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]   (options in any order)
 //   ./build/person_jitter reference/ref_evening.csv
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -61,6 +70,27 @@ namespace
         int frame = -1;
         std::vector<Detection> raw;
         std::vector<Detection> sm;
+        int64_t ts_us = 0;  // set_times(): fixed or from the sidecar
+        int w = 0;          // source size; 0x0: unknown
+        int h = 0;
+    };
+
+    // One sidecar line.
+    struct Stamp
+    {
+        int64_t ts_us = 0;
+        int w = 0;
+        int h = 0;
+    };
+    using Stamps = std::map<int64_t, Stamp>;  // by frame index
+
+    struct Options
+    {
+        const char* csv = nullptr;
+        const char* ts = nullptr;    // --ts; nullptr: fixed timestamps
+        const char* size = nullptr;  // --size, as typed; nullptr: none
+        int w = 0;                   // --size, parsed
+        int h = 0;
     };
 
     struct Stats
@@ -91,12 +121,14 @@ namespace
         }
     };
 
-    // One field of p up to sep (',' or the end): a strict strtol / strtof.
-    bool field( const char*& p, long& v, char sep )
+    // One field of p up to sep (',', 'x' or the end): a strict strtoll / strtof.
+    // The one integer overload is int64_t: it is long on LP64, so a second one
+    // for long could not be declared here.
+    bool field( const char*& p, int64_t& v, char sep )
     {
         char* end = nullptr;
         errno = 0;
-        v = std::strtol( p, &end, 10 );
+        v = std::strtoll( p, &end, 10 );
         const bool ok = end != p && errno == 0 && *end == sep;
         p = sep != '\0' && ok ? end + 1 : end;
         return ok;
@@ -118,7 +150,7 @@ namespace
         if ( line.compare( 0, pre.size(), pre ) != 0 )
             return false;
         const char* p = line.c_str() + pre.size();
-        long cls = 0;
+        int64_t cls = 0;
         const bool ok = field( p, cls, ',' ) && field( p, d.conf, ',' ) && field( p, d.x, ',' ) && field( p, d.y, ',' ) &&
                         field( p, d.w, ',' ) && field( p, d.h, '\0' );
         d.cls = static_cast<int>( cls );
@@ -150,12 +182,154 @@ namespace
                 continue;
             }
             const char* p = line.c_str();
-            long frame = 0;
+            int64_t frame = 0;
             if ( !field( p, frame, ',' ) )
                 return false;
-            out.push_back( Frame { static_cast<int>( frame ), {}, {} } );
+            out.emplace_back();
+            out.back().frame = static_cast<int>( frame );
         }
         return !out.empty();
+    }
+
+    bool fail( const std::string& what )
+    {
+        std::cerr << "person_jitter: " << what << '\n';
+        return false;
+    }
+
+    // "frame,ts_us" or "frame,ts_us,src_w,src_h"; nullptr: accepted, else why not.
+    const char* parse_stamp( const std::string& line, int64_t& frame, Stamp& s )
+    {
+        const auto commas = std::count( line.begin(), line.end(), ',' );
+        if ( commas != 1 && commas != 3 )
+            return "parse error (expected frame,ts_us or frame,ts_us,src_w,src_h)";
+        const bool sized = commas == 3;
+        const char* p = line.c_str();
+        int64_t w = 0;
+        int64_t h = 0;
+        bool ok = field( p, frame, ',' ) && field( p, s.ts_us, sized ? ',' : '\0' );
+        if ( ok && sized )
+            ok = field( p, w, ',' ) && field( p, h, '\0' );
+        if ( !ok )
+            return "parse error (expected frame,ts_us or frame,ts_us,src_w,src_h)";
+        if ( s.ts_us < 0 )
+            return "negative ts_us";
+        if ( w < 0 || h < 0 )
+            return "negative src_w or src_h";
+        if ( w > INT_MAX || h > INT_MAX )
+            return "src_w or src_h out of range";
+        s.w = static_cast<int>( w );
+        s.h = static_cast<int>( h );
+        return nullptr;
+    }
+
+    bool read_stamps( const char* path, Stamps& out )
+    {
+        std::ifstream in( path );
+        if ( !in )
+            return fail( std::string( "cannot read " ) + path );
+        std::string line;
+        int n = 0;
+        while ( std::getline( in, line ) )
+        {
+            ++n;
+            if ( line.empty() || line.front() == '#' )
+                continue;
+            int64_t frame = 0;
+            Stamp s;
+            const char* why = parse_stamp( line, frame, s );
+            if ( why == nullptr && !out.emplace( frame, s ).second )
+                why = "duplicate frame";
+            if ( why != nullptr )
+                return fail( std::string( path ) + ':' + std::to_string( n ) + ": " + why );
+        }
+        if ( in.bad() )
+            return fail( std::string( "read error on " ) + path );
+        return true;
+    }
+
+    // Every frame gets a timestamp and a size: fixed and 0x0, or the sidecar's
+    // (every frame needs a line); --size overrides the size.
+    bool set_times( const Options& opt, std::vector<Frame>& fr )
+    {
+        Stamps stamps;
+        if ( opt.ts != nullptr && !read_stamps( opt.ts, stamps ) )
+            return false;
+        for ( Frame& f : fr )
+        {
+            f.ts_us = static_cast<int64_t>( f.frame ) * kStepUs;
+            if ( opt.ts != nullptr )
+            {
+                const auto it = stamps.find( f.frame );
+                if ( it == stamps.end() )
+                    return fail( std::string( opt.ts ) + ": no line for frame " + std::to_string( f.frame ) );
+                f.ts_us = it->second.ts_us;
+                f.w = it->second.w;
+                f.h = it->second.h;
+            }
+            if ( opt.size != nullptr )
+            {
+                f.w = opt.w;
+                f.h = opt.h;
+            }
+        }
+        return true;
+    }
+
+    // "WxH", both positive.
+    bool parse_size( const char* s, int& w, int& h )
+    {
+        const char* p = s;
+        int64_t vw = 0;
+        int64_t vh = 0;
+        if ( !field( p, vw, 'x' ) || !field( p, vh, '\0' ) )
+            return false;
+        if ( vw <= 0 || vh <= 0 || vw > INT_MAX || vh > INT_MAX )
+            return false;
+        w = static_cast<int>( vw );
+        h = static_cast<int>( vh );
+        return true;
+    }
+
+    // One CSV path plus --ts / --size, each at most once, in any order.
+    bool parse_args( int argc, char** argv, Options& opt )
+    {
+        for ( int i = 1; i < argc; ++i )
+        {
+            const std::string a = argv[i];
+            const char** dst = nullptr;
+            if ( a == "--ts" )
+                dst = &opt.ts;
+            if ( a == "--size" )
+                dst = &opt.size;
+            if ( dst != nullptr )
+            {
+                if ( *dst != nullptr || i + 1 >= argc )
+                    return false;
+                *dst = argv[++i];
+                continue;
+            }
+            if ( opt.csv != nullptr || a.compare( 0, 2, "--" ) == 0 )
+                return false;
+            opt.csv = argv[i];
+        }
+        if ( opt.size != nullptr && !parse_size( opt.size, opt.w, opt.h ) )
+            return false;
+        return opt.csv != nullptr;
+    }
+
+    // The second header line: where the timestamps and the frame size come from.
+    void print_inputs( const Options& opt, const std::vector<Frame>& fr )
+    {
+        const std::string ts = opt.ts != nullptr ? std::string( "real (--ts " ) + opt.ts + ")"
+                                                 : "fixed (" + std::to_string( kStepUs ) + " us)";
+        const auto sized = std::count_if( fr.begin(), fr.end(), []( const Frame& f ) { return f.w > 0 && f.h > 0; } );
+        std::string size = "off";
+        if ( sized > 0 )
+            size = "from --ts, on " + std::to_string( sized ) + " of " + std::to_string( fr.size() ) + " frames";
+        if ( opt.size != nullptr )
+            size = std::to_string( opt.w ) + "x" + std::to_string( opt.h ) + " (--size)";
+        std::printf( "timestamps: %s; frame size: %s\n", ts.c_str(), size.c_str() );
     }
 
     float box_delta( float ax, float ay, float aw, float ah, float bx, float by, float bw, float bh )
@@ -299,10 +473,9 @@ namespace
             DetList raw {};
             for ( const Detection& d : f.raw )
                 raw.push( d );
-            const int64_t ts = static_cast<int64_t>( f.frame ) * kStepUs;
-            tracker.update( raw, ts, trajs );
+            tracker.update( raw, f.ts_us, trajs, f.w, f.h );
             disp = trajs;
-            filt.apply( disp, ts, box_filter::kTrackBoxParams );
+            filt.apply( disp, f.ts_us, box_filter::kTrackBoxParams );
             add_lag( trajs, disp, f.raw, st.lag );
             if ( f.frame == prev_frame + 1 )
                 add_pairs( trajs, disp, prev_trajs, prev_disp, st );
@@ -324,18 +497,22 @@ namespace
 
 int main( int argc, char** argv )
 {
-    if ( argc != 2 )
+    Options opt;
+    if ( !parse_args( argc, argv, opt ) )
     {
-        std::cerr << "usage: person_jitter <box-log.csv>\n";
+        std::cerr << "usage: person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]\n";
         return 2;
     }
     std::vector<Frame> fr;
-    if ( !read_csv( argv[1], fr ) )
+    if ( !read_csv( opt.csv, fr ) )
     {
-        std::cerr << "person_jitter: cannot read " << argv[1] << '\n';
+        std::cerr << "person_jitter: cannot read " << opt.csv << '\n';
         return 1;
     }
-    std::printf( "%s: %zu frames, frame-to-frame jitter, max over x, y, w, h (scene px)\n", argv[1], fr.size() );
+    if ( !set_times( opt, fr ) )
+        return 1;
+    std::printf( "%s: %zu frames, frame-to-frame jitter, max over x, y, w, h (scene px)\n", opt.csv, fr.size() );
+    print_inputs( opt, fr );
     static_figure( fr, 56 );
     static_figure( fr, 58 );
     person_figure( fr );

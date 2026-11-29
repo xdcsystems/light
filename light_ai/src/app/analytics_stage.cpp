@@ -53,11 +53,16 @@ void AnalyticsStage::init( const InferConfig& cfg, int model_w, int model_h, int
         start_reid( cfg, pool_size );
 }
 
-void AnalyticsStage::init_box_logs( const std::string& box_log, int nsrc )
+void AnalyticsStage::init_box_logs( const std::string& box_log, int nsrc, bool write_ts )
 {
     nsrc_ = std::clamp( nsrc, 1, static_cast<int>( kMaxSources ) );
     for ( int s = 0; s < nsrc_; ++s )
-        an_[static_cast<size_t>( s )].smoother.set_log( source_box_log( box_log, s, nsrc_ ), log_ );
+    {
+        BoxSmoother& smoother = an_[static_cast<size_t>( s )].smoother;
+        smoother.set_log( source_box_log( box_log, s, nsrc_ ), log_ );
+        if ( write_ts && !box_log.empty() )
+            smoother.set_ts_log( source_box_log( box_log, s, nsrc_ ) + ".ts", log_ );
+    }
 }
 
 bool AnalyticsStage::sync_attach_seq( int src, uint32_t seq ) noexcept
@@ -126,7 +131,7 @@ void AnalyticsStage::process( const InferResult& res, const FrameView& view, con
     SourceAnalytics& ss = an_[static_cast<size_t>( res.job.src_idx )];
     // Preserve deterministic nominal dt when --box-log (Layer A replay) is active.
     ss.smoother.update( res.dets, dets_, ss.smoother.has_log() ? -1 : res.job.ts_us );
-    ss.smoother.log_frame( res.job.frame, res.dets, dets_ );
+    ss.smoother.log_frame( res.job.frame, res.dets, dets_, res.job.ts_us, view.src_w, view.src_h );
     // Anti-jitter stage 1: the Kalman tracker consumes RAW person detections;
     // dets_ stays the BoxSmoother output for non-person drawing and --box-log.
     ss.tracker.update( res.dets, res.job.ts_us, trajs_, view.src_w, view.src_h );

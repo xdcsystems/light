@@ -2839,3 +2839,27 @@ Not run:
   findings in both passes (all results from the content cache, filled for the changed tests by the preceding
   `TIDY_FILES` runs), `rules_lint` `250` files / `0` findings. The first compile of the changed tests had `0` warnings.
 - Layer A (`ref_replay.sh`) and live runs skipped: `src/` and `include/` are untouched.
+
+## Box-log timestamp sidecar and real timestamps in person_jitter (branch `fix/person-jitter-real-timestamps`, 2026-11-29)
+
+- Tier 2. New opt-in `--box-log-ts` (option registry `28 -> 29`, rejected without `--box-log`): `BoxSmoother` writes
+  `<box-log>.ts` (`frame,ts_us,src_w,src_h`) with the timestamp and source size the tracker consumes. The `--box-log`
+  CSV format is unchanged, and `has_log()` (the nominal-`dt` switch of the smoother) looks at the CSV only.
+- `tools/person_jitter.cpp`: `--ts <sidecar.csv>` (`frame,ts_us[,src_w,src_h]`) and `--size <WxH>` (wins over the
+  sidecar). Its one integer parser is now `int64_t` / `strtoll` (`int64_t` is `long` on LP64, so a second overload
+  beside the `long` one cannot be declared). The `include/core/throw_on.hpp` header comment is corrected.
+- Tool checks (`g++ -Wall -Wextra -Werror`): without options on `ref_evening.csv` the figures equal those of the
+  previous build (chair `0.95 / 1.87 px`; one header line is new), also with a two-column sidecar carrying the fixed
+  clock. Synthetic VFR input (`33 / 80 / 120 ms`): displayed person `p90` `13.57 px` against `11.50 px` on the fixed
+  step. On a fast target, sidecar sizes and `--size` give equal figures, which differ from those with no size.
+  Missing frame, negative size or `ts_us`, duplicate frame, malformed or unreadable sidecar exit `1`; a bad `--size`
+  or command line exits `2`.
+- Full gate (`BUILD_ON_A76=1`): `rc=0`, `73` unit suites / `10,796` checks, `11` TSan suites / `6,213` checks, tidy `0`
+  findings in both passes (`133` TUs each), `rules_lint` `250` files / `0` findings.
+- Layer A, sidecar off: `cmp`-identical, `dcdd7d98869860f8`, no `.ts` file. With `EXTRA="--box-log-ts"`: the CSV is
+  still `cmp`-identical; the sidecar has `1063` lines, frames `0..1062`, strictly increasing `ts_us`, `1280x960`,
+  steps min / median `99.8 / 100.0 ms` (the replay pacing; max `436 ms`). `person_jitter --ts` on it exits `0`:
+  chair `0.95 / 1.87 px`, displayed person `p90` `19.61 px` on `558` pairs (fixed step: `18.51 px`, `582`). The two
+  use different clocks, so this is not a quality comparison.
+- No fuzzer: no new parser of untrusted network or binary input, no new lock, queue or SDK call; the new parser is in
+  a host-only offline tool, checked on malformed inputs. No live camera run: the replay covers the wiring.

@@ -26,6 +26,16 @@ void BoxSmoother::set_log( const std::string& path, const Log& log )
                    << path << "' - A/B logging disabled\n";
 }
 
+void BoxSmoother::set_ts_log( const std::string& path, const Log& log )
+{
+    if ( path.empty() )
+        return;
+    ts_log_.open( path );
+    if ( !ts_log_.is_open() )
+        log.warn() << "smoother: box-log-ts open failed for '"
+                   << path << "' - timestamp sidecar disabled\n";
+}
+
 // The in-order scan let the first detection steal a track just over
 // the threshold while a much better match arriving later got
 // the leftovers. All pairs are collected, sorted by IoU (descending)
@@ -201,8 +211,10 @@ void BoxSmoother::spawn( const Detection& d, int64_t ts_us )
     t.matched = true;
 }
 
-void BoxSmoother::log_frame( int frame, const DetList& raw, const DetList& smooth )
+void BoxSmoother::log_frame( int frame, const DetList& raw, const DetList& smooth, int64_t ts_us, int src_w, int src_h )
 {
+    if ( ts_log_.is_open() )
+        ts_log_ << frame << ',' << ts_us << ',' << src_w << ',' << src_h << '\n';
     if ( !log_.is_open() )
         return;
     log_ << frame << ',' << raw.n << ',' << smooth.n << '\n';

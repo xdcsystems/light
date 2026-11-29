@@ -297,6 +297,28 @@ namespace
         Cli ini_cli;
         CHECK( t, parse( ini_cli, { "--config", gop_ini.path() } ) == Status::Run && ini_cli.config().stream.gop == 50 );
     }
+
+    // --box-log-ts: a flag of the CLI and the INI file; rejected without a --box-log CSV.
+    void check_box_log_ts( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli plain;
+        CHECK( t, parse( plain, { "--box-log", "b.csv" } ) == Status::Run && !plain.config().box_log_ts );
+        Cli on;  // the argv order is free: the check runs after the loop
+        CHECK( t, parse( on, { "--box-log-ts", "--box-log", "b.csv" } ) == Status::Run );
+        CHECK( t, on.config().box_log_ts && on.config().box_log == "b.csv" );
+
+        const TempIni ini( "box_log = b.csv\nbox_log_ts = true\n" );
+        Cli ini_cli;
+        CHECK( t, parse( ini_cli, { "--config", ini.path() } ) == Status::Run );
+        CHECK( t, ini_cli.config().box_log_ts && ini_cli.config().box_log == "b.csv" );
+
+        CHECK( t, error_text( { "--box-log-ts" },
+                              "--box-log-ts: --box-log is not set, there is no CSV to add a sidecar to.\n"
+                              "  --box-log-ts writes <box-log>.ts next to the --box-log CSV, e.g.:\n"
+                              "    light_ai --box-log build/boxes.csv --box-log-ts\n" ) );
+        CHECK( t, rejected( { "--box-log", "", "--box-log-ts" } ) );
+    }
 }  // namespace
 
 void test_config( TestRun& t )
@@ -304,6 +326,7 @@ void test_config( TestRun& t )
     check_log_level( t );
     check_stage6_options( t );
     check_net_gop( t );
+    check_box_log_ts( t );
     check_int_front_end( t );
     check_cal_dir_order( t );
     texts( t );
@@ -321,7 +344,7 @@ void test_config( TestRun& t )
         CHECK( t, c.stream.port == 1234 && c.stream.fps == 25 && c.stream.bitrate_kbps == 12000 );
         CHECK_NEAR( t, c.infer.conf_thr, 0.25f, 1e-6f );
         CHECK_NEAR( t, c.infer.iou_thr, 0.45f, 1e-6f );
-        CHECK( t, c.cal.frames == 0 && c.cal.interval == 15 && c.cal.dir.empty() && c.box_log.empty() );
+        CHECK( t, c.cal.frames == 0 && c.cal.interval == 15 && c.cal.dir.empty() && c.box_log.empty() && !c.box_log_ts );
     }
     // Values land in their fields.
     {
