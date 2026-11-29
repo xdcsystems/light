@@ -2774,3 +2774,17 @@ Not run:
 - Repeats: each live configuration ran once, including the fixed-step control. No longer soak than `5 min`.
 - A live run of any changed pacer: the replay covers the unmodified code with a follow-source or fixed step only.
 - A backpressure run slower than the `50 KiB/s` target, including the send-timeout path.
+
+## Tracker velocity clamp by frame size and callout placement order (branch `fix/tracker-vclamp-and-callout-order`, 2026-11-29)
+
+- `Tracker`: the `|v|` clamp scales with the frame diagonal (`tracker_v_clamp_pxs`, `500 px/s` at `1280x960`, limits
+  `100..4000`); `AnalyticsStage` passes the source size. Without dimensions (`tools/person_jitter.cpp`) it stays `500`.
+- `compute_callouts` places and lists labels by `(display id, id, gen)`, not by tracker slot. A Re-ID assignment changes
+  the display id, so it can change the placement order once.
+- `initial_enc_band`: a band side under the RGA3 minimum (`68 px`) falls back to the 4:3 band; `band_geom` is `noexcept`.
+- `PtsClock::kDefaultStep90k` is `3000` (`30 fps`).
+- Full gate (`BUILD_ON_A76=1`, incremental tree): `rc=0`, `0` compiler warnings, `73` unit suites / `10,678` checks, `11`
+  TSan suites / `6,213` checks, tidy `0` findings. Layer A: `cmp`-identical (`dcdd7d98869860f8`); Layer B golden unchanged.
+- Temporary ASan+UBSan host fuzz (`g++ 10.2.1`, seed `169`): `160,000` steps (`80,000` tracker, `60,000` callout
+  permutation, `20,000` geometry and PTS), `0` errors. With the new sort disabled, `callout_layout` fails `12` checks.
+- No live camera run.

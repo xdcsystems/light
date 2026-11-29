@@ -87,6 +87,8 @@ struct CalloutHistory
 
 // Computes non-overlapping callout labels and L-connectors for active tracks
 // inside lb_even (even crop matching FrameComposer) minus 2 px margin.
+// Tracks are placed, and listed in out, by ascending (display id, id, gen): the
+// result does not depend on the order of trajs.
 // When hist is provided, keeps each track's prior slot across frames unless an overlap
 // or edge clamp forces a move (prevents left/right flip-flop on 1-px box jitter).
 void compute_callouts( const TrajList& trajs,

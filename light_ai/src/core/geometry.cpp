@@ -3,7 +3,7 @@
 
 #include "core/geometry.hpp"
 
-LbGeom band_geom( int w_src, int h_src, int w_dst, int h_dst )
+LbGeom band_geom( int w_src, int h_src, int w_dst, int h_dst ) noexcept
 {
     // Single owner of the letterbox formula: resize() and the Pipeline
     // ctor both call this, so the RGA crop, the encoder crop and the

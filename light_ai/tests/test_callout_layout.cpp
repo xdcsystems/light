@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -132,6 +133,89 @@ namespace
         CHECK( t, tiny.n == 1 && tiny.d[0].scale == 0.05f && tiny.d[0].label.x1 > tiny.d[0].label.x0 );
     }
 
+    bool same_rect( const CalloutRect& a, const CalloutRect& b ) noexcept
+    {
+        return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
+    }
+
+    // Every field of two callout items.
+    bool same_item( const CalloutItem& a, const CalloutItem& b ) noexcept
+    {
+        const bool rects = same_rect( a.box, b.box ) && same_rect( a.label, b.label ) &&
+                           same_rect( a.segs[0], b.segs[0] ) && same_rect( a.segs[1], b.segs[1] );
+        const bool text = a.text_bytes == b.text_bytes && std::string( a.text ) == std::string( b.text ) &&
+                          a.text_x == b.text_x && a.text_y == b.text_y && a.scale == b.scale;
+        return rects && text && a.n_segs == b.n_segs && a.r == b.r && a.g == b.g && a.b == b.b;
+    }
+
+    bool same_layout( const CalloutList& a, const CalloutList& b ) noexcept
+    {
+        return a.n == b.n && std::equal( a.d.begin(), a.d.begin() + a.n, b.d.begin(), same_item );
+    }
+
+    bool same_history( const CalloutHistory& a, const CalloutHistory& b ) noexcept
+    {
+        const auto same_slot = []( const CalloutPrevSlot& x, const CalloutPrevSlot& y ) {
+            return x.id == y.id && x.gen == y.gen && x.slot == y.slot;
+        };
+        return a.entries.n == b.entries.n &&
+               std::equal( a.entries.d.begin(), a.entries.d.begin() + a.entries.n, b.entries.d.begin(), same_slot );
+    }
+
+    // Two frames of competing labels through one history; the second one is shifted.
+    struct TwoFrames
+    {
+        CalloutList first {};
+        CalloutList second {};
+        CalloutHistory hist {};
+    };
+
+    TwoFrames run_order( const std::array<TrackState, 4>& tracks, const std::array<int, 4>& order )
+    {
+        const LbGeom lb { 0, 640, 80, 480 };
+        TrajList f1 {};
+        TrajList f2 {};
+        for ( const int k : order )
+        {
+            f1.push( tracks[static_cast<size_t>( k )] );
+            TrackState moved = tracks[static_cast<size_t>( k )];
+            moved.cx += 14.0f;
+            f2.push( moved );
+        }
+        TwoFrames r {};
+        compute_callouts( f1, lb, 0.5f, 0.5f, { false }, r.hist, r.first );
+        compute_callouts( f2, lb, 0.5f, 0.5f, { false }, r.hist, r.second );
+        return r;
+    }
+
+    // Placement is greedy, so its order must come from the track identity, not from
+    // the position in trajs (the tracker's slot reuse).
+    void check_permutation_invariance( TestRun& t )
+    {
+        // { id, state, cx, cy, vx, vy, bw, bh, n_pts, global_id, gen }: heavily
+        // overlapping boxes; display ids 2 (global), 3, 5, 9 (global).
+        const std::array<TrackState, 4> tracks { {
+            { 7, TRACK_CONF, 600.0f, 400.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 2, 11 },
+            { 3, TRACK_CONF, 630.0f, 405.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 0, 12 },
+            { 5, TRACK_TENT, 660.0f, 400.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 0, 13 },
+            { 1, TRACK_CONF, 690.0f, 395.0f, 0.0f, 0.0f, 200.0f, 400.0f, 4, 9, 14 },
+        } };
+        const TwoFrames base = run_order( tracks, { 0, 1, 2, 3 } );
+        CHECK( t, base.first.n == 4 && base.second.n == 4 && base.hist.entries.n == 4 );
+        // Listed in (display id, id, gen) order.
+        const auto& h = base.hist.entries.d;
+        CHECK( t, h[0].id == 7 && h[1].id == 3 && h[2].id == 5 && h[3].id == 1 );
+
+        const std::array<std::array<int, 4>, 4> orders { {
+            { 3, 2, 1, 0 }, { 1, 2, 3, 0 }, { 2, 3, 0, 1 }, { 1, 3, 0, 2 } } };
+        for ( const std::array<int, 4>& order : orders )
+        {
+            const TwoFrames r = run_order( tracks, order );
+            CHECK( t, same_layout( base.first, r.first ) );
+            CHECK( t, same_layout( base.second, r.second ) );
+            CHECK( t, same_history( base.hist, r.hist ) );
+        }
+    }
 }  // namespace
 
 void test_callout_layout( TestRun& t )
@@ -234,4 +318,5 @@ void test_callout_layout( TestRun& t )
     }
     check_m4_m7_callout_fixes( t );
     check_text_scale( t );
+    check_permutation_invariance( t );
 }

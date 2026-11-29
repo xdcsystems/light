@@ -38,6 +38,8 @@ public:
 // 4:3 for multi-view (nsrc > 1), offline startup (src_w <= 0 || src_h <= 0),
 // or portrait sources with AutoOrient enabled (rot_auto && src_h > src_w),
 // where AutoOrient may rotate the frame to landscape after stream setup.
+// A degenerate source aspect whose band has a side under the RGA3 minimum
+// (rga_limits::kMinPx) also falls back to 4:3.
 LbGeom initial_enc_band( int src_w, int src_h, int model_w, int model_h, bool rot_auto = false ) noexcept;
 
 // nsrc <= 1: single view; nsrc > kMaxTiles is clamped to kMaxTiles

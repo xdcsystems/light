@@ -229,7 +229,7 @@ namespace
         void step( int frame, int64_t ts, const DetList& raw, std::ostream& out )
         {
             smoother_.update( raw, sm_ );
-            tracker_.update( raw, ts, tracks_ );
+            tracker_.update( raw, ts, tracks_, kSrcW, kSrcH );
             mapper_.fill( sm_, tracks_, tracks_, tracker_, boxes_, lb_, sx_, sy_, ts );
             if ( frames_ > 0 )
                 cover( prev_, tracks_, ts - prev_ts_, cov_ );

@@ -4,7 +4,7 @@
 //   VFR (--net-fps 0): the publish time (steady clock, us, read once per
 //     NetEncoder::publish* / flush_dirty) rescaled to 1/90000 against the
 //     session base (the first timestamped frame), clamped to stay strictly
-//     increasing; without a timestamp, a 25 fps grid over the frames
+//     increasing; without a timestamp, a 30 fps grid over the frames
 //     encoded so far.
 // packet_ts() converts a codec pts to the muxer time base (frame_step
 // ticks per frame, set per session from the stream time base).
@@ -24,7 +24,7 @@ class PtsClock
 public:
     enum
     {
-        kDefaultStep90k = 3600,  // 40 ms (25 fps) nominal VFR step in 1/90000 ticks
+        kDefaultStep90k = 3000,  // 33.3 ms (30 fps) nominal VFR step in 1/90000 ticks
         kMinStep90k = 1800,      // 20 ms (50 fps) lower bound for tracked nominal step
         kMaxStep90k = 5400       // 60 ms (~16.7 fps) upper bound for tracked nominal step
     };
