@@ -2788,3 +2788,33 @@ Not run:
 - Temporary ASan+UBSan host fuzz (`g++ 10.2.1`, seed `169`): `160,000` steps (`80,000` tracker, `60,000` callout
   permutation, `20,000` geometry and PTS), `0` errors. With the new sort disabled, `callout_layout` fails `12` checks.
 - No live camera run.
+
+## Two-pass RGA crop for Re-ID up to 64x (branch `feat/reid-rga-twopass-crop`, 2026-11-29)
+
+- Tier 2. A detector input over `8x` (up to `64x`) the Re-ID input no longer turns Re-ID off: `AnalyticsStage` allocates one
+  RGB888 aux dma-buf (`system-dma32`, else `system`; never mapped, not the NV12 `SourceGeom::aux_fd`) and passes it to
+  `RgaResizer::crop_resize`. `640x640` into `128x256` stays one-pass with no aux buffer.
+- `RgaResizer::AuxImage::dma32` (default `false`): an RGA2 two-pass crop is allowed when source, destination and aux are
+  all `dma32`. `rga_limits`: `reid_crop_fits_two_pass`, `reid_aux_side` / `reid_aux_max_side` / `reid_aux_bytes`;
+  `ratio_ok` and `needs_two_pass` multiply in `int64_t`.
+- Rule 9 primary sources:
+  [RGA Developer Guide](https://github.com/airockchip/librga/blob/main/docs/Rockchip_Developer_Guide_RGA_EN.md) (per-core
+  scale limits), [RGA FAQ](https://github.com/airockchip/librga/blob/main/docs/Rockchip_FAQ_RGA_EN.md) (RGA3 `1/8 ~ 8`;
+  RGA2 maps only memory under 4 GiB), Linux dma-heap UAPI `include/uapi/linux/dma-heap.h` (`DMA_HEAP_IOCTL_ALLOC`).
+- Known anti-patterns we avoid: reusing the NV12 `aux_fd` for RGB888 crops; sending a non-DMA32 aux to RGA2; mapping or
+  CPU-copying the aux pixels (pass 1 writes and pass 2 reads it, both `IM_SYNC`).
+- Full gate (`BUILD_ON_A76=1`): `rc=0`, `0` compiler warnings, `73` unit suites / `10,706` checks, `11` TSan suites /
+  `6,213` checks, tidy `0` findings in both passes, `rules_lint` PASS. Layer A: `cmp`-identical (`dcdd7d98869860f8`).
+- Temporary ASan+UBSan host fuzz of the limit functions (`g++ 10.2.1`, seed `170`): `600,000` steps, `386,234` of them
+  meeting the two-pass invariant preconditions (`46,563` two-pass crops with a side under `68 px`), `0` errors. The first
+  run stopped on an `int` overflow in the driver's own assertion, which was widened to `int64_t`.
+- Temporary hardware probe (`librga` 1.10.6, `system-dma32` buffers, pixel check outside the A/B seam, max diff `0`):
+  `1280x1280` two-pass, `640x640` one-pass, `1088x40` two-pass (RGA2 size), `1026x68` and `1026x32` boundaries passed;
+  `1088x40` with `aux.dma32 = false` returned `Errc::Failed` and left the destination untouched. The core of each job
+  follows from the size predicate; it was not read back from the driver.
+- Temporary harness on the real `AnalyticsStage` and OSNet worker, synthetic tensor and boxes: with `1280x1280` two
+  tracks (`1180x1000`, `1100x40`) gave `14` crops, `0` drops; `8193x640` turned Re-ID off; the dma-buf fd count was
+  stable over a repeated `init` and returned to the baseline after the destructor.
+- Live run (USB camera, `--pool 3`, OSNet MSMT17, 25 s): `472` frames, about `20 FPS`, Re-ID active, no error or warning
+  lines. No `person` was in view, so no live Re-ID crop ran and tracking under the scaled velocity clamp was not
+  observed. The detector is `640x640`, so the live path is one-pass; the `system` heap fallback was not exercised.

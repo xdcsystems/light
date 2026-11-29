@@ -163,8 +163,8 @@ Status RgaResizer::crop_resize( const CropImage& src_img, LbGeom crop_roi, const
     if ( Status st = check_crop_aux( two_pass, aux, cw, ch, w_dst, h_dst ); !st.ok() )
         return st;
     const bool rga3 = can_use_rga3( cw, ch, w_dst, h_dst, two_pass, w_aux, h_aux );
-    // RGA2 maps only physical memory < 4 GiB (Rockchip RGA FAQ A1.9); aux has no dma32 guarantee.
-    if ( !rga3 && ( !src_img.dma32 || !dst_img.dma32 || two_pass ) )
+    // RGA2 maps only physical memory < 4 GiB (Rockchip RGA FAQ A1.9): every buffer of the job, aux included.
+    if ( !rga3 && ( !src_img.dma32 || !dst_img.dma32 || ( two_pass && !aux.dma32 ) ) )
         return make_status( Errc::Failed, "RGA2 requires DMA32 buffer (< 4 GiB)" );
     im_opt_t opt {};
     opt.core = rga3 ? IM_SCHEDULER_RGA3_CORE0 : IM_SCHEDULER_RGA2_CORE0;
@@ -179,7 +179,7 @@ Status RgaResizer::crop_resize( const CropImage& src_img, LbGeom crop_roi, const
                                     log_, "RGA crop (pass 1) failed" );
              !st.ok() )
             return st;
-        cur = CropImage { aux_fd, w_aux, h_aux, align16( w_aux ) };
+        cur = CropImage { aux_fd, w_aux, h_aux, align16( w_aux ), aux.dma32 };
         cur_h_stride = align16( h_aux );
         sr = { 0, 0, w_aux, h_aux };
     }

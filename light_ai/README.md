@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: RK3588](https://img.shields.io/badge/Platform-RK3588%20(aarch64)-green.svg)](docs/development.md#prerequisites)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](CMakeLists.txt)
-[![Tests: 73 suites / 10678 checks](https://img.shields.io/badge/Unit%20Tests-73%20suites%20%2F%2010678%20checks-brightgreen.svg)](docs/development.md#tests)
+[![Tests: 73 suites / 10706 checks](https://img.shields.io/badge/Unit%20Tests-73%20suites%20%2F%2010706%20checks-brightgreen.svg)](docs/development.md#tests)
 
 Zero-copy hardware-accelerated object detection, Kalman tracking, optional OSNet cross-camera Re-ID, and multi-camera H.264 streaming pipeline for Rockchip RK3588 (`V4L2` / HTTP MJPEG → `MPP` decode → `RGA3` letterbox & rotation → `RKNN` NPU + async Re-ID → `Mali G610` EGL/GLES box, EN/RU callout & trail overlay → `MPP` H.264 / MPEG-TS). Built in C++17 with no GStreamer, no OpenCV, no CPU pixel copies, and no virtual dispatch on the frame path.
 
@@ -39,7 +39,7 @@ Sample output frames captured directly from the encoded H.264 preview stream on 
 Run from `light_ai/`:
 
 ```bash
-# 1. Release build + host unit tests (73 suites / 10,678 checks) + TSan (11 suites / 6,213 checks) + 2-pass clang-tidy
+# 1. Release build + host unit tests (73 suites / 10,706 checks) + TSan (11 suites / 6,213 checks) + 2-pass clang-tidy
 ./scripts/build.sh
 
 # 2. Host unit + TSan tests standalone (no Rockchip/FFmpeg/EGL SDKs needed)
@@ -154,7 +154,7 @@ All **28 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
 
 - **`--net-src` DNS resolution:** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
-- **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass; a detector input over `8×` the Re-ID input on a side (e.g. `1280` into OSNet `128×256`) logs one error and leaves Re-ID off while recognition continues.
+- **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` are skipped). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.
 
 </details>
 

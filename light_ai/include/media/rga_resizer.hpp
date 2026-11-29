@@ -50,6 +50,7 @@ public:
         int fd = -1;
         int w = 0;
         int h = 0;
+        bool dma32 = false;  // physical memory < 4 GiB: read only by crop_resize(), for its RGA2 two-pass route
     };
 
     // Failures go to log. No process or thread default is set: every job names its core in im_opt_t. RGA3 (own
@@ -74,8 +75,8 @@ public:
     Status resize( const ResizeSrc& src, const CropImage& dst, const AuxImage& aux, int rot_deg, LbGeom* geom ) const;
     // Crops RGB888 sub-rect from model tensor -> dst RGB888 Re-ID tensor: routes >= 68x68
     // crops to RGA3 (IOMMU) and < 68 px crops to RGA2 (< 4G DMA32). Enforces 1/8x .. 8x scale bounds.
-    // The RGA2 route needs dma32 on both src and dst and cannot take the two-pass path
-    // (aux carries no dma32 guarantee); otherwise it fails without submitting a job.
+    // The RGA2 route needs dma32 on src and dst, and on aux too when the crop takes
+    // the two-pass path; otherwise it fails without submitting a job.
     // src / dst carry their row strides (TensorRef::stride_bytes / 3; 0 = tight).
     // A > 8x downscale needs aux: an RGB888
     // aux.w x aux.h intermediate with 16-aligned strides (RGA rejects an unaligned

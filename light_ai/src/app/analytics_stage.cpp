@@ -1,11 +1,17 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <fcntl.h>
+#include <linux/dma-heap.h>
 #include <string>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include "app/analytics_stage.hpp"
 #include "core/rga_limits.hpp"
+#include "core/status.hpp"
 
 namespace
 {
@@ -19,7 +25,40 @@ namespace
         const std::string suf = "_s" + std::to_string( idx );
         return dot == std::string::npos ? path + suf : path.substr( 0, dot ) + suf + path.substr( dot );
     }
+
+    // A dma-buf of bytes from the heap at path, never mapped; -1 with errno set: no heap or no memory.
+    int alloc_dma_heap_fd( const char* path, size_t bytes ) noexcept
+    {
+        const int heap = ::open( path, O_RDWR | O_CLOEXEC );
+        if ( heap < 0 )
+            return -1;
+        dma_heap_allocation_data req {};
+        req.len = bytes;
+        req.fd_flags = O_RDWR | O_CLOEXEC;
+        const int rc = ::ioctl( heap, DMA_HEAP_IOCTL_ALLOC, &req );
+        const int err = errno;
+        ::close( heap );
+        errno = err;
+        return rc < 0 ? -1 : static_cast<int>( req.fd );
+    }
+
+    // The aux image of one Re-ID crop, sized from the even ROI sides crop_resize uses; {} with no aux buffer.
+    RgaResizer::AuxImage reid_crop_aux( int fd, bool dma32, const LbGeom& srect, int rw, int rh ) noexcept
+    {
+        if ( fd < 0 )
+            return {};
+        return { fd, rga_limits::reid_aux_side( rga_limits::even_down( srect.w ), rw ),
+                 rga_limits::reid_aux_side( rga_limits::even_down( srect.h ), rh ), dma32 };
+    }
 }  // namespace
+
+void AnalyticsStage::ReidAuxBuf::reset() noexcept
+{
+    if ( fd >= 0 )
+        ::close( fd );
+    fd = -1;
+    dma32 = false;
+}
 
 AnalyticsStage::AnalyticsStage( const Log& log ) : log_( log ) {}
 
@@ -48,20 +87,56 @@ bool AnalyticsStage::sync_attach_seq( int src, uint32_t seq ) noexcept
     return true;
 }
 
-// Re-ID crops the detector tensor in one RGA pass (run_reid_stage passes no
-// aux buffer): a detector input over 8x the Re-ID input on a side would fail
-// every crop, so Re-ID stays off and recognition runs on without it.
+// Re-ID crops come from the detector tensor. A tensor within 8x of the Re-ID
+// input needs one RGA pass per crop; up to 64x, crop_resize takes two passes
+// through reid_aux_. Beyond 64x, or with no aux buffer, a part of the crops
+// would fail, so Re-ID stays off and recognition runs on without it.
 void AnalyticsStage::start_reid( const InferConfig& cfg, int pool_size )
 {
+    reid_aux_.reset();
     reid_worker_.emplace( cfg.reid_model.c_str(), pool_size, cfg.core, log_ );
     const int rw = reid_worker_->input_width();
     const int rh = reid_worker_->input_height();
     if ( !rga_limits::reid_crop_needs_aux( model_w_, model_h_, rw, rh ) )
         return;
-    log_.error() << "reid: detector input " << model_w_ << 'x' << model_h_ << " is over " << rga_limits::kMaxRatio
-                 << "x the Re-ID input " << rw << 'x' << rh
-                 << " on a side (the one-pass RGA crop limit) - Re-ID off, worker released\n";
-    reid_worker_.reset();
+    if ( !rga_limits::reid_crop_fits_two_pass( model_w_, model_h_, rw, rh ) )
+    {
+        log_.error() << "reid: detector input " << model_w_ << 'x' << model_h_ << " is over " << rga_limits::kMaxTwoPassRatio
+                     << "x the Re-ID input " << rw << 'x' << rh
+                     << " on a side (the two-pass RGA crop limit) - Re-ID off, worker released\n";
+        reid_worker_.reset();
+        return;
+    }
+    const size_t bytes = rga_limits::reid_aux_bytes( model_w_, model_h_, rw, rh );
+    if ( !alloc_reid_aux( bytes ) )
+    {
+        reid_aux_.reset();
+        reid_worker_.reset();
+        return;
+    }
+    log_.info() << "reid: two-pass RGA crop on, aux " << bytes << " bytes from "
+                << ( reid_aux_.dma32 ? "system-dma32" : "system" ) << '\n';
+}
+
+bool AnalyticsStage::alloc_reid_aux( size_t bytes ) noexcept
+{
+    reid_aux_.fd = alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", bytes );
+    reid_aux_.dma32 = reid_aux_.fd >= 0;
+    if ( reid_aux_.dma32 )
+        return true;
+    const int err32 = errno;
+    reid_aux_.fd = alloc_dma_heap_fd( "/dev/dma_heap/system", bytes );
+    if ( reid_aux_.fd < 0 )
+    {
+        const int err = errno;
+        log_.error() << "reid: no aux dma-buf of " << bytes << " bytes (system-dma32: " << ErrnoText { err32 }
+                     << "; system: " << ErrnoText { err } << ") - Re-ID off, worker released\n";
+        return false;
+    }
+    log_.warn() << "reid: system-dma32 aux failed (" << ErrnoText { err32 }
+                << "), using the system heap: two-pass crops with a side under " << rga_limits::kMinPx
+                << " px (RGA2) will be skipped, RGA3 crops stay on\n";
+    return true;
 }
 
 void AnalyticsStage::process( const InferResult& res, const FrameView& view, const RgaResizer& rga ) noexcept
@@ -147,8 +222,9 @@ void AnalyticsStage::run_reid_stage( const FrameView& view, bool rga_ok, const R
                                               view.tensor.dma32 };
         const RgaResizer::CropImage dst_img { dst.fd, rw, rh, rga_limits::rgb888_stride_px( dst.stride_bytes, rw ),
                                               dst.dma32 };
-        // No aux: start_reid() keeps Re-ID off when a crop could need the two-pass path.
-        if ( const Status cst = rga.crop_resize( src_img, reqs[i].srect, dst_img, {} ); !cst.ok() )
+        // reid_aux_ exists whenever a crop can need two passes (start_reid()); a one-pass crop ignores it.
+        const RgaResizer::AuxImage aux = reid_crop_aux( reid_aux_.fd, reid_aux_.dma32, reqs[i].srect, rw, rh );
+        if ( const Status cst = rga.crop_resize( src_img, reqs[i].srect, dst_img, aux ); !cst.ok() )
         {
             reid_worker_->release_slot( rslot );
             ++reid_perf_.drops;

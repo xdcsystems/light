@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -40,6 +41,18 @@ private:
         int frames = 0;  // frames dispatched from this source (cal/box-log index)
     };
 
+    // The RGB888 pass-1 dma-buf of two-pass Re-ID crops: only RGA writes and
+    // reads it, it is never mapped. fd < 0: none (one pass is enough).
+    struct ReidAuxBuf : private NonMovable<ReidAuxBuf>
+    {
+        ReidAuxBuf() = default;
+        ~ReidAuxBuf() { reset(); }
+        void reset() noexcept;
+
+        int fd = -1;
+        bool dma32 = false;  // from system-dma32: usable by RGA2
+    };
+
 public:
     explicit AnalyticsStage( const Log& log );
     ~AnalyticsStage() = default;
@@ -70,6 +83,8 @@ public:
 
 private:
     void start_reid( const InferConfig& cfg, int pool_size );
+    // Fills reid_aux_ with a dma-buf of bytes, system-dma32 first; false: none.
+    bool alloc_reid_aux( size_t bytes ) noexcept;
     void drain_reid_results() noexcept;
     int acquire_reid_slot( int src, int cam_cap ) noexcept;
     void run_reid_stage( const FrameView& view, bool rga_ok, const RgaResizer& rga ) noexcept;
@@ -79,6 +94,7 @@ private:
     std::array<SourceAnalytics, kMaxSources> an_ {};
     DetList dets_ {};
     TrajList trajs_ {};
+    ReidAuxBuf reid_aux_ {};  // declared before reid_worker_: destroyed after it
     std::optional<ReidWorker> reid_worker_ {};
     GlobalTrackTable global_tracks_ {};
     uint64_t reid_crop_fail_ = 0;
