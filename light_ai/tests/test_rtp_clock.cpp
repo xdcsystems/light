@@ -1,0 +1,144 @@
+#include <algorithm>
+#include <cstdint>
+
+#include "check.hpp"
+#include "core/rtp_clock.hpp"
+#include "suites.hpp"
+
+namespace
+{
+    enum : int64_t
+    {
+        kFrameUs = 33333,            // 30 FPS
+        kBaseDelayUs = 20000,        // the least network delay of the simulated stream
+        kStartUs = 5000000000LL,     // local clock at the first unit
+        kPtsOriginUs = 123456789LL,  // any media origin
+    };
+
+    // A deterministic network jitter of 0 .. 30 ms; every 7th unit arrives with none.
+    int64_t jitter_us( int i )
+    {
+        return i % 7 == 0 ? 0 : ( static_cast<int64_t>( i ) * 7919 ) % 30000;
+    }
+
+    struct Span
+    {
+        int64_t max_early = 0;  // how far a result fell below the jitter-free arrival
+        int64_t max_late = 0;   // how far it stayed above it
+        bool increasing = true;
+        bool not_in_future = true;
+    };
+
+    // frames units of a 30 FPS stream whose sender clock drifts by ppm against
+    // the local one; the error is measured after the first 100 units.
+    Span run_stream( RtpClock& clk, int frames, int64_t ppm )
+    {
+        Span s;
+        int64_t last = -1;
+        int64_t prev_recv = 0;
+        for ( int i = 0; i < frames; ++i )
+        {
+            const int64_t local = kStartUs + i * kFrameUs;
+            const int64_t pts = kPtsOriginUs + i * kFrameUs + i * kFrameUs * ppm / 1000000;
+            const int64_t ideal = local + kBaseDelayUs;
+            const int64_t recv = std::max( ideal + jitter_us( i ), prev_recv + 100 );
+            prev_recv = recv;
+            const int64_t cap = clk.map( pts, recv );
+            s.increasing = s.increasing && cap > last;
+            s.not_in_future = s.not_in_future && cap <= recv;
+            last = cap;
+            if ( i < 100 )
+                continue;
+            s.max_early = std::max( s.max_early, ideal - cap );
+            s.max_late = std::max( s.max_late, cap - ideal );
+        }
+        return s;
+    }
+
+    void test_jitter_and_drift( TestRun& t )
+    {
+        for ( const int64_t ppm : { int64_t { 0 }, int64_t { 100 }, int64_t { -100 } } )
+        {
+            RtpClock clk;
+            const Span s = run_stream( clk, 18000, ppm );  // 10 minutes
+            CHECK( t, s.increasing );
+            CHECK( t, s.not_in_future );
+            // The 0..30 ms jitter is filtered out to under 3 ms around the least delay.
+            CHECK( t, s.max_early < 3000 );
+            CHECK( t, s.max_late < 3000 );
+            CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
+        }
+    }
+
+    void test_delay_changes( TestRun& t )
+    {
+        RtpClock clk;
+        CHECK_EQ( t, clk.map( 0, kStartUs ), int64_t { kStartUs } );
+        // A 40 ms delay spike: the clock rises by kMaxUpStepUs at most.
+        CHECK_EQ( t, clk.map( kFrameUs, kStartUs + kFrameUs + 100000 ), int64_t { kStartUs + kFrameUs + RtpClock::kMaxUpStepUs } );
+        // A smaller one: by 1/64 of the difference.
+        const int64_t off = kStartUs + RtpClock::kMaxUpStepUs;
+        CHECK_EQ( t, clk.map( 2 * kFrameUs, off + 2 * kFrameUs + 6400 ), off + 2 * kFrameUs + 100 );
+        // The delay drops: the clock follows at once.
+        const int64_t early = kStartUs + 3 * kFrameUs - 15000;
+        CHECK_EQ( t, clk.map( 3 * kFrameUs, early ), early );
+        CHECK_EQ( t, clk.map( 4 * kFrameUs, early + kFrameUs ), early + kFrameUs );
+    }
+
+    void test_loss_and_resync( TestRun& t )
+    {
+        RtpClock clk;
+        CHECK_EQ( t, clk.map( 0, 1000000 ), int64_t { 1000000 } );
+        // Lost units: a 1 s hole in both timelines is no resync.
+        CHECK_EQ( t, clk.map( 1000000, 2000000 ), int64_t { 2000000 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
+        // A gap over 2 s.
+        CHECK_EQ( t, clk.map( 3500000, 4400000 ), int64_t { 4400000 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 1 } );
+        // An RTP timestamp reset (reconnect).
+        CHECK_EQ( t, clk.map( 0, 4500000 ), int64_t { 4500000 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 2 } );
+        // A 32-bit wrap of the 90 kHz counter: 2^32 / 90000 s.
+        constexpr int64_t wrap_us = 47721858844LL;
+        CHECK_EQ( t, clk.map( wrap_us, 4600000 ), int64_t { 4600000 } );
+        CHECK_EQ( t, clk.map( 33333, 4633333 ), int64_t { 4633333 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 4 } );
+        // A step back over kBackStepUs (under 2 s) resyncs: the clock must not freeze.
+        CHECK_EQ( t, clk.map( 1033333, 5633333 ), int64_t { 5633333 } );
+        CHECK_EQ( t, clk.map( 533333, 5700000 ), int64_t { 5700000 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 5 } );
+        // The same media step with a local stall over 2 s: the difference resyncs.
+        CHECK_EQ( t, clk.map( 566666, 9000000 ), int64_t { 9000000 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 6 } );
+        clk.reset();
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
+        CHECK_EQ( t, clk.map( 999999999, 9100000 ), int64_t { 9100000 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
+    }
+
+    void test_no_pts_and_monotonic( TestRun& t )
+    {
+        RtpClock clk;
+        CHECK_EQ( t, clk.map( RtpClock::kNoPts, 500 ), int64_t { 500 } );
+        CHECK_EQ( t, clk.map( 0, 1000000 ), int64_t { 1000000 } );
+        CHECK_EQ( t, clk.map( RtpClock::kNoPts, 1020000 ), int64_t { 1020000 } );
+        // The media timeline survives a unit without a time.
+        CHECK_EQ( t, clk.map( 33333, 1033333 ), int64_t { 1033333 } );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
+        // A small step back (reordering): increasing wins, at most by 1 us per unit.
+        CHECK_EQ( t, clk.map( 20000, 1033333 ), int64_t { 1033334 } );
+        // The local clock did not advance: the last result + 1.
+        CHECK_EQ( t, clk.map( RtpClock::kNoPts, 1033333 ), int64_t { 1033335 } );
+        // reset() keeps the results increasing.
+        clk.reset();
+        CHECK_EQ( t, clk.map( 0, 1033000 ), int64_t { 1033336 } );
+    }
+}  // namespace
+
+void test_rtp_clock( TestRun& t )
+{
+    test_jitter_and_drift( t );
+    test_delay_changes( t );
+    test_loss_and_resync( t );
+    test_no_pts_and_monotonic( t );
+}

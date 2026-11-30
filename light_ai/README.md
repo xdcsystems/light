@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: RK3588](https://img.shields.io/badge/Platform-RK3588%20(aarch64)-green.svg)](docs/development.md#prerequisites)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](CMakeLists.txt)
-[![Tests: 73 suites / 10831 checks](https://img.shields.io/badge/Unit%20Tests-73%20suites%20%2F%2010831%20checks-brightgreen.svg)](docs/development.md#tests)
+[![Tests: 74 suites / 10890 checks](https://img.shields.io/badge/Unit%20Tests-74%20suites%20%2F%2010890%20checks-brightgreen.svg)](docs/development.md#tests)
 
 Zero-copy hardware-accelerated object detection, Kalman tracking, optional OSNet cross-camera Re-ID, and multi-camera H.264 streaming pipeline for Rockchip RK3588 (`V4L2` / HTTP MJPEG → `MPP` decode → `RGA3` letterbox & rotation → `RKNN` NPU + async Re-ID → `Mali G610` EGL/GLES box, EN/RU callout & trail overlay → `MPP` H.264 / MPEG-TS). Built in C++17 with no GStreamer, no OpenCV, no CPU pixel copies, and no virtual dispatch on the frame path.
 
@@ -39,7 +39,7 @@ Sample output frames captured directly from the encoded H.264 preview stream on 
 Run from `light_ai/`:
 
 ```bash
-# 1. Release build + host unit tests (73 suites / 10,831 checks) + TSan (11 suites / 6,213 checks) + 2-pass clang-tidy
+# 1. Release build + host unit tests (74 suites / 10,890 checks) + TSan (11 suites / 6,213 checks) + 2-pass clang-tidy
 ./scripts/build.sh
 
 # 2. Host unit + TSan tests standalone (no Rockchip/FFmpeg/EGL SDKs needed)
@@ -76,7 +76,7 @@ One frame's path: V4L2 or HTTP MJPEG → `MppDecoder` (dma-buf YUV) → `RgaResi
 - **Canonical stream canvases (`NetEncoder`):** `1` source → the letterbox band of its startup geometry (`--src-rot` applied, automatic rotation not), cropped 1:1 from the NPU tensor, width 16-aligned (4:3 → `640×480`, 16:9 → `640×360`, 9:16 → `368×640` only with an explicit `--src-rot`, e.g. `0`; a portrait source under automatic rotation → `640×480`; offline at startup → `640×480`); `2` sources → `1280×480` (`2×1`); `3–4` sources → `1280×960` (`2×2`, unused 4th cell stays gray). Multi-view sessions start on a gray canvas and hold frame `0` (IDR) until all configured tiles refresh or `200 ms` elapses (`SessionWarmup`).
 - **Thread & CPU affinity (`Pipeline`):** `AsyncLogSink` runs on Cortex-A55 (`cpu 0–3`), `SourceProber` runs on a dedicated background thread spawned before `Pipeline::run()` pins RT threads to Cortex-A76 (`cpu 4–7`, `cpu_affinity.hpp`): `pipeline main` (`cpu 4`, `SCHED_FIFO 80`), NPU pool workers (`--pool 3`, `cpu 5–7`, `SCHED_FIFO 70`), and `StreamOutput` (`A76`, `SCHED_FIFO 60`), with `mlockall`/`mallopt` and automatic `SCHED_OTHER` fallback when unprivileged. With `--reid-model`, `ReidWorker` (`BasicReidQueue`) runs an additional `SCHED_OTHER` async RKNN thread for person crops.
 
-For the full module & header map (111 headers / 64 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
+For the full module & header map (113 headers / 65 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
 
 ## Measured Performance
 
@@ -126,7 +126,7 @@ All **29 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--help`,&nbsp;`-h` | Print generated option list and exit `0`. |
 | `--config` | `<path>` — Load flat `key = value` INI config before CLI flags *(default: none)*. |
 | `--device` | `<path>` — V4L2 camera device, repeatable up to 4 total sources into `Config::sources` *(default: `/dev/video20`)*. |
-| `--net-src` | `<url>` — HTTP MJPEG pull source (`http://host:port/path`), repeatable up to 4 total sources *(default: none; see DNS note below)*. |
+| `--net-src` | `<url>` — network pull source: HTTP MJPEG (`http://host:port/path`) or RTSP H.264 (`rtsp://host[:port]/path`), repeatable up to 4 total sources *(default: none; see the RTSP and DNS notes below)*. |
 | `--src-rot` | `0\|90\|180\|270` — Override automatic source orientation detection via RGA *(default: `auto`)*. |
 | `--model` | `<path>` — RKNN detector model path *(default: `./misc/yolov5s_relu_int8_mmse_v5.rknn`)*. |
 | `--reid-model` | `<path>` — Re-ID RKNN model path for cross-camera global IDs; `none` or `off` disables *(default: `./misc/osnet_x1_0_imagenet.rknn`; see RGA crop note below)*. |
@@ -154,7 +154,8 @@ All **29 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
 | `--box-log-ts` | Also write the `<box-log>.ts` sidecar (`frame,ts_us,src_w,src_h` per frame) for `tools/person_jitter.cpp --ts`; requires `--box-log` *(default: `false`)*. |
 
-- **`--net-src` DNS resolution:** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
+- **`--net-src rtsp://`:** H.264 only, decoded by RKVDEC; RTP over UDP first, TCP when the UDP session or its first picture fails. FFmpeg's H.264 parser holds each access unit until the next one starts (one frame interval inside `av_read_frame()`, not visible in the pipeline's own latency figures). Credentials in the URL are masked in the program's own log lines; FFmpeg's log lines are not filtered.
+- **`--net-src` DNS resolution (`http://`; for `rtsp://` FFmpeg resolves a host name with a blocking lookup that a stop does not cut short, so prefer a numeric address):** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
 - **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` fail and count as drops). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.
 
 </details>
@@ -163,8 +164,8 @@ All **29 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 
 | Document | Scope |
 |---|---|
-| [`docs/architecture.md`](docs/architecture.md) | 111-header / 64-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
-| [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 73 test suites, and `scripts/` + `tools/` index. |
+| [`docs/architecture.md`](docs/architecture.md) | 113-header / 65-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
+| [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 74 test suites, and `scripts/` + `tools/` index. |
 | [`modules/ts_fanout/README.md`](modules/ts_fanout/README.md) | Standalone A55 MPEG-TS multi-viewer TCP fan-out relay (`:1234 → :1236`). |
 | [`docs/viewer.md`](docs/viewer.md) | Legacy Windows laptop `mpv` viewer guide and latency notes. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Coding rules (`gate` vs `review`), error/exception policy, comment style, and PR verification gate. |

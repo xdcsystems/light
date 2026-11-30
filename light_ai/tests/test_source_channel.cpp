@@ -223,7 +223,7 @@ namespace
         CHECK( t, r.dev.last_aux_bytes == rga_limits::aux_bytes( 1280, 960 ) );
         // detach() drops the fd; a re-attach at the same size asks the device again.
         r.ch.detach();
-        CHECK( t, r.ch.geom().aux_fd == -1 && r.dev.teardowns == 1 );
+        CHECK( t, r.ch.geom().aux_fd == -1 && r.dev.detaches == 1 && r.dev.teardowns == 0 );
         r.dev.aux_rc = 34;
         CHECK( t, r.attach( true ) == Attach::Live && r.ch.geom().aux_fd == 34 && r.dev.aux_calls == 2 );
         // Another geometry: sized anew.
@@ -427,17 +427,25 @@ void test_source_channel( TestRun& t )
         Rig r( SourceKind::NetMjpeg );
         r.host.present.clear();
         r.host.usb.clear();
-        CHECK( t, r.dev.net );
+        CHECK( t, r.dev.net && !r.dev.rtsp );
         CHECK( t, r.attach( false ) == Attach::Live && r.dev.opened == "http://cam:8080/video" && r.dev.trials.empty() );
         CHECK( t, r.frame() == 7 );
     }
-    // detach() tears down the source immediately; consecutive decoder errors surface Errc::Lost.
+    // RTSP source: its own device kind; like the other net kind, no node lookup.
+    {
+        Rig r( SourceKind::NetRtsp );
+        r.host.present.clear();
+        r.host.usb.clear();
+        CHECK( t, r.dev.rtsp && !r.dev.net );
+        CHECK( t, r.attach( false ) == Attach::Live && r.dev.trials.empty() );
+    }
+    // detach() hands the source to its detach_device() at once, never to teardown(); consecutive decoder errors surface Errc::Lost.
     {
         Rig r;
         CHECK( t, r.attach( false ) == Attach::Live );
         const int before = r.dev.teardowns;
         r.ch.detach();
-        CHECK( t, r.dev.teardowns == before + 1 );
+        CHECK( t, r.dev.detaches == 1 && r.dev.teardowns == before );
 
         CHECK( t, r.attach( true ) == Attach::Live );
         EncodedFrame f {};

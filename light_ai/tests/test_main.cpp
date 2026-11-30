@@ -22,6 +22,7 @@ int main( int argc, char** argv )
         { "geometry", &test_geometry },
         { "jpeg_probe", &test_jpeg_probe },
         { "byte_window", &test_byte_window },
+        { "rtp_clock", &test_rtp_clock },
         { "status", &test_status },
         { "stop_flag", &test_stop_flag },
         { "joining_thread", &test_joining_thread },

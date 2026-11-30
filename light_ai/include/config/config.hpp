@@ -24,7 +24,8 @@
 enum class SourceKind : uint8_t
 {
     V4L2,
-    NetMjpeg
+    NetMjpeg,
+    NetRtsp
 };
 
 struct SourceEndpoint

@@ -125,14 +125,18 @@ public:
     // One-shot setup (an earlier setup is torn down first). Ok, or the failing
     // step (Failed / NoMemory), logged inside; nothing is left allocated then.
     // The picture size comes from the stream (info_change).
-    Status init() noexcept;
+    // split_mode: MPP's parser split mode. true: put_packet() takes the byte
+    // stream in any chunking. false: each packet is one whole access unit (or
+    // parameter sets alone); a picture then does not wait for the next one.
+    Status init( bool split_mode = true ) noexcept;
 
     // The one release path: the MPP context first, then the DPB group. A no-op
     // before init(). Every DecodedFrame must be released first.
     void teardown() noexcept;
 
-    // Queues size bytes of an Annex-B stream (any chunking: MPP splits the
-    // frames). The split mode closes a picture only when the next one starts:
+    // Queues size bytes of an Annex-B stream (the split mode: any chunking, MPP
+    // splits the frames; without it: one access unit). The split mode closes a
+    // picture only when the next one starts:
     // fed one access unit at a time, picture N comes out after unit N + 1 or
     // eos, and the picture drained by an empty eos packet repeats the previous
     // pts (board smoke). The bytes are copied before the return. eos marks the
@@ -167,7 +171,7 @@ public:
 
 private:
     // The steps of init() after pkt_data_ is sized; on a failure init() tears down.
-    Status create_context() noexcept;
+    Status create_context( bool split_mode ) noexcept;
     // The DPB group for the geometry of the info_change frame f, then
     // INFO_CHANGE_READY. f stays owned by the caller.
     Status apply_info_change( MppFrame f ) noexcept;

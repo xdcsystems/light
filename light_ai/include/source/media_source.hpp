@@ -8,6 +8,7 @@
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
 #include "source/net_mjpeg_source.hpp"
+#include "source/net_rtsp_source.hpp"
 
 // Dispatch: the 16 uniform per-kind methods use std::visit with a generic lambda:
 //   6 on the frame path: dequeue, requeue, buffer, poll_fd, last_cap_us, skip_parts_cnt;
@@ -33,10 +34,13 @@ public:
     // Throws on a failed frame-pool mmap (startup only; the variant is left
     // valueless and only destroyed).
     void use_net() { src_.emplace<NetMjpegSource>( log_ ); }
+    void use_rtsp() { src_.emplace<NetRtspSource>( log_ ); }
     void set_cancel( const std::atomic<bool>* stop, const std::atomic<bool>* prober_quit ) noexcept
     {
         if ( auto* net = std::get_if<NetMjpegSource>( &src_ ) )
             net->set_cancel( stop, prober_quit );
+        if ( auto* rtsp = std::get_if<NetRtspSource>( &src_ ) )
+            rtsp->set_cancel( stop, prober_quit );
     }
     void set_wake_fd( int fd ) noexcept
     {
@@ -44,18 +48,28 @@ public:
             cam->set_wake_fd( fd );
         if ( auto* net = std::get_if<NetMjpegSource>( &src_ ) )
             net->set_wake_fd( fd );
+        if ( auto* rtsp = std::get_if<NetRtspSource>( &src_ ) )
+            rtsp->set_wake_fd( fd );
     }
 
     // Starts streaming from id, tearing down whatever was open:
     //   camera -- reconnect(): teardown + full setup + STREAMON;
     //   net    -- setup_device() (connect, headers, first frame), then start():
     //             drains the frames queued in the socket, so the first
-    //             dequeue is at the live edge.
+    //             dequeue is at the live edge;
+    //   rtsp   -- setup_device() (RTSP session, first decoded picture), then
+    //             start(): the worker thread; not ok when it did not start.
     // ok, or the reason. Never throws. (Explicit get_if: per-kind flow.)
     Status open( const std::string& id )
     {
         if ( auto* cam = std::get_if<CameraV4L2>( &src_ ) )
             return cam->reconnect( id );
+        if ( auto* rtsp = std::get_if<NetRtspSource>( &src_ ) )
+        {
+            if ( Status st = rtsp->setup_device( id ); !st.ok() )
+                return st;
+            return rtsp->start();
+        }
         auto* net = std::get_if<NetMjpegSource>( &src_ );
         if ( net == nullptr )  // only after a failed use_net() emplace: never thrown into the frame path
             return make_status( Errc::Unsupported, "source: variant is valueless" );
@@ -174,6 +188,16 @@ public:
         }
         catch ( const std::bad_variant_access& ) {}  // only after a failed use_net() emplace
     }
+    // Frame thread, a lost source: what it may do without waiting for another
+    // thread. A source with a worker (RTSP) only retires -- its next open() or
+    // its destructor joins and closes; the other kinds tear down here.
+    void detach_device() noexcept
+    {
+        if ( auto* rtsp = std::get_if<NetRtspSource>( &src_ ) )
+            rtsp->retire();
+        else
+            teardown();
+    }
     // The pre-decoded dma-buf contract (source/source_channel.hpp).
     bool predecoded() const noexcept
     {
@@ -228,5 +252,5 @@ private:
 
 private:
     const Log& log_;
-    std::variant<CameraV4L2, NetMjpegSource> src_;
+    std::variant<CameraV4L2, NetMjpegSource, NetRtspSource> src_;
 };

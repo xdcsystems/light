@@ -16,6 +16,8 @@ namespace
 {
     enum
     {
+        kLittleCpuFirst = 0,
+        kLittleCpuLast = 3,  // RK3588: Cortex-A55 cluster
         kBigCpuFirst = 4,
         kBigCpuLast = 7,  // RK3588: Cortex-A76 cluster
         kStackPageBytes = 4096,
@@ -112,6 +114,34 @@ void pin_current_thread_rt( const char* who, int cpu, int rt_prio, const Log& lo
             log.warn() << "rt: " << who << " -> SCHED_FIFO prio " << eff_prio
                        << " failed (" << ErrnoText { rt_err } << "), SCHED_OTHER fallback\n";
         }
+    }
+    catch ( const std::exception& )
+    {
+    }
+}
+
+void pin_current_thread_to_little_cores( const char* who, const Log& log ) noexcept
+{
+    cpu_set_t cpuset;
+    CPU_ZERO( &cpuset );
+    for ( int c = kLittleCpuFirst; c <= kLittleCpuLast; ++c )
+        CPU_SET( c, &cpuset );
+    const bool pinned = sched_setaffinity( 0, sizeof( cpuset ), &cpuset ) == 0;
+    const int pin_err = pinned ? 0 : errno;
+    sched_param sp {};
+    sp.sched_priority = 0;
+    const bool normal = sched_setscheduler( 0, SCHED_OTHER, &sp ) == 0;
+    const int sched_err = normal ? 0 : errno;
+    // As in pin_current_thread_rt: only the Log::Line can throw; the line is dropped.
+    try
+    {
+        if ( pinned )
+            log.info() << "pin: " << who << " -> A55 cpu" << kLittleCpuFirst << '-' << kLittleCpuLast << '\n';
+        if ( !pinned )
+            log.warn() << "pin: " << who << " -> A55 cpu" << kLittleCpuFirst << '-' << kLittleCpuLast << " failed ("
+                       << ErrnoText { pin_err } << "), scheduler fallback\n";
+        if ( !normal )
+            log.warn() << "pin: " << who << " -> SCHED_OTHER failed (" << ErrnoText { sched_err } << ")\n";
     }
     catch ( const std::exception& )
     {
