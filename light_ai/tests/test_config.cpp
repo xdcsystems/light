@@ -109,6 +109,8 @@ namespace
                               "invalid value for --net-src: 'ftp://c/s' (expected http://host:port/path or rtsp://host[:port]/path)\n" ) );
         CHECK( t, rejected( { "--net-src", "rtsps://c/s" } ) );
         CHECK( t, rejected( { "--net-src", "rtsp:/c/s" } ) );
+        CHECK( t, rejected( { "--net-src", "rtsp://" } ) );
+        CHECK( t, rejected( { "--net-src", "rtsp:///s" } ) );
         CHECK( t, rejected( { "--net-src", "RTSP://c/s" } ) );
         CHECK( t, rejected( { "--net-src", "rtsp://c/s", "--src-rot", "45" } ) );
         CHECK( t, error_text( { "--device", "" }, "invalid value for --device: '' (expected /dev/videoN)\n" ) );

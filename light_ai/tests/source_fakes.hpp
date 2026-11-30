@@ -28,6 +28,7 @@ struct FakeDevice
     int h = 960;
     int opens = 0;
     int teardowns = 0;
+    int detaches = 0;
     bool net = false;
     bool rtsp = false;
     std::vector<std::string> trials;
@@ -116,6 +117,7 @@ public:
     int64_t last_cap_us() const noexcept { return -1; }
     uint64_t skip_parts_cnt() const noexcept { return 0; }
     void teardown() { ++d_.teardowns; }
+    void detach_device() { ++d_.detaches; }
 
 private:
     FakeDevice& d_;

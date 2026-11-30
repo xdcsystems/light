@@ -38,6 +38,11 @@ void pin_current_thread_rt( const char* who, int cpu, int rt_prio, const Log& lo
 
 // Pins the calling thread to the A55 cluster (cpu 0-3) and sets SCHED_OTHER (priority 0), whatever its creator had: a
 // service thread that must not compete with the RT work on the A76 cluster. Best-effort and noexcept.
+// A new thread inherits its creator's mask and policy. isolcpus=4-7 does not give this result by itself: without the
+// call, the process's SCHED_OTHER threads had the mask 0-7 on this board (docs/state.md, the RTSP source ablation).
+// No RT priority and no single core here. https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html
+// https://man7.org/linux/man-pages/man7/sched.7.html
+// https://docs.kernel.org/admin-guide/kernel-parameters.html (isolcpus)
 void pin_current_thread_to_little_cores( const char* who, const Log& log ) noexcept;
 
 // Touches `bytes` of the calling thread's stack in 4096-byte page steps to avoid minor page faults on RT paths.

@@ -3358,6 +3358,9 @@ source contract. `--net-src http://...` (MJPEG) is unchanged.
   SDP parameter sets prefix the first unit after a start or a reset. A new size, stride or colour mode ends the
   session (`Lost`). The wake fd of `StopFlag` is only polled. The worker takes every unit; only decoded pictures are
   superseded (counted).
+- **A detach does not join the worker.** `BasicSourceChannel::detach()` calls `MediaSource::detach_device()`: for
+  RTSP it releases the held picture and raises the worker's stop flag; the join and the close belong to the next
+  `setup_device()` (the prober) or the destructor. The packet sources tear down there as before.
 - **`RtpClock`** (`core/rtp_clock.hpp`, host-tested): maps RTP media time onto the local steady clock with a
   minimum-delay offset, a slow upward correction and a resync on jumps; its output is strictly increasing.
 - **`MppH264Decoder::init(split_mode)`**; `get_frame()` now releases a frame returned together with an error.
@@ -3425,18 +3428,55 @@ Three RTSP runs (`40`, `40`, `24 s`) and one `40 s` baseline of the same binary 
 
 ### Gate and Layer A
 
-- Full gate green: unit `74` suites / `10,888` checks, TSan `11` suites / `6,213` checks, both tidy passes `0`
+- Full gate green: unit `74` suites / `10,890` checks, TSan `11` suites / `6,213` checks, both tidy passes `0`
   findings, `rules_lint.sh` `257` files (`7` allowed), Layer B `reference_chain` passed.
 - **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are `cmp`-identical to `reference/ref_evening.csv`
-  (`6bbc3d74bccfadb2`).
+  (`6bbc3d74bccfadb2`). Gate and replay figures are of the final tree. The three runs and the baseline above were
+  taken before the review fixes (the detach path, the retry loop on a full decoder queue, argument checks, texts).
+
+### After the review: lost session and re-attach through a loopback relay (`48 s`)
+
+The RTSP session went through a temporary TCP relay on the board (not committed). It was stopped for `7 s` and
+started again; RTP stayed on UDP, straight from the phone.
+
+- The worker saw the end of file, the channel detached `s1`, the prober got connection refused until the relay was
+  back, then re-attached over UDP and orientation locked again.
+- `s0` in the window of the loss: `125` frames, `dq_max 43.9 ms`. In the window of the re-attach: `124` frames,
+  `dq_max 83.1 ms` and one `deadline_miss`; the cause was not isolated.
+- The system-wide `Udp RcvbufErrors` rose by `2123` in this run. The likely cause is the unread socket of the lost
+  session, open until the prober's teardown while the sender was still sending; this was not verified.
+- **Not reproduced:** the stall detector detaching while the worker is still alive. The worker had already ended.
+
+### Pin ablation: the RTSP worker on the A55 cores
+
+Same tree with and without `pin_current_thread_to_little_cores()` in the worker, affinity of every thread read
+from `/proc` mid-run (`isolcpus=4-7`):
+
+| `SCHED_OTHER` threads by mask | `0-3` | `0-7` | `4-7` |
+|---|---|---|---|
+| Without the call (`24 s`) | `1` | `12` | `1` |
+| With the call (`24 s`) | `2` | `11` | `1` |
+
+Without the call the worker keeps the mask `0-7`, which includes the isolated A76 cores, so the call is kept. Both
+runs had windows with packet loss; **no effect of the pin on `dq` or FPS was shown or ruled out** by these two runs.
+The `SCHED_FIFO` threads were the same in both. The decoder's MPP threads were not pinned. Sources:
+[`sched_setaffinity(2)`](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html),
+[`sched(7)`](https://man7.org/linux/man-pages/man7/sched.7.html),
+[kernel parameters, `isolcpus`](https://docs.kernel.org/admin-guide/kernel-parameters.html).
+
+### Open risk
+
+- A freeze after a loss reached `1.58 s`. The stall detector detaches a source that is silent for `2 s`, so a
+  longer wait for a key frame (a longer GOP, or a second loss) would turn a freeze into a re-attach. Not observed.
 
 ### Not run
 
 - **Smoothness on the external Windows viewer.** The only viewer was a TCP reader on the board itself.
 - A glass-to-glass latency figure, with or without the demuxer's parser delay.
 - The TCP fallback: UDP worked every time. A forced TCP run (there is no option for it), and so loss behaviour on TCP.
-- Phone loss and return (reattach by the prober), a start without the phone, a picture size change mid-session.
+- A real loss of the phone or its network (only the relay above), a start without the phone, a picture size change
+  mid-session.
 - An RTSP server with authentication, with AVCC extradata (the `h264_mp4toannexb` branch) or with B frames; a
   `1080p` stream; two RTSP sources at once.
-- A soak longer than `40 s`, an RTP timestamp wrap or jump on a live stream (`clock_resyncs = 0`; host tests only).
+- A soak longer than `48 s`, an RTP timestamp wrap or jump on a live stream (`clock_resyncs = 0`; host tests only).
 - The `Bt601Limited` mode on hardware and a numeric colour accuracy check of `Bt709Limited`.

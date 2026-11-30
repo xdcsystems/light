@@ -188,6 +188,16 @@ public:
         }
         catch ( const std::bad_variant_access& ) {}  // only after a failed use_net() emplace
     }
+    // Frame thread, a lost source: what it may do without waiting for another
+    // thread. A source with a worker (RTSP) only retires -- its next open() or
+    // its destructor joins and closes; the other kinds tear down here.
+    void detach_device() noexcept
+    {
+        if ( auto* rtsp = std::get_if<NetRtspSource>( &src_ ) )
+            rtsp->retire();
+        else
+            teardown();
+    }
     // The pre-decoded dma-buf contract (source/source_channel.hpp).
     bool predecoded() const noexcept
     {

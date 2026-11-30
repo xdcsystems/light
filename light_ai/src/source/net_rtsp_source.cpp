@@ -22,6 +22,7 @@ extern "C"
 }
 
 #include "source/net_rtsp_source.hpp"
+#include "core/perf_clock.hpp"
 
 #include "core/log.hpp"
 #include "source/source_types.hpp"  // dequeue_status
@@ -31,8 +32,7 @@ namespace
 {
     int64_t mono_us() noexcept
     {
-        return std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now().time_since_epoch() )
-                .count();
+        return steady_us( PerfClock::now() );
     }
 
     constexpr int64_t ms_to_us( int ms ) noexcept
@@ -261,7 +261,7 @@ Status NetRtspSource::setup_bsf( int index )
     return {};
 }
 
-bool NetRtspSource::has_picture() noexcept
+bool NetRtspSource::has_picture() const noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     return latest_.fd >= 0;
@@ -340,6 +340,11 @@ Status NetRtspSource::start() noexcept
         teardown();
         return make_status( Errc::Failed, "rtsp: the worker thread did not start" );
     }
+    catch ( const std::bad_alloc& )
+    {
+        teardown();
+        return make_status( Errc::NoMemory, "rtsp: no memory for the worker thread" );
+    }
     return {};
 }
 
@@ -366,7 +371,7 @@ void NetRtspSource::log_session_summary() const noexcept
     // bits per millisecond == kbit/s
     const uint64_t kbps = span_us >= 1000 ? unit_bytes_ * 8U / static_cast<uint64_t>( span_us / 1000 ) : 0U;
     log_.info() << "rtsp: session closed: transport=" << transport_name( tcp_ ) << " units=" << units_ << " bytes=" << unit_bytes_
-                << " span_ms=" << span_us / 1000 << " kbps=" << kbps << " pictures=" << pictures_ << " superseded=" << superseded_
+                << " span_ms=" << span_us / 1000 << " kbps=" << kbps << " pictures=" << pictures_ << " superseded_total=" << superseded_
                 << " resyncs=" << resyncs_ << " dropped=" << dec_.dropped() << " clock_resyncs=" << clock_.resyncs() << '\n';
 }
 
@@ -467,7 +472,8 @@ Status NetRtspSource::put_unit( const uint8_t* data, size_t size, int64_t cap_us
         DecodedFrame frame;
         if ( dec_.get_frame( frame ).ok() && frame.fd >= 0 )
             session = accept( frame );
-        put = dec_.put_packet( data, size, cap_us );
+        if ( session.ok() )
+            put = dec_.put_packet( data, size, cap_us );
     }
     return put;
 }

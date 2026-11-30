@@ -38,7 +38,7 @@ Each rule is marked **(gate)**, **(review)** or both. **(gate)** means `scripts/
   - [`src/sys/cpu_affinity.cpp`](src/sys/cpu_affinity.cpp): `pin_current_thread_rt`, `lock_process_memory`, and `configure_rt_allocator` are `noexcept` and catch `const std::exception&` from their `Log` stream (the line is dropped, the best-effort RT setup stands).
   - [`include/platform/joining_thread.hpp`](include/platform/joining_thread.hpp): `JoiningThread::join() noexcept` catches `const std::system_error&` around `joinable()` / `join()`.
   - [`include/source/media_source.hpp`](include/source/media_source.hpp): the 16 `std::visit`-dispatched methods of `MediaSource` catch `const std::bad_variant_access&`: `dequeue`, `requeue`, `buffer`, `poll_fd`, `last_cap_us` and `skip_parts_cnt` (frame path), `width`, `height` and `teardown` (attach / detach only) and `aux_fd` (attach only) in their own bodies; `predecoded`, `dma_buf_fd`, `hor_stride`, `ver_stride`, `pixel_fmt` and `color_mode` of the pre-decoded dma-buf contract through one site, the private `visit_or` template. It is reachable only on a variant left valueless by a failed startup `use_net()` `emplace`; each handler maps it to the method's fallback result or does nothing.
-  - [`src/source/net_rtsp_source.cpp`](src/source/net_rtsp_source.cpp): `NetRtspSource` runs on the prober and on its own `noexcept` worker, so it catches `const std::bad_alloc&` around its three buffer growths (unit buffer reserve, parameter sets, prefixed unit) and `const std::system_error&` around the worker thread start (torn down, returned as a `Status`).
+  - [`src/source/net_rtsp_source.cpp`](src/source/net_rtsp_source.cpp): `NetRtspSource` runs on the prober and on its own `noexcept` worker, so it catches `const std::bad_alloc&` around its three buffer growths (unit buffer reserve, parameter sets, prefixed unit) and `const std::system_error&` and `const std::bad_alloc&` around the worker thread start (torn down, returned as a `Status`).
 
 ## Output Side vs. Recognition Invariant (review)
 
@@ -62,7 +62,7 @@ Every PR targeting `master` must pass the full board gate:
 
 This runs:
 1. Release CMake build (`light_ai`).
-2. Host unit tests (`light_ai_tests` — 74 suites, 10,888 checks) + ThreadSanitizer suites (`light_ai_tests_tsan` — 11 suites, 6,213 checks).
+2. Host unit tests (`light_ai_tests` — 74 suites, 10,890 checks) + ThreadSanitizer suites (`light_ai_tests_tsan` — 11 suites, 6,213 checks).
 3. Two-pass `clang-tidy` gate ([`scripts/tidy_run.sh`](scripts/tidy_run.sh)):
    - **self-test + lint:** the rules pass on [`tests/tidy_probe/`](tests/tidy_probe) and [`scripts/rules_lint.sh`](scripts/rules_lint.sh) on its fixture tree must give exactly the expected hits, and `--verify-config` must know every check option key of `scripts/tidy_rules.yaml`; then `rules_lint.sh` over the tree (253 files: `src/`, `include/`, `tests/` and the headers under `modules/`; the stand-alone `.cpp` of a module is outside the gate).
    - **main:** system `clang-tidy-11` against [`.clang-tidy`](.clang-tidy) (`tests/` uses [`tests/.clang-tidy`](tests/.clang-tidy)).

@@ -148,7 +148,8 @@ public:
         return Attach::Live;
     }
 
-    // Frame thread, after a Detached/Fatal poll: closes the source and hands back to prober.
+    // Frame thread, after a Detached/Fatal poll: lets go of the source and hands back to
+    // prober. It does not wait for a source's worker (MediaSource::detach_device).
     void detach() noexcept
     {
         warmup_left_ = 0;
@@ -156,7 +157,7 @@ public:
         exif_rot_.store( -1, std::memory_order_relaxed );
         if ( src_.predecoded() )
             geom_.aux_fd = -1;  // the device owns it and drops it on teardown
-        src_.teardown();
+        src_.detach_device();
         state_.store( State::Detached, std::memory_order_release );
     }
 

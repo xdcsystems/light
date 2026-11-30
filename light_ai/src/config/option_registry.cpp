@@ -208,7 +208,8 @@ namespace
         if ( !v )
             return false;
         const bool http = std::strncmp( v, "http://", 7 ) == 0;
-        if ( !http && std::strncmp( v, "rtsp://", 7 ) != 0 )
+        const bool rtsp = std::strncmp( v, "rtsp://", 7 ) == 0 && v[7] != '\0' && v[7] != '/';  // a host
+        if ( !http && !rtsp )
             return false;
         c.sources.push_back( { http ? SourceKind::NetMjpeg : SourceKind::NetRtsp, v } );
         return true;

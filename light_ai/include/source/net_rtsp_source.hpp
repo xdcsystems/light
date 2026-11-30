@@ -24,14 +24,16 @@
 // Threading:
 //   setup_device, start, teardown, aux_fd -> the attaching thread (Pipeline ctor
 //                       or SourceProber), channel state != Live; teardown() also
-//                       the frame thread (detach) and the dtor
+//                       the dtor. It joins the worker, so never the frame thread
 //   dequeue, requeue    -> frame thread (channel Live)
+//   retire              -> frame thread, a detach: no join, no blocking call into
+//                       the session
 //   the worker          -> from start() to the join in teardown(): it owns the
 //                       demuxer, the decoder and the clock
 // Shared by the worker and the frame thread, under mx_ (PI mutex): latest_,
 // latest_cap_us_, superseded_, lost_ and the state of event_fd_. event_fd_ is
-// readable while latest_ holds a picture or lost_ is set; it is drained only
-// under mx_ with neither. in_flight_ belongs to the frame thread. The geometry
+// readable while latest_ holds a picture or lost_ is set; with a worker it is
+// drained only under mx_ with neither. in_flight_ belongs to the frame thread. The geometry
 // is fixed before the worker starts. The wake fd (StopFlag::wake_fd, level
 // triggered) is only polled, never written.
 //
@@ -112,9 +114,16 @@ public:
     Status setup_device( const std::string& url );
     // Starts the worker; after a successful setup_device(). Not ok: torn down.
     Status start() noexcept;
-    // Joins the worker, releases every picture, then the decoder, the aux
-    // buffer, the session and the event fd. Safe to repeat.
+    // Joins the worker, releases every picture, then the decoder, the session,
+    // the aux buffer and the event fd. Safe to repeat.
     void teardown() noexcept;
+    // Releases the held picture and asks the worker to end. The rest waits for
+    // teardown(): from the next setup_device() or the destructor.
+    void retire() noexcept
+    {
+        gate_.worker_stop.store( true, std::memory_order_release );
+        in_flight_.release();
+    }
 
     // ok: the newest decoded picture is held until requeue(); index 0, size 1.
     // EAGAIN (Timeout): none within timeout_ms. EIO (Lost): the session ended,
@@ -145,7 +154,7 @@ private:
     Status setup_stream();
     Status setup_bsf( int index );
     Status prime();
-    bool has_picture() noexcept;
+    bool has_picture() const noexcept;
     // Frames, decoder, bitstream filter, demuxer: everything of one attempt. No worker may run.
     void close_session() noexcept;
 
