@@ -1,6 +1,16 @@
 // SourceChannel: one source from attach to decoded frame -- the device
 // (MediaSource), its MJPEG decoder, its geometry and its warm-up counter.
 //
+// Two kinds of device, told apart by Src::predecoded():
+//   packets (MJPEG) -- decode() runs the channel's decoder over the packet and
+//                      requeues the packet buffer before it returns;
+//   pre-decoded     -- the device hands out decoded dma-buf frames: the decoder
+//                      stays untouched (never initialized), the aux buffer comes
+//                      from the device, and a published buffer stays dequeued
+//                      until release_frame() (after the last read of its fd).
+//                      The geometry is taken at attach: such a device reports a new
+//                      picture size as Lost, so that the channel attaches again.
+//
 // State:
 //   NeverAttached -- configured, never Live; the decoder is not initialized yet;
 //   Detached      -- was Live, the frame thread saw it fail; the decoder stays;
@@ -136,6 +146,8 @@ public:
         warmup_left_ = 0;
         dec_err_streak_ = 0;
         exif_rot_.store( -1, std::memory_order_relaxed );
+        if ( src_.predecoded() )
+            geom_.aux_fd = -1;  // the device owns it and drops it on teardown
         src_.teardown();
         state_.store( State::Detached, std::memory_order_release );
     }
@@ -173,8 +185,13 @@ public:
     //   decode error -- does not consume the warm-up;
     //   warm-up      -- the first valid decodes after a hot attach (mid-stream start)
     //                   or V4L2 cold start (AE settling after STREAMON): decoded, then discarded.
+    // Pre-decoded source: no decoder and no EXIF probe; the returned fd is the
+    // device's buffer, and it is requeued by release_frame( f ). On -1 (an empty
+    // frame, no dma-buf, warm-up) the buffer is requeued here.
     int decode( const EncodedFrame& f, Status* err = nullptr ) noexcept
     {
+        if ( src_.predecoded() )
+            return take_predecoded( f );
         int fd = -1;
         Status st;
         if ( f.size > 0 )
@@ -201,14 +218,18 @@ public:
         if ( fd < 0 )
             return -1;
         dec_err_streak_ = 0;
-        if ( warmup_left_ > 0 )
-        {
-            --warmup_left_;
-            if ( warmup_left_ == 0 )
-                log_.info() << "source s" << idx_ << ": warm-up done, publishing resumed\n";
+        if ( consume_warmup() )
             return -1;
-        }
         return fd;
+    }
+
+    // Frame thread, once for a frame whose decode() returned an fd, after the
+    // last read of it: hands the buffer of a pre-decoded source back. A no-op
+    // for a packet source (decode() has requeued it).
+    void release_frame( const EncodedFrame& f ) noexcept
+    {
+        if ( src_.predecoded() && f.buf >= 0 )
+            src_.requeue( f.buf );
     }
 
     State state() const { return state_.load( std::memory_order_acquire ); }
@@ -222,9 +243,16 @@ public:
     int exif_rot() const noexcept { return exif_rot_.load( std::memory_order_relaxed ); }
     bool rot_auto() const noexcept { return rot_auto_; }
     int rot_deg() const noexcept { return rot_deg_; }
+    bool predecoded() const noexcept { return src_.predecoded(); }
+    // The decoder's output format: packet sources only (pre-decoded: src_pixel_fmt()).
     auto out_fmt() const { return dec_.out_fmt(); }
-    int hor_stride() const noexcept { return dec_.hor_stride(); }
-    int ver_stride() const noexcept { return dec_.ver_stride(); }
+    rga_limits::YuvPixelFmt src_pixel_fmt() const noexcept { return src_.pixel_fmt(); }
+    rga_limits::YuvColorMode color_mode() const noexcept
+    {
+        return src_.predecoded() ? src_.color_mode() : rga_limits::YuvColorMode::Bt601Full;
+    }
+    int hor_stride() const noexcept { return src_.predecoded() ? src_.hor_stride() : dec_.hor_stride(); }
+    int ver_stride() const noexcept { return src_.predecoded() ? src_.ver_stride() : dec_.ver_stride(); }
     // Attaching thread only.
     const std::string& node() const { return node_; }
 
@@ -264,6 +292,35 @@ private:
             exif_rot_.store( sof.exif_rot_deg >= 0 ? sof.exif_rot_deg : -2, std::memory_order_relaxed );
     }
 
+    // decode() of a pre-decoded source.
+    int take_predecoded( const EncodedFrame& f ) noexcept
+    {
+        const int fd = f.size > 0 ? src_.dma_buf_fd( f.buf ) : -1;
+        if ( fd < 0 )
+        {
+            log_.warn() << "source s" << idx_ << ": frame without a dma-buf skipped\n";
+            src_.requeue( f.buf );
+            return -1;
+        }
+        if ( consume_warmup() )
+        {
+            src_.requeue( f.buf );
+            return -1;
+        }
+        return fd;
+    }
+
+    // True: this good frame is one of the warm-up frames and is not published.
+    bool consume_warmup() noexcept
+    {
+        if ( warmup_left_ <= 0 )
+            return false;
+        --warmup_left_;
+        if ( warmup_left_ == 0 )
+            log_.info() << "source s" << idx_ << ": warm-up done, publishing resumed\n";
+        return true;
+    }
+
     bool quarter_turn() const noexcept
     {
         return rot_deg_ == 90 || rot_deg_ == 270;
@@ -276,44 +333,16 @@ private:
         return ( rot_auto_ || quarter_turn() ) && rga_limits::needs_two_pass( w, h, model_w_, model_h_, true );
     }
 
-    // Decoder (first attach, or a re-attach at another size), aux buffer, letterbox.
-    // A geometry change re-initializes the decoder like the NoMemory path:
-    // attach runs only while the channel is not Live, so the frame thread holds
-    // no decoded buffer of the old decoder (frame_dispatch uses the decoded fd
-    // synchronously), and MppDecoder::init tears the old decoder down first.
+    // Decoder (packet sources), aux buffer, letterbox.
     Attach prepare_decode( int w, int h, bool hot, Status& why )
     {
-        if ( dec_ready_ && ( w != dec_w_ || h != dec_h_ ) )
+        if ( !src_.predecoded() )
         {
-            log_.info() << "source s" << idx_ << ": geometry changed " << dec_w_ << 'x' << dec_h_ << " -> " << w << 'x' << h
-                        << ", re-initializing the decoder\n";
-            geom_.aux_fd = -1;  // sized for the old geometry; the decoder owns it and drops it on init
-            dec_ready_ = false;
+            if ( const Attach a = prepare_decoder( w, h, hot, why ); a != Attach::Live )
+                return a;
         }
-        if ( !dec_ready_ )
-        {
-            if ( const Status st = dec_.init( w, h ); !st.ok() )
-            {
-                if ( hot )
-                    log_.warn() << "probe s" << idx_ << ": mpp decoder init failed - staying absent\n";
-                why = st;
-                return Attach::DecoderFailed;
-            }
-            dec_ready_ = true;
-            dec_w_ = w;
-            dec_h_ = h;
-        }
-        if ( needs_aux( w, h ) && geom_.aux_fd < 0 )
-        {
-            geom_.aux_fd = dec_.aux_fd( rga_limits::aux_bytes( w, h ) );
-            if ( geom_.aux_fd < 0 )
-            {
-                if ( hot )
-                    log_.warn() << "probe s" << idx_ << ": aux buffer alloc failed - staying absent\n";
-                why = make_status( Errc::NoMemory, "aux buffer alloc failed" );
-                return Attach::AuxFailed;
-            }
-        }
+        if ( const Attach a = prepare_aux( w, h, hot, why ); a != Attach::Live )
+            return a;
         geom_.raw_w = w;
         geom_.raw_h = h;
         geom_.rot_deg = rot_deg_;
@@ -322,6 +351,55 @@ private:
         geom_.h = swap ? w : h;
         geom_.lb = band_geom( geom_.w, geom_.h, model_w_, model_h_ );
         return Attach::Live;
+    }
+
+    // The decoder: first attach, or a re-attach at another size.
+    // A geometry change re-initializes the decoder like the NoMemory path:
+    // attach runs only while the channel is not Live, so the frame thread holds
+    // no decoded buffer of the old decoder (frame_dispatch uses the decoded fd
+    // synchronously), and MppDecoder::init tears the old decoder down first.
+    Attach prepare_decoder( int w, int h, bool hot, Status& why )
+    {
+        if ( dec_ready_ && ( w != dec_w_ || h != dec_h_ ) )
+        {
+            log_.info() << "source s" << idx_ << ": geometry changed " << dec_w_ << 'x' << dec_h_ << " -> " << w << 'x' << h
+                        << ", re-initializing the decoder\n";
+            geom_.aux_fd = -1;  // sized for the old geometry; the decoder owns it and drops it on init
+            dec_ready_ = false;
+        }
+        if ( dec_ready_ )
+            return Attach::Live;
+        if ( const Status st = dec_.init( w, h ); !st.ok() )
+        {
+            if ( hot )
+                log_.warn() << "probe s" << idx_ << ": mpp decoder init failed - staying absent\n";
+            why = st;
+            return Attach::DecoderFailed;
+        }
+        dec_ready_ = true;
+        dec_w_ = w;
+        dec_h_ = h;
+        return Attach::Live;
+    }
+
+    // The two-pass aux buffer: from the decoder, kept across attaches while the
+    // decoder stays; from a pre-decoded device, asked again on every attach (it
+    // dies with the device's teardown, and the geometry may differ).
+    Attach prepare_aux( int w, int h, bool hot, Status& why )
+    {
+        const bool pre = src_.predecoded();
+        if ( pre )
+            geom_.aux_fd = -1;
+        if ( !needs_aux( w, h ) || geom_.aux_fd >= 0 )
+            return Attach::Live;
+        const size_t bytes = rga_limits::aux_bytes( w, h );
+        geom_.aux_fd = pre ? src_.aux_fd( bytes ) : dec_.aux_fd( bytes );
+        if ( geom_.aux_fd >= 0 )
+            return Attach::Live;
+        if ( hot )
+            log_.warn() << "probe s" << idx_ << ": aux buffer alloc failed - staying absent\n";
+        why = make_status( Errc::NoMemory, "aux buffer alloc failed" );
+        return Attach::AuxFailed;
     }
 
 private:

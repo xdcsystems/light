@@ -9,9 +9,11 @@
 #include "core/non_copyable.hpp"
 #include "source/net_mjpeg_source.hpp"
 
-// Dispatch: the 9 uniform per-kind methods use std::visit with a generic lambda:
+// Dispatch: the 16 uniform per-kind methods use std::visit with a generic lambda:
 //   6 on the frame path: dequeue, requeue, buffer, poll_fd, last_cap_us, skip_parts_cnt;
-//   3 on attach / detach only: width, height, teardown.
+//   3 on attach / detach only: width, height, teardown;
+//   7 of the pre-decoded dma-buf contract: predecoded, dma_buf_fd, hor_stride, ver_stride,
+//     pixel_fmt, color_mode (frame path; predecoded also on attach / detach), aux_fd (attach).
 // Alternatives are derived, not named, so a new source kind edits the
 // variant list only. visit throws bad_variant_access on a valueless
 // variant (reachable only after a failed use_net() emplace, startup
@@ -171,6 +173,57 @@ public:
             std::visit( []( auto& s ) { s.teardown(); }, src_ );
         }
         catch ( const std::bad_variant_access& ) {}  // only after a failed use_net() emplace
+    }
+    // The pre-decoded dma-buf contract (source/source_channel.hpp).
+    bool predecoded() const noexcept
+    {
+        return visit_or( false, []( const auto& s ) noexcept { return s.predecoded(); } );
+    }
+    int dma_buf_fd( int idx ) const noexcept
+    {
+        return visit_or( -1, [idx]( const auto& s ) noexcept { return s.dma_buf_fd( idx ); } );
+    }
+    int hor_stride() const noexcept
+    {
+        return visit_or( 0, []( const auto& s ) noexcept { return s.hor_stride(); } );
+    }
+    int ver_stride() const noexcept
+    {
+        return visit_or( 0, []( const auto& s ) noexcept { return s.ver_stride(); } );
+    }
+    rga_limits::YuvPixelFmt pixel_fmt() const noexcept
+    {
+        return visit_or( rga_limits::YuvPixelFmt::Nv12, []( const auto& s ) noexcept { return s.pixel_fmt(); } );
+    }
+    rga_limits::YuvColorMode color_mode() const noexcept
+    {
+        return visit_or( rga_limits::YuvColorMode::Bt601Full, []( const auto& s ) noexcept { return s.color_mode(); } );
+    }
+    int aux_fd( size_t bytes )
+    {
+        try
+        {
+            return std::visit( [bytes]( auto& s ) { return s.aux_fd( bytes ); }, src_ );
+        }
+        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace
+        {
+            return -1;
+        }
+    }
+
+private:
+    // fn of the active kind; none after a failed use_net() emplace (startup only).
+    template <class R, class Fn>
+    R visit_or( R none, Fn&& fn ) const noexcept
+    {
+        try
+        {
+            return std::visit( fn, src_ );
+        }
+        catch ( const std::bad_variant_access& )
+        {
+            return none;
+        }
     }
 
 private:

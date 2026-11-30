@@ -14,6 +14,22 @@
 //    be 16 aligned"); YUV420SP/422SP rects need even sizes.
 namespace rga_limits
 {
+    // The layout of a YUV semi-planar RGA source frame.
+    enum class YuvPixelFmt : uint8_t
+    {
+        Nv12,  // 4:2:0
+        Nv16   // 4:2:2
+    };
+
+    // The matrix and range of a YUV source for its conversion to RGB: the YUV -> RGB modes of the vendor librga
+    // 1.10.6 (im2d_type.h). It has no BT.709 full-range mode.
+    enum class YuvColorMode : uint8_t
+    {
+        Bt601Full,     // JFIF: every MJPEG source
+        Bt601Limited,
+        Bt709Limited
+    };
+
     constexpr int kMinPx = 68;
     constexpr int kMaxRatio = 8;
     constexpr int kStrideAlign = 16;

@@ -3248,3 +3248,98 @@ in any log; `minflt=0 majflt=0` in every `[perf] rt` window.
 - The Windows viewer: how its renderer shows the new VUI; the phone RTSP source with a limited range input (no such
   source exists in the code).
 - `isolate_rt.sh`, `run.sh`, `light_ai.service`.
+
+## Hardware H.264 decoder and pre-decoded dma-buf sources, Tier 3 (branch `feat/mpp-h264-decoder-and-dmabuf-source`, 2026-11-30)
+
+Groundwork for a source that delivers H.264. No source uses it yet: there is no network H.264 source and no new
+CLI value. Both current source kinds stay packet (MJPEG) sources.
+
+### What changed
+
+- **`MppH264Decoder`** (`media/mpp_h264_decoder.hpp`): its own class beside the MJPEG `MppDecoder`, over
+  `decode_put_packet` / `decode_get_frame`, split mode and immediate output on, `50 ms` output timeout, a DRM DPB
+  group of at most `16` buffers made on `info_change`. A picture is a movable `DecodedFrame` that holds its buffer
+  until release; every one must be released before `init()`, `teardown()` or the destructor. Linear NV12 only.
+- **Pre-decoded source contract:** `MediaSource` and `BasicSourceChannel` gained `predecoded()`, the frame's
+  `dma-buf` fd, strides, pixel format, colour mode and the aux buffer. Such a buffer stays dequeued until
+  `release_frame()`; `Pipeline::step` calls it through a scope guard around every read of the fd. The channel never
+  initializes its own decoder for such a source.
+- **RGA:** `ResizeSrc` carries `rga_limits::YuvColorMode`. The default `Bt601Full` maps to the mode used before.
+  There is no full-range BT.709 value: the installed `im2d_type.h` defines no such conversion mode.
+
+### SDK facts checked before coding (installed headers and the MPP source)
+
+- A packet without an `MppBuffer` takes the copy path of `mpp_put_packet`, which returns `MPP_ERR_BUFFER_FULL` on a
+  full queue. A packet that carries a buffer ends in a blocking `mpp_poll`. The decoder uses the copy path.
+- After an `eos` packet the next put may block in `mpp_poll`, so `put_packet()` refuses it until `reset()`.
+- `MPP_SET_OUTPUT_TIMEOUT`: `rk_mpi_cmd.h` documents `RK_S64`, while `mpp.c` reads the parameter as the 32-bit enum
+  `MppPollType`. The code passes an `RK_S64` object, which holds the value under both readings on little-endian.
+
+### Offline smoke of `MppH264Decoder` (temporary stand, not committed)
+
+Each picture was compared with a software decode by libavcodec (per-frame MD5).
+
+| Clip | Pictures (after `reset()`) | Bit-exact | Put to picture p50 / p95 / max, ms |
+|---|---|---|---|
+| Phone RTSP dump, `720x1280`, High L3.2, `refs=1`, no B | `120` (`15`) | all | `1.54 / 1.65 / 3.00` (`1.56 / 1.67 / 1.88`) |
+| Synthetic `1280x720` | `90` (`30`) | all | `1.27 / 1.40 / 2.61` |
+| Synthetic `1920x1080` | `30` | all | `2.12 / 2.82 / 3.89` |
+| Synthetic, `720p` to `1080p` in one stream | `120`, `2` info changes | all | - |
+
+- No decode error and no dropped frame. The end-of-stream was reported. A put after `eos` returned `Invalid`.
+- A mid-stream `reset()` followed by a feed from a later IDR gave bit-exact pictures.
+- Feeding without draining filled the input queue (`Timeout` returns; `110` on the phone clip, `19` at `1080p`);
+  with retries the phone clip still came out `120/120` bit-exact.
+- A held picture stayed unchanged while the rest of the stream was decoded, and across the resolution change.
+- **fd leak check:** after a warm-up `init()` + `teardown()`, `/proc/self/fd` read `13` before and after a full
+  decode + `reset()` + teardown cycle: **delta `0`**, also after ten more cycles, with no `dma-buf` fd left
+  (all four clips).
+
+### RAM / CMA budget (`3.8 GB` board)
+
+- **Decoder DPB, bytes not visible in `VmRSS`** (`16 * buf_size`, an upper bound; buffers are allocated as needed):
+  `28.1 MiB` at `720p` (`buf_size 1843200`), `63.8 MiB` at `1080p` (`buf_size 4177920`). Input staging: `4 MiB`.
+  `3` to `8` distinct picture fds were seen.
+- **Stand alone:** `VmRSS` grew from `6.3 MB` to `20.2 MB` at `1080p`; `MemAvailable` fell by `43 MB` at most.
+- **Live pipeline without the new decoder** (USB + network MJPEG, `--pool 3`, H.264 preview with a loopback viewer,
+  so `JPEGDEC`, RGA, three NPU contexts, Mali and `RKVENC` were active; two runs of `40 s`): peak `VmRSS`
+  `319 MiB`; `MemAvailable` fell by `339..346 MiB` from about `3.2 GiB`. No error or fail line.
+- **CMA:** `CmaTotal 524288 kB`. `CmaAllocated` went from `3292` to at most `3772 kB` (the second run). `CmaFree`
+  reached `0` in both encoder runs and `45420 kB` in a run without the encoder. With `CmaAllocated` that low, the
+  region was mostly taken by movable pages; the kernel log has no allocation failure.
+- **Projection, a sum and not a measurement:** that pipeline plus one `1080p` H.264 DPB and its staging buffer is
+  about `415 MiB`. `RKVDEC` was never active inside the pipeline.
+
+### For the H.264 source
+
+- With split mode on, picture N comes out after access unit N + 1 or `eos` (one frame interval of delay when fed one
+  unit at a time), and the picture drained by an empty `eos` packet repeats the previous `pts`. A temporary copy
+  with split mode off, fed whole access units, gave `120/120` bit-exact pictures with no such delay and correct
+  `pts`. The committed code keeps split mode on; the choice belongs to the source.
+- The phone's VUI came out as limited range with `color_space` `RGB` (`matrix_coefficients 0`; `ffprobe`: `gbr`). The
+  source must not map `color_space` to an RGA mode without a fallback for such a value.
+- Contract: `requeue()` of a frame must stay safe after the device was torn down. A frame without a `dma-buf` is
+  skipped with a warning and does not feed the channel's decode-error streak, so the source detects its own failures.
+  That warning is not throttled: the source must not keep delivering such frames.
+- The channel takes the geometry at attach, so the source reports a new picture size as `Lost` and is attached again.
+- `reset()` blocks with no time limit (MPP waits for the task already in the hardware): not for the frame thread.
+  One `get_frame()` can take `8 * 50 ms` when frames are skipped.
+- The DPB limit of `16` was exercised with a `refs=1` phone stream and synthetic clips only; a stream with close to
+  `16` reference frames may run out of buffers.
+
+### Gate and Layer A
+
+- Full gate green: unit `73` suites / `10,831` checks, TSan `11` suites / `6,213` checks, both tidy passes `0`
+  findings, `rules_lint.sh` `253` files, Layer B `reference_chain` passed.
+- **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are `cmp`-identical to `reference/ref_evening.csv`
+  (`6bbc3d74bccfadb2`).
+
+### Not run
+
+- A live pre-decoded source: none exists, so the new `SourceChannel` branch ran only in host tests (fakes). The
+  `Pipeline` release guard has no test with such a source (`Pipeline` is not built on the host); it ran as a no-op in
+  the live runs of the packet sources. The packet path ran in Layer A and the live runs.
+- The `Bt601Limited` and `Bt709Limited` RGA modes on hardware, and colour accuracy of NV12 H.264 pictures through RGA.
+- The `errinfo` / `discard` drop path, the unsupported-format path, and a simulated packet loss.
+- A full DPB (`16` buffers held), a long soak, and the RAM budget with `RKVDEC` inside the live pipeline.
+- A phone setup file under `/etc/light_ai/` does not exist on this board; the dump used the known phone camera.

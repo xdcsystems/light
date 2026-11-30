@@ -203,6 +203,119 @@ namespace
             CHECK( t, r.dec.last_aux_bytes == rga_limits::aux_bytes( 800, 600 ) );
         }
     }
+
+    // A pre-decoded dma-buf source: the channel's decoder is never initialized,
+    // and the aux buffer comes from the device.
+    void predecoded_attach_and_aux( TestRun& t )
+    {
+        {
+            Rig r( SourceKind::NetMjpeg );
+            r.dev.predecoded = true;
+            r.dec.init_rc = -1;  // an init() call would fail the attach
+            CHECK( t, r.attach( false ) == Attach::Live && r.ch.predecoded() );
+            CHECK( t, r.dec.inits == 0 && r.dec.aux_calls == 0 && r.dev.aux_calls == 0 && r.ch.geom().aux_fd == -1 );
+            CHECK( t, r.ch.geom().raw_w == 1280 && r.ch.geom().raw_h == 960 );
+        }
+        Rig r( SourceKind::NetMjpeg, 64 );
+        r.dev.predecoded = true;
+        CHECK( t, r.attach( false ) == Attach::Live && r.ch.geom().aux_fd == 33 );
+        CHECK( t, r.dev.aux_calls == 1 && r.dec.aux_calls == 0 && r.dec.inits == 0 );
+        CHECK( t, r.dev.last_aux_bytes == rga_limits::aux_bytes( 1280, 960 ) );
+        // detach() drops the fd; a re-attach at the same size asks the device again.
+        r.ch.detach();
+        CHECK( t, r.ch.geom().aux_fd == -1 && r.dev.teardowns == 1 );
+        r.dev.aux_rc = 34;
+        CHECK( t, r.attach( true ) == Attach::Live && r.ch.geom().aux_fd == 34 && r.dev.aux_calls == 2 );
+        // Another geometry: sized anew.
+        r.ch.detach();
+        r.dev.w = 1920;
+        r.dev.h = 1080;
+        CHECK( t, r.attach( true ) == Attach::Live && r.dev.aux_calls == 3 );
+        CHECK( t, r.dev.last_aux_bytes == rga_limits::aux_bytes( 1920, 1080 ) );
+        // A failed aux alloc stays absent; the retry asks again.
+        r.ch.detach();
+        r.dev.aux_rc = -1;
+        CHECK( t, r.attach( true ) == Attach::AuxFailed && r.ch.state() == State::Detached && r.ch.geom().aux_fd == -1 );
+        CHECK( t, r.err.str().find( "probe s1: aux buffer alloc failed - staying absent\n" ) != std::string::npos );
+        // A size within one RGA pass needs none.
+        r.dev.w = 320;
+        r.dev.h = 240;
+        CHECK( t, r.attach( true ) == Attach::Live && r.ch.geom().aux_fd == -1 && r.dev.aux_calls == 4 );
+        CHECK( t, r.dec.inits == 0 && r.dec.aux_calls == 0 );
+    }
+
+    // A published pre-decoded frame stays dequeued until release_frame(); every
+    // unpublished one goes back inside decode().
+    void predecoded_frame_ownership( TestRun& t )
+    {
+        Rig r( SourceKind::NetMjpeg );
+        r.dev.predecoded = true;
+        r.dev.dq_buf = 2;
+        CHECK( t, r.attach( true ) == Attach::Live );  // hot: 3 warm-up frames
+        EncodedFrame f {};
+        // No dma-buf and an empty frame: requeued at once, the warm-up is not consumed.
+        r.dev.dma_fd = -1;
+        CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame && r.ch.decode( f ) == -1 && r.dev.requeues == 1 );
+        r.dev.dma_fd = 21;
+        r.dev.dq_size = 0;
+        CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame && r.ch.decode( f ) == -1 && r.dev.requeues == 2 );
+        r.dev.dq_size = 100;
+        // Warm-up: requeued at once.
+        CHECK( t, r.frame() == -1 && r.dev.requeues == 3 );
+        CHECK( t, r.frame() == -1 && r.dev.requeues == 4 );
+        CHECK( t, r.frame() == -1 && r.dev.requeues == 5 && r.dev.last_requeued == 2 );
+        CHECK( t, r.out.str().find( "source s1: warm-up done, publishing resumed\n" ) != std::string::npos );
+        // Published: the fd of the device's buffer, requeued by release_frame() only.
+        Status err;
+        CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame );
+        CHECK( t, r.ch.decode( f, &err ) == 23 && err.ok() && r.dev.requeues == 5 );
+        r.dev.last_requeued = -1;
+        r.ch.release_frame( f );
+        CHECK( t, r.dev.requeues == 6 && r.dev.last_requeued == 2 );
+        // No buffer: nothing to release.
+        const EncodedFrame none {};
+        r.ch.release_frame( none );
+        CHECK( t, r.dev.requeues == 6 );
+        // No decoder and no EXIF probe: the packet bytes are never read.
+        CHECK( t, r.dec.decodes == 0 && r.dec.inits == 0 && r.dev.buffer_reads == 0 && r.ch.exif_rot() == -1 );
+    }
+
+    // A packet (MJPEG) source: decode() requeues and release_frame() does
+    // nothing; strides, layout and colour come from the side that made the frame.
+    void predecoded_forwarding( TestRun& t )
+    {
+        using rga_limits::YuvColorMode;
+        using rga_limits::YuvPixelFmt;
+        {
+            Rig r( SourceKind::NetMjpeg );
+            r.dev.hor_stride = 1344;
+            r.dev.ver_stride = 976;
+            r.dev.color_mode = YuvColorMode::Bt709Limited;
+            r.dec.hor_stride = 1280;
+            r.dec.ver_stride = 960;
+            CHECK( t, r.attach( false ) == Attach::Live && !r.ch.predecoded() );
+            CHECK( t, r.ch.hor_stride() == 1280 && r.ch.ver_stride() == 960 );
+            CHECK( t, r.ch.color_mode() == YuvColorMode::Bt601Full );
+            EncodedFrame f {};
+            CHECK( t, r.ch.poll( 0, f ) == FrameStatus::Frame && r.ch.decode( f ) == 7 && r.dev.requeues == 1 );
+            r.ch.release_frame( f );
+            CHECK( t, r.dev.requeues == 1 && r.dec.decodes == 1 );
+        }
+        Rig r( SourceKind::NetMjpeg );
+        r.dev.predecoded = true;
+        r.dev.hor_stride = 1344;
+        r.dev.ver_stride = 976;
+        r.dev.pixel_fmt = YuvPixelFmt::Nv16;
+        r.dev.color_mode = YuvColorMode::Bt709Limited;
+        r.dec.hor_stride = 1280;
+        r.dec.ver_stride = 960;
+        CHECK( t, r.attach( false ) == Attach::Live );
+        CHECK( t, r.ch.hor_stride() == 1344 && r.ch.ver_stride() == 976 );
+        CHECK( t, r.ch.src_pixel_fmt() == YuvPixelFmt::Nv16 && r.ch.color_mode() == YuvColorMode::Bt709Limited );
+        r.dev.pixel_fmt = YuvPixelFmt::Nv12;
+        r.dev.color_mode = YuvColorMode::Bt601Limited;
+        CHECK( t, r.ch.src_pixel_fmt() == YuvPixelFmt::Nv12 && r.ch.color_mode() == YuvColorMode::Bt601Limited );
+    }
 }  // namespace
 
 void test_source_channel( TestRun& t )
@@ -351,4 +464,7 @@ void test_source_channel( TestRun& t )
     aux_stride_sizing( t );
     band_is_oriented_band_geom( t );
     reattach_new_geometry( t );
+    predecoded_attach_and_aux( t );
+    predecoded_frame_ownership( t );
+    predecoded_forwarding( t );
 }

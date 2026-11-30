@@ -7,6 +7,7 @@
 
 #include "core/multipart_reader.hpp"
 #include "core/non_copyable.hpp"
+#include "core/rga_limits.hpp"  // YuvPixelFmt, YuvColorMode
 #include "core/status.hpp"
 #include "platform/buffered_socket.hpp"
 #include "source/mjpeg_slot_pool.hpp"
@@ -109,6 +110,14 @@ public:
     int height() const { return height_; }
     uint64_t skip_parts_cnt() const noexcept { return skip_parts_cnt_; }
     int64_t last_cap_us() const noexcept { return last_cap_us_; }
+    // The pre-decoded dma-buf contract (source/source_channel.hpp): not this kind, its buffers are MJPEG packets.
+    bool predecoded() const noexcept { return false; }
+    int dma_buf_fd( int ) const noexcept { return -1; }
+    int hor_stride() const noexcept { return 0; }
+    int ver_stride() const noexcept { return 0; }
+    rga_limits::YuvPixelFmt pixel_fmt() const noexcept { return rga_limits::YuvPixelFmt::Nv12; }
+    rga_limits::YuvColorMode color_mode() const noexcept { return rga_limits::YuvColorMode::Bt601Full; }
+    int aux_fd( size_t ) { return -1; }
 
 private:
     Status send_get( const std::string& host, int port, const std::string& path ) const;
