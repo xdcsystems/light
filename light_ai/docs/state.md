@@ -3700,6 +3700,8 @@ cover the whole slot. `aoi` / `skew` averages are admit-weighted.
   `tcp` 1) with no loss, warning or reset logged in it. `udp` had `6` of `20`: `5` windows with a logged loss
   (`204.1`, `230.8`, `221.0`, `527.1`, `239.6 ms`) and `1` without one (`216.2 ms`, right after the `239.6 ms`
   window). Without those five loss windows `udp` spanned `88.2..216.2 ms`, `tcp` `109.2..205.1 ms`.
+- `udp` 1 had a fourth missed packet, with a decoder reset, after its last `[perf]` window: it is in the slot
+  counters and in no window.
 - Four of the five kept `udp` loss windows logged a missed packet without a decoder reset; whether the picture was
   damaged was not checked. `max delay reached` lines appeared only in the `udp` slots.
 - The first window of both `udp` slots, which the aggregation drops, had a decoder reset and `s1 dq_max` of
@@ -3710,9 +3712,12 @@ cover the whole slot. `aoi` / `skew` averages are admit-weighted.
   intervals of `50 ms` or more favour `udp` in pair 1 and `tcp` in pair 2.
 
 **Decision for the board's local config: it stays `auto`.** The criteria were fixed before the runs: in both pairs
-`tcp` had to show no missed packet, resync, drop or decoder reset, no worse `aoi` than `udp`, and `s1 dq_max` of at
-most `200 ms`. All but the last held; pair 1 missed it by `5.1 ms` in one window. In these four slots `tcp` lost no
-picture and had no loss freeze, so this is a threshold decision, not evidence that `udp` is better.
+`tcp` had to show no missed packet, resync, drop or decoder reset, no `aoi` degradation against `udp`, and
+`s1 dq_max` of at most `200 ms`. The loss, resync, drop and reset criteria held in both pairs. Pair 1 missed the
+`dq_max` limit by `5.1 ms` in one window. Its `aoi` average was also `0.7 ms` worse for `tcp` (equal maxima,
+`210.0 ms`); no tolerance had been set for `aoi`, so that criterion is not counted as met in pair 1 (pair 2: `2.0 ms`
+better). In these four slots `tcp` lost no picture and had no loss freeze, so this is a decision by the preset
+criteria, not evidence that `udp` is better.
 
 ### Not run
 
