@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -326,6 +327,66 @@ namespace
         CHECK( t, rejected( { "--box-log", "", "--box-log-ts" } ) );
     }
 
+    // True when every source and the config itself carry transport.
+    bool transport_is( const Config& c, RtspTransport transport )
+    {
+        const auto same = [transport]( const SourceEndpoint& ep ) { return ep.rtsp_transport == transport; };
+        return c.rtsp_transport == transport && std::all_of( c.sources.begin(), c.sources.end(), same );
+    }
+
+    // --rtsp-transport / rtsp_transport: one value copied into every source, in any order with them; CLI over INI.
+    void check_rtsp_transport( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli plain;
+        CHECK( t, parse( plain, {} ) == Status::Run && transport_is( plain.config(), RtspTransport::Auto ) );
+
+        struct Case
+        {
+            const char* text;
+            RtspTransport transport;
+        };
+        const std::initializer_list<Case> cases { { "auto", RtspTransport::Auto }, { "tcp", RtspTransport::Tcp },
+                                                  { "udp", RtspTransport::Udp } };
+        for ( const Case& k : cases )
+        {
+            Cli before;
+            CHECK( t, parse( before, { "--rtsp-transport", k.text, "--net-src", "rtsp://a/s", "--net-src", "rtsp://b/s" } )
+                          == Status::Run );
+            CHECK( t, before.config().sources.size() == 2 && transport_is( before.config(), k.transport ) );
+            Cli after;
+            CHECK( t, parse( after, { "--net-src", "rtsp://a/s", "--rtsp-transport", k.text } ) == Status::Run );
+            CHECK( t, transport_is( after.config(), k.transport ) );
+            const std::string line = std::string( "net_src = rtsp://a/s\nrtsp_transport = " ) + k.text + "\n";
+            const TempIni ini( line.c_str() );
+            Cli ini_cli;
+            CHECK( t, parse( ini_cli, { "--config", ini.path() } ) == Status::Run );
+            CHECK( t, ini_cli.config().sources.size() == 1 && transport_is( ini_cli.config(), k.transport ) );
+        }
+
+        // The default source gets the value too.
+        Cli fallback;
+        CHECK( t, parse( fallback, { "--rtsp-transport", "tcp" } ) == Status::Run );
+        CHECK( t, transport_is( fallback.config(), RtspTransport::Tcp ) );
+
+        const TempIni tcp_ini( "net_src = rtsp://a/s\nrtsp_transport = tcp\n" );
+        Cli over;
+        CHECK( t, parse( over, { "--rtsp-transport", "udp", "--config", tcp_ini.path() } ) == Status::Run );
+        CHECK( t, transport_is( over.config(), RtspTransport::Udp ) );
+        // CLI sources replace the file's list; the file's transport still applies to them.
+        Cli replaced;
+        CHECK( t, parse( replaced, { "--config", tcp_ini.path(), "--net-src", "rtsp://b/s" } ) == Status::Run );
+        CHECK( t, replaced.config().sources.size() == 1 && transport_is( replaced.config(), RtspTransport::Tcp ) );
+
+        CHECK( t, error_text( { "--rtsp-transport", "http" },
+                              "invalid value for --rtsp-transport: 'http' (expected auto|tcp|udp)\n" ) );
+        CHECK( t, rejected( { "--rtsp-transport", "TCP" } ) );
+        CHECK( t, rejected( { "--rtsp-transport", "" } ) );
+        CHECK( t, rejected( { "--rtsp-transport" } ) );
+        const TempIni bad_ini( "rtsp_transport = http\n" );
+        CHECK( t, rejected( { "--config", bad_ini.path() } ) );
+    }
+
     // rtsp:// selects the RTSP source; --src-rot binds to it like to any other source.
     void check_rtsp_source( TestRun& t )
     {
@@ -348,6 +409,7 @@ void test_config( TestRun& t )
     check_net_gop( t );
     check_box_log_ts( t );
     check_rtsp_source( t );
+    check_rtsp_transport( t );
     check_int_front_end( t );
     check_cal_dir_order( t );
     texts( t );
@@ -457,6 +519,7 @@ void test_config( TestRun& t )
         CHECK( t, text.find( "  --cpu-draw - " ) != std::string::npos );
         CHECK( t, text.find( "  --label-lang <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --log-level <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --rtsp-transport <value> - " ) != std::string::npos );
     }
     {
         Cli en;

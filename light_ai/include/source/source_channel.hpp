@@ -100,7 +100,7 @@ public:
                 src_.use_net();
                 break;
             case SourceKind::NetRtsp:
-                src_.use_rtsp();
+                src_.use_rtsp( ep.rtsp_transport );
                 break;
         }
     }

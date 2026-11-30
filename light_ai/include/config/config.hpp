@@ -28,12 +28,21 @@ enum class SourceKind : uint8_t
     NetRtsp
 };
 
+// RTP transport of an rtsp:// source (--rtsp-transport). Auto: UDP first, TCP when that attempt fails.
+enum class RtspTransport : uint8_t
+{
+    Auto,
+    Tcp,
+    Udp
+};
+
 struct SourceEndpoint
 {
     SourceKind kind = SourceKind::V4L2;
     std::string uri;       // V4L2 node (/dev/videoN) or http://host:port/path
     int rot_deg = 0;       // hardware RGA rotation: 0, 90, 180, or 270 degrees
     bool rot_auto = true;  // true = auto-detect orientation unless --src-rot explicitly overrides
+    RtspTransport rtsp_transport = RtspTransport::Auto;  // NetRtsp only; CliOptions::parse copies Config::rtsp_transport
 };
 
 struct InferConfig
@@ -99,6 +108,8 @@ struct Config
     InferConfig infer;
     CalConfig cal;
     StreamConfig stream;
+    // --rtsp-transport, one value for every rtsp:// source (copied into each SourceEndpoint).
+    RtspTransport rtsp_transport = RtspTransport::Auto;
 
     // Diagnostic log verbosity threshold (--log-level); default Info.
     Log::Level log_level = Log::Level::Info;

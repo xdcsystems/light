@@ -186,6 +186,29 @@ namespace
         return true;
     }
 
+    bool apply_rtsp_transport( Config& c, const char* v )
+    {
+        if ( !v )
+            return false;
+        const std::string_view sv( v );
+        if ( sv == "auto" )
+        {
+            c.rtsp_transport = RtspTransport::Auto;
+            return true;
+        }
+        if ( sv == "tcp" )
+        {
+            c.rtsp_transport = RtspTransport::Tcp;
+            return true;
+        }
+        if ( sv == "udp" )
+        {
+            c.rtsp_transport = RtspTransport::Udp;
+            return true;
+        }
+        return false;
+    }
+
     bool parse_src_rot( const char* v, int& deg )
     {
         return set_int( v, 0, 270, deg ) && ( deg == 0 || deg == 90 || deg == 180 || deg == 270 );
@@ -281,6 +304,8 @@ OptionRegistry::OptionRegistry( const Log& log )
                               nullptr, &apply_reid_model } },
         { "--reid-thr",     { true, "Re-ID cosine similarity threshold 0.0..1.0 (default 0.62)", "0.0..1.0",
                               +[]( Config& c, const char* v ) { return set_float_01( v, c.infer.reid_thr ); } } },
+        { "--rtsp-transport", { true, "RTP transport of the rtsp:// sources: auto (udp, then tcp) | tcp | udp (default auto)",
+                              "auto|tcp|udp", &apply_rtsp_transport } },
         { "--src-rot",      { true, "override auto rotation for preceding source via RGA: 0|90|180|270 degrees",
                               "0|90|180|270", &apply_src_rot } },
     } }
