@@ -3154,3 +3154,97 @@ in parallel**:
 - Chroma transfer, the board's YCbCr matrix, per-stage attribution of the clip, its effect on inference, a CBR / VBR / QP
   ablation. `watch.bat` does not exist on this viewer and its launcher script was not changed.
 - C++ build, unit, TSan and clang-tidy gates and Layer A (docs only).
+
+## RGA colour range / matrix and H.264 VUI, Tier 3 (branch `fix/rga-color-range-and-vui`, 2026-11-30)
+
+**Change (5 `.cpp` files + `include/net/stream_color.hpp`).** `RgaResizer::resize()` converts the decoder's full-range
+BT.601 YCbCr into the RGB888 NPU tensor with `IM_YUV_TO_RGB_BT601_FULL` (before: the librga default, limited range).
+`FrameComposer::flush_canvas()` writes the canvas as limited-range BT.709 (`IM_RGB_TO_YUV_BT709_LIMIT`);
+`compose_idle()` converts the limited-range `IdlePlate` back with `IM_YUV_TO_RGB_BT709_LIMIT`. `H264Encoder`,
+`EncoderFramePool` and `MuxSession` state the same description from `stream_color` (`tv`, BT.709). The dark codes that
+the previous conversion clipped (the end-to-end audit above) now reach the model and the stream.
+
+**Primary sources.**
+[librga developer guide](https://github.com/airockchip/librga/blob/main/docs/Rockchip_Developer_Guide_RGA_EN.md)
+(`IM_COLOR_SPACE_MODE`; default BT.601 limited), [ITU-T H.264](https://www.itu.int/rec/T-REC-H.264) (Annex E, VUI),
+[`AVCodecContext`](https://ffmpeg.org/doxygen/trunk/structAVCodecContext.html). Setting `color_space_mode` on the `dst`
+buffer of `improcess()` is confirmed by the ramp below, not by librga sources (the library is a prebuilt binary).
+Anti-patterns avoided: a `_FULL` mode on the limited-range idle plate; an `h264_metadata` bitstream filter in the
+frame path; a baseline update without a two-sided A/B.
+
+### Ramps through the real pipeline (MJPEG -> `light_ai` -> H.264 / TS)
+
+- **Gray**, MAE of output `Y` against a linear full -> `16..235` mapping: `9.02` -> `0.40` (max `17.18` -> `0.89`).
+  Source levels `0/4/8/12/16`: `16/16/16/16/16` before, `16/19/22/26/29` after (five distinct codes).
+- **Colour ramps**, after, against full-range BT.601 in and limited-range BT.709 out: MAE `<= 0.69` in `Y`, `Cb` and
+  `Cr` on every band; the `Cb` and `Cr` ramps span `16..239` (before: `16..240` with flat ends).
+  Before the change the output fitted limited-range BT.601 in both directions (MAE `<= 0.87` on all four ramps).
+- **SPS VUI**, written natively by `h264_rkmpp` (no bitstream filter needed): before,
+  `video_signal_type_present_flag=0`; after, `video_signal_type_present_flag=1`, `video_full_range_flag=0`,
+  `colour_description_present_flag=1`, primaries / transfer / matrix `1/1/1` (BT.709). `ffprobe`: `tv`, `bt709`.
+- **`IdlePlate` unchanged:** plate `Y` mode `127`, text minimum `Y=15`, maximum `128`, `U` and `V` `128`, before and
+  after (`305` / `309` pixels with `Y <= 20`).
+
+### YOLOv5 A/B on `misc/ref_evening.mjpeg` (1063 frames, fixed 47037 us clock for the jitter tool)
+
+| Metric | Before | After |
+|---|---|---|
+| `person` detections (frames with a person) | `557` (`557`) | `567` (`566`), `+1.8 %` |
+| `person` confidence min / median / max | `0.251 / 0.883 / 0.941` | `0.257 / 0.879 / 0.944` |
+| Matched `person` pairs (IoU `> 0.1`) | - | `554`; IoU median `0.974`, p10 `0.932`; unmatched `3` old, `13` new |
+| Jitter median, displayed box / centre | `5.712 / 3.646 px` | `5.733 / 3.834 px` (box limit `6.0 px`) |
+| Standing `person`, displayed, mean / p90 (pairs) | `1.20 / 2.76 px` (`93`) | `1.07 / 2.56 px` (`85`) |
+| All `person` pairs, displayed, mean / p90 (pairs) | `8.39 / 18.51 px` (`582`) | `9.34 / 21.38 px` (`591`) |
+| Displayed to raw centre lag, median / `lag_p90` (samples) | `3.913 / 11.304 px` (`541`) | `4.013 / 12.434 px` (`551`) |
+| `cls 56` `sm` lines, mean / p90 (pairs) | `0.95 / 1.87 px` (`767`) | `1.10 / 2.38 px` (`767`) |
+| `cls 58` `sm` lines, mean / p90 (pairs) | `0.92 / 2.19 px` (`708`) | `1.13 / 3.15 px` (`525`) |
+
+All classes (`cls:count`), before: `0:557 39:641 41:1 56:835 58:812 60:3 65:5 72:1 75:44`; after:
+`0:567 24:1 39:680 41:1 56:843 58:885 60:2 65:6 75:49`.
+
+- **New detections on formerly empty frames:** `12` `person` detections on `12` of the `506` frames that had none,
+  confidence `0.259..0.598`, median `0.457` (`4` at `>= 0.5`). Visual check of all `12`: a real person, a dark
+  silhouette in shadow, each at most `5` frames from a frame with an old `person` detection. In the other direction
+  `3` frames lost a `person` detection (old confidence `0.251..0.273`).
+- **Class set:** the only `cls 72` (`refrigerator`) detection, frame `799`, confidence `0.356`, is gone; one `cls 24`
+  (`backpack`) detection appears on frame `950`, confidence `0.255`. Two separate borderline single detections.
+- **Gate verdict and waiver:** count, empty-frame review and IoU passed. The tracker criterion failed on `lag_p90`
+  (`+1.13 px`; `12.387 px` even without the `12` new detections, so they do not explain it), and the class-set
+  criterion failed literally on the single `cls 72` detection. The review decision on this report **accepted both** and
+  allowed the Layer A update; tracker re-tuning is left to a later stage.
+- **Layer A re-based** (allowed by that decision): `dcdd7d98869860f8` -> `6bbc3d74bccfadb2` (`311152` bytes);
+  `--pool 1` and `--pool 3` are `cmp`-identical to the new `reference/ref_evening.csv`.
+
+### Live smoke, two sources, one local viewer (`20 s` per run)
+
+`8` runs of the saved `master` binary and of this branch on the same configuration, order
+base, new, new, base, base, new, base, new. A loopback client read `7 s` of the stream in each. No error or fail line
+in any log; `minflt=0 majflt=0` in every `[perf] rt` window.
+
+- **Dark areas** (first pair, `90` decoded frames each, live scene): pixels with `Y <= 16` `17.80 %` -> `0.059 %`;
+  `Y == 16` as a share of pixels with `Y <= 40` `56.28 %` -> `0.12 %`.
+- **Live VUI:** the dumped stream reports `tv`, `bt709` / `bt709` / `bt709`; the `master` dump reports none.
+- **FPS is not shown to be preserved:**
+
+| Per run, in order within each build | `master` | this branch |
+|---|---|---|
+| Total FPS | `48.93 / 48.37 / 48.37 / 48.14` (mean `48.45`) | `47.18 / 47.26 / 46.31 / 47.70` (mean `47.11`, `-2.8 %`) |
+| FPS from frame `300` to the last `[timing]` line | `49.79 / 49.74 / 49.74 / 50.09` | `48.42 / 48.13 / 47.62 / 49.54` |
+| `deadline_miss`, sum of three windows | `12 / 6 / 8 / 7` | `20 / 20 / 19 / 12` |
+
+  The `rga` stage reads `0.9..1.0 ms` and `infer` `25.5..25.9 ms` in both builds. In the three slower branch runs both
+  sources delivered fewer frames in the last source window; the fourth delivered the full `100` / `150` with `skip=0`.
+  One source is a phone over the network. These runs do **not** isolate a cause: the gap is neither attributed to this
+  change nor ruled out as one.
+
+### Not run
+
+- Attribution of the live FPS gap: a replay or USB-only A/B, a longer run, a per-mode ablation of the three RGA modes.
+- Re-ID re-validation: `crop_resize()` is unchanged (RGB to RGB), but its input tensor has new pixel values;
+  `--reid-thr 0.62` was not re-checked (the live runs logged `crops=0`).
+- Tracker / `BoxFilter` re-tuning on the new detections; a re-cut of the Layer B fixture (`tests/data/`).
+- Day-light or multi-person clips: the A/B covers one evening clip with one person.
+- A live `NO SIGNAL` tile in this smoke (both sources stayed up; the idle plate was measured in the ramp stage).
+- The Windows viewer: how its renderer shows the new VUI; the phone RTSP source with a limited range input (no such
+  source exists in the code).
+- `isolate_rt.sh`, `run.sh`, `light_ai.service`.

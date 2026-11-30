@@ -117,7 +117,10 @@ Status RgaResizer::resize( const ResizeSrc& src_img, const CropImage& dst_img, c
     const rga_buffer_t src = wrap( src_fd, w_src, h_src, ws, hs, pass_fmt );
     // The tensor rows as RknnEngine bound them: every reader (NPU, drawer,
     // composer, dumper, preview) uses this stride, so the writer must too.
-    const rga_buffer_t dst = wrap( dst_img.fd, w_dst, h_dst, dst_img.w_stride > 0 ? dst_img.w_stride : w_dst, h_dst, RK_FORMAT_RGB_888 );
+    rga_buffer_t dst = wrap( dst_img.fd, w_dst, h_dst, dst_img.w_stride > 0 ? dst_img.w_stride : w_dst, h_dst, RK_FORMAT_RGB_888 );
+    // Every decoder frame is full-range BT.601 YCbCr (JFIF, from MJPEG). im2d reads the CSC mode from the dst
+    // buffer; the default is BT.601 limited range, which clips luma to 16..235. Pass 1 (YUV -> YUV) converts nothing.
+    dst.color_space_mode = IM_YUV_TO_RGB_BT601_FULL;
     const im_rect src_rect { 0, 0, rga_limits::even_down( w_src ), rga_limits::even_down( h_src ) };
     im_opt_t opt {};
     opt.core = next_rga3_core();

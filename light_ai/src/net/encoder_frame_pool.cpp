@@ -14,6 +14,7 @@ extern "C"
 
 #include "net/av_common.hpp"  // av_noop_free
 #include "net/encoder_frame_pool.hpp"
+#include "net/stream_color.hpp"
 #include "core/throw_on.hpp"
 EncoderFramePool::EncoderFramePool( const StreamLayout& layout )
 {
@@ -47,6 +48,10 @@ EncoderFramePool::EncoderFramePool( const StreamLayout& layout )
             fr->format = AV_PIX_FMT_DRM_PRIME;
             fr->width = layout.w;
             fr->height = layout.h;
+            fr->color_range = stream_color::kRange;
+            fr->colorspace = stream_color::kMatrix;
+            fr->color_primaries = stream_color::kPrimaries;
+            fr->color_trc = stream_color::kTransfer;
             fr->data[0] = reinterpret_cast<uint8_t*>( &desc );
             fr->buf[0] = av_buffer_create( reinterpret_cast<uint8_t*>( &desc ), sizeof( desc ), av_noop_free, nullptr, 0 );
         }

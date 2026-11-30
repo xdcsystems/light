@@ -63,9 +63,9 @@ SOF 1280x960) and `ffprobe -v error -count_packets -show_entries stream=nb_read_
 ## The reference run
 | | |
 |---|---|
-| CSV | `reference/ref_evening.csv`, 293923 bytes, 1063 frame blocks |
-| CSV sha256 | `dcdd7d98869860f8fdb1bf05d07d57692ccd85016e4504edd29714409655fb16` |
-| commit | `fix/audit-p2-pr3` (#91 item 4: `BoxSmoother` display filter is `BoxFilter`, One-Euro + backlash dead zone; `raw` lines and every frame header unchanged vs `feat/callout-2x-box-stabilize`, only the `sm` geometry changed) |
+| CSV | `reference/ref_evening.csv`, 311152 bytes, 1063 frame blocks |
+| CSV sha256 | `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e` |
+| commit | `fix/rga-color-range-and-vui`: the RGA YUV->RGB step that fills the NPU tensor uses BT.601 full range (`IM_YUV_TO_RGB_BT601_FULL`; before: the librga default, limited range, which clipped dark luma), so `raw` and `sm` lines and frame headers differ from the previous baseline (`dcdd7d98869860f8`); the A/B record is in `docs/state.md` |
 | model | `misc/yolov5s_relu_int8_mmse_v5.rknn` (the working model, the default `--model`) |
 | model sha256 | `8fe20029429248ce07556c28820a46b7d342445bd6b2eb9a47e6fd089861b085` |
 | thresholds | `--conf 0.25 --iou 0.45` (the defaults) |

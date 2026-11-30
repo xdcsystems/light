@@ -19,6 +19,7 @@ extern "C"
 #include "core/perf_clock.hpp"
 #include "net/muxer_teardown.hpp"
 #include "net/mux_session.hpp"
+#include "net/stream_color.hpp"
 #include "platform/tcp_pull_server.hpp"
 
 MuxSession::MuxSession( const EncoderConfig& cfg, PacketQueue& queue, NetSessionGate& gate, const Log& log )
@@ -294,6 +295,10 @@ Status MuxSession::setup_stream( AVFormatContext* fc, AVStream** st_out, int64_t
     st->codecpar->format = AV_PIX_FMT_NV12;
     st->codecpar->width = lay.w;
     st->codecpar->height = lay.h;
+    st->codecpar->color_range = stream_color::kRange;
+    st->codecpar->color_space = stream_color::kMatrix;
+    st->codecpar->color_primaries = stream_color::kPrimaries;
+    st->codecpar->color_trc = stream_color::kTransfer;
     st->codecpar->bit_rate = cfg_.bit_rate();  // the codec context belongs to the pipeline thread
     st->time_base = cfg_.vfr() ? AVRational { 1, 90000 } : AVRational { 1, cfg_.fps };
     st->avg_frame_rate = cfg_.vfr() ? AVRational { 0, 1 } : AVRational { cfg_.fps, 1 };
