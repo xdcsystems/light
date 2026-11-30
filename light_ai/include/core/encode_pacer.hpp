@@ -6,10 +6,11 @@
 //     the composite canvas. The grid step is 1/fps in CFR, or in follow-source
 //     mode (fps <= 0) the period of the fastest active source, each taken as the
 //     lower quartile (p25) of its last kCadenceWindow intervals, so Wi-Fi
-//     stalls and late frames do not stretch it while more than a quarter of
-//     those intervals are not longer than the real period (clamped to
-//     [33.3 ms, 200 ms], so at most ~30 fps; at least 40 ms while the packet
-//     queue holds kHeavyDepth packets or head age reaches kHeavyAgeUs);
+//     stalls and late frames do not stretch it while enough of those intervals
+//     are not longer than the real period: more than a quarter of them from 4
+//     on, two of 3 (clamped to [33.3 ms, 200 ms], so at most ~30 fps; at least
+//     40 ms while the packet queue holds kHeavyDepth packets or head age
+//     reaches kHeavyAgeUs);
 //   transport backpressure (Stage 10): tracks PacketQueue depth and oldest
 //     packet age (aligned with PacketQueue::kDefaultMaxAgeUs = 300 ms) plus
 //     overflow flushes across levels 0..3 with hysteresis (fast step-down on
