@@ -4,10 +4,11 @@
 //   multi-view: frames of different sources finish at their own native rates;
 //     a frame before the next phase-locked grid tick only updates its tile in
 //     the composite canvas. The grid step is 1/fps in CFR, or in follow-source
-//     mode (fps <= 0) the rolling-median period of the fastest active source
-//     (clamped to [33.3 ms, 200 ms], so at most ~30 fps; at least 40 ms while
-//     the packet queue holds kHeavyDepth packets or head age reaches
-//     kHeavyAgeUs);
+//     mode (fps <= 0) the period of the fastest active source, each taken as the
+//     lower quartile (p25) of its last kCadenceWindow intervals, so Wi-Fi
+//     stalls and late frames do not stretch it (clamped to [33.3 ms, 200 ms],
+//     so at most ~30 fps; at least 40 ms while the packet queue holds
+//     kHeavyDepth packets or head age reaches kHeavyAgeUs);
 //   transport backpressure (Stage 10): tracks PacketQueue depth and oldest
 //     packet age (aligned with PacketQueue::kDefaultMaxAgeUs = 300 ms) plus
 //     overflow flushes across levels 0..3 with hysteresis (fast step-down on
@@ -44,7 +45,7 @@ public:
         kHeavyAgeUs = 180000, // 180 ms: heavy congestion (level 2) and pause-resume ceiling
         kPauseAgeUs = 240000, // 240 ms: critical congestion (level 3 + pause before 300 ms qflush)
         kMaxSources = 4,      // matches StreamLayout::kMaxTiles
-        kCadenceWindow = 7
+        kCadenceWindow = 21   // accepted intervals per source (~0.7-1.0 s at 30 fps)
     };
 
 public:
@@ -61,6 +62,10 @@ public:
 
     int backpressure_level() const noexcept { return bp_level_; }
     bool backpressure_paused() const noexcept { return bp_paused_; }
+
+    // The pacing step (us) of the last admitted paced live frame of this session: the VFR / CFR step with
+    // the backlog floors. 0: none yet, or the last admitted live frame was unpaced.
+    int64_t last_step_us() const noexcept { return last_step_us_; }
 
     // Multi-view: the grid tick at which admit() next accepts a live frame at this backlog (the deferred
     // canvas flush is due then; it may lie in the past). -1: single view, no grid stamp yet, or paused.
@@ -92,6 +97,7 @@ private:
     int nsrc_;
     int fps_;
     int64_t last_ts_us_ = -1;  // phase-locked grid stamp of this session; -1 = none yet
+    int64_t last_step_us_ = 0;  // see last_step_us()
     uint32_t epoch_ = 0;
     int bp_level_ = 0;              // 0 = normal, 1 = mild, 2 = heavy, 3 = critical
     bool bp_paused_ = false;        // true when backlog >= pause threshold until drained <= heavy

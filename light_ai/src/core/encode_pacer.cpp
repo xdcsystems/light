@@ -16,15 +16,19 @@ namespace
     constexpr int64_t kStepDownHoldUs = 80000;        // 80 ms sustained backlog (< 140 ms gap to pause)
     constexpr int64_t kStepDownCooldownUs = 250000;   // min 250 ms between queue-driven step-downs
     constexpr int64_t kRecoveryHoldUs = 8000000;   // 8 s clean channel before stepping back up
-    constexpr int kMinSamples = 3;                 // require 3 intervals before trusting median
+    constexpr int kMinSamples = 3;                 // require 3 intervals before trusting cadence
     constexpr std::array<int64_t, 4> kBpFloorStepUs { 0, 50000, 80000, 150000 };
 
-    int64_t median_period_us( const std::array<int64_t, EncodePacer::kCadenceWindow>& dts, int count ) noexcept
+    // The lower quartile (p25) of the first count (> 0) intervals. Stalls and late frames add long intervals, while
+    // catch-up ones under kMinSampleUs are not sampled, so the median overstates a jittery source. From 3 samples on
+    // the shortest one is never taken (3..7 samples: the second shortest), so one fast outlier cannot set the step.
+    int64_t cadence_period_us( const std::array<int64_t, EncodePacer::kCadenceWindow>& dts, int count ) noexcept
     {
         std::array<int64_t, EncodePacer::kCadenceWindow> tmp = dts;
-        const auto mid = static_cast<std::ptrdiff_t>( count / 2 );
-        std::nth_element( tmp.begin(), tmp.begin() + mid, tmp.begin() + static_cast<std::ptrdiff_t>( count ) );
-        return tmp[static_cast<size_t>( mid )];
+        const int raw_idx = count >= 3 ? std::max( 1, count / 4 ) : 0;
+        const auto idx = static_cast<std::ptrdiff_t>( std::min( raw_idx, count - 1 ) );
+        std::nth_element( tmp.begin(), tmp.begin() + idx, tmp.begin() + static_cast<std::ptrdiff_t>( count ) );
+        return tmp[static_cast<size_t>( idx )];
     }
 
     bool is_critical_backlog( int queue_depth, int64_t head_age_us ) noexcept
@@ -99,7 +103,7 @@ int64_t EncodePacer::fastest_period_us( int64_t now_us ) const noexcept
             continue;
         if ( now_us >= 0 && ( now_us - sc.last_us ) > kStaleSourceUs )
             continue;
-        const int64_t period = median_period_us( sc.dts, sc.count );
+        const int64_t period = cadence_period_us( sc.dts, sc.count );
         if ( fastest == 0 || period < fastest )
             fastest = period;
     }
@@ -114,6 +118,7 @@ void EncodePacer::enter( uint32_t epoch ) noexcept
     {
         epoch_ = epoch;
         last_ts_us_ = -1;
+        last_step_us_ = 0;
         bp_level_ = 0;
         bp_paused_ = false;
         bp_high_since_us_ = -1;
@@ -229,6 +234,7 @@ bool EncodePacer::admit( int64_t ts_us, int queue_depth, uint32_t epoch, int64_t
     if ( ( nsrc_ <= 1 && fps_ <= 0 && bp_level_ == 0 ) || ts_us < 0 || last_ts_us_ < 0 )
     {
         last_ts_us_ = ts_us;
+        last_step_us_ = 0;
         return true;
     }
     if ( ts_us < last_ts_us_ )
@@ -236,7 +242,10 @@ bool EncodePacer::admit( int64_t ts_us, int queue_depth, uint32_t epoch, int64_t
     const int64_t min_step_us = effective_step_us( base_step_us( ts_us ), queue_depth, head_age_us );
     const bool enc = ( ts_us - last_ts_us_ ) >= min_step_us;
     if ( enc )
+    {
         advance_grid( ts_us, min_step_us );
+        last_step_us_ = min_step_us;
+    }
     return enc;
 }
 
