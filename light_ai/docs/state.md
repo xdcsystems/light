@@ -3758,6 +3758,9 @@ criteria, not evidence that `udp` is better.
   field.
 - Known trade-off: `p25` leans to the short side. `6` short intervals among `21` set the step; the clamp keeps it at
   `33.3 ms` or more. A source that really slows down is followed once about three quarters of the window is new.
+  The same lean applies to symmetric jitter: for a source slower than `30 fps` the step is expected to fall below its
+  mean period, so the paced rate and the follow-source bitrate can exceed the source rate. This follows from the
+  quantile and was not measured.
 - No new OS or driver call, thread, lock or timer.
 
 ### Gate and Layer A
@@ -3796,6 +3799,8 @@ discarded the stream. `60 s` per slot, `2 s` between slots, the same local confi
 - `admit` rose by `4.6` and `4.9 fps` in the two pairs. One kept window of branch 1 was at `28.8 fps`, below the
   expected `29.0`. `master` was slightly below the expected `25-26 fps`.
 - Intervals of `50 ms` or more did not disappear, and `dt_max` did not change.
+- Short intervals became more frequent: encodes under `30 ms` apart rose from `43` and `43` (`3.46 %`, `3.48 %`) on
+  `master` to `113` and `124` (`7.68 %`, `8.38 %`) on the branch. Whether this is visible was not checked.
 - `step` is not pinned at `33.3 ms`: its maximum reached `40.9 ms`.
 - `aoi` and `skew` show no clear difference.
 - The viewer read about `19 %` more bytes on the branch: with more encodes the follow-source stream carries a higher
@@ -3814,3 +3819,4 @@ discarded the stream. `60 s` per slot, `2 s` between slots, the same local confi
   that lowers its rate or disappears during the run, congestion of the viewer link, a soak longer than `60 s`, and the
   run without a viewer.
 - A live A/B that separates the window length from the quantile (the two changes were measured together).
+- A unit test or live run of symmetric jitter on sources slower than `30 fps` (for example two `15 fps` sources).
