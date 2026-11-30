@@ -1,11 +1,15 @@
 // BasicStreamOutput: output stage owning Sink (OverlaySink in production),
 // ConsoleReporter, dirty-tile flushing, and paced NO SIGNAL idle publishing on
 // a dedicated SPSC drop-oldest worker thread (Stage F).
+// While a viewer is live and the sink has a deferred multi-view canvas
+// (next_flush_us() >= 0), the worker also wakes at that time and flushes;
+// otherwise it sleeps until something is posted.
 // SDK-free when instantiated with a fake Sink in host/TSan tests; OverlaySink
 // is instantiated in src/app/stream_output.cpp.
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -38,7 +42,8 @@ public:
     enum
     {
         kMaxSources = reid_cfg::kMaxSources,
-        kJobPoolSize = kMaxSources + 2  // kMaxSources pending + 1 active + 1 producer staging
+        kJobPoolSize = kMaxSources + 2, // kMaxSources pending + 1 active + 1 producer staging
+        kFlushBackoffUs = 2000          // shortest tick wait after a flush that left its tick due (no busy spin)
     };
     static_assert( kJobPoolSize <= 31, "BasicStreamOutput::free_mask_ shift fits in uint32_t" );
 
@@ -259,7 +264,55 @@ private:
             flush_req_ = false;
         }
         if ( flush )
-            sink_.flush_dirty();
+            flush_now();
+    }
+
+    // Worker thread, mx_ not held (the sink locks its packet queue): when the deferred canvas is due, us of
+    // steady_clock; -1 = no timer (no viewer, or nothing deferred).
+    int64_t flush_deadline_us() const noexcept
+    {
+        return ( sink_.enabled() && sink_.viewer_live() ) ? sink_.next_flush_us() : -1;
+    }
+
+    // Worker thread. A flush can leave its tick due (no free encoder slot, a session about to close).
+    void flush_now() noexcept
+    {
+        sink_.flush_dirty();
+        const int64_t due_us = flush_deadline_us();
+        flush_missed_ = due_us >= 0 && due_us <= steady_us( PerfClock::now() );
+    }
+
+    // false: flush_us arrived with nothing posted. flush_us < 0: no timeout at all.
+    bool wait_for_work( std::unique_lock<light_ai::platform::PiMutex>& lk, int64_t flush_us ) noexcept
+    {
+        const auto posted = [this]() noexcept { return stop_ || any_pending_locked() || has_idle_ || flush_req_; };
+        if ( flush_us < 0 )
+        {
+            flush_missed_ = false;  // nothing is deferred: no tick is left to retry
+            cv_.wait( lk, posted );
+            return true;
+        }
+        const int64_t floor_us = flush_missed_ ? static_cast<int64_t>( kFlushBackoffUs ) : 0;
+        const int64_t wait_us = std::max( floor_us, flush_us - steady_us( PerfClock::now() ) );
+        return cv_.wait_for( lk, std::chrono::microseconds( wait_us ), posted );
+    }
+
+    // The next pending job in round-robin source order, now the active one; -1 = none.
+    int take_pending_locked() noexcept
+    {
+        for ( int off = 0; off < kMaxSources; ++off )
+        {
+            const int s = ( next_src_ + off ) % kMaxSources;
+            const std::size_t idx = static_cast<std::size_t>( s );
+            const int jidx = pending_idx_[idx];
+            if ( jidx < 0 )
+                continue;
+            pending_idx_[idx] = -1;
+            next_src_ = ( s + 1 ) % kMaxSources;
+            active_slot_ = jobs_[static_cast<std::size_t>( jidx )].view.tensor_idx;
+            return jidx;
+        }
+        return -1;
     }
 
     int acquire_free_job_locked() noexcept
@@ -303,28 +356,19 @@ private:
         return false;
     }
 
-    bool take_work( int& pub_idx, IdleJob& ijob, bool& has_idle ) noexcept
+    // false = stop with nothing left to render. flush_due: only the flush tick arrived.
+    bool take_work( int& pub_idx, IdleJob& ijob, bool& has_idle, bool& flush_due ) noexcept
     {
+        pub_idx = -1;
+        has_idle = false;
+        const int64_t flush_us = flush_deadline_us();
         std::unique_lock<light_ai::platform::PiMutex> lk( mx_ );
-        cv_.wait( lk, [this]() noexcept {
-            return stop_ || any_pending_locked() || has_idle_ || flush_req_;
-        } );
+        flush_due = !wait_for_work( lk, flush_us );
+        if ( flush_due )
+            return true;
         if ( stop_ && !any_pending_locked() )
             return false;
-        pub_idx = -1;
-        for ( int off = 0; off < kMaxSources; ++off )
-        {
-            const int s = ( next_src_ + off ) % kMaxSources;
-            const std::size_t idx = static_cast<std::size_t>( s );
-            if ( pending_idx_[idx] >= 0 )
-            {
-                pub_idx = pending_idx_[idx];
-                pending_idx_[idx] = -1;
-                next_src_ = ( s + 1 ) % kMaxSources;
-                active_slot_ = jobs_[static_cast<std::size_t>( pub_idx )].view.tensor_idx;
-                break;
-            }
-        }
+        pub_idx = take_pending_locked();
         has_idle = ( pub_idx < 0 ) && has_idle_;
         if ( has_idle )
         {
@@ -344,13 +388,17 @@ private:
         IdleJob ijob {};
         int pub_idx = -1;
         bool has_idle = false;
-        while ( take_work( pub_idx, ijob, has_idle ) )
+        bool flush_due = false;
+        while ( take_work( pub_idx, ijob, has_idle, flush_due ) )
         {
+            if ( flush_due )
+                flush_now();
             const bool has_pub = pub_idx >= 0;
             if ( has_pub )
             {
                 const PublishJob& pjob = jobs_[static_cast<std::size_t>( pub_idx )];
                 static_cast<void>( sink_.render_and_publish( pjob.view, pjob.boxes, pjob.callouts, pjob.defer_enc ) );
+                flush_missed_ = false;  // a new canvas: its tick has not been tried yet
                 {
                     const std::lock_guard<light_ai::platform::PiMutex> plk( perf_mx_ );
                     perf_snap_.merge( sink_.take_perf() );
@@ -365,7 +413,10 @@ private:
                 cv_.notify_all();
             }
             if ( has_idle )
+            {
                 sink_.publish_idle( ijob.ts_us, ijob.absent.data(), ijob.nabs );
+                flush_missed_ = false;
+            }
             bool pending_now = false;
             {
                 const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
@@ -402,6 +453,7 @@ private:
     bool has_idle_ = false;
     IdleJob idle_ {};
     int active_slot_ = -1;
+    bool flush_missed_ = false;  // worker thread only: the last flush left its tick due, nothing published since
 
     light_ai::platform::PiMutex perf_mx_;
     OverlayPerfWindow perf_snap_ {};

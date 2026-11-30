@@ -337,6 +337,69 @@ namespace
         CHECK_EQ( t, sum.lat.avg(), 0.0 );
         CHECK_EQ( t, sum.dirty_lat.cnt, 0U );
     }
+    // add_aoi() / tile_skew_ms(): which stamps count.
+    void image_age_samples( TestRun& t )
+    {
+        EncPerfWindow w;
+        w.add_aoi( 1000000, -1 );       // no capture time
+        w.add_aoi( 1000000, 1000001 );  // ahead of the encode
+        CHECK_EQ( t, w.aoi.cnt, 0U );
+        w.add_aoi( 1000000, 1000000 );
+        w.add_aoi( 1000000, 955000 );
+        CHECK_EQ( t, w.aoi.cnt, 2U );
+        CHECK_EQ( t, w.aoi.max, 45.0 );
+        CHECK_EQ( t, w.aoi.avg(), 22.5 );
+
+        double ms = -1.0;
+        CHECK( t, !tile_skew_ms( std::array<int64_t, 4> { -1, -1, -1, -1 }, 5000000, ms ) );
+        CHECK( t, !tile_skew_ms( std::array<int64_t, 4> { 4990000, -1, -1, -1 }, 5000000, ms ) );  // one cell
+        CHECK( t, !tile_skew_ms( std::array<int64_t, 4> { 4990000, 2999999, -1, -1 }, 5000000, ms ) );  // one is stale
+        CHECK( t, !tile_skew_ms( std::array<int64_t, 4> { 4990000, 5000001, -1, -1 }, 5000000, ms ) );  // one is ahead
+        CHECK_EQ( t, ms, -1.0 );
+        CHECK( t, tile_skew_ms( std::array<int64_t, 4> { 4990000, 3000000, -1, -1 }, 5000000, ms ) );  // exactly 2 s: fresh
+        CHECK_EQ( t, ms, 1990.0 );
+        CHECK( t, tile_skew_ms( std::array<int64_t, 4> { 4980000, -1, 4995500, 4990000 }, 5000000, ms ) );
+        CHECK_EQ( t, ms, 15.5 );
+        CHECK( t, tile_skew_ms( std::array<int64_t, 2> { 4990000, 4990000 }, 5000000, ms ) );
+        CHECK_EQ( t, ms, 0.0 );
+    }
+
+    // [perf] enc: aoi= and skew= as avg/max, each only with samples, merged and reset like the others.
+    void image_age_line( TestRun& t )
+    {
+        EncPerfWindow a;
+        a.aoi.add( 30.0 );
+        a.aoi.add( 50.0 );
+        EncPerfWindow b;
+        b.skew.add( 8.0 );
+        b.skew.add( 21.25 );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        PerfReporter perf( true, log );
+        FakeSrcs srcs;
+        srcs.n = 1;
+        FakeSink sink;
+        perf.start( at_us( 0 ) );
+
+        sink.enc = a;  // single view: aoi, no skew
+        perf.tick( at_us( 5000000 ), srcs, sink );
+        CHECK( t, out.str().find( " dlat_avg=0.0 dlat_max=0.0 aoi=40.0/50.0 | ovl " ) != std::string::npos );
+
+        out.str( "" );
+        sink.enc = a;
+        sink.enc.merge( b );
+        perf.tick( at_us( 10000000 ), srcs, sink );
+        CHECK( t, out.str().find( " dlat_max=0.0 aoi=40.0/50.0 skew=14.6/21.2 | ovl " ) != std::string::npos );
+
+        out.str( "" );
+        perf.tick( at_us( 15000000 ), srcs, sink );  // the sink handed its window out
+        CHECK( t, out.str().find( " dlat_max=0.0 | ovl " ) != std::string::npos );
+        CHECK( t, out.str().find( "aoi=" ) == std::string::npos );
+        a.reset();
+        CHECK_EQ( t, a.aoi.cnt, 0U );
+    }
 }  // namespace
 
 void test_perf_reporter( TestRun& t )
@@ -348,4 +411,6 @@ void test_perf_reporter( TestRun& t )
     reid_telemetry( t );
     publish_latency_windows( t );
     encode_latency_merge( t );
+    image_age_samples( t );
+    image_age_line( t );
 }

@@ -34,4 +34,5 @@ struct FrameView
     int src_h = 0;
     int64_t ts_us = -1;  // pts, us from run() start
     int64_t dq_us = -1;  // dequeue time, us of steady_clock since its epoch ([perf] latency); -1 = none
+    int64_t cap_us = -1; // capture time on the same clock, else the dequeue time ([perf] aoi / skew); -1 = none
 };

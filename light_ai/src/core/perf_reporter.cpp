@@ -5,6 +5,17 @@
 #include "core/fixed_fmt.hpp"
 #include "core/perf_reporter.hpp"
 
+namespace
+{
+    // " name=avg/max"; nothing for a window without samples.
+    void put_avg_max( Log::Line& line, const char* name, const LatencyStat& s ) noexcept
+    {
+        if ( s.cnt == 0 )
+            return;
+        line << ' ' << name << '=' << Fixed { s.avg(), 1 } << '/' << Fixed { s.max, 1 };
+    }
+}  // namespace
+
 void PerfReporter::frame( int src, PerfClock::time_point tp ) noexcept
 {
     if ( !tracked( src ) )
@@ -89,7 +100,10 @@ void PerfReporter::log_enc_line( const EncPerfWindow* ep, const OverlayPerfWindo
              << " eagain=" << ep->eagain_cnt << " clamp=" << ep->pts_clamp_cnt
              << " qflush=" << ep->q_flush_cnt
              << " lat_avg=" << Fixed { ep->lat.avg(), 1 } << " lat_max=" << Fixed { ep->lat.max, 1 }
-             << " dlat_avg=" << Fixed { ep->dirty_lat.avg(), 1 } << " dlat_max=" << Fixed { ep->dirty_lat.max, 1 } << " | ";
+             << " dlat_avg=" << Fixed { ep->dirty_lat.avg(), 1 } << " dlat_max=" << Fixed { ep->dirty_lat.max, 1 };
+        put_avg_max( line, "aoi", ep->aoi );
+        put_avg_max( line, "skew", ep->skew );
+        line << " | ";
     }
     line << "ovl gpu_max=" << Fixed { op.gpu_draw_ms_max, 1 }
          << " sync_max=" << Fixed { op.sync_cpu_ms_max, 1 }

@@ -273,8 +273,10 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
                                   ? std::max<int64_t>( 0, f.cap_us - t0_cap_us_ )
                                   : std::chrono::duration_cast<std::chrono::microseconds>( t1 - t0_ ).count();
         const int64_t dq_us = steady_us( t1 );
+        // The source's capture stamp (CLOCK_MONOTONIC, the steady_clock of dq_us), else the dequeue time.
+        const int64_t cap_us = f.cap_us >= 0 ? f.cap_us : dq_us;
         pre_.frame_dispatch( pool_, slot, f.src, sources_[f.src], analytics_.next_frame_index( f.src ), fd_src, ts_us,
-                             ms( t0, t1 ), ms( t1, t2 ), dq_us );
+                             ms( t0, t1 ), ms( t1, t2 ), dq_us, cap_us );
     }
     if ( pool_.size() == 1 )
         ok += publish_oldest();
@@ -353,6 +355,7 @@ int Pipeline::publish_oldest() noexcept
         view.src_h = res_.job.src_h;
         view.ts_us = res_.job.ts_us;
         view.dq_us = res_.job.dq_us;
+        view.cap_us = res_.job.cap_us;
 
         analytics_.process( res_, view, pre_.rga() );
         const bool defer_enc = sources_.size() > 1 && pool_.front_done();

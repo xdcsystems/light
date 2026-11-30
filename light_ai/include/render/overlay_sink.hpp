@@ -70,6 +70,8 @@ public:
     // idle path; the raw NUT preview keeps its live-only diagnostic role.
     void publish_idle( int64_t ts_us, const bool* absent, int nabs ) noexcept;
     void flush_dirty() noexcept;
+    // Output thread only (NetEncoder::next_flush_us); -1 without an encoder.
+    int64_t next_flush_us() const noexcept;
     void reset_source( int src_idx ) noexcept;
 
     OverlayPerfWindow take_perf() noexcept;

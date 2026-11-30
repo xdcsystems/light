@@ -168,6 +168,11 @@ void OverlaySink::flush_dirty() noexcept
         enc_->flush_dirty();
 }
 
+int64_t OverlaySink::next_flush_us() const noexcept
+{
+    return enc_ ? enc_->next_flush_us() : -1;
+}
+
 void OverlaySink::init_gpu_drawer_canvas( bool cpu_draw, const CanvasBuffer& canvas )
 {
     if ( !enc_ || cpu_draw || canvas.fd < 0 || canvas.w <= 0 || canvas.h <= 0 )
@@ -351,7 +356,7 @@ double OverlaySink::render_and_publish( const FrameView& frame,
             &draw_ctx
         };
         const auto t5 = clk::now();
-        enc_->publish( tn.fd, frame.lb, frame.ts_us, frame.src_idx, defer_encode, hook, frame.dq_us );
+        enc_->publish( tn.fd, frame.lb, frame.ts_us, frame.src_idx, defer_encode, hook, frame.dq_us, frame.cap_us );
         const auto t6 = clk::now();
         enc_ms += ms( t5, t6 );
     }
