@@ -23,6 +23,7 @@ NetEncoder::NetEncoder( const NetworkInit& net, const EncoderConfig& cfg, const 
   , session_( cfg, queue_, gate_, log )
 {
     static_cast<void>( net );
+    tile_cap_us_.fill( -1 );  // no cell holds a live picture yet
     session_.start();
 }
 
@@ -46,9 +47,26 @@ bool NetEncoder::enter_session( uint32_t epoch, int64_t now_us ) noexcept
     if ( !warmup_.enter( epoch, now_us ) )
         return false;
     composer_.reset_canvas();
+    drop_dirty();
+    tile_cap_us_.fill( -1 );
+    return true;
+}
+
+// The deferred canvas is gone: encoded, dropped with its session, or never to be.
+void NetEncoder::drop_dirty() noexcept
+{
     canvas_dirty_ = false;
     dirty_dq_us_ = -1;
-    return true;
+    dirty_cap_us_ = -1;
+}
+
+// [perf] aoi: the age of the encoded frame; skew (multi-view): the capture spread of the canvas cells.
+void NetEncoder::record_image_age( int64_t now_us, int64_t cap_us ) noexcept
+{
+    perf_.add_aoi( now_us, cap_us );
+    double skew_ms = 0.0;
+    if ( cfg_.layout.nsrc > 1 && tile_skew_ms( tile_cap_us_, now_us, skew_ms ) )
+        perf_.skew.add( skew_ms );
 }
 
 // compose() is one composer pass; its time (plus any prior RGA pass of the
@@ -91,22 +109,24 @@ int NetEncoder::acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noex
 }
 
 template <typename Compose>
-void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
+void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, const PerfStamps stamps,
                                      Compose&& compose, EncodeLatKind lat_kind, double prior_cmp_ms ) noexcept
 {
-    canvas_dirty_ = false;
-    dirty_dq_us_ = -1;
+    drop_dirty();
     // [perf] lat, or dlat for flush_dirty() (EncodeLatKind::Dirty): dequeue -> encode entry (now_us, read on entry of the
     // publisher). Counted before the compose: also when the compose or the encode then fails (the session ends)
     // or the session is gone (frame dropped).
-    if ( dq_us >= 0 && now_us >= dq_us )
-        ( lat_kind == EncodeLatKind::Dirty ? perf_.dirty_lat : perf_.lat ).add( static_cast<double>( now_us - dq_us ) / 1000.0 );
+    if ( stamps.dq_us >= 0 && now_us >= stamps.dq_us )
+        ( lat_kind == EncodeLatKind::Dirty ? perf_.dirty_lat : perf_.lat )
+            .add( static_cast<double>( now_us - stamps.dq_us ) / 1000.0 );
     ts_us_ = ( ts_flag >= 0 ) ? now_us : -1;
     if ( !timed_compose( [&] { return compose( slot, ring_.buf( slot ) ); }, prior_cmp_ms ).ok() )
     {
         queue_.fail( epoch );
         return;
     }
+    if ( lat_kind != EncodeLatKind::Idle )
+        record_image_age( now_us, stamps.cap_us );
     run_encoded( epoch, PerfClock::now() );
 }
 
@@ -114,12 +134,11 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
 // warmup, the pacer and as the VFR pts of a timestamped frame. The frame's
 // ts_us (its capture stamp, else its dequeue time; may be -1) is only checked for >= 0.
 void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int src_idx, bool defer_encode,
-                          OverlayDrawHook overlay, int64_t dq_us ) noexcept
+                          OverlayDrawHook overlay, int64_t dq_us, int64_t cap_us ) noexcept
 {
     if ( !gate_.active() )
     {
-        canvas_dirty_ = false;
-        dirty_dq_us_ = -1;
+        drop_dirty();
         return;
     }
     // The session this publish belongs to: loaded after active(), so a
@@ -171,18 +190,19 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     if ( !tile_st.ok() )
     {
         record_compose_ms( tile_ms );
-        canvas_dirty_ = false;
-        dirty_dq_us_ = -1;
+        drop_dirty();
         queue_.fail( epoch );
         return;
     }
+    if ( multi )
+        tile_cap_us_[static_cast<size_t>( tp.cell )] = cap_us;
     if ( overlay.fn != nullptr )
         overlay.fn( overlay.ctx, tp.dst );
 
     if ( do_enc )
     {
         compose_and_encode(
-            enc_slot, epoch, now_us, ts_us, dq_us,
+            enc_slot, epoch, now_us, ts_us, PerfStamps { dq_us, cap_us },
             [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, EncodeLatKind::Direct, tile_ms );
         return;
     }
@@ -192,7 +212,17 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
         canvas_dirty_ = true;
         dirty_ts_us_ = ts_us;
         dirty_dq_us_ = dq_us;
+        dirty_cap_us_ = cap_us;
     }
+}
+
+int64_t NetEncoder::next_flush_us() const noexcept
+{
+    if ( !canvas_dirty_ || cfg_.layout.nsrc <= 1 || !gate_.active() )
+        return -1;
+    const int64_t now_us = steady_us( PerfClock::now() );
+    const PacketQueue::Backlog bl = queue_.backlog( now_us );
+    return pacer_.next_tick_us( now_us, bl.depth, bl.head_age_us );
 }
 
 void NetEncoder::flush_dirty() noexcept
@@ -201,8 +231,7 @@ void NetEncoder::flush_dirty() noexcept
         return;
     if ( !gate_.active() )
     {
-        canvas_dirty_ = false;
-        dirty_dq_us_ = -1;
+        drop_dirty();
         return;
     }
     const uint32_t epoch = gate_.epoch();
@@ -220,7 +249,7 @@ void NetEncoder::flush_dirty() noexcept
         return;
     ++perf_.enc_admit;
     compose_and_encode(
-        enc_slot, epoch, now_us, dirty_ts_us_, dirty_dq_us_,
+        enc_slot, epoch, now_us, dirty_ts_us_, PerfStamps { dirty_dq_us_, dirty_cap_us_ },
         [this]( int /*slot*/, MppBuffer out ) { return composer_.flush_canvas( out ); }, EncodeLatKind::Dirty );
 }
 
@@ -251,6 +280,7 @@ void NetEncoder::publish_idle( int64_t ts_us, const bool* absent, int nabs ) noe
             continue;
         any = true;
         warmup_.refreshed( s );  // the cell compose_idle() plates below
+        tile_cap_us_[static_cast<size_t>( s )] = -1;
     }
     if ( !any )
         return;  // every tile went live since the tick was scheduled
@@ -279,8 +309,8 @@ void NetEncoder::publish_idle( int64_t ts_us, const bool* absent, int nabs ) noe
         return;
     }
     compose_and_encode(
-        enc_slot, epoch, now_us, ts_us, -1,
-        [&]( int slot, MppBuffer out ) { return composer_.compose_idle( absent, nabs, slot, out ); }, EncodeLatKind::Direct );
+        enc_slot, epoch, now_us, ts_us, PerfStamps {},
+        [&]( int slot, MppBuffer out ) { return composer_.compose_idle( absent, nabs, slot, out ); }, EncodeLatKind::Idle );
 }
 
 void NetEncoder::run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept
