@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/log.hpp"
+#include "core/rga_limits.hpp"
 #include "source/usb_node_locator.hpp"
 #include "source/source_types.hpp"
 
@@ -37,6 +38,19 @@ struct FakeDevice
     int dequeues = 0;
     int requeues = 0;
     int poll_fd = -1;
+    int last_requeued = -1;
+    int buffer_reads = 0;  // buffer() calls: the packet bytes read for the EXIF probe and the decoder
+    // pre-decoded dma-buf contract; `predecoded` is set before configure() and read by both paths
+    bool predecoded = false;
+    int dma_fd = 21;      // + the buffer index; < 0: no dma-buf
+    int hor_stride = 0;
+    int ver_stride = 0;
+    rga_limits::YuvPixelFmt pixel_fmt = rga_limits::YuvPixelFmt::Nv12;
+    rga_limits::YuvColorMode color_mode = rga_limits::YuvColorMode::Bt601Full;
+    // attach path
+    int aux_rc = 33;      // aux fd, -1 = alloc failure
+    int aux_calls = 0;
+    size_t last_aux_bytes = 0;
 };
 
 class FakeSrc
@@ -73,8 +87,28 @@ public:
         size = d_.dq_size;
         return {};
     }
-    void requeue( int ) { ++d_.requeues; }
-    void* buffer( int ) const { return bytes_.data(); }
+    void requeue( int idx )
+    {
+        ++d_.requeues;
+        d_.last_requeued = idx;
+    }
+    void* buffer( int ) const
+    {
+        ++d_.buffer_reads;
+        return bytes_.data();
+    }
+    bool predecoded() const noexcept { return d_.predecoded; }
+    int dma_buf_fd( int idx ) const noexcept { return d_.dma_fd < 0 ? -1 : d_.dma_fd + idx; }
+    int hor_stride() const noexcept { return d_.hor_stride; }
+    int ver_stride() const noexcept { return d_.ver_stride; }
+    rga_limits::YuvPixelFmt pixel_fmt() const noexcept { return d_.pixel_fmt; }
+    rga_limits::YuvColorMode color_mode() const noexcept { return d_.color_mode; }
+    int aux_fd( size_t bytes )
+    {
+        ++d_.aux_calls;
+        d_.last_aux_bytes = bytes;
+        return d_.aux_rc;
+    }
     int width() const { return d_.w; }
     int height() const { return d_.h; }
     int64_t last_cap_us() const noexcept { return -1; }

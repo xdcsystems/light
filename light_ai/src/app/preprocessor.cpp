@@ -64,8 +64,11 @@ Status Preprocessor::resize_into_slot( int slot, const SourceChannel& ch, int fd
     out.band = band_geom( out.w, out.h, model_w_, model_h_ );
     prepare_tensor_band( slot, tn, out.band );
 
-    const RgaResizer::ResizeSrc src_img { fd_src, raw_w, raw_h, ch.hor_stride(), ch.ver_stride(),
-                                          ch.out_fmt() == MPP_FMT_YUV420SP ? 0 : 1 };
+    // A pre-decoded source names its layout itself; else it is the MJPEG decoder's output format.
+    const bool nv12 = ch.predecoded() ? ch.src_pixel_fmt() == rga_limits::YuvPixelFmt::Nv12
+                                      : ch.out_fmt() == MPP_FMT_YUV420SP;
+    const RgaResizer::ResizeSrc src_img { fd_src, raw_w, raw_h, ch.hor_stride(), ch.ver_stride(), nv12 ? 0 : 1,
+                                          ch.color_mode() };
     const RgaResizer::CropImage dst_img { tn.fd, model_w_, model_h_,
                                           rga_limits::rgb888_stride_px( tn.stride_bytes, model_w_ ) };
     const RgaResizer::AuxImage aux { ss.aux_fd, rga_limits::aux_side( raw_w ), rga_limits::aux_side( raw_h ) };

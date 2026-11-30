@@ -3,7 +3,8 @@
 #include <atomic>
 #include <cstdint>
 
-#include "core/geometry.hpp"  // LbGeom, band_geom
+#include "core/geometry.hpp"    // LbGeom, band_geom
+#include "core/rga_limits.hpp"  // YuvColorMode
 #include "core/status.hpp"
 
 class Log;
@@ -32,7 +33,8 @@ public:
     // The resize source: a YUV semi-planar decoder frame. w_stride / h_stride:
     // 0 = the 16-aligned w / h (how MppDecoder allocates its frames).
     // fmt: 0 = YUV420SP, nonzero = YUV422SP -- the actual decoder output
-    // layout (MppDecoder::out_fmt).
+    // layout (MppDecoder::out_fmt, or the format of a pre-decoded source).
+    // color_mode: the YUV -> RGB conversion; the default fits MJPEG.
     struct ResizeSrc
     {
         int fd = -1;
@@ -41,6 +43,7 @@ public:
         int w_stride = 0;
         int h_stride = 0;
         int fmt = 0;
+        rga_limits::YuvColorMode color_mode = rga_limits::YuvColorMode::Bt601Full;
     };
 
     // The intermediate buffer of a two-pass job: dma-buf fd and size, with

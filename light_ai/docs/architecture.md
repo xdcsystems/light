@@ -4,7 +4,7 @@ Deep technical reference for [`light_ai`](../README.md): module/header layout, e
 
 ## Modules & Headers
 
-The codebase contains **110 headers** under [`include/`](../include/) and **63 translation units** (62 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
+The codebase contains **111 headers** under [`include/`](../include/) and **64 translation units** (63 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
 
 ### Pipeline & Hardware Modules (`include/<folder>/`, `src/<folder>/`)
 
@@ -20,10 +20,11 @@ core  <-  platform, config, media  <-  sys  <-  source, npu, net  <-  render  <-
 | `app/` | `source_supervisor.hpp`, `preprocessor.hpp`, `analytics_stage.hpp`, `stream_output.hpp` | Stage owners extracted from `Pipeline` (capture/prober, RGA+NPU dispatch, tracker/Re-ID, overlay/net publish) |
 | `app/` | `console_reporter.hpp` | Throttled detection/track reporter (`id=G(L...)` when Re-ID remaps) |
 | `source/` | `sources.hpp` | Umbrella convenience include for `source/` headers |
-| `source/` | `media_source.hpp` | Concrete `std::variant` owner of `CameraV4L2` and `NetMjpegSource` (static dispatch) |
+| `source/` | `media_source.hpp` | Concrete `std::variant` owner of `CameraV4L2` and `NetMjpegSource` (static dispatch, including the pre-decoded dma-buf contract; both current kinds are packet sources) |
 | `source/` | `camera_v4l2.hpp` | USB MJPEG V4L2 capture (`S_FMT`/`G_FMT`, mmap `DQBUF`/`QBUF`, hot-replug recovery) |
 | `source/` | `net_mjpeg_source.hpp` | HTTP `multipart/x-mixed-replace` MJPEG pull client |
 | `media/` | `mpp_decoder.hpp`, `rkmpp_drm_pool.hpp` | Rockchip MPP MJPEG → YUV422SP/YUV420SP decoder and external DRM `dma-buf` pool |
+| `media/` | `mpp_h264_decoder.hpp` | Rockchip MPP H.264 (Annex-B) decoder over `decode_put_packet` / `decode_get_frame`: NV12 `dma-buf` pictures from a DRM DPB group, each held by a movable `DecodedFrame` until its release. Built and board-smoked, not yet used by any source |
 | `media/` | `rga_resizer.hpp`, `rga_status.hpp`, `dma_sync.hpp`, `dma_heap.hpp` | RGA3 `im2d` letterbox/rotation (`--src-rot`), `crop_resize` (RGB888 Re-ID crops: RGA3 core 0 within its size limits, the RGA2 fallback only for small crops), `DMA_BUF_IOCTL_SYNC` guard, and the shared dma-heap allocation (`dma::alloc_dma_heap_fd`); `rga_check` is the `im2d` status check shared by the RGA users (`RgaResizer`, `FrameComposer`) |
 | `npu/` | `rknn_engine.hpp`, `dup_context_tag.hpp` | RKNN zero-copy NPU engine (multi-slot `setup_io`, `bind_input_slot`, `sync_output`, native or INT8→FP16 outputs, move-only; the SDK-free `DupContextTag` picks the `rknn_dup_context` constructor the pool uses for its 2nd and 3rd engine) |
 | `npu/` | `inference_pool.hpp`, `infer_slot.hpp` | Multi-core NPU worker pool (`--pool 1` / `3`), ordered FIFO, bounded `5 s` wait & `Abandoned` slot handoff |
