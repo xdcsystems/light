@@ -427,9 +427,17 @@ void test_source_channel( TestRun& t )
         Rig r( SourceKind::NetMjpeg );
         r.host.present.clear();
         r.host.usb.clear();
-        CHECK( t, r.dev.net );
+        CHECK( t, r.dev.net && !r.dev.rtsp );
         CHECK( t, r.attach( false ) == Attach::Live && r.dev.opened == "http://cam:8080/video" && r.dev.trials.empty() );
         CHECK( t, r.frame() == 7 );
+    }
+    // RTSP source: its own device kind; like the other net kind, no node lookup.
+    {
+        Rig r( SourceKind::NetRtsp );
+        r.host.present.clear();
+        r.host.usb.clear();
+        CHECK( t, r.dev.rtsp && !r.dev.net );
+        CHECK( t, r.attach( false ) == Attach::Live && r.dev.trials.empty() );
     }
     // detach() tears down the source immediately; consecutive decoder errors surface Errc::Lost.
     {

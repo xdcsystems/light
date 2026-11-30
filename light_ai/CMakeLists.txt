@@ -119,6 +119,7 @@ add_executable(light_ai
     src/core/tracker.cpp
     src/render/gpu_box_drawer.cpp
     src/source/net_mjpeg_source.cpp
+    src/source/net_rtsp_source.cpp
     src/render/box_mapper.cpp
     src/render/box_smoother.cpp
     src/core/timings.cpp

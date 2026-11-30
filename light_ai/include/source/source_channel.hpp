@@ -90,11 +90,19 @@ public:
         rot_auto_ = ep.rot_auto;
         model_w_ = model_w;
         model_h_ = model_h;
-        
-        if ( kind_ == SourceKind::NetMjpeg )
-            src_.use_net();
-        else
-            src_.use_camera();
+
+        switch ( kind_ )
+        {
+            case SourceKind::V4L2:
+                src_.use_camera();
+                break;
+            case SourceKind::NetMjpeg:
+                src_.use_net();
+                break;
+            case SourceKind::NetRtsp:
+                src_.use_rtsp();
+                break;
+        }
     }
 
     void set_cancel( const std::atomic<bool>* stop, const std::atomic<bool>* prober_quit ) noexcept

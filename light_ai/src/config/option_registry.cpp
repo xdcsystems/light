@@ -205,9 +205,12 @@ namespace
 
     bool apply_net_src( Config& c, const char* v )
     {
-        if ( !v || std::strncmp( v, "http://", 7 ) != 0 )
+        if ( !v )
             return false;
-        c.sources.push_back( { SourceKind::NetMjpeg, v } );
+        const bool http = std::strncmp( v, "http://", 7 ) == 0;
+        if ( !http && std::strncmp( v, "rtsp://", 7 ) != 0 )
+            return false;
+        c.sources.push_back( { http ? SourceKind::NetMjpeg : SourceKind::NetRtsp, v } );
         return true;
     }
 
@@ -269,8 +272,8 @@ OptionRegistry::OptionRegistry( const Log& log )
                               +[]( Config& c, const char* v ) { return set_str( v, c.stream.host ); } } },
         { "--net-port",     { true, "preview port 1..65535", "1..65535",
                               +[]( Config& c, const char* v ) { return set_int( v, 1, 65535, c.stream.port ); } } },
-        { "--net-src",      { true, "network MJPEG pull source (http://host:port/path; repeatable)", "http://host:port/path",
-                              &apply_net_src } },
+        { "--net-src",      { true, "network pull source: http:// MJPEG or rtsp:// H.264 (repeatable)",
+                              "http://host:port/path or rtsp://host[:port]/path", &apply_net_src } },
         { "--pool",         { true, "NPU context pool: 0|1 = single context (baseline), 3 = one engine per core", "0|1|3",
                               &apply_pool } },
         { "--reid-model",   { true, "Re-ID RKNN model path (default ./misc/osnet_x1_0_imagenet.rknn; 'none' disables)",

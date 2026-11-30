@@ -35,6 +35,7 @@ add_executable(light_ai_tests
     test_geometry.cpp
     test_jpeg_probe.cpp
     test_byte_window.cpp
+    test_rtp_clock.cpp
     test_status.cpp
     test_stop_flag.cpp
     test_joining_thread.cpp

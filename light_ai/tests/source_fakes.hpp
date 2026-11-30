@@ -29,6 +29,7 @@ struct FakeDevice
     int opens = 0;
     int teardowns = 0;
     bool net = false;
+    bool rtsp = false;
     std::vector<std::string> trials;
     std::string opened;
     // frame path
@@ -60,6 +61,7 @@ public:
 
     void use_camera() { d_.net = false; }
     void use_net() { d_.net = true; }
+    void use_rtsp() { d_.rtsp = true; }
     void set_cancel( const std::atomic<bool>*, const std::atomic<bool>* ) noexcept {}
     void set_wake_fd( int ) noexcept {}
     int poll_fd() const noexcept { return d_.poll_fd; }
