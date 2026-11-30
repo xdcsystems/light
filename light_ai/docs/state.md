@@ -2961,3 +2961,196 @@ fixes. Counters: `109` headers, `63` translation units and `29` CLI options (plu
 `rules_lint.sh` `250` files / `0` findings, run in this change; `73` unit suites / `10,796` checks and `11` TSan suites /
 `6,213` checks, carried over from the full gate of the `--box-log-ts` change and not rerun. No C++ build, unit, TSan or
 clang-tidy gate, Layer A or live run.
+
+## End-to-end stream and viewer audit, Tier 3 (branch `docs/e2e-stream-and-viewer-audit`, 2026-11-30)
+
+Chain: phone (`s1`) and USB camera (`s0`) -> board (`light_ai` of `master` @ `0189d1b`, `1280x480`, `2000 kbps / gop 75`,
+board uplink `eth0`) -> `ts_fanout` `:1236` (service active, installed binary equal to the build) -> Wi-Fi -> Windows
+viewer. Docs only; raw JSON, dumps and wrapper scripts stay in the git-ignored `build/` tree. A "pause" is one gap
+**over `60 ms`** on every link. The main session ran the live runs through wrapper scripts.
+
+**The viewer is not the machine described in [viewer.md](viewer.md).** The only reachable legacy Windows viewer has an
+Intel GM965 (`8086:2A02`, driver `8.15.10.2697`), a Core 2 Duo T9500, Windows build `19045`, `mpv`
+`v0.37.0-709-g765a43a0` and 802.11g (channel `11`, `54 Mbps`, signal `100 %`); no ATI PCI device is enumerated on it.
+No result below says anything about the ATI HD 3400. WLAN power saving and PCIe ASPM read `0x0` (AC and DC). Client
+changes: a temporary directory and a temporary interactive scheduled task, both removed after each run; no OS, registry
+or driver change and nothing installed.
+
+### Four links, pauses over 60 ms
+
+| Link (measurement) | Intervals | p50 / p95 / p99 / max, ms | `> 60` | `> 80` | Loss |
+|---|---|---|---|---|---|
+| 1a. Phone MJPEG to board, direct probe, `30.04 fps` | `1793` | `31.6 / 57.3 / 147.2 / 220.4` (arrival) | `89` | `81` | not observable |
+| 1b. USB, direct `v4l2-ctl`, `19.96 fps` | `1194` | `51.97 / 51.98 / 51.98 / 52.02` (buffer ts) | `0` | `0` | `0` seq gaps |
+| 2. Board output, loopback `:1236`, run 1A | `1895` | `33.28 / 52.2 / 57.05 / 86.75` (arrival) | `9` | `4` | `0` CC errors |
+| 3. Client raw TCP dump, same session as 2 | `1721` | `33.22 / 54.97 / 65.51 / 102.61` (arrival) | `30` | `5` | `0` of `1722` AUs |
+| 4. `mpv` frame advance, baseline, run 1B (`54.7 s`) | `1567` | `33.31 / 52.04 / 63.58 / 131.04` | `23` | `8` | `0` drops |
+
+Links 1a, 1b and 4 are separate sessions (about `60 s` each for 1a and 1b); only 2 and 3 are paired. The client has no
+Python, so there was no TCP tee: run 1A took the raw dump and run 1B ran `mpv` alone, one Wi-Fi TCP stream at a time.
+
+- **Link 3 against link 2:** over the `1722` common AUs the board has `9` pauses and the client `30`; **`22` of the
+  `30` are new after the board loopback point** (`<= 60 ms` there), and `1` board pause is not one on the client. PTS and
+  AU payload sizes match. One-way delay from board loopback arrival to the client's `recv` (UDP clock sync, minimum RTT
+  `1.36` / `1.43 ms` before / after, offset drift `-0.66 ms`): p50 `5.09`, p95 `12.62`, p99 `26.82`, max `72.61 ms`.
+- **Link 4:** `20` of the `23` pauses had no board arrival gap over `60 ms` between the same two frames. `0` VO drops,
+  decoder drops, delayed frames or unseen board AUs; median demuxer cache `0` bytes; VO timing error (frame wall interval
+  minus PTS interval) p50 / p95 / p99 / max `9.7 / 26.38 / 37.35 / 97.65 ms`; `mpv` CPU `13.0 %` of the machine.
+- **Raw TS, run 1A:** `0` sync (`0x47`) and `0` continuity-counter errors in both dumps; all `1896` board video PES have
+  `PES_packet_length > 0`; `28.72 fps`; PTS delta p50 / p95 / p99 / max `33.26 / 52.08 / 56.23 / 87.61 ms`; `26` IDR,
+  every `75` frames (p50 `2.61 s`); PES size p50 / p95 / max `7763 / 9779 / 44964` bytes; elementary stream
+  `1916.3 kbps` (peak `1 s` `2202`), MPEG-TS `2078.4 kbps`. The board dump decodes with `0` warnings (`ffmpeg`,
+  passthrough, demuxer time base); the client dump gives `178` warning lines (mid-GOP join and cut tail).
+- **Board `[perf]`, run 1A:** median `admit 143` per window (`28.6 fps`); `TOTAL` wall `49.2 FPS` (inference pool);
+  `dq_max` `s0` `117.0`, `s1` `165.6 ms`, over `60 ms` in all `14` windows for both; `pub_avg / pub_max` `s0`
+  `28.9 / 53.0`, `s1` `32.0 / 132.5`; `h264_max 1.7`; `qflush`, `clamp`, `eagain` `0`; `pq_max 1`; encoder `skip`
+  `2250` (sum); `deadline_miss 36`. The direct USB probe (a separate session) has no pause, so the in-app `s0` `dq_max` is
+  probably not the camera's frame interval (`54.0`-`127.7 ms` across the four board runs; cause not isolated).
+- **`ts_fanout` added delay** (`30 s` replay of the recorded chunk timing through a second temporary instance on other
+  loopback ports; the service was not touched): p50 `0.20`, p95 `0.23`, p99 `0.31`, max `0.65 ms`, bytes identical.
+
+### Viewer A/B (live, one TCP stream, `40 s` per variant unless noted)
+
+`--profile=low-latency` **already sets** `demuxer-lavf-o-add=fflags=+nobuffer` (`mpv --show-profile` on this build), so
+variant B1 (baseline plus `+nobuffer`) is an A/A control. A0 removes it (`--demuxer-lavf-o=` after the profile). The five
+`Could not set AVOption` lines (`reconnect`, `reconnect_delay_max`, `user_agent`, `tls_verify`, `icy`) are in the
+baseline too; no `fflags` value was rejected.
+
+The latency here is **board loopback arrival of an AU -> `mpv` `time-pos` of that frame** (client QPC mapped to the board
+clock by the same UDP sync). It includes network, demuxer, decoder and VO queue, not composition or scanout.
+
+| Variant (`direct3d`, software decode unless noted) | Latency p50 / p95, ms | Frame pauses `> 60` (new after board) |
+|---|---|---|
+| A, baseline (run 1B, `54.7 s`) / A repeated at the series end | `43.4 / 61.5` ; `45.7 / 62.1` | `23 (20)` ; `13 (13)` |
+| B1 (A/A control) | `62.9 / 76.1` | `6 (6)` |
+| A0 (`nobuffer` removed) | `46.0 / 62.3` | `9 (9)` |
+| B2 (`+nobuffer+noparse+nofillin`) | `28.2 / 41.2` | `7 (7)` |
+| Replicates, B2 then baseline | `53.5 / 64.2` vs `43.4 / 61.5` | `1 (1)` vs `15 (15)` |
+| Replicates, baseline then B2 | `63.3 / 77.1` vs `28.8 / 40.0` | `3 (3)` vs `0 (0)` |
+| Replicates, B2 then baseline | `37.9 / 50.7` vs `59.1 / 73.3` | `0 (0)` vs `5 (5)` |
+| Later extra baseline (with the `gpu/d3d11` series) | `63.5 / 77.3` | `4 (4)` |
+| C2 `direct3d` + `dxva2-copy` (fell back to software) | `43.6 / 63.2` | `19 (19)` |
+| C1 `gpu` / OpenGL + `dxva2-copy` | no frames: desktop OpenGL `1.1` only | - |
+| C3 `gpu-next` / D3D11 FL `10_0` + `dxva2-copy` (software) | `644.3 / 655.0` | `0 (0)` |
+| `gpu` / `d3d11`, without and with `--deband=yes` | `1522` and `2080` p50 before the disconnect | invalid windows |
+
+- Baseline-equivalent p50 is `43.4`-`63.5 ms` across connections (two clusters, cause not isolated). `nobuffer` shows
+  no contribution outside that spread. B2 gives `28.2`-`53.5 ms`: better in two of three paired replicates, worse in
+  one, ranges overlap. **Not adopted; the viewer launcher is unchanged.** In all four B2 runs every decoder error precedes
+  the first `playback restart complete` (the mid-GOP join). Pause counts vary between equal configurations (`3`-`23`) and are not a ranking.
+- No `direct3d` or `gpu-next` window had a VO drop, so micro-buffer variant D was not needed. `mpv` CPU on the
+  `direct3d` software path was `9`-`13 %` of the machine.
+- `gpu` / `d3d11` cannot keep up on this GPU: `ts_fanout` dropped both runs as `slow consumer or send error` after a few
+  seconds (journal: exactly these two since midnight).
+
+### Squares in dark areas
+
+1. **Board pipeline clips shadows (measured).** A synthetic full-range JPEG ramp served as MJPEG through the real
+   pipeline comes out of the encoder as `clip(Y_in, 16, 235)` (mean absolute error `0.5` codes; against a correct
+   full-to-limited scale `9.02`). Source codes `0, 4, 8, 12, 16` all become `16`; `20 -> 19`, `64 -> 63`,
+   `128 -> 127`, `235, 245, 255 -> 235`. Both cameras send full-range JPEG (`yuvj`, `pc`); in one snapshot each,
+   `35.11 %` (phone) and `19.44 %` (USB) of the pixels are at codes `<= 16` (at `0`: `0.30 %` / `0.01 %`). In the run 1A
+   stream (`32` sampled frames) the left / right pane have `13.31 %` / `19.95 %` of the sampled luma at exactly `16` and
+   `0.13 %` / `0.36 %` below. A limited-range player shows `16` as black, so this detail is lost before any client.
+   *Inferred from code, not isolated per stage:* neither RGA colour conversion sets a colour-space mode (YCbCr to RGB888
+   in `src/media/rga_resizer.cpp`, RGB888 to NV12 in `src/net/frame_composer.cpp`); a limited-range matrix in both would
+   give this curve. If so the model and Re-ID input are clipped by the first one; the effect on recognition was not
+   measured. The ramp is gray: chroma and the YCbCr matrix are untested.
+2. **VUI.** `ffprobe` and `trace_headers`: High (`100`), level `3.1`, 8-bit 4:2:0, CABAC, 8x8 transform, progressive,
+   `1` reference, no reordering, VUI present with **`video_signal_type_present_flag = 0`**: no `color_range`, matrix,
+   primaries or transfer. `mpv` assumes `bt.709`, limited, for this `1280x480` stream.
+3. **Quantization.** Slice QP of the first `600` frames: min / p50 / p95 / max `21 / 24 / 25 / 27` (macroblock deltas
+   not included). On the dark ROI of one decoded frame the gradient across 8x8 boundaries is not larger than inside
+   blocks (ratio `0.970`). Block texture is still visible there at `10x` gain, so quantization is not ruled out; CBR
+   against constrained VBR or QP bounds was not ablated.
+4. **Renderer (offline, same file and frame, `time-pos 31.263633`).** Dark ROI: the 8x8 blocks with mean luma `< 24` on
+   the software-converted video screenshot (`2374` blocks, `24.7 %` of the frame). Ratios are boundary / interior mean
+   gradient.
+
+| Output | Ratio 8 / 16 | Flat 8x8 blocks | ROI pixels at `0` | Difference from video ref (mean / max) |
+|---|---|---|---|---|
+| Video screenshot (reference) | `0.970 / 0.979` | `43.9 %` | `51.9 %` | - |
+| `direct3d` window | `1.261 / 1.233` | `56.2 %` | `51.0 %` | `0.572 / 34` |
+| `gpu` / `d3d11` window (same with `output-levels=full`) | `0.939 / 0.928` | `40.2 %` | `51.9 %` | `0.206 / 2` |
+| `gpu` / `d3d11` + `--deband=yes` | `0.906 / 0.905` | `0.0 %` | `43.8 %` | `0.407 / 3` |
+| `gpu` / `d3d11` + `output-levels=limited` (min `7`, mean `19.1`) | `0.931 / 0.939` | `42.0 %` | `0.0 %` | `8.766 / 21` |
+
+One frame, one GPU: on it `direct3d` adds boundary contrast and flat blocks; `gpu` / `d3d11` is closer to the reference
+but not usable live; debanding hides flat blocks and restores nothing; `limited` output only raises black.
+**DXVA2:** `dxva2-copy` never engaged, also from a clean IDR start (`Failed setup for format dxva2_vld: hwaccel
+initialisation returned error`, with `direct3d` and `gpu` / `d3d11`); its `direct3d` screenshot is pixel-identical to the
+software one. The stream's profile, level, chroma format and entropy coding are within DXVA2 H.264 VLD (8-bit 4:2:0,
+Baseline/Main/High up to level `4.1`); this says nothing about driver support, and the `1280x960` level was not read.
+
+**For a later encoder / colour stage (no C++ change here):** choose the YCbCr-to-RGB range per source (full for the JPEG
+cameras; the phone RTSP stream is tagged limited), keep one stated matrix back to limited NV12, write VUI
+`color_range = tv` with matrix, primaries and transfer, and re-baseline Layer A (the model input changes). Re-measure
+dark areas before touching CBR / QP. Tagging the present stream full-range cannot restore the clipped codes.
+
+### Live RTSP probe of the phone (IP Webcam, `/h264_ulaw.sdp`)
+
+H.264 High, level `3.2`, `720x1280`, `yuv420p`, `has_b_frames 0`, `30 fps`, plus PCMU audio (not set up by the frame
+reader). `ffprobe` reports `color_range=tv`, `color_space=gbr`; the latter is implausible for 4:2:0, so do not trust the
+phone's matrix tag. GOP: **`50` frames, `1.67 s`** (IDR). Reader: a minimal RTSP/RTP client, `60 s` per run.
+
+| Run | Average kbit/s | RTP lost | Frame arrival p50 / p95 / p99 / max, ms | `> 60` / `> 80` / `> 100` |
+|---|---|---|---|---|
+| UDP | `15956.6` | `479` of `101981` (`0.47 %`), `0` reordered | `32.35 / 67.49 / 141.06 / 162.43` | `101 / 82 / 73` |
+| TCP, run 1 | `16030.7` | `0` | `31.75 / 66.19 / 147.53 / 237.48` | `105 / 76 / 72` |
+| TCP, run 2 | `16908.8` | `2978` sequence gaps | `31.54 / 69.84 / 148.41 / 635.95` | `109 / 83 / 76` |
+| TCP, run 3 | `17156.6` | `0` (one `4966 ms` RTP timestamp jump) | `31.44 / 71.73 / 149.96 / 187.04` | `126 / 85 / 78` |
+
+Gaps inside TCP are probably sender-side drops (not verified). The `1 s` peak was `18036` (UDP) to `39119` (run 3).
+`ffmpeg` over UDP for `60 s`: exit `0`, `1718` frames, `257` warning lines (missed packets, concealment). Two earlier
+UDP attempts are discarded as invalid: the reader did not recognise RTCP on the RTP port (timestamp statistics
+corrupted). **RTCP SR:** on UDP `1991`
+SR (each with SDES) arrived **on the RTP port**, about one per frame (interval p50 `0.03`, max `0.16 s`). In the first
+`12` samples SR NTP time minus the board clock is `-0.129`..`-0.130 s` (clock offset and delay not separable), and the
+NTP step minus the RTP step of consecutive SR ranges from `-50.67` to `+23.68 ms`: a `capture_ts_us` mapping needs a
+filtered estimate, not the last SR. No SR arrived in any TCP-interleaved run (runs 2 and 3 also logged no RTCP of any type). The `15 s` `ffmpeg` debug run printed
+no RTCP / SR line, which does not show their absence.
+
+### Latency budget (ms)
+
+| Stage | Value | Status |
+|---|---|---|
+| Camera exposure and capture; phone encode | - | not measured |
+| USB transfer; phone-to-board one-way Wi-Fi | - | not measured |
+| Board dequeue -> encoder entry, both sources pooled | `lat` avg median `33.2`, max `107.5`; `dlat` `44.6` / `110.1` | run 1A |
+| H.264 encode | max `1.7` | run 1A |
+| Mux and socket to `ts_fanout` | - | not isolated |
+| `ts_fanout` | p50 `0.20`, p95 `0.23` | offline replay |
+| Board loopback -> client `recv` (no player) | p50 `5.09`, p95 `12.62` | run 1A |
+| Board loopback -> `mpv` frame (includes network and demuxer hold) | p50 `43.4`-`63.5`, p95 `61.5`-`77.3` | `direct3d` baselines |
+| Windows composition, scanout, panel | - | not measured without an external camera |
+
+Encoder-entry latency, encode and the player stage add up to roughly `78`-`98 ms` (a window average, a maximum and
+medians from different runs; **not a percentile**). The K2 latency targets set for this audit (`s0` p50 `<= 120` / p95 `<= 150`; `s1`
+`<= 160` / `<= 220 ms`) are **neither met nor failed**: the unmeasured stages are missing and `lat` is not split by source.
+
+### Verdict
+
+**Go** for the planned `MppH264Decoder + NetRtspSource` (neither exists yet), then `capture_ts_us` sync and paced compositing, **with output-transport work
+in parallel**:
+
+- Composite stream, **one paired `60 s` session**: `22` of `30` client-receive pauses (`73 %`, over the `50 %` threshold set
+  for this audit) start after the board loopback output. A/B the viewer link (wired or 5 GHz against 802.11g). Most are
+  marginal: only `5` of the `30` exceed `80 ms`.
+- Whole chain: the phone link has the most and longest pauses (`89` in `60 s`, max `220 ms`; USB `0`). Sessions differ,
+  so compare these counts only as an indication.
+- **RTSP alone is not expected to remove input pauses:** RTSP counted `101`-`126` per `60 s` against MJPEG's `89`, at
+  `16`-`17 Mbit/s` against `10.02 Mbit/s` (over `80 ms` they are level: RTSP `76`-`85`, MJPEG `81`; separate sessions). Do not use fewer pauses as the stage's acceptance criterion; absorbing them
+  belongs to the pacing stage. Start with RTSP/TCP and try a lower phone bitrate.
+- The shadow clipping is independent of this order; the RTSP source (limited) makes a per-source range choice necessary.
+
+### Not run
+
+- Everything specific to the ATI HD 3400: its PCI ID, UVD, driver `8.970.100.0`, DXVA2, renderers and CPU load.
+- Hardware against software decode bit-exactness: DXVA2 did not engage on the GM965.
+- EVR / Avivo-style driver post-processing: no EVR player test (K-Lite Codec Pack `20.2.0 Full` is installed; its
+  players were not run), and screen output cannot be verified without filming it.
+- OpenGL variants (OpenGL `1.1`); a `gpu-next` offline screenshot (none produced, cause not diagnosed); variant D.
+- Glass-to-glass latency, per-source board latency, the phone's Wi-Fi band and signal, simultaneous four-link capture.
+- Chroma transfer, the board's YCbCr matrix, per-stage attribution of the clip, its effect on inference, a CBR / VBR / QP
+  ablation. `watch.bat` does not exist on this viewer and its launcher script was not changed.
+- C++ build, unit, TSan and clang-tidy gates and Layer A (docs only).
