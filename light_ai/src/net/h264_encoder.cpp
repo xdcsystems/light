@@ -15,6 +15,7 @@ extern "C"
 #include "core/log.hpp"
 #include "core/param_set_cache.hpp"  // annexb::is_idr
 #include "net/h264_encoder.hpp"
+#include "net/stream_color.hpp"
 
 namespace
 {
@@ -49,6 +50,12 @@ H264Encoder::H264Encoder( const EncoderConfig& cfg, const Log& log ) : log_( log
     // hwdevice/hwframes pools entirely (encode_init returns early).
     ctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
     ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
+    // The SPS VUI: set before avcodec_open2(), where the wrapper hands the
+    // four fields to MPP, which writes them into the SPS it generates.
+    ctx->color_range = stream_color::kRange;
+    ctx->colorspace = stream_color::kMatrix;
+    ctx->color_primaries = stream_color::kPrimaries;
+    ctx->color_trc = stream_color::kTransfer;
     // net-fps 0 = follow the source. The codec gets the native
     // MPEG-TS time base (1/90000) and stamps pts from the real publish
     // times (VFR): single view follows every publish, multi-view the fastest

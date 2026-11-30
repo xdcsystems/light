@@ -178,9 +178,12 @@ Status FrameComposer::flush_canvas( MppBuffer out )
     if ( out == nullptr )
         return {};
     const rga_buffer_t cvs = rgb888( canvas_.buf[0], lay_ );
+    rga_buffer_t dst = nv12( out, lay_ );
+    // Full-range RGB -> limited-range BT.709, as the SPS VUI states (net/stream_color.hpp).
+    dst.color_space_mode = IM_RGB_TO_YUV_BT709_LIMIT;
     const im_rect full { 0, 0, lay_.w, lay_.h };
     im_opt_t opt = rga3_opt();
-    return rga_check( improcess( cvs, nv12( out, lay_ ), {}, full, full, {}, -1, nullptr, &opt, IM_SYNC ),
+    return rga_check( improcess( cvs, dst, {}, full, full, {}, -1, nullptr, &opt, IM_SYNC ),
                       log_, "enc: RGA canvas->NV12 failed" );
 }
 
@@ -201,7 +204,9 @@ Status FrameComposer::compose_idle( const bool* absent, int nabs, int /*slot*/, 
     // Multi-view: convert the NV12 plate tile into every absent cell of the
     // persistent RGB888 canvas that does not hold it already; live cells keep
     // their last picture + 1:1 overlay.
-    const rga_buffer_t cvs = rgb888( canvas_.buf[0], lay_ );
+    rga_buffer_t cvs = rgb888( canvas_.buf[0], lay_ );
+    // The plate is limited-range NV12 already: the inverse of flush_canvas(), never a _FULL mode.
+    cvs.color_space_mode = IM_YUV_TO_RGB_BT709_LIMIT;
     for ( int s = 0; s < lay_.nsrc; ++s )
     {
         if ( !tile_absent( absent, nabs, s ) || same( bands_[s], plate_band() ) )
