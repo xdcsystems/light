@@ -146,12 +146,26 @@ Status NetRtspSource::setup_device( const std::string& url )
         return warn( errno_status( Errc::Failed, "eventfd failed", errno ) );
     gate_.worker_stop.store( false, std::memory_order_release );
     gate_.attaching = true;
-    Status st = connect_and_prime( url, false );
-    const bool cancelled = raised( gate_.stop ) || raised( gate_.prober_quit );
-    if ( !st.ok() && st.code() != Errc::Absent && !cancelled )
+    Status st;
+    switch ( transport_ )
     {
-        log_.warn() << "net-src: " << shown_url( url ) << ": rtsp over udp: " << st << " - trying tcp\n";
-        st = connect_and_prime( url, true );
+        case RtspTransport::Tcp:
+            st = connect_and_prime( url, true );
+            break;
+        case RtspTransport::Udp:
+            st = connect_and_prime( url, false );
+            break;
+        case RtspTransport::Auto:
+        {
+            st = connect_and_prime( url, false );
+            const bool cancelled = raised( gate_.stop ) || raised( gate_.prober_quit );
+            if ( !st.ok() && st.code() != Errc::Absent && !cancelled )
+            {
+                log_.warn() << "net-src: " << shown_url( url ) << ": rtsp over udp: " << st << " - trying tcp\n";
+                st = connect_and_prime( url, true );
+            }
+            break;
+        }
     }
     if ( !st.ok() )
     {

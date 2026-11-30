@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "config/config.hpp"
 #include "core/log.hpp"
 #include "core/rga_limits.hpp"
 #include "source/usb_node_locator.hpp"
@@ -31,6 +32,7 @@ struct FakeDevice
     int detaches = 0;
     bool net = false;
     bool rtsp = false;
+    RtspTransport rtsp_transport = RtspTransport::Auto;  // what use_rtsp() was given
     std::vector<std::string> trials;
     std::string opened;
     // frame path
@@ -62,7 +64,11 @@ public:
 
     void use_camera() { d_.net = false; }
     void use_net() { d_.net = true; }
-    void use_rtsp() { d_.rtsp = true; }
+    void use_rtsp( RtspTransport transport = RtspTransport::Auto )
+    {
+        d_.rtsp = true;
+        d_.rtsp_transport = transport;
+    }
     void set_cancel( const std::atomic<bool>*, const std::atomic<bool>* ) noexcept {}
     void set_wake_fd( int ) noexcept {}
     int poll_fd() const noexcept { return d_.poll_fd; }

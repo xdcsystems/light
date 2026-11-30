@@ -3613,3 +3613,116 @@ evidence here: with the asynchronous output stage it reads `0.0` with a viewer t
   than `45 s` with the final code.
 - The USB camera in a controlled brighter light.
 - A measurement of how long the worker retries at the `2 ms` floor on the board.
+
+## Manual session: phone RTSP bitrate lowered to about 5 Mbit/s (2026-11-30)
+
+A manual session on the board. **Its figures are recorded as handed over with the `--rtsp-transport` task; its raw
+logs were not found locally, so they were not re-checked.**
+
+- The bitrate of `s1` (IP Webcam, RTSP H.264, `720x1280` at `30` fps) went from about `16.0` to `4.98 Mbit/s`
+  (`kbps=4981`) with the app's `2500 Kbit/s` preset, so the preset is not the delivered rate. The GOP is not
+  controlled; `50` frames took `1.62..1.71 s`.
+- **Buffer hypothesis dropped.** The RTSP source section above ("Where the loss is") measured no growth of the
+  system-wide `Udp RcvbufErrors` in two of three runs (`+2` in the third) and no FFmpeg UDP FIFO overrun, so the
+  losses of those two runs happened before the receive socket. A larger receive buffer is not treated as the fix.
+- With a viewer, in windows without loss: `s1 dq_max` `90.6..133.7 ms`, `eagain=0`, `aoi` `71..72 ms`.
+- One lost UDP packet in the same manual run (`RTP: missed 1`, then `errinfo=16`, `resyncs=2`, the `mpp_rkvdec2`
+  reset count in `dmesg` from `116` to `118`; described in the session as a radio loss, the loss point was not
+  measured) gave `s1 dq_max = 299.3 ms` in its window. A freeze of up to one GOP (about `1.67 s`) is the risk; it is
+  not that measured figure.
+- **Statistical reliability, as handed over:** `-97.5 %` proven, `-82.9 %` borderline, `-53.1 %` indicative only. The
+  hand-over does not name the quantity behind each figure, so do not cite them without the session's own data.
+
+## RTSP transport option and `udp` / `tcp` A/B, Tier 1 (branch `feat/rtsp-transport-option`, 2026-11-30)
+
+### What changed
+
+- `--rtsp-transport auto|tcp|udp` (INI key `rtsp_transport`, default `auto`), one value for all `rtsp://` sources:
+  `Config::rtsp_transport` is copied into every `SourceEndpoint` after both parameter layers and passed through
+  `MediaSource::use_rtsp()` to `NetRtspSource`.
+- `NetRtspSource::setup_device()`: `auto` is unchanged (UDP first; TCP when that attempt fails, unless the status is
+  `Absent` or the attach was cancelled). `tcp` makes no UDP attempt, and `udp` has no TCP fallback. The registry has
+  `30` entries.
+
+### Primary sources and anti-patterns avoided
+
+- [FFmpeg RTSP protocol options](https://ffmpeg.org/ffmpeg-protocols.html#rtsp): `rtsp_transport`.
+- [RFC 2326, section 10.12](https://www.rfc-editor.org/rfc/rfc2326#section-10.12): RTP / RTCP interleaved in the RTSP
+  TCP connection.
+- [`libavformat/rtsp.c`](https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/libavformat/rtsp.c): the default reorder queue
+  is empty over TCP; the default maximum reordering delay of a demuxer is `100 ms`. A skipped SDP media section
+  (`allowed_media_types`) creates no stream.
+- [`libavformat/rtpdec.c`](https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/libavformat/rtpdec.c), `finalize_packet()`:
+  the RTCP sender report enters `pts` only when the context has more than one stream. With the video stream alone,
+  `pts` that the depacketizer did not set comes from the RTP timestamp. So **a missing sender report does not by
+  itself give `AV_NOPTS_VALUE`**, and `clock_resyncs=0` says nothing about sender reports. Read in the sources of the
+  installed build (its `libavformat` does not differ from the upstream `8.1` base). Whether this sender sends reports
+  over TCP was not captured.
+- Avoided: a silent fallback when the user forces a transport, a new retry loop, socket or buffer tuning, and the
+  assumption that TCP is smoother or has less latency without a measurement.
+
+### Gate and Layer A
+
+- Full gate (`BUILD_ON_A76=1`, run by `board-check`) green: unit `74` suites / `11,056` checks, TSan `11` suites /
+  `6,276` checks, both tidy passes `0` findings, `rules_lint.sh` `257` files (`7` allowed).
+- **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are byte-identical to `reference/ref_evening.csv`
+  (`6bbc3d74bccfadb2`). **Layer B:** `reference_chain` passed (`44` checks).
+
+### Live ABAB: `tcp`, `udp`, `tcp`, `udp`
+
+USB `s0` + phone RTSP `s1` at about `5 Mbit/s`, `--pool 3`, follow-source H.264 preview, a TCP viewer on the board
+that read and discarded the stream. `60 s` per slot, `2 s` between slots, the same binary and local config, only
+`--rtsp-transport` differs. All four slots exited by the `SIGINT` timer (`124`) with the requested transport; none was
+repeated or rejected. `[perf]` figures drop the first window (`10` windows kept); counters and the session summary
+cover the whole slot. `aoi` / `skew` averages are admit-weighted.
+
+| Figure | `tcp` 1 | `udp` 1 | `tcp` 2 | `udp` 2 |
+|---|---|---|---|---|
+| `units` / `pictures` | `1769 / 1769` | `1786 / 1752` | `1773 / 1773` | `1767 / 1700` |
+| `bytes` / `kbps` | `36755915 / 4994` | `38719367 / 5209` | `36825435 / 4989` | `36750308 / 4992` |
+| `superseded_total` / `clock_resyncs` | `12 / 0` | `11 / 0` | `12 / 0` | `12 / 0` |
+| `resyncs` / `dropped` | `0 / 0` | `2 / 2` | `0 / 0` | `2 / 2` |
+| `RTP: missed` lines (packets) / `errinfo` lines | `0 (0) / 0` | `4 (4) / 2` | `0 (0) / 0` | `3 (3) / 2` |
+| `mpp_rkvdec2 ... resetting` delta | `0` | `4` | `0` | `0` |
+| UDP receive errors / unknown port, deltas | `0 / 0` | `0 / 37` | `0 / 0` | `0 / 19` |
+| `s1 dq_max` min / median / max, ms | `117.2 / 133.8 / 205.1` | `88.2 / 120.2 / 230.8` | `109.2 / 122.8 / 167.7` | `103.9 / 124.2 / 527.1` |
+| Kept windows with `s1 dq_max > 200 ms` | `1` | `3` | `0` | `3` |
+| `s0 dq_max` min / median / max, ms | `52.0 / 52.3 / 55.2` | `52.0 / 52.3 / 52.8` | `52.0 / 52.3 / 52.9` | `52.0 / 52.0 / 56.2` |
+| `aoi` avg / max, ms | `73.8 / 210.0` | `73.1 / 210.0` | `72.6 / 126.0` | `74.6 / 261.7` |
+| `skew` avg / max, ms | `39.1 / 141.1` | `40.2 / 180.3` | `39.0 / 118.1` | `42.0 / 689.7` |
+| `dt_hist` `<10 / 10-30 / 30-50 / >=50` | `0/33/998/191` | `1/34/1052/154` | `0/44/1097/113` | `0/40/1072/139` |
+| Share of `30-50 ms` | `81.67 %` | `84.77 %` | `87.48 %` | `85.69 %` |
+| `dt_max`, ms | `52.4` | `52.9` | `53.2` | `53.4` |
+| `deadline_miss` / `minflt` / `majflt` | `0/0/0` | `0/0/0` | `0/0/0` | `0/0/0` |
+| Peak `VmRSS`, kB | `354300` | `363100` | `354544` | `366468` |
+
+- **Loss:** only the `udp` slots lost packets. By window: `tcp` had one kept window of `20` above `200 ms` (`205.1`,
+  `tcp` 1) with no loss, warning or reset logged in it. `udp` had `6` of `20`: `5` windows with a logged loss
+  (`204.1`, `230.8`, `221.0`, `527.1`, `239.6 ms`) and `1` without one (`216.2 ms`, right after the `239.6 ms`
+  window). Without those five loss windows `udp` spanned `88.2..216.2 ms`, `tcp` `109.2..205.1 ms`.
+- Four of the five kept `udp` loss windows logged a missed packet without a decoder reset; whether the picture was
+  damaged was not checked. `max delay reached` lines appeared only in the `udp` slots.
+- The first window of both `udp` slots, which the aggregation drops, had a decoder reset and `s1 dq_max` of
+  `1011.1` and `1408.0 ms` (`tcp`: `124.0` and `187.8 ms`).
+- **The cause of the `205.1 ms` `tcp` window is not established:** a pause at the sender, a TCP retransmission with
+  head-of-line blocking and a network delay were not told apart (no packet capture, no sender-side counters).
+- `aoi` average, `tcp` against the paired `udp` slot: `+0.7` and `-2.0 ms`. The `30-50 ms` share and the number of
+  intervals of `50 ms` or more favour `udp` in pair 1 and `tcp` in pair 2.
+
+**Decision for the board's local config: it stays `auto`.** The criteria were fixed before the runs: in both pairs
+`tcp` had to show no missed packet, resync, drop or decoder reset, no worse `aoi` than `udp`, and `s1 dq_max` of at
+most `200 ms`. All but the last held; pair 1 missed it by `5.1 ms` in one window. In these four slots `tcp` lost no
+picture and had no loss freeze, so this is a threshold decision, not evidence that `udp` is better.
+
+### Not run
+
+- A longer or repeated ABAB, the reverse order, or controlled (injected) loss; the loss of the `udp` slots was
+  whatever the link did, and scene and light were not controlled.
+- A packet capture or sender-side statistics, so the source of the long gaps without loss and the presence of RTCP
+  sender reports are not measured.
+- The external Windows viewer, glass-to-glass latency, or a visual check for picture damage. The only viewer was on
+  the board and discarded the stream.
+- Live `auto` in this A/B, the live TCP fallback of `auto`, a forced `udp` against a server that only serves TCP, and
+  two or more RTSP sources.
+- A stop or unplug during a TCP session (a stalled TCP stream), a soak longer than `60 s`, other bitrates, and the
+  run without a viewer.
