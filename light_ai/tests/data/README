@@ -18,6 +18,8 @@ ref_evening_raw.csv -- layer B of the reference detections (issue #32, reference
     track dies by time -- the clip alone never kills one. Made with:
     awk -F, '/^[0-9]/{f=$1} ((f>=440 && f<=566) || (f>=700 && f<=800)) && !/^sm,/' \
         reference/ref_evening.csv > tests/data/ref_evening_raw.csv
+    The fixture was cut from the baseline of that time and is not re-cut when the reference CSV is
+    re-based (the command then gives other lines): the golden pins the tracker chain on this input.
 
 ref_evening_golden.txt -- the output of test_reference_chain.cpp: the clip segment on that
     fixture, then two synthetic segments generated in the test code ("crossing": two
