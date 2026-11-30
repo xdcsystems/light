@@ -16,7 +16,7 @@ The relay stays idle on upstream until the first viewer connects and closes `127
 
 ## Test Machine & Stream Profile
 
-- **Client hardware:** Intel Core 2 Duo T9550, ATI Mobility Radeon HD 3400 (legacy driver `8.970.100.0`, 2013-04-24 — final release for this series), DirectX 10.1 (exposes D3D11 feature level `10_1`), UVD2 H.264 decode via DXVA2, OpenGL without `WGL_NV_DX_interop`.
+- **Client hardware:** Intel Core 2 Duo T9550, ATI Mobility Radeon HD 3400 (legacy driver `8.970.100.0`, 2013-04-24 — final release for this series), DirectX 10.1 (exposes D3D11 feature level `10_1`), UVD+ H.264 decode via DXVA2, OpenGL without `WGL_NV_DX_interop`. On the decoder name: the HD 3400 is `RV620`, which [Wikipedia: Unified Video Decoder](https://en.wikipedia.org/wiki/Unified_Video_Decoder) puts in the first UVD generation (the HD 3000 variant is called UVD+; UVD 2 starts with `RS780` / `RV770`), and the Linux driver code for the first generation, [`uvd_v1_0.c`](https://code.woboq.org/linux/linux/drivers/gpu/drm/radeon/uvd_v1_0.c.html), names `RV620`. Earlier revisions of this page said UVD2. The driver above and the PCI ID (`1002:95c4`, A/B fact 1) are earlier records, not re-read in the 2026-11-30 audit, which could not reach this machine (see [the second viewer](#second-legacy-viewer-intel-gm965-audit-of-2026-11-30)).
 - **Player:** Windows `mpv` (`v0.37+` / `0.41`, 32-bit or 64-bit; use `mpv.exe` for GUI/scheduled launch or `mpv.com` console host when interactive stdout/stderr logs are needed).
 - **Stream:** H.264/MPEG-TS over TCP pull (`tcp://<board-ip>:1234?timeout=5000000`, confirmed by demuxer `"Found 'mpegts' at score=100"`), across canonical output canvases: 1-source follows the startup aspect of the source, before automatic rotation (4:3 `640x480`, 16:9 `640x360`, 9:16 `368x640` only with an explicit `--src-rot`, e.g. `0`; a portrait source under automatic rotation `640x480`; offline at startup `640x480`), `1280x480` (2-source side-by-side), and `1280x960` (3–4-source 2×2 grid).
 - **Cadence & INI defaults:** Production defaults in `light_ai/scripts/light_ai.ini.example` set `net_fps = 0` (VFR follow-source), `net_bitrate = 2000` kbps, and `net_gop = 75`. Multi-view VFR is paced by the fastest active source (at most `~30 fps`), and rate control runs at `nominal_fps=30`, so the elementary stream scales with the paced rate: about `2000 kbps` at `30 fps`, about `1333 kbps` at `20 fps` (single view too). A 1-camera USB capture on the board on 2026-11-29 (`640x480`, `gop 75`, `20.00 fps`, `614` frames) measured `1337.6 kbps` elementary stream (the formula gives `1333.3`) and `1.45 Mbps` on wire (MPEG-TS bytes, `8.5 %` over the elementary stream). An earlier 2-cam run on 2026-11-29 (`1280x480`, `28.2 fps` over an `18 s` capture) measured `1869 kbps` elementary stream and `2.03 Mbps` on wire. `net_gop = 75` keeps periodic IDR bursts about `2.5 s` apart at `30 fps` (`2.6–2.7 s` in that run, against about `1 s` for auto, which is `30` frames) to keep 2.4 GHz Wi-Fi queue spikes bounded. USB camera pacing is a discrete firmware state `{20, 25, 30}` FPS — minor cadence differences reflect camera pacing, not a player defect.
@@ -24,6 +24,8 @@ The relay stays idle on upstream until the first viewer connects and closes `127
 ## Recommended Launch (Product Path: Software Decode + `direct3d` / Low-Latency `mpv`)
 
 No `%APPDATA%\mpv\mpv.conf` is required (and `--no-config` isolates the viewer from any existing user config); pass all flags on the command line.
+
+**Port:** the commands in this section show the board's own single-viewer port `:1234`. Where [`modules/ts_fanout`](../modules/ts_fanout/README.md) is deployed, the product viewer port is `:1236`; replace `1234` with `1236`.
 
 **Verified low-latency one-shot (GUI / headless launch):**
 
@@ -56,6 +58,7 @@ mpv.com --no-config --vo=gpu --gpu-api=opengl --gpu-context=win --hwdec=dxva2-co
 ### Option Rationale
 
 - **`--demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096`:** Eliminates demuxer pre-buffering (`--profile=low-latency` alone can still accumulate readahead after transient Wi-Fi stalls) and caps `libavformat`'s AVIO read buffer to `4 KiB` so incoming TS packets reach the decoder immediately (`Total Cache` stays at `~8–11 KiB` / `0.0 s`).
+- **`fflags` and the profile:** on the `mpv` `v0.37.0-709` build of the 2026-11-30 audit, `--profile=low-latency` already contains `demuxer-lavf-o-add=fflags=+nobuffer`, so adding `+nobuffer` again changes nothing. To override `fflags`, put the option **after** `--profile` (the audit placed all its variants after it and did not test the other order). `+nobuffer+noparse+nofillin` is **not** part of the recommended command: see the audit below.
 - **`--framedrop=vo` (without `--untimed`):** Keeps `mpv` in timed PTS mode while permitting video-output frame drops to catch up cleanly after a brief network stall without building multi-second queue lag. **Never use `--untimed`**: it drains faster than real time, hits the live edge, and triggers `(Buffering)` every `2–3 s`.
 - **`--no-config --save-position-on-quit=no --no-resume-playback --idle=no --keep-open=no --force-window=no --no-terminal --no-audio`:** Isolates playback from stale `%APPDATA%\mpv\mpv.conf` or `watch_later/` state, skips audio/window-idle overhead, and exits cleanly on socket drop so an external reconnect loop restarts immediately.
 - **`?timeout=5000000` (or `--network-timeout=5`):** Sets a 5 s TCP socket timeout in `libavformat` (microseconds in the URL query parameter) so the player exits and reconnects cleanly when the board restarts or drops the socket.
@@ -102,6 +105,38 @@ ffplay -fflags nobuffer -rtbufsize 100k tcp://<board-ip>:1234
 9. **Board-side stream health (`master`):** With `TCP_NODELAY`, `64 KiB` `SO_SNDBUF`, `16 KiB` `TCP_NOTSENT_LOWAT`, `5 s` send timeout, `max_delay=0`, `flush_packets=1`, `+pat_pmt_at_frames+resend_headers`, `omit_video_pes_length=0` (video PES carry their length when it fits in 16 bits, so a `libavformat` demuxer no longer waits for the next frame's PES start to emit a packet: one frame less of demuxer hold; at about `29 fps` an offline paced `ffprobe` pipe replay of one board capture, against a copy with those lengths zeroed, gave `69.3 -> 33.4 ms` hold p50), `300 ms` `BasicPacketQueue` with `SessionPtsFilter` muxer-space flush rebase, and `2000 kbps / gop 75` multi-view defaults (the soak behind the following result ran with `gop 50` at about `20 fps` and was not repeated on a viewer with `gop 75` at the faster pace), timed mode with `--demuxer-readahead-secs=0 --demuxer-lavf-buffersize=4096 --framedrop=vo` ran with **zero** `(Buffering)` stalls (`~8–11 KiB` / `0.0 s` cache) and **zero** dropped frames. Separately, a `5 min` board loopback soak on 2026-11-29 (`gop 75`, `2` cameras, about `29.1 fps` out, `ffmpeg` as the consumer) had `0` `qflush` / `clamp` / `eagain` and `0` `ffmpeg` or app warnings; it covers no Wi-Fi, `mpv` or display ([state.md](state.md)).
 10. **Render path A/B (`mpv` 0.41, `640x480` @ `20 FPS`):** `gpu-next/d3d11` (`~10.7–11.5 ms` fresh, `~1.5 ms` redraw) vs `gpu/opengl` (`~4.0–4.1 ms` fresh, `~0.15–0.26 ms` redraw); both are well within the `50 ms` budget with `0` dropped frames, while `--vo=direct3d` provides the lowest-overhead default across 32-bit/64-bit `mpv` builds.
 
+## Second Legacy Viewer (Intel GM965): Audit of 2026-11-30
+
+A different machine from the one above: Core 2 Duo T9500, Intel GM965 (`8086:2A02`, driver `8.15.10.2697`), Windows
+build `19045`, `mpv` `v0.37.0-709-g765a43a0`, 802.11g at `54 Mbps`. Nothing here transfers to the ATI HD 3400.
+Stream: `1280x480` through `:1236`. Method, tables and limits: [state.md](state.md), the end-to-end audit entry.
+
+| Output | Live result on this GPU |
+|---|---|
+| `--vo=direct3d --hwdec=no` | Keeps up: `0` VO drops, `9`-`13 %` CPU. **Remains the recommendation** |
+| `--vo=direct3d --hwdec=dxva2-copy` | DXVA2 does not initialise; automatic software fallback (only logged), no gain |
+| `--vo=gpu --gpu-api=opengl` | Does not start: the desktop session offers OpenGL `1.1` |
+| `--vo=gpu --gpu-api=d3d11` (with or without `--deband=yes`) | Too slow: lag passed `1.5 s`, `ts_fanout` dropped it within seconds |
+| `--vo=gpu-next --hwdec=dxva2-copy` (software fallback) | Ran `40 s` without drops at about `644 ms` p50 lag |
+
+Latency from the board's loopback output to the `mpv` frame on the `direct3d` baseline: p50 `43`-`64 ms` from one
+connection to another. `+nobuffer+noparse+nofillin` gave p50 `28`-`53 ms`: better in two of three paired replicates and
+worse in one, so it is not adopted. Removing `nobuffer` stayed inside the baseline spread. No micro-buffer variant was
+needed. The viewer's launcher script was left unchanged (this machine has no `watch.bat`).
+
+### Squares and Flat Black in Dark Areas
+
+- **The shadow detail at source codes below `16` is lost on the board; no viewer setting restores it.** The pipeline outputs `clip(Y, 16, 235)` of a
+  full-range camera JPEG (measured with a gray ramp), so source codes `0`-`16` arrive as one value, shown as black.
+  `--video-output-levels=limited` only raises black to gray.
+- The stream carries no `color_range` or matrix tag. `mpv` assumes limited `bt.709` for `1280x480`; the board's matrix
+  is not measured, so colour accuracy is not established.
+- Block-boundary contrast in the dark region of one frame, offline: the decoded video `0.97` (`1.0` = no excess),
+  `direct3d` `1.26` with more flat 8x8 blocks (`56 %` against `44 %`), `gpu` / `d3d11` `0.94`, with `--deband=yes`
+  `0.91` and no flat blocks. The `gpu` / `d3d11` paths with less block contrast are not usable live on this GPU.
+- Encoder quantization is not ruled out (block texture shows at `10x` gain; CBR / QP were not ablated). DXVA2 / EVR
+  driver post-processing was not examined.
+
 ## Diagnostic Cheat Sheet (PowerShell)
 
 ```powershell
@@ -129,7 +164,8 @@ mpv.com --no-config --vo=gdi --profile=low-latency --demuxer-readahead-secs=0 --
 # Measure startup timing ("playback restart complete" in log)
 mpv.com --no-config --vo=null --frames=30 --profile=low-latency --log-file=C:\mpv64\log.txt tcp://<board-ip>:1234
 
-# Verify option acceptance (empty output = accepted)
+# Verify option acceptance: no line may name an option you passed. For tcp:// input the audit build logged five libmpv
+# defaults in every audit run (reconnect, reconnect_delay_max, user_agent, tls_verify, icy); those are expected
 mpv.com --no-config -v --frames=1 --log-file=C:\mpv64\opt.log tcp://<board-ip>:1234
 Select-String -Path C:\mpv64\opt.log -Pattern "Could not set"
 
