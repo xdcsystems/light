@@ -23,6 +23,7 @@ void test_yolo_decoder( TestRun& t );
 void test_geometry( TestRun& t );
 void test_jpeg_probe( TestRun& t );
 void test_byte_window( TestRun& t );
+void test_rtp_clock( TestRun& t );
 void test_http_url( TestRun& t );
 void test_http_head( TestRun& t );
 void test_multipart_reader( TestRun& t );

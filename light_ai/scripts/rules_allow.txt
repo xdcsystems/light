@@ -10,5 +10,6 @@ src/npu/rknn_engine.cpp nolint custom-no-const-cast
 # by us. The reason sits in the NOLINT.
 src/config/config_file.cpp nolint misc-const-correctness
 src/net/tcp_avio.cpp nolint misc-const-correctness
+src/source/net_rtsp_source.cpp nolint misc-const-correctness
 tests/test_main.cpp nolint misc-const-correctness
 tests/tsan_main.cpp nolint misc-const-correctness

@@ -106,7 +106,13 @@ namespace
         CHECK( t, error_text( { "--net-fps", "121" }, "invalid value for --net-fps: '121' (expected 0..120)\n" ) );
         CHECK( t, error_text( { "--net-bitrate", "999" }, "invalid value for --net-bitrate: '999' (expected 1000..100000 kbps)\n" ) );
         CHECK( t, error_text( { "--net-src", "ftp://c/s" },
-                              "invalid value for --net-src: 'ftp://c/s' (expected http://host:port/path)\n" ) );
+                              "invalid value for --net-src: 'ftp://c/s' (expected http://host:port/path or rtsp://host[:port]/path)\n" ) );
+        CHECK( t, rejected( { "--net-src", "rtsps://c/s" } ) );
+        CHECK( t, rejected( { "--net-src", "rtsp:/c/s" } ) );
+        CHECK( t, rejected( { "--net-src", "rtsp://" } ) );
+        CHECK( t, rejected( { "--net-src", "rtsp:///s" } ) );
+        CHECK( t, rejected( { "--net-src", "RTSP://c/s" } ) );
+        CHECK( t, rejected( { "--net-src", "rtsp://c/s", "--src-rot", "45" } ) );
         CHECK( t, error_text( { "--device", "" }, "invalid value for --device: '' (expected /dev/videoN)\n" ) );
         CHECK( t, error_text( { "--cal-dir", "" }, "invalid value for --cal-dir: '' (expected non-empty path)\n" ) );
         CHECK( t, error_text( { "--net-h264" },
@@ -319,6 +325,20 @@ namespace
                               "    light_ai --box-log build/boxes.csv --box-log-ts\n" ) );
         CHECK( t, rejected( { "--box-log", "", "--box-log-ts" } ) );
     }
+
+    // rtsp:// selects the RTSP source; --src-rot binds to it like to any other source.
+    void check_rtsp_source( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli cli;
+        CHECK( t, parse( cli, { "--net-src", "rtsp://cam:8080/h264.sdp", "--src-rot", "90", "--net-src", "http://cam/s" } )
+                      == Status::Run );
+        const Config& c = cli.config();
+        CHECK( t, c.sources.size() == 2 );
+        CHECK( t, c.sources[0].kind == SourceKind::NetRtsp && c.sources[0].uri == "rtsp://cam:8080/h264.sdp" );
+        CHECK( t, c.sources[0].rot_deg == 90 && !c.sources[0].rot_auto );
+        CHECK( t, c.sources[1].kind == SourceKind::NetMjpeg && c.sources[1].rot_auto );
+    }
 }  // namespace
 
 void test_config( TestRun& t )
@@ -327,6 +347,7 @@ void test_config( TestRun& t )
     check_stage6_options( t );
     check_net_gop( t );
     check_box_log_ts( t );
+    check_rtsp_source( t );
     check_int_front_end( t );
     check_cal_dir_order( t );
     texts( t );

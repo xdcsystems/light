@@ -3343,3 +3343,140 @@ Each picture was compared with a software decode by libavcodec (per-frame MD5).
 - The `errinfo` / `discard` drop path, the unsupported-format path, and a simulated packet loss.
 - A full DPB (`16` buffers held), a long soak, and the RAM budget with `RKVDEC` inside the live pipeline.
 - A phone setup file under `/etc/light_ai/` does not exist on this board; the dump used the known phone camera.
+
+## RTSP H.264 network source and RtpClock, Tier 3 (branch `feat/rtsp-h264-network-source`, 2026-11-30)
+
+`--net-src rtsp://host[:port]/path` pulls H.264 over RTSP and delivers decoded `dma-buf`s through the pre-decoded
+source contract. `--net-src http://...` (MJPEG) is unchanged.
+
+### What changed
+
+- **`NetRtspSource`** (`source/net_rtsp_source.hpp`): libavformat as the RTSP / RTP demuxer only, `MppH264Decoder`
+  fed one access unit per packet (split mode off) on a worker pinned to the A55 cores (`SCHED_OTHER`), a latest-frame
+  slot behind its own `eventfd` and a `PiMutex`. RTP over UDP first, TCP when the UDP attempt fails after the server
+  answered. A decoder error, a dropped or a corrupt picture resets the decoder and waits for the next key frame; the
+  SDP parameter sets prefix the first unit after a start or a reset. A new size, stride or colour mode ends the
+  session (`Lost`). The wake fd of `StopFlag` is only polled. The worker takes every unit; only decoded pictures are
+  superseded (counted).
+- **A detach does not join the worker.** `BasicSourceChannel::detach()` calls `MediaSource::detach_device()`: for
+  RTSP it releases the held picture and raises the worker's stop flag; the join and the close belong to the next
+  `setup_device()` (the prober) or the destructor. The packet sources tear down there as before.
+- **`RtpClock`** (`core/rtp_clock.hpp`, host-tested): maps RTP media time onto the local steady clock with a
+  minimum-delay offset, a slow upward correction and a resync on jumps; its output is strictly increasing.
+- **`MppH264Decoder::init(split_mode)`**; `get_frame()` now releases a frame returned together with an error.
+- **Wiring:** `SourceKind::NetRtsp`, `MediaSource::use_rtsp()`, the `--net-src` scheme check,
+  `pin_current_thread_to_little_cores()`. `rules_allow.txt` gained one site: the `AVIOInterruptCB` callback of
+  `net_rtsp_source.cpp` (`misc-const-correctness`, the callback type is fixed by FFmpeg).
+
+### SDK facts checked before coding (the FFmpeg 8.1.3 source of the installed build)
+
+- `rtpdec_h264` asks for full parsing (`AVSTREAM_PARSE_FULL`), so `av_read_frame()` returns whole access units.
+  **The same parser releases unit N when unit N + 1 begins: about one frame interval of delay inside the demuxer.**
+  No latency figure below includes it: the receive time is taken when `av_read_frame()` returns.
+- A failed `avformat_open_input()` frees the caller's context. `avformat_network_init()` is paired with the source's
+  own `NetworkInit` member.
+- `flags=low_delay` is a codec option that the RTSP demuxer leaves unused; `fflags=nobuffer` is a format option.
+- The TEARDOWN of `avformat_close_input()` writes through the interrupt callback, so the close runs with its own
+  `500 ms` deadline that ignores the stop flags.
+- RTP loss is only logged (`RTP: missed N packets`); the packet is not marked corrupt. The decoder's `errinfo` is
+  what catches it.
+- Host name resolution (`getaddrinfo`) in `tcp.c` blocks and cannot be interrupted.
+
+### Live: USB camera (`s0`) + phone (`s1`), `--pool 3`, H.264 preview with a loopback TCP viewer
+
+Three RTSP runs (`40`, `40`, `24 s`) and one `40 s` baseline of the same binary with the phone as `http://` MJPEG.
+
+- **Transport:** UDP. Input `720x1280` at `30 FPS`, about `16.0 Mbit/s`; stride `720x1280`, mode `Bt709Limited`
+  (`color_range` limited, `color_space` `RGB` -> the fallback by height). Auto-orientation locked `270 deg`. One
+  picture taken from the preview stream showed clean `s1` content with natural colours (a visual check only).
+- **Rates:** `52.5 / 53.2 / 53.6 FPS` in total (MJPEG baseline `54.3`); the difference includes the units skipped
+  while waiting for a key frame. `minflt = majflt = 0` in every `[perf] rt` window. No RGA error line.
+
+| `s1` figure (`40 s` runs, `5 s` windows) | RTSP run 1 | RTSP run 2 | MJPEG baseline |
+|---|---|---|---|
+| Frames per window, windows without loss | `150` | `149..151` | `145..152` |
+| `dq_max`, windows without loss, ms | `96..110` | `99..117` | `95..156` |
+| `dq_max`, windows with loss, ms | `573 / 825 / 1576` | `495 / 1395` | - |
+| `pub_avg` (dequeue to publish), ms | `27.1..27.6` | `27.0..27.4` | `28.1..28.7` |
+| `skip` (sum) | `10` | `9` | `18` |
+
+- **The `dq` target is met only on average.** The mean gap between dequeues is about `33 ms` (`5 s / 150`), but
+  `dq_max` stayed near three frame intervals, **above the `45..60 ms` target**, also without loss. `dq_max` is the
+  longest gap between two dequeues, not a latency. The MJPEG baseline of this session was in the same band, at the
+  low end of the `90..245 ms` seen earlier. **These runs do not show that RTSP is smoother or has less latency than
+  MJPEG.**
+- **Packet loss is the main finding.** `11` loss events (`74` RTP packets) in about `100 s` led to `8` decoder
+  resets (one of them during the shutdown of run 1) and to freezes of `s1` of about `0.5..1.6 s` (`dq_max`).
+  About `172` of `3023` access units gave no picture. The decoder's `errinfo = 256` frames were dropped, and the
+  kernel logged `mpp_rkvdec2 ... resetting for err` lines inside the run windows. `s0` was not affected.
+- **Where the loss is:** the system-wide `Udp RcvbufErrors` did not change in runs 1 and 2 (it rose by `2` in run 3),
+  and FFmpeg logged no UDP FIFO overrun. So the losses of runs 1 and 2 happened before the receive socket (the
+  network path or the sender); which of the two was not measured.
+- **Shutdown:** `SIGINT` to process exit within `0.46 s` (an upper bound from the wall time of the whole command).
+
+### RAM / CMA
+
+| Figure (kB), sampled every `2 s` | RTSP (3 runs) | MJPEG baseline |
+|---|---|---|
+| Peak `VmHWM` / `VmRSS` | `385912..390880` | `330172` |
+| Lowest `MemAvailable` | `2917788..2934392` | `2985748` |
+| Lowest `CmaFree` | `0` | `4720` |
+
+- DPB: `buf_size 1843200`, at most `16` buffers = `28.1 MiB`; how many were allocated was not measured.
+- `CmaAllocated` went from `3292` to at most `3772 kB` (run 3), so `CmaFree = 0` is not driver allocations of that
+  size; the kernel log has no CMA allocation failure. About `2.8 GiB` stayed available.
+
+### Gate and Layer A
+
+- Full gate green: unit `74` suites / `10,890` checks, TSan `11` suites / `6,213` checks, both tidy passes `0`
+  findings, `rules_lint.sh` `257` files (`7` allowed), Layer B `reference_chain` passed.
+- **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are `cmp`-identical to `reference/ref_evening.csv`
+  (`6bbc3d74bccfadb2`). Gate and replay figures are of the final tree. The three runs and the baseline above were
+  taken before the review fixes (the detach path, the retry loop on a full decoder queue, argument checks, texts).
+
+### After the review: lost session and re-attach through a loopback relay (`48 s`)
+
+The RTSP session went through a temporary TCP relay on the board (not committed). It was stopped for `7 s` and
+started again; RTP stayed on UDP, straight from the phone.
+
+- The worker saw the end of file, the channel detached `s1`, the prober got connection refused until the relay was
+  back, then re-attached over UDP and orientation locked again.
+- `s0` in the window of the loss: `125` frames, `dq_max 43.9 ms`. In the window of the re-attach: `124` frames,
+  `dq_max 83.1 ms` and one `deadline_miss`; the cause was not isolated.
+- The system-wide `Udp RcvbufErrors` rose by `2123` in this run. The likely cause is the unread socket of the lost
+  session, open until the prober's teardown while the sender was still sending; this was not verified.
+- **Not reproduced:** the stall detector detaching while the worker is still alive. The worker had already ended.
+
+### Pin ablation: the RTSP worker on the A55 cores
+
+Same tree with and without `pin_current_thread_to_little_cores()` in the worker, affinity of every thread read
+from `/proc` mid-run (`isolcpus=4-7`):
+
+| `SCHED_OTHER` threads by mask | `0-3` | `0-7` | `4-7` |
+|---|---|---|---|
+| Without the call (`24 s`) | `1` | `12` | `1` |
+| With the call (`24 s`) | `2` | `11` | `1` |
+
+Without the call the worker keeps the mask `0-7`, which includes the isolated A76 cores, so the call is kept. Both
+runs had windows with packet loss; **no effect of the pin on `dq` or FPS was shown or ruled out** by these two runs.
+The `SCHED_FIFO` threads were the same in both. The decoder's MPP threads were not pinned. Sources:
+[`sched_setaffinity(2)`](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html),
+[`sched(7)`](https://man7.org/linux/man-pages/man7/sched.7.html),
+[kernel parameters, `isolcpus`](https://docs.kernel.org/admin-guide/kernel-parameters.html).
+
+### Open risk
+
+- A freeze after a loss reached `1.58 s`. The stall detector detaches a source that is silent for `2 s`, so a
+  longer wait for a key frame (a longer GOP, or a second loss) would turn a freeze into a re-attach. Not observed.
+
+### Not run
+
+- **Smoothness on the external Windows viewer.** The only viewer was a TCP reader on the board itself.
+- A glass-to-glass latency figure, with or without the demuxer's parser delay.
+- The TCP fallback: UDP worked every time. A forced TCP run (there is no option for it), and so loss behaviour on TCP.
+- A real loss of the phone or its network (only the relay above), a start without the phone, a picture size change
+  mid-session.
+- An RTSP server with authentication, with AVCC extradata (the `h264_mp4toannexb` branch) or with B frames; a
+  `1080p` stream; two RTSP sources at once.
+- A soak longer than `48 s`, an RTP timestamp wrap or jump on a live stream (`clock_resyncs = 0`; host tests only).
+- The `Bt601Limited` mode on hardware and a numeric colour accuracy check of `Bt709Limited`.

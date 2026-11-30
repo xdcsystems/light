@@ -7,7 +7,7 @@
 #include "media/mpp_h264_decoder.hpp"
 #include "core/log.hpp"
 
-Status MppH264Decoder::init() noexcept
+Status MppH264Decoder::init( bool split_mode ) noexcept
 {
     teardown();
     // As in MppDecoder::init: MPP's info-level banner and dumps stay off.
@@ -21,7 +21,7 @@ Status MppH264Decoder::init() noexcept
         log_.error() << "h264 dec: input buffer alloc failed\n";
         return make_status( Errc::NoMemory, "h264 input buffer alloc failed" );
     }
-    const Status st = create_context();
+    const Status st = create_context( split_mode );
     if ( !st.ok() )
     {
         log_.error() << "h264 dec: " << st << '\n';
@@ -32,15 +32,16 @@ Status MppH264Decoder::init() noexcept
     return {};
 }
 
-Status MppH264Decoder::create_context() noexcept
+Status MppH264Decoder::create_context( bool split_mode ) noexcept
 {
     if ( const MPP_RET rc = mpp_create( &ctx_, &mpi_ ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "mpp_create failed", rc );
     // Before mpp_init(): rk_mpi_cmd.h asks it for the split mode; both land in
     // the config the decoder is created with (mpp.c, mpp_control_dec).
-    RK_U32 on = 1;
-    if ( const MPP_RET rc = mpi_->control( ctx_, MPP_DEC_SET_PARSER_SPLIT_MODE, &on ); rc != MPP_OK )
+    RK_U32 split = split_mode ? 1U : 0U;
+    if ( const MPP_RET rc = mpi_->control( ctx_, MPP_DEC_SET_PARSER_SPLIT_MODE, &split ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "MPP_DEC_SET_PARSER_SPLIT_MODE failed", rc );
+    RK_U32 on = 1;
     if ( const MPP_RET rc = mpi_->control( ctx_, MPP_DEC_SET_IMMEDIATE_OUT, &on ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "MPP_DEC_SET_IMMEDIATE_OUT failed", rc );
     if ( const MPP_RET rc = mpp_init( ctx_, MPP_CTX_DEC, MPP_VIDEO_CodingAVC ); rc != MPP_OK )
@@ -115,7 +116,11 @@ Status MppH264Decoder::get_frame( DecodedFrame& out ) noexcept
         MppFrame frame = nullptr;
         const MPP_RET rc = mpi_->decode_get_frame( ctx_, &frame );
         if ( rc != MPP_OK && rc != MPP_ERR_TIMEOUT )
+        {
+            if ( frame != nullptr )
+                mpp_frame_deinit( &frame );
             return sdk_status( Errc::Failed, "decode_get_frame failed", rc );
+        }
         if ( frame == nullptr )
             return make_status( Errc::Timeout, "h264: no frame ready" );
         if ( mpp_frame_get_info_change( frame ) != 0 )

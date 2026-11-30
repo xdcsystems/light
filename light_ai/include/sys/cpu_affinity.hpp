@@ -1,6 +1,6 @@
 // CPU affinity and RT priority of the hot threads: a bursty cv-woken worker is not
 // guaranteed to stay on the big cluster under CFS/EAS.
-// RK3588 stock DT: A76 = cpu 4-7.
+// RK3588 stock DT: A55 = cpu 0-3, A76 = cpu 4-7.
 //
 // Best-effort: any error keeps the scheduler default and logs a warning --
 // a run on an alien board (or a test on a PC) must not die here.
@@ -35,6 +35,15 @@ void pin_current_thread_to_big_cores( const char* who, const Log& log ) noexcept
 // switches it to SCHED_FIFO (`rt_prio > 0`, clamped to the range the kernel reports; the log names the clamped
 // value). Best-effort and noexcept.
 void pin_current_thread_rt( const char* who, int cpu, int rt_prio, const Log& log ) noexcept;
+
+// Pins the calling thread to the A55 cluster (cpu 0-3) and sets SCHED_OTHER (priority 0), whatever its creator had: a
+// service thread that must not compete with the RT work on the A76 cluster. Best-effort and noexcept.
+// A new thread inherits its creator's mask and policy. isolcpus=4-7 does not give this result by itself: without the
+// call, the process's SCHED_OTHER threads had the mask 0-7 on this board (docs/state.md, the RTSP source ablation).
+// No RT priority and no single core here. https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html
+// https://man7.org/linux/man-pages/man7/sched.7.html
+// https://docs.kernel.org/admin-guide/kernel-parameters.html (isolcpus)
+void pin_current_thread_to_little_cores( const char* who, const Log& log ) noexcept;
 
 // Touches `bytes` of the calling thread's stack in 4096-byte page steps to avoid minor page faults on RT paths.
 void prefault_current_thread_stack( std::size_t bytes = kRtStackPrefaultBytes ) noexcept;
