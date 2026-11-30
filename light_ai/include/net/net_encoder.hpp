@@ -127,7 +127,7 @@ private:
     Status timed_compose( Compose&& compose, double base_ms = 0.0 ) noexcept;
     int acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noexcept;
     template <typename Compose>
-    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, const PerfStamps& stamps,
+    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, PerfStamps stamps,
                              Compose&& compose, EncodeLatKind lat_kind, double prior_cmp_ms = 0.0 ) noexcept;
     void drop_dirty() noexcept;
     void record_image_age( int64_t now_us, int64_t cap_us ) noexcept;
@@ -169,7 +169,7 @@ private:
     int64_t dirty_dq_us_ = -1;  // the dq_us of the last tile of the deferred canvas (flush_dirty)
     int64_t dirty_cap_us_ = -1; // the cap_us of that tile
     // Multi-view: the capture time of the picture in each canvas cell ([perf] skew); -1 = no live picture.
-    std::array<int64_t, StreamLayout::kMaxTiles> tile_cap_us_ { -1, -1, -1, -1 };
+    std::array<int64_t, StreamLayout::kMaxTiles> tile_cap_us_ {};
     // The [perf] enc window (take_perf): the interval between encodes of one
     // session (enc_lap_ restarts on a new epoch) and the codec counter deltas.
     EncPerfWindow perf_ {};

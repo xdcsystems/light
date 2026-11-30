@@ -3494,10 +3494,12 @@ The `SCHED_FIFO` threads were the same in both. The decoder's MPP threads were n
   Idle encodes feed neither (`EncodeLatKind::Idle`); both count only encodes whose compose succeeded, and a field is
   printed only with samples.
 - **Flush on the pacer grid.** `EncodePacer::next_tick_us()` (same step code as `admit()`; the step is taken a second
-  time as of the first estimate, so a source that falls silent before the tick does not set it).
+  time as of the later of the first estimate and `now_us`, so a source that falls silent before the tick, or before
+  `now_us` once the tick is past, does not set it).
   `NetEncoder::next_flush_us()` is `-1` without a deferred canvas, in single view and without a session.
   `BasicStreamOutput`'s worker waits with a timeout only when a viewer is live and that value is `>= 0`; otherwise it
-  waits untimed, as before. After a flush that leaves its tick due, the next timed wait is at least `2 ms`.
+  waits untimed, as before. After a flush that leaves its tick due, the next timed wait is at least `2 ms`; a frame
+  or idle publish, or an untimed wait, ends that floor.
 
 ### Primary sources and anti-patterns avoided
 
@@ -3529,69 +3531,85 @@ The `SCHED_FIFO` threads were the same in both. The decoder's MPP threads were n
 
 ### Live: USB (`s0`) + phone RTSP (`s1`), `--pool 3`, follow-source H.264 preview
 
-The viewer was an `ffmpeg -c copy` TCP reader on the board. **The phone link was poor:** RTP over UDP lost packets in
-every run (`394` and `458` missed packets in the two `65 s` runs) and `s1` delivered only `2.8..12.6` fps per window,
-so the fastest steady source was `s0` and the composite ran at about `26` encodes/s, **not 30**. That `flush_dirty()`
-holds an even 30 fps behind a 30 fps `s1` is covered only by the host pacer test.
+The viewer was an `ffmpeg -c copy` TCP reader on the board.
 
-**No viewer (`15 s`):** `[perf] enc admit=0`, `idle_a=0`, every `dt_hist` bucket `0`, no `aoi` / `skew` samples. The
-output worker (the `SCHED_FIFO 60` thread) made **`0` voluntary context switches** over `6` one-second samples;
-recognition ran (`33.2` FPS). `TOTAL enc=0.0` is not evidence here: with the asynchronous output stage it reads `0.0`
-with a viewer too.
+**First A/B (one `65 s` run of each) was not a valid comparison and is superseded:** `s1` lost RTP packets in both
+runs and detached twice in the tick run only (`idle_a=38`), and `max_dt_enc_ms` (`91.4` against `58.1`) and the viewer
+PTS standard deviation (`5.69` against `5.21 ms`) were worse with the tick. Review rejected it. The runs below were
+made after `s1` was reconnected.
 
-**With a viewer (`65 s`), and the control with `OverlaySink::next_flush_us()` returning `-1` (not committed), one run
-of each, in sequence:**
+**Repeated ABAB** (Tick, No tick, Tick, No tick; `45 s` each, two prebuilt Release binaries, the same config and CLI
+flags, run back to back; the control is the same source with `NetEncoder::next_flush_us()` returning `-1`, not
+committed). A `15 s` check before it: `s1` at `29.8` fps, `0` missed RTP packets, no detach, `idle_a=0`. No slot was
+rejected and none was repeated. `[perf]` figures drop the first `5 s` window (`7` windows kept); viewer PTS figures
+drop the first `5 s` of the received stream; `aoi` / `skew` averages are admit-weighted.
 
-| Figure (all `12` windows) | Tick | No tick |
-|---|---|---|
-| `dt_hist` `<10 / 10-30 / 30-50 / 50-100 / 100-250 / >=250` | `22 / 50 / 1520 / 2 / 0 / 0` | `0 / 156 / 1403 / 9 / 0 / 0` |
-| Share of `30-50 ms` | `95.4 %` | `89.5 %` |
-| `max_dt_enc_ms` | `91.4` | `58.1` |
-| `aoi` avg (admit-weighted) / max, ms | `74.7 / 286.2` | `75.1 / 283.5` |
-| `skew` avg (admit-weighted) / max, ms | `535.4 / 1916.8` | `496.1 / 1614.2` |
-| `lat_max` / `dlat_max`, ms | `108.2 / 66.5` | `106.5 / 80.9` |
-| `admit` / `idle_a` / `qflush` | `1557 / 38 / 0` | `1569 / 0 / 0` |
-| Viewer stream, PTS intervals `<10 / 10-30 / 30-50 / 50-100 / >=100` | `23 / 46 / 1623 / 2 / 0` | `0 / 165 / 1484 / 13 / 0` |
-| Output worker voluntary context switches per `s` | `~304` | `~293` |
-| Pipeline FPS | `31.6` | `32.4` |
-| `s0` `dq_max` (all / after window 1), ms | `93.3 / 93.3` | `81.3 / 44.5` |
-| `s1` `dq_max`, ms | `1663.1` | `1663.7` |
-| `minflt` / `majflt` (after window 1) | `0 / 0` | `0 / 0` |
-| `s1` detach / re-attach | `2` | `0` |
-| Peak `VmRSS`, kB | `425164` | `388696` |
+| Figure | Tick 1 | No tick 1 | Tick 2 | No tick 2 |
+|---|---|---|---|---|
+| `dt_hist` `<10 / 10-30 / 30-50 / 50-100 / >=100` | `0/16/1010/0/0` | `0/226/783/14/0` | `0/13/1007/0/0` | `0/222/787/11/0` |
+| Share of `30-50 ms` | `98.44 %` | `76.54 %` | `98.73 %` | `77.16 %` |
+| `max_dt_enc_ms` | `41.3` | `54.2` | `41.3` | `54.2` |
+| Viewer PTS `p95 / p99`, ms | `38.12 / 39.83` | `43.79 / 50.67` | `38.09 / 40.09` | `43.82 / 50.19` |
+| Viewer PTS standard deviation, ms | `1.876` | `6.305` | `1.794` | `6.471` |
+| `aoi` avg / max, ms | `59.0 / 107.1` | `59.2 / 104.9` | `59.0 / 104.6` | `59.4 / 107.6` |
+| `skew` avg / max, ms | `41.2 / 91.7` | `40.2 / 90.5` | `41.4 / 102.0` | `39.6 / 85.0` |
+| `dlat_max` / `lat_max`, ms | `66.9 / 29.5` | `64.7 / 47.6` | `64.4 / 47.0` | `67.2 / 49.1` |
+| `admit` / `idle_a` / `qflush` | `1026 / 0 / 0` | `1023 / 0 / 0` | `1020 / 0 / 0` | `1020 / 0 / 0` |
+| Output worker voluntary context switches per `s` | `754.2` | `676.1` | `681.3` | `600.1` |
+| `minflt` / `majflt` | `0 / 0` | `0 / 0` | `0 / 0` | `0 / 0` |
+| Peak `VmRSS`, kB | `330528` | `330836` | `330524` | `330732` |
+| `s1` fps (mean of windows) / missed RTP packets | `30.0 / 0` | `30.0 / 0` | `29.8 / 0` | `29.6 / 0` |
+| `s0` fps (mean of windows) | `24.9` | `25.0` | `25.0` | `25.0` |
+| Pipeline FPS | `54.66` | `54.42` | `54.15` | `54.37` |
 
-- The runs are not like for like: only the tick run lost `s1` and encoded `NO SIGNAL` tiles. In its `10` windows
-  without idle encodes, `30-50 ms` held about `97 %` of the intervals, with `1` interval over `50 ms` (the `91.4 ms`).
-- `20` of its `22` intervals under `10 ms` are in the `2` windows with idle encodes. The likely cause, not isolated:
-  `admit_idle()` has no minimum step at backpressure level `0` (unchanged here), so an idle and a live encode can come
-  back to back. The `91.4 ms` interval was not explained.
-- `aoi` did not change in a way these two runs can show. `skew` is large in both: it includes an `s1` tile up to `2 s`
-  old, and `s1` was often that late.
-- The two runs differ by about `11` worker context switches per second. A worker retrying at the `2 ms` floor would
-  show up to several hundred more, so no continuous retry loop is visible.
-- The peak `VmRSS` was higher in both runs with a `s1` detach (no-viewer run: `426544 kB`) than in the one without.
-  The cause was not isolated.
+**Rule 9 decision: the tick stays.** The criteria were fixed before the runs, and both pairs meet each one: a higher
+`30-50 ms` share; fewer intervals of `50 ms` or more (`0` against `14` and `11`); `max_dt_enc_ms` not worse by more
+than `5 ms` (it is `12.9 ms` better); viewer PTS standard deviation not worse by more than `0.5 ms` (it is more than
+`4 ms` better); no more intervals under `10 ms` (`0` everywhere); `aoi` avg not worse by more than `3 ms` (within
+`0.4 ms`).
+
+- The composite ran at about `29` encodes/s with `s1` at about `30` fps, with and without the tick: the tick changes
+  how even the intervals are, not their number.
+- The worker made `78` and `81` more voluntary context switches per second with the tick than in the paired run. Two
+  runs of one variant differ by `73` and `76` per second, so the size of that cost is not well established. A worker
+  retrying continuously at the `2 ms` floor would be expected to add several hundred.
+
+**No viewer (`15 s`, tick binary):** `admit=0`, `idle_a=0` and every `dt_hist` bucket `0` in both windows, no `aoi` /
+`skew` samples. The output worker's (`SCHED_FIFO 60`) voluntary context switch counter did not change over the
+one-second samples from second `1` to second `13`; recognition ran (`53.2` FPS, `s0` + `s1`). `TOTAL enc=0.0` is not
+evidence here: with the asynchronous output stage it reads `0.0` with a viewer too.
+
+**Single view (`15 s`, USB `s0` only, loopback viewer):** `aoi` is in both `[perf] enc` lines (`69.0/123.0` and
+`68.1/68.6 ms`), `skew` is absent, `dlat_avg=0.0 dlat_max=0.0`. Viewer PTS after the first `5 s`: `215` intervals, all
+`30-50 ms`, standard deviation `0.731 ms`. That `next_tick_us()` is `-1` with one source is covered by the host test.
+
 - A trade-off of a grid flush, by design and not measured separately: a frame of the pacing source that arrives just
   after a tick which another source's deferred tile used waits for the next tick.
 
 ### Gate and Layer A
 
-- Full gate (`BUILD_ON_A76=1`) green: unit `74` suites / `10,962` checks, TSan `11` suites / `6,224` checks, both tidy
-  passes `0` findings, `rules_lint.sh` `257` files (`7` allowed), Layer B `reference_chain` passed. The header and
-  translation-unit counts did not change.
+- Full gate (`BUILD_ON_A76=1`, run by `board-check`) green: unit `74` suites / `11,022` checks, TSan `11` suites /
+  `6,276` checks, both tidy passes `0` findings, `rules_lint.sh` `257` files (`7` allowed), Layer B `reference_chain`
+  passed (`44` checks). The header and translation-unit counts did not change.
 - **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are `cmp`-identical to `reference/ref_evening.csv`
   (`6bbc3d74bccfadb2`).
 - Host tests: `next_tick_us()` against `admit()` at `20` / `25` / `30` and jittered `60` fps, CFR, a source gone
-  silent, backpressure levels `0..3`, pause and a new session; the worker with no viewer (never asks for a flush time),
-  its timed wake, the `2 ms` floor and its end when the viewer leaves; `aoi` / `skew` sampling and the line format.
+  silent before the tick or only by `now_us` on an overdue tick, backpressure levels `0..3`, pause and a new session;
+  the worker with no viewer (never asks for a flush time), its timed wake, the `2 ms` floor, its end after a frame
+  publish and when the viewer leaves; `aoi` / `skew` sampling and the line format.
+- The publish test takes the shortest publish-to-flush time of `50` trials. With the reset after
+  `render_and_publish()` removed, it failed in `3` of `3` runs.
 
 ### Not run
 
 - **The external Windows viewer, including a test against a clock common to both ends.** The only viewer was on the
   board, so on-screen smoothness and glass-to-glass latency are not measured.
-- A live `s1` at a steady `25` / `30` fps, or any live source faster than `s0` (the 60 fps case is a host test).
-- A second repetition of the tick / no-tick pair; a run of both with the same `s1` losses.
-- Live three or four sources, `--net-fps > 0`, a slow viewer that raises backpressure, single view, `--cpu-draw`, a
-  soak longer than `65 s`.
+- Any live source faster than about `30` fps (the 60 fps case is a host test).
+- Live, the case of an overdue tick whose fast source has since gone stale (host test only).
+- Dedicated tests of the floor reset after an idle publish and on an untimed wait.
+- A rerun of the ABAB in the reverse order or with a lossy `s1`. Scene and light were not controlled beyond running
+  the four slots back to back.
+- Live three or four sources, `--net-fps > 0`, a slow viewer that raises backpressure, `--cpu-draw`, a soak longer
+  than `45 s` with the final code.
 - The USB camera in a controlled brighter light.
 - A measurement of how long the worker retries at the `2 ms` floor on the board.

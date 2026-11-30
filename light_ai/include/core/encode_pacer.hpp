@@ -64,7 +64,8 @@ public:
 
     // Multi-view: the grid tick at which admit() next accepts a live frame at this backlog (the deferred
     // canvas flush is due then; it may lie in the past). -1: single view, no grid stamp yet, or paused.
-    int64_t next_tick_us( int queue_depth, int64_t head_age_us ) const noexcept;
+    // now_us: a tick already past is judged by the sources still active now, as admit( now_us ) would.
+    int64_t next_tick_us( int64_t now_us, int queue_depth, int64_t head_age_us ) const noexcept;
 
     // Live frame: true = encode it (the stamp is taken), false = canvas only.
     bool admit( int64_t ts_us, int queue_depth, uint32_t epoch, int64_t head_age_us = 0 ) noexcept;

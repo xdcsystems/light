@@ -355,7 +355,7 @@ namespace
     // admit() refuses 1 us before the tick of next_tick_us() and accepts at it.
     void check_tick_matches_admit( TestRun& t, EncodePacer& p, int64_t want_tick_us, int depth = 0, int64_t age_us = 0 )
     {
-        CHECK_EQ( t, p.next_tick_us( depth, age_us ), want_tick_us );
+        CHECK_EQ( t, p.next_tick_us( 0, depth, age_us ), want_tick_us );  // now_us 0: before any estimate
         CHECK( t, !p.admit( want_tick_us - 1, depth, 1, age_us ) );
         CHECK( t, p.admit( want_tick_us, depth, 1, age_us ) );
     }
@@ -364,10 +364,10 @@ namespace
     {
         // No grid before the first admitted frame, none in single view.
         const EncodePacer fresh( 2, 0 );
-        CHECK_EQ( t, fresh.next_tick_us( 0, 0 ), -1 );
+        CHECK_EQ( t, fresh.next_tick_us( 0, 0, 0 ), -1 );
         EncodePacer one( 1, 25 );
         CHECK( t, one.admit( 1000000, 0, 1 ) );
-        CHECK_EQ( t, one.next_tick_us( 0, 0 ), -1 );
+        CHECK_EQ( t, one.next_tick_us( 0, 0, 0 ), -1 );
 
         // Follow-source: a 20 fps camera alone, then with 25, 30 and 60 fps peers (the cap is ~30 fps).
         // The 60 fps one stands for a pre-decoded dma-buf source, with some arrival jitter.
@@ -406,29 +406,46 @@ namespace
         check_tick_matches_admit( t, p, 2190000 );
     }
 
+    void next_tick_overdue_stale_source( TestRun& t )
+    {
+        // The 30 fps source is still fresh at the tick it sets (1933333) but stale by now_us (> 1 s silent):
+        // an overdue tick moves to the 5 fps one, as admit( now_us ) does, instead of staying in the past.
+        EncodePacer p( 2, 0 );
+        feed( p, 0, 33333, 1000000 );
+        feed( p, 1, 200000, 1900000 );
+        CHECK( t, p.admit( 1900000, 0, 1 ) );
+        CHECK_EQ( t, p.next_tick_us( 1900000, 0, 0 ), 1933333 );  // not due yet
+        CHECK_EQ( t, p.next_tick_us( 2000000, 0, 0 ), 1933333 );  // overdue, 1 s of silence is not stale yet
+        CHECK_EQ( t, p.next_tick_us( 2000001, 0, 0 ), 2100000 );
+        CHECK_EQ( t, p.next_tick_us( 2050000, 0, 0 ), 2100000 );
+        CHECK( t, !p.admit( 2050000, 0, 1 ) );
+        CHECK( t, !p.admit( 2099999, 0, 1 ) );
+        CHECK( t, p.admit( 2100000, 0, 1 ) );
+    }
+
     void next_tick_backpressure( TestRun& t )
     {
         EncodePacer p( 2, 0 );
         feed( p, 0, 33333, 5000000 );
         CHECK( t, p.admit( 5000000, 0, 1 ) );
-        CHECK_EQ( t, p.next_tick_us( 0, 0 ), 5033333 );                         // level 0
-        CHECK_EQ( t, p.next_tick_us( EncodePacer::kHeavyDepth, 0 ), 5040000 );  // a heavy backlog: 25 fps
-        CHECK_EQ( t, p.next_tick_us( 0, EncodePacer::kHeavyAgeUs ), 5040000 );
+        CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), 5033333 );                         // level 0
+        CHECK_EQ( t, p.next_tick_us( 0, EncodePacer::kHeavyDepth, 0 ), 5040000 );  // a heavy backlog: 25 fps
+        CHECK_EQ( t, p.next_tick_us( 0, 0, EncodePacer::kHeavyAgeUs ), 5040000 );
         p.observe_flush( 5001000, 1 );
         CHECK_EQ( t, p.backpressure_level(), 1 );
-        CHECK_EQ( t, p.next_tick_us( 0, 0 ), 5050000 );
+        CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), 5050000 );
         p.observe_flush( 5002000, 1 );
-        CHECK_EQ( t, p.next_tick_us( 0, 0 ), 5080000 );  // level 2
+        CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), 5080000 );  // level 2
         p.observe_flush( 5003000, 1 );
         CHECK_EQ( t, p.backpressure_level(), 3 );
-        CHECK_EQ( t, p.next_tick_us( 0, 0 ), 5150000 );
+        CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), 5150000 );
         // Paused by a critical backlog: no tick until admit() sees it drained.
         CHECK( t, !p.admit( 5004000, EncodePacer::kPauseDepth, 1 ) );
         CHECK( t, p.backpressure_paused() );
-        CHECK_EQ( t, p.next_tick_us( 0, 0 ), -1 );
+        CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), -1 );
         // A new session has no grid again.
         CHECK( t, !p.admit_idle( 6000000, EncodePacer::kBusyDepth, 2 ) );
-        CHECK_EQ( t, p.next_tick_us( 0, 0 ), -1 );
+        CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), -1 );
     }
 }  // namespace
 
@@ -447,5 +464,6 @@ void test_encode_pacer( TestRun& t )
     backpressure_hysteresis( t );
     next_tick_mixed_rates( t );
     next_tick_stale_source( t );
+    next_tick_overdue_stale_source( t );
     next_tick_backpressure( t );
 }

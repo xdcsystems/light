@@ -2,7 +2,7 @@
 // exercises SPSC worker handoff, drop-oldest across 4 sources, busy_slot_mask(),
 // wait_slot_free(), flush_dirty(), idle_tick(), reset_source(), take_perf(),
 // take_enc_perf(), and drain() without RKNN/MPP/RGA/FFmpeg/EGL SDK headers; and
-// the timed flush wake: next_flush_us(), no timer without a viewer, the 2 ms backoff.
+// the timed flush wake: next_flush_us(), no timer without a viewer, the 2 ms backoff, which a publish ends.
 
 #include <array>
 #include <atomic>
@@ -61,6 +61,9 @@ namespace
         int next_calls() const noexcept { return next_calls_.load( std::memory_order_relaxed ); }
         int64_t due_flushed_at_us() const noexcept { return due_flushed_at_us_.load( std::memory_order_acquire ); }
         int64_t min_flush_gap_us() const noexcept { return min_gap_us_.load( std::memory_order_acquire ); }
+        // The first flush after each publish: how many, and the shortest time from the publish to it.
+        int flushes_after_publish() const noexcept { return after_pub_cnt_.load( std::memory_order_acquire ); }
+        int64_t min_publish_flush_gap_us() const noexcept { return min_after_pub_us_.load( std::memory_order_acquire ); }
 
         bool enabled() const noexcept { return enabled_.load( std::memory_order_acquire ); }
         bool viewer_live() const noexcept { return viewer_live_.load( std::memory_order_acquire ); }
@@ -90,6 +93,7 @@ namespace
             pending_ovl_.gpu_draw_ms_max = 1.25;
             pending_enc_.enc_admit += 1;
             pending_enc_.add_dt_enc( 12.0 );
+            published_at_us_ = steady_us( PerfClock::now() );
             return 1.25;
         }
 
@@ -107,6 +111,13 @@ namespace
             if ( last_flush_us_ >= 0 && now_us - last_flush_us_ < min_gap_us_.load( std::memory_order_relaxed ) )
                 min_gap_us_.store( now_us - last_flush_us_, std::memory_order_release );
             last_flush_us_ = now_us;
+            if ( published_at_us_ >= 0 )
+            {
+                if ( now_us - published_at_us_ < min_after_pub_us_.load( std::memory_order_relaxed ) )
+                    min_after_pub_us_.store( now_us - published_at_us_, std::memory_order_release );
+                published_at_us_ = -1;
+                after_pub_cnt_.fetch_add( 1, std::memory_order_release );
+            }
             const int64_t due_us = next_flush_us_.load( std::memory_order_acquire );
             if ( due_us >= 0 && now_us >= due_us && !stuck_.load( std::memory_order_acquire ) )
             {
@@ -200,6 +211,9 @@ namespace
         std::atomic<int64_t> due_flushed_at_us_ { -1 };
         std::atomic<int64_t> min_gap_us_ { 1000000000 };
         int64_t last_flush_us_ = -1;
+        int64_t published_at_us_ = -1;  // worker thread only
+        std::atomic<int> after_pub_cnt_ { 0 };
+        std::atomic<int64_t> min_after_pub_us_ { 1000000000 };
         std::atomic<bool>* released_out_ = nullptr;
         std::array<std::atomic<int64_t>, reid_cfg::kMaxSources> last_ts_ {};
         std::array<std::atomic<int>, reid_cfg::kMaxSources> resets_ {};
@@ -336,6 +350,25 @@ namespace
         CHECK_EQ( t, out.sink().flush_cnt(), settled );
         CHECK_EQ( t, out.sink().next_calls(), calls );
     }
+    // A publish ends the backoff of a missed tick: the next overdue tick is flushed at once. With the backoff
+    // still armed no trial can come in under it, so the shortest of many is judged, not any single wake-up.
+    void check_publish_ends_backoff( TestRun& t, const Log& log, const Tracker& tracker, const DetList& dets,
+                                     const TrajList& trajs )
+    {
+        constexpr int trials = 50;
+        BasicStreamOutput<FakeSink> out( log, false );
+        start_output( out, true );
+        out.sink().set_next_flush( 1, true );
+        out.flush_dirty();
+        CHECK( t, eventually( [&out] { return out.sink().flush_cnt() >= 3; } ) );  // ticks are being missed
+        for ( int i = 0; i < trials; ++i )
+        {
+            out.publish_frame( i + 1, make_view( 0, 0, 1000 + i ), dets, trajs, tracker, 2, true );
+            CHECK( t, eventually( [&out, i] { return out.sink().flushes_after_publish() > i; } ) );
+        }
+        CHECK( t, out.sink().min_publish_flush_gap_us() < BasicStreamOutput<FakeSink>::kFlushBackoffUs );
+        out.sink().set_viewer_live( false );
+    }
 }  // namespace
 
 void test_stream_output_threads( TestRun& t )
@@ -415,4 +448,5 @@ void test_stream_output_threads( TestRun& t )
     check_no_viewer_sleeps( t, log );
     check_tick_wake( t, log );
     check_backoff( t, log );
+    check_publish_ends_backoff( t, log, tracker, dets, trajs );
 }

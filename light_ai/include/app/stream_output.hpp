@@ -288,6 +288,7 @@ private:
         const auto posted = [this]() noexcept { return stop_ || any_pending_locked() || has_idle_ || flush_req_; };
         if ( flush_us < 0 )
         {
+            flush_missed_ = false;  // nothing is deferred: no tick is left to retry
             cv_.wait( lk, posted );
             return true;
         }
@@ -397,6 +398,7 @@ private:
             {
                 const PublishJob& pjob = jobs_[static_cast<std::size_t>( pub_idx )];
                 static_cast<void>( sink_.render_and_publish( pjob.view, pjob.boxes, pjob.callouts, pjob.defer_enc ) );
+                flush_missed_ = false;  // a new canvas: its tick has not been tried yet
                 {
                     const std::lock_guard<light_ai::platform::PiMutex> plk( perf_mx_ );
                     perf_snap_.merge( sink_.take_perf() );
@@ -411,7 +413,10 @@ private:
                 cv_.notify_all();
             }
             if ( has_idle )
+            {
                 sink_.publish_idle( ijob.ts_us, ijob.absent.data(), ijob.nabs );
+                flush_missed_ = false;
+            }
             bool pending_now = false;
             {
                 const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
@@ -448,7 +453,7 @@ private:
     bool has_idle_ = false;
     IdleJob idle_ {};
     int active_slot_ = -1;
-    bool flush_missed_ = false;  // worker thread only: the last flush left its tick due
+    bool flush_missed_ = false;  // worker thread only: the last flush left its tick due, nothing published since
 
     light_ai::platform::PiMutex perf_mx_;
     OverlayPerfWindow perf_snap_ {};

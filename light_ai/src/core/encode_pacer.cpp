@@ -200,14 +200,15 @@ int64_t EncodePacer::base_step_us( int64_t now_us ) const noexcept
     return nsrc_ > 1 ? fastest_period_us( now_us ) : 0;
 }
 
-int64_t EncodePacer::next_tick_us( int queue_depth, int64_t head_age_us ) const noexcept
+int64_t EncodePacer::next_tick_us( int64_t now_us, int queue_depth, int64_t head_age_us ) const noexcept
 {
     if ( last_ts_us_ < 0 || bp_paused_ || nsrc_ <= 1 )
         return -1;
-    // admit() picks the fastest source as of its own time: a source that falls silent before the tick
-    // must not set it, so the step is taken again as of the first estimate.
+    // admit() picks the fastest source as of its own time: a source that falls silent before the tick, or
+    // before now_us once the tick is past, must not set it, so the step is taken again as of the later of the two.
     const int64_t first_us = last_ts_us_ + effective_step_us( base_step_us( last_ts_us_ ), queue_depth, head_age_us );
-    return last_ts_us_ + effective_step_us( base_step_us( first_us ), queue_depth, head_age_us );
+    const int64_t probe_us = std::max( first_us, now_us );
+    return last_ts_us_ + effective_step_us( base_step_us( probe_us ), queue_depth, head_age_us );
 }
 
 int64_t EncodePacer::effective_step_us( int64_t base_step_us, int queue_depth, int64_t head_age_us ) const noexcept

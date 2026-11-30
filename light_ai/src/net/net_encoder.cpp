@@ -23,6 +23,7 @@ NetEncoder::NetEncoder( const NetworkInit& net, const EncoderConfig& cfg, const 
   , session_( cfg, queue_, gate_, log )
 {
     static_cast<void>( net );
+    tile_cap_us_.fill( -1 );  // no cell holds a live picture yet
     session_.start();
 }
 
@@ -108,16 +109,16 @@ int NetEncoder::acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noex
 }
 
 template <typename Compose>
-void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, const PerfStamps& stamps,
+void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, const PerfStamps stamps,
                                      Compose&& compose, EncodeLatKind lat_kind, double prior_cmp_ms ) noexcept
 {
-    const PerfStamps st = stamps;  // the caller may pass copies of the dirty stamps drop_dirty() clears
     drop_dirty();
     // [perf] lat, or dlat for flush_dirty() (EncodeLatKind::Dirty): dequeue -> encode entry (now_us, read on entry of the
     // publisher). Counted before the compose: also when the compose or the encode then fails (the session ends)
     // or the session is gone (frame dropped).
-    if ( st.dq_us >= 0 && now_us >= st.dq_us )
-        ( lat_kind == EncodeLatKind::Dirty ? perf_.dirty_lat : perf_.lat ).add( static_cast<double>( now_us - st.dq_us ) / 1000.0 );
+    if ( stamps.dq_us >= 0 && now_us >= stamps.dq_us )
+        ( lat_kind == EncodeLatKind::Dirty ? perf_.dirty_lat : perf_.lat )
+            .add( static_cast<double>( now_us - stamps.dq_us ) / 1000.0 );
     ts_us_ = ( ts_flag >= 0 ) ? now_us : -1;
     if ( !timed_compose( [&] { return compose( slot, ring_.buf( slot ) ); }, prior_cmp_ms ).ok() )
     {
@@ -125,7 +126,7 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
         return;
     }
     if ( lat_kind != EncodeLatKind::Idle )
-        record_image_age( now_us, st.cap_us );
+        record_image_age( now_us, stamps.cap_us );
     run_encoded( epoch, PerfClock::now() );
 }
 
@@ -219,8 +220,9 @@ int64_t NetEncoder::next_flush_us() const noexcept
 {
     if ( !canvas_dirty_ || cfg_.layout.nsrc <= 1 || !gate_.active() )
         return -1;
-    const PacketQueue::Backlog bl = queue_.backlog( steady_us( PerfClock::now() ) );
-    return pacer_.next_tick_us( bl.depth, bl.head_age_us );
+    const int64_t now_us = steady_us( PerfClock::now() );
+    const PacketQueue::Backlog bl = queue_.backlog( now_us );
+    return pacer_.next_tick_us( now_us, bl.depth, bl.head_age_us );
 }
 
 void NetEncoder::flush_dirty() noexcept
