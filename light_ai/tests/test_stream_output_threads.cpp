@@ -1,7 +1,8 @@
 // BasicStreamOutput<FakeSink> (include/app/stream_output.hpp) under ThreadSanitizer:
 // exercises SPSC worker handoff, drop-oldest across 4 sources, busy_slot_mask(),
 // wait_slot_free(), flush_dirty(), idle_tick(), reset_source(), take_perf(),
-// take_enc_perf(), and drain() without RKNN/MPP/RGA/FFmpeg/EGL SDK headers.
+// take_enc_perf(), and drain() without RKNN/MPP/RGA/FFmpeg/EGL SDK headers; and
+// the timed flush wake: next_flush_us(), no timer without a viewer, the 2 ms backoff.
 
 #include <array>
 #include <atomic>
@@ -37,8 +38,29 @@ namespace
         void init( const StreamConfig&, const TensorSet&, int, int, const LbGeom&, int ) noexcept
         {
             enabled_.store( true, std::memory_order_release );
-            viewer_live_.store( true, std::memory_order_release );
+            viewer_live_.store( viewer_on_init_, std::memory_order_release );
         }
+
+        // Before init() only: the worker is not running yet.
+        void set_viewer_on_init( bool live ) noexcept { viewer_on_init_ = live; }
+        void set_viewer_live( bool live ) noexcept { viewer_live_.store( live, std::memory_order_release ); }
+
+        // due_us: the deferred canvas is due then (-1 = none). stuck: no flush clears it.
+        void set_next_flush( int64_t due_us, bool stuck ) noexcept
+        {
+            stuck_.store( stuck, std::memory_order_release );
+            next_flush_us_.store( due_us, std::memory_order_release );
+        }
+
+        int64_t next_flush_us() const noexcept
+        {
+            next_calls_.fetch_add( 1, std::memory_order_relaxed );
+            return next_flush_us_.load( std::memory_order_acquire );
+        }
+
+        int next_calls() const noexcept { return next_calls_.load( std::memory_order_relaxed ); }
+        int64_t due_flushed_at_us() const noexcept { return due_flushed_at_us_.load( std::memory_order_acquire ); }
+        int64_t min_flush_gap_us() const noexcept { return min_gap_us_.load( std::memory_order_acquire ); }
 
         bool enabled() const noexcept { return enabled_.load( std::memory_order_acquire ); }
         bool viewer_live() const noexcept { return viewer_live_.load( std::memory_order_acquire ); }
@@ -78,7 +100,21 @@ namespace
             pending_enc_.idle_admit += 1;
         }
 
-        void flush_dirty() noexcept { flush_cnt_.fetch_add( 1, std::memory_order_relaxed ); }
+        // Worker thread only. A due canvas is cleared (encoded) unless stuck.
+        void flush_dirty() noexcept
+        {
+            const int64_t now_us = steady_us( PerfClock::now() );
+            if ( last_flush_us_ >= 0 && now_us - last_flush_us_ < min_gap_us_.load( std::memory_order_relaxed ) )
+                min_gap_us_.store( now_us - last_flush_us_, std::memory_order_release );
+            last_flush_us_ = now_us;
+            const int64_t due_us = next_flush_us_.load( std::memory_order_acquire );
+            if ( due_us >= 0 && now_us >= due_us && !stuck_.load( std::memory_order_acquire ) )
+            {
+                due_flushed_at_us_.store( now_us, std::memory_order_release );
+                next_flush_us_.store( -1, std::memory_order_release );
+            }
+            flush_cnt_.fetch_add( 1, std::memory_order_release );
+        }
 
         OverlayPerfWindow take_perf() noexcept
         {
@@ -130,7 +166,7 @@ namespace
 
         int rendered_cnt() const noexcept { return rendered_cnt_.load( std::memory_order_relaxed ); }
         int idle_cnt() const noexcept { return idle_cnt_.load( std::memory_order_relaxed ); }
-        int flush_cnt() const noexcept { return flush_cnt_.load( std::memory_order_relaxed ); }
+        int flush_cnt() const noexcept { return flush_cnt_.load( std::memory_order_acquire ); }
         int64_t last_ts( int src ) const noexcept
         {
             return last_ts_[static_cast<std::size_t>( src )].load( std::memory_order_acquire );
@@ -157,6 +193,13 @@ namespace
         std::atomic<int> rendered_cnt_ { 0 };
         std::atomic<int> idle_cnt_ { 0 };
         std::atomic<int> flush_cnt_ { 0 };
+        bool viewer_on_init_ = true;
+        std::atomic<bool> stuck_ { false };
+        std::atomic<int64_t> next_flush_us_ { -1 };
+        mutable std::atomic<int> next_calls_ { 0 };
+        std::atomic<int64_t> due_flushed_at_us_ { -1 };
+        std::atomic<int64_t> min_gap_us_ { 1000000000 };
+        int64_t last_flush_us_ = -1;
         std::atomic<bool>* released_out_ = nullptr;
         std::array<std::atomic<int64_t>, reid_cfg::kMaxSources> last_ts_ {};
         std::array<std::atomic<int>, reid_cfg::kMaxSources> resets_ {};
@@ -224,6 +267,74 @@ namespace
         CHECK_EQ( t, out.sink().last_ts( 1 ), 101 );
         CHECK_EQ( t, out.sink().last_ts( 2 ), 200 );
         CHECK_EQ( t, out.sink().last_ts( 3 ), 300 );
+    }
+    void start_output( BasicStreamOutput<FakeSink>& out, bool viewer_live )
+    {
+        out.sink().set_viewer_on_init( viewer_live );
+        const StreamConfig cfg {};
+        const TensorSet tensors {};
+        const LbGeom lb { 0, 0, 640, 480 };
+        out.init( cfg, tensors, 640, 640, lb, 2 );
+    }
+
+    // true once pred() holds; false after 2 s.
+    template <class Pred>
+    bool eventually( Pred pred )
+    {
+        const auto end = PerfClock::now() + 2000ms;
+        while ( !pred() && PerfClock::now() < end )
+            std::this_thread::sleep_for( 1ms );
+        return pred();
+    }
+
+    // No viewer: the worker never asks for a flush time and never wakes to flush, even with one long overdue.
+    void check_no_viewer_sleeps( TestRun& t, const Log& log )
+    {
+        BasicStreamOutput<FakeSink> out( log, false );
+        out.sink().set_next_flush( 1, true );
+        start_output( out, false );
+        std::this_thread::sleep_for( 60ms );
+        CHECK_EQ( t, out.sink().next_calls(), 0 );
+        CHECK_EQ( t, out.sink().flush_cnt(), 0 );
+    }
+
+    // A viewer and a deferred canvas: the worker wakes at its time with nothing posted, then sleeps untimed.
+    void check_tick_wake( TestRun& t, const Log& log )
+    {
+        BasicStreamOutput<FakeSink> out( log, false );
+        start_output( out, true );
+        const int64_t tick_us = steady_us( PerfClock::now() ) + 150000;
+        out.sink().set_next_flush( tick_us, false );
+        out.flush_dirty();  // one posted flush, before the tick: the worker then re-reads the flush time
+        CHECK( t, eventually( [&out] { return out.sink().due_flushed_at_us() >= 0; } ) );
+        CHECK( t, out.sink().due_flushed_at_us() >= tick_us );
+        CHECK_EQ( t, out.sink().flush_cnt(), 2 );  // the posted one and the timed one
+        std::this_thread::sleep_for( 30ms );
+        CHECK_EQ( t, out.sink().flush_cnt(), 2 );
+    }
+
+    // A flush that leaves its tick due is retried no faster than the backoff; a viewer that leaves ends it.
+    void check_backoff( TestRun& t, const Log& log )
+    {
+        BasicStreamOutput<FakeSink> out( log, false );
+        start_output( out, true );
+        const int64_t t0_us = steady_us( PerfClock::now() );
+        out.sink().set_next_flush( 1, true );
+        out.flush_dirty();
+        CHECK( t, eventually( [&out] { return out.sink().flush_cnt() >= 5; } ) );
+        std::this_thread::sleep_for( 50ms );
+        const int n = out.sink().flush_cnt();
+        const int64_t span_us = steady_us( PerfClock::now() ) - t0_us;
+        CHECK( t, static_cast<int64_t>( n ) <= span_us / BasicStreamOutput<FakeSink>::kFlushBackoffUs + 2 );
+        CHECK( t, out.sink().min_flush_gap_us() >= BasicStreamOutput<FakeSink>::kFlushBackoffUs );
+
+        out.sink().set_viewer_live( false );
+        std::this_thread::sleep_for( 30ms );  // the armed timer fires once more
+        const int settled = out.sink().flush_cnt();
+        const int calls = out.sink().next_calls();
+        std::this_thread::sleep_for( 40ms );
+        CHECK_EQ( t, out.sink().flush_cnt(), settled );
+        CHECK_EQ( t, out.sink().next_calls(), calls );
     }
 }  // namespace
 
@@ -300,4 +411,8 @@ void test_stream_output_threads( TestRun& t )
     }
     CHECK( t, released.load( std::memory_order_acquire ) );
     CHECK( t, os.str().find( "Processed 164 frames" ) != std::string::npos );
+
+    check_no_viewer_sleeps( t, log );
+    check_tick_wake( t, log );
+    check_backoff( t, log );
 }

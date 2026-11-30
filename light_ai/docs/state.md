@@ -3480,3 +3480,118 @@ The `SCHED_FIFO` threads were the same in both. The decoder's MPP threads were n
   `1080p` stream; two RTSP sources at once.
 - A soak longer than `48 s`, an RTP timestamp wrap or jump on a live stream (`clock_resyncs = 0`; host tests only).
 - The `Bt601Limited` mode on hardware and a numeric colour accuracy check of `Bt709Limited`.
+
+## Multi-view flush tick and `aoi` / `skew` telemetry, Tier 3 (branch `feat/multicam-sync-and-pacing`, 2026-11-30)
+
+### What changed
+
+- **One capture stamp to the encoder.** `Pipeline::step()` takes `cap_us = f.cap_us >= 0 ? f.cap_us : dq_us`
+  (`CLOCK_MONOTONIC`, us) and it travels through `InferJob`, `FrameView`, `OverlaySink` to `NetEncoder::publish()`.
+  `ts_us` and the PTS path are unchanged.
+- **`[perf] enc ... aoi=avg/max skew=avg/max`.** `aoi`: capture -> encode entry of a `publish()` or `flush_dirty()`
+  encode (for a flush: of the last tile it deferred). `skew` (multi-view): newest - oldest capture stamp of the canvas
+  cells, two or more cells not older than `2 s`. A new session clears the stamps, a `NO SIGNAL` cell clears its own.
+  Idle encodes feed neither (`EncodeLatKind::Idle`); both count only encodes whose compose succeeded, and a field is
+  printed only with samples.
+- **Flush on the pacer grid.** `EncodePacer::next_tick_us()` (same step code as `admit()`; the step is taken a second
+  time as of the first estimate, so a source that falls silent before the tick does not set it).
+  `NetEncoder::next_flush_us()` is `-1` without a deferred canvas, in single view and without a session.
+  `BasicStreamOutput`'s worker waits with a timeout only when a viewer is live and that value is `>= 0`; otherwise it
+  waits untimed, as before. After a flush that leaves its tick due, the next timed wait is at least `2 ms`.
+
+### Primary sources and anti-patterns avoided
+
+- [`pthread_cond_timedwait(3p)`](https://man7.org/linux/man-pages/man3/pthread_cond_timedwait.3p.html): an absolute
+  deadline on the condition variable's clock; a return does not imply the predicate.
+- [V4L2 camera control reference](https://docs.kernel.org/6.10/userspace-api/media/v4l/ext-ctrls-camera.html):
+  `V4L2_CID_EXPOSURE_AUTO_PRIORITY` is the control that lets auto exposure vary the frame rate.
+- Avoided: a `CLOCK_REALTIME` deadline (`PiCondVar` is on `CLOCK_MONOTONIC`), a wait without a predicate loop, a
+  zero-timeout retry loop on a `SCHED_FIFO` thread, a periodic timer without a viewer or deferred work, and camera
+  control or system configuration changes in code.
+
+### USB camera `s0`: no fixed 30 FPS here
+
+`v4l2-ctl` on the board, `1280x960` MJPEG, `S_PARM` 30 fps accepted; the controls were restored afterwards.
+
+- The camera lists `exposure_auto` (`Manual` / `Aperture Priority`) and `exposure_absolute`, and **no**
+  `exposure_auto_priority`. It declares `30`, `25`, `20` fps and lower intervals.
+- Frame intervals by buffer timestamps (`329` per run, in `4 ms` bins), without the one start-up gap of
+  `0.7 s`: aperture priority with `power_line_frequency` `50 Hz` gave `321` of `40 ms` and `7` of `44 ms` (about
+  `25.0` fps); with it disabled, `183` and `145` (about `23.9` fps).
+- The `v4l2-ctl` fps counter ended between `22.1` and `24.9` fps with aperture priority and with manual
+  `exposure_absolute` `300`, `500` and `1000` at `1280x960`, and `24.9` fps with manual `50` (`1280x960`,
+  `640x480`) and aperture priority at `640x480`. It was still rising when each run ended, probably because it is a
+  cumulative figure that includes the start-up gap, so it is a lower bound.
+- In the live runs below `s0` delivered `24.4..25.0` fps per `5 s` window.
+- So no setting tried gave 30 fps; the best steady figure was the declared `25` fps mode's rate. The light level was
+  not measured or varied, so what the camera does in brighter light or in the dark is not established. No code
+  change.
+
+### Live: USB (`s0`) + phone RTSP (`s1`), `--pool 3`, follow-source H.264 preview
+
+The viewer was an `ffmpeg -c copy` TCP reader on the board. **The phone link was poor:** RTP over UDP lost packets in
+every run (`394` and `458` missed packets in the two `65 s` runs) and `s1` delivered only `2.8..12.6` fps per window,
+so the fastest steady source was `s0` and the composite ran at about `26` encodes/s, **not 30**. That `flush_dirty()`
+holds an even 30 fps behind a 30 fps `s1` is covered only by the host pacer test.
+
+**No viewer (`15 s`):** `[perf] enc admit=0`, `idle_a=0`, every `dt_hist` bucket `0`, no `aoi` / `skew` samples. The
+output worker (the `SCHED_FIFO 60` thread) made **`0` voluntary context switches** over `6` one-second samples;
+recognition ran (`33.2` FPS). `TOTAL enc=0.0` is not evidence here: with the asynchronous output stage it reads `0.0`
+with a viewer too.
+
+**With a viewer (`65 s`), and the control with `OverlaySink::next_flush_us()` returning `-1` (not committed), one run
+of each, in sequence:**
+
+| Figure (all `12` windows) | Tick | No tick |
+|---|---|---|
+| `dt_hist` `<10 / 10-30 / 30-50 / 50-100 / 100-250 / >=250` | `22 / 50 / 1520 / 2 / 0 / 0` | `0 / 156 / 1403 / 9 / 0 / 0` |
+| Share of `30-50 ms` | `95.4 %` | `89.5 %` |
+| `max_dt_enc_ms` | `91.4` | `58.1` |
+| `aoi` avg (admit-weighted) / max, ms | `74.7 / 286.2` | `75.1 / 283.5` |
+| `skew` avg (admit-weighted) / max, ms | `535.4 / 1916.8` | `496.1 / 1614.2` |
+| `lat_max` / `dlat_max`, ms | `108.2 / 66.5` | `106.5 / 80.9` |
+| `admit` / `idle_a` / `qflush` | `1557 / 38 / 0` | `1569 / 0 / 0` |
+| Viewer stream, PTS intervals `<10 / 10-30 / 30-50 / 50-100 / >=100` | `23 / 46 / 1623 / 2 / 0` | `0 / 165 / 1484 / 13 / 0` |
+| Output worker voluntary context switches per `s` | `~304` | `~293` |
+| Pipeline FPS | `31.6` | `32.4` |
+| `s0` `dq_max` (all / after window 1), ms | `93.3 / 93.3` | `81.3 / 44.5` |
+| `s1` `dq_max`, ms | `1663.1` | `1663.7` |
+| `minflt` / `majflt` (after window 1) | `0 / 0` | `0 / 0` |
+| `s1` detach / re-attach | `2` | `0` |
+| Peak `VmRSS`, kB | `425164` | `388696` |
+
+- The runs are not like for like: only the tick run lost `s1` and encoded `NO SIGNAL` tiles. In its `10` windows
+  without idle encodes, `30-50 ms` held about `97 %` of the intervals, with `1` interval over `50 ms` (the `91.4 ms`).
+- `20` of its `22` intervals under `10 ms` are in the `2` windows with idle encodes. The likely cause, not isolated:
+  `admit_idle()` has no minimum step at backpressure level `0` (unchanged here), so an idle and a live encode can come
+  back to back. The `91.4 ms` interval was not explained.
+- `aoi` did not change in a way these two runs can show. `skew` is large in both: it includes an `s1` tile up to `2 s`
+  old, and `s1` was often that late.
+- The two runs differ by about `11` worker context switches per second. A worker retrying at the `2 ms` floor would
+  show up to several hundred more, so no continuous retry loop is visible.
+- The peak `VmRSS` was higher in both runs with a `s1` detach (no-viewer run: `426544 kB`) than in the one without.
+  The cause was not isolated.
+- A trade-off of a grid flush, by design and not measured separately: a frame of the pacing source that arrives just
+  after a tick which another source's deferred tile used waits for the next tick.
+
+### Gate and Layer A
+
+- Full gate (`BUILD_ON_A76=1`) green: unit `74` suites / `10,962` checks, TSan `11` suites / `6,224` checks, both tidy
+  passes `0` findings, `rules_lint.sh` `257` files (`7` allowed), Layer B `reference_chain` passed. The header and
+  translation-unit counts did not change.
+- **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are `cmp`-identical to `reference/ref_evening.csv`
+  (`6bbc3d74bccfadb2`).
+- Host tests: `next_tick_us()` against `admit()` at `20` / `25` / `30` and jittered `60` fps, CFR, a source gone
+  silent, backpressure levels `0..3`, pause and a new session; the worker with no viewer (never asks for a flush time),
+  its timed wake, the `2 ms` floor and its end when the viewer leaves; `aoi` / `skew` sampling and the line format.
+
+### Not run
+
+- **The external Windows viewer, including a test against a clock common to both ends.** The only viewer was on the
+  board, so on-screen smoothness and glass-to-glass latency are not measured.
+- A live `s1` at a steady `25` / `30` fps, or any live source faster than `s0` (the 60 fps case is a host test).
+- A second repetition of the tick / no-tick pair; a run of both with the same `s1` losses.
+- Live three or four sources, `--net-fps > 0`, a slow viewer that raises backpressure, single view, `--cpu-draw`, a
+  soak longer than `65 s`.
+- The USB camera in a controlled brighter light.
+- A measurement of how long the worker retries at the `2 ms` floor on the board.

@@ -45,6 +45,7 @@ struct InferJob
     LbGeom lb {};        // letterbox band of this frame in the tensor
     FrameTrace tr {};    // cam/dec/rga filled at dispatch
     int64_t dq_us = -1;  // dequeue time, us of steady_clock since its epoch ([perf] latency); -1 = none
+    int64_t cap_us = -1; // capture time on the same clock, else the dequeue time ([perf] aoi / skew); -1 = none
 };
 
 // What a worker produces for one job.

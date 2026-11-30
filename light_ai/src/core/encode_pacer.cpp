@@ -192,6 +192,24 @@ void EncodePacer::update_backpressure( int64_t ts_us, int queue_depth, int64_t h
     }
 }
 
+// The grid step before the backlog floors: 1/fps in CFR, else multi-view follows its fastest source.
+int64_t EncodePacer::base_step_us( int64_t now_us ) const noexcept
+{
+    if ( fps_ > 0 )
+        return 1000000 / fps_;
+    return nsrc_ > 1 ? fastest_period_us( now_us ) : 0;
+}
+
+int64_t EncodePacer::next_tick_us( int queue_depth, int64_t head_age_us ) const noexcept
+{
+    if ( last_ts_us_ < 0 || bp_paused_ || nsrc_ <= 1 )
+        return -1;
+    // admit() picks the fastest source as of its own time: a source that falls silent before the tick
+    // must not set it, so the step is taken again as of the first estimate.
+    const int64_t first_us = last_ts_us_ + effective_step_us( base_step_us( last_ts_us_ ), queue_depth, head_age_us );
+    return last_ts_us_ + effective_step_us( base_step_us( first_us ), queue_depth, head_age_us );
+}
+
 int64_t EncodePacer::effective_step_us( int64_t base_step_us, int queue_depth, int64_t head_age_us ) const noexcept
 {
     int64_t step = base_step_us;
@@ -214,8 +232,7 @@ bool EncodePacer::admit( int64_t ts_us, int queue_depth, uint32_t epoch, int64_t
     }
     if ( ts_us < last_ts_us_ )
         return false;
-    const int64_t base_step_us = ( fps_ > 0 ) ? ( 1000000 / fps_ ) : ( ( nsrc_ > 1 ) ? fastest_period_us( ts_us ) : 0 );
-    const int64_t min_step_us = effective_step_us( base_step_us, queue_depth, head_age_us );
+    const int64_t min_step_us = effective_step_us( base_step_us( ts_us ), queue_depth, head_age_us );
     const bool enc = ( ts_us - last_ts_us_ ) >= min_step_us;
     if ( enc )
         advance_grid( ts_us, min_step_us );

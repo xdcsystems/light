@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 // The latency samples of one window, ms: sum, maximum and count.
@@ -31,6 +32,31 @@ public:
     double max = 0.0;
     uint32_t cnt = 0;
 };
+
+// A canvas cell whose picture is older than this has no part in the skew of the composite.
+constexpr int64_t kTileSkewStaleUs = 2000000;
+
+// The capture-time spread of a composite canvas, ms: newest - oldest of the cells with a capture time (>= 0)
+// that is neither ahead of now_us nor older than kTileSkewStaleUs. false (out_ms untouched): fewer than two.
+template <size_t N>
+bool tile_skew_ms( const std::array<int64_t, N>& cap_us, int64_t now_us, double& out_ms ) noexcept
+{
+    int64_t lo = 0;
+    int64_t hi = 0;
+    int fresh = 0;
+    for ( const int64_t cap : cap_us )
+    {
+        if ( cap < 0 || cap > now_us || now_us - cap > kTileSkewStaleUs )
+            continue;
+        lo = fresh == 0 ? cap : std::min( lo, cap );
+        hi = fresh == 0 ? cap : std::max( hi, cap );
+        ++fresh;
+    }
+    if ( fresh < 2 )
+        return false;
+    out_ms = static_cast<double>( hi - lo ) / 1000.0;
+    return true;
+}
 
 struct SourcePerfWindow
 {
@@ -76,6 +102,15 @@ struct EncPerfWindow
         q_flush_cnt += o.q_flush_cnt;
         lat.merge( o.lat );
         dirty_lat.merge( o.dirty_lat );
+        aoi.merge( o.aoi );
+        skew.merge( o.skew );
+    }
+
+    // Age of image of one encode; no sample without a capture time or for one ahead of now_us.
+    void add_aoi( int64_t now_us, int64_t cap_us ) noexcept
+    {
+        if ( cap_us >= 0 && now_us >= cap_us )
+            aoi.add( static_cast<double>( now_us - cap_us ) / 1000.0 );
     }
 
     void reset() noexcept { *this = EncPerfWindow {}; }
@@ -94,6 +129,8 @@ public:
     uint32_t q_flush_cnt = 0;
     LatencyStat lat {};        // dequeue -> encode entry (publish)
     LatencyStat dirty_lat {};  // dequeue -> encode entry (flush_dirty)
+    LatencyStat aoi {};        // capture -> encode entry (publish and flush_dirty)
+    LatencyStat skew {};       // multi-view: capture spread of the encoded canvas (tile_skew_ms)
 };
 
 struct OverlayPerfWindow

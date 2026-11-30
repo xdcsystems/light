@@ -3,11 +3,15 @@
 //   [perf] src step_max=.. | s0 f=.. dq_max=.. eagain=.. dec_max=.. or_cnt=.. or_max=.. skip=.. pub_avg=.. pub_max=..
 //          | s1 ...
 //   [perf] enc admit=.. skip=.. idle_a=.. idle_s=.. dt_max=.. dt_hist=[..] h264_max=.. cmp_max=.. eagain=.. clamp=..
-//          qflush=.. lat_avg=.. lat_max=.. dlat_avg=.. dlat_max=.. | ovl gpu_max=.. sync_max=.. ftmo=..
+//          qflush=.. lat_avg=.. lat_max=.. dlat_avg=.. dlat_max=.. [aoi=avg/max] [skew=avg/max]
+//          | ovl gpu_max=.. sync_max=.. ftmo=..
 //          (no encoder: "[perf] ovl ...")
 // pub: dequeue -> publish (the hand-off to the output stage). lat / dlat: dequeue -> encode entry of the frames that
 // reach it, counted there also if the compose or the encode then fails; lat: a publish() encode; dlat: a
 // flush_dirty() encode, of the last tile it deferred. Idle NO SIGNAL encodes are in neither.
+// aoi: capture -> encode entry of the same two kinds of encode (flush_dirty(): of that last tile); skew
+// (multi-view): newest - oldest capture time of the canvas cells at an encode, two or more cells not older than 2 s.
+// Both count only encodes whose compose succeeded, and each is printed only with samples in the window.
 // The line format is fixed: the board and the #105 latency work read these
 // lines, and test_perf_reporter pins them byte for byte.
 //

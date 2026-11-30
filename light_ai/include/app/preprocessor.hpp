@@ -87,7 +87,7 @@ public:
     // while the slot is still ours (before submit) and outside the rga time.
     template <class Pool>
     void frame_dispatch( Pool& pool, int slot, int src, const SourceChannel& ch, int frame_idx, int fd_src,
-                         int64_t ts_us, double cam_ms, double dec_ms, int64_t dq_us = -1 ) noexcept
+                         int64_t ts_us, double cam_ms, double dec_ms, int64_t dq_us = -1, int64_t cap_us = -1 ) noexcept
     {
         const auto t3 = Timings::clk::now();
         SlotResize rs {};
@@ -109,6 +109,7 @@ public:
         job.tr.dec = dec_ms;
         job.tr.rga = ms( t3, t3b );
         job.dq_us = dq_us;
+        job.cap_us = cap_us;
         static_cast<void>( pool.submit( slot, job ) );
     }
 

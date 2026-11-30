@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 
@@ -67,12 +68,14 @@ public:
     // dq_us (the dequeue time, us of steady_clock since its epoch; -1 = none)
     // feeds only the [perf] latency windows, dequeue -> encode entry: lat for an
     // encode of publish() itself, dlat for the flush_dirty() of a deferred tile.
+    // cap_us (the capture time on that clock; -1 = none) feeds only the [perf] aoi and skew windows.
     // No session: returns at once (no viewer, no output work). The first
     // publish of a session resets the multi-view canvas gray; the session's
     // first frame is encoded once every source cell has a picture of this
     // session, or 200 ms after its start (core/session_warmup.hpp).
     void publish( int tensor_fd, const LbGeom& band, int64_t ts_us = -1, int src_idx = 0,
-                  bool defer_encode = false, OverlayDrawHook overlay = {}, int64_t dq_us = -1 ) noexcept;
+                  bool defer_encode = false, OverlayDrawHook overlay = {}, int64_t dq_us = -1,
+                  int64_t cap_us = -1 ) noexcept;
 
     // NO SIGNAL publish (idle): RGA-copies the pre-rendered idle canvas
     // (gray + the plate) into the ring slot / composite canvas cells of
@@ -85,6 +88,11 @@ public:
     void publish_idle( int64_t ts_us, const bool* absent, int nabs ) noexcept;
     void flush_dirty() noexcept;
 
+    // Output worker thread only: when flush_dirty() is due for the deferred multi-view canvas, us of
+    // steady_clock (the pacer's next grid tick, possibly in the past). -1 = nothing to wake for: no deferred
+    // canvas, single view, no session, or the pacer is paused or has no grid yet.
+    int64_t next_flush_us() const noexcept;
+
     // True while the stream path is live (viewer connected in PULL
     // mode / UDP path open). The pipeline gates GPU box drawing on it:
     // recognition never sleeps, the output side sleeps without a viewer
@@ -94,11 +102,20 @@ public:
     EncPerfWindow take_perf() noexcept;
 
 private:
-    // The [perf] latency field of an encode: Direct -> lat, Dirty (flush_dirty()) -> dlat.
+    // Which publisher encodes. [perf]: Direct -> lat, Dirty (flush_dirty()) -> dlat; Idle (NO SIGNAL) feeds
+    // neither these nor aoi / skew.
     enum class EncodeLatKind
     {
         Direct,
-        Dirty
+        Dirty,
+        Idle
+    };
+
+    // The [perf] stamps of the frame an encode is made for, us of steady_clock; -1 = none.
+    struct PerfStamps
+    {
+        int64_t dq_us = -1;
+        int64_t cap_us = -1;
     };
 
     // The shared steps of publish(), flush_dirty() and publish_idle()
@@ -110,8 +127,10 @@ private:
     Status timed_compose( Compose&& compose, double base_ms = 0.0 ) noexcept;
     int acquire_slot_or_drain( uint32_t epoch, bool& drain_failed ) noexcept;
     template <typename Compose>
-    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, int64_t dq_us,
+    void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, const PerfStamps& stamps,
                              Compose&& compose, EncodeLatKind lat_kind, double prior_cmp_ms = 0.0 ) noexcept;
+    void drop_dirty() noexcept;
+    void record_image_age( int64_t now_us, int64_t cap_us ) noexcept;
     void sync_flush_backpressure( uint32_t epoch ) noexcept;
     void run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept;
 
@@ -148,6 +167,9 @@ private:
     bool canvas_dirty_ = false;
     int64_t dirty_ts_us_ = -1;  // the ts_us flag of the deferred canvas (flush_dirty)
     int64_t dirty_dq_us_ = -1;  // the dq_us of the last tile of the deferred canvas (flush_dirty)
+    int64_t dirty_cap_us_ = -1; // the cap_us of that tile
+    // Multi-view: the capture time of the picture in each canvas cell ([perf] skew); -1 = no live picture.
+    std::array<int64_t, StreamLayout::kMaxTiles> tile_cap_us_ { -1, -1, -1, -1 };
     // The [perf] enc window (take_perf): the interval between encodes of one
     // session (enc_lap_ restarts on a new epoch) and the codec counter deltas.
     EncPerfWindow perf_ {};

@@ -62,6 +62,10 @@ public:
     int backpressure_level() const noexcept { return bp_level_; }
     bool backpressure_paused() const noexcept { return bp_paused_; }
 
+    // Multi-view: the grid tick at which admit() next accepts a live frame at this backlog (the deferred
+    // canvas flush is due then; it may lie in the past). -1: single view, no grid stamp yet, or paused.
+    int64_t next_tick_us( int queue_depth, int64_t head_age_us ) const noexcept;
+
     // Live frame: true = encode it (the stamp is taken), false = canvas only.
     bool admit( int64_t ts_us, int queue_depth, uint32_t epoch, int64_t head_age_us = 0 ) noexcept;
 
@@ -80,6 +84,7 @@ private:
     void enter( uint32_t epoch ) noexcept;
     void advance_grid( int64_t ts_us, int64_t step_us ) noexcept;
     void update_backpressure( int64_t ts_us, int queue_depth, int64_t head_age_us ) noexcept;
+    int64_t base_step_us( int64_t now_us ) const noexcept;
     int64_t effective_step_us( int64_t base_step_us, int queue_depth, int64_t head_age_us ) const noexcept;
 
 private:
