@@ -99,6 +99,7 @@ add_executable(light_ai
     src/main.cpp
     src/source/camera_v4l2.cpp
     src/media/mpp_decoder.cpp
+    src/media/mpp_h264_decoder.cpp
     src/media/rga_resizer.cpp
     src/npu/reid_worker.cpp
     src/npu/rknn_engine.cpp

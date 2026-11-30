@@ -19,6 +19,19 @@ namespace
 {
     using clk = std::chrono::steady_clock;
 
+    // Hands the buffer of a pre-decoded source back (SourceChannel::release_frame) when the scope that reads its fd
+    // ends, on every path; a no-op for a packet source.
+    class FrameRelease : private NonMovable<FrameRelease>
+    {
+    public:
+        FrameRelease( SourceChannel& ch, const EncodedFrame& f ) noexcept : ch_( ch ), f_( f ) {}
+        ~FrameRelease() { ch_.release_frame( f_ ); }
+
+    private:
+        SourceChannel& ch_;
+        const EncodedFrame& f_;
+    };
+
     // Validates that the loaded model has a 4-D NHWC input and a 3-head
     // YOLOv5 output (one head per stride 8/16/32, ch == 255).
     void validate_yolo_model( const RknnEngine& eng, const Log& log )
@@ -244,21 +257,25 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
         return Step::Skipped;
     }
 
-    sync_and_orient( f.src, fd_src, ok );
-    if ( stop_.requested() )
-        return Step::Stop;
-    drain_done_slots( ok );
-    if ( pool_.full() )
-        ok += publish_oldest();
-    const int slot = acquire_slot( ok, pre_.expected_band( f.src, sources_[f.src] ) );
-    if ( slot < 0 )
-        return stop_.requested() ? Step::Stop : Step::Skipped;
-    const int64_t ts_us = f.cap_us >= 0
-                              ? std::max<int64_t>( 0, f.cap_us - t0_cap_us_ )
-                              : std::chrono::duration_cast<std::chrono::microseconds>( t1 - t0_ ).count();
-    const int64_t dq_us = steady_us( t1 );
-    pre_.frame_dispatch( pool_, slot, f.src, sources_[f.src], analytics_.next_frame_index( f.src ), fd_src, ts_us,
-                         ms( t0, t1 ), ms( t1, t2 ), dq_us );
+    {
+        // Every read of fd_src is inside: the orientation probes and frame_dispatch run RGA synchronously.
+        const FrameRelease release( sources_[f.src], f );
+        sync_and_orient( f.src, fd_src, ok );
+        if ( stop_.requested() )
+            return Step::Stop;
+        drain_done_slots( ok );
+        if ( pool_.full() )
+            ok += publish_oldest();
+        const int slot = acquire_slot( ok, pre_.expected_band( f.src, sources_[f.src] ) );
+        if ( slot < 0 )
+            return stop_.requested() ? Step::Stop : Step::Skipped;
+        const int64_t ts_us = f.cap_us >= 0
+                                  ? std::max<int64_t>( 0, f.cap_us - t0_cap_us_ )
+                                  : std::chrono::duration_cast<std::chrono::microseconds>( t1 - t0_ ).count();
+        const int64_t dq_us = steady_us( t1 );
+        pre_.frame_dispatch( pool_, slot, f.src, sources_[f.src], analytics_.next_frame_index( f.src ), fd_src, ts_us,
+                             ms( t0, t1 ), ms( t1, t2 ), dq_us );
+    }
     if ( pool_.size() == 1 )
         ok += publish_oldest();
     step_done_perf( t0 );
