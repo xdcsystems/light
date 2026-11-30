@@ -103,6 +103,7 @@ void PerfReporter::log_enc_line( const EncPerfWindow* ep, const OverlayPerfWindo
              << " dlat_avg=" << Fixed { ep->dirty_lat.avg(), 1 } << " dlat_max=" << Fixed { ep->dirty_lat.max, 1 };
         put_avg_max( line, "aoi", ep->aoi );
         put_avg_max( line, "skew", ep->skew );
+        put_avg_max( line, "step", ep->pacer_step );
         line << " | ";
     }
     line << "ovl gpu_max=" << Fixed { op.gpu_draw_ms_max, 1 }

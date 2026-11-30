@@ -104,6 +104,7 @@ struct EncPerfWindow
         dirty_lat.merge( o.dirty_lat );
         aoi.merge( o.aoi );
         skew.merge( o.skew );
+        pacer_step.merge( o.pacer_step );
     }
 
     // Age of image of one encode; no sample without a capture time or for one ahead of now_us.
@@ -111,6 +112,13 @@ struct EncPerfWindow
     {
         if ( cap_us >= 0 && now_us >= cap_us )
             aoi.add( static_cast<double>( now_us - cap_us ) / 1000.0 );
+    }
+
+    // The pacing step of one live encode; no sample for an unpaced one (step_us 0).
+    void add_pacer_step( int64_t step_us ) noexcept
+    {
+        if ( step_us > 0 )
+            pacer_step.add( static_cast<double>( step_us ) / 1000.0 );
     }
 
     void reset() noexcept { *this = EncPerfWindow {}; }
@@ -127,10 +135,11 @@ public:
     uint32_t eagain_cnt = 0;
     uint32_t pts_clamp_cnt = 0;
     uint32_t q_flush_cnt = 0;
-    LatencyStat lat {};        // dequeue -> encode entry (publish)
-    LatencyStat dirty_lat {};  // dequeue -> encode entry (flush_dirty)
-    LatencyStat aoi {};        // capture -> encode entry (publish and flush_dirty)
-    LatencyStat skew {};       // multi-view: capture spread of the encoded canvas (tile_skew_ms)
+    LatencyStat lat {};         // dequeue -> encode entry (publish)
+    LatencyStat dirty_lat {};   // dequeue -> encode entry (flush_dirty)
+    LatencyStat aoi {};         // capture -> encode entry (publish and flush_dirty)
+    LatencyStat skew {};        // multi-view: capture spread of the encoded canvas (tile_skew_ms)
+    LatencyStat pacer_step {};  // active pacing step (ms) on paced encodes
 };
 
 struct OverlayPerfWindow

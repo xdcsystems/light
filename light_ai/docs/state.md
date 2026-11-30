@@ -3731,3 +3731,132 @@ criteria, not evidence that `udp` is better.
   two or more RTSP sources.
 - A stop or unplug during a TCP session (a stalled TCP stream), a soak longer than `60 s`, other bitrates, and the
   run without a viewer.
+
+## EncodePacer VFR cadence under Wi-Fi jitter, Tier 2 (branch `fix/vfr-pacer-jitter-resilience`, 2026-12-01)
+
+### Cause
+
+- Multi-view follow-source mode (`--net-fps 0`) paces by the fastest active source. A source's period was the median of
+  its last `7` accepted intervals; intervals under `10 ms` or over `500 ms` are not accepted.
+- A jittery source delivers a long gap and then a catch-up burst. The burst intervals under `10 ms` are not sampled
+  while the long ones are, so the median of a short window can exceed the real period. A longer step makes the pacer
+  skip frames. A capture of the phone RTSP source on 2026-11-30 (before this change) had a next interval under `5 ms`
+  after `56` of `64` gaps over `80 ms`.
+- `master` does not print the step, so its step in the live runs below was not measured. The link between the estimator
+  and the lower `admit` rests on this reasoning, the unit tests and the A/B.
+
+### Change
+
+- `kCadenceWindow` `7 -> 21` accepted intervals per source (about `0.7-1.0 s` at `30 fps`).
+- `cadence_period_us()` replaces `median_period_us()`: the lower quartile (`p25`) of the stored intervals. The index is
+  `max( 1, count / 4 )` from `3` intervals on, so the shortest interval is never taken. Fewer than `3` intervals are
+  still not trusted. The `[33.3 ms, 200 ms]` clamp, the stale-source limit and the backpressure floors are unchanged.
+- `kMinSampleUs` (`10 ms`, unchanged, like the `500 ms` of `kMaxSampleUs`) filters **only the intervals that update the
+  cadence statistics** in `EncodePacer::observe_source()`. The filter never discards a fresh frame:
+  `NetEncoder::publish()` goes on whatever the interval was, and in a live multi-view session the frame updates its
+  tile there (a frame the pacer does not encode at once arms `canvas_dirty_`).
+- `EncodePacer::last_step_us()`: the step of the last admitted paced live frame (`0` for an unpaced one and for a new
+  session). `[perf] enc` prints it for live encodes as `step=avg/max` (ms); without a paced encode the field is absent.
+- Tests: stalls with bursts under `10 ms` plus the stale-source fallback, `15` and `20 fps` sources with fast
+  outliers, the first `3` intervals, the limit of late intervals in the window, `last_step_us()`, and the `step=`
+  field.
+- Known trade-off: `p25` leans to the short side. `6` short intervals among `21` set the step; the clamp keeps it at
+  `33.3 ms` or more. A source that really slows down is followed once about three quarters of the window is new.
+  The same lean applies to symmetric jitter: for a source slower than `30 fps` the step is expected to fall below its
+  mean period, so the paced rate and the follow-source bitrate can exceed the source rate. This follows from the
+  quantile and was not measured.
+- No new OS or driver call, thread, lock or timer.
+
+### Gate and Layer A
+
+- Full gate (`BUILD_ON_A76=1`, run by `board-check`) green: unit `74` suites / `11,108` checks, TSan `11` suites /
+  `6,276` checks, both tidy passes `0` findings, `rules_lint.sh` `257` files (`7` allowed). The tidy results came
+  mostly from the result cache (the last repeat after the comment changes: `258` hits, `14` runs).
+- **Layer A:** `--pool 1` and `--pool 3` (`1063` frames each) are byte-identical to `reference/ref_evening.csv`
+  (`6bbc3d74bccfadb2`). **Layer B:** `reference_chain` passed (`44` checks).
+- Layer A, Layer B and the live ABAB ran on the code of the first commit (`ed518eb`). The later commits changed only
+  comments and documentation.
+
+### Live ABAB: `master` (`76165ba`), branch, `master`, branch at `--net-fps 0`
+
+USB `s0` (`20 fps`) + phone RTSP `s1` (`30 fps`) over `--rtsp-transport tcp`, a TCP viewer on the board that read and
+discarded the stream. `60 s` per slot, `2 s` between slots, the same local config. All four slots exited by the
+`SIGINT` timer (`124`); one series, no slot repeated. `[perf]` figures drop the first window (`10` windows kept).
+
+| Figure | `master` 1 | branch 1 | `master` 2 | branch 2 |
+|---|---|---|---|---|
+| `admit` fps min / median / max | `23.8 / 24.8 / 26.0` | `28.8 / 29.5 / 29.8` | `22.8 / 24.8 / 26.6` | `29.2 / 29.6 / 29.8` |
+| `admit` fps mean | `24.84` | `29.44` | `24.68` | `29.60` |
+| `dt_hist` `<10 / 10-30 / 30-50 / >=50` | `1/42/1055/144` | `9/104/1342/17` | `3/40/1063/128` | `10/114/1331/25` |
+| Share of `30-50 ms` | `84.94 %` | `91.17 %` | `86.14 %` | `89.93 %` |
+| Share of `>=50 ms` | `11.59 %` | `1.15 %` | `10.37 %` | `1.69 %` |
+| `dt_max` median / max, ms | `52.1 / 52.6` | `52.6 / 53.5` | `52.6 / 53.5` | `52.5 / 53.1` |
+| `step` avg / max, ms | not printed | `33.9 / 40.9` | not printed | `33.7 / 39.5` |
+| `step` window average min / max, ms | not printed | `33.5 / 34.7` | not printed | `33.3 / 34.2` |
+| `aoi` avg / max, ms | `75.8 / 178.2` | `75.0 / 188.7` | `75.4 / 199.0` | `75.5 / 183.2` |
+| `skew` avg / max, ms | `40.1 / 128.3` | `41.3 / 122.4` | `40.5 / 124.0` | `39.7 / 147.2` |
+| `s1 dq_max` min / median / max, ms | `133.3 / 169.5 / 184.5` | `139.9 / 174.8 / 189.2` | `140.5 / 158.6 / 184.2` | `127.5 / 163.9 / 191.4` |
+| `qflush` / `clamp` / `deadline_miss` | `0/0/0` | `0/0/0` | `0/0/0` | `0/0/0` |
+| `minflt` / `majflt` | `0/0` | `0/0` | `0/0` | `0/0` |
+| Peak `VmRSS`, kB | `354604` | `354352` | `354320` | `354864` |
+| Bytes read by the viewer in the slot | `13100028` | `15548540` | `13074836` | `15686344` |
+
+- The `s1 dq_max` ranges overlap, so the long input gaps were of a similar size in all four slots.
+- `admit` rose by `4.6` and `4.9 fps` in the two pairs. One kept window of branch 1 was at `28.8 fps`, below the
+  expected `29.0`. `master` was slightly below the expected `25-26 fps`.
+- Intervals of `50 ms` or more did not disappear, and `dt_max` did not change.
+- Short intervals became more frequent: encodes under `30 ms` apart rose from `43` and `43` (`3.46 %`, `3.48 %`) on
+  `master` to `113` and `124` (`7.68 %`, `8.38 %`) on the branch. Whether this is visible was not checked.
+- By the code, such intervals are the regular phase catch-up of the phase-locked grid of `advance_grid` and not a
+  breach of the minimum step, which `admit()` measures from the grid anchor rather than from the previous encode: at a
+  `33.3 ms` step, after a late tick `37-53 ms` behind an on-grid one the next may come about `13-30 ms` later (sooner
+  if that late tick was itself more than about `20 ms` behind its grid slot); this was not checked interval by
+  interval.
+- `step` is not pinned at `33.3 ms`: its maximum reached `40.9 ms`.
+- `aoi` and `skew` show no clear difference.
+- The viewer read about `19 %` more bytes on the branch: with more encodes the follow-source stream carries a higher
+  bitrate.
+- **PTS drift (branch 2): none seen.** A saved MPEG-TS segment of `1585` video packets: `ΔPTS` `53.624155 s` against
+  `53.623339 s` between the `monotonic()` arrival marks of its first and last video PES, `+0.8 ms` (`0.9 ms` per
+  minute, limit `50`), `clamp 0`. `ffprobe` reported a missing PPS for the first packet: the segment starts one packet
+  before its first keyframe.
+
+### `step` against the `s1` frame rate, from the same logs
+
+Read afterwards from the four saved slot logs, with no new run.
+
+- **RTSP input** (`kbps=` of `rtsp: session closed`): `4979`, `4979`, `4975`, `4969 kbps` (`master` 1, branch 1,
+  `master` 2, branch 2); all four lines have `resyncs=0 dropped=0`.
+- Per kept `5 s` window of the branch slots: `period_s1 = 1000 / (f / 5)` ms from `s1 f=` of `[perf] src`, compared with
+  the `step` average of `[perf] enc` as `(step_avg - period_s1) / period_s1`. `f` counts the frames the frame thread
+  took, and one frame is about `0.67 %` of it. The average is printed to `0.1 ms` (rounding error up to about `0.15 %`). The comparison is
+  not symmetric: the step cannot go below `33.33 ms` (`kMinVfrStepUs`), so a window with `f > 150`, whose period is
+  under that floor, is expected to show a positive difference.
+
+| Branch slot | Windows | Difference min / mean / max | Windows over `3 %` in magnitude |
+|---|---|---|---|
+| 1 | `10` | `+0.05 / +1.72 / +4.10 %` | `2` |
+| 2 | `10` | `-0.82 / +0.76 / +2.60 %` | `0` |
+
+| Window | `s1 f` | `period_s1`, ms | `step` avg, ms | Difference | `s1 dq_max`, ms | `admit` fps |
+|---|---|---|---|---|---|---|
+| Largest difference: branch 1, the `28.8 fps` window | `150` | `33.33` | `34.7` | `+4.10 %` | `139.9` | `28.8` |
+| Second one over `3 %`, branch 1 | `151` | `33.11` | `34.3` | `+3.59 %` | `149.8` | `29.2` |
+| Peak `s1 dq_max` of branch 1 | `150` | `33.33` | `33.5` | `+0.50 %` | `189.2` | `29.4` |
+| Peak `s1 dq_max` of branch 2 | `151` | `33.11` | `33.3` | `+0.57 %` | `191.4` | `29.6` |
+
+- The `3 %` threshold holds in `18` of the `20` windows, **not in all of them**. Both peak `s1 dq_max` windows are
+  within it; the cause of the two larger differences was not isolated.
+- `s1 f` leaves out the superseded pictures (`s1 skip=`, `0-3` per window). With `f + skip` as the frame count, `4` of
+  the `20` windows are over `3 %` (three in branch 1, one in branch 2); the largest stays `+4.10 %`.
+
+### Not run
+
+- A longer or repeated ABAB, the reverse order, or injected jitter; scene, light and the radio link were not
+  controlled.
+- The external Windows viewer, a visual smoothness check and glass-to-glass latency.
+- Live runs with `--net-fps 0` and a single source, a fixed `--net-fps`, `udp`, another pair of frame rates, a source
+  that lowers its rate or disappears during the run, congestion of the viewer link, a soak longer than `60 s`, and the
+  run without a viewer.
+- A live A/B that separates the window length from the quantile (the two changes were measured together).
+- A unit test or live run of symmetric jitter on sources slower than `30 fps` (for example two `15 fps` sources).

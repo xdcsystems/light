@@ -400,6 +400,47 @@ namespace
         a.reset();
         CHECK_EQ( t, a.aoi.cnt, 0U );
     }
+
+    // add_pacer_step() and [perf] enc step=: avg/max in ms, only with samples, after skew=, merged and reset.
+    void pacer_step_line( TestRun& t )
+    {
+        EncPerfWindow a;
+        a.add_pacer_step( 0 );  // unpaced: no sample
+        a.add_pacer_step( -1 );
+        CHECK_EQ( t, a.pacer_step.cnt, 0U );
+        a.add_pacer_step( 33333 );
+        a.add_pacer_step( 33333 );
+        EncPerfWindow b;
+        b.add_pacer_step( 50000 );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        PerfReporter perf( true, log );
+        FakeSrcs srcs;
+        srcs.n = 1;
+        FakeSink sink;
+        perf.start( at_us( 0 ) );
+
+        sink.enc = a;
+        sink.enc.merge( b );
+        sink.enc.merge( EncPerfWindow {} );
+        perf.tick( at_us( 5000000 ), srcs, sink );
+        CHECK( t, out.str().find( " dlat_max=0.0 step=38.9/50.0 | ovl " ) != std::string::npos );
+
+        out.str( "" );
+        sink.enc = a;
+        sink.enc.skew.add( 8.0 );
+        perf.tick( at_us( 10000000 ), srcs, sink );
+        CHECK( t, out.str().find( " skew=8.0/8.0 step=33.3/33.3 | ovl " ) != std::string::npos );
+
+        out.str( "" );
+        perf.tick( at_us( 15000000 ), srcs, sink );  // the sink handed its window out
+        CHECK( t, out.str().find( " dlat_max=0.0 | ovl " ) != std::string::npos );
+        CHECK( t, out.str().find( "step=" ) == std::string::npos );
+        a.reset();
+        CHECK_EQ( t, a.pacer_step.cnt, 0U );
+    }
 }  // namespace
 
 void test_perf_reporter( TestRun& t )
@@ -413,4 +454,5 @@ void test_perf_reporter( TestRun& t )
     encode_latency_merge( t );
     image_age_samples( t );
     image_age_line( t );
+    pacer_step_line( t );
 }

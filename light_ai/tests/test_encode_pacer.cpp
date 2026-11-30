@@ -173,7 +173,7 @@ namespace
     void fastest_source_and_grid( TestRun& t )
     {
         // s0 at 20 fps (50 ms), s1 at ~30 fps (33.3 ms) with a 189 ms Wi-Fi spike:
-        // median rejects the spike and paces to the faster s1.
+        // the p25 rejects the spike and paces to the faster s1.
         EncodePacer p( 2, 0 );
         for ( int k = 0; k < 6; ++k )
             p.observe_source( 0, static_cast<int64_t>( k ) * 50000 );
@@ -204,7 +204,7 @@ namespace
         // Both sources stale: default step.
         CHECK_EQ( t, p.fastest_period_us( t0 + 1000001 ), 33333 );
         // s0 returns at 15 fps after a >1 s pause: old 50 ms history is dropped, so two intervals
-        // are below kMinSamples (default step) and the third one yields the new median.
+        // are below kMinSamples (default step) and the third one yields the new cadence.
         const int64_t t1 = t0 + 1500000;
         for ( int k = 0; k < 3; ++k )
             p.observe_source( 0, t1 + static_cast<int64_t>( k ) * 66666 );
@@ -447,6 +447,159 @@ namespace
         CHECK( t, !p.admit_idle( 6000000, EncodePacer::kBusyDepth, 2 ) );
         CHECK_EQ( t, p.next_tick_us( 0, 0, 0 ), -1 );
     }
+
+    // Publishes source src once per interval of dts, starting at at_us (the first call also seeds the source).
+    template <size_t N>
+    int64_t publish_intervals( EncodePacer& p, int src, int64_t at_us, const std::array<int64_t, N>& dts )
+    {
+        for ( const int64_t dt : dts )
+        {
+            at_us += dt;
+            p.observe_source( src, at_us );
+        }
+        return at_us;
+    }
+
+    // A 30 fps Wi-Fi source beside a steady 20 fps camera: 120..185 ms stalls, each followed by a catch-up burst
+    // of 3..8 ms (under kMinSampleUs: ignored), and 35..48 ms jitter. Only 7 of the 21 accepted intervals of a
+    // cycle are at the nominal period, so a median would be a late one.
+    void wifi_stalls_keep_the_step( TestRun& t )
+    {
+        constexpr std::array<int64_t, 28> cycle {
+            33333, 38000, 120000, 3000, 5000, 33333, 42000, 48000, 33333,
+            35000, 185000, 4000, 8000, 33333, 40000, 150000, 6000, 33333,
+            36000, 45000, 33333, 135000, 7000, 3000, 33333, 47000, 39000, 44000 };
+        EncodePacer p( 2, 0 );
+        p.observe_source( 1, 0 );
+        int64_t s1_us = publish_intervals( p, 1, 0, cycle );  // 21 accepted intervals: the window is full
+        int64_t s0_us = 0;
+        p.observe_source( 0, s0_us );
+        int wrong = 0;
+        for ( int k = 0; k < 5 * static_cast<int>( cycle.size() ); ++k )
+        {
+            s1_us += cycle[static_cast<size_t>( k ) % cycle.size()];
+            p.observe_source( 1, s1_us );
+            while ( s0_us + 50000 <= s1_us )
+            {
+                s0_us += 50000;
+                p.observe_source( 0, s0_us );
+            }
+            wrong += static_cast<int>( p.fastest_period_us( s1_us ) != 33333 );
+        }
+        CHECK_EQ( t, wrong, 0 );
+        // s1 disappears while s0 goes on: after 1 s of silence the step is s0's.
+        while ( s0_us <= s1_us + 1000000 )
+        {
+            s0_us += 50000;
+            p.observe_source( 0, s0_us );
+        }
+        CHECK_EQ( t, p.fastest_period_us( s1_us + 1000000 ), 33333 );
+        CHECK_EQ( t, p.fastest_period_us( s1_us + 1000001 ), 50000 );
+    }
+
+    // The step of one source whose window holds `fast` intervals of 15 ms among kCadenceWindow of nominal_us,
+    // spread over the window.
+    int64_t period_with_fast_outliers( int64_t nominal_us, int fast )
+    {
+        std::array<int64_t, EncodePacer::kCadenceWindow> dts {};
+        dts.fill( nominal_us );
+        for ( int k = 0; k < fast; ++k )
+            dts[static_cast<size_t>( k ) * 3U] = 15000;
+        EncodePacer p( 1, 0 );
+        p.observe_source( 0, 0 );
+        const int64_t last = publish_intervals( p, 0, 0, dts );
+        return p.fastest_period_us( last );
+    }
+
+    void fast_outliers_keep_the_step( TestRun& t )
+    {
+        constexpr std::array<int64_t, 2> nominal { 50000, 66666 };  // 20 and 15 fps
+        for ( const int64_t period : nominal )
+            for ( int fast = 2; fast <= 5; ++fast )
+                CHECK_EQ( t, period_with_fast_outliers( period, fast ), period );
+        // 6 of 21 short intervals are the lower quartile: they set the step (15 ms, clamped).
+        CHECK_EQ( t, period_with_fast_outliers( 50000, 6 ), 33333 );
+    }
+
+    // The step after exactly 3 intervals.
+    int64_t period_of_three( const std::array<int64_t, 3>& dts )
+    {
+        EncodePacer p( 1, 0 );
+        p.observe_source( 0, 0 );
+        const int64_t last = publish_intervals( p, 0, 0, dts );
+        return p.fastest_period_us( last );
+    }
+
+    // At start the second of 3 intervals is taken: one outlier on either side does not set the step.
+    void startup_outliers( TestRun& t )
+    {
+        CHECK_EQ( t, period_of_three( { 15000, 50000, 50000 } ), 50000 );
+        CHECK_EQ( t, period_of_three( { 33333, 33333, 180000 } ), 33333 );
+    }
+
+    // The window holds the last 21 accepted intervals: 15 late ones among them keep the nominal step, 16 do not.
+    void late_intervals_limit( TestRun& t )
+    {
+        EncodePacer p( 1, 0 );
+        p.observe_source( 0, 0 );
+        std::array<int64_t, 6> nominal {};
+        nominal.fill( 33333 );
+        std::array<int64_t, 15> late {};
+        late.fill( 45000 );
+        int64_t at_us = publish_intervals( p, 0, 0, nominal );
+        at_us = publish_intervals( p, 0, at_us, late );
+        CHECK_EQ( t, p.fastest_period_us( at_us ), 33333 );
+        at_us = publish_intervals( p, 0, at_us, std::array<int64_t, 1> { 45000 } );  // drops one nominal interval
+        CHECK_EQ( t, p.fastest_period_us( at_us ), 45000 );
+    }
+
+    void last_step_vfr( TestRun& t )
+    {
+        EncodePacer p( 2, 0 );
+        CHECK_EQ( t, p.last_step_us(), 0 );
+        CHECK( t, !p.admit( 0, EncodePacer::kPauseDepth, 1 ) );  // rejected before any admitted frame
+        CHECK_EQ( t, p.last_step_us(), 0 );
+        CHECK( t, p.admit( 100000, 0, 2 ) );  // the first frame of a session is unpaced
+        CHECK_EQ( t, p.last_step_us(), 0 );
+        CHECK( t, !p.admit( 110000, 0, 2 ) );
+        CHECK_EQ( t, p.last_step_us(), 0 );
+        CHECK( t, p.admit( 133333, 0, 2 ) );
+        CHECK_EQ( t, p.last_step_us(), 33333 );
+        // A heavy backlog (within the 80 ms step-down hold): 40 ms.
+        CHECK( t, p.admit( 173333, EncodePacer::kHeavyDepth, 2 ) );
+        CHECK_EQ( t, p.backpressure_level(), 0 );
+        CHECK_EQ( t, p.last_step_us(), 40000 );
+        // A rejected frame, an idle one and a pause keep the step of the last admitted one.
+        CHECK( t, !p.admit( 180000, 0, 2 ) );
+        CHECK( t, p.admit_idle( 190000, 0, 2 ) );
+        CHECK( t, !p.admit( 200000, EncodePacer::kPauseDepth, 2 ) );
+        CHECK_EQ( t, p.last_step_us(), 40000 );
+        // An unpaced frame (no timestamp) clears it.
+        CHECK( t, p.admit( -1, 0, 2 ) );
+        CHECK_EQ( t, p.last_step_us(), 0 );
+        // Backpressure level 1: 50 ms.
+        CHECK( t, p.admit( 1000000, 0, 3 ) );
+        p.observe_flush( 1000000, 3 );
+        CHECK_EQ( t, p.backpressure_level(), 1 );
+        CHECK( t, p.admit( 1050000, 0, 3 ) );
+        CHECK_EQ( t, p.last_step_us(), 50000 );
+        // A new session drops it, also when its first call is not a live admit.
+        CHECK( t, !p.admit_idle( 2000000, EncodePacer::kBusyDepth, 4 ) );
+        CHECK_EQ( t, p.last_step_us(), 0 );
+    }
+
+    void last_step_cfr_and_single_view( TestRun& t )
+    {
+        EncodePacer cfr( 2, 25 );
+        CHECK( t, cfr.admit( 100000, 0, 1 ) );
+        CHECK( t, cfr.admit( 140000, 0, 1 ) );
+        CHECK_EQ( t, cfr.last_step_us(), 40000 );
+        // Single-view VFR is unpaced at backpressure level 0.
+        EncodePacer one( 1, 0 );
+        CHECK( t, one.admit( 100000, 0, 1 ) );
+        CHECK( t, one.admit( 133333, 0, 1 ) );
+        CHECK_EQ( t, one.last_step_us(), 0 );
+    }
 }  // namespace
 
 void test_encode_pacer( TestRun& t )
@@ -466,4 +619,10 @@ void test_encode_pacer( TestRun& t )
     next_tick_stale_source( t );
     next_tick_overdue_stale_source( t );
     next_tick_backpressure( t );
+    wifi_stalls_keep_the_step( t );
+    fast_outliers_keep_the_step( t );
+    startup_outliers( t );
+    late_intervals_limit( t );
+    last_step_vfr( t );
+    last_step_cfr_and_single_view( t );
 }

@@ -126,7 +126,10 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
         return;
     }
     if ( lat_kind != EncodeLatKind::Idle )
+    {
         record_image_age( now_us, stamps.cap_us );
+        perf_.add_pacer_step( pacer_.last_step_us() );
+    }
     run_encoded( epoch, PerfClock::now() );
 }
 
