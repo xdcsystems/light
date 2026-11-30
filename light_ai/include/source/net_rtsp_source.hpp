@@ -3,8 +3,9 @@
 // per packet), and a latest-frame hand-off of decoded dma-bufs. A pre-decoded
 // source of the SourceChannel contract (source/source_channel.hpp).
 //
-// Transport: RTP over UDP first; TCP (interleaved) when the UDP attempt fails
-// after the server answered (the session setup or the first picture).
+// Transport (RtspTransport, --rtsp-transport): auto = RTP over UDP first, TCP
+// (interleaved) when the UDP attempt fails after the server answered (the
+// session setup or the first picture); tcp / udp = that transport only.
 //
 // The worker thread (A55, SCHED_OTHER) reads every access unit and feeds the
 // decoder: no unit is skipped before it. A decoder error, a dropped picture or
@@ -49,6 +50,7 @@
 #include <string>
 #include <vector>
 
+#include "config/config.hpp"  // RtspTransport
 #include "core/non_copyable.hpp"
 #include "core/rga_limits.hpp"  // YuvPixelFmt, YuvColorMode
 #include "core/rtp_clock.hpp"
@@ -97,7 +99,10 @@ class NetRtspSource : private NonMovable<NetRtspSource>
     };
 
 public:
-    explicit NetRtspSource( const Log& log ) : log_( log ), mx_( &log ), dec_( log ) {}
+    explicit NetRtspSource( const Log& log, RtspTransport transport = RtspTransport::Auto )
+      : log_( log ), transport_( transport ), mx_( &log ), dec_( log )
+    {
+    }
     ~NetRtspSource() { teardown(); }
 
     // Any thread that holds the channel set: the worker may be reading the gate.
@@ -183,6 +188,7 @@ private:
 
 private:
     const Log& log_;
+    RtspTransport transport_ = RtspTransport::Auto;
     NetworkInit net_;  // before everything of libavformat: deinit runs after teardown()
     RtspInterruptGate gate_;
     mutable light_ai::platform::PiMutex mx_;

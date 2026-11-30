@@ -85,6 +85,19 @@ namespace
         CHECK( t, r.ch.decode( f, &err ) == -1 && err.code() == Errc::Lost );
     }
 
+    // The endpoint's transport reaches the RTSP source at configure().
+    void rtsp_transport_forwarded( TestRun& t )
+    {
+        for ( const RtspTransport transport : { RtspTransport::Tcp, RtspTransport::Udp } )
+        {
+            Rig r( SourceKind::NetRtsp );
+            SourceEndpoint ep { SourceKind::NetRtsp, "rtsp://cam:8080/h264.sdp" };
+            ep.rtsp_transport = transport;
+            r.ch.configure( 1, ep, 640, 640 );
+            CHECK( t, r.dev.rtsp && r.dev.rtsp_transport == transport );
+        }
+    }
+
     void aux_stride_sizing( TestRun& t )
     {
         // Stride forwarding and 16-aligned aux_fd stride sizing.
@@ -438,7 +451,9 @@ void test_source_channel( TestRun& t )
         r.host.usb.clear();
         CHECK( t, r.dev.rtsp && !r.dev.net );
         CHECK( t, r.attach( false ) == Attach::Live && r.dev.trials.empty() );
+        CHECK( t, r.dev.rtsp_transport == RtspTransport::Auto );
     }
+    rtsp_transport_forwarded( t );
     // detach() hands the source to its detach_device() at once, never to teardown(); consecutive decoder errors surface Errc::Lost.
     {
         Rig r;
