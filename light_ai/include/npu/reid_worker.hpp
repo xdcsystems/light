@@ -19,10 +19,14 @@ class ReidWorker : private NonMovable<ReidWorker>
 {
     struct EngineRunner
     {
+        bool operator()( const ReidJob& job, ReidResult& res ) noexcept;
+
+    public:
         RknnEngine* engine = nullptr;
         std::atomic<uint64_t>* max_ns = nullptr;
         light_ai::platform::PiMutex* npu_core_mx = nullptr;  // nullptr: Re-ID has its NPU core to itself
-        bool operator()( const ReidJob& job, ReidResult& res ) const noexcept;
+        const Log* log = nullptr;
+        uint64_t err_cnt = 0;
     };
 
     struct LittleCorePin

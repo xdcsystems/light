@@ -62,12 +62,33 @@ namespace
 
     // engine.run(), under mx when a YOLO engine shares the NPU core (nullptr: no lock). The lock covers run() alone.
     // https://github.com/rockchip-linux/kernel/issues/329
-    bool run_locked( const RknnEngine& engine, light_ai::platform::PiMutex* mx ) noexcept
+    Status run_locked( const RknnEngine& engine, light_ai::platform::PiMutex* mx ) noexcept
     {
         if ( mx == nullptr )
-            return engine.run().ok();
+            return engine.run();
         const std::lock_guard<light_ai::platform::PiMutex> lk( *mx );
-        return engine.run().ok();
+        return engine.run();
+    }
+
+    void log_reid_err( const Log* log, const char* op, int slot, const Status& st, uint64_t& err_cnt ) noexcept
+    {
+        ++err_cnt;
+        if ( log != nullptr && ( err_cnt == 1 || ( err_cnt & 63U ) == 0U ) )
+            log->warn() << "reid: " << op << "(slot " << slot << ") failed: " << st << " (count=" << err_cnt << ")\n";
+    }
+
+    void update_max_ns( std::atomic<uint64_t>* max_ns, std::chrono::steady_clock::time_point t0 ) noexcept
+    {
+        if ( max_ns == nullptr )
+            return;
+        const auto ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now() - t0 ).count() );
+        uint64_t cur = max_ns->load( std::memory_order_relaxed );
+        while ( ns > cur )
+        {
+            if ( max_ns->compare_exchange_weak( cur, ns, std::memory_order_relaxed ) )
+                break;
+        }
     }
 
     bool extract_embedding( const rknn_tensor_attr& attr, const int8_t* raw, ReidResult& res ) noexcept
@@ -113,32 +134,36 @@ namespace
 
 }  // namespace
 
-bool ReidWorker::EngineRunner::operator()( const ReidJob& job, ReidResult& res ) const noexcept
+bool ReidWorker::EngineRunner::operator()( const ReidJob& job, ReidResult& res ) noexcept
 {
     if ( !engine )
         return false;
     const auto t0 = std::chrono::steady_clock::now();
     engine->sync_input_from_device( job.slot );  // RGA wrote the crop by DMA
-    bool ok = engine->bind_input_slot( job.slot ).ok();
-    if ( ok )
-        ok = run_locked( *engine, npu_core_mx );
-    if ( ok )
+    const Status bind_st = engine->bind_input_slot( job.slot );
+    if ( !bind_st.ok() )
     {
-        engine->sync_output( 0 );
-        const auto& outs = engine->output_attrs();
-        ok = !outs.empty() && extract_embedding( outs[0], engine->output_data( 0 ), res );
+        log_reid_err( log, "bind_input_slot", job.slot, bind_st, err_cnt );
+        update_max_ns( max_ns, t0 );
+        return false;
     }
-    if ( max_ns != nullptr )
+    const Status run_st = run_locked( *engine, npu_core_mx );
+    if ( !run_st.ok() )
     {
-        const auto ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now() - t0 ).count() );
-        uint64_t cur = max_ns->load( std::memory_order_relaxed );
-        while ( ns > cur )
-        {
-            if ( max_ns->compare_exchange_weak( cur, ns, std::memory_order_relaxed ) )
-                break;
-        }
+        log_reid_err( log, "rknn_run", job.slot, run_st, err_cnt );
+        update_max_ns( max_ns, t0 );
+        return false;
     }
+    const Status sync_st = engine->sync_output( 0 );
+    if ( !sync_st.ok() )
+    {
+        log_reid_err( log, "sync_output", job.slot, sync_st, err_cnt );
+        update_max_ns( max_ns, t0 );
+        return false;
+    }
+    const auto& outs = engine->output_attrs();
+    const bool ok = !outs.empty() && extract_embedding( outs[0], engine->output_data( 0 ), res );
+    update_max_ns( max_ns, t0 );
     return ok;
 }
 
@@ -163,6 +188,6 @@ void ReidWorker::LittleCorePin::operator()() const noexcept
 ReidWorker::ReidWorker( const char* model_path, int pool_size, int infer_core, const Log& log,
                         light_ai::platform::PiMutex* npu_core_mx )
   : engine_( make_reid_engine( model_path, pool_size, infer_core, log ) )
-  , queue_( EngineRunner { &engine_, &max_ns_, npu_core_mx }, LittleCorePin { &log } )
+  , queue_( EngineRunner { &engine_, &max_ns_, npu_core_mx, &log, 0 }, LittleCorePin { &log } )
 {
 }

@@ -39,6 +39,12 @@
 #ifndef EGL_SYNC_FLUSH_COMMANDS_BIT_KHR
 #define EGL_SYNC_FLUSH_COMMANDS_BIT_KHR 0x0001
 #endif
+#ifndef EGL_TIMEOUT_EXPIRED_KHR
+#define EGL_TIMEOUT_EXPIRED_KHR 0x30F5
+#endif
+#ifndef EGL_CONDITION_SATISFIED_KHR
+#define EGL_CONDITION_SATISFIED_KHR 0x30F6
+#endif
 #ifndef EGL_SYNC_FENCE_KHR
 #define EGL_SYNC_FENCE_KHR 0x30F9
 #endif
@@ -46,8 +52,11 @@
 #define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
 #endif
 
-// 100 ms cap for sync_cpu(): a wedged GPU must not hang the pipeline.
+// Bounded Mali fence wait (EGL_KHR_fence_sync): 100 ms initial wait + one 250 ms retry
+// strictly on EGL_TIMEOUT_EXPIRED_KHR (350 ms total cap). Never EGL_FOREVER_KHR or glFinish().
+// https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_fence_sync.txt
 constexpr EGLTimeKHR kFenceWaitNs = 100ull * 1000 * 1000;
+constexpr EGLTimeKHR kFenceRetryNs = 250ull * 1000 * 1000;
 
 namespace
 {
@@ -754,26 +763,39 @@ bool GpuBoxDrawer::sync_cpu() noexcept
         return true;
     if ( !make_current() )
         return false;
-    if ( st_.fence_type != 0 )
+    if ( st_.fence_type == 0 )
     {
-        EGLSyncKHR sync = st_.create_sync( st_.dpy, st_.fence_type, nullptr );
-        if ( sync != EGL_NO_SYNC_KHR )
-        {
-            const EGLint r = st_.client_wait( st_.dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, kFenceWaitNs );
-            st_.destroy_sync( st_.dpy, sync );
-            if ( r == EGL_CONDITION_SATISFIED_KHR )
-                return true;
-            ++fence_tmo_cnt_;
-            log_.warn() << "drawer: fence wait failed/timed out (rc=" << r << "), skipping glFinish\n";
-            return false;
-        }
+        glFinish();
+        return true;
+    }
+    EGLSyncKHR sync = st_.create_sync( st_.dpy, st_.fence_type, nullptr );
+    if ( sync == EGL_NO_SYNC_KHR )
+    {
         ++fence_tmo_cnt_;
         log_.warn() << "drawer: eglCreateSyncKHR failed (err=0x" << std::hex << eglGetError()
                     << std::dec << "), skipping glFinish\n";
         return false;
     }
-    glFinish();
-    return true;
+    // Rule 9: EGL_KHR_fence_sync -- flush once on the initial wait; retry once (flags=0, 250 ms)
+    // strictly on EGL_TIMEOUT_EXPIRED_KHR (never on EGL_FALSE, never EGL_FOREVER_KHR / glFinish).
+    // https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_fence_sync.txt
+    EGLint r = st_.client_wait( st_.dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, kFenceWaitNs );
+    if ( r == EGL_CONDITION_SATISFIED_KHR )
+    {
+        st_.destroy_sync( st_.dpy, sync );
+        return true;
+    }
+    if ( r == EGL_TIMEOUT_EXPIRED_KHR )
+        r = st_.client_wait( st_.dpy, sync, 0, kFenceRetryNs );
+    st_.destroy_sync( st_.dpy, sync );
+    if ( r == EGL_CONDITION_SATISFIED_KHR )
+    {
+        log_.warn() << "drawer: slow GPU fence (>100 ms, recovered on retry)\n";
+        return true;
+    }
+    ++fence_tmo_cnt_;
+    log_.warn() << "drawer: fence wait failed/timed out (rc=" << r << "), skipping glFinish\n";
+    return false;
 }
 
 void GpuBoxDrawer::release_slot( int slot, bool gl_current )

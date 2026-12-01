@@ -356,7 +356,8 @@ double OverlaySink::render_and_publish( const FrameView& frame,
             &draw_ctx
         };
         const auto t5 = clk::now();
-        enc_->publish( tn.fd, frame.lb, frame.ts_us, frame.src_idx, defer_encode, hook, frame.dq_us, frame.cap_us );
+        enc_->publish( tn.fd, frame.lb, frame.ts_us, frame.src_idx, defer_encode, hook, frame.dq_us, frame.cap_us,
+                       tn.dma32 );
         const auto t6 = clk::now();
         enc_ms += ms( t5, t6 );
     }

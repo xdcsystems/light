@@ -57,6 +57,41 @@ namespace
         for ( int i = 0; i < n; ++i )
             mpi->enqueue( ctx, port, tasks[static_cast<size_t>( i )] );
     }
+
+    // Allocates the initial 16-aligned 4:2:2 output buffer and binds it to out_frame.
+    // Camera stream is 4:2:2, so the buffer is x2, not x1.5. MPP requires height aligned
+    // to 16 (1920x1080 needs 1088 rows); the decoder asserts before reporting info_change,
+    // so init must allocate the safe aligned size.
+    Status init_out_frame( MppBufferGroup out_group, int w, int h, MppFrame& out_frame,
+                           int& hor_stride, int& ver_stride, const Log& log ) noexcept
+    {
+        MppBuffer buf = nullptr;
+        const int w_align = ( w + 15 ) & ~15;
+        const int h_align = ( h + 15 ) & ~15;
+        const MPP_RET rg = mpp_buffer_get( out_group, &buf, static_cast<size_t>( w_align ) * h_align * 2 );
+        if ( rg != MPP_OK )
+        {
+            log.error() << "mpp_buffer_get failed\n";
+            return sdk_status( Errc::NoMemory, "mpp_buffer_get failed", rg );
+        }
+        const MPP_RET rfi = mpp_frame_init( &out_frame );
+        if ( rfi != MPP_OK || !out_frame )
+        {
+            mpp_buffer_put( buf );
+            log.error() << "mpp_frame_init failed (rc=" << rfi << ")\n";
+            return sdk_status( Errc::NoMemory, "mpp_frame_init failed", rfi );
+        }
+        mpp_frame_set_width( out_frame, w );
+        mpp_frame_set_height( out_frame, h );
+        mpp_frame_set_hor_stride( out_frame, static_cast<uint32_t>( w_align ) );
+        mpp_frame_set_ver_stride( out_frame, static_cast<uint32_t>( h_align ) );
+        mpp_frame_set_fmt( out_frame, MPP_FMT_YUV422SP );
+        mpp_frame_set_buffer( out_frame, buf );
+        mpp_buffer_put( buf );
+        hor_stride = w_align;
+        ver_stride = h_align;
+        return {};
+    }
 }  // namespace
 
 Status MppDecoder::init( int w, int h )
@@ -100,8 +135,7 @@ Status MppDecoder::init( int w, int h )
             break;
         }
 
-        // Pool for output frames (DRM; the buffer size lives in the
-        // aligned-height note right below).
+        // Pool for output frames (DRM; buffer size computed in init_out_frame).
         rg = mpp_buffer_group_get( &out_group_, MPP_BUFFER_TYPE_DRM, MPP_BUFFER_INTERNAL, MODULE_TAG, __FUNCTION__ );
         if ( rg != MPP_OK )
         {
@@ -110,31 +144,9 @@ Status MppDecoder::init( int w, int h )
             break;
         }
 
-        MppBuffer buf = nullptr;
-        // Pool for output frames. Camera stream is 4:2:2, so the buffer is x2, not x1.5.
-        // MPP requires the frame buffer height aligned to 16 (1920x1080 needs
-        // 1088 rows: slot_size 4177920 vs 4147200 for exact 1080). 640x480 was
-        // accidentally aligned and hid this; the decoder asserts before it can
-        // even report info_change, so the constructor must allocate the safe size.
-        const int w_align = ( w_ + 15 ) & ~15;
-        const int h_align = ( h_ + 15 ) & ~15;
-        rg = mpp_buffer_get( out_group_, &buf, static_cast<size_t>( w_align ) * h_align * 2 );
-        if ( rg != MPP_OK )
-        {
-            log_.error() << "mpp_buffer_get failed\n";
-            st = sdk_status( Errc::NoMemory, "mpp_buffer_get failed", rg );
+        st = init_out_frame( out_group_, w_, h_, out_frame_, hor_stride_, ver_stride_, log_ );
+        if ( !st.ok() )
             break;
-        }
-        mpp_frame_init( &out_frame_ );
-        mpp_frame_set_width( out_frame_, w_ );
-        mpp_frame_set_height( out_frame_, h_ );
-        mpp_frame_set_hor_stride( out_frame_, static_cast<uint32_t>( w_align ) );
-        mpp_frame_set_ver_stride( out_frame_, static_cast<uint32_t>( h_align ) );
-        mpp_frame_set_fmt( out_frame_, MPP_FMT_YUV422SP );
-        mpp_frame_set_buffer( out_frame_, buf );
-        mpp_buffer_put( buf );
-        hor_stride_ = w_align;
-        ver_stride_ = h_align;
         ok_ = true;
     }
     while ( false );
@@ -423,12 +435,18 @@ Status MppDecoder::retrieve_output( int& fd )
     if ( fd >= 0 )
         update_strides( f );
 
-    mpi_->enqueue( ctx_, MPP_PORT_OUTPUT, task );
+    const MPP_RET rq = mpi_->enqueue( ctx_, MPP_PORT_OUTPUT, task );
     // The output task is back in the free list, the decoder no longer
     // references the packet: safe point for deinit (instead of the top
     // of the next call, which raced with the still-enqueued task on the
     // Timeout / Failed paths of the previous frame).
     drop_packet();
+    if ( rq != MPP_OK )
+    {
+        fd = -1;
+        log_.warn() << "dec: output enqueue failed (rc=" << rq << ")\n";
+        return sdk_status( Errc::Failed, "dec: output enqueue failed", rq );
+    }
     return {};
 }
 
@@ -493,7 +511,14 @@ Status MppDecoder::apply_info_change( MppFrame f, MppTask task )
 
     // Return the output task BEFORE touching out_frame_ (get_frame in
     // retrieve_output() already popped KEY_OUTPUT_FRAME, leaving meta_size == 0).
-    mpi_->enqueue( ctx_, MPP_PORT_OUTPUT, task );
+    const MPP_RET rq = mpi_->enqueue( ctx_, MPP_PORT_OUTPUT, task );
+    if ( rq != MPP_OK )
+    {
+        log_.warn() << "dec: info_change enqueue failed (rc=" << rq << ")\n";
+        reset_and_strip();
+        drop_packet();
+        return sdk_status( Errc::Failed, "dec: info_change enqueue failed", rq );
+    }
 
     // Allocate the replacement buffer BEFORE mutating out_frame_ or signaling READY.
     MppBuffer b = nullptr;

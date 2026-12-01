@@ -137,7 +137,7 @@ void NetEncoder::compose_and_encode( int slot, uint32_t epoch, int64_t now_us, i
 // warmup, the pacer and as the VFR pts of a timestamped frame. The frame's
 // ts_us (its capture stamp, else its dequeue time; may be -1) is only checked for >= 0.
 void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int src_idx, bool defer_encode,
-                          OverlayDrawHook overlay, int64_t dq_us, int64_t cap_us ) noexcept
+                          OverlayDrawHook overlay, int64_t dq_us, int64_t cap_us, bool tensor_dma32 ) noexcept
 {
     if ( !gate_.active() )
     {
@@ -188,7 +188,7 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     // sync_cpu or CPU fallback). Step 3 (when do_enc): RGA converts canvas
     // RGB888 -> NV12 ring slot and h264_rkmpp encodes under the session gate.
     const auto t_tile = PerfClock::now();
-    const Status tile_st = composer_.compose_tile( tensor_fd, tp );
+    const Status tile_st = composer_.compose_tile( tensor_fd, tp, tensor_dma32 );
     const double tile_ms = ms_since( t_tile );
     if ( !tile_st.ok() )
     {

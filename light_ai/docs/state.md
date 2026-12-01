@@ -4307,3 +4307,53 @@ Both bugs come from field tests on the RK3588 board; neither was reproduced agai
 - Not run: a live run with people in view: `[perf] reid crops=0` for the whole run, so the Re-ID path (and the new switch
   margin) was not exercised live; the new margin is covered by the unit test only. No A/B measurement of the margin, no
   Tier 2 fuzzer (a one-constant change plus a test tool).
+
+## DMA/fd audit hardening (output stride, fence retry, RGA2 dma32, SDK error checks), Tier 2 (branch `fix/dma-fd-audit-hardening`, 2026-12-01)
+
+- `RknnEngine` output stride & `sync_output`: `prepare_output_attr()` updates `attr.size_with_stride = need` whenever
+  `attr.size` is updated (`to_fp16` or `keep_native_outputs && attr.size < need`) and enforces
+  `attr.size_with_stride >= attr.size`. `RknnEngine::sync_output()` returns `[[nodiscard]] Status` (validating `ctx_`,
+  slot bounds, and `rknn_mem_sync()` return code). Updated all call sites: `YoloDecode::operator()` returns `bool`
+  (clears `out`, rate-limits warning, returns `false` on `!sync_st.ok()`, propagating to `out.npu_ok` in
+  `InferencePool::run_job()`), `ReidWorker::EngineRunner` skips `extract_embedding` and logs rate-limited warnings on
+  sync error, and `tools/reid_smoke.cpp` returns the failure string. Deliberately did not add
+  `sync_input_from_device()` to the hot INT8 YOLO path so 50 FPS inference incurs no extra DMA/cache overhead without
+  proven need.
+- `GpuBoxDrawer::sync_cpu()`: bounded Mali fence wait adds one 250 ms retry (`kFenceRetryNs`, `flags = 0`) strictly on
+  `EGL_TIMEOUT_EXPIRED_KHR` (never on `EGL_FALSE`), capping total wait at 350 ms without `EGL_FOREVER_KHR` or
+  `glFinish()`. Logs a slow-fence warning if the retry succeeds; destroys the sync object on every path.
+- `RkmppDrmPool` + `FrameComposer` RGA2 `dma32` gate: `RkmppDrmPool::alloc()` accepts optional `bool dma32 = false`
+  (`MPP_BUFFER_TYPE_DRM | MPP_BUFFER_FLAGS_DMA32` when defined) and tracks `is_dma32()` (reset in `release_all()`).
+  `FrameComposer` requests `dma32 = true` for `canvas_` (with warning + default-pool fallback), propagates `tn.dma32`
+  from `OverlaySink::render_and_publish()` through `NetEncoder::publish()` to `FrameComposer::compose_tile()`, and
+  refuses `IM_SCHEDULER_RGA2_CORE0` (logging `log_.error()` and returning `Errc::Failed`) unless both `tensor_dma32`
+  and `canvas_.is_dma32()` are true.
+- `MppDecoder`: checks `mpp_frame_init()` in `init_out_frame()` (releasing `buf` and failing cleanly on error) and
+  checks `mpi_->enqueue()` in `retrieve_output()` (still calls `drop_packet()`, resets `fd = -1`, warns, returns
+  `Errc::Failed`) and `apply_info_change()` (warns, calls `reset_and_strip()` + `drop_packet()`, returns `Errc::Failed`).
+- Rate-limited NPU SDK error logging: `InferencePool` tracks a per-worker error counter and logs `bind_input_slot` and
+  `rknn_run` `Status` (including SDK rc) on `1` and every `64`th failure; `ReidWorker::EngineRunner` logs `bind_input_slot`,
+  `rknn_run`, and `sync_output` failures with the same rate limit.
+- Rule 9 primary sources:
+  - Khronos [`EGL_KHR_fence_sync`](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_fence_sync.txt) specification
+    (`EGL_TIMEOUT_EXPIRED_KHR`, `EGL_CONDITION_SATISFIED_KHR`, `EGL_SYNC_FLUSH_COMMANDS_BIT_KHR`) + local `/usr/include/EGL/eglext.h`.
+  - `HermanChen/mpp` [`inc/mpp_buffer.h`](https://github.com/HermanChen/mpp/blob/develop/inc/mpp_buffer.h)
+    (`MPP_BUFFER_FLAGS_DMA32 = 0x00200000`, `ROCKCHIP_BO_DMA32 << 16`) + local `/usr/local/include/rockchip/mpp_buffer.h`.
+  - Rockchip [`airockchip/librga`](https://github.com/airockchip/librga) RGA2 MMU `< 4 GiB` physical address limit.
+- Known anti-patterns we avoid: `EGL_FOREVER_KHR` or `glFinish()` in the RT overlay path; routing non-DMA32 (`>= 4 GiB`)
+  buffers into `IM_SCHEDULER_RGA2_CORE0`; silently ignoring `rknn_mem_sync`, `rknn_run`, `bind_input_slot`,
+  `mpp_frame_init`, or `mpi_->enqueue` errors; adding `sync_input_from_device` to the hot INT8 YOLO path without proven need.
+- Checks: `76` unit suites / `11,499` checks (`11,488` + `11` of `decode_and_sdk_errors` in `test_inference_pool`) and
+  `12` TSan suites / `6,329` checks, `0` failed; 2-pass `clang-tidy` `0` findings and `rules_lint` `0` findings
+  (`263` files); `./scripts/build.sh` rc `0`.
+  `./build/reid_smoke --core 4` (`osnet_x1_0_msmt17_bnneck_fused.rknn`): `dim=512`, `norm_a=18.0604`, `norm_b=23.6485`,
+  `sim_aa=1.0000`, `sim_bb=1.0000`, `sim_ab1=0.1411`, `sim_ab2=0.1411`, PASS (rc `0`).
+  Live `--pool 3` + Re-ID smoke on `build/light_ai.ini`, `60 s` (rc `124`): `s0` USB live (`1176` frames in `59.333 s`
+  -> `19.820 FPS`, `dec=1.6 ms`, `rga=1.1 ms`, `infer=25.2 ms`, `post=0.2 ms`, steady-state `deadline_miss=0`,
+  `minflt=0`, `majflt=0`, DMA32 canvas + Mali KHR fence attached with `0` non-RTSP warn/err lines; `s1` RTSP camera was
+  offline during this run, no viewer connected, `reid crops=0`); `dmesg -T` shows only boot-time `RKNPU` init lines,
+  `0` new runtime kernel errors / Oops / BUG / `Unable to handle`.
+- Not run: Tier 2 fuzzer (explicitly waived by project owner — no new untrusted network/file parsers); Layer A replay;
+  host unit tests for SDK-dependent `FrameComposer` / `RkmppDrmPool` (not compiled into host-only `tests/CMakeLists.txt`);
+  live 2-source 50 FPS + connected viewer + person-in-view Re-ID exercise (`s1` RTSP offline and empty scene);
+  hardware fault-injection for `EGL_TIMEOUT_EXPIRED_KHR` and `RGA2 >= 4 GiB`.

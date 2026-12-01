@@ -65,7 +65,7 @@ public:
     Status setup_io( bool keep_native_outputs = false, int input_slots = 1 );
     Status setup_io_shared( const TensorSet& shared_inputs, bool keep_native_outputs = false );
     Status bind_input_slot( int slot ) noexcept;
-    void sync_output( size_t i ) const noexcept;
+    [[nodiscard]] Status sync_output( size_t i ) const noexcept;
     // Before a run() on an input slot that RGA filled: brackets the slot's buffer with DMA_BUF_IOCTL_SYNC (read) and
     // drops its CPU cache lines (dma::cache_drop, DC CIVAC). No-op for an invalid or unallocated slot.
     // https://docs.kernel.org/driver-api/dma-buf.html

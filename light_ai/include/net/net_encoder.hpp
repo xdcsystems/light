@@ -75,7 +75,7 @@ public:
     // session, or 200 ms after its start (core/session_warmup.hpp).
     void publish( int tensor_fd, const LbGeom& band, int64_t ts_us = -1, int src_idx = 0,
                   bool defer_encode = false, OverlayDrawHook overlay = {}, int64_t dq_us = -1,
-                  int64_t cap_us = -1 ) noexcept;
+                  int64_t cap_us = -1, bool tensor_dma32 = false ) noexcept;
 
     // NO SIGNAL publish (idle): RGA-copies the pre-rendered idle canvas
     // (gray + the plate) into the ring slot / composite canvas cells of

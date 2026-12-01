@@ -61,6 +61,7 @@ namespace
 
         std::atomic<int> runs { 0 };
         std::atomic<int> run_rc { 0 };
+        std::atomic<int> bind_rc { 0 };
         int setup_io_rc = 0;           // read on the constructing thread only
         int setup_io_shared_rc = 0;    // ditto
         int next_id = 0;               // ditto: FakeEngine instances, in construction order
@@ -112,6 +113,9 @@ namespace
         {
             if ( slot < 0 || slot >= static_cast<int>( slots_.size() ) )
                 return make_status( Errc::Invalid, "invalid input slot" );
+            const int rc = npu_->bind_rc.load();
+            if ( rc != 0 )
+                return sdk_status( Errc::Failed, "fake bind failure", rc );
             bound_slot_ = slot;
             return {};
         }
@@ -124,7 +128,8 @@ namespace
         {
             npu_->gate();
             ++npu_->runs;
-            return npu_->run_rc.load() == 0 ? Status{} : make_status( Errc::Failed, "fake run failure" );
+            const int rc = npu_->run_rc.load();
+            return rc == 0 ? Status{} : sdk_status( Errc::Failed, "fake run failure", rc );
         }
         int input_fd() const { return slots_.empty() ? -1 : slots_[0].fd; }
         void* input_data() const { return nullptr; }
@@ -172,18 +177,27 @@ namespace
 
     struct DupDecode
     {
-        void operator()( const DupFakeEngine&, const InferJob& job, DetList& out ) const
+        bool operator()( const DupFakeEngine&, const InferJob& job, DetList& out ) const
         {
             out.push( Detection { static_cast<float>( job.frame ), 0.0f, 1.0f, 1.0f, 0, 0.9f } );
+            return true;
         }
     };
 
     // One detection that echoes the job: x = frame, y = source.
     struct FakeDecode
     {
-        void operator()( const FakeEngine&, const InferJob& job, DetList& out ) const
+        bool fail_decode = false;
+
+        bool operator()( const FakeEngine&, const InferJob& job, DetList& out ) const
         {
+            if ( fail_decode )
+            {
+                out.clear();
+                return false;
+            }
             out.push( Detection { static_cast<float>( job.frame ), static_cast<float>( job.src_idx ), 1.0f, 1.0f, 0, 0.9f } );
+            return true;
         }
     };
 
@@ -246,11 +260,12 @@ namespace
     {
         SelectiveGate* gate = nullptr;
 
-        void operator()( const FakeEngine&, const InferJob& job, DetList& out ) const
+        bool operator()( const FakeEngine&, const InferJob& job, DetList& out ) const
         {
             if ( gate != nullptr )
                 gate->on_decode( job.frame );
             out.push( Detection { static_cast<float>( job.frame ), static_cast<float>( job.src_idx ), 1.0f, 1.0f, 0, 0.9f } );
+            return true;
         }
     };
 
@@ -710,6 +725,51 @@ namespace
         InferResult r;
         CHECK( t, p.collect( r ) && r.job.frame == 1 );
     }
+
+    // Decoder error (e.g. sync_output failure) clears npu_ok; bind/run SDK failures log and recover cleanly.
+    void decode_and_sdk_errors( TestRun& t )
+    {
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            FakeNpu npu;
+            Pool p( pool_cfg( 1 ), FakeDecode { true }, log, fast_opts(), engine_arg( npu ) );
+            InferResult r;
+            CHECK( t, p.submit( 0, job( 1 ) ) && p.collect( r ) );
+            CHECK( t, !r.npu_ok && r.dets.n == 0 && npu.runs.load() == 1 );
+        }
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            FakeNpu npu;
+            Pool p( pool_cfg( 1 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+            InferResult r;
+            npu.bind_rc = -2;
+            CHECK( t, p.submit( 0, job( 2 ) ) && p.collect( r ) );
+            CHECK( t, !r.npu_ok && r.dets.n == 0 && npu.runs.load() == 0 );
+            CHECK( t, err.str().find( "bind_input_slot(slot 0) failed: fake bind failure (rc -2)" ) != std::string::npos );
+            npu.bind_rc = 0;
+            npu.run_rc = -5;
+            CHECK( t, p.submit( 0, job( 3 ) ) && p.collect( r ) );
+            CHECK( t, !r.npu_ok && r.dets.n == 0 && npu.runs.load() == 1 );
+            npu.run_rc = 0;
+            CHECK( t, p.submit( 0, job( 4 ) ) && p.collect( r ) && r.npu_ok && r.dets.n == 1 );
+        }
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            FakeNpu npu;
+            Pool p( pool_cfg( 1 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+            InferResult r;
+            npu.run_rc = -7;
+            CHECK( t, p.submit( 0, job( 5 ) ) && p.collect( r ) );
+            CHECK( t, !r.npu_ok && r.dets.n == 0 && npu.runs.load() == 1 );
+            CHECK( t, err.str().find( "rknn_run(slot 0) failed: fake run failure (rc -7)" ) != std::string::npos );
+        }
+    }
 }  // namespace
 
 void test_inference_pool( TestRun& t )
@@ -727,4 +787,5 @@ void test_inference_pool( TestRun& t )
     shutdown_with_work_in_flight( t );
     done_fd_wakeup( t );
     shared_reid_mutex_contract( t );
+    decode_and_sdk_errors( t );
 }

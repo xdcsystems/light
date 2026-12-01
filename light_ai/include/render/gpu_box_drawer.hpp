@@ -151,7 +151,8 @@ public:
     }
     // Blocks until all GPU writes from draw() are visible to CPU/RGA.
     // Fence sync (EGL_KHR_fence_sync -> EGL_ANDROID_native_fence_sync) when available,
-    // glFinish() otherwise. Bounded to kFenceWaitNs (100 ms); returns false on fence timeout
+    // glFinish() otherwise. Bounded to kFenceWaitNs (100 ms) plus one kFenceRetryNs (250 ms)
+    // retry on EGL_TIMEOUT_EXPIRED_KHR (350 ms cap); returns false on fence failure/timeout
     // without calling unbounded glFinish() so a wedged GPU cannot hang the pipeline.
     // false as well when the context cannot be made current.
     bool sync_cpu() noexcept;

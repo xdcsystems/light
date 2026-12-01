@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "core/detection.hpp"     // DetList
 #include "core/log.hpp"
 #include "core/yolo_decoder.hpp"  // YoloDecoder
@@ -18,9 +20,11 @@ struct InferJob;
 class YoloDecode
 {
 public:
-    YoloDecode( float conf_thr, float iou_thr, const Log& log ) : dec_( conf_thr, iou_thr, log ) {}
-    void operator()( const RknnEngine& npu, const InferJob& job, DetList& out );
+    YoloDecode( float conf_thr, float iou_thr, const Log& log ) : dec_( conf_thr, iou_thr, log ), log_( log ) {}
+    [[nodiscard]] bool operator()( const RknnEngine& npu, const InferJob& job, DetList& out );
 
 private:
     YoloDecoder dec_;
+    const Log& log_;
+    uint64_t sync_err_cnt_ = 0;
 };

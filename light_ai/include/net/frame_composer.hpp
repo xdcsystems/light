@@ -68,8 +68,10 @@ public:
 
     // Live frame step 1: RGA-scales the band of tensor_fd (RGB888) into the
     // RGB888 output canvas at tp.dst (refilling the cell gray on band change).
-    // Status::Failed on an RGA failure (imStrError is logged before return).
-    Status compose_tile( int tensor_fd, const TilePlacement& tp );
+    // tensor_dma32: true when tensor_fd resides in lower-32-bit DMA32 memory
+    // (required whenever either tile rect falls below RGA3 minimum and routes to RGA2).
+    // Status::Failed on an RGA failure or non-dma32 RGA2 guard (logged before return).
+    Status compose_tile( int tensor_fd, const TilePlacement& tp, bool tensor_dma32 = false );
 
     // Live / deferred step 2: 1:1 RGA RGB888 -> NV12 convert of the output
     // canvas into encoder ring buffer `out` (single-view and multi-view).

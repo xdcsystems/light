@@ -125,8 +125,13 @@ FrameComposer::FrameComposer( const EncoderConfig& cfg, const Log& log )
 
     // Persistent RGB888 output canvas (gray-filled by pool alloc); overlay draws
     // 1:1 on this buffer before flush_canvas() converts RGB888 -> NV12 for MPP.
+    // Request DMA32 so small tiles (< 68 px) may safely fall back to RGA2 (< 4 GiB).
     const size_t canvas_bytes = static_cast<size_t>( lay_.w ) * static_cast<size_t>( lay_.h ) * 3;
-    throw_on( canvas_.alloc( canvas_bytes, MODULE_TAG, __FUNCTION__ ), "net encoder: canvas" );
+    if ( const Status cst = canvas_.alloc( canvas_bytes, MODULE_TAG, __FUNCTION__, true ); !cst.ok() )
+    {
+        log_.warn() << "net encoder: dma32 canvas alloc failed (" << cst << "), falling back to default DRM pool\n";
+        throw_on( canvas_.alloc( canvas_bytes, MODULE_TAG, __FUNCTION__, false ), "net encoder: canvas" );
+    }
     // Idle canvas (NO SIGNAL, NV12): stamped with the plate in every tile, once.
     // compose_idle() RGA-copies from it -- the NPU tensor is never touched.
     const size_t idle_bytes = static_cast<size_t>( lay_.w ) * static_cast<size_t>( lay_.vstride ) * 3 / 2;
@@ -149,7 +154,7 @@ CanvasBuffer FrameComposer::canvas_buffer() const noexcept
     };
 }
 
-Status FrameComposer::compose_tile( int tensor_fd, const TilePlacement& tp )
+Status FrameComposer::compose_tile( int tensor_fd, const TilePlacement& tp, bool tensor_dma32 )
 {
     const bool multi = lay_.nsrc > 1;
     const int cell = multi ? tp.cell : 0;
@@ -168,7 +173,18 @@ Status FrameComposer::compose_tile( int tensor_fd, const TilePlacement& tp )
     const rga_buffer_t dst = rgb888( target, lay_ );
     im_opt_t opt = rga3_opt();
     if ( !rga_limits::rga3_size_ok( tp.src.w, tp.src.h ) || !rga_limits::rga3_size_ok( tp.dst.w, tp.dst.h ) )
+    {
+        // Rule 9: RGA2 MMU rejects physical addresses >= 4 GiB (airockchip/librga).
+        // Refuse the RGA2 fallback unless both src tensor and dst canvas are DMA32-backed.
+        // https://github.com/HermanChen/mpp/blob/develop/inc/mpp_buffer.h
+        if ( !tensor_dma32 || !canvas_.is_dma32() )
+        {
+            log_.error() << "enc: RGA2 tile requires dma32 (tensor_dma32=" << tensor_dma32
+                         << ", canvas_dma32=" << canvas_.is_dma32() << ")\n";
+            return make_status( Errc::Failed, "enc: RGA2 tile requires dma32" );
+        }
         opt.core = IM_SCHEDULER_RGA2_CORE0;
+    }
     return rga_check( improcess( src, dst, {}, rect( tp.src ), rect( tp.dst ), {}, -1, nullptr, &opt, IM_SYNC ),
                       log_, "enc: RGA tile compose failed" );
 }

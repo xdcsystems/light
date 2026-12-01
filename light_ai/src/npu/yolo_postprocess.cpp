@@ -3,10 +3,11 @@
 #include <cstdint>
 
 #include "npu/yolo_postprocess.hpp"
+#include "core/status.hpp"
 #include "npu/infer_slot.hpp"  // InferJob
 #include "npu/rknn_engine.hpp"
 
-void YoloDecode::operator()( const RknnEngine& npu, const InferJob& job, DetList& out )
+bool YoloDecode::operator()( const RknnEngine& npu, const InferJob& job, DetList& out )
 {
     // NCHW: dims = {1, 255, h, w}. The index of a head is kept (an unusable
     // one stays a null view): the decoder's messages name the head by it.
@@ -15,7 +16,16 @@ void YoloDecode::operator()( const RknnEngine& npu, const InferJob& job, DetList
     for ( size_t gi = 0; gi < n; ++gi )
     {
         const auto& attr = npu.output_attrs()[gi];
-        npu.sync_output( gi );
+        const Status sync_st = npu.sync_output( gi );
+        if ( !sync_st.ok() )
+        {
+            out.clear();
+            ++sync_err_cnt_;
+            if ( sync_err_cnt_ == 1 || ( sync_err_cnt_ & 63U ) == 0U )
+                log_.warn() << "yolo: sync_output[" << gi << "] failed: " << sync_st
+                            << " (count=" << sync_err_cnt_ << ")\n";
+            return false;
+        }
         const uint16_t* data = reinterpret_cast<const uint16_t*>( npu.output_data( gi ) );
         if ( !data || attr.n_dims != 4 )
             continue;
@@ -25,4 +35,5 @@ void YoloDecode::operator()( const RknnEngine& npu, const InferJob& job, DetList
     const YoloFrame f { static_cast<float>( job.src_w ), static_cast<float>( job.src_h ),
                         static_cast<float>( npu.input_width() ), static_cast<float>( npu.input_height() ), job.lb };
     dec_.decode( heads.data(), static_cast<int>( n ), f, out );
+    return true;
 }
