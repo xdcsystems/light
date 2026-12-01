@@ -55,18 +55,6 @@ namespace
         return Polled::Ready;
     }
 
-    // Frees the address list of a lookup when connect() leaves, by return or by exception.
-    struct AddrList : private NonMovable<AddrList>
-    {
-        AddrList() = default;
-        ~AddrList()
-        {
-            if ( head != nullptr )
-                ::freeaddrinfo( head );
-        }
-        addrinfo* head = nullptr;
-    };
-
     // A numeric IPv4 host: resolved in place, no DNS. Not numeric: false.
     bool resolve_numeric( const std::string& host, const std::string& port_str, addrinfo*& res ) noexcept
     {

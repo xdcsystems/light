@@ -12,24 +12,11 @@ extern "C"
 }
 
 #include "net/av_common.hpp"  // av_err_str
+#include "net/av_dict_guard.hpp"
 #include "core/log.hpp"
 #include "core/param_set_cache.hpp"  // annexb::is_idr
 #include "net/h264_encoder.hpp"
 #include "net/stream_color.hpp"
-
-namespace
-{
-    // RAII guard for avcodec_open2 option dictionary.
-    struct AvDictGuard
-    {
-        AvDictGuard() = default;
-        ~AvDictGuard() { av_dict_free( &d ); }
-        AvDictGuard( const AvDictGuard& ) = delete;
-        AvDictGuard& operator=( const AvDictGuard& ) = delete;
-
-        AVDictionary* d = nullptr;
-    };
-}  // namespace
 
 H264Encoder::H264Encoder( const EncoderConfig& cfg, const Log& log ) : log_( log ), pts_( cfg.vfr() )
 {

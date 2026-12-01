@@ -20,6 +20,7 @@ extern "C"
 #include "net/muxer_teardown.hpp"
 #include "net/mux_session.hpp"
 #include "net/stream_color.hpp"
+#include "net/tcp_reg.hpp"
 #include "platform/tcp_pull_server.hpp"
 
 MuxSession::MuxSession( const EncoderConfig& cfg, PacketQueue& queue, NetSessionGate& gate, const Log& log )
@@ -61,22 +62,7 @@ void MuxSession::serve() noexcept
                                      : ( "udp://" + cfg_.host + ':' + std::to_string( cfg_.port ) + "?pkt_size=1316" );
 
     TcpPullServer tcp( cfg_.port, 64 * 1024, 5 );
-    struct TcpReg
-    {
-        std::mutex& mx;
-        TcpPullServer*& slot;
-        TcpReg( std::mutex& m, TcpPullServer*& s, TcpPullServer& t ) : mx( m ), slot( s )
-        {
-            const std::lock_guard<std::mutex> lk( mx );
-            slot = &t;
-        }
-        ~TcpReg()
-        {
-            const std::lock_guard<std::mutex> lk( mx );
-            slot = nullptr;
-        }
-    };
-    const TcpReg tcp_reg( tcp_mx_, active_tcp_, tcp );
+    const TcpReg<std::mutex> tcp_reg( tcp_mx_, active_tcp_, tcp );
     if ( tcp_pull )
     {
         // The bind retries until it succeeds or stop() ends the thread;

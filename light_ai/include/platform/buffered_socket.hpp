@@ -130,6 +130,20 @@ private:
         bool pending = false;
     };
 
+    // Frees the address list of a lookup when connect() leaves, by return or by exception.
+    struct AddrList : private NonMovable<AddrList>
+    {
+        AddrList() = default;
+        ~AddrList()
+        {
+            if ( head != nullptr )
+                ::freeaddrinfo( head );
+        }
+
+    public:
+        addrinfo* head = nullptr;
+    };
+
 private:
     // The wake fd is readable or broken (a 0 ms poll); false without one.
     bool wake_signalled() const noexcept;

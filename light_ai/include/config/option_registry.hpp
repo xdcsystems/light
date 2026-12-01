@@ -31,6 +31,12 @@ public:
         Option opt;
     };
 
+    struct LevelMap
+    {
+        const char* name;
+        Log::Level level;
+    };
+
     enum
     {
         kOptionCount = 32

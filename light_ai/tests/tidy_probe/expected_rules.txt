@@ -2,7 +2,15 @@
 # hit (a line with two hits of one check: two lines), in any order (tidy_run.sh sorts both sides). The per-line
 # comments of the fixtures say the same in prose. A fixture line not listed must have no hit at all: the near misses
 # of violations.cpp (the users of an allowed base too), and tidy_probe/src/main.cpp (the std::cout owner).
-tests/tidy_probe/tests/harness.cpp:9 custom-no-static-local
+tests/tidy_probe/tests/harness.cpp:15 custom-no-static-local
+tests/tidy_probe/src/cpp_record.cpp:8 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:14 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:20 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:27 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:34 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:40 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:45 custom-no-cpp-record
+tests/tidy_probe/src/cpp_record.cpp:52 custom-no-cpp-record
 tests/tidy_probe/violations.cpp:19 custom-no-global-var
 tests/tidy_probe/violations.cpp:20 custom-no-file-static
 tests/tidy_probe/violations.cpp:24 custom-no-thread-local

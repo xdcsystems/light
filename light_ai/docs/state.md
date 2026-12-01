@@ -4357,3 +4357,47 @@ Both bugs come from field tests on the RK3588 board; neither was reproduced agai
   host unit tests for SDK-dependent `FrameComposer` / `RkmppDrmPool` (not compiled into host-only `tests/CMakeLists.txt`);
   live 2-source 50 FPS + connected viewer + person-in-view Re-ID exercise (`s1` RTSP offline and empty scene);
   hardware fault-injection for `EGL_TIMEOUT_EXPIRED_KHR` and `RGA2 >= 4 GiB`.
+
+## clang-tidy custom-no-cpp-record rule and header-only types, Tier 2 (branch `refactor/tidy-no-cpp-record`, 2026-12-02)
+
+- Gate rule `custom-no-cpp-record` added to `scripts/tidy_rules.yaml` (`cxxRecordDecl(isDefinition(), unless(isImplicit()),
+  unless(isLambda()), unless(isTemplateInstantiation()), isExpansionInFileMatching("/src/.*[.]cpp$"))`): forbids
+  `class`/`struct`/`union` definitions in `src/**/*.cpp` (anonymous namespace or otherwise) while keeping `.hpp` headers,
+  `tests/*.cpp`, and explicit template instantiations exempt.
+- Self-test coverage added in `tests/tidy_probe/src/cpp_record.cpp` (8 hits: anonymous `class`/`struct`, global `struct`,
+  named-namespace `class`, `union`, `Outer` + out-of-line `Outer::Inner`, function-local `struct`; near-misses: forward
+  decl, lambda, `enum class`, `using`, explicit template instantiation `PodList<int, 4>`), `tests/tidy_probe/tests/harness.cpp`
+  (`HarnessFixture` proving `tests/*.cpp` exemption), `tests/tidy_probe/expected_rules.txt` (98 total hits), and
+  `scripts/tidy_run.sh` (`PROBE_TUS` + header docs).
+- Relocated all 20 existing `class`/`struct` definitions out of 14 `src/**/*.cpp` files into `include/` headers with
+  header-layout discipline (methods before a fresh visibility label for data) and zero behavioral change:
+  - `Pipeline::FrameRelease` -> `include/app/pipeline.hpp`;
+  - `CfgFileCtx` -> `include/config/config_file.hpp` (no `<ini.h>` in header);
+  - `OptionRegistry::LevelMap` -> `include/config/option_registry.hpp`;
+  - `TrackCand`, `CandEval` -> `include/core/callout.hpp` (SDK-free `core-include`);
+  - `ReidSimMatch`, `CropBounds`, `CropCand` -> `include/core/global_track.hpp` (SDK-free `core-include`);
+  - `InkBox` -> `include/core/idle_plate.hpp` (SDK-free `core-include`);
+  - `AvDictGuard` -> new `include/net/av_dict_guard.hpp` (keeps `include/net/h264_encoder.hpp` FFmpeg-free);
+  - `template <typename Mutex> class TcpReg` -> new `include/net/tcp_reg.hpp` (unifies `src/net/mux_session.cpp` `std::mutex`
+    and `src/net/net_preview.cpp` `PiMutex` guards without pulling `PiMutex` into `mux_session.cpp`);
+  - `NutSessionGuard` -> new `include/net/net_preview_detail.hpp` (keeps `include/net/net_preview.hpp` FFmpeg-free);
+  - `RknnEngine::RknnCtxGuard` -> `include/npu/rknn_engine.hpp`;
+  - `BufferedSocket::AddrList` -> `include/platform/buffered_socket.hpp`;
+  - `GpuBoxDrawer::EglUnbind`, `QuadTarget` -> `include/render/gpu_box_drawer.hpp`;
+  - `OverlaySink::CanvasOverlayCtx` -> `include/render/overlay_sink.hpp`;
+  - `NetMjpegSource::PollWait`, `NetMjpegSource::PartDeadline` -> `include/source/net_mjpeg_source.hpp` (declarations in
+    header, method bodies out-of-line in `src/source/net_mjpeg_source.cpp`).
+- Docs updated: `CONTRIBUTING.md` (new `custom-no-cpp-record` Coding Rule + `rules_lint.sh` file count `263 -> 266`) and
+  `CLAUDE.md` (Project rules).
+- Rule 9: N/A (pure type-placement refactor + AST matcher, no new OS/driver/scheduler calls).
+- Waivers (granted by the user): Tier 2 fuzzer (no new untrusted network/file parsers).
+- Checks: `./scripts/build.sh` rc `0` (`BUILD_ON_A76=1`); `76` unit suites / `11,499` checks and `12` TSan suites /
+  `6,329` checks, `0` failed; `tidy self-test: rules PASS (98 hits)`, `verify-config PASS`, `lint PASS (35 findings)`;
+  `rules-lint: PASS (266 files, 0 findings, 7 allowed)`; 2-pass `clang-tidy` `0` findings (`main` + `rules`).
+  `./build/reid_smoke --core 4` (`osnet_x1_0_msmt17_bnneck_fused.rknn`): `dim=512`, `norm_a=18.0604`, `norm_b=23.6485`,
+  `sim_aa=1.0000`, `sim_bb=1.0000`, `sim_ab1=0.1411`, `sim_ab2=0.1411`, PASS (rc `0`).
+  Live `--pool 3` + Re-ID smoke on `build/light_ai.ini`, `60 s` (rc `124`): both `s0` (USB) and `s1` (RTSP) live,
+  `2863` frames in `57.410 s` -> `49.870 FPS` (`dec=0.6 ms`, `rga=0.9 ms`, `infer=26.0 ms`, `post=0.2 ms`, `enc=0.0 ms`,
+  `deadline_miss=0`, `minflt=0`, `majflt=0`, live Re-ID `crops=1..5`, `drops=0`, `ms_max=13.8..27.1`, `0` warn/err lines);
+  `dmesg -T` shows only boot-time `RKNPU` init lines, `0` new runtime kernel errors / Oops / BUG / `Unable to handle`.
+- Not run: Layer A replay (`tools/ref_replay.sh`); 2-cam live with an active connected viewer (`enc=0.0` during smoke).

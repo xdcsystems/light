@@ -85,6 +85,21 @@ struct CalloutHistory
     PodList<CalloutPrevSlot, TrajList::cap> entries {};
 };
 
+struct TrackCand
+{
+    int track_idx = 0;
+    CalloutRect box {};
+};
+
+struct CandEval
+{
+    CalloutRect rect {};
+    int64_t ov_cost = 0;
+    int clamp_shift = 0;
+    int64_t total = 0;
+    int idx = 0;
+};
+
 // Computes non-overlapping callout labels and L-connectors for active tracks
 // inside lb_even (even crop matching FrameComposer) minus 2 px margin.
 // Tracks are placed, and listed in out, by ascending (display id, id, gen): the

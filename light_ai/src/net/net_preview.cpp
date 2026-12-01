@@ -15,28 +15,13 @@ extern "C"
 #include "core/log.hpp"
 #include "net/muxer_teardown.hpp"
 #include "net/net_preview.hpp"
+#include "net/net_preview_detail.hpp"
 #include "net/tcp_avio.hpp"
+#include "net/tcp_reg.hpp"
 #include "platform/tcp_pull_server.hpp"
 
 namespace
 {
-    struct NutSessionGuard
-    {
-        TcpPullServer& tcp;
-        TcpAvio avio;
-        AVFormatContext* fc = nullptr;
-
-        ~NutSessionGuard()
-        {
-            teardown_muxer( fc );  // shared with NetEncoder::FcGuard
-            avio.close();
-            tcp.close_client();
-        }
-        explicit NutSessionGuard( TcpPullServer& s ) : tcp( s ) {}
-        NutSessionGuard( const NutSessionGuard& ) = delete;
-        NutSessionGuard& operator=( const NutSessionGuard& ) = delete;
-    };
-
     int64_t now_steady_us()
     {
         return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -90,22 +75,7 @@ NetPreview::~NetPreview()
 void NetPreview::serve() noexcept
 {
     TcpPullServer tcp( port_, 2 * 1024 * 1024, 5 );
-    struct TcpReg
-    {
-        light_ai::platform::PiMutex& mx;
-        TcpPullServer*& slot;
-        TcpReg( light_ai::platform::PiMutex& m, TcpPullServer*& s, TcpPullServer& t ) : mx( m ), slot( s )
-        {
-            const std::lock_guard<light_ai::platform::PiMutex> lk( mx );
-            slot = &t;
-        }
-        ~TcpReg()
-        {
-            const std::lock_guard<light_ai::platform::PiMutex> lk( mx );
-            slot = nullptr;
-        }
-    };
-    const TcpReg tcp_reg( tcp_mx_, active_tcp_, tcp );
+    const TcpReg<light_ai::platform::PiMutex> tcp_reg( tcp_mx_, active_tcp_, tcp );
     // The bind retries until it succeeds or quit ends the thread; the run
     // keeps going without a viewer.
     if ( const Status st = retry_listen( [&] { return tcp.listen(); }, quit_, log_, "net", port_ ); !st.ok() )

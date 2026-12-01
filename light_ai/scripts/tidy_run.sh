@@ -10,7 +10,7 @@
 #          (--experimental-custom-checks): readability-function-cognitive-complexity and misc-const-correctness,
 #          which LLVM 11 does not have (#43, #94), and the custom-* project rules (#93: no statics, globals,
 #          virtuals, inheritance, manual heap, smart pointers, const_cast, printf, std::cout outside main.cpp,
-#          catch (...); #95: else-if, empty or endless loops). The venv belongs to the
+#          catch (...); #95: else-if, empty or endless loops; no class/struct/union in src .cpp). The venv belongs to the
 #          user: the gate only reads it; a missing binary or another version fails the gate at once, with the
 #          install command (README, Build). Named "cognitive" before #93.
 # Usage: bash scripts/tidy_run.sh [timeout_sec]
@@ -187,7 +187,7 @@ echo "tidy: $JOBS jobs ($JOBS_WHY), MemAvailable ${MEM_MB} MB, timeout ${TMO}s,"
 # Then rules_lint.sh on the project (every file, also in a subset run: it takes well under a second).
 SELF=$OUT/selftest
 PROBE=tests/tidy_probe
-PROBE_TUS="$PROBE/violations.cpp $PROBE/lookalike.cpp $PROBE/src/main.cpp $PROBE/tests/harness.cpp"
+PROBE_TUS="$PROBE/violations.cpp $PROBE/lookalike.cpp $PROBE/src/main.cpp $PROBE/src/cpp_record.cpp $PROBE/tests/harness.cpp"
 rm -rf "$SELF"
 mkdir -p "$SELF"
 for f in $PROBE_TUS; do

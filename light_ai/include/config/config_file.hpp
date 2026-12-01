@@ -12,6 +12,14 @@
 struct Config;
 class OptionRegistry;
 
+// Callback context passed through inih's void* user pointer to cfg_file_handler.
+struct CfgFileCtx
+{
+    Config* cfg;
+    const OptionRegistry* reg;
+    const Log* log;
+};
+
 class ConfigFileLoader
 {
 public:

@@ -167,25 +167,21 @@ int NetMjpegSource::acquire_rx_slot()
 // step_nonblocking_part: the first fill waits up to wait_ms, then the bytes
 // already queued are drained without blocking. A Timeout or an Interrupted
 // is no failure: the part stays pending for the next poll.
-struct NetMjpegSource::PollWait
+void NetMjpegSource::PollWait::arm( const NetMjpegSource& /*src*/ ) const noexcept
 {
-    void arm( const NetMjpegSource& /*src*/ ) const noexcept {}
+}
 
-    BufferedSocket::Fill next( NetMjpegSource& src )
-    {
-        const BufferedSocket::Fill r = src.sock_.fill( wait_ms );
-        wait_ms = 0;  // after data: drain remaining queued bytes without blocking again
-        return r;
-    }
+BufferedSocket::Fill NetMjpegSource::PollWait::next( NetMjpegSource& src )
+{
+    const BufferedSocket::Fill r = src.sock_.fill( wait_ms );
+    wait_ms = 0;  // after data: drain remaining queued bytes without blocking again
+    return r;
+}
 
-    bool pending( BufferedSocket::Fill r ) const noexcept
-    {
-        return r == BufferedSocket::Fill::Timeout || r == BufferedSocket::Fill::Interrupted;
-    }
-
-public:
-    int wait_ms = 0;
-};
+bool NetMjpegSource::PollWait::pending( BufferedSocket::Fill r ) const noexcept
+{
+    return r == BufferedSocket::Fill::Timeout || r == BufferedSocket::Fill::Interrupted;
+}
 
 // read_part. Three bounds, armed by what the reader has seen, never from entry:
 //  - no part started (looking for a delimiter line, or past it with no header
@@ -200,34 +196,28 @@ public:
 // Accepted limit: junk dripped before a delimiter line is bounded only by the
 // window filling up (BufferedSocket Full -> Desync).
 // No wait result is pending: every one but Data resyncs.
-struct NetMjpegSource::PartDeadline
+void NetMjpegSource::PartDeadline::arm( const NetMjpegSource& src )
 {
-    using clk = std::chrono::steady_clock;
+    const bool bytes = src.sock_.size() > 0;
+    if ( head == clk::time_point::max() && src.parts_.in_header() && bytes )
+        head = clk::now() + std::chrono::milliseconds( kPollMs );
+    if ( body == clk::time_point::max() && src.parts_.in_body() && ( bytes || src.parts_.body_bytes() > 0 ) )
+        body = clk::now() + std::chrono::milliseconds( kPartMs );
+}
 
-    void arm( const NetMjpegSource& src )
-    {
-        const bool bytes = src.sock_.size() > 0;
-        if ( head == clk::time_point::max() && src.parts_.in_header() && bytes )
-            head = clk::now() + std::chrono::milliseconds( kPollMs );
-        if ( body == clk::time_point::max() && src.parts_.in_body() && ( bytes || src.parts_.body_bytes() > 0 ) )
-            body = clk::now() + std::chrono::milliseconds( kPartMs );
-    }
+BufferedSocket::Fill NetMjpegSource::PartDeadline::next( NetMjpegSource& src ) const
+{
+    if ( body != clk::time_point::max() )
+        return src.fill_before( body );
+    if ( head != clk::time_point::max() && src.parts_.in_header() )
+        return src.fill_before( head );
+    return src.sock_.fill_until( kPollMs );
+}
 
-    BufferedSocket::Fill next( NetMjpegSource& src ) const
-    {
-        if ( body != clk::time_point::max() )
-            return src.fill_before( body );
-        if ( head != clk::time_point::max() && src.parts_.in_header() )
-            return src.fill_before( head );
-        return src.sock_.fill_until( kPollMs );
-    }
-
-    bool pending( BufferedSocket::Fill /*r*/ ) const noexcept { return false; }
-
-public:
-    clk::time_point head = clk::time_point::max();
-    clk::time_point body = clk::time_point::max();
-};
+bool NetMjpegSource::PartDeadline::pending( BufferedSocket::Fill /*r*/ ) const noexcept
+{
+    return false;
+}
 
 // wait.arm() runs right after each consume, before the events are read
 // (PartDeadline arms its deadlines there).

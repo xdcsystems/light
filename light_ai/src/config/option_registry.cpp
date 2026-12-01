@@ -150,12 +150,7 @@ namespace
     {
         if ( !v )
             return false;
-        struct LevelMap
-        {
-            const char* name;
-            Log::Level level;
-        };
-        constexpr std::array<LevelMap, 5> levels { {
+        constexpr std::array<OptionRegistry::LevelMap, 5> levels { {
             { "debug", Log::Level::Debug },
             { "info", Log::Level::Info },
             { "warn", Log::Level::Warn },
@@ -163,7 +158,7 @@ namespace
             { "off", Log::Level::Off },
         } };
         const std::string_view sv( v );
-        const auto* const it = std::find_if( levels.begin(), levels.end(), [sv]( const LevelMap& m ) {
+        const auto* const it = std::find_if( levels.begin(), levels.end(), [sv]( const OptionRegistry::LevelMap& m ) {
             return sv == m.name;
         } );
         if ( it == levels.end() )

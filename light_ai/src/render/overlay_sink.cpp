@@ -39,13 +39,6 @@ namespace
         return c;
     }
 
-    struct CanvasOverlayCtx
-    {
-        OverlaySink* sink = nullptr;
-        const GpuBoxList* boxes = nullptr;
-        const CalloutList* callouts = nullptr;
-    };
-
 }  // namespace
 
 void OverlaySink::init( const StreamConfig& stream,
