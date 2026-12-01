@@ -23,6 +23,13 @@ that change anything (add, commit, checkout, merge, stash, reset, push).
 1. Correctness: logic errors, off-by-one, wrong units, NaN/overflow, lifetime and ownership.
 2. Concurrency: data races, lock order, lost wakeups, use after release of dma-buf/fd, TSan-relevant patterns.
 3. UB and hardware: uninitialised reads, stride/alignment assumptions for RK3588 (MPP, RGA, RKNN, DMA cache sync).
+   For a change in `npu/`, `media/` or `app/pipeline.cpp` also check:
+   1. DMA cache coherence: a cacheable `system-dma32` buffer handed between RGA / MPP and the NPU / CPU needs the
+      `DMA_BUF_IOCTL_SYNC` bracket plus `dma::cache_clean` (CPU wrote) or `dma::cache_drop` (device wrote, CPU or NPU reads next).
+   2. NPU core budget: no `RKNN_NPU_CORE_AUTO` with more than one context on `rknpu v0.9.8` (kernel Oops in
+      `rknpu_job_next`), and `rknn_run()` serialized (`shared_reid_mutex`) wherever two contexts share one core.
+   3. Tensor attr sync: every override of `type` / `fmt` in `RknnEngine` recomputes `in_attr_.size` and
+      `in_attr_.size_with_stride`; the input slot size must match.
 4. Project rules the gate cannot see: zero-copy dma-buf frames (no CPU pixel copies), no heap growth on
    recovery and frame paths, throw only on the startup path, noexcept frame path and thread bodies,
    Status / outcome-enum usage, header layout (functions, then a fresh label for data), dependencies

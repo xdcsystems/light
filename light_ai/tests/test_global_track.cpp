@@ -624,11 +624,37 @@ namespace
         CHECK( t, two.decision == ReidDecisionKind::UnboundNew && two.second_sim > 0.19f );
     }
 
+    // A bound track switches identity only when the candidate clears sim_thr_ + kSwitchExtra (0.48 + 0.07 = 0.55).
+    void check_bound_switch_extra_margin( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.48f );
+        seed_two_ids( tab );
+        const ReidDecision bound = show_on( tab, 1, 3, 130000, 1.0f, 0.0f );
+        CHECK( t, bound.decision == ReidDecisionKind::UnboundMatch && bound.global_id == 1 );
+
+        // cur 0.20 < 0.43, best 0.53 >= 0.48 but < 0.55: the margin and the cur gap hold, the extra does not.
+        for ( int i = 0; i < 2; ++i )
+        {
+            ReidDecision d {};
+            const bool switched = tab.apply_result( make_res( 1, 3, 3, 140000 + 10000 * i, 0.20f, 0.53f, 0.8241f ), &d );
+            CHECK( t, !switched && d.decision == ReidDecisionKind::BoundKeep && d.global_id == 1 );
+        }
+
+        // best 0.56 >= 0.55: pending first, then the switch.
+        ReidDecision first {};
+        CHECK( t, !tab.apply_result( make_res( 1, 3, 3, 170000, 0.20f, 0.56f, 0.8040f ), &first ) );
+        CHECK( t, first.decision == ReidDecisionKind::BoundPending && first.global_id == 1 );
+        ReidDecision second {};
+        CHECK( t, tab.apply_result( make_res( 1, 3, 3, 180000, 0.20f, 0.56f, 0.8040f ), &second ) );
+        CHECK( t, second.decision == ReidDecisionKind::BoundSwitch && second.global_id == 2 );
+    }
+
 }  // namespace
 
 void test_global_track( TestRun& t )
 {
     check_saturation( t );
+    check_bound_switch_extra_margin( t );
     // 1. Person seen on cam 0, then matched across to cam 1 -> shared global_id.
     {
         GlobalTrackTable tab( 0.62f );

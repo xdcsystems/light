@@ -4279,3 +4279,31 @@ Both bugs come from field tests on the RK3588 board; neither was reproduced agai
   session, without `board-check`, `state.json` or `ledger.json`; no live camera runs.
 - Not run: live camera runs, so the Oops fix, the embedding fix, the FPS cost of the lock (expected `< 0.2 %`) and the
   A55 move (no ablation) are not measured on this branch; the Tier 2 fuzzer; Layer A with `--pool 1`.
+
+## Hardware Re-ID smoke, switch margin, core-mask check & NPU checklist, Tier 1 (branch `fix/reid-guardrails-and-smoke`, 2026-12-01)
+
+- `tools/reid_smoke.cpp` (`build/reid_smoke`, `-Werror`): a 5-second on-board check of the Re-ID input path. Two synthetic
+  `640x640` RGB888 frames with different top / bottom halves are cropped by `RgaResizer::crop_resize` into the same input
+  slot 0 in the order `A1 -> B1 -> A2 -> B2`, with `sync_input_from_device()`, `bind_input_slot()`, `run()` and
+  `sync_output()` around each run. PASS needs `sim(A1,A2)` and `sim(B1,B2)` `> 0.99`, `sim(A1,B1)` and `sim(A2,B2)` `< 0.70`,
+  finite elements and a pre-normalization norm `> 1e-3`. It is meant to catch a stale CPU cache on the slot, `NaN` / `Inf` and a wrong
+  `in_attr_.size_with_stride` (no negative control run with the sync removed on this branch). The four shared TUs (`rknn_engine`, `rga_resizer`, `status`, `geometry`) moved to the
+  `light_ai_npu_io` `OBJECT` library: one `compile_commands.json` entry each. The vendor `librga` prints its own
+  `rga_api version` banner to stdout on load, so stdout holds that line plus the one result line.
+- `GlobalTrackTable::try_switch_bound()`: a bound track switches identity only when the candidate clears
+  `sim_thr_ + kSwitchExtra` (`0.07`), besides the existing weak-current and margin conditions. At `thr 0.47` / `0.48` it
+  rejects the false `bound_switch` of `0.5329` seen on a close-up in the 2-camera run after PR #189 and keeps the
+  correct switches of `0.5575..0.8416`.
+- `make_reid_engine()` checks the `Status` of `set_core_mask()` and throws a startup error (was `static_cast<void>`).
+- Hardware checklist (DMA cache coherence, NPU core budget, tensor attr sync) added to the `UB and hardware` item of
+  `.claude/agents/commit-reviewer.md`; `CLAUDE.md` gets a `Hardware NPU / Re-ID gate` step (`reid_smoke`, a live
+  `--pool 3` run of >= 60 s, `dmesg`); `.claude/settings.json` allows `./build/reid_smoke` and `dmesg *`.
+- Checks: `76` unit suites / `11,488` checks (`11,481` + `7` of `check_bound_switch_extra_margin`) and `12` TSan suites /
+  `6,329` checks, `0` failed; 2-pass `clang-tidy` `0` findings and `rules_lint` `0` findings (`263` files); `build.sh` rc 0.
+  `./build/reid_smoke` (core `4`, `osnet_x1_0_msmt17_bnneck_fused.rknn`): `sim_aa = sim_bb = 1.0000`,
+  `sim_ab1 = sim_ab2 = 0.1411`, `dim = 512`, PASS. Live `--pool 3`, 2 sources, `build/light_ai.ini`, `60 s` (rc `124`):
+  `49.888 FPS`, `deadline_miss=0`, `0` error / warn lines; `dmesg` shows only the boot-time `RKNPU` init lines, no Oops /
+  BUG / `Unable to handle`.
+- Not run: a live run with people in view: `[perf] reid crops=0` for the whole run, so the Re-ID path (and the new switch
+  margin) was not exercised live; the new margin is covered by the unit test only. No A/B measurement of the margin, no
+  Tier 2 fuzzer (a one-constant change plus a test tool).

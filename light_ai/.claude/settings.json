@@ -4,6 +4,9 @@
   "permissions": {
     "allow": [
       "Bash(./scripts/build.sh)",
+      "Bash(./build/reid_smoke)",
+      "Bash(./build/reid_smoke *)",
+      "Bash(dmesg *)",
       "Bash(./scripts/build.sh *)",
       "Bash(BUILD_ON_A76=1 ./scripts/build.sh)",
       "Bash(BUILD_ON_A76=1 ./scripts/build.sh *)",
