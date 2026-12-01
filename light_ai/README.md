@@ -39,7 +39,7 @@ Sample output frames captured directly from the encoded H.264 preview stream on 
 Run from `light_ai/`:
 
 ```bash
-# 1. Release build + host unit tests (76 suites / 11,296 checks) + TSan (12 suites / 6,309 checks) + 2-pass clang-tidy
+# 1. Release build + host unit tests (76 suites / 11,316 checks) + TSan (12 suites / 6,321 checks) + 2-pass clang-tidy
 ./scripts/build.sh
 
 # 2. Host unit + TSan tests standalone (no Rockchip/FFmpeg/EGL SDKs needed)
@@ -76,7 +76,7 @@ One frame's path: V4L2 or HTTP MJPEG → `MppDecoder` (dma-buf YUV) → `RgaResi
 - **Canonical stream canvases (`NetEncoder`):** `1` source → the letterbox band of its startup geometry (`--src-rot` applied, automatic rotation not), cropped 1:1 from the NPU tensor, width 16-aligned (4:3 → `640×480`, 16:9 → `640×360`, 9:16 → `368×640` only with an explicit `--src-rot`, e.g. `0`; a portrait source under automatic rotation → `640×480`; offline at startup → `640×480`); `2` sources → `1280×480` (`2×1`); `3–4` sources → `1280×960` (`2×2`, unused 4th cell stays gray). Multi-view sessions start on a gray canvas and hold frame `0` (IDR) until all configured tiles refresh or `200 ms` elapses (`SessionWarmup`).
 - **Thread & CPU affinity (`Pipeline`):** `AsyncLogSink` runs on Cortex-A55 (`cpu 0–3`), `SourceProber` runs on a dedicated background thread spawned before `Pipeline::run()` pins RT threads to Cortex-A76 (`cpu 4–7`, `cpu_affinity.hpp`): `pipeline main` (`cpu 4`, `SCHED_FIFO 80`), NPU pool workers (`--pool 3`, `cpu 5–7`, `SCHED_FIFO 70`), and `StreamOutput` (`A76`, `SCHED_FIFO 60`), with `mlockall`/`mallopt` and automatic `SCHED_OTHER` fallback when unprivileged. With `--reid-model`, `ReidWorker` (`BasicReidQueue`) runs an additional `SCHED_OTHER` async RKNN thread for person crops.
 
-For the full module & header map (113 headers / 65 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
+For the full module & header map (116 headers / 65 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
 
 ## Measured Performance
 
@@ -117,9 +117,9 @@ ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzedurati
 - **File ownership after `sudo`:** Restore ownership of `build/cal.ppm` / `dataset/` created under `sudo` with `sudo -n chown -R "$(id -un):" build dataset`.
 
 <details>
-<summary>🔹 <kbd>Expand</kbd> <strong>Full CLI &amp; INI option reference (30 options + <code>--help</code> in <code>src/config/option_registry.cpp</code>)</strong></summary>
+<summary>🔹 <kbd>Expand</kbd> <strong>Full CLI &amp; INI option reference (31 options + <code>--help</code> in <code>src/config/option_registry.cpp</code>)</strong></summary>
 
-All **30 options** (plus `--help` / `-h`) are shared between the CLI parser and `--config` INI files (up to **4** video sources across `1×1`, `2×1`, or `2×2` grid). INI files (`key = value`) are applied **before** CLI flags so CLI flags always override. Missing camera nodes fall back via `UsbNodeLocator`; busy nodes stay `Detached` and are retried every `2 s` by `SourceProber`.
+All **31 options** (plus `--help` / `-h`) are shared between the CLI parser and `--config` INI files (up to **4** video sources across `1×1`, `2×1`, or `2×2` grid). INI files (`key = value`) are applied **before** CLI flags so CLI flags always override. Missing camera nodes fall back via `UsbNodeLocator`; busy nodes stay `Detached` and are retried every `2 s` by `SourceProber`.
 
 | Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description & Default |
 |---|---|
@@ -156,7 +156,7 @@ All **30 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
 | `--box-log-ts` | Also write the `<box-log>.ts` sidecar (`frame,ts_us,src_w,src_h` per frame) for `tools/person_jitter.cpp --ts`; requires `--box-log` *(default: `false`)*. |
 
-- **`--net-src rtsp://`:** H.264 only, decoded by RKVDEC; with the default `--rtsp-transport auto`, RTP over UDP first, TCP when the UDP session or its first picture fails; `tcp` and `udp` force one transport, with no fallback. FFmpeg's H.264 parser holds each access unit until the next one starts (one frame interval inside `av_read_frame()`, not visible in the pipeline's own latency figures). Credentials in the URL are masked in the program's own log lines; FFmpeg's log lines are not filtered. With `--rtsp-jitter-ms B` (`B > 0`) each compressed access unit is held until its RTP capture time + `B` on a second A55 thread before it is decoded (a fixed ring of `24` units, at most `512 KiB` each, no decoded picture queued). Late units are decoded without a sleep, so the delay returns to `B` after a longer gap; a lagging queue skips only to a key frame, and a full queue without one resets the decoder. A unit over `512 KiB` is refused and also resets the decoder. The ring bounds the frame rate: up to `45 fps` at `500 ms`, `60 fps` up to `350 ms`; above that it fills in steady state, units are skipped or the decoder is reset on every key interval, and the first such reset is logged. The `rtsp: session closed` line adds the `jitter_*` counters.
+- **`--net-src rtsp://`:** H.264 only, decoded by RKVDEC; with the default `--rtsp-transport auto`, RTP over UDP first, TCP when the UDP session or its first picture fails; `tcp` and `udp` force one transport, with no fallback. FFmpeg's H.264 parser holds each access unit until the next one starts (one frame interval inside `av_read_frame()`, not visible in the pipeline's own latency figures). The parser cannot be switched off: without it FFmpeg returns every RTP payload (an FU-A fragment) as a packet of its own and does not pass on the RTP marker bit that ends a unit. Credentials in the URL are masked in the program's own log lines; FFmpeg's log lines are not filtered. With `--rtsp-jitter-ms B` (`B > 0`) each compressed access unit is held until its RTP capture time + `B` on a second A55 thread before it is decoded (a fixed ring of `24` units, at most `512 KiB` each, no decoded picture queued). Late units are decoded without a sleep, so the delay returns to `B` after a longer gap; a lagging queue skips only to a key frame, and a full queue without one resets the decoder. A unit over `512 KiB` is refused and also resets the decoder. The ring bounds the frame rate: up to `45 fps` at `500 ms`, `60 fps` up to `350 ms` (for a stream without jitter; uneven timing leaves less room); above that it fills in steady state, units are skipped or the decoder is reset on every key interval, and the first such reset is logged. The `rtsp: session closed` line always shows how far the units arrived behind their capture clock (`net_jitter_max_ms`, `net_jitter_hist`: under `30` / `60` / `90` / `120` / `150 ms`, and over) and, with the buffer, adds the `jitter_*` counters.
 - **`--net-src` DNS resolution (`http://`; for `rtsp://` FFmpeg resolves a host name with a blocking lookup that a stop does not cut short, so prefer a numeric address):** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
 - **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` fail and count as drops). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.
 
@@ -166,7 +166,7 @@ All **30 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 
 | Document | Scope |
 |---|---|
-| [`docs/architecture.md`](docs/architecture.md) | 113-header / 65-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
+| [`docs/architecture.md`](docs/architecture.md) | 116-header / 65-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
 | [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 76 test suites, and `scripts/` + `tools/` index. |
 | [`modules/ts_fanout/README.md`](modules/ts_fanout/README.md) | Standalone A55 MPEG-TS multi-viewer TCP fan-out relay (`:1234 → :1236`). |
 | [`docs/viewer.md`](docs/viewer.md) | Legacy Windows laptop `mpv` viewer guide and latency notes. |

@@ -74,15 +74,31 @@ namespace
     {
         RtpClock clk;
         CHECK_EQ( t, clk.map( 0, kStartUs ), int64_t { kStartUs } );
-        // A 40 ms delay spike: the clock rises by kMaxUpStepUs at most.
+        // A 100 ms delay spike (over kUpDiv * kMaxUpStepUs = 2560 us): the clock rises by kMaxUpStepUs at most.
         CHECK_EQ( t, clk.map( kFrameUs, kStartUs + kFrameUs + 100000 ), int64_t { kStartUs + kFrameUs + RtpClock::kMaxUpStepUs } );
-        // A smaller one: by 1/64 of the difference.
+        // A smaller one: by 1/128 of the difference.
         const int64_t off = kStartUs + RtpClock::kMaxUpStepUs;
-        CHECK_EQ( t, clk.map( 2 * kFrameUs, off + 2 * kFrameUs + 6400 ), off + 2 * kFrameUs + 100 );
+        CHECK_EQ( t, clk.map( 2 * kFrameUs, off + 2 * kFrameUs + 1280 ), off + 2 * kFrameUs + 10 );
         // The delay drops: the clock follows at once.
         const int64_t early = kStartUs + 3 * kFrameUs - 15000;
         CHECK_EQ( t, clk.map( 3 * kFrameUs, early ), early );
         CHECK_EQ( t, clk.map( 4 * kFrameUs, early + kFrameUs ), early + kFrameUs );
+    }
+
+    // 5 units held back by a Wi-Fi stall arrive back to back: together they move the clock by 100 us at most.
+    void test_late_burst( TestRun& t )
+    {
+        RtpClock clk;
+        CHECK_EQ( t, clk.map( 0, kStartUs ), int64_t { kStartUs } );
+        const int64_t burst_us = kStartUs + 5 * kFrameUs + 150000;
+        int64_t shift = 0;
+        for ( int i = 1; i <= 5; ++i )
+        {
+            shift = clk.map( i * kFrameUs, burst_us + i * 100 ) - ( kStartUs + i * kFrameUs );
+            CHECK( t, shift > 0 && shift <= i * RtpClock::kMaxUpStepUs );
+        }
+        CHECK( t, shift <= 100 );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
     }
 
     void test_loss_and_resync( TestRun& t )
@@ -139,6 +155,7 @@ void test_rtp_clock( TestRun& t )
 {
     test_jitter_and_drift( t );
     test_delay_changes( t );
+    test_late_burst( t );
     test_loss_and_resync( t );
     test_no_pts_and_monotonic( t );
 }
