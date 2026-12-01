@@ -23,6 +23,8 @@ int main( int argc, char** argv )
         { "jpeg_probe", &test_jpeg_probe },
         { "byte_window", &test_byte_window },
         { "rtp_clock", &test_rtp_clock },
+        { "rtsp_jitter_pacer", &test_rtsp_jitter_pacer },
+        { "rtsp_jitter_threads", &test_rtsp_jitter_threads },
         { "status", &test_status },
         { "stop_flag", &test_stop_flag },
         { "joining_thread", &test_joining_thread },

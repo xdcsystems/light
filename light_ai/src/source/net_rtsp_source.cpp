@@ -189,6 +189,20 @@ Status NetRtspSource::connect_and_prime( const std::string& url, bool tcp )
     {
         return make_status( Errc::NoMemory, "rtsp unit buffer alloc failed" );
     }
+    if ( jitter_ms_ > 0 )
+    {
+        // Once per session: the paced loop does not allocate.
+        if ( const Status st = jitter_ring_.init( jitter_ms_ ); !st.ok() )
+            return st;
+        try
+        {
+            pace_au_.reserve( kAuReserveBytes );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "rtsp unit buffer alloc failed" );
+        }
+    }
     // One access unit per packet: av_read_frame() hands out whole units.
     if ( const Status st = dec_.init( false ); !st.ok() )
         return st;
@@ -316,6 +330,13 @@ void NetRtspSource::close_session() noexcept
         gate_.closing = false;
     }
     video_index_ = -1;
+    // No thread runs: the hand-off of the paced mode starts over (the slot buffers stay).
+    paced_ = false;
+    rx_done_ = false;
+    jitter_stop_ = false;
+    rx_status_ = {};
+    jitter_ring_.clear();
+    pace_au_.clear();
     headers_.clear();
     au_.clear();
     clock_.reset();
@@ -345,8 +366,15 @@ Status NetRtspSource::start() noexcept
     gate_.attaching = false;
     read_limit_us_ = std::numeric_limits<int64_t>::max();
     last_unit_us_ = mono_us();
+    // Before the threads: constant while they run.
+    paced_ = jitter_ms_ > 0;
+    rx_done_ = false;
+    jitter_stop_ = false;
+    rx_status_ = {};
     try
     {
+        if ( paced_ )
+            pace_worker_.start( [this] { pace_loop(); } );
         worker_.start( [this] { worker_loop(); } );
     }
     catch ( const std::system_error& )
@@ -365,8 +393,14 @@ Status NetRtspSource::start() noexcept
 void NetRtspSource::teardown() noexcept
 {
     gate_.worker_stop.store( true, std::memory_order_release );
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( jitter_mx_ );
+        jitter_stop_ = true;
+        jitter_cv_.notify_all();
+    }
     const bool ran = worker_.joinable();
     worker_.join();
+    pace_worker_.join();
     if ( ran )
         log_session_summary();
     close_session();
@@ -384,9 +418,16 @@ void NetRtspSource::log_session_summary() const noexcept
     const int64_t span_us = last_unit_us_ - first_unit_us_;
     // bits per millisecond == kbit/s
     const uint64_t kbps = span_us >= 1000 ? unit_bytes_ * 8U / static_cast<uint64_t>( span_us / 1000 ) : 0U;
-    log_.info() << "rtsp: session closed: transport=" << transport_name( tcp_ ) << " units=" << units_ << " bytes=" << unit_bytes_
-                << " span_ms=" << span_us / 1000 << " kbps=" << kbps << " pictures=" << pictures_ << " superseded_total=" << superseded_
-                << " resyncs=" << resyncs_ << " dropped=" << dec_.dropped() << " clock_resyncs=" << clock_.resyncs() << '\n';
+    Log::Line line = log_.info();
+    line << "rtsp: session closed: transport=" << transport_name( tcp_ ) << " units=" << units_ << " bytes=" << unit_bytes_
+         << " span_ms=" << span_us / 1000 << " kbps=" << kbps << " pictures=" << pictures_ << " superseded_total=" << superseded_
+         << " resyncs=" << resyncs_ << " dropped=" << dec_.dropped() << " clock_resyncs=" << clock_.resyncs()
+         << " jitter_ms=" << jitter_ms_;
+    if ( jitter_ms_ > 0 )
+        line << " jitter_ff=" << jitter_ring_.fast_forwards() << " jitter_skip_idr=" << jitter_ring_.idr_skips()
+             << " jitter_underrun=" << jitter_ring_.underruns() << " jitter_ovf_resync=" << jitter_ring_.overflow_resyncs()
+             << " jitter_max_q=" << jitter_ring_.max_depth();
+    line << '\n';
 }
 
 Status NetRtspSource::pump() noexcept
@@ -438,7 +479,10 @@ Status NetRtspSource::feed_unit( int64_t recv_us ) noexcept
 {
     if ( ( pkt_->flags & AV_PKT_FLAG_CORRUPT ) != 0 )
     {
-        resync( "corrupt packet", make_status( Errc::Invalid, "flagged by the demuxer" ) );
+        if ( paced_ )
+            drop_queued();  // the pacer owns the decoder: it resets it
+        else
+            resync( "corrupt packet", make_status( Errc::Invalid, "flagged by the demuxer" ) );
         return {};
     }
     // The clock sees every unit, the skipped ones too.
@@ -446,11 +490,18 @@ Status NetRtspSource::feed_unit( int64_t recv_us ) noexcept
                                    ? int64_t { RtpClock::kNoPts }
                                    : av_rescale_q( pkt_->pts, fmt_->streams[video_index_]->time_base, AVRational { 1, 1000000 } );
     const int64_t cap_us = clock_.map( pts_us, recv_us );
-    if ( pkt_->size <= 0 || ( need_key_ && ( pkt_->flags & AV_PKT_FLAG_KEY ) == 0 ) )
-        return {};
+    const auto size = static_cast<size_t>( std::max( pkt_->size, 0 ) );
+    const bool is_key = ( pkt_->flags & AV_PKT_FLAG_KEY ) != 0;
+    if ( !paced_ )
+        return decode_unit( pkt_->data, size, cap_us, is_key );
+    queue_unit( pkt_->data, size, cap_us, is_key );
+    return {};
+}
 
-    const uint8_t* data = pkt_->data;
-    auto size = static_cast<size_t>( pkt_->size );
+Status NetRtspSource::decode_unit( const uint8_t* data, size_t size, int64_t cap_us, bool is_key ) noexcept
+{
+    if ( size == 0 || ( need_key_ && !is_key ) )
+        return {};
     if ( need_key_ && !headers_.empty() )
     {
         try
@@ -476,6 +527,30 @@ Status NetRtspSource::feed_unit( int64_t recv_us ) noexcept
     }
     need_key_ = false;
     return drain( cap_us );
+}
+
+void NetRtspSource::queue_unit( const uint8_t* data, size_t size, int64_t cap_us, bool is_key ) noexcept
+{
+    RtspJitterPacer::Push pushed = RtspJitterPacer::Push::Ignored;
+    bool first_overflow = false;
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( jitter_mx_ );
+        pushed = jitter_ring_.push( data, size, cap_us, is_key );
+        first_overflow = pushed == RtspJitterPacer::Push::Overflow && jitter_ring_.overflow_resyncs() == 1;
+        jitter_cv_.notify_one();
+    }
+    if ( pushed == RtspJitterPacer::Push::Rejected )
+        log_.warn() << "rtsp: jitter buffer refused a unit of " << size << " bytes\n";
+    // Once per session: the session summary counts the rest (jitter_ovf_resync).
+    if ( first_overflow )
+        log_.warn() << "rtsp: jitter buffer full with no key unit, decoder reset (is --rtsp-jitter-ms too long for the frame rate?)\n";
+}
+
+void NetRtspSource::drop_queued() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( jitter_mx_ );
+    jitter_ring_.on_corrupt();
+    jitter_cv_.notify_one();
 }
 
 Status NetRtspSource::put_unit( const uint8_t* data, size_t size, int64_t cap_us, Status& session ) noexcept
@@ -578,11 +653,58 @@ void NetRtspSource::worker_loop() noexcept
     Status st;
     while ( st.ok() && !gate_.worker_stop.load( std::memory_order_acquire ) )
         st = pump();
+    if ( paced_ )
+        finish_rx( st );  // on every exit: the pacer must never be left waiting
+    else
+        end_session( st );
+}
+
+void NetRtspSource::finish_rx( const Status& st ) noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( jitter_mx_ );
+    rx_status_ = st;
+    rx_done_ = true;
+    // An application stop ends the reads before any teardown(): the pacer stops too, and leaves the tail.
+    if ( raised( gate_.stop ) )
+        jitter_stop_ = true;
+    jitter_cv_.notify_all();
+}
+
+void NetRtspSource::end_session( const Status& st ) noexcept
+{
     if ( gate_.worker_stop.load( std::memory_order_acquire ) )
         return;
     if ( !raised( gate_.stop ) )
         log_.warn() << "rtsp: session lost: " << st << '\n';
     mark_lost();
+}
+
+void NetRtspSource::pace_loop() noexcept
+{
+    pin_current_thread_to_little_cores( "rtsp pacer", log_ );
+    const JitterHandoff handoff { jitter_mx_, jitter_cv_, jitter_ring_, jitter_stop_, rx_done_, gate_.worker_stop };
+    PacedUnit next;
+    Status st;
+    while ( st.ok() && wait_paced_unit( handoff, pace_au_, next ) )
+    {
+        if ( next.resync )
+            resync( "jitter buffer", make_status( Errc::Invalid, "a damaged or lost unit" ) );
+        else
+            st = decode_unit( pace_au_.data(), pace_au_.size(), next.unit.cap_us, next.unit.is_key );
+    }
+    if ( st.ok() )
+    {
+        // A stop, or the rx thread's end with nothing left to decode: its status says why.
+        Status rx;
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( jitter_mx_ );
+            rx = rx_status_;
+        }
+        end_session( rx );
+        return;
+    }
+    end_session( st );  // silent after retire(), as without the buffer
+    gate_.worker_stop.store( true, std::memory_order_release );  // ends av_read_frame() through the interrupt callback
 }
 
 void NetRtspSource::mark_lost() noexcept

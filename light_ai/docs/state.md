@@ -3860,3 +3860,117 @@ Read afterwards from the four saved slot logs, with no new run.
   run without a viewer.
 - A live A/B that separates the window length from the quantile (the two changes were measured together).
 - A unit test or live run of symmetric jitter on sources slower than `30 fps` (for example two `15 fps` sources).
+
+## RTSP pre-decode jitter buffer `--rtsp-jitter-ms`, Tier 2 (branch `feat/rtsp-jitter-pacer`, 2026-12-01)
+
+### Rule 9: primary sources and anti-patterns avoided
+
+- [RFC 3550](https://www.rfc-editor.org/rfc/rfc3550) (§5.1 RTP timestamp, §6.4.1 sender report): the playout schedule
+  is `cap_us + B` on the local monotonic clock, where `cap_us` comes from `RtpClock`. No RTCP SR is needed, and the
+  clock mapping absorbs the drift between the two oscillators.
+- [FFmpeg RTSP](https://ffmpeg.org/ffmpeg-protocols.html#rtsp), read from the source of the installed build
+  (`129a3cf0d7`): with `rtsp_transport=tcp`, `rtsp.c` opens the control and data socket as `tcp://...?timeout=` with the
+  demuxer's `timeout`. `tcp.c` takes it as `rw_timeout`, and `ff_network_wait_fd_timeout()` (`network.c`) also calls
+  the `AVIOInterruptCB` every `100 ms`. A stalled TCP read is therefore bounded by `timeout` and by the interrupt
+  deadline (both `kReadTimeoutMs` = `4000 ms`). **No `rw_timeout` option was added.**
+- [MPP `rk_mpi.h`](https://github.com/HermanChen/mpp/blob/20959ec3/inc/rk_mpi.h) (`decode_put_packet`,
+  `decode_get_frame`, `reset`): `MppH264Decoder` stays single-threaded, with `kMaxDpbSlots = 16`.
+- Avoided: queueing decoded dma-bufs (it would use up the DPB); sleeping to a playout time on the `av_read_frame()`
+  thread (it would distort `recv_us` and back up the socket); dropping a lone compressed P unit; re-buffering after an
+  underrun; allocation per unit on the paced path.
+
+### Design
+
+- `core/rtsp_jitter_pacer.hpp` (SDK-free, no lock): `24` slots. `init()` commits `128 KiB` per slot; a larger unit
+  grows its buffer once, to the `512 KiB` ceiling. A unit over the ceiling is refused like a corrupt packet. If every
+  key unit of a stream were over it, nothing would be decoded with the buffer on (`B = 0` takes up to `4 MiB`); the
+  refusal is logged.
+- Overflow (ring full, or a span over `B + 35 ms`): drop everything before the newest key unit. A full ring without
+  one is dropped whole and the decoder is reset. A long span without a key unit is decoded without a sleep.
+- The `24` slots (the size the task set) bound the frame rate times `B`: up to `45 fps` at `500 ms` and `60 fps` at
+  `350 ms`, as the unit test checks. Above that the ring fills in steady state: units before a key unit are skipped, or,
+  with no key unit queued, the decoder is reset until the next one. The first such reset of a session is logged. No
+  live stream over `30 fps` was run.
+- A damaged unit drops the whole ring (as the task set it), including intact units queued before the damage, which
+  `B = 0` would already have shown: up to `B` of picture is lost per damaged packet.
+- `underruns` counts only units taken more than `5 ms` after `cap_us + B`, not an empty ring between units in time.
+- `platform/rtsp_jitter_wait.hpp`: the pacer's wait, so that the TSan suite runs the production code. After the rx
+  thread's end the tail is still paced, and the timed wait wakes only on a *change* of `rx_done` (a level test would
+  spin). The threads suite bounds the pacer thread's CPU time there.
+- `NetRtspSource` with `B > 0`: the worker reads and queues, the pacer owns the decoder. `prime()` is unchanged, and
+  `B = 0` starts no second thread and reserves no slot. `retire()` still takes no lock.
+- Found in live testing and fixed: on an application stop the rx thread ended through the interrupt callback before
+  `worker_stop` was set, so the pacer went on decoding the queued tail until `teardown()`. The worker's end now sets
+  `jitter_stop_` when the application stop flag is raised.
+
+### Tests, gate and Layer A
+
+- `rtsp_jitter_pacer` (`126` checks): disabled mode; the frame rate limit of the ring; playout at `120` / `150` / `500 ms`; a `30 fps` profile through
+  `RtpClock` where inter-arrival gaps of `88`-`183 ms` at `B = 150 ms` give `0` underruns, and a `209 ms` gap gives
+  underruns without a lasting extra delay; `24 h` (`2,592,000` units) at `+100` and `-100 ppm`, held time never over
+  `B`; both overflow branches, the full-ring cases, sizes and corruption, buffer reserve; a deterministic fuzzer
+  (`4 x 25,000` steps) for depth, `wait_us > 0`, order, bytes and "no P unit follows a hole without a decoder reset".
+- `rtsp_jitter_threads` (`33` checks, also under TSan): rx and pacer threads with bursts and damaged units over
+  repeated sessions; the paced tail; stop during a timed and an untimed wait; retire without a notify.
+- Full gate on A76: `76` unit suites / `11,296` checks and `12` TSan suites / `6,309` checks, `0` failed; clang-tidy
+  `0` findings; `rules-lint: PASS (262 files)`.
+- Layer A: pool `1` and pool `3` are `cmp`-identical to `reference/ref_evening.csv` (SHA-256
+  `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`). Layer B passes in `light_ai_tests`.
+
+### Live ABAB: `0`, `150`, `0`, `150 ms`, then `150`, `0 ms`
+
+Two sources: a USB camera (`s0`) and a phone's RTSP H.264 stream over Wi-Fi (`s1`, `720x1280`, about `30 fps`),
+`rtsp_transport=tcp`, `--net-fps 0`, a loopback viewer on the pull port, `60 s` per slot ended by SIGINT. The first
+`5 s` window is excluded, except in the `deadline_miss` totals. Slots `5` and `6` were added to repeat the pair and to
+sample `VmRSS`. All six ran on the build before the stop fix (it changes the stop path only). The fixes made
+after code review (the first-overflow warning, the pacer's fatal path) came later still; the final code had one `30 s`
+run at `150 ms` with the same two sources: `875` units, `resyncs=0`, `dropped=0`, `jitter_ff=0`, `jitter_skip_idr=0`,
+`jitter_underrun=1`, `jitter_ovf_resync=0`, `jitter_max_q=6`, `deadline_miss=2` in the first window and `0` in the other `4`.
+
+| Slot | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| `jitter_ms` | `0` | `150` | `0` | `150` | `150` | `0` |
+| `s1 dq_max` median / max, ms | `168.1 / 177.7` | `36.0 / 109.9` | `160.8 / 176.5` | `36.3 / 46.1` | `36.5 / 109.6` | `172.5 / 186.5` |
+| `s1 f`, 10 windows | `1496` | `1493` | `1498` | `1502` | `1493` | `1501` |
+| input `kbps` | `4974` | `4970` | `4970` | `4967` | `4975` | `4976` |
+| `resyncs` / `dropped` / `clock_resyncs` | `0/0/0` | `0/0/0` | `0/0/0` | `0/0/0` | `0/0/0` | `0/0/0` |
+| `jitter_ff` / `skip_idr` / `underrun` / `ovf_resync` / `max_q` | - | `1/0/2/0/6` | - | `1/0/5/0/6` | `0/0/7/0/6` | - |
+| `admit`, fps | `29.4` | `29.9` | `29.4` | `30.0` | `29.9` | `29.6` |
+| `step` avg / max, ms | `33.9 / 41.8` | `33.4 / 33.6` | `33.9 / 39.7` | `33.3 / 33.6` | `33.4 / 33.7` | `33.7 / 39.7` |
+| `dt_hist` | `9,111,1320,30,0,0` | `0,6,1485,4,0,0` | `8,100,1344,20,0,0` | `0,0,1501,0,0,0` | `0,7,1483,3,1,0` | `8,115,1334,23,0,0` |
+| `qflush` / `clamp` | `0 / 0` | `0 / 0` | `0 / 0` | `0 / 0` | `0 / 0` | `0 / 0` |
+| `aoi` avg / max, ms | `76.2 / 178.5` | `161.2 / 221.1` | `73.3 / 179.6` | `158.3 / 211.2` | `161.7 / 219.5` | `75.1 / 193.5` |
+| `skew` avg / max, ms | `38.9 / 132.0` | `91.1 / 134.1` | `40.3 / 126.6` | `92.0 / 138.9` | `90.7 / 132.2` | `40.7 / 126.1` |
+| `deadline_miss`, all windows | `4` | `10` | `2` | `2` | `11` | `2` |
+| `minflt` / `majflt` | `0/0` | `0/0` | `0/0` | `0/0` | `0/0` | `0/0` |
+| `VmRSS`, kB (`/proc`, every `5 s`) | not sampled | not sampled | not sampled | not sampled | `366176-366440` | `354204-354300` |
+
+- Cost of `150 ms` against `0 ms`, pairs `2-1`, `4-3`, `5-6`: `aoi` avg `+85.0` / `+85.0` / `+86.6 ms`, max `+42.6` /
+  `+31.6` / `+26.0 ms`; `skew` avg `+52.2` / `+51.7` / `+50.0 ms`, max `+2.1` / `+12.3` / `+6.1 ms`. All are below the
+  `150 ms` setting: at `0 ms` part of the delay is already spent waiting out the bursts.
+- `VmRSS` is about `+12000 kB` with the buffer (one pair). `[perf]` does not print it. The slots take about `3 MiB`; the
+  rest is probably the pacer's stack under `mlockall(MCL_FUTURE)`, which was not measured separately.
+- `deadline_miss`: in all six slots every window with a miss also has `or_cnt > 0`, the synchronous AutoOrient probe
+  of `s0` on the frame thread (`or_max` about `78 ms`). The probes lasted `1` window in some slots and `3` in slots `2`
+  and `5` (both `150 ms`). Ablation: `40 s` at `150 ms` with `--src-rot 0` on both sources gave `deadline_miss=0` in
+  all `7` windows. Whether the buffer can change how long AutoOrient probes was not established.
+- TCP stall through a local relay that stops forwarding without closing, at `0` and `150 ms`, with one and with two
+  sources: the frame thread detached the source after about `2.0-2.1 s` (its `2 s` watchdog, before the `4 s` demuxer
+  timeout), the session closed `0.5-0.7 s` later and the prober re-attached it. This shows that a stalled
+  `av_read_frame()` is interrupted; the demuxer's own `4 s` bound rests on the source reading above.
+- Before the stop fix, two re-attached `150 ms` sessions of these relay runs logged one `decoder dropped a picture`
+  at the stop (`resyncs=1 dropped=1`), and the re-attached `0 ms` sessions none. Six further plain stops per setting
+  and one more `150 ms` relay run showed none either, so it is intermittent. After the fix, `3` plain stops per setting
+  and the kept `150 ms` relay log (that run was made twice, the first log was overwritten) showed none. A truncated
+  unit in the decoded tail is the suspected cause; it was not proven.
+
+### Not run
+
+- Slots longer than `60 s`, a soak, injected delay or loss (`netem`); the radio band, signal level, scene and light
+  were neither measured nor controlled.
+- Live runs with `120` or `500 ms`, with `udp` or `auto` and the buffer on, with a fixed `--net-fps`, and an ABAB with
+  a single source.
+- `jitter_skip_idr` and `jitter_ovf_resync` stayed `0` live; those paths are covered by the unit tests and the fuzzer
+  only.
+- A live measurement of the demuxer's own `4 s` timeout without the frame thread's watchdog.
+- An external viewer, a visual smoothness check and glass-to-glass latency.

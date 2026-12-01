@@ -79,3 +79,5 @@ void test_pi_mutex( TestRun& t );
 void test_sd_watchdog( TestRun& t );
 void test_non_copyable( TestRun& t );
 void test_ts_fanout( TestRun& t );
+void test_rtsp_jitter_pacer( TestRun& t );
+void test_rtsp_jitter_threads( TestRun& t );
