@@ -4148,3 +4148,39 @@ The cameras are on Wi-Fi and `./scripts/run.sh` is usually started without extra
   to keep that board's local config at `auto`; the `tcp` default is a new choice for Wi-Fi cameras, not a new
   measurement.
 - Layer A pool `1`.
+
+## `BUILD_ON_A76=auto` default and `light-ai-fanout` SHA-256 check, Tier 1 (branch `feat/build-a76-auto`, 2026-12-01)
+
+- `scripts/a76_env.sh` (sourced, functions only) resolves `BUILD_ON_A76` for `build.sh`, `test.sh` and `tidy_run.sh`,
+  each with `|| exit $?` (`tidy_run.sh` has no `set -e`). `auto`, the new default (was `0`): `1` when
+  `a76_slot.sh --check` passes, else `0` with the reason on one line. `1` stays strict, `0` runs no check, any other
+  value exits `2`. `a76_slot.sh` changes only in its header comment: without `BUILD_ON_A76=1` in the environment it
+  still runs a command unpinned, so a manual `cmake --build` over a cached launcher stays off cores `4-7`.
+- `auto` checks neither `isolcpus` nor the board model: on any machine where the preflight passes, `test.sh` now pins
+  to CPUs `4-7` with at most 4 jobs; `BUILD_ON_A76=0` turns that off.
+- `build.sh` compares the SHA-256 of `build/ts_fanout/light-ai-fanout` with `/usr/local/bin/light-ai-fanout`, when the
+  latter exists. A report only: it installs nothing and never fails the build.
+- Tier 1, not 2, with more than `5` files: only build scripts, `.claude/` and docs; no C++ or test change.
+
+### Checks
+
+- `bash -n` on each `scripts/*.sh`, one file at a time. `BUILD_ON_A76=bogus`: `rc=2` and the message on `stderr` from
+  `build.sh`, `test.sh` and `tidy_run.sh`.
+- The helper with stub check functions, under `set -e` and `set +e`: unset, empty and `auto` give `1` or the one-line
+  fallback to `0` (a two-line reason joined); a failed strict `1` returns `1`; `0` does not call the check.
+- The real scripts with an exported `pgrep` shell function that fails the preflight (no `light_ai` started): `1` exits
+  `1` in all three; `build.sh` with `BUILD_ON_A76` unset and `SKIP_TESTS=1 SKIP_TIDY=1` fell back to `0` (`-j8`),
+  cleared `CMAKE_RULE_LAUNCH_COMPILE`, `rc=0`. The same narrowed run with `BUILD_ON_A76=0`: the same, `rc=0`.
+- The SHA-256 block, taken from `build.sh` and run under `set -e` with the installed path replaced: a different file,
+  an unreadable one and a failing `sha256sum` warn, an absent one prints nothing; all `rc=0`. In the real builds the
+  installed relay was up to date.
+- Full gate, `./scripts/build.sh` with no `BUILD_ON_A76` and no `SKIP_*`: `auto -> 1` (`-j4`), `a76_slot.sh` back in
+  both `CMakeCache.txt` files, `11,333` unit checks and `6,321` TSan checks, `0` failed; tidy `0` findings
+  (`278` cache hits, `0` runs); `rules-lint: PASS (263 files)`. The C++ objects were current: the build only relinked.
+  `a76_slot.sh` run by hand pinned a command to CPU `4` with `BUILD_ON_A76=1` and to no core without it.
+
+### Not run
+
+- A live run, including a build while `light_ai` or `light_ai.service` is active (the failed preflight is simulated).
+- Layer A / B and a live ABAB: no C++ change.
+- A from-scratch compile or an uncached tidy run on the A76 slots.
