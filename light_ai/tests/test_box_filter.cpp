@@ -104,6 +104,60 @@ namespace
         CHECK( t, x_true - f.out().cx < max_lag );
     }
 
+    // The size profile of kTrackBoxParams: a breathing w / h is held while cx of the same box
+    // follows a walk, and a set with unset size_* fields equals its explicit symmetric twin.
+    void size_split_suppresses_breathing( TestRun& t )
+    {
+        const BoxFilterParams no_split { 2.245f, 0.35f, 4.259f, 0.004f, 1.185f, 0.5f };
+        BoxFilter f;
+        BoxFilter f_no_split;
+        const BoxCWH start { 400.0f, 300.0f, 100.0f, 200.0f };
+        f.reset( start );
+        f_no_split.reset( start );
+        int moved = 0;
+        int moved_no_split = 0;
+        float x_true = start.cx;
+        for ( int k = 1; k <= 140; ++k )
+        {
+            const float breath = k % 2 == 0 ? 3.0f : -3.0f;
+            x_true = start.cx + 10.0f * static_cast<float>( k );
+            const BoxCWH in { x_true, start.cy, start.w + breath, start.h + breath };
+            const BoxCWH before = f.out();
+            const BoxCWH before_no_split = f_no_split.out();
+            f.step( in, kDt, box_filter::kTrackBoxParams );
+            f_no_split.step( in, kDt, no_split );
+            if ( k <= 60 )  // warm-up
+                continue;
+            moved += ( f.out().w == before.w && f.out().h == before.h ) ? 0 : 1;
+            moved_no_split += ( f_no_split.out().w == before_no_split.w && f_no_split.out().h == before_no_split.h ) ? 0 : 1;
+        }
+        CHECK_EQ( t, moved, 0 );
+        CHECK( t, moved_no_split > 0 );  // the same breathing moves a box without the size profile
+        CHECK( t, x_true - f.out().cx < 2.5f );
+
+        // The size dead zone: 2.5 px at least, 2 % of the box size on the axis; cx keeps its own.
+        const float wide[BoxFilter::kAxes] = { 400.0f, 300.0f, 330.0f, 600.0f };
+        const float small[BoxFilter::kAxes] = { 400.0f, 300.0f, 50.0f, 50.0f };
+        CHECK_NEAR( t, box_filter::dead_zone( 2, wide, box_filter::kTrackBoxParams ), 6.6f, 1e-4f );
+        CHECK_NEAR( t, box_filter::dead_zone( 3, wide, box_filter::kTrackBoxParams ), 12.0f, 1e-4f );
+        CHECK_NEAR( t, box_filter::dead_zone( 2, small, box_filter::kTrackBoxParams ), 2.5f, 1e-6f );
+        CHECK_NEAR( t, box_filter::dead_zone( 0, wide, box_filter::kTrackBoxParams ), 1.32f, 1e-4f );
+
+        const BoxFilterParams twin { 0.5f, 0.01f, 1.0f, 0.02f, 2.0f, 0.5f, 0.5f, 0.01f, 1.0f, 0.02f, 2.0f };
+        BoxFilter f_raw;
+        BoxFilter f_twin;
+        Noise n;
+        int differs = 0;
+        for ( int k = 0; k < 200; ++k )
+        {
+            const BoxCWH in { 400.0f + n.next( 5.0f ), 300.0f + n.next( 5.0f ), 100.0f + n.next( 5.0f ), 200.0f + n.next( 5.0f ) };
+            f_raw.step( in, kDt, box_filter::kRawBoxParams );
+            f_twin.step( in, kDt, twin );
+            differs += same( f_raw.out(), f_twin.out() ) ? 0 : 1;
+        }
+        CHECK_EQ( t, differs, 0 );
+    }
+
     // A box steps 60 px to the right: converges, never overshoots, never steps back.
     void step_response( TestRun& t, const BoxFilterParams& p )
     {
@@ -308,6 +362,7 @@ void test_box_filter( TestRun& t )
     bounded_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 2.0f, 1.0f );  // wider than dz 1.32 px
     walk_lag( t, box_filter::kTrackBoxParams, 2.0f, 2.5f );  // slow, brisk walk: ~1.7 px (old set 3.3-3.5)
     walk_lag( t, box_filter::kTrackBoxParams, 10.0f, 2.5f );
+    size_split_suppresses_breathing( t );
     step_response( t, box_filter::kRawBoxParams );
     step_response( t, box_filter::kTrackBoxParams );
     const float speeds[5] = { 0.2f, 0.5f, 1.0f, 2.0f, 5.0f };

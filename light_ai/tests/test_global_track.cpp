@@ -546,13 +546,28 @@ namespace
         GlobalTrackTable tab( 0.62f );
         CHECK( t, show_on( tab, 0, 1, 100000, 1.0f, 0.0f ).global_id == 1 );
         leave( tab, 0, 110000 );
-        CHECK( t, show_on( tab, 1, 2, 120000, 0.0f, 1.0f ).global_id == 2 );
-        CHECK( t, show_on( tab, 2, 3, 130000, 0.0f, 1.0f ).global_id == 2 );
+        CHECK( t, show_on( tab, 1, 2, 120000, 0.4f, 0.9165f ).global_id == 2 );
+        CHECK( t, show_on( tab, 2, 3, 130000, 0.4f, 0.9165f ).global_id == 2 );
         CHECK( t, decide( tab, 1, 2, 140000, 1.0f, 0.0f ).decision == ReidDecisionKind::BoundPending );  // switch, 1 of 2
         leave( tab, 2, 150000 );
-        CHECK( t, decide( tab, 1, 2, 160000, 1.0f, 0.0f ).decision == ReidDecisionKind::BoundPending );  // merge, 1 of 2
-        CHECK( t, decide( tab, 1, 2, 170000, 1.0f, 0.0f ).decision == ReidDecisionKind::BoundMerge );
+        CHECK( t, decide( tab, 1, 2, 160000, 0.75f, 0.66f ).decision == ReidDecisionKind::BoundPending );  // merge, 1 of 2
+        CHECK( t, decide( tab, 1, 2, 170000, 0.75f, 0.66f ).decision == ReidDecisionKind::BoundMerge );
         CHECK( t, tab.active_global_count() == 1 );
+    }
+
+    // A tracker ID switch: the track no longer resembles its slot. It switches to the older id; no
+    // prototype is copied and the slot it left stays.
+    void check_weak_cur_switches_not_merges( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.62f );
+        CHECK( t, show_on( tab, 0, 1, 100000, 1.0f, 0.0f ).global_id == 1 );
+        leave( tab, 0, 110000 );
+        CHECK( t, show_on( tab, 1, 2, 120000, 0.0f, 1.0f ).global_id == 2 );
+        CHECK( t, decide( tab, 1, 2, 130000, 1.0f, 0.0f ).decision == ReidDecisionKind::BoundPending );
+        const ReidDecision d = decide( tab, 1, 2, 140000, 1.0f, 0.0f );
+        CHECK( t, d.decision == ReidDecisionKind::BoundSwitch && d.global_id == 1 );
+        CHECK( t, tab.active_global_count() == 2 );
+        CHECK( t, decide( tab, 1, 2, 150000, 0.0f, 1.0f ).cur_sim < 0.01f );  // id 1 did not get [0, 1]
     }
 
     // Two tracks one camera showed together never merge; an evicted slot takes its links with it.
@@ -577,9 +592,10 @@ namespace
         TrajList stay = one_track( 2 );
         tab.sync_cam( 0, stay, late );
         CHECK( t, tab.active_global_count() == 1 );
-        CHECK( t, show_on( tab, 1, 3, late, 0.0f, 0.0f, 1.0f ).global_id == 3 );
-        CHECK( t, decide( tab, 1, 3, late + 10000, 0.9f, 0.4359f ).decision == ReidDecisionKind::BoundPending );
-        const ReidDecision merged = decide( tab, 1, 3, late + 20000, 0.9f, 0.4359f );
+        const ReidDecision born = show_on( tab, 1, 3, late, 0.35f, 0.4f, 0.847f );
+        CHECK( t, born.decision == ReidDecisionKind::UnboundNew && born.global_id == 3 );
+        CHECK( t, decide( tab, 1, 3, late + 10000, 0.55f, 0.68f, 0.485f ).decision == ReidDecisionKind::BoundPending );
+        const ReidDecision merged = decide( tab, 1, 3, late + 20000, 0.55f, 0.68f, 0.485f );
         CHECK( t, merged.decision == ReidDecisionKind::BoundMerge && merged.global_id == 2 );
         CHECK( t, tab.active_global_count() == 1 );
     }
@@ -732,6 +748,7 @@ void test_global_track( TestRun& t )
     check_multi_prototype( t );
     check_clone_merge( t );
     check_merge_waits_for_other_cam( t );
+    check_weak_cur_switches_not_merges( t );
     check_cannot_link_and_eviction( t );
     check_cross_cam_threshold( t );
 }

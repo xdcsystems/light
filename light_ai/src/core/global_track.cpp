@@ -22,6 +22,8 @@ namespace
 {
     constexpr float kReidMargin = 0.06f;
     constexpr float kSwitchMargin = 0.07f;
+    // A binding is weak when its current similarity is this far below the match threshold.
+    constexpr float kCurWeakDelta = 0.05f;
     constexpr float kEmaAlpha = 0.20f;
     constexpr float kEmaRefreshExtra = 0.05f;
     constexpr float kMaxOtherIoU = 0.30f;
@@ -504,7 +506,9 @@ void GlobalTrackTable::refresh_global_ids( int src_idx, TrajList& trajs ) const 
 }
 
 // A clone: a second identity of a person the gallery already knew, typically born on a camera
-// before it could be matched. It is merged into the older one after two confirmations.
+// before it could be matched. It is merged into the older one after two confirmations, and only
+// while the track still resembles its current slot (cur_sim >= sim_thr - 0.05). A weaker binding
+// is left to BoundSwitch: no prototype is copied and no slot is removed.
 GlobalTrackTable::BoundStep GlobalTrackTable::try_merge_clone(
     const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept
 {
@@ -516,7 +520,8 @@ GlobalTrackTable::BoundStep GlobalTrackTable::try_merge_clone(
     const bool no_other_cam = !active_on_other_cam( tracks_[cur_slot], res.src_idx );
     const bool merge_margin_ok = m.second_other_sim < -1.0f || ( m.best_other_sim - m.second_other_sim ) >= kReidMargin;
     const float merge_thr = std::max( sim_thr_ + kMergeExtra, kMergeFloor );
-    if ( !not_linked || !older_target || !no_other_cam || !merge_margin_ok || m.best_other_sim < merge_thr )
+    const bool cur_ok = m.cur_sim >= ( sim_thr_ - kCurWeakDelta );
+    if ( !cur_ok || !not_linked || !older_target || !no_other_cam || !merge_margin_ok || m.best_other_sim < merge_thr )
         return BoundStep::Skip;
 
     const int cand_gid = tracks_[cand].global_id;
@@ -554,7 +559,7 @@ void GlobalTrackTable::merge_slots( int from, int into, const ReidResult& res, L
 GlobalTrackTable::BoundStep GlobalTrackTable::try_switch_bound(
     const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept
 {
-    const bool cur_weak = m.cur_sim < ( sim_thr_ - 0.05f );
+    const bool cur_weak = m.cur_sim < ( sim_thr_ - kCurWeakDelta );
     const bool margin_ok = m.second_sim < -1.0f || ( m.best_sim - m.second_sim ) >= kReidMargin;
     if ( !cur_weak || !margin_ok || m.best_slot < 0 || m.best_slot == cur_slot ||
          m.best_sim < sim_thr_ || m.best_sim <= m.cur_sim + kSwitchMargin )

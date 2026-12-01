@@ -39,7 +39,8 @@ ref_evening_golden.txt -- the output of test_reference_chain.cpp: the clip segme
     state and every track `bw` / `bh` are unchanged; track positions (up to 32.04 px), velocities (up to 205.8 px/s) and trail
     point counts changed, and with them the `b` lines (trail dots 4177 -> 4128, other boxes 709 as before) and the `n_boxes`
     of the `f` lines. The same report's `box_filter::kTrackBoxParams` (2.245 Hz, 0.35, 4.259 Hz, 0.004, 1.185 px) are not
-    covered here (post == trajs): test_box_filter.cpp checks them, tools/person_jitter.cpp measures them. On
+    covered here (post == trajs): test_box_filter.cpp checks them, tools/person_jitter.cpp measures them (since the size split
+    they are the cx / cy values; w / h have the size_* profile of box_filter.hpp, and the figures below predate it). On
     reference/ref_evening.csv, both together: lag_p90 18.349 -> 11.304 px, median box jitter 5.590 -> 5.712 px, standing
     person mean 1.12 -> 1.20 px. The fit used this one clip; no second clip has validated it).
     Tolerances (test_reference_chain.cpp): 1e-2 px for positions / sizes, 1e-1 px/s
