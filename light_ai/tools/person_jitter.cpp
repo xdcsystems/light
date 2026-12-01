@@ -32,12 +32,12 @@
 // size (for the tracker's resolution-aware clamp) is --size if given, else the
 // sidecar's src_w,src_h, else 0x0 (unknown). Exit codes: 0 done, 1 unreadable or
 // bad input file, 2 bad command line.
-// Host only, no SDK, not in the gate. Disposable probe: tools/ is exempt from
-// the statics rule and owns its std::cout.
+// Host only, no SDK. The gate builds it (with -Werror) but neither runs it nor
+// tidies it. Disposable probe: tools/ is exempt from the statics rule and owns
+// its std::cout.
 //
-// Build and run (from light_ai/):
-//   g++ -std=gnu++17 -O2 -Wall -Wextra -Werror -Iinclude -o build/person_jitter tools/person_jitter.cpp
-//       src/core/tracker.cpp src/core/associator.cpp src/core/trail_window.cpp   (one command line)
+// Build and run (from light_ai/): CMakeLists.txt builds it with the rest of the
+// project as build/person_jitter (./scripts/build.sh).
 //   ./build/person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]   (options in any order)
 //   ./build/person_jitter reference/ref_evening.csv
 
