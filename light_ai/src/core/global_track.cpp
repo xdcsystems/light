@@ -5,16 +5,45 @@
 #include "core/box_math.hpp"
 #include "core/global_track.hpp"
 
+// best / second / cur rank every candidate. The *_other_* triple skips the track's own slot, so a
+// clone merge sees its best outside candidate even while the clone itself scores higher.
+struct ReidSimMatch
+{
+    int best_slot = -1;
+    float best_sim = -2.0f;
+    float second_sim = -2.0f;
+    float cur_sim = -2.0f;
+    int best_other_slot = -1;
+    float best_other_sim = -2.0f;
+    float second_other_sim = -2.0f;
+};
+
 namespace
 {
     constexpr float kReidMargin = 0.06f;
-    constexpr float kSwitchMargin = 0.10f;
+    constexpr float kSwitchMargin = 0.07f;
     constexpr float kEmaAlpha = 0.20f;
     constexpr float kEmaRefreshExtra = 0.05f;
     constexpr float kMaxOtherIoU = 0.30f;
     constexpr float kClipHpRatio = 0.85f;
     constexpr int64_t kGlobalMaxAgeUs = 45LL * 1000 * 1000;
     constexpr int kUnboundRetryFrames = 5;
+    // A camera's second prototype is a new view, not a near copy of its first one.
+    constexpr float kNewProtoSimThr = 0.85f;
+    constexpr float kNoSim = -2.0f;
+    // First match from a camera the gallery entry has no prototype of: a lower threshold and margin.
+    constexpr float kCrossCamDelta = 0.08f;
+    constexpr float kCrossCamSingleDelta = 0.10f;  // only one candidate in the gallery
+    constexpr float kCrossCamFloor = 0.45f;
+    constexpr float kCrossCamMargin = 0.05f;
+    // A bound track merges into an older identity only on a strong match.
+    constexpr float kMergeExtra = 0.08f;
+    constexpr float kMergeFloor = 0.70f;
+    // Crop quality in tensor pixels: smaller or oddly shaped crops give unreliable features.
+    constexpr int kMinQualityW = 40;
+    constexpr int kMinQualityH = 112;
+    constexpr float kMinQualityAspect = 1.0f;  // height / width
+    constexpr float kMaxQualityAspect = 4.5f;
 
     struct CropBounds
     {
@@ -41,6 +70,100 @@ namespace
     {
         const LocalBinding& b = g.cams[src_idx];
         return b.active && ( b.local_id != local_id || b.gen != gen );
+    }
+
+    bool active_on_other_cam( const GlobalTrack& g, int src_idx ) noexcept
+    {
+        const auto* const own = g.cams.begin() + src_idx;
+        return std::any_of( g.cams.begin(), g.cams.end(), [own]( const LocalBinding& b ) { return b.active && &b != own; } );
+    }
+
+    // The cannot_link bit of gallery slot s, 0 <= s < kMaxGlobalTracks.
+    constexpr uint64_t slot_bit( int s ) noexcept
+    {
+        return uint64_t { 1 } << static_cast<unsigned>( s );
+    }
+
+    int cam_proto_count( const GlobalTrack& g, int src_idx ) noexcept
+    {
+        return static_cast<int>( std::count_if( g.protos.begin(), g.protos.end(), [src_idx]( const ReidProto& p ) {
+            return p.used && p.src_idx == src_idx;
+        } ) );
+    }
+
+    int free_proto_idx( const GlobalTrack& g ) noexcept
+    {
+        const auto* const it = std::find_if( g.protos.begin(), g.protos.end(), []( const ReidProto& p ) { return !p.used; } );
+        return it != g.protos.end() ? static_cast<int>( it - g.protos.begin() ) : -1;
+    }
+
+    // The best prototype similarity of one gallery entry, kNoSim without a prototype. A non-null
+    // best_idx takes that prototype's index (-1: none); only_src >= 0 limits both to one camera.
+    float best_proto_sim( const GlobalTrack& g, const float* feat, int dim, int only_src = -1, int* best_idx = nullptr ) noexcept
+    {
+        float best = kNoSim;
+        int idx = -1;
+        for ( int i = 0; i < reid_cfg::kMaxProtos; ++i )
+        {
+            const ReidProto& p = g.protos[i];
+            if ( !p.used || ( only_src >= 0 && p.src_idx != only_src ) )
+                continue;
+            const float sim = dot_feature( feat, p.feat.data(), dim );
+            if ( sim > best )
+            {
+                best = sim;
+                idx = i;
+            }
+        }
+        if ( best_idx != nullptr )
+            *best_idx = idx;
+        return best;
+    }
+
+    void store_proto( ReidProto& p, int src_idx, const float* feat, int dim ) noexcept
+    {
+        p.used = true;
+        p.src_idx = src_idx;
+        p.samples = 1;
+        std::copy_n( feat, dim, p.feat.data() );
+    }
+
+    bool ema_proto( ReidProto& p, const float* feat, int dim ) noexcept
+    {
+        std::transform( p.feat.begin(), p.feat.begin() + dim, feat, p.feat.begin(),
+                        []( float old_v, float new_v ) { return ( 1.0f - kEmaAlpha ) * old_v + kEmaAlpha * new_v; } );
+        if ( !l2_normalize( p.feat.data(), dim ) )
+            return false;
+        ++p.samples;
+        return true;
+    }
+
+    // With every slot taken: the least-sampled prototype of a camera that holds more than one.
+    int find_evictable_proto( const GlobalTrack& g ) noexcept
+    {
+        int victim = -1;
+        for ( int i = 0; i < reid_cfg::kMaxProtos; ++i )
+        {
+            const ReidProto& p = g.protos[i];
+            if ( !p.used || cam_proto_count( g, p.src_idx ) <= 1 )
+                continue;
+            if ( victim < 0 || p.samples < g.protos[victim].samples )
+                victim = i;
+        }
+        return victim;
+    }
+
+    // Moves a merged clone's prototypes into the free slots of dst, within the per-camera cap.
+    void transfer_protos( GlobalTrack& dst, const GlobalTrack& from ) noexcept
+    {
+        for ( const ReidProto& p : from.protos )
+        {
+            const int free_idx = free_proto_idx( dst );
+            if ( !p.used || free_idx < 0 || cam_proto_count( dst, p.src_idx ) >= reid_cfg::kProtosPerCam )
+                continue;
+            dst.protos[free_idx] = p;
+            dst.samples += p.samples;
+        }
     }
 
     bool has_live_track( const TrajList& trajs, int id, uint32_t gen ) noexcept
@@ -90,25 +213,33 @@ namespace
         if ( ew < cb.min_w || eh < cb.min_h )
             return false;
 
+        const float ar = static_cast<float>( eh ) / static_cast<float>( ew );
+        if ( ar < kMinQualityAspect || ar > kMaxQualityAspect )
+            return false;
+
         out = { el, ew, et, eh };
         const bool edge_touch = rx0 <= lb.left + 2 || ry0 <= lb.top + 2 || rx1 >= lb.left + lb.w - 2 || ry1 >= lb.top + lb.h - 2;
         clipped = edge_touch || ( tr.hp > 0.0f && tr.bh < kClipHpRatio * tr.hp );
         return true;
     }
 
-    struct SimMatch
+    void rank_candidate( int slot, float sim, int& best_slot, float& best_sim, float& second_sim ) noexcept
     {
-        int best_slot = -1;
-        float best_sim = -2.0f;
-        float second_sim = -2.0f;
-        float cur_sim = -2.0f;
-    };
+        if ( sim > best_sim )
+        {
+            second_sim = best_sim;
+            best_sim = sim;
+            best_slot = slot;
+            return;
+        }
+        second_sim = std::max( second_sim, sim );
+    }
 
-    SimMatch search_gallery( const std::array<GlobalTrack, reid_cfg::kMaxGlobalTracks>& tracks,
-                             const ReidResult& res,
-                             int cur_slot ) noexcept
+    ReidSimMatch search_gallery( const std::array<GlobalTrack, reid_cfg::kMaxGlobalTracks>& tracks,
+                                 const ReidResult& res,
+                                 int cur_slot ) noexcept
     {
-        SimMatch m {};
+        ReidSimMatch m {};
         for ( int s = 0; s < reid_cfg::kMaxGlobalTracks; ++s )
         {
             const GlobalTrack& g = tracks[s];
@@ -116,18 +247,16 @@ namespace
                 continue;
             if ( collides_on_cam( g, res.src_idx, res.local_id, res.gen ) )
                 continue;
-            const float sim = dot_feature( res.feat.data(), g.ema_feat.data(), res.dim );
+            const float sim = best_proto_sim( g, res.feat.data(), res.dim );
+            if ( sim <= kNoSim )  // no prototype
+                continue;
+            rank_candidate( s, sim, m.best_slot, m.best_sim, m.second_sim );
             if ( s == cur_slot )
-                m.cur_sim = sim;
-            if ( sim > m.best_sim )
             {
-                m.second_sim = m.best_sim;
-                m.best_sim = sim;
-                m.best_slot = s;
+                m.cur_sim = sim;
                 continue;
             }
-            if ( sim > m.second_sim )
-                m.second_sim = sim;
+            rank_candidate( s, sim, m.best_other_slot, m.best_other_sim, m.second_other_sim );
         }
         return m;
     }
@@ -147,10 +276,10 @@ namespace
         out->crop_h = res.crop_h;
     }
 
-    // Call right after the search: a new identity may evict the best slot later.
+    // Call right after the search: a merge or a new identity may clear the best slot later.
     void note_search( ReidDecision* out,
                       const std::array<GlobalTrack, reid_cfg::kMaxGlobalTracks>& tracks,
-                      const SimMatch& m ) noexcept
+                      const ReidSimMatch& m ) noexcept
     {
         if ( out == nullptr )
             return;
@@ -252,18 +381,62 @@ void GlobalTrackTable::bind_slot( int gslot, int src_idx, int local_id, uint32_t
     GlobalTrack& g = tracks_[gslot];
     g.cams[src_idx] = { local_id, gen, ts_us, true };
     g.last_seen_us = std::max( g.last_seen_us, ts_us );
+    link_live_on_cam( src_idx, gslot );
 }
 
-void GlobalTrackTable::update_ema( GlobalTrack& g, const float* feat, int dim ) noexcept
+void GlobalTrackTable::clear_slot( int s ) noexcept
 {
-    std::transform( g.ema_feat.begin(), g.ema_feat.begin() + dim, feat, g.ema_feat.begin(),
-                    []( float old_v, float new_v ) { return ( 1.0f - kEmaAlpha ) * old_v + kEmaAlpha * new_v; } );
-    if ( l2_normalize( g.ema_feat.data(), dim ) )
+    tracks_[s] = {};
+    for ( GlobalTrack& g : tracks_ )
+        g.cannot_link &= ~slot_bit( s );
+}
+
+// Tracks one camera shows at the same time are different people.
+void GlobalTrackTable::link_live_on_cam( int src_idx, int gslot ) noexcept
+{
+    for ( const LiveLocal& lv : live_[src_idx] )
+    {
+        if ( !lv.alive || lv.global_slot < 0 || lv.global_slot == gslot )
+            continue;
+        tracks_[gslot].cannot_link |= slot_bit( lv.global_slot );
+        tracks_[lv.global_slot].cannot_link |= slot_bit( gslot );
+    }
+}
+
+void GlobalTrackTable::update_protos( GlobalTrack& g, int src_idx, const float* feat, int dim ) noexcept
+{
+    int near_idx = -1;
+    const float near_sim = best_proto_sim( g, feat, dim, src_idx, &near_idx );
+    const int cam_count = cam_proto_count( g, src_idx );
+    const int free_idx = free_proto_idx( g );
+    if ( cam_count < reid_cfg::kProtosPerCam && free_idx >= 0 && ( cam_count == 0 || near_sim < kNewProtoSimThr ) )
+    {
+        store_proto( g.protos[free_idx], src_idx, feat, dim );
+        ++g.samples;
+        return;
+    }
+    if ( near_idx >= 0 )
+    {
+        if ( ema_proto( g.protos[near_idx], feat, dim ) )
+            ++g.samples;
+        return;
+    }
+    // A new camera and no free slot.
+    const int victim = find_evictable_proto( g );
+    if ( victim >= 0 )
+    {
+        store_proto( g.protos[victim], src_idx, feat, dim );
+        ++g.samples;
+        return;
+    }
+    static_cast<void>( best_proto_sim( g, feat, dim, -1, &near_idx ) );
+    if ( near_idx >= 0 && ema_proto( g.protos[near_idx], feat, dim ) )
         ++g.samples;
 }
 
-void GlobalTrackTable::sync_global_entry( GlobalTrack& g, int src_idx, const TrajList& trajs, int64_t ts_us ) noexcept
+void GlobalTrackTable::sync_global_entry( int s, int src_idx, const TrajList& trajs, int64_t ts_us ) noexcept
 {
+    GlobalTrack& g = tracks_[s];
     if ( !g.used )
         return;
     if ( g.cams[src_idx].active )
@@ -279,7 +452,7 @@ void GlobalTrackTable::sync_global_entry( GlobalTrack& g, int src_idx, const Tra
         }
     }
     if ( !any_cam_active( g ) && ( ts_us - g.last_seen_us ) > kGlobalMaxAgeUs )
-        g = GlobalTrack {};
+        clear_slot( s );
 }
 
 void GlobalTrackTable::sync_cam( int src_idx, TrajList& trajs, int64_t ts_us ) noexcept
@@ -287,8 +460,8 @@ void GlobalTrackTable::sync_cam( int src_idx, TrajList& trajs, int64_t ts_us ) n
     if ( src_idx < 0 || src_idx >= reid_cfg::kMaxSources )
         return;
 
-    for ( GlobalTrack& g : tracks_ )
-        sync_global_entry( g, src_idx, trajs, ts_us );
+    for ( int s = 0; s < reid_cfg::kMaxGlobalTracks; ++s )
+        sync_global_entry( s, src_idx, trajs, ts_us );
 
     std::array<LiveLocal, reid_cfg::kMaxLocalTracks> next {};
     int out_n = 0;
@@ -309,6 +482,11 @@ void GlobalTrackTable::sync_cam( int src_idx, TrajList& trajs, int64_t ts_us ) n
         next[out_n++] = item;
     }
     live_[src_idx] = next;
+    for ( const LiveLocal& lv : next )
+    {
+        if ( lv.alive && lv.global_slot >= 0 )
+            link_live_on_cam( src_idx, lv.global_slot );
+    }
 }
 
 void GlobalTrackTable::refresh_global_ids( int src_idx, TrajList& trajs ) const noexcept
@@ -325,58 +503,117 @@ void GlobalTrackTable::refresh_global_ids( int src_idx, TrajList& trajs ) const 
     }
 }
 
-bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv, int cur_slot, ReidDecision* out ) noexcept
+// A clone: a second identity of a person the gallery already knew, typically born on a camera
+// before it could be matched. It is merged into the older one after two confirmations.
+GlobalTrackTable::BoundStep GlobalTrackTable::try_merge_clone(
+    const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept
 {
-    const SimMatch m = search_gallery( tracks_, res, cur_slot );
-    note_search( out, tracks_, m );
-    // Switch only when current affinity drops below threshold and another gallery entry clears sim_thr_.
+    const int cand = m.best_other_slot;
+    if ( cand < 0 )
+        return BoundStep::Skip;
+    const bool not_linked = ( tracks_[cur_slot].cannot_link & slot_bit( cand ) ) == 0;
+    const bool older_target = tracks_[cand].global_id < tracks_[cur_slot].global_id;
+    const bool no_other_cam = !active_on_other_cam( tracks_[cur_slot], res.src_idx );
+    const bool merge_margin_ok = m.second_other_sim < -1.0f || ( m.best_other_sim - m.second_other_sim ) >= kReidMargin;
+    const float merge_thr = std::max( sim_thr_ + kMergeExtra, kMergeFloor );
+    if ( !not_linked || !older_target || !no_other_cam || !merge_margin_ok || m.best_other_sim < merge_thr )
+        return BoundStep::Skip;
+
+    const int cand_gid = tracks_[cand].global_id;
+    if ( lv.count_pending( cand_gid, true ) < reid_cfg::kSwitchConfirmHits )
+    {
+        close_decision( out, ReidDecisionKind::BoundPending, tracks_[cur_slot].global_id );
+        return BoundStep::Pending;
+    }
+    merge_slots( cur_slot, cand, res, lv );
+    close_decision( out, ReidDecisionKind::BoundMerge, cand_gid );
+    return BoundStep::Done;
+}
+
+// Folds slot `from` (bound only to res's track) into slot `into` and clears it.
+void GlobalTrackTable::merge_slots( int from, int into, const ReidResult& res, LiveLocal& lv ) noexcept
+{
+    GlobalTrack& dst = tracks_[into];
+    transfer_protos( dst, tracks_[from] );
+    update_protos( dst, res.src_idx, res.feat.data(), res.dim );
+    for ( GlobalTrack& g : tracks_ )
+    {
+        if ( ( g.cannot_link & slot_bit( from ) ) != 0 )
+            g.cannot_link |= slot_bit( into );
+    }
+    dst.cannot_link |= tracks_[from].cannot_link;
+    dst.cannot_link &= ~slot_bit( into );
+    lv.global_slot = into;  // before bind_slot(): it links the slots of this camera's live tracks
+    lv.clear_pending();
+    bind_slot( into, res.src_idx, res.local_id, res.gen, res.ts_us );
+    clear_slot( from );
+}
+
+// Switches only when the current affinity drops below the threshold and another gallery entry
+// clears sim_thr_. cannot_link does not block it: the current binding is the doubtful one.
+GlobalTrackTable::BoundStep GlobalTrackTable::try_switch_bound(
+    const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept
+{
     const bool cur_weak = m.cur_sim < ( sim_thr_ - 0.05f );
     const bool margin_ok = m.second_sim < -1.0f || ( m.best_sim - m.second_sim ) >= kReidMargin;
-    if ( cur_weak && margin_ok && m.best_slot >= 0 && m.best_slot != cur_slot &&
-         m.best_sim >= sim_thr_ && m.best_sim > m.cur_sim + kSwitchMargin )
+    if ( !cur_weak || !margin_ok || m.best_slot < 0 || m.best_slot == cur_slot ||
+         m.best_sim < sim_thr_ || m.best_sim <= m.cur_sim + kSwitchMargin )
+        return BoundStep::Skip;
+
+    const int cand_gid = tracks_[m.best_slot].global_id;
+    if ( lv.count_pending( cand_gid, false ) < reid_cfg::kSwitchConfirmHits )
     {
-        const int cand_gid = tracks_[m.best_slot].global_id;
-        lv.pending_switch_hits = ( lv.pending_switch_gid == cand_gid ) ? ( lv.pending_switch_hits + 1 ) : 1;
-        lv.pending_switch_gid = cand_gid;
-        if ( lv.pending_switch_hits >= reid_cfg::kSwitchConfirmHits )
-        {
-            tracks_[cur_slot].cams[res.src_idx].active = false;
-            bind_slot( m.best_slot, res.src_idx, res.local_id, res.gen, res.ts_us );
-            lv.global_slot = m.best_slot;
-            lv.pending_switch_gid = 0;
-            lv.pending_switch_hits = 0;
-            update_ema( tracks_[m.best_slot], res.feat.data(), res.dim );
-            close_decision( out, ReidDecisionKind::BoundSwitch, cand_gid );
-            return true;
-        }
         close_decision( out, ReidDecisionKind::BoundPending, tracks_[cur_slot].global_id );
-        return false;
+        return BoundStep::Pending;
     }
-    lv.pending_switch_gid = 0;
-    lv.pending_switch_hits = 0;
+    tracks_[cur_slot].cams[res.src_idx].active = false;
+    lv.global_slot = m.best_slot;  // before bind_slot(): the old id must not be linked to the new one
+    lv.clear_pending();
+    bind_slot( m.best_slot, res.src_idx, res.local_id, res.gen, res.ts_us );
+    update_protos( tracks_[m.best_slot], res.src_idx, res.feat.data(), res.dim );
+    close_decision( out, ReidDecisionKind::BoundSwitch, cand_gid );
+    return BoundStep::Done;
+}
+
+bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv, int cur_slot, ReidDecision* out ) noexcept
+{
+    const ReidSimMatch m = search_gallery( tracks_, res, cur_slot );
+    note_search( out, tracks_, m );
+    BoundStep step = try_merge_clone( res, lv, cur_slot, m, out );
+    if ( step == BoundStep::Skip )
+        step = try_switch_bound( res, lv, cur_slot, m, out );
+    if ( step != BoundStep::Skip )
+        return step == BoundStep::Done;
+
+    lv.clear_pending();
     if ( tracks_[cur_slot].samples == 0 || m.cur_sim >= sim_thr_ + kEmaRefreshExtra )
-        update_ema( tracks_[cur_slot], res.feat.data(), res.dim );
+        update_protos( tracks_[cur_slot], res.src_idx, res.feat.data(), res.dim );
     close_decision( out, ReidDecisionKind::BoundKeep, tracks_[cur_slot].global_id );
     return false;
 }
 
 bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& lv, ReidDecision* out ) noexcept
 {
-    const SimMatch m = search_gallery( tracks_, res, -1 );
+    const ReidSimMatch m = search_gallery( tracks_, res, -1 );
     note_search( out, tracks_, m );
-    const bool margin_ok = m.second_sim < -1.0f || ( m.best_sim - m.second_sim ) >= kReidMargin;
-    if ( m.best_slot >= 0 && m.best_sim >= sim_thr_ )
+    const bool cross_cam = m.best_slot >= 0 && cam_proto_count( tracks_[m.best_slot], res.src_idx ) == 0;
+    const bool single_cand = m.second_sim < -1.0f;
+    const float cross_delta = single_cand ? kCrossCamSingleDelta : kCrossCamDelta;
+    const float eff_thr = cross_cam ? std::min( sim_thr_, std::max( kCrossCamFloor, sim_thr_ - cross_delta ) ) : sim_thr_;
+    const float eff_margin = cross_cam ? kCrossCamMargin : kReidMargin;
+    const bool margin_ok = single_cand || ( m.best_sim - m.second_sim ) >= eff_margin;
+    if ( m.best_slot >= 0 && m.best_sim >= eff_thr )
     {
         if ( !margin_ok )
         {
             close_decision( out, ReidDecisionKind::UnboundAmbiguous );
             return false;
         }
-        bind_slot( m.best_slot, res.src_idx, res.local_id, res.gen, res.ts_us );
         lv.global_slot = m.best_slot;
         lv.unbound_attempts = 0;
-        if ( m.best_sim >= sim_thr_ + kEmaRefreshExtra )
-            update_ema( tracks_[m.best_slot], res.feat.data(), res.dim );
+        bind_slot( m.best_slot, res.src_idx, res.local_id, res.gen, res.ts_us );
+        if ( cross_cam || m.best_sim >= eff_thr + kEmaRefreshExtra )
+            update_protos( tracks_[m.best_slot], res.src_idx, res.feat.data(), res.dim );
         close_decision( out, ReidDecisionKind::UnboundMatch, tracks_[m.best_slot].global_id );
         return true;
     }
@@ -387,18 +624,19 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
         close_decision( out, ReidDecisionKind::UnboundFull );
         return false;
     }
+    clear_slot( nslot );
     GlobalTrack& g = tracks_[nslot];
-    g = GlobalTrack {};
     g.used = true;
     g.global_id = next_global_id_++;
     g.birth_us = res.ts_us;
     g.last_seen_us = res.ts_us;
     g.dim = res.dim;
     g.samples = 1;
-    std::copy_n( res.feat.data(), res.dim, g.ema_feat.data() );
+    store_proto( g.protos[0], res.src_idx, res.feat.data(), res.dim );
     g.cams[res.src_idx] = { res.local_id, res.gen, res.ts_us, true };
     lv.global_slot = nslot;
     lv.unbound_attempts = 0;
+    link_live_on_cam( res.src_idx, nslot );
     close_decision( out, ReidDecisionKind::UnboundNew, g.global_id );
     return false;
 }
@@ -409,7 +647,7 @@ bool GlobalTrackTable::apply_result( const ReidResult& res, ReidDecision* out ) 
     if ( !res.ok || res.src_idx < 0 || res.src_idx >= reid_cfg::kMaxSources || res.dim <= 0 ||
          res.dim > reid_cfg::kReidDimMax )
         return false;
-    // One NaN / Inf would stay in the gallery EMA and break every later similarity.
+    // One NaN / Inf would stay in the gallery prototypes and break every later similarity.
     if ( !std::all_of( res.feat.data(), res.feat.data() + res.dim, []( float v ) { return std::isfinite( v ); } ) )
         return false;
 
@@ -487,8 +725,8 @@ int GlobalTrackTable::select_crops( int src_idx,
     const float sx = static_cast<float>( lb.w ) / static_cast<float>( src_w );
     const float sy = static_cast<float>( lb.h ) / static_cast<float>( src_h );
     const int cap = std::min( max_req, static_cast<int>( reid_cfg::kMaxCropsPerFrame ) );
-    const int min_w = ( dst_w + 7 ) / 8;
-    const int min_h = ( dst_h + 7 ) / 8;
+    const int min_w = std::max( ( dst_w + 7 ) / 8, kMinQualityW );
+    const int min_h = std::max( ( dst_h + 7 ) / 8, kMinQualityH );
 
     std::array<CropCand, TrajList::cap> cands {};
     int n_cands = 0;
