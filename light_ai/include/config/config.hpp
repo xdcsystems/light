@@ -28,7 +28,7 @@ enum class SourceKind : uint8_t
     NetRtsp
 };
 
-// RTP transport of an rtsp:// source (--rtsp-transport). Auto: UDP first, TCP when that attempt fails.
+// RTP transport of an rtsp:// source (--rtsp-transport, default tcp). Auto: UDP first, TCP when that attempt fails.
 enum class RtspTransport : uint8_t
 {
     Auto,
@@ -42,8 +42,8 @@ struct SourceEndpoint
     std::string uri;       // V4L2 node (/dev/videoN) or http://host:port/path
     int rot_deg = 0;       // hardware RGA rotation: 0, 90, 180, or 270 degrees
     bool rot_auto = true;  // true = auto-detect orientation unless --src-rot explicitly overrides
-    RtspTransport rtsp_transport = RtspTransport::Auto;  // NetRtsp only; CliOptions::parse copies Config::rtsp_transport
-    int rtsp_jitter_ms = 0;  // 0..500 ms; 0 = zero-buffer low-latency (default). NetRtsp only, copied like rtsp_transport
+    RtspTransport rtsp_transport = RtspTransport::Tcp;  // NetRtsp only; CliOptions::parse copies Config::rtsp_transport
+    int rtsp_jitter_ms = 0;  // 0..500 ms; 0 = zero-buffer low-latency. NetRtsp only, copied like rtsp_transport
 };
 
 struct InferConfig
@@ -101,6 +101,12 @@ struct StreamConfig
 
 struct Config
 {
+    // The jitter buffer CliOptions::parse() enables for an rtsp:// source when no layer set --rtsp-jitter-ms.
+    enum
+    {
+        kDefaultRtspJitterMs = 150
+    };
+
     // Ordered list of all configured video sources (M5 multi-camera).
     // Never empty after CliOptions::parse(): the default is one V4L2
     // source on /dev/video20. The single owner of "which sources" --
@@ -110,9 +116,10 @@ struct Config
     CalConfig cal;
     StreamConfig stream;
     // --rtsp-transport, one value for every rtsp:// source (copied into each SourceEndpoint).
-    RtspTransport rtsp_transport = RtspTransport::Auto;
-    // --rtsp-jitter-ms, copied the same way.
-    int rtsp_jitter_ms = 0;  // 0..500 ms; 0 = zero-buffer low-latency (default)
+    RtspTransport rtsp_transport = RtspTransport::Tcp;
+    // --rtsp-jitter-ms, copied the same way. Not set by either layer: kDefaultRtspJitterMs with an rtsp:// source, else 0.
+    int rtsp_jitter_ms = 0;        // 0..500 ms; 0 = zero-buffer low-latency
+    bool rtsp_jitter_set = false;  // the INI file or the command line gave a valid value, 0 included
 
     // Diagnostic log verbosity threshold (--log-level); default Info.
     Log::Level log_level = Log::Level::Info;
