@@ -387,6 +387,52 @@ namespace
         CHECK( t, rejected( { "--config", bad_ini.path() } ) );
     }
 
+    // True when every source and the config itself carry ms.
+    bool jitter_is( const Config& c, int ms )
+    {
+        const auto same = [ms]( const SourceEndpoint& ep ) { return ep.rtsp_jitter_ms == ms; };
+        return c.rtsp_jitter_ms == ms && std::all_of( c.sources.begin(), c.sources.end(), same );
+    }
+
+    // --rtsp-jitter-ms / rtsp_jitter_ms: 0..500, one value copied into every source; CLI over INI.
+    void check_rtsp_jitter( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli plain;
+        CHECK( t, parse( plain, {} ) == Status::Run && jitter_is( plain.config(), 0 ) );
+
+        for ( const int ms : { 0, 120, 150, 500 } )
+        {
+            const std::string text = std::to_string( ms );
+            Cli cli;
+            CHECK( t, parse( cli, { "--rtsp-jitter-ms", text.c_str(), "--net-src", "rtsp://a/s", "--net-src", "rtsp://b/s" } )
+                          == Status::Run );
+            CHECK( t, cli.config().sources.size() == 2 && jitter_is( cli.config(), ms ) );
+            const std::string line = "net_src = rtsp://a/s\nrtsp_jitter_ms = " + text + "\n";
+            const TempIni ini( line.c_str() );
+            Cli ini_cli;
+            CHECK( t, parse( ini_cli, { "--config", ini.path() } ) == Status::Run );
+            CHECK( t, ini_cli.config().sources.size() == 1 && jitter_is( ini_cli.config(), ms ) );
+        }
+
+        const TempIni file( "net_src = rtsp://a/s\nrtsp_jitter_ms = 120\n" );
+        Cli over;
+        CHECK( t, parse( over, { "--rtsp-jitter-ms", "150", "--config", file.path() } ) == Status::Run );
+        CHECK( t, jitter_is( over.config(), 150 ) );
+        Cli off;
+        CHECK( t, parse( off, { "--config", file.path(), "--rtsp-jitter-ms", "0" } ) == Status::Run );
+        CHECK( t, jitter_is( off.config(), 0 ) );
+
+        CHECK( t, error_text( { "--rtsp-jitter-ms", "501" },
+                              "invalid value for --rtsp-jitter-ms: '501' (expected 0..500)\n" ) );
+        CHECK( t, rejected( { "--rtsp-jitter-ms", "-1" } ) );
+        CHECK( t, rejected( { "--rtsp-jitter-ms", "abc" } ) );
+        CHECK( t, rejected( { "--rtsp-jitter-ms", "" } ) );
+        CHECK( t, rejected( { "--rtsp-jitter-ms" } ) );
+        const TempIni bad_ini( "rtsp_jitter_ms = 501\n" );
+        CHECK( t, rejected( { "--config", bad_ini.path() } ) );
+    }
+
     // rtsp:// selects the RTSP source; --src-rot binds to it like to any other source.
     void check_rtsp_source( TestRun& t )
     {
@@ -410,6 +456,7 @@ void test_config( TestRun& t )
     check_box_log_ts( t );
     check_rtsp_source( t );
     check_rtsp_transport( t );
+    check_rtsp_jitter( t );
     check_int_front_end( t );
     check_cal_dir_order( t );
     texts( t );
@@ -519,6 +566,7 @@ void test_config( TestRun& t )
         CHECK( t, text.find( "  --cpu-draw - " ) != std::string::npos );
         CHECK( t, text.find( "  --label-lang <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --log-level <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --rtsp-jitter-ms <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --rtsp-transport <value> - " ) != std::string::npos );
     }
     {

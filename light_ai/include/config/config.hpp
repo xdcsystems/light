@@ -43,6 +43,7 @@ struct SourceEndpoint
     int rot_deg = 0;       // hardware RGA rotation: 0, 90, 180, or 270 degrees
     bool rot_auto = true;  // true = auto-detect orientation unless --src-rot explicitly overrides
     RtspTransport rtsp_transport = RtspTransport::Auto;  // NetRtsp only; CliOptions::parse copies Config::rtsp_transport
+    int rtsp_jitter_ms = 0;  // 0..500 ms; 0 = zero-buffer low-latency (default). NetRtsp only, copied like rtsp_transport
 };
 
 struct InferConfig
@@ -110,6 +111,8 @@ struct Config
     StreamConfig stream;
     // --rtsp-transport, one value for every rtsp:// source (copied into each SourceEndpoint).
     RtspTransport rtsp_transport = RtspTransport::Auto;
+    // --rtsp-jitter-ms, copied the same way.
+    int rtsp_jitter_ms = 0;  // 0..500 ms; 0 = zero-buffer low-latency (default)
 
     // Diagnostic log verbosity threshold (--log-level); default Info.
     Log::Level log_level = Log::Level::Info;

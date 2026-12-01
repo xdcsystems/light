@@ -140,6 +140,7 @@ add_executable(light_ai
     src/core/idle_plate.cpp
     src/core/perf_reporter.cpp
     src/core/status.cpp
+    src/core/rtsp_jitter_pacer.cpp
     src/core/http_url.cpp
     src/core/http_head.cpp
     src/core/multipart_reader.cpp
