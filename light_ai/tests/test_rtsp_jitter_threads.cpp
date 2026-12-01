@@ -1,6 +1,7 @@
 // The RtspJitterPacer hand-off of NetRtspSource between its rx and pacer
-// threads, through the production wait (platform/rtsp_jitter_wait.hpp), also
-// under ThreadSanitizer (light_ai_tests_tsan).
+// threads, through the production push and wait (platform/rtsp_jitter_wait.hpp),
+// and the StackThread of the pacer; also under ThreadSanitizer
+// (light_ai_tests_tsan).
 
 #include <atomic>
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
 #include <vector>
 
@@ -16,6 +18,7 @@
 #include "core/rtsp_jitter_pacer.hpp"
 #include "platform/pi_mutex.hpp"
 #include "platform/rtsp_jitter_wait.hpp"
+#include "platform/stack_thread.hpp"
 #include "suites.hpp"
 
 namespace
@@ -56,20 +59,22 @@ namespace
         return int64_t { ts.tv_sec } * 1000000 + ts.tv_nsec / 1000;
     }
 
-    void push( Shared& s, uint64_t seq, bool key )
+    JitterHandoff handoff_of( Shared& s )
+    {
+        return { s.mx, s.cv, s.pacer, s.stop, s.rx_done, s.worker_stop };
+    }
+
+    // ahead_us: the unit's clock time against now.
+    void push( Shared& s, uint64_t seq, bool key, int64_t ahead_us = 0 )
     {
         uint8_t bytes[sizeof( seq )];
         std::memcpy( bytes, &seq, sizeof( seq ) );
-        const std::lock_guard<PiMutex> lk( s.mx );
-        s.pacer.push( bytes, sizeof( bytes ), now_us(), key );
-        s.cv.notify_one();
+        push_paced_unit( handoff_of( s ), bytes, sizeof( bytes ), now_us() + ahead_us, key );
     }
 
     void corrupt( Shared& s )
     {
-        const std::lock_guard<PiMutex> lk( s.mx );
-        s.pacer.on_corrupt();
-        s.cv.notify_one();
+        drop_paced_units( handoff_of( s ) );
     }
 
     void finish_rx( Shared& s )
@@ -99,7 +104,7 @@ namespace
 
     void pace( Shared& s, Seen& seen )
     {
-        const JitterHandoff handoff { s.mx, s.cv, s.pacer, s.stop, s.rx_done, s.worker_stop };
+        const JitterHandoff handoff = handoff_of( s );
         PacedUnit next;
         bool reset_seen = true;
         while ( wait_paced_unit( handoff, s.pace_au, next ) )
@@ -182,6 +187,74 @@ namespace
         CHECK( t, seen.units == 0 && s.pacer.depth() == ( queued ? 1 : 0 ) );  // the queued unit is not decoded
     }
 
+    // A unit behind the awaited head wakes nobody, unless the ring then spans too much: the long wait ends at once.
+    void overflow_wakes_a_timed_wait( TestRun& t, Shared& s )
+    {
+        restart( s );
+        CHECK( t, s.pacer.init( 500 ).ok() );
+        Seen seen;
+        std::thread pacer( pace, std::ref( s ), std::ref( seen ) );
+        push( s, 1, true );
+        std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+        push( s, 2, false, 600000 );  // over B + kOverflowSlackUs behind the head, which is due 480 ms from now
+        std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+        ask_stop( s );
+        pacer.join();
+        CHECK( t, seen.units == 1 && seen.last_seq == 1 && s.pacer.depth() == 1 );
+    }
+
+    // What a StackThread runs: its own stack size, as the C library reports it.
+    struct StackProbe
+    {
+        void run() noexcept
+        {
+            pthread_attr_t attr;
+            if ( ::pthread_getattr_np( ::pthread_self(), &attr ) != 0 )
+                return;
+            ::pthread_attr_getstacksize( &attr, &stack_bytes );
+            ::pthread_attr_destroy( &attr );
+            ++runs;
+        }
+
+    public:
+        size_t stack_bytes = 0;
+        int runs = 0;
+    };
+
+    // Apart from CHECK: the macro would split the template argument list.
+    Status probe_on( StackThread& th, StackProbe& probe, size_t stack_bytes )
+    {
+        return th.start<StackProbe, &StackProbe::run>( probe, stack_bytes );
+    }
+
+    void stack_thread( TestRun& t )
+    {
+        constexpr size_t stack = size_t { 512 } * 1024;
+        StackProbe probe;
+        StackThread th;
+        CHECK( t, !th.joinable() );
+        th.join();  // nothing to join
+        CHECK( t, probe_on( th, probe, stack ).ok() && th.joinable() );
+        // A second start joins the first thread.
+        CHECK( t, probe_on( th, probe, stack ).ok() && th.joinable() );
+        th.join();
+        CHECK( t, !th.joinable() && probe.runs == 2 );
+        // Far from the 8 MiB default; the sanitizer or the C library may round it a little.
+        CHECK( t, probe.stack_bytes >= stack - 64 * 1024 && probe.stack_bytes <= 2 * stack );
+        // Under PTHREAD_STACK_MIN: raised, not refused.
+        CHECK( t, probe_on( th, probe, 1 ).ok() );
+        th.join();
+        CHECK( t, probe.runs == 3 );
+        // A stack over the address space: no thread, nothing to join.
+        CHECK( t, !probe_on( th, probe, size_t { 1 } << 50 ).ok() && !th.joinable() );
+        // The destructor joins.
+        {
+            StackThread scoped;
+            CHECK( t, probe_on( scoped, probe, stack ).ok() );
+        }
+        CHECK( t, probe.runs == 4 );
+    }
+
     // retire(): worker_stop alone, no notify. The rx thread notices it and ends, which wakes the pacer.
     void retire_while_waiting( TestRun& t, Shared& s )
     {
@@ -225,6 +298,8 @@ void test_rtsp_jitter_threads( TestRun& t )
     stop_while_waiting( t, s, true );
     stop_while_waiting( t, s, false );
     retire_while_waiting( t, s );
+    overflow_wakes_a_timed_wait( t, s );
+    stack_thread( t );
     restart( s );
     CHECK( t, s.pacer.init( 3 ).ok() );
     stress( t, s, 600 );

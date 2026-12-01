@@ -3888,7 +3888,9 @@ Read afterwards from the four saved slot logs, with no new run.
 - Overflow (ring full, or a span over `B + 35 ms`): drop everything before the newest key unit. A full ring without
   one is dropped whole and the decoder is reset. A long span without a key unit is decoded without a sleep.
 - The `24` slots (the size the task set) bound the frame rate times `B`: up to `45 fps` at `500 ms` and `60 fps` at
-  `350 ms`, as the unit test checks. Above that the ring fills in steady state: units before a key unit are skipped, or,
+  `350 ms`, as the unit test checks. These are zero-jitter limits: the test's stream has no network delay, exact frame
+  spacing and a consumer that keeps up. At the limit only one or two slots are spare, so uneven capture times, or a
+  backlog that arrives faster than it is decoded, can fill the ring below these rates (not measured). Above that the ring fills in steady state: units before a key unit are skipped, or,
   with no key unit queued, the decoder is reset until the next one. The first such reset of a session is logged. No
   live stream over `30 fps` was run.
 - A damaged unit drops the whole ring (as the task set it), including intact units queued before the damage, which
@@ -3960,7 +3962,8 @@ run at `150 ms` with the same two sources: `875` units, `resyncs=0`, `dropped=0`
   `av_read_frame()` is interrupted; the demuxer's own `4 s` bound rests on the source reading above.
 - Before the stop fix, two re-attached `150 ms` sessions of these relay runs logged one `decoder dropped a picture`
   at the stop (`resyncs=1 dropped=1`), and the re-attached `0 ms` sessions none. Six further plain stops per setting
-  and one more `150 ms` relay run showed none either, so it is intermittent. After the fix, `3` plain stops per setting
+  and one more `150 ms` relay run showed none either, so it is intermittent. Of those six plain stops per setting,
+  `3` logs per setting survive (`stop_{0,150}_4..6.log`): `_1..3` were overwritten by the runs after the fix. After the fix, `3` plain stops per setting
   and the kept `150 ms` relay log (that run was made twice, the first log was overwritten) showed none. A truncated
   unit in the decoded tail is the suspected cause; it was not proven.
 
@@ -3974,3 +3977,140 @@ run at `150 ms` with the same two sources: `875` units, `resyncs=0`, `dropped=0`
   only.
 - A live measurement of the demuxer's own `4 s` timeout without the frame thread's watchdog.
 - An external viewer, a visual smoothness check and glass-to-glass latency.
+
+## RTSP jitter pacer and `RtpClock` tuning; parser bypass rejected, Tier 2 (branch `feat/rtsp-low-latency-pacer-opt`, 2026-12-01)
+
+### Rule 9: primary sources and anti-patterns avoided
+
+- [ITU-T H.264](https://www.itu.int/rec/T-REC-H.264) (Annex B; §7.4.1.2.4, first VCL NAL unit of a primary picture):
+  the end of an access unit is seen from what follows it.
+- [FFmpeg `AVStream`](https://ffmpeg.org/doxygen/trunk/structAVStream.html) `need_parsing`, read from the source of the
+  installed build (`129a3cf0d7`): `rtpdec_h264.c` declares `AVSTREAM_PARSE_FULL`, and `rtsp.c` copies it to the stream.
+- [`pthread_attr_setstacksize(3)`](https://man7.org/linux/man-pages/man3/pthread_attr_setstacksize.3.html): the
+  default `8 MiB` stack is mapped whole, and
+  [`mlockall(MCL_FUTURE)`](https://man7.org/linux/man-pages/man2/mlock.2.html) locks it into RAM.
+- Avoided: an adaptive jitter target or `±2-5 %` soft pacing on a periodic Wi-Fi sawtooth (oscillation, micro-freezes
+  while the target grows, a conflict with `EncodePacer`); handing raw VCL fragments to the decoder; edits of the widely
+  included `pi_mutex.hpp` / `joining_thread.hpp` for under `1 ms`; a closure allocation for `pthread_create`.
+
+### Parser bypass (`AVSTREAM_PARSE_NONE`): not implemented
+
+The plan was to switch FFmpeg's parser off and to hand out an access unit as soon as a packet with a VCL NAL arrived
+(one slice per picture, a second VCL NAL of the same PTS switching to a multi-slice mode). Its premise, one packet per
+NAL unit or STAP-A, does not hold:
+
+- `rtpdec_h264.c` returns one `AVPacket` per RTP payload. For FU-A (`ff_h264_handle_frag_packet()`) only the first
+  fragment gets a start code and the rebuilt NAL header; the others are bare bytes. The parser is what assembles them.
+- Live check with the phone camera (`ffprobe -fflags +noparse`, the same demuxer path): `1625` packets for `91`
+  pictures (median `20`, maximum `49` per picture), `92` of them with a start code. The planned assembler would have
+  decoded the first `~1.2 KB` of each picture and prefixed the rest to the next one.
+- The end of a unit is in the RTP marker bit and in the FU-A end bit. `rtpdec.c` passes the marker only to the payload
+  handler, which does not use it here; neither bit reaches `AVPacket`. From packets alone the end is known when the PTS
+  changes: the same moment at which the parser hands the unit out, so there is nothing to gain.
+- What the bit would give, from a read-only RTSP-over-TCP probe of the raw RTP (`120 s`, `3595` pictures): the marker
+  was set on the last packet and no other in `3595 / 3595`; one VCL NAL per picture; first to marker packet `0.6 ms`
+  median, `1.5 ms` p90; marker to the next picture's first packet `32.5 ms` mean, `31.9 ms` median, `5.3` / `62.4 ms`
+  p10 / p90. So about one frame interval can be had, but not through this API.
+- Ways to it, none taken (each needs a decision): the FFmpeg fork passes the marker on in the packet (a new
+  `/usr/local` install, which changes every later gate and FPS figure); an own RTP depacketizer instead of
+  `rtpdec_h264`. Ending a unit at a short FU-A fragment was rejected: this camera's inner fragments were all `1188`
+  bytes, but nothing requires a sender to keep them equal, and a shorter one would cut a picture.
+
+### Design
+
+- `RtpClock`: the offset rises by `1/128` of the difference, `100 us` per unit at most (`kMaxUpStepUs`; was `1/64`,
+  `1000 us`). A lasting rise of the network delay is followed at `3.0 ms/s` at `30 fps` while the difference is over
+  `12.8 ms`, then ever more slowly: of a `+100 ms` step, `95 ms` by unit `993` (`33.1 s`) and `99 ms` by unit `1205`
+  (`40.2 s`); the integer division stops at `99.873 ms`. A rise over `2 s` still resyncs. The first commit of this
+  branch capped the step at `20 us`; its measurements are marked below. `cap_us` is also the base of `aoi` and `skew`,
+  so these two are **not comparable** with earlier builds.
+- `push_paced_unit()` / `drop_paced_units()` (`platform/rtsp_jitter_wait.hpp`, run by the TSan suite): `notify_one()`
+  after the unlock, and for a push only when the ring was empty, a resync is asked for or
+  `due_changed_or_overflow()`. `teardown()` takes `jitter_mx_` only when a pacer runs.
+- `StackThread` (`platform/stack_thread.hpp`): the pacer's stack is `512 KiB`. Slot and pacer buffer reserve: `64 KiB`
+  (was `128 KiB` per slot and `512 KiB` for the pacer's buffer).
+- `rtsp: session closed` adds `net_jitter_max_ms` (whole ms, truncated) and `net_jitter_hist`, six bins of
+  `recv_us - cap_us` in ms, in this order: `[0, 30)`, `[30, 60)`, `[60, 90)`, `[90, 120)`, `[120, 150)`, `150` and over;
+  a negative difference counts as `0`. Both are there at every `B`, the units of the prime included. It is the delay over
+  the clock's near-minimum, as `av_read_frame()` sees it (parser included), not an absolute network delay. With the
+  buffer it also adds `jitter_buf_kb`, the bytes reserved by the slots and the pacer's buffer.
+
+### `RtpClock` ablation on one arrival trace
+
+A script model of `RtpClock::map()` over the same trace: the `3595` pictures of the probe above (`3594` with an arrival
+time for the next one, which stands for the parser's output time), the first `100` excluded. Three variants: `master`
+(`1/64`, `1000 us`), the first commit of this branch (`1/128`, `20 us`) and the final one (`1/128`, `100 us`).
+
+| `master` minus the variant's `cap_us`, ms: how much earlier a unit is due at `cap_us + B` | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| `1/128`, `20 us` | `8.2` | `13.1` | `17.2` | `20.1` |
+| `1/128`, `100 us` | `4.3` | `8.4` | `12.3` | `16.8` |
+
+Neither is ever negative. The price at an unchanged `B`, units arriving more than `5 ms` after `cap_us + B`:
+
+| `B`, ms | `master` | `20 us` | `100 us` |
+|---|---|---|---|
+| `60` | `145` | `195` | `176` |
+| `90` | `39` | `51` | `47` |
+| `120` | `18` | `19` | `18` |
+| `150` | `10` | `11` | `11` |
+
+### Tests, gate and Layer A
+
+- `rtp_clock`: both branches of the step (the `100 us` cap over a `12.8 ms` difference, `1/128` of it under that), a
+  burst of `5` late units over `150 ms` (`500 us` in total), a lasting `+100 ms` step (`95 ms` within `1000` units, `99 ms`
+  within `1210`); the `±100 ppm` and `0..30 ms` jitter streams stay within `3 ms`.
+- `rtsp_jitter_threads` (also under TSan) uses the production push: a span overflow ends a long timed wait; `StackThread`
+  start, restart, stack size, the `PTHREAD_STACK_MIN` floor, a failed start and the joining destructor.
+- Full gate on A76: `76` unit suites / `11,322` checks and `12` TSan suites / `6,321` checks, `0` failed; clang-tidy
+  `0` findings; `rules-lint: PASS (263 files)`.
+- Layer A: pool `3` is `cmp`-identical to `reference/ref_evening.csv` (SHA-256
+  `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`); pool `1` was run, and identical, on the first
+  commit of this branch.
+
+### Live ABAB: `0`, `150`, `0`, `150 ms`
+
+Taken on the first commit of this branch (`bdb7437`), with the `20 us` cap, **before** the cap was raised to `100 us`;
+not repeated after it.
+
+A USB camera (`s0`) and the phone's RTSP stream over Wi-Fi (`s1`), `rtsp_transport=tcp`, `src_rot = 0` on both sources,
+a loopback viewer on the pull port, `40 s` per slot ended by SIGINT. All `7` `[perf]` windows of a slot are included;
+`aoi` and `skew` are the median of the window averages / the largest window maximum. `VmRSS` from `/proc` at about
+`20 s` and `37 s`.
+
+| Slot | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| `jitter_ms` | `0` | `150` | `0` | `150` |
+| `units` / `pictures` | `1173 / 1173` | `1179 / 1175` | `1176 / 1176` | `1175 / 1171` |
+| `s1 dq_max`, largest window, ms | `201.4` | `102.8` | `186.2` | `63.5` |
+| `aoi`, ms | `74.8 / 224.4` | `122.7 / 218.8` | `74.4 / 207.4` | `142.9 / 210.3` |
+| `skew`, ms | `22.4 / 189.7` | `118.2 / 179.2` | `22.2 / 144.1` | `110.0 / 147.2` |
+| `net_jitter_max_ms` | `208` | `219` | `177` | `180` |
+| `net_jitter_hist` | `465/631/51/18/3/5` | `466/639/46/19/4/5` | `444/668/41/18/3/2` | `436/672/45/16/3/3` |
+| `deadline_miss` | `0` | `0` | `0` | `0` |
+| `resyncs` / `dropped` / `clock_resyncs` | `0/0/0` | `0/0/0` | `0/0/0` | `0/0/0` |
+| `jitter_ff` / `skip_idr` / `underrun` / `ovf_resync` / `max_q` | - | `2/0/6/0/8` | - | `0/0/1/0/5` |
+| `jitter_buf_kb` at the end | - | `2048` | - | `2048` |
+| `VmRSS` at `20 s` / `37 s`, kB | `354392 / 354392` | `356568 / 356828` | `354656 / 354660` | `357168 / 357172` |
+
+- `VmRSS`, `150` minus `0 ms`: `+2176` / `+2436 kB` (pair `2-1`), `+2512` / `+2512 kB` (pair `4-3`). The entry of the
+  buffer's own PR above recorded about `+12000 kB`, from another session; the old build was not re-run here.
+- `jitter_buf_kb = 2048` is the `25 x 64 KiB` reserve with one buffer grown to `512 KiB`. Every other buffer that ever
+  takes a unit over `64 KiB` grows the same way, once (`push()` reserves `512 KiB` at once; `pop()` only swaps the
+  buffers), and never shrinks while the source lives, reconnects included: in a 24/7 run the bound of
+  `25 x 512 KiB = 12.5 MiB` per `rtsp://` source can be reached, so with larger pictures or longer runs the saving on
+  the slots can shrink to nothing. The saving on the pacer's stack (`512 KiB` instead of `8 MiB`) does not depend on
+  the unit sizes: it is permanent. How large the units of these runs were was not logged.
+- The stack, the smaller reserve and the conditional notify were not measured one by one: no CPU time or wakeup count
+  was taken, so no gain is claimed for the notify. The owner accepted the notify outside the lock, without the empty
+  wakeups, as standard `std::condition_variable` hygiene, not a system hack that the measure-each rule covers (a waiver
+  of that rule): the A/B of the pacer's context switches (`voluntary_ctxt_switches`) was not run.
+
+### Not run
+
+- The parser bypass and its planned assembler (see above): no code, no test, no fuzzer.
+- A same-session live A/B against the previous build (`VmRSS`, underruns, latency); any live run with the `100 us` cap:
+  the `RtpClock` effect rests on the trace model above.
+- The A/B of `voluntary_ctxt_switches` for the conditional notify (the waiver above).
+- A lasting step of the network delay, live or injected (`netem`); slots over `40 s`, a soak; `120` or `500 ms`; `udp` or
+  `auto`; an external viewer and glass-to-glass latency.
