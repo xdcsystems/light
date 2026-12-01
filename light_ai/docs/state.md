@@ -4206,3 +4206,23 @@ Diagnostics ahead of tracker and multi-prototype Re-ID work; recognition behavio
   (`EXTRA="--reid-log ..."`); the latter wrote a header and `21` rows of `13` fields (`bound_keep` `13`,
   `unbound_match` `4`, `unbound_new` `2`, `bound_pending` `1`, `bound_switch` `1`).
 - Not run: live camera runs, Layer A with `--pool 1`.
+
+## Multi-prototype Re-ID, `cannot-link`, clone merge and a crop quality gate, Tier 1 (branch `feat/reid-multiprototype-and-merge`, 2026-12-01)
+
+Four failures seen on the 2-camera `dev` and `hold-out` clips (2 real people each, 7 `global_id`, up to `34.5 %`
+lock-in and `18.4 %` `unbound_ambiguous`). Single-threaded `core/` logic; the mechanics are in
+[architecture.md](architecture.md).
+
+- Crop quality gate: at least `40x112` tensor pixels, height / width `1.0..4.5` (small and sliver crops, such as
+  `26x40` or `30x246`, produced `43 %` of the extra ids and `23`-`26` gallery contaminations on those clips).
+- Per-camera prototypes (`4` per id, `2` per camera) replace the single EMA vector (a `-0.137` drop on
+  `multi_cam_gid` with it).
+- `cannot-link` mask and clone merge: a 10th decision, `bound_merge`, in `--reid-log` (`global_id` is the surviving
+  id, `best_gid` stays the best of the whole search, which may be the clone). `kSwitchMargin` `0.10` -> `0.07`.
+- Lower threshold and margin for the first match from a camera without a prototype of that id.
+- `sizeof(GlobalTrackTable)` = `538,376 B`, `sizeof(Pipeline)` = `2,852,440 B` (bound `4 MiB`).
+- Tests: the two `select_crops()` priority fixtures moved by `2 px` (odd tensor edges even-aligned to a `38 px` wide
+  crop, below the gate); the clipped fixtures of the gating test now pass the quality gate, so that the edge and
+  height-prior filters are still what refuses them.
+- Checks: `76` unit suites / `11,448` checks and `12` TSan suites / `6,322` checks.
+- The clip figures above are the motivation, not a result: the new gallery has not been replayed on those clips.

@@ -21,11 +21,14 @@ namespace reid_cfg
         kReidSlots = 4,
         kReidQueueCap = 4,
         kSwitchConfirmHits = 2,
+        kProtosPerCam = 2,
+        kMaxProtos = 4,
         kReidRefreshFrames = 15,
         kReidStableFrames = 30,
         kReidStableSamples = 5,
         kMaxCropsPerFrame = 2
     };
+    static_assert( static_cast<int>( reid_cfg::kMaxGlobalTracks ) <= 64, "cannot_link fits uint64_t" );
 }
 
 struct ReidJob
@@ -62,8 +65,9 @@ enum class ReidDecisionKind : uint8_t
     Invalid,           // rejected result: not ok, bad source / dim, non-finite feature
     DeadLocal,         // the local track is gone
     BoundKeep,         // bound track stays on its global id
-    BoundPending,      // switch candidate seen, not yet confirmed
+    BoundPending,      // switch or merge candidate seen, not yet confirmed
     BoundSwitch,       // switch confirmed, track rebound
+    BoundMerge,        // clone merged into an older global id, the clone's slot cleared
     UnboundMatch,      // unbound track bound to a gallery entry
     UnboundAmbiguous,  // a match clears the threshold, but not the margin
     UnboundNew,        // new global id allocated
@@ -84,6 +88,8 @@ constexpr const char* reid_decision_name( ReidDecisionKind kind ) noexcept
             return "bound_pending";
         case ReidDecisionKind::BoundSwitch:
             return "bound_switch";
+        case ReidDecisionKind::BoundMerge:
+            return "bound_merge";
         case ReidDecisionKind::UnboundMatch:
             return "unbound_match";
         case ReidDecisionKind::UnboundAmbiguous:
@@ -132,6 +138,15 @@ struct LocalBinding
     bool active = false;
 };
 
+// One L2-normalized appearance of a global track as one camera saw it.
+struct ReidProto
+{
+    bool used = false;
+    int src_idx = 0;
+    int samples = 0;
+    std::array<float, reid_cfg::kReidDimMax> feat {};
+};
+
 struct GlobalTrack
 {
     bool used = false;
@@ -140,8 +155,11 @@ struct GlobalTrack
     int64_t last_seen_us = 0;
     int dim = 0;
     int samples = 0;
-    std::array<float, reid_cfg::kReidDimMax> ema_feat {};
+    std::array<ReidProto, reid_cfg::kMaxProtos> protos {};
     std::array<LocalBinding, reid_cfg::kMaxSources> cams {};
+    // Bit s: the identity in slot s was a live track of one camera at the same time
+    // as this one, so the two are never merged.
+    uint64_t cannot_link = 0;
 };
 
 // In-place L2 normalization; returns false on zero/non-finite vector.
@@ -150,18 +168,47 @@ bool l2_normalize( float* vec, int dim ) noexcept;
 // Inner product of two unit feature vectors (cosine similarity).
 float dot_feature( const float* a, const float* b, int dim ) noexcept;
 
+// The gallery search of one result (global_track.cpp).
+struct ReidSimMatch;
+
 class GlobalTrackTable
 {
     struct LiveLocal
     {
+        // Consecutive confirmations of one candidate in one mode (clone merge or switch).
+        int count_pending( int gid, bool merge ) noexcept
+        {
+            const bool again = pending_switch_merge == merge && pending_switch_gid == gid;
+            pending_switch_hits = again ? ( pending_switch_hits + 1 ) : 1;
+            pending_switch_gid = gid;
+            pending_switch_merge = merge;
+            return pending_switch_hits;
+        }
+        void clear_pending() noexcept
+        {
+            pending_switch_gid = 0;
+            pending_switch_hits = 0;
+            pending_switch_merge = false;
+        }
+
+    public:
         bool alive = false;
         int local_id = 0;
         uint32_t gen = 0;
         int global_slot = -1;
         int pending_switch_gid = 0;
         int pending_switch_hits = 0;
+        bool pending_switch_merge = false;
         int frames_since_reid = 0;
         int unbound_attempts = 0;
+    };
+
+    // One rule for a bound track: not met, met but unconfirmed, or applied.
+    enum class BoundStep : uint8_t
+    {
+        Skip,
+        Pending,
+        Done
     };
 
 public:
@@ -179,14 +226,16 @@ public:
     void refresh_global_ids( int src_idx, TrajList& trajs ) const noexcept;
 
     // Applies an asynchronous Re-ID inference result with collision guard;
-    // returns true when an unbound track matches an existing gallery slot,
-    // margin check and switch hysteresis. Clipped or occluded crops never get
-    // here: select_crops() refuses them up front. A non-null out is overwritten
-    // with the decision taken.
+    // returns true when the track moves onto an existing gallery slot: an unbound
+    // match (margin check, lower threshold for a camera that slot has no prototype
+    // of), or a bound switch or clone merge (both with hysteresis). Low-quality,
+    // clipped or occluded crops never get here: select_crops() refuses them up
+    // front. A non-null out is overwritten with the decision taken.
     bool apply_result( const ReidResult& res, ReidDecision* out = nullptr ) noexcept;
 
     // Selects up to max_req confirmed track crops mapped to tensor pixels (even-aligned,
     // within lb, and at least 1/8 of dst_w x dst_h to obey RGA3/RGA2 8x upscale limit).
+    // Quality gate: at least 40 x 112 tensor pixels with height / width in 1.0..4.5.
     // Clipped (touching the band edge, or squeezed below its height prior) and occluded
     // (IoU with a peer track >= 0.30) tracks are refused here, so results are always clean.
     int select_crops( int src_idx,
@@ -209,8 +258,13 @@ private:
     int find_global_by_local( int src_idx, int local_id, uint32_t gen ) const noexcept;
     int alloc_global_slot() noexcept;
     void bind_slot( int gslot, int src_idx, int local_id, uint32_t gen, int64_t ts_us ) noexcept;
-    void update_ema( GlobalTrack& g, const float* feat, int dim ) noexcept;
-    void sync_global_entry( GlobalTrack& g, int src_idx, const TrajList& trajs, int64_t ts_us ) noexcept;
+    void clear_slot( int s ) noexcept;
+    void link_live_on_cam( int src_idx, int gslot ) noexcept;
+    void update_protos( GlobalTrack& g, int src_idx, const float* feat, int dim ) noexcept;
+    void sync_global_entry( int s, int src_idx, const TrajList& trajs, int64_t ts_us ) noexcept;
+    BoundStep try_merge_clone( const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept;
+    void merge_slots( int from, int into, const ReidResult& res, LiveLocal& lv ) noexcept;
+    BoundStep try_switch_bound( const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept;
     bool apply_bound_result( const ReidResult& res, LiveLocal& lv, int cur_slot, ReidDecision* out ) noexcept;
     bool apply_unbound_result( const ReidResult& res, LiveLocal& lv, ReidDecision* out ) noexcept;
     bool try_pick_crop( int src_idx,
