@@ -13,8 +13,9 @@
 // the config-file layer reuses the same registry, so both sources
 // validate identically. parse() is called once from main();
 // afterwards config() hands over a frozen, validated Config.
-// Rejections go to log.error(), "config: loaded" to log.info(); the
-// usage text is printed by main() (print_usage) on ParseStatus::Help.
+// Rejections go to log.error(), "config: loaded" to log.info(), the notice
+// of the auto-enabled rtsp:// jitter buffer to log.warn(); the usage text
+// is printed by main() (print_usage) on ParseStatus::Help.
 class CliOptions
 {
 public:

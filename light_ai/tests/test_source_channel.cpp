@@ -88,7 +88,7 @@ namespace
     // The endpoint's transport reaches the RTSP source at configure().
     void rtsp_transport_forwarded( TestRun& t )
     {
-        for ( const RtspTransport transport : { RtspTransport::Tcp, RtspTransport::Udp } )
+        for ( const RtspTransport transport : { RtspTransport::Auto, RtspTransport::Tcp, RtspTransport::Udp } )
         {
             Rig r( SourceKind::NetRtsp );
             SourceEndpoint ep { SourceKind::NetRtsp, "rtsp://cam:8080/h264.sdp" };
@@ -456,7 +456,7 @@ void test_source_channel( TestRun& t )
         r.host.usb.clear();
         CHECK( t, r.dev.rtsp && !r.dev.net );
         CHECK( t, r.attach( false ) == Attach::Live && r.dev.trials.empty() );
-        CHECK( t, r.dev.rtsp_transport == RtspTransport::Auto );
+        CHECK( t, r.dev.rtsp_transport == RtspTransport::Tcp );
     }
     rtsp_transport_forwarded( t );
     // detach() hands the source to its detach_device() at once, never to teardown(); consecutive decoder errors surface Errc::Lost.

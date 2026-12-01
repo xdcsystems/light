@@ -5,7 +5,8 @@
 //
 // Transport (RtspTransport, --rtsp-transport): auto = RTP over UDP first, TCP
 // (interleaved) when the UDP attempt fails after the server answered (the
-// session setup or the first picture); tcp / udp = that transport only.
+// session setup or the first picture); tcp (the default) / udp = that transport
+// only.
 //
 // The worker thread (A55, SCHED_OTHER) reads every access unit and feeds the
 // decoder: no unit is skipped before it. A decoder error, a dropped picture or
@@ -21,8 +22,10 @@
 // and queues each compressed unit in the RtspJitterPacer
 // (core/rtsp_jitter_pacer.hpp). The pacer thread owns the decoder: it takes each
 // unit when it is due at cap_us + B (platform/rtsp_jitter_wait.hpp), without a
-// sleep while it lags. Decoded pictures are never queued. B = 0 (default): no
-// second thread, no slot buffers, the single-thread path above.
+// sleep while it lags. Decoded pictures are never queued. B = 0: no second
+// thread, no slot buffers, the single-thread path above. B = 0 is the default of
+// the NetRtspSource constructor; the CLI sets 150 ms when an rtsp:// source is
+// configured and no value is given.
 //
 // Latency: FFmpeg's H.264 parser (AVSTREAM_PARSE_FULL, set by its RTP
 // depacketizer) hands a unit out when the next one begins: one frame interval
@@ -127,7 +130,7 @@ class NetRtspSource : private NonMovable<NetRtspSource>
     };
 
 public:
-    explicit NetRtspSource( const Log& log, RtspTransport transport = RtspTransport::Auto, int jitter_ms = 0 )
+    explicit NetRtspSource( const Log& log, RtspTransport transport = RtspTransport::Tcp, int jitter_ms = 0 )
       : log_( log ), transport_( transport ), jitter_ms_( jitter_ms ), mx_( &log ), dec_( log ), jitter_mx_( &log )
     {
     }
@@ -229,7 +232,7 @@ private:
 
 private:
     const Log& log_;
-    RtspTransport transport_ = RtspTransport::Auto;
+    RtspTransport transport_ = RtspTransport::Tcp;
     const int jitter_ms_ = 0;  // --rtsp-jitter-ms
     NetworkInit net_;  // before everything of libavformat: deinit runs after teardown()
     RtspInterruptGate gate_;
