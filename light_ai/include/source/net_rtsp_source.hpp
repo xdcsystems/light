@@ -42,7 +42,8 @@
 //                       call into the session
 //   the worker          -> from start() to the join in teardown(): it owns the
 //                       demuxer and the receive counters of the session
-//                       summary (units_, unit_bytes_, net_jitter_*) and the clock, and the decoder when B = 0
+//                       summary (units_, unit_bytes_, net_jitter_hist_, max_net_jitter_us_) and the clock,
+//                       and the decoder when B = 0
 //   the pacer (B > 0)   -> the same span: the decoder and what feeds it (need_key_,
 //                       au_, pace_au_, dropped_seen_, pictures_, resyncs_)
 // Shared by the worker and the pacer, under jitter_mx_ (PI mutex): jitter_ring_,

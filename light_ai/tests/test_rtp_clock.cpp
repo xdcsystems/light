@@ -74,18 +74,21 @@ namespace
     {
         RtpClock clk;
         CHECK_EQ( t, clk.map( 0, kStartUs ), int64_t { kStartUs } );
-        // A 100 ms delay spike (over kUpDiv * kMaxUpStepUs = 2560 us): the clock rises by kMaxUpStepUs at most.
-        CHECK_EQ( t, clk.map( kFrameUs, kStartUs + kFrameUs + 100000 ), int64_t { kStartUs + kFrameUs + RtpClock::kMaxUpStepUs } );
-        // A smaller one: by 1/128 of the difference.
-        const int64_t off = kStartUs + RtpClock::kMaxUpStepUs;
-        CHECK_EQ( t, clk.map( 2 * kFrameUs, off + 2 * kFrameUs + 1280 ), off + 2 * kFrameUs + 10 );
+        // A 100 ms delay spike, a difference over kUpDiv * 100 us = 12 800 us: the clock rises by the cap, 100 us.
+        CHECK_EQ( t, clk.map( kFrameUs, kStartUs + kFrameUs + 100000 ), int64_t { kStartUs + kFrameUs + 100 } );
+        // A difference under 12 800 us: the clock rises by 1/128 of it, just under the cap and far under it.
+        int64_t off = kStartUs + 100;
+        CHECK_EQ( t, clk.map( 2 * kFrameUs, off + 2 * kFrameUs + 12672 ), off + 2 * kFrameUs + 99 );
+        off += 99;
+        CHECK_EQ( t, clk.map( 3 * kFrameUs, off + 3 * kFrameUs + 1280 ), off + 3 * kFrameUs + 10 );
         // The delay drops: the clock follows at once.
-        const int64_t early = kStartUs + 3 * kFrameUs - 15000;
-        CHECK_EQ( t, clk.map( 3 * kFrameUs, early ), early );
-        CHECK_EQ( t, clk.map( 4 * kFrameUs, early + kFrameUs ), early + kFrameUs );
+        const int64_t early = kStartUs + 4 * kFrameUs - 15000;
+        CHECK_EQ( t, clk.map( 4 * kFrameUs, early ), early );
+        CHECK_EQ( t, clk.map( 5 * kFrameUs, early + kFrameUs ), early + kFrameUs );
     }
 
-    // 5 units held back by a Wi-Fi stall arrive back to back: together they move the clock by 100 us at most.
+    // 5 units held back by a Wi-Fi stall arrive back to back, each over 150 ms late, so every step hits the cap:
+    // together they move the clock by 500 us.
     void test_late_burst( TestRun& t )
     {
         RtpClock clk;
@@ -95,9 +98,33 @@ namespace
         for ( int i = 1; i <= 5; ++i )
         {
             shift = clk.map( i * kFrameUs, burst_us + i * 100 ) - ( kStartUs + i * kFrameUs );
-            CHECK( t, shift > 0 && shift <= i * RtpClock::kMaxUpStepUs );
+            CHECK_EQ( t, shift, int64_t { i } * RtpClock::kMaxUpStepUs );
         }
-        CHECK( t, shift <= 100 );
+        CHECK( t, shift <= 500 );
+        CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
+    }
+
+    // A lasting +100 ms step of the delay at 30 FPS: 95 ms of it is followed within 1000 units (33.3 s) and 99 ms
+    // within 1210 (40.3 s). The integer 1/128 stops under 128 us short of the step.
+    void test_lasting_step( TestRun& t )
+    {
+        RtpClock clk;
+        CHECK_EQ( t, clk.map( 0, kStartUs ), int64_t { kStartUs } );
+        int at_95ms = 0;
+        int at_99ms = 0;
+        int64_t shift = 0;
+        for ( int i = 1; i <= 1800; ++i )  // 60 s
+        {
+            const int64_t local = kStartUs + i * kFrameUs;
+            shift = clk.map( i * kFrameUs, local + 100000 ) - local;
+            if ( at_95ms == 0 && shift >= 95000 )
+                at_95ms = i;
+            if ( at_99ms == 0 && shift >= 99000 )
+                at_99ms = i;
+        }
+        CHECK( t, at_95ms > 0 && at_95ms <= 1000 );
+        CHECK( t, at_99ms > 0 && at_99ms <= 1210 );
+        CHECK_EQ( t, shift, int64_t { 99873 } );
         CHECK_EQ( t, clk.resyncs(), uint64_t { 0 } );
     }
 
@@ -156,6 +183,7 @@ void test_rtp_clock( TestRun& t )
     test_jitter_and_drift( t );
     test_delay_changes( t );
     test_late_burst( t );
+    test_lasting_step( t );
     test_loss_and_resync( t );
     test_no_pts_and_monotonic( t );
 }
