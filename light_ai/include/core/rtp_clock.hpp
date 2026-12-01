@@ -7,9 +7,16 @@
 //   a unit earlier than predicted (less network delay, or a sender clock that
 //     runs fast): the offset drops to it at once -- a minimum filter;
 //   a unit later than predicted (jitter, or a sender clock that runs slow): the
-//     offset rises by 1/64 of the difference, kMaxUpStepUs at most.
-// So a delay spike barely moves the clock, and a drift of +/-100 ppm at 30 FPS
-// keeps the error under 1 ms.
+//     offset rises by 1/kUpDiv (1/128) of the difference, kMaxUpStepUs (100 us)
+//     at most.
+// So a delay spike or a burst of late units barely moves the clock (5 late units:
+// 0.5 ms at most), and a drift of +/-100 ppm at 30 FPS keeps the error under 1 ms.
+// The price: a lasting rise of the network delay is followed at 100 us per unit at
+// most (3.0 ms/s at 30 FPS) while the difference is over 12.8 ms, then ever more
+// slowly: of a +100 ms step at 30 FPS, 95 ms after 33.1 s and 99 ms after 40.2 s
+// (the integer division stops under kUpDiv us short). Until the clock has caught
+// up, cap_us is early by the rest of the step, so a jitter buffer has that much
+// less of its delay B left; a rise over kResyncGapUs resyncs at once.
 //
 // Resync (the offset restarts at this unit, so the result is recv_us): the media
 // time jumps by more than kResyncGapUs (a reconnect, an RTP timestamp reset or
@@ -34,8 +41,8 @@ public:
     {
         kResyncGapUs = 2000000,
         kBackStepUs = 200000,
-        kUpDiv = 64,
-        kMaxUpStepUs = 1000,
+        kUpDiv = 128,
+        kMaxUpStepUs = 100,
         kNoPts = std::numeric_limits<int64_t>::min(),  // "this unit has no presentation time"
     };
 

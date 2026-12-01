@@ -26,7 +26,10 @@
 //
 // Latency: FFmpeg's H.264 parser (AVSTREAM_PARSE_FULL, set by its RTP
 // depacketizer) hands a unit out when the next one begins: one frame interval
-// inside av_read_frame(). last_cap_us() is the RtpClock time of the unit
+// inside av_read_frame(). The parser stays: without it (AVSTREAM_PARSE_NONE)
+// rtpdec_h264 hands out each RTP payload as a packet of its own (an FU-A
+// fragment, only the first one with a start code), and the RTP marker bit, which
+// ends a unit, does not reach the AVPacket. last_cap_us() is the RtpClock time of the unit
 // (core/rtp_clock.hpp), based on when av_read_frame() returned it: neither that
 // interval nor the network is in it.
 //
@@ -38,7 +41,9 @@
 //   retire              -> frame thread, a detach: no join, no lock, no blocking
 //                       call into the session
 //   the worker          -> from start() to the join in teardown(): it owns the
-//                       demuxer and the clock, and the decoder when B = 0
+//                       demuxer and the receive counters of the session
+//                       summary (units_, unit_bytes_, net_jitter_hist_, max_net_jitter_us_) and the clock,
+//                       and the decoder when B = 0
 //   the pacer (B > 0)   -> the same span: the decoder and what feeds it (need_key_,
 //                       au_, pace_au_, dropped_seen_, pictures_, resyncs_)
 // Shared by the worker and the pacer, under jitter_mx_ (PI mutex): jitter_ring_,
@@ -77,6 +82,7 @@
 #include "platform/joining_thread.hpp"
 #include "platform/pi_mutex.hpp"
 #include "platform/rtsp_jitter_wait.hpp"
+#include "platform/stack_thread.hpp"
 
 class Log;
 struct AVBSFContext;
@@ -113,6 +119,11 @@ class NetRtspSource : private NonMovable<NetRtspSource>
         kPutTries = 4,           // put_packet() on a full input queue
         kDrainMax = 4,           // pictures taken from the decoder after one unit
         kAuReserveBytes = 512 * 1024,
+        // The pacer thread: its whole stack is locked into RAM (mlockall).
+        kPaceStackBytes = 512 * 1024,
+        // The session summary: recv_us - cap_us in steps of kNetJitterStepUs, the last bucket is open.
+        kNetJitterBuckets = 6,
+        kNetJitterStepUs = 30000,
     };
 
 public:
@@ -191,6 +202,9 @@ private:
     Status decode_unit( const uint8_t* data, size_t size, int64_t cap_us, bool is_key ) noexcept;
     void queue_unit( const uint8_t* data, size_t size, int64_t cap_us, bool is_key ) noexcept;
     void drop_queued() noexcept;  // a corrupt packet
+    JitterHandoff handoff() noexcept { return { jitter_mx_, jitter_cv_, jitter_ring_, jitter_stop_, rx_done_, gate_.worker_stop }; }
+    // The delay of one unit over its clock time, into the histogram.
+    void note_net_jitter( int64_t jitter_us ) noexcept;
     // put_packet(), with get_frame() between the tries on a full input queue.
     Status put_unit( const uint8_t* data, size_t size, int64_t cap_us, Status& session ) noexcept;
     // Takes the pictures up to the one of cap_us.
@@ -249,6 +263,8 @@ private:
     uint64_t unit_bytes_ = 0;
     uint64_t pictures_ = 0;
     uint64_t resyncs_ = 0;
+    uint64_t net_jitter_hist_[kNetJitterBuckets] = {};
+    int64_t max_net_jitter_us_ = 0;
 
     int width_ = 0, height_ = 0;
     int hor_stride_ = 0, ver_stride_ = 0;
@@ -265,5 +281,5 @@ private:
     bool jitter_stop_ = false;      // under jitter_mx_
     bool paced_ = false;            // the threads of the paced mode run
     JoiningThread worker_;          // these two stay last: joined first
-    JoiningThread pace_worker_;
+    StackThread pace_worker_;
 };

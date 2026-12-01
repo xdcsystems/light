@@ -46,7 +46,7 @@ public:
     };
     enum : size_t
     {
-        kDefaultSlotReserve = 128 * 1024,
+        kDefaultSlotReserve = 64 * 1024,
         kMaxAuBytes = 512 * 1024,
     };
 
