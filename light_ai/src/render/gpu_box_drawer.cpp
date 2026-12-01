@@ -60,12 +60,6 @@ constexpr EGLTimeKHR kFenceRetryNs = 250ull * 1000 * 1000;
 
 namespace
 {
-    struct EglUnbind
-    {
-        EGLDisplay dpy;
-        ~EglUnbind() { eglMakeCurrent( dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT ); }
-    };
-
     // name is a whole entry of the space-separated extension list: a longer name that contains it does not count.
     bool has( const char *exts, const char *name )
     {
@@ -111,16 +105,6 @@ namespace
     constexpr GLsizeiptr kVboBytes =
             static_cast<GLsizeiptr>( GpuBoxDrawer::kMaxVerts ) *
             static_cast<GLsizeiptr>( sizeof( GpuBoxDrawer::BatchVert ) );
-
-    struct QuadTarget
-    {
-        GpuBoxDrawer::BatchVert *v;
-        int cnt;
-        float xs;
-        float ys;
-        float solid_u;
-        float solid_v;
-    };
 
     void emit_quad( QuadTarget& qt,
                     float x0, float y0, float x1, float y1,

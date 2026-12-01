@@ -19,19 +19,6 @@ namespace
 {
     using clk = std::chrono::steady_clock;
 
-    // Hands the buffer of a pre-decoded source back (SourceChannel::release_frame) when the scope that reads its fd
-    // ends, on every path; a no-op for a packet source.
-    class FrameRelease : private NonMovable<FrameRelease>
-    {
-    public:
-        FrameRelease( SourceChannel& ch, const EncodedFrame& f ) noexcept : ch_( ch ), f_( f ) {}
-        ~FrameRelease() { ch_.release_frame( f_ ); }
-
-    private:
-        SourceChannel& ch_;
-        const EncodedFrame& f_;
-    };
-
     // Validates that the loaded model has a 4-D NHWC input and a 3-head
     // YOLOv5 output (one head per stride 8/16/32, ch == 255).
     void validate_yolo_model( const RknnEngine& eng, const Log& log )

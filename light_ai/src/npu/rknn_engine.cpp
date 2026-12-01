@@ -13,28 +13,6 @@
 // https://docs.kernel.org/driver-api/dma-buf.html
 #include "media/dma_sync.hpp"
 
-namespace
-{
-    // Both ctors (a throwing ctor runs no dtor): destroys the context of a successful rknn_init or
-    // rknn_dup_context unless release() hands it over to ~RknnEngine().
-    class RknnCtxGuard
-    {
-    public:
-        explicit RknnCtxGuard( rknn_context ctx ) noexcept : ctx_( ctx ) {}
-        ~RknnCtxGuard()
-        {
-            if ( ctx_ )
-                rknn_destroy( ctx_ );
-        }
-        RknnCtxGuard( const RknnCtxGuard& ) = delete;
-        RknnCtxGuard& operator=( const RknnCtxGuard& ) = delete;
-        void release() noexcept { ctx_ = 0; }
-
-    private:
-        rknn_context ctx_;
-    };
-}  // namespace
-
 RknnEngine::RknnEngine( const char* model_path, const Log& log ) : log_( log )
 {
     log_.info() << "loading model: " << model_path << '\n';

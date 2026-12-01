@@ -80,6 +80,15 @@ public:
     };
 
 private:
+    struct EglUnbind : private NonMovable<EglUnbind>
+    {
+        explicit EglUnbind( EGLDisplay display ) noexcept : dpy( display ) {}
+        ~EglUnbind() { eglMakeCurrent( dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT ); }
+
+    public:
+        EGLDisplay dpy;
+    };
+
     // GL/EGL state by value: no heap, no pimpl.
     struct State
     {
@@ -198,6 +207,16 @@ private:
     State st_ {};
     bool ready_ = false;
     uint64_t fence_tmo_cnt_ = 0;
+};
+
+struct QuadTarget
+{
+    GpuBoxDrawer::BatchVert *v;
+    int cnt;
+    float xs;
+    float ys;
+    float solid_u;
+    float solid_v;
 };
 
 // The per-callout budget covers every connector segment and the longest

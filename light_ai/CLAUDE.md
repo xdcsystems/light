@@ -220,6 +220,7 @@ only `NOLINT` / `NOLINTNEXTLINE`, never a `NOLINTBEGIN` / `NOLINTEND` range.
   no C stdio output (gate).
 - Header layout: in each visibility section, functions first, then a fresh label for data (review).
 - Header extensions: headers use `.hpp`, no `.h` (gate).
+- Types in headers only: no `class`/`struct`/`union` definitions in `src/**/*.cpp` (`tests/*.cpp` exempt) (gate: `custom-no-cpp-record`).
 - `core/` includes only the C++17 standard library and `core/*` (keeps tests SDK-free)
   (gate); include order: system and SDK headers first (gate); no GStreamer / OpenCV (gate).
 - Exception (review): header-only libraries in `externals/` may keep file statics; include them

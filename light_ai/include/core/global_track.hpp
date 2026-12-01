@@ -168,8 +168,34 @@ bool l2_normalize( float* vec, int dim ) noexcept;
 // Inner product of two unit feature vectors (cosine similarity).
 float dot_feature( const float* a, const float* b, int dim ) noexcept;
 
-// The gallery search of one result (global_track.cpp).
-struct ReidSimMatch;
+// best / second / cur rank every candidate. The *_other_* triple skips the track's own slot, so a
+// clone merge sees its best outside candidate even while the clone itself scores higher.
+struct ReidSimMatch
+{
+    int best_slot = -1;
+    float best_sim = -2.0f;
+    float second_sim = -2.0f;
+    float cur_sim = -2.0f;
+    int best_other_slot = -1;
+    float best_other_sim = -2.0f;
+    float second_other_sim = -2.0f;
+};
+
+struct CropBounds
+{
+    float sx = 1.0f;
+    float sy = 1.0f;
+    int min_w = 16;
+    int min_h = 32;
+};
+
+struct CropCand
+{
+    ReidCropReq req {};
+    bool need_init = false;
+    int frames_since_reid = 0;
+    int idx = 0;
+};
 
 class GlobalTrackTable
 {
