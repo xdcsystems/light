@@ -15,6 +15,8 @@
 //      came to rest may sit up to dz off it.
 // dz of an axis = max(dz_min_px, dz_frac * box size): cx and w scale with the
 // width, cy and h with the height.
+// The size axes (w, h) may carry their own profile (BoxFilterParams::size_*); an
+// unset field falls back to the one of the position axes.
 // Time-based (dt in seconds): variable frame rates are fine. A non-finite or
 // empty input box, or dt <= 0, leaves the output as it was; a gap above max_dt_s
 // restarts the filter at the input.
@@ -40,6 +42,12 @@ struct BoxFilterParams
     float dz_frac = 0.01f;       // dead zone: fraction of the box size on the axis...
     float dz_min_px = 2.0f;      // ...but at least this many px
     float max_dt_s = 0.5f;       // a longer gap restarts the filter at the input
+    // Optional profile of the size axes (w, h); an unset value takes the field above.
+    float size_min_cutoff_hz = 0.0f;  // <= 0 -> use min_cutoff_hz
+    float size_beta = -1.0f;          // < 0  -> use beta
+    float size_d_cutoff_hz = 0.0f;    // <= 0 -> use d_cutoff_hz
+    float size_dz_frac = -1.0f;       // < 0  -> use dz_frac
+    float size_dz_min_px = -1.0f;     // < 0  -> use dz_min_px
 };
 
 // Center + size box (the TrackState convention).
@@ -69,10 +77,16 @@ namespace box_filter
     constexpr BoxFilterParams kRawBoxParams { 0.5f, 0.01f, 1.0f, 0.02f, 2.0f, 0.5f };
     // OverlaySink, person boxes from the Kalman posterior, already smooth in
     // position: a higher still cutoff and speed gain than the raw boxes keep the box
-    // on a walking person (the dead zone still holds a standing one still). Values:
-    // the Optuna fit on reference/ref_evening.csv, together with Tracker's kQAccel /
-    // kRMeas (tests/data/README); one clip only, not validated on a second one.
-    constexpr BoxFilterParams kTrackBoxParams { 2.245f, 0.35f, 4.259f, 0.004f, 1.185f, 0.5f };
+    // on a walking person (the dead zone still holds a standing one still). cx / cy
+    // values: the Optuna fit on reference/ref_evening.csv, together with Tracker's
+    // kQAccel / kRMeas (tests/data/README); that fit used this one clip only.
+    // w / h have a calmer profile of their own: the breathing of the size is most of
+    // the jitter of a standing person. Chosen offline on 2-camera clips and
+    // reference/ref_evening.csv.
+    constexpr BoxFilterParams kTrackBoxParams {
+        2.245f, 0.35f, 4.259f, 0.004f, 1.185f, 0.5f,
+        0.6f,   0.01f, 1.0f,   0.02f,  2.5f
+    };
 
     // One axis of the One-Euro filter.
     struct Axis
@@ -88,11 +102,31 @@ namespace box_filter
                b.h > 0.0f;
     }
 
+    // The parameters of axis i: p for cx / cy; for w / h every set size_* field replaces its base one.
+    inline BoxFilterParams axis_params( int i, const BoxFilterParams& p ) noexcept
+    {
+        BoxFilterParams ap = p;
+        if ( i < 2 )
+            return ap;
+        if ( p.size_min_cutoff_hz > 0.0f )
+            ap.min_cutoff_hz = p.size_min_cutoff_hz;
+        if ( p.size_beta >= 0.0f )
+            ap.beta = p.size_beta;
+        if ( p.size_d_cutoff_hz > 0.0f )
+            ap.d_cutoff_hz = p.size_d_cutoff_hz;
+        if ( p.size_dz_frac >= 0.0f )
+            ap.dz_frac = p.size_dz_frac;
+        if ( p.size_dz_min_px >= 0.0f )
+            ap.dz_min_px = p.size_dz_min_px;
+        return ap;
+    }
+
     // Dead zone of axis i around box f (cx, cy, w, h): cx and w scale with the width, cy and h with the height.
     inline float dead_zone( int i, const float f[kAxes], const BoxFilterParams& p ) noexcept
     {
+        const BoxFilterParams ap = axis_params( i, p );
         const float size = ( i == 0 || i == 2 ) ? f[2] : f[3];
-        return std::max( p.dz_min_px, p.dz_frac * size );
+        return std::max( ap.dz_min_px, ap.dz_frac * size );
     }
 
     // The One-Euro smoothing factor of a first-order low-pass at cutoff_hz.
@@ -157,7 +191,7 @@ public:
         const float v[kAxes] = { b.cx, b.cy, b.w, b.h };
         float f[kAxes] {};
         for ( int i = 0; i < kAxes; ++i )
-            f[i] = box_filter::one_euro( ax_[i], v[i], dt_s, p );
+            f[i] = box_filter::one_euro( ax_[i], v[i], dt_s, box_filter::axis_params( i, p ) );
         for ( int i = 0; i < kAxes; ++i )
         {
             const float dz = box_filter::dead_zone( i, f, p );
