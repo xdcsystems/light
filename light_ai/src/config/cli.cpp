@@ -186,6 +186,9 @@ CliOptions::ParseStatus CliOptions::parse( int argc, char** argv )
         cfg_.sources.push_back( { SourceKind::V4L2, "/dev/video20" } );
     // After both layers: the sources may come from either one, in any order with the option.
     for ( SourceEndpoint& ep : cfg_.sources )
+    {
         ep.rtsp_transport = cfg_.rtsp_transport;
+        ep.rtsp_jitter_ms = cfg_.rtsp_jitter_ms;
+    }
     return validate() == 0 ? ParseStatus::Run : ParseStatus::Error;
 }

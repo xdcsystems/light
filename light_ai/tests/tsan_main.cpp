@@ -1,4 +1,4 @@
-// light_ai_tests_tsan: the 11 threaded suites only (sibling unthreaded suites are linked in
+// light_ai_tests_tsan: the 12 threaded suites only (sibling unthreaded suites are linked in
 // but not run here), built with -fsanitize=thread (tests/CMakeLists.txt). A data race makes
 // TSan exit non-zero. Arguments (a suite filter, --repeat N): tests/suite_runner.hpp,
 // e.g. light_ai_tests_tsan --repeat 200.
@@ -24,6 +24,7 @@ int main( int argc, char** argv )
         { "infer_slot_threads", &test_infer_slot_threads },
         { "stream_output_threads", &test_stream_output_threads },
         { "tcp_pull_threads", &test_tcp_pull_threads },
+        { "rtsp_jitter_threads", &test_rtsp_jitter_threads },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }

@@ -36,6 +36,8 @@ add_executable(light_ai_tests
     test_jpeg_probe.cpp
     test_byte_window.cpp
     test_rtp_clock.cpp
+    test_rtsp_jitter_pacer.cpp
+    test_rtsp_jitter_threads.cpp
     test_status.cpp
     test_stop_flag.cpp
     test_joining_thread.cpp
@@ -107,6 +109,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/idle_plate.cpp
     ${LIGHT_AI_ROOT}/src/core/perf_reporter.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
+    ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/http_url.cpp
     ${LIGHT_AI_ROOT}/src/core/http_head.cpp
     ${LIGHT_AI_ROOT}/src/core/multipart_reader.cpp
@@ -169,6 +172,8 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_infer_slot_threads.cpp
     test_stream_output_threads.cpp
     test_tcp_pull_threads.cpp
+    test_rtsp_jitter_threads.cpp
+    ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/global_track.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp

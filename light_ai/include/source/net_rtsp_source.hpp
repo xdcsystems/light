@@ -16,6 +16,14 @@
 // A new picture size, stride or colour mode ends the session (Lost), so that
 // the channel attaches again.
 //
+// Jitter buffer (--rtsp-jitter-ms B > 0, from start() on; prime() runs without
+// it): two threads on the A55 cores. The worker only reads: it maps the clock
+// and queues each compressed unit in the RtspJitterPacer
+// (core/rtsp_jitter_pacer.hpp). The pacer thread owns the decoder: it takes each
+// unit when it is due at cap_us + B (platform/rtsp_jitter_wait.hpp), without a
+// sleep while it lags. Decoded pictures are never queued. B = 0 (default): no
+// second thread, no slot buffers, the single-thread path above.
+//
 // Latency: FFmpeg's H.264 parser (AVSTREAM_PARSE_FULL, set by its RTP
 // depacketizer) hands a unit out when the next one begins: one frame interval
 // inside av_read_frame(). last_cap_us() is the RtpClock time of the unit
@@ -27,11 +35,18 @@
 //                       or SourceProber), channel state != Live; teardown() also
 //                       the dtor. It joins the worker, so never the frame thread
 //   dequeue, requeue    -> frame thread (channel Live)
-//   retire              -> frame thread, a detach: no join, no blocking call into
-//                       the session
+//   retire              -> frame thread, a detach: no join, no lock, no blocking
+//                       call into the session
 //   the worker          -> from start() to the join in teardown(): it owns the
-//                       demuxer, the decoder and the clock
-// Shared by the worker and the frame thread, under mx_ (PI mutex): latest_,
+//                       demuxer and the clock, and the decoder when B = 0
+//   the pacer (B > 0)   -> the same span: the decoder and what feeds it (need_key_,
+//                       au_, pace_au_, dropped_seen_, pictures_, resyncs_)
+// Shared by the worker and the pacer, under jitter_mx_ (PI mutex): jitter_ring_,
+// rx_done_, rx_status_, jitter_stop_ (set by teardown(), and by the worker's
+// end on an application stop). paced_ and headers_ are fixed before the
+// threads start. A fatal decoder error in the pacer sets worker_stop, which ends
+// the worker's av_read_frame(). jitter_mx_ and mx_ are never held together.
+// Shared by the decoding thread (the worker, or the pacer) and the frame thread, under mx_ (PI mutex): latest_,
 // latest_cap_us_, superseded_, lost_ and the state of event_fd_. event_fd_ is
 // readable while latest_ holds a picture or lost_ is set; with a worker it is
 // drained only under mx_ with neither. in_flight_ belongs to the frame thread. The geometry
@@ -54,12 +69,14 @@
 #include "core/non_copyable.hpp"
 #include "core/rga_limits.hpp"  // YuvPixelFmt, YuvColorMode
 #include "core/rtp_clock.hpp"
+#include "core/rtsp_jitter_pacer.hpp"
 #include "core/status.hpp"
 #include "media/mpp_h264_decoder.hpp"
 #include "media/rkmpp_drm_pool.hpp"
 #include "net/network_init.hpp"
 #include "platform/joining_thread.hpp"
 #include "platform/pi_mutex.hpp"
+#include "platform/rtsp_jitter_wait.hpp"
 
 class Log;
 struct AVBSFContext;
@@ -99,8 +116,8 @@ class NetRtspSource : private NonMovable<NetRtspSource>
     };
 
 public:
-    explicit NetRtspSource( const Log& log, RtspTransport transport = RtspTransport::Auto )
-      : log_( log ), transport_( transport ), mx_( &log ), dec_( log )
+    explicit NetRtspSource( const Log& log, RtspTransport transport = RtspTransport::Auto, int jitter_ms = 0 )
+      : log_( log ), transport_( transport ), jitter_ms_( jitter_ms ), mx_( &log ), dec_( log ), jitter_mx_( &log )
     {
     }
     ~NetRtspSource() { teardown(); }
@@ -117,12 +134,12 @@ public:
     // which fixes the geometry. Tears down first; not ok leaves nothing open
     // and says why (Absent = nobody there, so the prober retries).
     Status setup_device( const std::string& url );
-    // Starts the worker; after a successful setup_device(). Not ok: torn down.
+    // Starts the worker, and the pacer when jitter_ms > 0; after a successful setup_device(). Not ok: torn down.
     Status start() noexcept;
-    // Joins the worker, releases every picture, then the decoder, the session,
+    // Joins the threads, releases every picture, then the decoder, the session,
     // the aux buffer and the event fd. Safe to repeat.
     void teardown() noexcept;
-    // Releases the held picture and asks the worker to end. The rest waits for
+    // Releases the held picture and asks the threads to end. The rest waits for
     // teardown(): from the next setup_device() or the destructor.
     void retire() noexcept
     {
@@ -163,12 +180,17 @@ private:
     // Frames, decoder, bitstream filter, demuxer: everything of one attempt. No worker may run.
     void close_session() noexcept;
 
-    // Everything from here to publish(): the attaching thread in prime(), then the worker.
+    // Everything from here to publish(): the attaching thread in prime(), then the worker. Paced: pump(),
+    // on_video_packet(), feed_unit(), queue_unit() and drop_queued() stay with the worker, the rest is the pacer's.
     // One av_read_frame(). Not ok: the session is over.
     Status pump() noexcept;
     Status on_video_packet( int64_t recv_us ) noexcept;
-    // The access unit in pkt_.
+    // The access unit in pkt_: its clock time, then the decoder or the jitter buffer.
     Status feed_unit( int64_t recv_us ) noexcept;
+    // One unit into the decoder, and its pictures out; skipped while a key frame is awaited.
+    Status decode_unit( const uint8_t* data, size_t size, int64_t cap_us, bool is_key ) noexcept;
+    void queue_unit( const uint8_t* data, size_t size, int64_t cap_us, bool is_key ) noexcept;
+    void drop_queued() noexcept;  // a corrupt packet
     // put_packet(), with get_frame() between the tries on a full input queue.
     Status put_unit( const uint8_t* data, size_t size, int64_t cap_us, Status& session ) noexcept;
     // Takes the pictures up to the one of cap_us.
@@ -179,6 +201,11 @@ private:
     void publish( DecodedFrame& frame ) noexcept;
 
     void worker_loop() noexcept;
+    void pace_loop() noexcept;
+    // The rx side's end, however it ended: rx_done_, and the pacer wakes.
+    void finish_rx( const Status& st ) noexcept;
+    // Unless a stop was asked for: logs why the session ended, then mark_lost().
+    void end_session( const Status& st ) noexcept;
     void mark_lost() noexcept;
     void signal_event() const noexcept;  // under mx_
     void drain_event() const noexcept;   // under mx_
@@ -189,6 +216,7 @@ private:
 private:
     const Log& log_;
     RtspTransport transport_ = RtspTransport::Auto;
+    const int jitter_ms_ = 0;  // --rtsp-jitter-ms
     NetworkInit net_;  // before everything of libavformat: deinit runs after teardown()
     RtspInterruptGate gate_;
     mutable light_ai::platform::PiMutex mx_;
@@ -227,5 +255,15 @@ private:
     rga_limits::YuvColorMode color_mode_ = rga_limits::YuvColorMode::Bt709Limited;
     std::optional<RkmppDrmPool<1>> aux_pool_;
     size_t aux_bytes_ = 0;
-    JoiningThread worker_;  // last: joined first
+    // The paced mode (jitter_ms_ > 0).
+    light_ai::platform::PiMutex jitter_mx_;
+    light_ai::platform::PiCondVar jitter_cv_;
+    RtspJitterPacer jitter_ring_;   // under jitter_mx_ while the threads run
+    std::vector<uint8_t> pace_au_;  // the pacer's unit, swapped with a slot's buffer
+    Status rx_status_;              // under jitter_mx_
+    bool rx_done_ = false;          // under jitter_mx_
+    bool jitter_stop_ = false;      // under jitter_mx_
+    bool paced_ = false;            // the threads of the paced mode run
+    JoiningThread worker_;          // these two stay last: joined first
+    JoiningThread pace_worker_;
 };

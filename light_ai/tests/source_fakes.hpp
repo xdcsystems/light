@@ -33,6 +33,7 @@ struct FakeDevice
     bool net = false;
     bool rtsp = false;
     RtspTransport rtsp_transport = RtspTransport::Auto;  // what use_rtsp() was given
+    int rtsp_jitter_ms = 0;                              // the same
     std::vector<std::string> trials;
     std::string opened;
     // frame path
@@ -64,8 +65,9 @@ public:
 
     void use_camera() { d_.net = false; }
     void use_net() { d_.net = true; }
-    void use_rtsp( RtspTransport transport = RtspTransport::Auto )
+    void use_rtsp( RtspTransport transport = RtspTransport::Auto, int jitter_ms = 0 )
     {
+        d_.rtsp_jitter_ms = jitter_ms;
         d_.rtsp = true;
         d_.rtsp_transport = transport;
     }

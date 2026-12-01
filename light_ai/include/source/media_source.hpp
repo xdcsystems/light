@@ -34,7 +34,10 @@ public:
     // Throws on a failed frame-pool mmap (startup only; the variant is left
     // valueless and only destroyed).
     void use_net() { src_.emplace<NetMjpegSource>( log_ ); }
-    void use_rtsp( RtspTransport transport = RtspTransport::Auto ) { src_.emplace<NetRtspSource>( log_, transport ); }
+    void use_rtsp( RtspTransport transport = RtspTransport::Auto, int jitter_ms = 0 )
+    {
+        src_.emplace<NetRtspSource>( log_, transport, jitter_ms );
+    }
     void set_cancel( const std::atomic<bool>* stop, const std::atomic<bool>* prober_quit ) noexcept
     {
         if ( auto* net = std::get_if<NetMjpegSource>( &src_ ) )

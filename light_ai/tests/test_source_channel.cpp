@@ -94,8 +94,13 @@ namespace
             SourceEndpoint ep { SourceKind::NetRtsp, "rtsp://cam:8080/h264.sdp" };
             ep.rtsp_transport = transport;
             r.ch.configure( 1, ep, 640, 640 );
-            CHECK( t, r.dev.rtsp && r.dev.rtsp_transport == transport );
+            CHECK( t, r.dev.rtsp && r.dev.rtsp_transport == transport && r.dev.rtsp_jitter_ms == 0 );
         }
+        Rig paced( SourceKind::NetRtsp );
+        SourceEndpoint ep { SourceKind::NetRtsp, "rtsp://cam:8080/h264.sdp" };
+        ep.rtsp_jitter_ms = 150;
+        paced.ch.configure( 1, ep, 640, 640 );
+        CHECK( t, paced.dev.rtsp && paced.dev.rtsp_jitter_ms == 150 );
     }
 
     void aux_stride_sizing( TestRun& t )

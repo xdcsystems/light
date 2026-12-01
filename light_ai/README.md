@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: RK3588](https://img.shields.io/badge/Platform-RK3588%20(aarch64)-green.svg)](docs/development.md#prerequisites)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](CMakeLists.txt)
-[![Tests: 74 suites / 11108 checks](https://img.shields.io/badge/Unit%20Tests-74%20suites%20%2F%2011108%20checks-brightgreen.svg)](docs/development.md#tests)
+[![Tests: 76 suites / 11296 checks](https://img.shields.io/badge/Unit%20Tests-76%20suites%20%2F%2011296%20checks-brightgreen.svg)](docs/development.md#tests)
 
 Zero-copy hardware-accelerated object detection, Kalman tracking, optional OSNet cross-camera Re-ID, and multi-camera H.264 streaming pipeline for Rockchip RK3588 (`V4L2` / HTTP MJPEG → `MPP` decode → `RGA3` letterbox & rotation → `RKNN` NPU + async Re-ID → `Mali G610` EGL/GLES box, EN/RU callout & trail overlay → `MPP` H.264 / MPEG-TS). Built in C++17 with no GStreamer, no OpenCV, no CPU pixel copies, and no virtual dispatch on the frame path.
 
@@ -39,7 +39,7 @@ Sample output frames captured directly from the encoded H.264 preview stream on 
 Run from `light_ai/`:
 
 ```bash
-# 1. Release build + host unit tests (74 suites / 11,108 checks) + TSan (11 suites / 6,276 checks) + 2-pass clang-tidy
+# 1. Release build + host unit tests (76 suites / 11,296 checks) + TSan (12 suites / 6,309 checks) + 2-pass clang-tidy
 ./scripts/build.sh
 
 # 2. Host unit + TSan tests standalone (no Rockchip/FFmpeg/EGL SDKs needed)
@@ -127,6 +127,7 @@ All **30 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--config` | `<path>` — Load flat `key = value` INI config before CLI flags *(default: none)*. |
 | `--device` | `<path>` — V4L2 camera device, repeatable up to 4 total sources into `Config::sources` *(default: `/dev/video20`)*. |
 | `--net-src` | `<url>` — network pull source: HTTP MJPEG (`http://host:port/path`) or RTSP H.264 (`rtsp://host[:port]/path`), repeatable up to 4 total sources *(default: none; see the RTSP and DNS notes below)*. |
+| `--rtsp-jitter-ms` | `0..500` — pre-decode jitter buffer of all `rtsp://` sources, in ms (INI `rtsp_jitter_ms`); adds up to that much latency; `120`-`150` for a bursty Wi-Fi link *(default: `0`, off)*. |
 | `--rtsp-transport` | `auto\|tcp\|udp` — RTP transport of all `rtsp://` sources (INI `rtsp_transport`): `auto` tries UDP, then TCP; `tcp` / `udp` use that transport only *(default: `auto`)*. |
 | `--src-rot` | `0\|90\|180\|270` — Override automatic source orientation detection via RGA *(default: `auto`)*. |
 | `--model` | `<path>` — RKNN detector model path *(default: `./misc/yolov5s_relu_int8_mmse_v5.rknn`)*. |
@@ -155,7 +156,7 @@ All **30 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
 | `--box-log-ts` | Also write the `<box-log>.ts` sidecar (`frame,ts_us,src_w,src_h` per frame) for `tools/person_jitter.cpp --ts`; requires `--box-log` *(default: `false`)*. |
 
-- **`--net-src rtsp://`:** H.264 only, decoded by RKVDEC; with the default `--rtsp-transport auto`, RTP over UDP first, TCP when the UDP session or its first picture fails; `tcp` and `udp` force one transport, with no fallback. FFmpeg's H.264 parser holds each access unit until the next one starts (one frame interval inside `av_read_frame()`, not visible in the pipeline's own latency figures). Credentials in the URL are masked in the program's own log lines; FFmpeg's log lines are not filtered.
+- **`--net-src rtsp://`:** H.264 only, decoded by RKVDEC; with the default `--rtsp-transport auto`, RTP over UDP first, TCP when the UDP session or its first picture fails; `tcp` and `udp` force one transport, with no fallback. FFmpeg's H.264 parser holds each access unit until the next one starts (one frame interval inside `av_read_frame()`, not visible in the pipeline's own latency figures). Credentials in the URL are masked in the program's own log lines; FFmpeg's log lines are not filtered. With `--rtsp-jitter-ms B` (`B > 0`) each compressed access unit is held until its RTP capture time + `B` on a second A55 thread before it is decoded (a fixed ring of `24` units, at most `512 KiB` each, no decoded picture queued). Late units are decoded without a sleep, so the delay returns to `B` after a longer gap; a lagging queue skips only to a key frame, and a full queue without one resets the decoder. A unit over `512 KiB` is refused and also resets the decoder. The ring bounds the frame rate: up to `45 fps` at `500 ms`, `60 fps` up to `350 ms`; above that it fills in steady state, units are skipped or the decoder is reset on every key interval, and the first such reset is logged. The `rtsp: session closed` line adds the `jitter_*` counters.
 - **`--net-src` DNS resolution (`http://`; for `rtsp://` FFmpeg resolves a host name with a blocking lookup that a stop does not cut short, so prefer a numeric address):** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).
 - **`--reid-model` RGA crop limit:** Re-ID crops the detector input in one RGA pass when that input is within `8×` the Re-ID input on each side; over `8×` and up to `64×` (e.g. `1280` into OSNet `128×256`) crops over `8×` take two passes through an RGB888 aux dma-buf (`system-dma32`; with only the `system` heap, two-pass crops with a side under `68 px` fail and count as drops). Over `64×`, or if the aux buffer cannot be allocated, an error is logged and Re-ID stays off while recognition continues.
 
@@ -166,7 +167,7 @@ All **30 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | Document | Scope |
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | 113-header / 65-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
-| [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 74 test suites, and `scripts/` + `tools/` index. |
+| [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 76 test suites, and `scripts/` + `tools/` index. |
 | [`modules/ts_fanout/README.md`](modules/ts_fanout/README.md) | Standalone A55 MPEG-TS multi-viewer TCP fan-out relay (`:1234 → :1236`). |
 | [`docs/viewer.md`](docs/viewer.md) | Legacy Windows laptop `mpv` viewer guide and latency notes. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Coding rules (`gate` vs `review`), error/exception policy, comment style, and PR verification gate. |
