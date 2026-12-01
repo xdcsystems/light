@@ -15,6 +15,23 @@
 #include "platform/joining_thread.hpp"
 #include "platform/pi_mutex.hpp"
 
+namespace reid_cfg
+{
+    // RK3588 NPU core mask for Re-ID: never RKNN_NPU_CORE_AUTO (0), which races
+    // in rknpu_job_next when combined with concurrent per-core contexts
+    // (https://github.com/rockchip-linux/kernel/issues/329).
+    //   pool > 1:          CORE_2 (4), serialized with engines_[2] via PiMutex;
+    //   pool <= 1, core 4: CORE_0 (1), disjoint from YOLO on CORE_2;
+    //   pool <= 1, core 0/7: CORE_2 (4), serialized with engines_[0] via PiMutex;
+    //   pool <= 1, core 1/2/3: CORE_2 (4), disjoint from YOLO on 0/1/0+1.
+    constexpr unsigned choose_reid_core_mask( int pool_size, int infer_core ) noexcept
+    {
+        if ( pool_size <= 1 && infer_core == 4 )
+            return 1U;
+        return 4U;
+    }
+}  // namespace reid_cfg
+
 enum class ReidSlotState : uint8_t
 {
     Free,

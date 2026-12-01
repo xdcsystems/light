@@ -13,6 +13,7 @@
 #include "core/non_copyable.hpp"
 #include "npu/reid_queue.hpp"
 #include "npu/rknn_engine.hpp"
+#include "platform/pi_mutex.hpp"
 
 class ReidWorker : private NonMovable<ReidWorker>
 {
@@ -20,17 +21,20 @@ class ReidWorker : private NonMovable<ReidWorker>
     {
         RknnEngine* engine = nullptr;
         std::atomic<uint64_t>* max_ns = nullptr;
+        light_ai::platform::PiMutex* npu_core_mx = nullptr;  // nullptr: Re-ID has its NPU core to itself
         bool operator()( const ReidJob& job, ReidResult& res ) const noexcept;
     };
 
-    struct BigCorePin
+    struct LittleCorePin
     {
         const Log* log = nullptr;
         void operator()() const noexcept;
     };
 
 public:
-    ReidWorker( const char* model_path, int pool_size, int infer_core, const Log& log );
+    // npu_core_mx: InferencePool::shared_reid_mutex(), held around run() alone; it must outlive the worker.
+    ReidWorker( const char* model_path, int pool_size, int infer_core, const Log& log,
+                light_ai::platform::PiMutex* npu_core_mx = nullptr );
     ~ReidWorker() = default;
 
     int input_width() const noexcept { return engine_.input_width(); }
@@ -48,5 +52,5 @@ public:
 private:
     RknnEngine engine_;
     std::atomic<uint64_t> max_ns_ { 0 };
-    BasicReidQueue<EngineRunner, BigCorePin> queue_;
+    BasicReidQueue<EngineRunner, LittleCorePin> queue_;
 };
