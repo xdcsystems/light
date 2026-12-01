@@ -4226,3 +4226,20 @@ lock-in and `18.4 %` `unbound_ambiguous`). Single-threaded `core/` logic; the me
   height-prior filters are still what refuses them.
 - Checks: `76` unit suites / `11,448` checks and `12` TSan suites / `6,322` checks.
 - The clip figures above are the motivation, not a result: the new gallery has not been replayed on those clips.
+
+## `BoxFilter` size profile for `kTrackBoxParams` and a current-similarity guard on clone merge, Tier 1 (branch `fix/box-filter-size-split`, 2026-12-01)
+
+- Size profile: in an offline analysis of the 2-camera clips, the breathing of `w, h` made `67`-`81 %` of the jitter
+  of a standing person. `BoxFilterParams` got optional `size_*` fields for `w, h`; an unset one falls back to the
+  position field, so `kRawBoxParams` (`BoxSmoother`) filters as before. `kTrackBoxParams`: `0.6 Hz`, `beta 0.01`,
+  speed cutoff `1.0 Hz`, dead zone `max(2.5 px, 2 %)`; the `cx, cy` values are unchanged. The same analysis gave
+  `17`-`42 %` less still jitter on all `5` clips with no added centre lag. Neither clip figure was re-measured on
+  this branch.
+- Clone merge guard: `try_merge_clone()` ran before `try_switch_bound()` without looking at the current similarity,
+  so a tracker ID switch could end in `bound_merge`, which copied person B's prototypes into person A's id and removed
+  B's. It now needs `cur_sim >= thr - 0.05` (`kCurWeakDelta`, shared with the switch path); a weaker binding goes to
+  `bound_switch`.
+- Tests: two `bound_merge` fixtures used an orthogonal current feature and now keep a live current similarity; new
+  cases cover the size profile and the switch of a weak binding.
+- Checks: `76` unit suites / `11,462` checks and `12` TSan suites / `6,322` checks.
+- Not run: live camera runs; the 2-camera clips have not been replayed with either change.
