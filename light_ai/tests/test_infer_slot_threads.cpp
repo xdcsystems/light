@@ -126,9 +126,10 @@ namespace
 
     struct FakeDecode
     {
-        void operator()( const FakeEngine&, const InferJob& job, DetList& out ) const
+        bool operator()( const FakeEngine&, const InferJob& job, DetList& out ) const
         {
             out.push( Detection { static_cast<float>( job.frame ), static_cast<float>( job.src_idx ), 1.0f, 1.0f, 0, 0.9f } );
+            return true;
         }
     };
 

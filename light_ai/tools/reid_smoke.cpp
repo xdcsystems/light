@@ -250,7 +250,9 @@ namespace
         const Status run = eng.run();
         if ( !run.ok() )
             return std::string( "run: " ) + run.what();
-        eng.sync_output( 0 );
+        const Status sync_st = eng.sync_output( 0 );
+        if ( !sync_st.ok() )
+            return std::string( "sync_output: " ) + sync_st.what();
         return read_embedding( eng, emb, pre_norm );
     }
 

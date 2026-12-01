@@ -457,6 +457,7 @@ private:
         const std::size_t wi = static_cast<std::size_t>( w );
         Engine& eng = engines_[wi];
         Decode& dec = decoders_[wi];
+        uint64_t err_cnt = 0;
         int k = -1;
         while ( next_work_slot( k ) )
         {
@@ -465,8 +466,11 @@ private:
             if ( !slot.begin_work( job ) )
                 continue;
             InferOutput out {};
-            if ( eng.bind_input_slot( k ).ok() )
-                run_job( w, eng, dec, job, out );
+            const Status bind_st = eng.bind_input_slot( k );
+            if ( !bind_st.ok() )
+                log_worker_err( w, k, "bind_input_slot", bind_st, err_cnt );
+            else
+                run_job( w, k, eng, dec, job, out, err_cnt );
             slot.finish_work( out );
             if ( done_fd_ >= 0 )  // after finish_work(): a woken pipeline thread sees the slot Done
             {
@@ -476,17 +480,26 @@ private:
         }
     }
 
+    void log_worker_err( int w, int slot, const char* op, const Status& st, uint64_t& err_cnt ) const noexcept
+    {
+        ++err_cnt;
+        if ( err_cnt == 1 || ( err_cnt & 63U ) == 0U )
+            log_.warn() << "npu[" << w << "]: " << op << "(slot " << slot << ") failed: " << st
+                        << " (count=" << err_cnt << ")\n";
+    }
+
     // eng.run(), under core2_run_mx_ when its core may also run Re-ID. The lock covers run() alone.
-    bool run_engine( const Engine& eng, bool share_core ) const
+    Status run_engine( const Engine& eng, bool share_core ) const
     {
         if ( !share_core )
-            return eng.run().ok();
+            return eng.run();
         const std::lock_guard<light_ai::platform::PiMutex> lk( core2_run_mx_ );
-        return eng.run().ok();
+        return eng.run();
     }
 
     // One job on worker w's thread: inference, then the postprocess. infer_ms includes the wait for core 2.
-    void run_job( int w, const Engine& eng, Decode& dec, const InferJob& job, InferOutput& out ) const
+    void run_job( int w, int slot, const Engine& eng, Decode& dec, const InferJob& job, InferOutput& out,
+                  uint64_t& err_cnt ) const
     {
         out.dets.clear();
         out.npu_ok = false;
@@ -497,14 +510,18 @@ private:
         const bool share_core = ( n_workers_ >= kMaxWorkers && w == kMaxWorkers - 1 ) ||
                 ( n_workers_ == 1 && ( infer_core_ == 0 || infer_core_ == 7 ) );
         const auto t0 = Timings::clk::now();
-        const bool ran = run_engine( eng, share_core );
+        const Status run_st = run_engine( eng, share_core );
         out.infer_ms = ms( t0, Timings::clk::now() );
-        if ( !ran )
+        if ( !run_st.ok() )
+        {
+            log_worker_err( w, slot, "rknn_run", run_st, err_cnt );
             return;
+        }
         const auto t1 = Timings::clk::now();
-        dec( eng, job, out.dets );
+        const bool dec_ok = dec( eng, job, out.dets );
         out.post_ms = ms( t1, Timings::clk::now() );
-        out.npu_ok = true;
+        if ( dec_ok )
+            out.npu_ok = true;
     }
 
 private:

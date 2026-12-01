@@ -37,12 +37,26 @@ struct RkmppDrmPool : private NonMovable<RkmppDrmPool<N>>
     // released and the pool is left empty, so the owner's throw is
     // safe and a later retry starts clean.
     // Non-throwing: returns a Status; the owner throws via throw_on (startup only).
-    Status alloc( size_t bytes, const char* tag, const char* caller )
+    // Rule 9: dma32 requests MPP_BUFFER_FLAGS_DMA32 (ROCKCHIP_BO_DMA32 << 16) so
+    // buffers stay < 4 GiB for Rockchip RGA2 MMU (airockchip/librga).
+    // https://github.com/HermanChen/mpp/blob/develop/inc/mpp_buffer.h
+    Status alloc( size_t bytes, const char* tag, const char* caller, bool dma32 = false )
     {
         if ( group )
             return make_status( Errc::Failed, "drm pool: already allocated" );
-        const MPP_RET rg = mpp_buffer_group_get(
-                &group, MPP_BUFFER_TYPE_DRM, MPP_BUFFER_INTERNAL, tag, caller );
+        MppBufferType type = MPP_BUFFER_TYPE_DRM;
+        bool got_dma32 = false;
+#ifdef MPP_BUFFER_FLAGS_DMA32
+        if ( dma32 )
+        {
+            type = static_cast<MppBufferType>(
+                    static_cast<unsigned>( MPP_BUFFER_TYPE_DRM ) | static_cast<unsigned>( MPP_BUFFER_FLAGS_DMA32 ) );
+            got_dma32 = true;
+        }
+#else
+        static_cast<void>( dma32 );
+#endif
+        const MPP_RET rg = mpp_buffer_group_get( &group, type, MPP_BUFFER_INTERNAL, tag, caller );
         if ( rg != MPP_OK )
         {
             group = nullptr;
@@ -61,8 +75,11 @@ struct RkmppDrmPool : private NonMovable<RkmppDrmPool<N>>
             if ( void* p = mpp_buffer_get_ptr( b ) )
                 dma::fill_and_flush( mpp_buffer_get_fd( b ), p, 128, bytes );
         }
+        dma32_ = got_dma32;
         return Status{};
     }
+
+    bool is_dma32() const noexcept { return dma32_; }
 
 public:
     MppBufferGroup group = nullptr;
@@ -84,6 +101,10 @@ private:
             mpp_buffer_group_put( group );
             group = nullptr;
         }
+        dma32_ = false;
     }
+
+private:
+    bool dma32_ = false;
 };
 

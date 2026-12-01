@@ -218,9 +218,15 @@ namespace
         {
             attr.type = RKNN_TENSOR_FLOAT16;
             attr.size = need;
+            attr.size_with_stride = need;
         }
         if ( keep_native_outputs && attr.size < need )
+        {
             attr.size = need;
+            attr.size_with_stride = need;
+        }
+        if ( attr.size_with_stride < attr.size )
+            attr.size_with_stride = attr.size;
         return {};
     }
 }  // namespace
@@ -452,10 +458,14 @@ TensorRef RknnEngine::input_tensor( int slot ) const noexcept
     return { in_mems_[slot]->fd, in_mems_[slot]->virt_addr, in_mems_[slot]->size, in_stride_bytes_, dma32 };
 }
 
-void RknnEngine::sync_output( size_t i ) const noexcept
+Status RknnEngine::sync_output( size_t i ) const noexcept
 {
-    if ( ctx_ && i < out_mems_.size() && out_mems_[i] )
-        rknn_mem_sync( ctx_, out_mems_[i], RKNN_MEMORY_SYNC_FROM_DEVICE );
+    if ( ctx_ == 0 || i >= out_mems_.size() || out_mems_[i] == nullptr )
+        return make_status( Errc::Invalid, "invalid output slot" );
+    const int rc = rknn_mem_sync( ctx_, out_mems_[i], RKNN_MEMORY_SYNC_FROM_DEVICE );
+    if ( rc != RKNN_SUCC )
+        return sdk_status( Errc::Failed, "rknn_mem_sync failed", rc );
+    return {};
 }
 
 void RknnEngine::sync_input_from_device( int slot ) const noexcept
