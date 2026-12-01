@@ -784,3 +784,19 @@ Completed on `fix/audit-p0` (up to `3ccd8ae`, PR #71; merged into `master` in PR
 - [x] **Host unit-test gaps (`PR #171`):** SDK-free tests for `kSpawnDedupeGate`, a spawn past a `TRACK_DEAD` ghost, 24 callout permutations, the `EncodePacer` sample window, step clamp and `40 ms` heavy head-age floor (`kHeavyVfrStepUs`), and `throw_on()`.
 - [x] **Real timestamps for `person_jitter` (`PR #172`):** opt-in `--box-log-ts` sidecar (`<box-log>.ts`); `--ts` / `--size` in `tools/person_jitter.cpp`.
 - [x] **Research notes and live tails (`PR #173`):** research notes, live board probes (`light-usb-replug`, live `--box-log-ts`, DVFS) and the night v3 / v4 / mmse recount; `valgrind` was not run. Records: [state.md](state.md).
+
+## RTSP H.264 Ingest, Stream Colour and Pacing Cycle (`PR #174`–`#184`)
+
+Records, A/B tables and `Not run` lists: [state.md](state.md). The `--rtsp-transport` and `--rtsp-jitter-ms` defaults named below are those of the entry's own PR; `#184` sets the current ones.
+
+- [x] **Documentation sync (`0189d1b`, `PR #174`):** roadmap and audit status brought up to `PR #173`; the `--net-gop` auto and `--box-log-ts` defaults in the README; function-size limits in the code-reuse rule.
+- [x] **End-to-end stream and viewer audit (`PR #175`, docs only):** pauses over `60 ms` on four links, an A/B on a legacy viewer, dark-area analysis, a live probe of the phone's RTSP stream, a partial latency budget and the Go/No-Go for the RTSP + MPP H.264 stage.
+- [x] **Stream colour (`PR #176`):** MJPEG frames are converted to the NPU tensor as full-range BT.601; the H.264 stream is written and tagged as limited-range BT.709. Layer A re-based (`dcdd7d98869860f8` -> `6bbc3d74bccfadb2`) by a review decision that waived the `lag_p90` and single `cls 72` criteria. Live FPS is not shown to be preserved (total FPS mean `48.45` -> `47.11`, `4` + `4` runs).
+- [x] **Hardware H.264 decoder (`PR #177`):** `MppH264Decoder` and the pre-decoded `dma-buf` source contract, groundwork with no user in that PR; the MJPEG path stayed byte-identical in Layer A (`--pool 1` and `3`).
+- [x] **RTSP H.264 network source (`PR #178`):** `--net-src rtsp://`, with `libavformat` as the RTSP / RTP demuxer only, decoding on an A55 worker, and `core/rtp_clock.hpp` mapping RTP time to the steady clock. Known limit: FFmpeg's H.264 parser holds a unit until the next one begins (about one frame interval).
+- [x] **Multi-view flush tick and telemetry (`PR #179`):** a deferred multi-view canvas is flushed on the pacer grid while a viewer is live; `[perf] enc` reports `aoi` and `skew`.
+- [x] **`--rtsp-transport auto|tcp|udp` (`PR #180`):** forces one RTP transport with no fallback (default then: `auto`); live `udp` / `tcp` ABAB.
+- [x] **VFR cadence under Wi-Fi jitter (`PR #181`):** `EncodePacer` takes the lower quartile of the last `21` accepted intervals instead of the median of `7`; `[perf] enc step=`. Live ABAB at `--net-fps 0`: `admit` `24.8 / 24.7` -> `29.4 / 29.6 fps`; encodes under `30 ms` apart became more frequent.
+- [x] **RTSP jitter buffer (`PR #182`):** `--rtsp-jitter-ms` (default then: `0`), a `24`-slot pre-decode playout ring of compressed access units with a second A55 thread for the decoder.
+- [x] **Jitter pacer and `RtpClock` tuning (`PR #183`):** `RtpClock` rises by `1/128` of the difference, `100 us` per unit at most; conditional pacer wakeup outside the lock; `512 KiB` pacer stack and `64 KiB` buffer reserves; jitter fields in the session summary. Bypassing FFmpeg's H.264 parser was rejected. The `100 us` cap was not run live.
+- [x] **Wi-Fi defaults for `rtsp://` (`PR #184`):** `--rtsp-transport` defaults to `tcp`; with an `rtsp://` source and no explicit `--rtsp-jitter-ms` / `rtsp_jitter_ms` the buffer is `150 ms`, with a `config:` warning. At that point: `76` unit suites / `11,333` checks, `12` TSan suites / `6,321` checks, `rules_lint.sh` `263` files; no live run.

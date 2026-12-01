@@ -3,6 +3,7 @@
   "effortLevel": "high",
   "permissions": {
     "allow": [
+      "Bash(./scripts/build.sh)",
       "Bash(./scripts/build.sh *)",
       "Bash(BUILD_ON_A76=1 ./scripts/build.sh)",
       "Bash(BUILD_ON_A76=1 ./scripts/build.sh *)",
