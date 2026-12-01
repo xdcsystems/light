@@ -73,6 +73,7 @@ BUILD_ON_A76=0 ./scripts/build.sh  # unpinned, no preflight
 `scripts/build.sh` runs three gates in sequence and fails on the first error:
 1. **Release CMake build** (`build/light_ai`, C++17, `-Wall -Wextra`; the `-O` level comes from `CMAKE_BUILD_TYPE`, `BUILD_TYPE=...` for `build.sh`: `Release`, the default, gives `-O3 -DNDEBUG`, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `Debug` `-g`).
    The same build produces the offline probe `build/person_jitter` ([`tools/person_jitter.cpp`](../tools/person_jitter.cpp), `-Werror`): it and `light_ai` link one `OBJECT` library of the SDK-free tracker (`light_ai_tracker`), so each of those TUs has one `compile_commands.json` entry. The gate builds the probe; it neither runs nor tidies it.
+   It also builds the on-board Re-ID smoke `build/reid_smoke` ([`tools/reid_smoke.cpp`](../tools/reid_smoke.cpp), `-Werror`): it and `light_ai` link one `OBJECT` library (`light_ai_npu_io`: `rknn_engine`, `rga_resizer`, `status`, `geometry`), so each of those TUs has one `compile_commands.json` entry. The gate builds it but does not run it.
    It also builds the `ts_fanout` relay into `build/ts_fanout/` and, when `/usr/local/bin/light-ai-fanout` exists, compares the SHA-256 of the two: a difference (with the install command), an unreadable file or a failed `sha256sum` prints a warning and never fails the build; without an installed copy nothing is printed.
 2. **Host unit tests + ThreadSanitizer** (`scripts/test.sh`; `light_ai_tests` builds at `-O2`, the TSan binary at `-O1 -g`; skip tests with `SKIP_TESTS=1`, skip only TSan with `SKIP_TSAN=1`).
 3. **Two-pass `clang-tidy` gate** (`scripts/tidy_run.sh`; skip with `SKIP_TIDY=1`).
@@ -108,7 +109,7 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
 
 [`tests/CMakeLists.txt`](../tests/CMakeLists.txt) is an independent host CMake project requiring only a C++17 compiler and `pthread` (zero Rockchip/FFmpeg/EGL dependencies — runs identically on the board and on x86_64/arm64 hosts).
 
-- **Unit binary (`build/tests/light_ai_tests`):** **76 suites, 11,481 checks**.
+- **Unit binary (`build/tests/light_ai_tests`):** **76 suites, 11,488 checks**.
 - **ThreadSanitizer binary (`build/tests/light_ai_tests_tsan`, `-fsanitize=thread`):** **12 threaded suites, 6,329 checks** (`source_threads`, `source_prober_threads`, `preview_ring_threads`, `packet_queue_threads`, `session_gate_threads`, `reid_worker_tsan`, `pi_mutex`, `async_log_sink_threads`, `infer_slot_threads`, `stream_output_threads`, `tcp_pull_threads`, `rtsp_jitter_threads`).
 - **Custom runner options ([`tests/suite_runner.hpp`](../tests/suite_runner.hpp)):**
   ```bash
@@ -145,6 +146,7 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
   - [`scripts/collect_state.sh`](../scripts/collect_state.sh), [`scripts/collect_project.sh`](../scripts/collect_project.sh) — collects board state / source snapshots under `build/`.
   - [`scripts/probe_yolo.py`](../scripts/probe_yolo.py), [`scripts/test_inference.py`](../scripts/test_inference.py), [`scripts/diag_zero_out.py`](../scripts/diag_zero_out.py), [`scripts/compare_night.py`](../scripts/compare_night.py), [`scripts/split_mjpeg.py`](../scripts/split_mjpeg.py) — RKNNLite Python diagnostics and offline MJPEG comparison helpers (run with `venv/bin/python`).
 - **Replay, verification & benchmarks (`tools/`):**
+  - [`tools/reid_smoke.cpp`](../tools/reid_smoke.cpp) — 5-second hardware Re-ID smoke (`build/reid_smoke [--model <path>] [--core <mask>]`, default `misc/osnet_x1_0_msmt17_bnneck_fused.rknn`, core `4`): RGA `crop_resize` of two synthetic frames into one input slot (`A1 -> B1 -> A2 -> B2`), DMA sync, NPU run; exit `0` PASS (`sim(A1,A2)`, `sim(B1,B2)` `> 0.99`, `sim(A,B)` `< 0.70`, every element finite), `1` FAIL, `2` bad command line, `3` startup failure. Run it on the board after any change in `src/npu/`, `src/media/rga*`, `reid*`, never while `light_ai` runs (both submit to NPU core 2).
   - [`tools/person_jitter.cpp`](../tools/person_jitter.cpp) — person display-jitter and lag probe over a `--box-log` CSV (`build/person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]`), built by CMake.
   - [`tools/ref_replay.sh`](../tools/ref_replay.sh) + [`tools/mjpeg_replay.py`](../tools/mjpeg_replay.py) — Layer A drop-free MJPEG regression replay (`reference/ref_evening.csv`).
   - [`tools/oracle_check.py`](../tools/oracle_check.py) — C++ `--box-log` vs. Python RKNNLite parity verifier over `--cal` PPM dumps.

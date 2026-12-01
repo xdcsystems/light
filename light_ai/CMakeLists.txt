@@ -103,15 +103,23 @@ add_library(light_ai_tracker OBJECT
 )
 target_include_directories(light_ai_tracker PRIVATE include)
 
+# RGA crop/resize + RKNN engine (+ the status/geometry TUs they need), built once for light_ai and reid_smoke.
+add_library(light_ai_npu_io OBJECT
+    src/npu/rknn_engine.cpp
+    src/media/rga_resizer.cpp
+    src/core/status.cpp
+    src/core/geometry.cpp
+)
+target_include_directories(light_ai_npu_io PRIVATE include ${RGA_INCLUDE_DIRS} ${RKNN_API_INCLUDE_DIR})
+
 add_executable(light_ai
     $<TARGET_OBJECTS:light_ai_tracker>
+    $<TARGET_OBJECTS:light_ai_npu_io>
     src/main.cpp
     src/source/camera_v4l2.cpp
     src/media/mpp_decoder.cpp
     src/media/mpp_h264_decoder.cpp
-    src/media/rga_resizer.cpp
     src/npu/reid_worker.cpp
-    src/npu/rknn_engine.cpp
     src/npu/yolo_postprocess.cpp
     src/app/pipeline.cpp
     src/app/preprocessor.cpp
@@ -136,7 +144,6 @@ add_executable(light_ai
     src/config/cli.cpp
     src/config/option_registry.cpp
     src/config/config_file.cpp
-    src/core/geometry.cpp
     src/core/encoder_config.cpp
     src/core/param_set_cache.cpp
     src/core/pts_clock.cpp
@@ -147,7 +154,6 @@ add_executable(light_ai
     src/core/overlay_raster.cpp
     src/core/idle_plate.cpp
     src/core/perf_reporter.cpp
-    src/core/status.cpp
     src/core/rtsp_jitter_pacer.cpp
     src/core/http_url.cpp
     src/core/http_head.cpp
@@ -177,6 +183,15 @@ add_executable(person_jitter
     $<TARGET_OBJECTS:light_ai_tracker>
 )
 target_include_directories(person_jitter PRIVATE include)
+
+# On-board hardware Re-ID smoke (RGA crop_resize -> DMA sync -> RknnEngine on one slot).
+add_executable(reid_smoke
+    tools/reid_smoke.cpp
+    $<TARGET_OBJECTS:light_ai_npu_io>
+)
+target_include_directories(reid_smoke PRIVATE include ${RGA_INCLUDE_DIRS} ${RKNN_API_INCLUDE_DIR})
+target_link_libraries(reid_smoke PRIVATE ${RGA_LIBRARIES} ${RKNN_RT_LIBRARY} pthread dl)
+target_link_directories(reid_smoke PRIVATE ${RGA_LIBRARY_DIRS})
 
 target_include_directories(light_ai PRIVATE
     include
@@ -239,4 +254,6 @@ target_compile_options(light_ai PRIVATE
     -Wall -Wextra
 )
 target_compile_options(light_ai_tracker PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra)
+target_compile_options(light_ai_npu_io PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra)
 target_compile_options(person_jitter PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra -Werror)
+target_compile_options(reid_smoke PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra -Werror)
