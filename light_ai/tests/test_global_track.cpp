@@ -1,5 +1,6 @@
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 #include "check.hpp"
 #include "core/global_track.hpp"
@@ -104,11 +105,11 @@ namespace
         GlobalTrackTable tab( 0.62f );
         const TrajList empty {};
         // One identity at a time: bind, then leave (inactive, kept for the 45 s TTL).
-        const auto show = [&]( int lid, int axis, int64_t ts ) {
+        const auto show = [&]( int lid, int axis, int64_t ts, ReidDecision* out = nullptr ) {
             TrajList cam {};
             cam.push( person( lid ) );
             tab.sync_cam( 0, cam, ts );
-            tab.apply_result( one_hot( lid, ts, axis ) );
+            tab.apply_result( one_hot( lid, ts, axis ), out );
             tab.sync_cam( 0, cam, ts + 1000 );
             const int gid = cam.d[0].global_id;
             TrajList gone = empty;
@@ -122,7 +123,12 @@ namespace
         CHECK( t, ids_ok );
         CHECK( t, tab.active_global_count() == reid_cfg::kMaxGlobalTracks );
 
-        CHECK( t, show( 100, 80, ts ) == reid_cfg::kMaxGlobalTracks + 1 );  // the 65th evicts the oldest (id 1)
+        ReidDecision evict {};
+        CHECK( t, show( 100, 80, ts, &evict ) == reid_cfg::kMaxGlobalTracks + 1 );  // the 65th evicts the oldest (id 1)
+        // All sims are 0, so the search ranks slot 0 best and the eviction reuses it: best_gid keeps the old id.
+        CHECK( t, evict.decision == ReidDecisionKind::UnboundNew && evict.global_id == reid_cfg::kMaxGlobalTracks + 1 );
+        CHECK( t, evict.best_gid == 1 );
+        CHECK_NEAR( t, evict.best_sim, 0.0f, 1e-6f );
         CHECK( t, tab.active_global_count() == reid_cfg::kMaxGlobalTracks );
         ts += 100000;
         CHECK( t, show( 101, 5, ts ) == 6 );                                  // axis 5 is still in the gallery
@@ -275,6 +281,146 @@ namespace
         CHECK( t, !tab.apply_result( r ) );
         CHECK( t, tab.apply_result( make_res( 1, 2, 2, 140000, 1.0f, 0.0f ) ) );
     }
+    // UnboundFull needs every slot active plus one more unbound local track; each active slot
+    // holds a live local track of its own, so it cannot happen while this holds (name check only).
+    static_assert( static_cast<int>( reid_cfg::kMaxSources ) * static_cast<int>( reid_cfg::kMaxLocalTracks ) <=
+                       static_cast<int>( reid_cfg::kMaxGlobalTracks ),
+                   "UnboundFull is reachable now: add a behaviour test for it" );
+
+    void check_decision_names( TestRun& t )
+    {
+        const auto is = []( ReidDecisionKind kind, std::string_view name ) { return reid_decision_name( kind ) == name; };
+        CHECK( t, is( ReidDecisionKind::Invalid, "invalid" ) );
+        CHECK( t, is( ReidDecisionKind::DeadLocal, "dead_local" ) );
+        CHECK( t, is( ReidDecisionKind::BoundKeep, "bound_keep" ) );
+        CHECK( t, is( ReidDecisionKind::BoundPending, "bound_pending" ) );
+        CHECK( t, is( ReidDecisionKind::BoundSwitch, "bound_switch" ) );
+        CHECK( t, is( ReidDecisionKind::UnboundMatch, "unbound_match" ) );
+        CHECK( t, is( ReidDecisionKind::UnboundAmbiguous, "unbound_ambiguous" ) );
+        CHECK( t, is( ReidDecisionKind::UnboundNew, "unbound_new" ) );
+        CHECK( t, is( ReidDecisionKind::UnboundFull, "unbound_full" ) );
+    }
+
+    ReidResult with_meta( ReidResult r, int frame, int crop_w, int crop_h ) noexcept
+    {
+        r.frame = frame;
+        r.crop_w = crop_w;
+        r.crop_h = crop_h;
+        return r;
+    }
+
+    // A record that every field of apply_result() has to overwrite.
+    ReidDecision stale_decision() noexcept
+    {
+        return { 999, 999, 9, 999, 999u, 999, 999, 9.0f, 9.0f, 9.0f, ReidDecisionKind::UnboundFull, 999, 999 };
+    }
+
+    bool no_search( const ReidDecision& d ) noexcept
+    {
+        return d.global_id == 0 && d.best_gid == 0 && d.best_sim == -2.0f && d.second_sim == -2.0f && d.cur_sim == -2.0f;
+    }
+
+    // The --reid-log record: UnboundNew, DeadLocal and Invalid.
+    void check_decision_new_and_rejects( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.62f );
+        TrajList cam0 {};
+        cam0.push( TrackState { 1, TRACK_CONF, 200.0f, 300.0f, 0.0f, 0.0f, 80.0f, 180.0f, 3, 0, 11, 180.0f } );
+        tab.sync_cam( 0, cam0, 100000 );
+        const ReidResult first = with_meta( make_res( 0, 1, 11, 130000, 1.0f, 0.0f ), 7, 40, 90 );
+        ReidDecision d = stale_decision();
+        CHECK( t, !tab.apply_result( first, &d ) );
+        CHECK( t, d.decision == ReidDecisionKind::UnboundNew && d.global_id == 1 );
+        CHECK( t, d.frame == 7 && d.ts_us == 130000 && d.src == 0 && d.local_id == 1 && d.gen == 11 );
+        CHECK( t, d.crop_w == 40 && d.crop_h == 90 );
+        CHECK( t, d.best_gid == 0 && d.best_sim == -2.0f && d.second_sim == -2.0f && d.cur_sim == -2.0f );
+
+        const TrajList empty {};
+        TrajList gone = empty;
+        tab.sync_cam( 0, gone, 140000 );
+        d = stale_decision();
+        CHECK( t, !tab.apply_result( first, &d ) );
+        CHECK( t, d.decision == ReidDecisionKind::DeadLocal && no_search( d ) );
+        CHECK( t, d.frame == 7 && d.local_id == 1 && d.crop_w == 40 && d.crop_h == 90 );
+
+        ReidResult failed = first;
+        failed.ok = false;
+        d = stale_decision();
+        CHECK( t, !tab.apply_result( failed, &d ) );
+        CHECK( t, d.decision == ReidDecisionKind::Invalid && no_search( d ) );
+        CHECK( t, d.frame == 7 && d.ts_us == 130000 && d.crop_w == 40 && d.crop_h == 90 );
+        ReidResult nan_feat = first;
+        nan_feat.feat[1] = std::numeric_limits<float>::quiet_NaN();
+        d = stale_decision();
+        CHECK( t, !tab.apply_result( nan_feat, &d ) && d.decision == ReidDecisionKind::Invalid && no_search( d ) );
+    }
+
+    // A gallery of G1 = [1,0,0] and G2 = [0,1,0] with no camera bound.
+    void seed_two_ids( GlobalTrackTable& tab ) noexcept
+    {
+        TrajList cam0 {};
+        cam0.push( TrackState { 1, TRACK_CONF, 200.0f, 300.0f, 0.0f, 0.0f, 80.0f, 180.0f, 3, 0, 1, 180.0f } );
+        cam0.push( TrackState { 2, TRACK_CONF, 700.0f, 300.0f, 0.0f, 0.0f, 80.0f, 180.0f, 3, 0, 2, 180.0f } );
+        tab.sync_cam( 0, cam0, 100000 );
+        tab.apply_result( make_res( 0, 1, 1, 100000, 1.0f, 0.0f ) );
+        tab.apply_result( make_res( 0, 2, 2, 100000, 0.0f, 1.0f ) );
+        TrajList gone {};
+        tab.sync_cam( 0, gone, 120000 );
+    }
+
+    // UnboundAmbiguous, UnboundMatch, BoundKeep, BoundPending, BoundSwitch; a twin
+    // table fed with a null out takes the same branches.
+    void check_decision_match_and_switch( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.62f );
+        GlobalTrackTable twin( 0.62f );
+        seed_two_ids( tab );
+        seed_two_ids( twin );
+        TrajList cam1 {};
+        cam1.push( TrackState { 3, TRACK_CONF, 400.0f, 300.0f, 0.0f, 0.0f, 80.0f, 180.0f, 3, 0, 3, 180.0f } );
+        TrajList cam1_twin = cam1;
+        tab.sync_cam( 1, cam1, 200000 );
+        twin.sync_cam( 1, cam1_twin, 200000 );
+        ReidDecision d = stale_decision();
+        bool same_returns = true;
+        const auto step = [&]( const ReidResult& r ) {
+            d = stale_decision();
+            const bool matched = tab.apply_result( r, &d );
+            same_returns = same_returns && twin.apply_result( r, nullptr ) == matched;
+            return matched;
+        };
+
+        CHECK( t, !step( make_res( 1, 3, 3, 210000, 1.0f, 1.0f ) ) );
+        CHECK( t, d.decision == ReidDecisionKind::UnboundAmbiguous && d.global_id == 0 && d.best_gid != 0 );
+        CHECK_NEAR( t, d.best_sim, 0.7071f, 1e-3f );
+        CHECK_NEAR( t, d.second_sim, 0.7071f, 1e-3f );
+        CHECK( t, d.cur_sim == -2.0f );
+
+        CHECK( t, step( with_meta( make_res( 1, 3, 3, 220000, 0.96f, 0.28f ), 12, 48, 100 ) ) );
+        CHECK( t, d.decision == ReidDecisionKind::UnboundMatch && d.global_id == 1 && d.best_gid == 1 );
+        CHECK_NEAR( t, d.best_sim, 0.96f, 1e-3f );
+        CHECK_NEAR( t, d.second_sim, 0.28f, 1e-3f );
+        CHECK( t, d.cur_sim == -2.0f && d.frame == 12 && d.crop_w == 48 && d.crop_h == 100 );
+
+        CHECK( t, !step( make_res( 1, 3, 3, 230000, 1.0f, 0.0f ) ) );
+        CHECK( t, d.decision == ReidDecisionKind::BoundKeep && d.global_id == 1 && d.best_gid == 1 );
+        CHECK( t, d.cur_sim > 0.99f && d.best_sim == d.cur_sim );
+        CHECK_NEAR( t, d.second_sim, 0.0f, 1e-3f );
+
+        CHECK( t, !step( make_res( 1, 3, 3, 240000, 0.0f, 1.0f ) ) );
+        CHECK( t, d.decision == ReidDecisionKind::BoundPending && d.global_id == 1 && d.best_gid == 2 );
+        CHECK_NEAR( t, d.best_sim, 1.0f, 1e-3f );
+        CHECK( t, d.cur_sim < 0.2f && d.second_sim == d.cur_sim );
+
+        CHECK( t, step( make_res( 1, 3, 3, 250000, 0.0f, 1.0f ) ) );
+        CHECK( t, d.decision == ReidDecisionKind::BoundSwitch && d.global_id == 2 && d.best_gid == 2 );
+        CHECK( t, d.cur_sim < 0.2f );
+
+        tab.sync_cam( 1, cam1, 260000 );
+        twin.sync_cam( 1, cam1_twin, 260000 );
+        CHECK( t, same_returns && cam1.d[0].global_id == 2 && cam1_twin.d[0].global_id == 2 );
+    }
+
 }  // namespace
 
 void test_global_track( TestRun& t )
@@ -392,4 +538,7 @@ void test_global_track( TestRun& t )
     check_select_crops_priority( t );
     check_refresh_global_ids_dead_track( t );
     check_non_finite_feature( t );
+    check_decision_names( t );
+    check_decision_new_and_rejects( t );
+    check_decision_match_and_switch( t );
 }

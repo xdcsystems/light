@@ -32,6 +32,7 @@ Each rule is marked **(gate)**, **(review)** or both. **(gate)** means `scripts/
 - **`noexcept` frame path & threads** (`catch (...)`: gate, `custom-no-catch-all`; the rest: review)**:** Frame processing and thread bodies are `noexcept`: no exceptions are thrown and there is no `catch (...)` in the frame path. Exactly one `catch (...)` exists, a startup thread-launch rethrow (`InferencePool::start_workers`), allowlisted with `NOLINT(custom-no-catch-all): <reason>`.
 
   The legitimate typed `catch` sites:
+  - [`src/app/analytics_stage.cpp`](src/app/analytics_stage.cpp): `AnalyticsStage::write_reid_decision` is `noexcept` (frame path) and catches `const std::exception&` from the `--reid-log` stream insertion (the diagnostic line is dropped).
   - [`src/main.cpp`](src/main.cpp): top-level startup `try`/`catch` logs `Fatal:` and returns exit code `3`.
   - [`include/platform/log_sink.hpp`](include/platform/log_sink.hpp): `AsyncLogSink` flusher thread is `noexcept` and catches `const std::exception&` around stream `write`/`flush`/drop-notice formatting.
   - [`include/platform/pi_mutex.hpp`](include/platform/pi_mutex.hpp): `PiMutex` constructor catches `const std::exception&` around its `PTHREAD_PRIO_INHERIT` fallback warning.
@@ -62,7 +63,7 @@ Every PR targeting `master` must pass the full board gate:
 
 This runs:
 1. Release CMake build (`light_ai`).
-2. Host unit tests (`light_ai_tests` — 76 suites, 11,333 checks) + ThreadSanitizer suites (`light_ai_tests_tsan` — 12 suites, 6,321 checks).
+2. Host unit tests (`light_ai_tests` — 76 suites, 11,388 checks) + ThreadSanitizer suites (`light_ai_tests_tsan` — 12 suites, 6,322 checks).
 3. Two-pass `clang-tidy` gate ([`scripts/tidy_run.sh`](scripts/tidy_run.sh)):
    - **self-test + lint:** the rules pass on [`tests/tidy_probe/`](tests/tidy_probe) and [`scripts/rules_lint.sh`](scripts/rules_lint.sh) on its fixture tree must give exactly the expected hits, and `--verify-config` must know every check option key of `scripts/tidy_rules.yaml`; then `rules_lint.sh` over the tree (263 files: `src/`, `include/`, `tests/` and the headers under `modules/`; the stand-alone `.cpp` of a module is outside the gate).
    - **main:** system `clang-tidy-11` against [`.clang-tidy`](.clang-tidy) (`tests/` uses [`tests/.clang-tidy`](tests/.clang-tidy)).

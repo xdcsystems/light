@@ -3,10 +3,12 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <string>
 #include <unistd.h>
 
 #include "app/analytics_stage.hpp"
+#include "core/fixed_fmt.hpp"
 #include "core/rga_limits.hpp"
 #include "core/status.hpp"
 #include "media/dma_heap.hpp"
@@ -63,6 +65,19 @@ void AnalyticsStage::init_box_logs( const std::string& box_log, int nsrc, bool w
         if ( write_ts && !box_log.empty() )
             smoother.set_ts_log( source_box_log( box_log, s, nsrc_ ) + ".ts", log_ );
     }
+}
+
+void AnalyticsStage::init_reid_log( const std::string& path )
+{
+    if ( path.empty() )
+        return;
+    reid_log_.open( path );  // overwrite: each run starts clean
+    if ( !reid_log_.is_open() )
+    {
+        log_.warn() << "reid: reid-log open failed for '" << path << "' - decision logging disabled\n";
+        return;
+    }
+    reid_log_ << "frame,ts_us,src,local_id,gen,global_id,best_gid,best_sim,second_sim,cur_sim,decision,crop_w,crop_h\n";
 }
 
 bool AnalyticsStage::sync_attach_seq( int src, uint32_t seq ) noexcept
@@ -136,7 +151,7 @@ void AnalyticsStage::process( const InferResult& res, const FrameView& view, con
     // dets_ stays the BoxSmoother output for non-person drawing and --box-log.
     ss.tracker.update( res.dets, res.job.ts_us, trajs_, view.src_w, view.src_h );
     if ( reid_worker_ )
-        run_reid_stage( view, res.job.rga_ok, rga );
+        run_reid_stage( view, res.job.frame, res.job.rga_ok, rga );
 }
 
 void AnalyticsStage::reset_source_analytics( int src, int64_t ts_us ) noexcept
@@ -152,11 +167,31 @@ void AnalyticsStage::reset_source_analytics( int src, int64_t ts_us ) noexcept
 
 void AnalyticsStage::drain_reid_results() noexcept
 {
+    const bool log_on = reid_log_.is_open();
     ReidResult done {};
+    ReidDecision dec {};
     while ( reid_worker_->poll_result( done ) )
     {
-        if ( global_tracks_.apply_result( done ) )
+        if ( global_tracks_.apply_result( done, log_on ? &dec : nullptr ) )
             ++reid_perf_.matches;
+        if ( log_on )
+            write_reid_decision( dec );
+    }
+}
+
+// Straight into the stream: no temporary strings, no per-line flush.
+void AnalyticsStage::write_reid_decision( const ReidDecision& d ) noexcept
+{
+    try
+    {
+        reid_log_ << d.frame << ',' << d.ts_us << ',' << d.src << ',' << d.local_id << ',' << d.gen << ',' << d.global_id << ','
+                  << d.best_gid << ',' << Fixed { d.best_sim, 4 } << ',' << Fixed { d.second_sim, 4 } << ','
+                  << Fixed { d.cur_sim, 4 } << ',' << reid_decision_name( d.decision ) << ',' << d.crop_w << ',' << d.crop_h
+                  << '\n';
+    }
+    catch ( const std::exception& )
+    {
+        // A diagnostic line is dropped; recognition goes on.
     }
 }
 
@@ -169,7 +204,7 @@ int AnalyticsStage::acquire_reid_slot( int src, int cam_cap ) noexcept
     return reid_worker_->try_acquire_slot();
 }
 
-void AnalyticsStage::run_reid_stage( const FrameView& view, bool rga_ok, const RgaResizer& rga ) noexcept
+void AnalyticsStage::run_reid_stage( const FrameView& view, int frame, bool rga_ok, const RgaResizer& rga ) noexcept
 {
     if ( view.src_idx < 0 || view.src_idx >= kMaxSources )
         return;
@@ -220,7 +255,8 @@ void AnalyticsStage::run_reid_stage( const FrameView& view, bool rga_ok, const R
                             << " (" << reid_crop_fail_ << " so far)\n";
             continue;
         }
-        const ReidJob job { rslot, view.src_idx, reqs[i].local_id, reqs[i].gen, view.ts_us };
+        const ReidJob job { rslot, view.src_idx, reqs[i].local_id, reqs[i].gen,
+                            view.ts_us, frame, reqs[i].srect.w, reqs[i].srect.h };
         if ( reid_worker_->submit( job ) )
         {
             ++reid_perf_.crops;

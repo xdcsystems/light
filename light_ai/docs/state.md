@@ -4184,3 +4184,25 @@ The cameras are on Wi-Fi and `./scripts/run.sh` is usually started without extra
 - A live run, including a build while `light_ai` or `light_ai.service` is active (the failed preflight is simulated).
 - Layer A / B and a live ABAB: no C++ change.
 - A from-scratch compile or an uncached tidy run on the A76 slots.
+
+## Re-ID decision log `--reid-log` and `person_jitter` in the build, Tier 2 (branch `feat/reid-diag-log`, 2026-12-01)
+
+Diagnostics ahead of tracker and multi-prototype Re-ID work; recognition behaviour is unchanged.
+
+- `--reid-log <path>` (INI `reid_log`): one CSV for all sources, one line per Re-ID result the pipeline thread drains:
+  `frame,ts_us,src,local_id,gen,global_id,best_gid,best_sim,second_sim,cur_sim,decision,crop_w,crop_h`.
+  `frame` is the per-source frame index of the crop, `ts_us` its capture time, `crop_w` x `crop_h` the crop in detector
+  tensor pixels, `-2.0000` a similarity with no candidate. `decision`: `invalid`, `dead_local`, `bound_keep`,
+  `bound_pending`, `bound_switch`, `unbound_match`, `unbound_ambiguous`, `unbound_new`, `unbound_full`.
+  Rejected (exit `2`) when the Re-ID model is disabled. Off: `apply_result()` gets a null record.
+- `core/` fills a POD `ReidDecision`; `AnalyticsStage` streams it into an `std::ofstream` (no temporary strings, no
+  per-line flush). `best_gid` is read right after the gallery search, before an eviction can reuse that slot.
+- `unbound_full` is unreachable today: every active gallery slot holds its own live local track, and `4` sources x `16`
+  tracks equal the `64` slots. It has a name check and a `static_assert` on that capacity relation, no behaviour test.
+- `build/person_jitter` is a CMake target; it and `light_ai` share the `OBJECT` library `light_ai_tracker`.
+- Checks: `76` unit suites / `11,388` checks and `12` TSan suites / `6,322` checks.
+- Full gate on A76 `rc=0`, `0` failed checks, tidy `0` findings; `build/person_jitter` on `reference/ref_evening.csv`
+  exits `0`. Layer A (`pool 3`) is `cmp`-identical to the reference, without `--reid-log` and with it
+  (`EXTRA="--reid-log ..."`); the latter wrote a header and `21` rows of `13` fields (`bound_keep` `13`,
+  `unbound_match` `4`, `unbound_new` `2`, `bound_pending` `1`, `bound_switch` `1`).
+- Not run: live camera runs, Layer A with `--pool 1`.

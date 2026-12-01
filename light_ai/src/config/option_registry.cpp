@@ -309,6 +309,8 @@ OptionRegistry::OptionRegistry( const Log& log )
                               "http://host:port/path or rtsp://host[:port]/path", &apply_net_src } },
         { "--pool",         { true, "NPU context pool: 0|1 = single context (baseline), 3 = one engine per core", "0|1|3",
                               &apply_pool } },
+        { "--reid-log",     { true, "cross-camera CSV of Re-ID gallery decisions (needs a Re-ID model)", nullptr,
+                              +[]( Config& c, const char* v ) { return set_str( v, c.reid_log ); } } },
         { "--reid-model",   { true, "Re-ID RKNN model path (default ./misc/osnet_x1_0_imagenet.rknn; 'none' disables)",
                               nullptr, &apply_reid_model } },
         { "--reid-thr",     { true, "Re-ID cosine similarity threshold 0.0..1.0 (default 0.62)", "0.0..1.0",

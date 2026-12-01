@@ -91,6 +91,14 @@ int CliOptions::validate() const
                         "    light_ai --box-log build/boxes.csv --box-log-ts\n";
         return 2;
     }
+    // --reid-log records Re-ID decisions: with the model disabled there are none. Post-parse, as above.
+    if ( !cfg_.reid_log.empty() && cfg_.infer.reid_model.empty() )
+    {
+        log_.error() << "--reid-log: Re-ID is disabled (--reid-model is none), there are no decisions to log.\n"
+                        "  --reid-log writes one CSV line per Re-ID result; keep a Re-ID model, e.g.:\n"
+                        "    light_ai --reid-log build/reid.csv\n";
+        return 2;
+    }
     if ( cfg_.sources.size() > 4 )
     {
         log_.error() << "too many video sources (" << cfg_.sources.size()

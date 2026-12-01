@@ -327,6 +327,42 @@ namespace
         CHECK( t, rejected( { "--box-log", "", "--box-log-ts" } ) );
     }
 
+    void check_label_lang( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli en;
+        CHECK( t, parse( en, {} ) == Status::Run && en.config().stream.label_lang == LabelLang::En );
+        Cli ru;
+        CHECK( t, parse( ru, { "--label-lang", "ru" } ) == Status::Run && ru.config().stream.label_lang == LabelLang::Ru );
+        CHECK( t, rejected( { "--label-lang", "fr" } ) );
+        const TempIni ru_ini( "label_lang = ru\n" );
+        Cli ini_cli;
+        CHECK( t, parse( ini_cli, { "--config", ru_ini.path() } ) == Status::Run && ini_cli.config().stream.label_lang == LabelLang::Ru );
+    }
+
+    // --reid-log: a path from the CLI or the INI file; rejected when Re-ID is disabled.
+    void check_reid_log( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli def;
+        CHECK( t, parse( def, {} ) == Status::Run && def.config().reid_log.empty() );
+        Cli on;
+        CHECK( t, parse( on, { "--reid-log", "r.csv" } ) == Status::Run && on.config().reid_log == "r.csv" );
+
+        const TempIni ini( "reid_log = i.csv\n" );
+        Cli ini_cli;
+        CHECK( t, parse( ini_cli, { "--config", ini.path() } ) == Status::Run && ini_cli.config().reid_log == "i.csv" );
+
+        const char* const err = "--reid-log: Re-ID is disabled (--reid-model is none), there are no decisions to log.\n"
+                                "  --reid-log writes one CSV line per Re-ID result; keep a Re-ID model, e.g.:\n"
+                                "    light_ai --reid-log build/reid.csv\n";
+        CHECK( t, error_text( { "--reid-log", "r.csv", "--reid-model", "none" }, err ) );
+        CHECK( t, error_text( { "--reid-model", "off", "--reid-log", "r.csv" }, err ) );
+        CHECK( t, rejected( { "--reid-model", "", "--reid-log", "r.csv" } ) );
+        Cli no_log;  // an empty path leaves the log off, so the model may be disabled
+        CHECK( t, parse( no_log, { "--reid-log", "", "--reid-model", "none" } ) == Status::Run );
+    }
+
     // True when every source and the config itself carry transport.
     bool transport_is( const Config& c, RtspTransport transport )
     {
@@ -489,6 +525,8 @@ void test_config( TestRun& t )
     check_stage6_options( t );
     check_net_gop( t );
     check_box_log_ts( t );
+    check_reid_log( t );
+    check_label_lang( t );
     check_rtsp_source( t );
     check_rtsp_transport( t );
     check_rtsp_jitter( t );
@@ -601,20 +639,10 @@ void test_config( TestRun& t )
         CHECK( t, text.find( "  --cpu-draw - " ) != std::string::npos );
         CHECK( t, text.find( "  --label-lang <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --log-level <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --reid-log <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --rtsp-jitter-ms <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --rtsp-transport <value> - " ) != std::string::npos );
     }
-    {
-        Cli en;
-        CHECK( t, parse( en, {} ) == Status::Run && en.config().stream.label_lang == LabelLang::En );
-        Cli ru;
-        CHECK( t, parse( ru, { "--label-lang", "ru" } ) == Status::Run && ru.config().stream.label_lang == LabelLang::Ru );
-        CHECK( t, rejected( { "--label-lang", "fr" } ) );
-        const TempIni ru_ini( "label_lang = ru\n" );
-        Cli ini_cli;
-        CHECK( t, parse( ini_cli, { "--config", ru_ini.path() } ) == Status::Run && ini_cli.config().stream.label_lang == LabelLang::Ru );
-    }
-
     // Config file: flat key = value through the same registry; '_' and '-' are equivalent.
     {
         const TempIni ini( "frames = 50\nnet = true\nnet_port = 4321\n--conf = 0.6\ndevice = /dev/video5\n" );

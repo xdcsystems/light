@@ -132,6 +132,42 @@ namespace
         return m;
     }
 
+    // The --reid-log record of one apply_result() call; each is a no-op for a null out.
+    void open_decision( ReidDecision* out, const ReidResult& res ) noexcept
+    {
+        if ( out == nullptr )
+            return;
+        *out = ReidDecision {};
+        out->frame = res.frame;
+        out->ts_us = res.ts_us;
+        out->src = res.src_idx;
+        out->local_id = res.local_id;
+        out->gen = res.gen;
+        out->crop_w = res.crop_w;
+        out->crop_h = res.crop_h;
+    }
+
+    // Call right after the search: a new identity may evict the best slot later.
+    void note_search( ReidDecision* out,
+                      const std::array<GlobalTrack, reid_cfg::kMaxGlobalTracks>& tracks,
+                      const SimMatch& m ) noexcept
+    {
+        if ( out == nullptr )
+            return;
+        out->best_gid = m.best_slot >= 0 ? tracks[m.best_slot].global_id : 0;
+        out->best_sim = m.best_sim;
+        out->second_sim = m.second_sim;
+        out->cur_sim = m.cur_sim;
+    }
+
+    void close_decision( ReidDecision* out, ReidDecisionKind kind, int global_id = 0 ) noexcept
+    {
+        if ( out == nullptr )
+            return;
+        out->decision = kind;
+        out->global_id = global_id;
+    }
+
 }  // namespace
 
 bool l2_normalize( float* vec, int dim ) noexcept
@@ -289,9 +325,10 @@ void GlobalTrackTable::refresh_global_ids( int src_idx, TrajList& trajs ) const 
     }
 }
 
-bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv, int cur_slot ) noexcept
+bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv, int cur_slot, ReidDecision* out ) noexcept
 {
     const SimMatch m = search_gallery( tracks_, res, cur_slot );
+    note_search( out, tracks_, m );
     // Switch only when current affinity drops below threshold and another gallery entry clears sim_thr_.
     const bool cur_weak = m.cur_sim < ( sim_thr_ - 0.05f );
     const bool margin_ok = m.second_sim < -1.0f || ( m.best_sim - m.second_sim ) >= kReidMargin;
@@ -309,36 +346,47 @@ bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv,
             lv.pending_switch_gid = 0;
             lv.pending_switch_hits = 0;
             update_ema( tracks_[m.best_slot], res.feat.data(), res.dim );
+            close_decision( out, ReidDecisionKind::BoundSwitch, cand_gid );
             return true;
         }
+        close_decision( out, ReidDecisionKind::BoundPending, tracks_[cur_slot].global_id );
         return false;
     }
     lv.pending_switch_gid = 0;
     lv.pending_switch_hits = 0;
     if ( tracks_[cur_slot].samples == 0 || m.cur_sim >= sim_thr_ + kEmaRefreshExtra )
         update_ema( tracks_[cur_slot], res.feat.data(), res.dim );
+    close_decision( out, ReidDecisionKind::BoundKeep, tracks_[cur_slot].global_id );
     return false;
 }
 
-bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& lv ) noexcept
+bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& lv, ReidDecision* out ) noexcept
 {
     const SimMatch m = search_gallery( tracks_, res, -1 );
+    note_search( out, tracks_, m );
     const bool margin_ok = m.second_sim < -1.0f || ( m.best_sim - m.second_sim ) >= kReidMargin;
     if ( m.best_slot >= 0 && m.best_sim >= sim_thr_ )
     {
         if ( !margin_ok )
+        {
+            close_decision( out, ReidDecisionKind::UnboundAmbiguous );
             return false;
+        }
         bind_slot( m.best_slot, res.src_idx, res.local_id, res.gen, res.ts_us );
         lv.global_slot = m.best_slot;
         lv.unbound_attempts = 0;
         if ( m.best_sim >= sim_thr_ + kEmaRefreshExtra )
             update_ema( tracks_[m.best_slot], res.feat.data(), res.dim );
+        close_decision( out, ReidDecisionKind::UnboundMatch, tracks_[m.best_slot].global_id );
         return true;
     }
 
     const int nslot = alloc_global_slot();
     if ( nslot < 0 )
+    {
+        close_decision( out, ReidDecisionKind::UnboundFull );
         return false;
+    }
     GlobalTrack& g = tracks_[nslot];
     g = GlobalTrack {};
     g.used = true;
@@ -351,11 +399,13 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
     g.cams[res.src_idx] = { res.local_id, res.gen, res.ts_us, true };
     lv.global_slot = nslot;
     lv.unbound_attempts = 0;
+    close_decision( out, ReidDecisionKind::UnboundNew, g.global_id );
     return false;
 }
 
-bool GlobalTrackTable::apply_result( const ReidResult& res ) noexcept
+bool GlobalTrackTable::apply_result( const ReidResult& res, ReidDecision* out ) noexcept
 {
+    open_decision( out, res );  // starts as Invalid
     if ( !res.ok || res.src_idx < 0 || res.src_idx >= reid_cfg::kMaxSources || res.dim <= 0 ||
          res.dim > reid_cfg::kReidDimMax )
         return false;
@@ -365,13 +415,16 @@ bool GlobalTrackTable::apply_result( const ReidResult& res ) noexcept
 
     const int lidx = find_live_idx( res.src_idx, res.local_id, res.gen );
     if ( lidx < 0 )
+    {
+        close_decision( out, ReidDecisionKind::DeadLocal );
         return false;
+    }
 
     LiveLocal& lv = live_[res.src_idx][lidx];
     const int cur_slot = find_global_by_local( res.src_idx, res.local_id, res.gen );
     if ( cur_slot >= 0 )
-        return apply_bound_result( res, lv, cur_slot );
-    return apply_unbound_result( res, lv );
+        return apply_bound_result( res, lv, cur_slot, out );
+    return apply_unbound_result( res, lv, out );
 }
 
 bool GlobalTrackTable::try_pick_crop( int src_idx,

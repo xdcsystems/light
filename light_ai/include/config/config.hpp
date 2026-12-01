@@ -131,4 +131,6 @@ struct Config
     std::string box_log;
     // --box-log-ts: also write <box-log>.ts (frame,ts_us,src_w,src_h); needs box_log.
     bool box_log_ts = false;
+    // --reid-log: one cross-camera CSV of Re-ID gallery decisions; needs a Re-ID model.
+    std::string reid_log;
 };

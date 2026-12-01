@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <optional>
 #include <string>
 
@@ -66,6 +67,10 @@ public:
     // <file>.ts sidecar of each (--box-log-ts).
     void init_box_logs( const std::string& box_log, int nsrc, bool write_ts = false );
 
+    // Opens the --reid-log CSV (one file for all sources) at run() start and
+    // writes its header; an empty path leaves the logging off.
+    void init_reid_log( const std::string& path );
+
     // Updates seen_attach_seq for src; returns true when a new attach was observed.
     bool sync_attach_seq( int src, uint32_t seq ) noexcept;
 
@@ -88,8 +93,9 @@ private:
     // Fills reid_aux_ with a dma-buf of bytes, system-dma32 first; false: none.
     bool alloc_reid_aux( size_t bytes ) noexcept;
     void drain_reid_results() noexcept;
+    void write_reid_decision( const ReidDecision& d ) noexcept;
     int acquire_reid_slot( int src, int cam_cap ) noexcept;
-    void run_reid_stage( const FrameView& view, bool rga_ok, const RgaResizer& rga ) noexcept;
+    void run_reid_stage( const FrameView& view, int frame, bool rga_ok, const RgaResizer& rga ) noexcept;
 
 private:
     const Log& log_;
@@ -101,6 +107,7 @@ private:
     GlobalTrackTable global_tracks_ {};
     uint64_t reid_crop_fail_ = 0;
     ReidPerfWindow reid_perf_ {};
+    std::ofstream reid_log_ {};  // --reid-log; not open: no decision is collected
     int model_w_ = 0;
     int model_h_ = 0;
     int nsrc_ = 1;
