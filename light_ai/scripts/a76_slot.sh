@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# a76_slot.sh: run one single-threaded build job on a free Cortex-A76 core (BUILD_ON_A76=1: build.sh, test.sh,
-# tidy_run.sh). isolcpus=4-7 takes these cores out of the scheduler's load balancing: a mask of several of them does
-# not spread jobs, so each job is pinned to exactly one core.
+# a76_slot.sh: run one single-threaded build job on a free Cortex-A76 core (build.sh, test.sh and tidy_run.sh with
+# BUILD_ON_A76=1, set or resolved from auto by a76_env.sh). isolcpus=4-7 takes these cores out of the scheduler's
+# load balancing: a mask of several of them does not spread jobs, so each job is pinned to exactly one core.
 # Usage: a76_slot.sh --check           preflight, once per gate script: no running light_ai (process or service),
 #                                      CPUs 4-7 allowed by the cpuset; exit 1 otherwise, or when it cannot tell
 #        a76_slot.sh <cmd> [args...]   wait for a free slot (flock on build/.a76_slot_<cpu>), then exec <cmd> on that

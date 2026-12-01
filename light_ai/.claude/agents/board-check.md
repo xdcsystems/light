@@ -15,8 +15,10 @@ anything (checkout, merge, commit, push, stash, reset).
 ## Commands (run from /mnt/nvme_data/linaro/Projects/light/light_ai)
 - Full gate (build + unit tests + TSan + clang-tidy):
       ./scripts/build.sh > build/gate.log 2>&1; echo rc=$?
-- Faster gate on the A76 cores, only with `light_ai` stopped, boot-time `isolcpus=4-7` active and cores 4-7 free
-  (CLAUDE.md, "Workflow"; do not start `light_ai` while it builds):
+  The default is `BUILD_ON_A76=auto`: A76 cores 4-7 when the preflight passes, else unpinned with the reason in one
+  `BUILD_ON_A76=auto -> 0` line (report it). `BUILD_ON_A76=0` never uses them. Do not start `light_ai` during a build.
+- Strict A76 gate (a failed preflight fails the gate), only with `light_ai` stopped, boot-time `isolcpus=4-7` active
+  and cores 4-7 free (CLAUDE.md, "Workflow"):
       BUILD_ON_A76=1 ./scripts/build.sh > build/gate.log 2>&1; echo rc=$?
 - Narrower: SKIP_TIDY=1, SKIP_TSAN=1, and/or SKIP_TESTS=1 in front of ./scripts/build.sh.
 - Unit tests + TSan only: bash scripts/test.sh > build/test.log 2>&1; echo rc=$?

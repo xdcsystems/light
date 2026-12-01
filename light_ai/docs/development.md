@@ -45,22 +45,34 @@ Setup, static-analysis, testing, and tooling guide for [`light_ai`](../README.md
 ./scripts/build.sh
 ```
 
-> **Note (`isolcpus=4-7`):** Because boot-time `isolcpus=4-7` removes Cortex-A76 cores `4-7` from CFS load balancing until reboot, a plain `./scripts/build.sh` runs on housekeeping Cortex-A55 cores `0-3`. A bare `taskset -c 0-7 ./scripts/build.sh` is still forbidden: it only raises `nproc` without migrating compiler/tidy jobs onto `4-7`. To build on the A76 cores use `BUILD_ON_A76=1` (below). If `isolate_rt.sh on` was run manually earlier, verify `./scripts/isolate_rt.sh status` (`user.slice`) before long builds.
+> **Note (`isolcpus=4-7`):** Because boot-time `isolcpus=4-7` removes Cortex-A76 cores `4-7` from CFS load balancing until reboot, unpinned jobs run on the housekeeping Cortex-A55 cores `0-3`. A bare `taskset -c 0-7 ./scripts/build.sh` is still forbidden: it only raises `nproc` without migrating compiler/tidy jobs onto `4-7`. The scripts put jobs on the A76 cores themselves (`BUILD_ON_A76`, below). If `isolate_rt.sh on` was run manually earlier, verify `./scripts/isolate_rt.sh status` (`user.slice`) before long builds.
 
-#### Building on the A76 cores (`BUILD_ON_A76=1`)
+#### Building on the A76 cores (`BUILD_ON_A76`)
 
 ```bash
-BUILD_ON_A76=1 ./scripts/build.sh
+./scripts/build.sh                 # auto (default): A76 when the preflight passes, else unpinned
+BUILD_ON_A76=1 ./scripts/build.sh  # strict: A76, or exit 1
+BUILD_ON_A76=0 ./scripts/build.sh  # unpinned, no preflight
 ```
 
-- **When:** on the RK3588 board, with `light_ai` stopped and boot-time `isolcpus=4-7` active.
-- **How:** [`scripts/a76_slot.sh`](../scripts/a76_slot.sh) gives every compile and `clang-tidy` job one of 4 `flock` slots (`build/.a76_slot_{4..7}`) and pins it to that core: one core per job, because the scheduler does not balance isolated cores. Builds run with `-j4` (a 4-job ceiling for `3.8 GB` RAM); tidy defaults to `min(4, MemAvailable / 400 MB)` jobs, and the wait for a slot is not part of the per-TU timeout. `scripts/test.sh` and `scripts/tidy_run.sh` accept the same variable. CMake itself, the link steps and the test binaries are not pinned (one core would weaken ThreadSanitizer).
-- **Compile database:** the launcher is passed as `-DCMAKE_RULE_LAUNCH_COMPILE=...`. CMake reads no variable of that name, so both `CMakeLists.txt` files forward it to the global property `RULE_LAUNCH_COMPILE`. The property stays out of `compile_commands.json`, so `clang-tidy` and the tidy cache see the same commands in both modes. Do not use `CMAKE_CXX_COMPILER_LAUNCHER`, which does enter the database. Without `BUILD_ON_A76=1` the scripts pass an empty value, which clears the cached one.
-- **Preflight (`a76_slot.sh --check`):** fails if a `light_ai` process or a `light_ai*.service` unit is active, if that cannot be determined, or if the cpuset blocks a core of `4-7` (`sudo -n ./scripts/isolate_rt.sh off`). It runs when a script starts, not per job: do not start `light_ai` during such a build.
+- **Values** (resolved by [`scripts/a76_env.sh`](../scripts/a76_env.sh) in `build.sh`, `test.sh` and `tidy_run.sh`):
+
+  | `BUILD_ON_A76` | Preflight passes | Preflight fails |
+  |---|---|---|
+  | `auto` (default, unset or empty) | A76 slots (`1`) | unpinned (`0`), the reason on one `BUILD_ON_A76=auto -> 0` line, no failure |
+  | `1` | A76 slots | exit `1` |
+  | `0` | unpinned, not run | unpinned, not run |
+
+  Any other value exits `2`. `build.sh` exports the resolved `1` or `0`, so after `auto -> 1` `test.sh` and `tidy_run.sh` repeat the preflight strictly: if `light_ai` is started during the build, the next of them fails.
+- **When A76 is meant to be used:** on the RK3588 board, with `light_ai` stopped and boot-time `isolcpus=4-7` active. `auto` does not check `isolcpus` or the board model: on any machine where the preflight passes it pins to CPUs `4-7` with at most 4 jobs; `BUILD_ON_A76=0` turns that off.
+- **How:** [`scripts/a76_slot.sh`](../scripts/a76_slot.sh) gives every compile and `clang-tidy` job one of 4 `flock` slots (`build/.a76_slot_{4..7}`) and pins it to that core: one core per job, because the scheduler does not balance isolated cores. Builds run with `-j4` (a 4-job ceiling for `3.8 GB` RAM); tidy defaults to `min(4, MemAvailable / 400 MB)` jobs, and the wait for a slot is not part of the per-TU timeout. CMake itself, the link steps and the test binaries are not pinned (one core would weaken ThreadSanitizer).
+- **Compile database:** the launcher is passed as `-DCMAKE_RULE_LAUNCH_COMPILE=...`. CMake reads no variable of that name, so both `CMakeLists.txt` files forward it to the global property `RULE_LAUNCH_COMPILE`. The property stays out of `compile_commands.json`, so `clang-tidy` and the tidy cache see the same commands in both modes. Do not use `CMAKE_CXX_COMPILER_LAUNCHER`, which does enter the database. When `BUILD_ON_A76` resolves to `0` the scripts pass an empty value, which clears the cached one.
+- **Preflight (`a76_slot.sh --check`):** fails if a `light_ai` process or a `light_ai*.service` unit is active, if that cannot be determined, or if the cpuset blocks a core of `4-7` (`sudo -n ./scripts/isolate_rt.sh off`). It runs when a script starts, not per job: do not start `light_ai` during a build.
 - **Cached launcher:** the CMake cache keeps the launcher until the next run of the scripts. Without `BUILD_ON_A76=1` in the environment `a76_slot.sh` runs the command unpinned, so a manual `cmake --build`, `make` or IDE build does not reach cores `4-7` without a preflight.
 
 `scripts/build.sh` runs three gates in sequence and fails on the first error:
 1. **Release CMake build** (`build/light_ai`, C++17, `-Wall -Wextra`; the `-O` level comes from `CMAKE_BUILD_TYPE`, `BUILD_TYPE=...` for `build.sh`: `Release`, the default, gives `-O3 -DNDEBUG`, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `Debug` `-g`).
+   It also builds the `ts_fanout` relay into `build/ts_fanout/` and, when `/usr/local/bin/light-ai-fanout` exists, compares the SHA-256 of the two: a difference (with the install command), an unreadable file or a failed `sha256sum` prints a warning and never fails the build; without an installed copy nothing is printed.
 2. **Host unit tests + ThreadSanitizer** (`scripts/test.sh`; `light_ai_tests` builds at `-O2`, the TSan binary at `-O1 -g`; skip tests with `SKIP_TESTS=1`, skip only TSan with `SKIP_TSAN=1`).
 3. **Two-pass `clang-tidy` gate** (`scripts/tidy_run.sh`; skip with `SKIP_TIDY=1`).
 
@@ -78,7 +90,7 @@ BUILD_ON_A76=1 ./scripts/build.sh
 Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_probe/` self-tests, and NOLINT allowlist policy (`scripts/rules_allow.txt`) are documented canonically in [`CONTRIBUTING.md`](../CONTRIBUTING.md#pre-pr-verification-gate). Operational details:
 
 - **Logs & hangs:** `build/tidy/{src,tests}/<path>.log`, `build/tidy/rules/{src,tests}/<path>.log`, `build/tidy/selftest/` (self-test and lint), `build/tidy/HANGS.txt`.
-- **Cache & parallelism:** Result cache in `build/tidy-cache` (`scripts/tidy_cache.py`; disable with `TIDY_NO_CACHE=1`), parallel jobs via `TIDY_JOBS=N` (defaults to `min(nproc, MemAvailable / 400 MB)`; `4` instead of `nproc` with `BUILD_ON_A76=1`).
+- **Cache & parallelism:** Result cache in `build/tidy-cache` (`scripts/tidy_cache.py`; disable with `TIDY_NO_CACHE=1`), parallel jobs via `TIDY_JOBS=N` (defaults to `min(nproc, MemAvailable / 400 MB)`; `4` instead of `nproc` on the A76 slots).
 - **Per-run memo (`build/tidy/pp-cache`):** emptied at the start of every run, under the run lock. The `main` pass stores each TU's preprocessor digest and the `rules` pass reuses it instead of preprocessing again; the digest comes with the `stat` stamps of the files it read and, as `dir_stamps`, of the include search directories (`-I` / `-isystem` / `-iquote`, the source's own and those of the project headers read), so a file edited, or a header created or removed there, between the passes gets the TU preprocessed anew (a directory `mtime` is not recursive: a file added to an existing, unlisted subdirectory is not seen, and neither are the compiler's built-in system directories). The `--version` outputs are taken once per run (compiler) and once per pass (`clang-tidy`).
 - **Subset run (`TIDY_FILES`):** `TIDY_FILES="src/a.cpp tests/b.cpp" bash scripts/tidy_run.sh` runs the self-test, lint, and both passes on only those translation units (`src/**/*.cpp`, `tests/*.cpp`; a header or missing file exits with `2`), updating only their logs. Quick check while editing only — `scripts/build.sh` always runs every TU.
 - **Rules pass & config verification:** The `rules` pass invokes `venv/bin/clang-tidy` (`23.1.4`) with `--experimental-custom-checks` on `scripts/tidy_rules.yaml`, and `clang-tidy --verify-config` runs on `scripts/tidy_rules.yaml` (verified against [`tests/tidy_probe/verify_typo.yaml`](../tests/tidy_probe/verify_typo.yaml)) so mistyped option keys cannot silently pass.
@@ -120,7 +132,8 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
 - **Build, test & system (`scripts/`):**
   - [`scripts/build.sh`](../scripts/build.sh) — full release build + unit/TSan tests + 2-pass clang-tidy gate.
   - [`scripts/test.sh`](../scripts/test.sh) — host-side `light_ai_tests` + `light_ai_tests_tsan`.
-  - [`scripts/a76_slot.sh`](../scripts/a76_slot.sh) — one build job per Cortex-A76 core for `BUILD_ON_A76=1` (preflight + 4 `flock` slots).
+  - [`scripts/a76_env.sh`](../scripts/a76_env.sh) — resolves `BUILD_ON_A76` (`auto` by default, `1`, `0`) for the three gate scripts (sourced, functions only).
+  - [`scripts/a76_slot.sh`](../scripts/a76_slot.sh) — one build job per Cortex-A76 core when `BUILD_ON_A76` resolves to `1` (preflight + 4 `flock` slots).
   - [`scripts/tidy_run.sh`](../scripts/tidy_run.sh), [`scripts/tidy_cache.py`](../scripts/tidy_cache.py), [`scripts/tidy_rules.yaml`](../scripts/tidy_rules.yaml), [`scripts/rules_lint.sh`](../scripts/rules_lint.sh), [`scripts/rules_allow.txt`](../scripts/rules_allow.txt) — 2-pass `clang-tidy` runner & cache, project-rule checks, lint, and allowlist (self-test fixtures: `tests/tidy_probe/`).
   - [`scripts/storage_guard.sh`](../scripts/storage_guard.sh) — warns (non-fatally) if build output targets `/` or internal eMMC (`/dev/mmcblk*`) to help protect flash endurance on eMMC boards.
   - [`scripts/install_rknn.sh`](../scripts/install_rknn.sh) — downloads & verifies `rknn_toolkit_lite2==2.5.0` wheel.

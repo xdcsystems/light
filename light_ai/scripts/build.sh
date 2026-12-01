@@ -17,15 +17,16 @@ echo "BUILD_DIR=$BUILD_DIR"
 . "$PROJ_ROOT/scripts/storage_guard.sh"
 storage_guard build "$BUILD_DIR"
 
-# BUILD_ON_A76=1 (only with light_ai stopped): every compile and clang-tidy run takes one of the A76 cores 4-7
-# (scripts/a76_slot.sh), 4 jobs at most (3.8 GB RAM). Exported: test.sh and tidy_run.sh follow it.
-export BUILD_ON_A76="${BUILD_ON_A76:-0}"
+# BUILD_ON_A76=auto (default) | 1 | 0, resolved by a76_env.sh. With 1 (only with light_ai stopped) every compile and
+# clang-tidy run takes one of the A76 cores 4-7 (scripts/a76_slot.sh), 4 jobs at most (3.8 GB RAM). Exported
+# resolved (1 or 0): test.sh and tidy_run.sh follow it. An empty LAUNCH is passed to cmake anyway: it clears the
+# value cached by an earlier BUILD_ON_A76=1 run.
+# shellcheck source=a76_env.sh
+. "$PROJ_ROOT/scripts/a76_env.sh"
+a76_resolve build "$PROJ_ROOT/scripts/a76_slot.sh" || exit $?
 if [ "$BUILD_ON_A76" = "1" ]; then
-    "$PROJ_ROOT/scripts/a76_slot.sh" --check || exit 1
-    LAUNCH="$PROJ_ROOT/scripts/a76_slot.sh"
     JOBS=4
 else
-    LAUNCH=""   # passed to cmake anyway: it clears the value cached by an earlier BUILD_ON_A76=1 run
     JOBS="$(nproc)"
 fi
 echo "BUILD_ON_A76=$BUILD_ON_A76 (-j$JOBS)"
@@ -56,6 +57,25 @@ cmake --build "$BUILD_DIR" -j"$JOBS"
 # The ts_fanout relay (modules/ts_fanout, its own Makefile): built into build/, the module directory stays clean.
 echo "==> modules/ts_fanout:"
 ${LAUNCH:+"$LAUNCH"} make -C "$PROJ_ROOT/modules/ts_fanout" OUT_DIR="$BUILD_DIR/ts_fanout"
+
+# The installed relay is a copy made by hand (build.sh never installs it): tell when it differs from this build.
+# A report only: nothing here fails the build.
+FANOUT_BUILT="$BUILD_DIR/ts_fanout/light-ai-fanout"
+FANOUT_INSTALLED=/usr/local/bin/light-ai-fanout
+if [ -f "$FANOUT_BUILT" ] && [ -e "$FANOUT_INSTALLED" ]; then
+    if [ ! -r "$FANOUT_INSTALLED" ]; then
+        echo "  WARNING: cannot read $FANOUT_INSTALLED: its SHA-256 is not checked"
+    elif built_sha=$(sha256sum "$FANOUT_BUILT" 2>/dev/null) && inst_sha=$(sha256sum "$FANOUT_INSTALLED" 2>/dev/null); then
+        if [ "${built_sha%% *}" = "${inst_sha%% *}" ]; then
+            echo "  $FANOUT_INSTALLED: up to date (SHA-256 of this build)"
+        else
+            echo "  WARNING: $FANOUT_INSTALLED differs from this build (SHA-256). To install this build, from light_ai/:"
+            echo "    sudo install -m 755 build/ts_fanout/light-ai-fanout $FANOUT_INSTALLED"
+        fi
+    else
+        echo "  WARNING: sha256sum failed: $FANOUT_INSTALLED is not checked"
+    fi
+fi
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
     echo "==> unit tests gate (SKIP_TESTS=1 to skip):"

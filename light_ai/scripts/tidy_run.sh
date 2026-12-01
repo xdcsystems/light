@@ -16,8 +16,9 @@
 # Usage: bash scripts/tidy_run.sh [timeout_sec]
 # Env:   TIDY_JOBS=N      parallel jobs (default min(nproc, MemAvailable / 400 MB): one clang-tidy 11 peaks
 #                         at ~330 MB on pipeline.cpp; RAM, not the cores, is the limit on this board)
-#        BUILD_ON_A76=1   every TU (and self-test fixture) takes one of the A76 cores 4-7 (scripts/a76_slot.sh;
-#                         light_ai stopped), at most 4 jobs by default; waiting for a slot is outside the timeout
+#        BUILD_ON_A76=V   auto (default) | 1 | 0, resolved by scripts/a76_env.sh. With 1 every TU (and self-test
+#                         fixture) takes one of the A76 cores 4-7 (scripts/a76_slot.sh; light_ai stopped), at most
+#                         4 jobs by default; waiting for a slot is outside the timeout
 #        TIDY_NO_CACHE=1  no cache lookup, no store
 #        TIDY_FILES="src/a.cpp tests/b.cpp"
 #                         a subset run (#93): the self-test, rules_lint.sh (the whole tree: well under 1 s) and
@@ -87,14 +88,11 @@ if [ "$RULES_FOUND" != "$RULES_VERSION" ]; then
        "venv/bin/pip install --no-cache-dir clang-tidy==$RULES_VERSION"
   exit 1
 fi
-export BUILD_ON_A76="${BUILD_ON_A76:-0}"
+# shellcheck source=a76_env.sh
+. "$HERE/a76_env.sh"
+a76_resolve tidy "$HERE/a76_slot.sh" || exit $?   # no set -e here: a bad value or a failed preflight must end the run
 SLOT=()    # the command prefix of every clang-tidy job
-LAUNCH=""
-if [ "$BUILD_ON_A76" = 1 ]; then
-  "$HERE/a76_slot.sh" --check || exit 1
-  SLOT=("$HERE/a76_slot.sh")
-  LAUNCH="$HERE/a76_slot.sh"
-fi
+if [ -n "$LAUNCH" ]; then SLOT=("$LAUNCH"); fi
 # Two gates at once (board-check and a manual run) would clear and write the same $OUT: the second one waits.
 exec 9> "$OUT/.lock"
 if ! flock -n 9; then
