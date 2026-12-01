@@ -26,16 +26,6 @@ namespace
     }
     static_assert( cap_ink() > 0, "the charset has no 'N'" );
 
-    // The ink box of the label with its pen at (0, 0): the union of the glyphs' ink
-    // rects (the padded rects minus the border), float px.
-    struct InkBox
-    {
-        float x0 = 0.0f;
-        float y0 = 0.0f;
-        float x1 = 0.0f;
-        float y1 = 0.0f;
-    };
-
     InkBox ink_box( float sc ) noexcept
     {
         InkBox b { 1e9f, 1e9f, -1e9f, -1e9f };

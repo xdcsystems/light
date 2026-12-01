@@ -39,12 +39,6 @@ namespace
         return static_cast<int>( std::ceil( static_cast<float>( glyph_font::kLineH ) * sc ) ) + 2 * kPadY * layout_unit( sc );
     }
 
-    struct TrackCand
-    {
-        int track_idx = 0;
-        CalloutRect box {};
-    };
-
     CalloutRect make_even_bounds( const LbGeom& lb ) noexcept
     {
         const int l = lb.left & ~1;
@@ -95,15 +89,6 @@ namespace
             return 0;
         return static_cast<int64_t>( ox ) * static_cast<int64_t>( oy );
     }
-
-    struct CandEval
-    {
-        CalloutRect rect {};
-        int64_t ov_cost = 0;
-        int clamp_shift = 0;
-        int64_t total = 0;
-        int idx = 0;
-    };
 
     int find_prev_slot( const CalloutHistory& hist, int id, uint32_t gen ) noexcept
     {

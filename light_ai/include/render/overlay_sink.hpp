@@ -79,6 +79,14 @@ public:
     EncPerfWindow take_enc_perf() noexcept;
 
 private:
+    struct CanvasOverlayCtx
+    {
+        OverlaySink* sink = nullptr;
+        const GpuBoxList* boxes = nullptr;
+        const CalloutList* callouts = nullptr;
+    };
+
+private:
     void init_gpu_drawer_canvas( bool cpu_draw, const CanvasBuffer& canvas );
     void init_gpu_drawer_tensors( bool cpu_draw, const TensorSet& tensors );
     void reset_all_sources() noexcept;

@@ -5,19 +5,6 @@
 #include "core/box_math.hpp"
 #include "core/global_track.hpp"
 
-// best / second / cur rank every candidate. The *_other_* triple skips the track's own slot, so a
-// clone merge sees its best outside candidate even while the clone itself scores higher.
-struct ReidSimMatch
-{
-    int best_slot = -1;
-    float best_sim = -2.0f;
-    float second_sim = -2.0f;
-    float cur_sim = -2.0f;
-    int best_other_slot = -1;
-    float best_other_sim = -2.0f;
-    float second_other_sim = -2.0f;
-};
-
 namespace
 {
     constexpr float kReidMargin = 0.06f;
@@ -48,22 +35,6 @@ namespace
     constexpr int kMinQualityH = 112;
     constexpr float kMinQualityAspect = 1.0f;  // height / width
     constexpr float kMaxQualityAspect = 4.5f;
-
-    struct CropBounds
-    {
-        float sx = 1.0f;
-        float sy = 1.0f;
-        int min_w = 16;
-        int min_h = 32;
-    };
-
-    struct CropCand
-    {
-        ReidCropReq req {};
-        bool need_init = false;
-        int frames_since_reid = 0;
-        int idx = 0;
-    };
 
     bool any_cam_active( const GlobalTrack& g ) noexcept
     {

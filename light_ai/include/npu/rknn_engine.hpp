@@ -107,6 +107,23 @@ private:
         size_t size = 0;
     };
 
+    // Both ctors (a throwing ctor runs no dtor): destroys the context of a successful rknn_init or
+    // rknn_dup_context unless release() hands it over to ~RknnEngine().
+    class RknnCtxGuard : private NonMovable<RknnCtxGuard>
+    {
+    public:
+        explicit RknnCtxGuard( rknn_context ctx ) noexcept : ctx_( ctx ) {}
+        ~RknnCtxGuard()
+        {
+            if ( ctx_ )
+                rknn_destroy( ctx_ );
+        }
+        void release() noexcept { ctx_ = 0; }
+
+    private:
+        rknn_context ctx_;
+    };
+
 private:
     // The constructors' second step: the input / output attributes of ctx_ and the input dims. Throws.
     void query_attrs();

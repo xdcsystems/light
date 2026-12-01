@@ -19,14 +19,7 @@
 namespace
 {
     // HANDLER CONVENTION: 0 = error, nonzero = success (per ini.h:
-    // "nonzero on success, zero on error") -- the returns below follow it; 
-    struct CfgFileCtx
-    {
-        Config* cfg;
-        const OptionRegistry* reg;
-        const Log* log;
-    };
-
+    // "nonzero on success, zero on error") -- the returns below follow it.
     // Normalization: leading dashes stripped, '_' -> '-', then the
     // "--" prefix re-attached -- both `net_h264 = true` and
     // `--net-h264 = true` land on the same table row.

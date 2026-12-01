@@ -162,11 +162,32 @@ private:
     // fill_until( kPollMs ) cut to what is left before deadline: a server that
     // drips a byte per window no longer resets the watchdog forever (M-15).
     BufferedSocket::Fill fill_before( std::chrono::steady_clock::time_point deadline );
-    // The wait policies of feed_part, defined in net_mjpeg_source.cpp (plain
-    // structs, no virtuals): how the next bytes are waited for, when a part
-    // deadline is armed, and which wait result leaves the part pending.
-    struct PollWait;      // step_nonblocking_part
-    struct PartDeadline;  // read_part
+    // The wait policies of feed_part (plain structs, no virtuals; methods
+    // defined out-of-line in net_mjpeg_source.cpp): how the next bytes are
+    // waited for, when a part deadline is armed, and which wait result leaves
+    // the part pending.
+    struct PollWait  // step_nonblocking_part
+    {
+        void arm( const NetMjpegSource& src ) const noexcept;
+        BufferedSocket::Fill next( NetMjpegSource& src );
+        bool pending( BufferedSocket::Fill r ) const noexcept;
+
+    public:
+        int wait_ms = 0;
+    };
+
+    struct PartDeadline  // read_part
+    {
+        using clk = std::chrono::steady_clock;
+
+        void arm( const NetMjpegSource& src );
+        BufferedSocket::Fill next( NetMjpegSource& src ) const;
+        bool pending( BufferedSocket::Fill r ) const noexcept;
+
+    public:
+        clk::time_point head = clk::time_point::max();
+        clk::time_point body = clk::time_point::max();
+    };
     // The one feed / consume loop of a part into slot: Part, Oversized (a
     // Desync of the reader: resynced), Pending (wait.pending() of the last
     // fill: the part and rx_slot_ are kept), else resynced: Desync on a full

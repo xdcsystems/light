@@ -33,6 +33,19 @@ class Pipeline : private NonMovable<Pipeline>
         Fatal        // unrecoverable source error: the reason travels in the Status out-param; run() returns it (exit code 1)
     };
 
+    // Hands the buffer of a pre-decoded source back (SourceChannel::release_frame) when the scope that reads its fd
+    // ends, on every path; a no-op for a packet source.
+    class FrameRelease : private NonMovable<FrameRelease>
+    {
+    public:
+        FrameRelease( SourceChannel& ch, const EncodedFrame& f ) noexcept : ch_( ch ), f_( f ) {}
+        ~FrameRelease() { ch_.release_frame( f_ ); }
+
+    private:
+        SourceChannel& ch_;
+        const EncodedFrame& f_;
+    };
+
 public:
     // stop: set by SignalWaiter on SIGINT/SIGTERM; log: the process diagnostics.
     // Both are owned by main() and outlive the Pipeline.

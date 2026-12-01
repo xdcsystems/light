@@ -21,6 +21,7 @@
 #   custom-no-printf, custom-no-std-stream  not in the test harness (a file directly in tests/: check.hpp,
 #                                           test_main.cpp, ... print with them); custom-no-std-stream also not in
 #                                           src/main.cpp, the one owner of std::cout / std::cerr.
+#   custom-no-cpp-record                    only src/**/*.cpp (tests/*.cpp and .hpp headers are exempt).
 #   (clang-query takes a regex string as written: "[.]" for a dot, never "\\.")
 Checks: '-*,readability-function-cognitive-complexity,misc-const-correctness,custom-*'
 WarningsAsErrors: '*'
@@ -204,4 +205,13 @@ CustomChecks:
     Diagnostic:
       - BindName: d
         Message: "catch (...): only the documented startup sites (CONTRIBUTING, Error & Exception Model)"
+        Level: Warning
+  # Types in headers only: no class/struct/union definitions in src/**/*.cpp (anonymous namespace or otherwise).
+  # Keeps types discoverable, reusable, and unit-testable; tests/*.cpp fakes/tables stay exempt.
+  - Name: no-cpp-record
+    Query: |
+      match cxxRecordDecl(isDefinition(), unless(isImplicit()), unless(isLambda()), unless(isTemplateInstantiation()), isExpansionInFileMatching("/src/.*[.]cpp$")).bind("d")
+    Diagnostic:
+      - BindName: d
+        Message: "class/struct/union defined in a .cpp file: move the type to a header (.hpp) (CONTRIBUTING, Coding Rules)"
         Level: Warning
