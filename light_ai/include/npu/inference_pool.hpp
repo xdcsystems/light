@@ -14,6 +14,11 @@
 // from work_q_ (under work_mx_), bind the slot's tensor into their own engine,
 // and run with their own Decode copy.
 //
+// NPU core 2: on rknpu 0.9.8 two concurrent job submits to one core caused a
+// kernel Oops in rknpu_job_next (https://github.com/rockchip-linux/kernel/issues/329).
+// Where Re-ID may share core 2 with a pool engine, that engine's run() and the
+// Re-ID run() take one PiMutex (shared_reid_mutex()).
+//
 // Completion wakeup: a worker adds 1 to the done_fd() eventfd after every
 // finish_work(), so the pipeline thread can poll() it next to the source fds.
 // The caller's order is clear_done_fd(), then collect what is ready, then
@@ -101,6 +106,7 @@ public:
       , opts_( opts )
       , n_workers_( cfg.pool >= kMaxWorkers ? kMaxWorkers : 1 )
       , n_slots_( n_workers_ >= kMaxWorkers ? kMaxSlots : 1 )
+      , infer_core_( cfg.core )
     {
         for ( int s = 0; s < n_slots_; ++s )
             slots_[static_cast<size_t>( s )].set_free_signal( &free_mx_, &free_cv_ );
@@ -152,6 +158,16 @@ public:
         for ( int k = 0; k < n_slots_; ++k )
             set.push( tensor( k ) );
         return set;
+    }
+
+    // Mutex serializing rknn_run() on NPU core 2 whenever Re-ID may share that core
+    // with a pool engine: pool == 3 (engines_[2]), or pool == 1 with core == 0 (AUTO)
+    // or core == 7 (0+1+2) (engines_[0]). Nullptr when Re-ID runs on a disjoint core.
+    light_ai::platform::PiMutex* shared_reid_mutex() const noexcept
+    {
+        if ( n_workers_ >= kMaxWorkers || ( n_workers_ == 1 && ( infer_core_ == 0 || infer_core_ == 7 ) ) )
+            return &core2_run_mx_;
+        return nullptr;
     }
 
     // --- pipeline thread -------------------------------------------------
@@ -450,7 +466,7 @@ private:
                 continue;
             InferOutput out {};
             if ( eng.bind_input_slot( k ).ok() )
-                run_job( eng, dec, job, out );
+                run_job( w, eng, dec, job, out );
             slot.finish_work( out );
             if ( done_fd_ >= 0 )  // after finish_work(): a woken pipeline thread sees the slot Done
             {
@@ -460,8 +476,17 @@ private:
         }
     }
 
-    // One job on the worker thread: inference, then the postprocess.
-    void run_job( const Engine& eng, Decode& dec, const InferJob& job, InferOutput& out ) const
+    // eng.run(), under core2_run_mx_ when its core may also run Re-ID. The lock covers run() alone.
+    bool run_engine( const Engine& eng, bool share_core ) const
+    {
+        if ( !share_core )
+            return eng.run().ok();
+        const std::lock_guard<light_ai::platform::PiMutex> lk( core2_run_mx_ );
+        return eng.run().ok();
+    }
+
+    // One job on worker w's thread: inference, then the postprocess. infer_ms includes the wait for core 2.
+    void run_job( int w, const Engine& eng, Decode& dec, const InferJob& job, InferOutput& out ) const
     {
         out.dets.clear();
         out.npu_ok = false;
@@ -469,8 +494,10 @@ private:
         out.post_ms = 0.0;
         if ( !job.rga_ok )
             return;  // the tensor holds no valid frame: the NPU is skipped
+        const bool share_core = ( n_workers_ >= kMaxWorkers && w == kMaxWorkers - 1 ) ||
+                ( n_workers_ == 1 && ( infer_core_ == 0 || infer_core_ == 7 ) );
         const auto t0 = Timings::clk::now();
-        const bool ran = eng.run().ok();
+        const bool ran = run_engine( eng, share_core );
         out.infer_ms = ms( t0, Timings::clk::now() );
         if ( !ran )
             return;
@@ -487,6 +514,7 @@ private:
     const PoolOptions opts_;
     const int n_workers_;
     const int n_slots_;
+    const int infer_core_;  // InferConfig::core
     std::vector<Engine> engines_;
     std::array<InferSlot, kMaxSlots> slots_ {};
     mutable light_ai::platform::PiMutex free_mx_;
@@ -498,6 +526,7 @@ private:
     PodRing<int, kMaxSlots> fifo_ {};  // slot indices in submit order; pipeline thread only
     mutable int next_slot_ = 0;
     std::array<LbGeom, kMaxSlots> last_lb_ {};
+    mutable light_ai::platform::PiMutex core2_run_mx_;  // before workers_: outlives them
     int done_fd_ = -1;  // before workers_: open while they run, closed by stop_workers() after the joins
     std::array<JoiningThread, kMaxWorkers> workers_ {};  // last: joined before everything above dies
 };

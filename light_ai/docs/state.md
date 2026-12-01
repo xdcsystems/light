@@ -4243,3 +4243,39 @@ lock-in and `18.4 %` `unbound_ambiguous`). Single-threaded `core/` logic; the me
   cases cover the size profile and the switch of a weak binding.
 - Checks: `76` unit suites / `11,462` checks and `12` TSan suites / `6,322` checks.
 - Not run: live camera runs; the 2-camera clips have not been replayed with either change.
+
+## Re-ID input DMA sync and stable `--pool 3` + Re-ID on `rknpu v0.9.8`, Tier 2 (branch `fix/reid-input-sync-and-pool3-core2`, 2026-12-01)
+
+Both bugs come from field tests on the RK3588 board; neither was reproduced again on this branch.
+
+- Re-ID input: after the `FP16 -> UINT8` switch (`pass_through = 0`) `prepare_input_attr()` updated `size` but left
+  `size_with_stride` at the `FP16` value (`196608` instead of `98304`, the size of each input slot). `ReidWorker` also
+  synced only the output, not the cacheable `system-dma32` input slot that RGA writes by DMA. Field symptom on a
+  healthy model (`osnet_x1_0_msmt17_bnneck_fused.rknn`, no BN nodes, `cos(RKNN, ONNX) > 0.99`): the first run of a slot
+  gave a normal vector, from the second run of the same slot the embeddings collapsed to `0.96`-`0.988`. Fix: set
+  `size_with_stride`, and call `RknnEngine::sync_input_from_device()` (`dma::DmaSync` read bracket +
+  `dma::cache_drop`) before each Re-ID run. The two changes were not measured separately.
+- Kernel Oops: on `rknpu v0.9.8`, two or more concurrent `rknpu_submit_ioctl()` calls on one NPU core ended in
+  `rknpu_job_next.part.0+0x84` (NULL write into `todo_list`). Reached by `--pool 3` plus the Re-ID context on
+  `RKNN_NPU_CORE_AUTO`, and by `--pool 0/1` with `--core 0` (`AUTO`, the default) or `7`. Fix: Re-ID takes a fixed core
+  (`reid_cfg::choose_reid_core_mask`: core 0 for pool 1 with `--core 4`, else core 2). Where a YOLO engine can use
+  core 2 (`--pool 3`; pool 1 with `--core 0` / `7`), `InferencePool::shared_reid_mutex()` (a `PiMutex`) is held around
+  both `rknn_run()` calls only; `infer_ms` includes the wait. With `--pool 3`, cores 0 and 1 never take it.
+- The `reid worker` thread moved from the A76 to the A55 cluster (`pin_current_thread_to_little_cores`,
+  `SCHED_OTHER`). Rationale, not a measurement: its CPU work is only ioctls and a 512-D L2 norm (estimate
+  `< 0.05 ms`), so it need not compete with `pipeline main` (prio 80) and the NPU workers (prio 70);
+  `PTHREAD_PRIO_INHERIT` raises it to prio 70 while an NPU worker waits for core 2.
+- Rule 9 primary sources: the [dma-buf CPU access contract](https://docs.kernel.org/driver-api/dma-buf.html) (and the
+  rationale in `include/media/dma_sync.hpp`),
+  [sched_setaffinity(2)](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html),
+  [sched(7)](https://man7.org/linux/man-pages/man7/sched.7.html),
+  [rockchip-linux/kernel#329](https://github.com/rockchip-linux/kernel/issues/329) plus the Oops reproduced on this
+  board.
+- Known anti-patterns we avoid: `RKNN_NPU_CORE_AUTO` next to per-core contexts; a lock wider than `rknn_run()`; a
+  lock without priority inheritance between an RT and a `SCHED_OTHER` thread.
+- Checks: `76` unit suites / `11,481` checks and `12` TSan suites / `6,329` checks.
+- Waivers (granted by the user): no Tier 2 fuzzer (no new parser or complex state machine: a `PiMutex` around `run()`,
+  an SDK-free mask choice and the reuse of `dma::DmaSync` / `cache_drop`); the gate and the replay run from the main
+  session, without `board-check`, `state.json` or `ledger.json`; no live camera runs.
+- Not run: live camera runs, so the Oops fix, the embedding fix, the FPS cost of the lock (expected `< 0.2 %`) and the
+  A55 move (no ablation) are not measured on this branch; the Tier 2 fuzzer; Layer A with `--pool 1`.

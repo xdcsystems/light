@@ -8,6 +8,10 @@
 #include "npu/rknn_engine.hpp"
 #include "core/rga_limits.hpp"  // rgb888_stride_ok: the input rows every consumer reads
 #include "media/dma_heap.hpp"
+// Rule 9: the input slots are cacheable system-dma32 buffers that RGA writes by non-coherent DMA, so the CPU cache is
+// synced and dropped before the NPU reads them (rationale: media/dma_sync.hpp).
+// https://docs.kernel.org/driver-api/dma-buf.html
+#include "media/dma_sync.hpp"
 
 namespace
 {
@@ -294,6 +298,7 @@ Status RknnEngine::prepare_input_attr( uint32_t& out_in_size, uint32_t& out_row_
             ? ( raw_sz >= packed_u8 ? raw_sz : packed_u8 )
             : packed_u8;
     in_attr_.size = in_size;
+    in_attr_.size_with_stride = in_size;  // else the native-type value stays (FP16: twice the UINT8 slot)
 
     out_in_size = in_size;
     out_row_bytes = row_bytes;
@@ -451,6 +456,18 @@ void RknnEngine::sync_output( size_t i ) const noexcept
 {
     if ( ctx_ && i < out_mems_.size() && out_mems_[i] )
         rknn_mem_sync( ctx_, out_mems_[i], RKNN_MEMORY_SYNC_FROM_DEVICE );
+}
+
+void RknnEngine::sync_input_from_device( int slot ) const noexcept
+{
+    if ( !ctx_ || slot < 0 || slot >= static_cast<int>( in_mems_.size() ) || !in_mems_[static_cast<size_t>( slot )] )
+        return;
+    const rknn_tensor_mem* m = in_mems_[static_cast<size_t>( slot )];
+    if ( m->fd >= 0 && m->virt_addr != nullptr && m->size > 0 )
+    {
+        const dma::DmaSync sync( m->fd, false );
+        dma::cache_drop( m->virt_addr, m->size );
+    }
 }
 
 Status RknnEngine::run() const
