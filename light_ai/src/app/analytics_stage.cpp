@@ -46,13 +46,14 @@ void AnalyticsStage::ReidAuxBuf::reset() noexcept
 
 AnalyticsStage::AnalyticsStage( const Log& log ) : log_( log ) {}
 
-void AnalyticsStage::init( const InferConfig& cfg, int model_w, int model_h, int pool_size )
+void AnalyticsStage::init( const InferConfig& cfg, int model_w, int model_h, int pool_size,
+                           light_ai::platform::PiMutex* reid_npu_mx )
 {
     model_w_ = model_w;
     model_h_ = model_h;
     global_tracks_.set_sim_thr( cfg.reid_thr );
     if ( !cfg.reid_model.empty() )
-        start_reid( cfg, pool_size );
+        start_reid( cfg, pool_size, reid_npu_mx );
 }
 
 void AnalyticsStage::init_box_logs( const std::string& box_log, int nsrc, bool write_ts )
@@ -93,10 +94,10 @@ bool AnalyticsStage::sync_attach_seq( int src, uint32_t seq ) noexcept
 // input needs one RGA pass per crop; up to 64x, crop_resize takes two passes
 // through reid_aux_. Beyond 64x, or with no aux buffer, a part of the crops
 // would fail, so Re-ID stays off and recognition runs on without it.
-void AnalyticsStage::start_reid( const InferConfig& cfg, int pool_size )
+void AnalyticsStage::start_reid( const InferConfig& cfg, int pool_size, light_ai::platform::PiMutex* reid_npu_mx )
 {
     reid_aux_.reset();
-    reid_worker_.emplace( cfg.reid_model.c_str(), pool_size, cfg.core, log_ );
+    reid_worker_.emplace( cfg.reid_model.c_str(), pool_size, cfg.core, log_, reid_npu_mx );
     const int rw = reid_worker_->input_width();
     const int rh = reid_worker_->input_height();
     if ( !rga_limits::reid_crop_needs_aux( model_w_, model_h_, rw, rh ) )

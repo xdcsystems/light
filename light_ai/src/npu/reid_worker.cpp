@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -10,21 +11,10 @@
 
 namespace
 {
-    // The NPU core of Re-ID, away from YOLO where it can be:
-    //   pool 3: YOLO pins one engine per core (0/1/2) -> AUTO (the runtime default);
-    //   pool 1, --core 4 (YOLO on core 2) -> core 0;
-    //   pool 1, --core 7 (YOLO on all three cores) -> AUTO;
-    //   pool 1, any other --core (0 = AUTO, 1/2 = core 0/1, 3 = cores 0+1) -> core 2.
-    unsigned choose_reid_core_mask( int pool_size, int infer_core ) noexcept
-    {
-        if ( pool_size > 1 )
-            return static_cast<unsigned>( RKNN_NPU_CORE_AUTO );
-        if ( infer_core == static_cast<int>( RKNN_NPU_CORE_2 ) )
-            return static_cast<unsigned>( RKNN_NPU_CORE_0 );
-        if ( infer_core == static_cast<int>( RKNN_NPU_CORE_0_1_2 ) )
-            return static_cast<unsigned>( RKNN_NPU_CORE_AUTO );
-        return static_cast<unsigned>( RKNN_NPU_CORE_2 );
-    }
+    // reid_cfg::choose_reid_core_mask() (SDK-free) returns these rknn_core_mask values as plain numbers.
+    static_assert( static_cast<unsigned>( RKNN_NPU_CORE_0 ) == 1U && static_cast<unsigned>( RKNN_NPU_CORE_2 ) == 4U &&
+                           static_cast<unsigned>( RKNN_NPU_CORE_0_1_2 ) == 7U,
+                   "rknn_core_mask values drifted" );
 
     // The output types extract_embedding() converts: keep the two in step.
     bool is_supported_reid_output_type( rknn_tensor_type tp ) noexcept
@@ -48,8 +38,8 @@ namespace
         if ( !io_st.ok() )
             throw std::runtime_error( std::string( "reid: setup_io failed: " ) + io_st.what() );
 
-        // Pool 1 avoids colliding with YOLO's configured NPU core; pool 3 uses NPU auto.
-        const unsigned mask = choose_reid_core_mask( pool_size, infer_core );
+        // Always one fixed core, never AUTO; where a YOLO engine may use it too, the two run() calls are serialized.
+        const unsigned mask = reid_cfg::choose_reid_core_mask( pool_size, infer_core );
         static_cast<void>( eng.set_core_mask( mask ) );
 
         if ( eng.input_width() < 32 || eng.input_height() < 32 )
@@ -66,6 +56,16 @@ namespace
                    << " -> " << out_dim << "-D, slots=" << reid_cfg::kReidSlots
                    << ", core_mask=0x" << std::hex << mask << std::dec << ")\n";
         return eng;
+    }
+
+    // engine.run(), under mx when a YOLO engine shares the NPU core (nullptr: no lock). The lock covers run() alone.
+    // https://github.com/rockchip-linux/kernel/issues/329
+    bool run_locked( const RknnEngine& engine, light_ai::platform::PiMutex* mx ) noexcept
+    {
+        if ( mx == nullptr )
+            return engine.run().ok();
+        const std::lock_guard<light_ai::platform::PiMutex> lk( *mx );
+        return engine.run().ok();
     }
 
     bool extract_embedding( const rknn_tensor_attr& attr, const int8_t* raw, ReidResult& res ) noexcept
@@ -116,7 +116,10 @@ bool ReidWorker::EngineRunner::operator()( const ReidJob& job, ReidResult& res )
     if ( !engine )
         return false;
     const auto t0 = std::chrono::steady_clock::now();
-    bool ok = engine->bind_input_slot( job.slot ).ok() && engine->run().ok();
+    engine->sync_input_from_device( job.slot );  // RGA wrote the crop by DMA
+    bool ok = engine->bind_input_slot( job.slot ).ok();
+    if ( ok )
+        ok = run_locked( *engine, npu_core_mx );
     if ( ok )
     {
         engine->sync_output( 0 );
@@ -143,17 +146,21 @@ double ReidWorker::take_max_ms() noexcept
     return static_cast<double>( ns ) * 1e-6;
 }
 
-void ReidWorker::BigCorePin::operator()() const noexcept
+void ReidWorker::LittleCorePin::operator()() const noexcept
 {
     if ( log == nullptr )
         return;
     // Once at the reid worker thread start (BasicReidQueue::worker_loop, before its job loop), not the frame path.
     prefault_current_thread_stack();
-    pin_current_thread_rt( "reid worker", -1, 0, *log );
+    // Rule 9: the CPU work here (ioctls, a 512-D L2 norm) is under 0.05 ms, so the A55 cluster keeps it off the RT
+    // threads on the A76 cores; the PTHREAD_PRIO_INHERIT of the core-2 PiMutex prevents priority inversion.
+    // Links: sys/cpu_affinity.hpp.
+    pin_current_thread_to_little_cores( "reid worker", *log );
 }
 
-ReidWorker::ReidWorker( const char* model_path, int pool_size, int infer_core, const Log& log )
+ReidWorker::ReidWorker( const char* model_path, int pool_size, int infer_core, const Log& log,
+                        light_ai::platform::PiMutex* npu_core_mx )
   : engine_( make_reid_engine( model_path, pool_size, infer_core, log ) )
-  , queue_( EngineRunner { &engine_, &max_ns_ }, BigCorePin { &log } )
+  , queue_( EngineRunner { &engine_, &max_ns_, npu_core_mx }, LittleCorePin { &log } )
 {
 }

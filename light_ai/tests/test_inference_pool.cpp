@@ -27,6 +27,7 @@
 #include "npu/dup_context_tag.hpp"
 #include "npu/infer_slot.hpp"
 #include "npu/inference_pool.hpp"
+#include "platform/pi_mutex.hpp"
 #include "suites.hpp"
 
 namespace
@@ -674,6 +675,41 @@ namespace
             CHECK( t, p.collect( r ) && r.job.frame == 1 );
         }
     }
+
+    // shared_reid_mutex(): which modes share NPU core 2 with Re-ID, and that run() waits for it.
+    void shared_reid_mutex_contract( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        struct Mode
+        {
+            int pool;
+            int core;
+            bool shared;
+        };
+        for ( const Mode& m : { Mode { 3, 0, true }, Mode { 1, 0, true }, Mode { 1, 7, true }, Mode { 1, 1, false },
+                                Mode { 1, 2, false }, Mode { 1, 3, false }, Mode { 1, 4, false } } )
+        {
+            FakeNpu npu;
+            const Pool p( pool_cfg( m.pool, m.core ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+            CHECK( t, ( p.shared_reid_mutex() != nullptr ) == m.shared );
+        }
+        // Held before the submit, so no start race: the worker cannot enter run() until the unlock.
+        FakeNpu npu;
+        Pool p( pool_cfg( 1, 7 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+        light_ai::platform::PiMutex* const mx = p.shared_reid_mutex();
+        CHECK( t, mx != nullptr );
+        if ( mx == nullptr )
+            return;
+        std::unique_lock<light_ai::platform::PiMutex> lk( *mx );  // after p: released before ~Pool()
+        CHECK( t, p.submit( p.try_acquire(), job( 1 ) ) );
+        CHECK( t, poll_in( p.done_fd(), 20 ) == 0 && npu.runs.load() == 0 );
+        lk.unlock();
+        CHECK_EQ( t, poll_in( p.done_fd(), 200 ), 1 );
+        InferResult r;
+        CHECK( t, p.collect( r ) && r.job.frame == 1 );
+    }
 }  // namespace
 
 void test_inference_pool( TestRun& t )
@@ -690,4 +726,5 @@ void test_inference_pool( TestRun& t )
     discard_by_source( t );
     shutdown_with_work_in_flight( t );
     done_fd_wakeup( t );
+    shared_reid_mutex_contract( t );
 }

@@ -23,6 +23,7 @@
 #include "media/rga_resizer.hpp"
 #include "npu/infer_slot.hpp"
 #include "npu/reid_worker.hpp"
+#include "platform/pi_mutex.hpp"
 #include "render/box_smoother.hpp"
 
 class AnalyticsStage : private NonMovable<AnalyticsStage>
@@ -61,7 +62,9 @@ public:
 
     // Configures model dimensions, global track similarity threshold, and
     // starts the optional Re-ID worker when enabled and within RGA limits.
-    void init( const InferConfig& cfg, int model_w, int model_h, int pool_size );
+    // reid_npu_mx: InferencePool::shared_reid_mutex() for the worker; it must outlive this stage.
+    void init( const InferConfig& cfg, int model_w, int model_h, int pool_size,
+               light_ai::platform::PiMutex* reid_npu_mx = nullptr );
 
     // Opens per-source --box-log files at run() start; write_ts adds the
     // <file>.ts sidecar of each (--box-log-ts).
@@ -89,7 +92,7 @@ public:
     const Tracker& tracker( int src ) const noexcept { return an_[static_cast<size_t>( src )].tracker; }
 
 private:
-    void start_reid( const InferConfig& cfg, int pool_size );
+    void start_reid( const InferConfig& cfg, int pool_size, light_ai::platform::PiMutex* reid_npu_mx = nullptr );
     // Fills reid_aux_ with a dma-buf of bytes, system-dma32 first; false: none.
     bool alloc_reid_aux( size_t bytes ) noexcept;
     void drain_reid_results() noexcept;

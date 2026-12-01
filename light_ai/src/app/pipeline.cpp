@@ -105,7 +105,7 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
     pre_.init( cfg_.cal, model_w, model_h, eng.input_stride_bytes(), tensors );
     sources_.configure( cfg_.sources, model_w, model_h );
 
-    analytics_.init( cfg_.infer, model_w, model_h, pool_.size() );
+    analytics_.init( cfg_.infer, model_w, model_h, pool_.size(), pool_.shared_reid_mutex() );
 
     // Before output_.init(): a single view live at startup gives the stream its
     // real aspect. output_.init() then takes ~150 ms after STREAMON / connect:
