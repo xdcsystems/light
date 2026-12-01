@@ -292,6 +292,7 @@ Status Pipeline::run()
     SourceSupervisor::SourceProber prober( sources_.sources(), sources_.locator(), log_ );
     prober.start();
     analytics_.init_box_logs( cfg_.box_log, sources_.size(), cfg_.box_log_ts );
+    analytics_.init_reid_log( cfg_.reid_log );
     prefault_current_thread_stack();
     pin_current_thread_rt( "pipeline main", 4, 80, log_ );
 

@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: RK3588](https://img.shields.io/badge/Platform-RK3588%20(aarch64)-green.svg)](docs/development.md#prerequisites)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](CMakeLists.txt)
-[![Tests: 76 suites / 11333 checks](https://img.shields.io/badge/Unit%20Tests-76%20suites%20%2F%2011333%20checks-brightgreen.svg)](docs/development.md#tests)
+[![Tests: 76 suites / 11388 checks](https://img.shields.io/badge/Unit%20Tests-76%20suites%20%2F%2011388%20checks-brightgreen.svg)](docs/development.md#tests)
 
 Zero-copy hardware-accelerated object detection, Kalman tracking, optional OSNet cross-camera Re-ID, and multi-camera H.264 streaming pipeline for Rockchip RK3588 (`V4L2` / HTTP MJPEG → `MPP` decode → `RGA3` letterbox & rotation → `RKNN` NPU + async Re-ID → `Mali G610` EGL/GLES box, EN/RU callout & trail overlay → `MPP` H.264 / MPEG-TS). Built in C++17 with no GStreamer, no OpenCV, no CPU pixel copies, and no virtual dispatch on the frame path.
 
@@ -39,7 +39,7 @@ Sample output frames captured directly from the encoded H.264 preview stream on 
 Run from `light_ai/`:
 
 ```bash
-# 1. Release build + host unit tests (76 suites / 11,333 checks) + TSan (12 suites / 6,321 checks) + 2-pass clang-tidy
+# 1. Release build + host unit tests (76 suites / 11,388 checks) + TSan (12 suites / 6,322 checks) + 2-pass clang-tidy
 ./scripts/build.sh
 
 # 2. Host unit + TSan tests standalone (no Rockchip/FFmpeg/EGL SDKs needed)
@@ -117,9 +117,9 @@ ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzedurati
 - **File ownership after `sudo`:** Restore ownership of `build/cal.ppm` / `dataset/` created under `sudo` with `sudo -n chown -R "$(id -un):" build dataset`.
 
 <details>
-<summary>🔹 <kbd>Expand</kbd> <strong>Full CLI &amp; INI option reference (31 options + <code>--help</code> in <code>src/config/option_registry.cpp</code>)</strong></summary>
+<summary>🔹 <kbd>Expand</kbd> <strong>Full CLI &amp; INI option reference (32 options + <code>--help</code> in <code>src/config/option_registry.cpp</code>)</strong></summary>
 
-All **31 options** (plus `--help` / `-h`) are shared between the CLI parser and `--config` INI files (up to **4** video sources across `1×1`, `2×1`, or `2×2` grid). INI files (`key = value`) are applied **before** CLI flags so CLI flags always override. Missing camera nodes fall back via `UsbNodeLocator`; busy nodes stay `Detached` and are retried every `2 s` by `SourceProber`.
+All **32 options** (plus `--help` / `-h`) are shared between the CLI parser and `--config` INI files (up to **4** video sources across `1×1`, `2×1`, or `2×2` grid). INI files (`key = value`) are applied **before** CLI flags so CLI flags always override. Missing camera nodes fall back via `UsbNodeLocator`; busy nodes stay `Detached` and are retried every `2 s` by `SourceProber`.
 
 | Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description & Default |
 |---|---|
@@ -155,6 +155,7 @@ All **31 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | `--dump-cal` | Dump first eligible model-input frame to `build/cal.ppm` (or `<cal-dir>/cal.ppm`) *(default: `false`)*. |
 | `--box-log` | `<path>` — Write per-frame raw vs. smoothed bounding-box CSV (`A/B` / Layer A) *(default: `""`, off)*. |
 | `--box-log-ts` | Also write the `<box-log>.ts` sidecar (`frame,ts_us,src_w,src_h` per frame) for `tools/person_jitter.cpp --ts`; requires `--box-log` *(default: `false`)*. |
+| `--reid-log` | `<path>` — Write one cross-camera CSV of Re-ID gallery decisions (columns `frame,ts_us,src,local_id,gen,global_id,best_gid,best_sim,second_sim,cur_sim,decision,crop_w,crop_h`); rejected when `--reid-model` is `none` / `off` *(default: `""`, off)*. |
 
 - **`--net-src rtsp://`:** H.264 only, decoded by RKVDEC. The defaults suit Wi-Fi cameras: RTP over TCP and, when neither the command line nor the INI file sets `--rtsp-jitter-ms`, a `150 ms` jitter buffer, announced by a `config:` warning on stderr; `--rtsp-jitter-ms 0` (INI `rtsp_jitter_ms = 0`) turns the buffer off. `--rtsp-transport auto` takes RTP over UDP first, TCP when the UDP session or its first picture fails; `tcp` (the default) and `udp` force one transport, with no fallback. FFmpeg's H.264 parser holds each access unit until the next one starts (one frame interval inside `av_read_frame()`, not visible in the pipeline's own latency figures). The parser cannot be switched off: without it FFmpeg returns every RTP payload (an FU-A fragment) as a packet of its own and does not pass on the RTP marker bit that ends a unit. Credentials in the URL are masked in the program's own log lines; FFmpeg's log lines are not filtered. With `--rtsp-jitter-ms B` (`B > 0`) each compressed access unit is held until its RTP capture time + `B` on a second A55 thread before it is decoded (a fixed ring of `24` units, at most `512 KiB` each, no decoded picture queued). Late units are decoded without a sleep, so the delay returns to `B` after a longer gap; a lagging queue skips only to a key frame, and a full queue without one resets the decoder. A unit over `512 KiB` is refused and also resets the decoder. The ring bounds the frame rate: up to `45 fps` at `500 ms`, `60 fps` up to `350 ms` (for a stream without jitter; uneven timing leaves less room); above that it fills in steady state, units are skipped or the decoder is reset on every key interval, and the first such reset is logged. The capture clock follows a lasting rise of the network delay by `1/128` of the difference per unit, `100 us` at most (`3.0 ms/s` at `30 fps`; slower under `12.8 ms` of difference). The `rtsp: session closed` line always shows how far the units arrived behind that clock (`net_jitter_max_ms`, and `net_jitter_hist`: six bins of `recv_us - cap_us` in ms, in this order: `[0, 30)`, `[30, 60)`, `[60, 90)`, `[90, 120)`, `[120, 150)`, `150` and over; a negative difference counts as `0`) and, with the buffer, adds the `jitter_*` counters. Memory with `B > 0`: each source keeps `25` unit buffers (`24` slots and the pacer's own) with `64 KiB` reserved each; a buffer that receives a unit over `64 KiB` grows to `512 KiB` once and never shrinks while the source lives (reconnects included), so a long 24/7 run can reach the bound of `25 x 512 KiB = 12.5 MiB` per source. The pacer thread's `512 KiB` stack (instead of the default `8 MiB`) does not depend on the unit sizes: that saving is permanent.
 - **`--net-src` DNS resolution (`http://`; for `rtsp://` FFmpeg resolves a host name with a blocking lookup that a stop does not cut short, so prefer a numeric address):** A numeric IPv4 host needs no DNS; a hostname is resolved on every (re)connect without blocking the prober for long — lookup is bounded to `5 s` (plus up to `5 s` for TCP connect) and abandoned within `100 ms` on stop. A lookup glibc cannot cancel is waited for at exit, at most the resolver's own timeout (`/etc/resolv.conf` `timeout` × `attempts` per nameserver).

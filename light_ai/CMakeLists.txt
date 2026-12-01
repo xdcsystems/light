@@ -95,7 +95,16 @@ message(STATUS "RKNN lib:     ${RKNN_RT_LIBRARY}")
 set(CMAKE_BUILD_RPATH "/usr/local/lib")
 set(CMAKE_INSTALL_RPATH "/usr/local/lib")
 
+# The SDK-free tracker, built once and linked into light_ai and person_jitter: one compile-DB entry per TU.
+add_library(light_ai_tracker OBJECT
+    src/core/tracker.cpp
+    src/core/associator.cpp
+    src/core/trail_window.cpp
+)
+target_include_directories(light_ai_tracker PRIVATE include)
+
 add_executable(light_ai
+    $<TARGET_OBJECTS:light_ai_tracker>
     src/main.cpp
     src/source/camera_v4l2.cpp
     src/media/mpp_decoder.cpp
@@ -116,7 +125,6 @@ add_executable(light_ai
     src/net/tcp_avio.cpp
     src/net/net_preview.cpp
     src/net/net_encoder.cpp
-    src/core/tracker.cpp
     src/render/gpu_box_drawer.cpp
     src/source/net_mjpeg_source.cpp
     src/source/net_rtsp_source.cpp
@@ -145,10 +153,8 @@ add_executable(light_ai
     src/core/http_head.cpp
     src/core/multipart_reader.cpp
     src/core/yolo_decoder.cpp
-    src/core/associator.cpp
     src/core/auto_orient.cpp
     src/core/global_track.cpp
-    src/core/trail_window.cpp
     src/platform/buffered_socket.cpp
     src/source/mjpeg_slot_pool.cpp
     src/net/encoder_frame_pool.cpp
@@ -164,6 +170,13 @@ add_executable(light_ai
     externals/inih/ini.c
 )
 target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
+
+# Offline display-jitter probe over a --box-log CSV (tools/person_jitter.cpp), host only.
+add_executable(person_jitter
+    tools/person_jitter.cpp
+    $<TARGET_OBJECTS:light_ai_tracker>
+)
+target_include_directories(person_jitter PRIVATE include)
 
 target_include_directories(light_ai PRIVATE
     include
@@ -225,3 +238,5 @@ target_compile_options(light_ai PRIVATE
     ${TARGET_CPU_FLAGS_LIST}
     -Wall -Wextra
 )
+target_compile_options(light_ai_tracker PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra)
+target_compile_options(person_jitter PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra -Werror)
