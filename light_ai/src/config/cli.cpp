@@ -5,6 +5,7 @@
 // orchestration (pre-pass, argv loop, cross-field checks).
 // Precedence: defaults < config file < CLI.
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -184,11 +185,22 @@ CliOptions::ParseStatus CliOptions::parse( int argc, char** argv )
         return ParseStatus::Error;
     if ( cfg_.sources.empty() )
         cfg_.sources.push_back( { SourceKind::V4L2, "/dev/video20" } );
-    // After both layers: the sources may come from either one, in any order with the option.
+    if ( validate() != 0 )
+        return ParseStatus::Error;
+    // After both layers: the sources may come from either one, in any order with the options.
+    // After validate(): a rejected configuration gets no notice.
+    const bool has_rtsp = std::any_of( cfg_.sources.begin(), cfg_.sources.end(),
+                                       []( const SourceEndpoint& ep ) { return ep.kind == SourceKind::NetRtsp; } );
+    if ( has_rtsp && !cfg_.rtsp_jitter_set )
+    {
+        cfg_.rtsp_jitter_ms = Config::kDefaultRtspJitterMs;
+        log_.warn() << "config: rtsp:// source configured without --rtsp-jitter-ms: enabling " << cfg_.rtsp_jitter_ms
+                    << " ms jitter buffer (pass --rtsp-jitter-ms 0 or rtsp_jitter_ms = 0 to override)\n";
+    }
     for ( SourceEndpoint& ep : cfg_.sources )
     {
         ep.rtsp_transport = cfg_.rtsp_transport;
         ep.rtsp_jitter_ms = cfg_.rtsp_jitter_ms;
     }
-    return validate() == 0 ? ParseStatus::Run : ParseStatus::Error;
+    return ParseStatus::Run;
 }

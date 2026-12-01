@@ -339,7 +339,7 @@ namespace
     {
         using Status = CliOptions::ParseStatus;
         Cli plain;
-        CHECK( t, parse( plain, {} ) == Status::Run && transport_is( plain.config(), RtspTransport::Auto ) );
+        CHECK( t, parse( plain, {} ) == Status::Run && transport_is( plain.config(), RtspTransport::Tcp ) );
 
         struct Case
         {
@@ -366,17 +366,17 @@ namespace
 
         // The default source gets the value too.
         Cli fallback;
-        CHECK( t, parse( fallback, { "--rtsp-transport", "tcp" } ) == Status::Run );
-        CHECK( t, transport_is( fallback.config(), RtspTransport::Tcp ) );
+        CHECK( t, parse( fallback, { "--rtsp-transport", "udp" } ) == Status::Run );
+        CHECK( t, transport_is( fallback.config(), RtspTransport::Udp ) );
 
-        const TempIni tcp_ini( "net_src = rtsp://a/s\nrtsp_transport = tcp\n" );
+        const TempIni udp_ini( "net_src = rtsp://a/s\nrtsp_transport = udp\n" );
         Cli over;
-        CHECK( t, parse( over, { "--rtsp-transport", "udp", "--config", tcp_ini.path() } ) == Status::Run );
-        CHECK( t, transport_is( over.config(), RtspTransport::Udp ) );
+        CHECK( t, parse( over, { "--rtsp-transport", "auto", "--config", udp_ini.path() } ) == Status::Run );
+        CHECK( t, transport_is( over.config(), RtspTransport::Auto ) );
         // CLI sources replace the file's list; the file's transport still applies to them.
         Cli replaced;
-        CHECK( t, parse( replaced, { "--config", tcp_ini.path(), "--net-src", "rtsp://b/s" } ) == Status::Run );
-        CHECK( t, replaced.config().sources.size() == 1 && transport_is( replaced.config(), RtspTransport::Tcp ) );
+        CHECK( t, parse( replaced, { "--config", udp_ini.path(), "--net-src", "rtsp://b/s" } ) == Status::Run );
+        CHECK( t, replaced.config().sources.size() == 1 && transport_is( replaced.config(), RtspTransport::Udp ) );
 
         CHECK( t, error_text( { "--rtsp-transport", "http" },
                               "invalid value for --rtsp-transport: 'http' (expected auto|tcp|udp)\n" ) );
@@ -394,12 +394,47 @@ namespace
         return c.rtsp_jitter_ms == ms && std::all_of( c.sources.begin(), c.sources.end(), same );
     }
 
+    // The whole stderr of an accepted run that got the default jitter buffer.
+    const char* const kAutoJitterNotice = "config: rtsp:// source configured without --rtsp-jitter-ms: enabling 150 ms "
+                                          "jitter buffer (pass --rtsp-jitter-ms 0 or rtsp_jitter_ms = 0 to override)\n";
+
+    // The parse runs, every source carries ms and stderr is exactly err.
+    bool jitter_run( Args args, int ms, const char* err )
+    {
+        Cli cli;
+        return parse( cli, args ) == CliOptions::ParseStatus::Run && jitter_is( cli.config(), ms ) && cli.err.str() == err;
+    }
+
+    // No value from either layer: 150 ms and a notice with an rtsp:// source, 0 and silence without one.
+    void check_rtsp_jitter_default( TestRun& t )
+    {
+        CHECK( t, jitter_run( {}, 0, "" ) );
+        CHECK( t, jitter_run( { "--net-src", "http://a/s" }, 0, "" ) );
+        CHECK( t, jitter_run( { "--net-src", "rtsp://a/s" }, 150, kAutoJitterNotice ) );
+        // One notice for any number of rtsp:// sources; every source gets the value.
+        CHECK( t, jitter_run( { "--net-src", "rtsp://a/s", "--net-src", "rtsp://b/s" }, 150, kAutoJitterNotice ) );
+        CHECK( t, jitter_run( { "--device", "/dev/video0", "--net-src", "rtsp://a/s" }, 150, kAutoJitterNotice ) );
+
+        const TempIni rtsp_ini( "net_src = rtsp://a/s\n" );
+        CHECK( t, jitter_run( { "--config", rtsp_ini.path() }, 150, kAutoJitterNotice ) );
+        // The final source list decides: CLI sources replace the file's rtsp:// one.
+        CHECK( t, jitter_run( { "--config", rtsp_ini.path(), "--device", "/dev/video0" }, 0, "" ) );
+
+        CHECK( t, jitter_run( { "--net-src", "rtsp://a/s", "--rtsp-jitter-ms", "0" }, 0, "" ) );
+        const TempIni off_ini( "net_src = rtsp://a/s\nrtsp_jitter_ms = 0\n" );
+        CHECK( t, jitter_run( { "--config", off_ini.path() }, 0, "" ) );
+
+        // A rejected configuration gets its own error only.
+        const Run bad = run( { "--net-src", "rtsp://a/s", "--net-h264" } );
+        CHECK( t, bad.st == CliOptions::ParseStatus::Error && bad.err.find( "--net-h264" ) != std::string::npos );
+        CHECK( t, bad.err.find( "jitter" ) == std::string::npos );
+    }
+
     // --rtsp-jitter-ms / rtsp_jitter_ms: 0..500, one value copied into every source; CLI over INI.
     void check_rtsp_jitter( TestRun& t )
     {
         using Status = CliOptions::ParseStatus;
-        Cli plain;
-        CHECK( t, parse( plain, {} ) == Status::Run && jitter_is( plain.config(), 0 ) );
+        check_rtsp_jitter_default( t );
 
         for ( const int ms : { 0, 120, 150, 500 } )
         {
@@ -407,21 +442,21 @@ namespace
             Cli cli;
             CHECK( t, parse( cli, { "--rtsp-jitter-ms", text.c_str(), "--net-src", "rtsp://a/s", "--net-src", "rtsp://b/s" } )
                           == Status::Run );
-            CHECK( t, cli.config().sources.size() == 2 && jitter_is( cli.config(), ms ) );
+            CHECK( t, cli.config().sources.size() == 2 && jitter_is( cli.config(), ms ) && cli.err.str().empty() );
             const std::string line = "net_src = rtsp://a/s\nrtsp_jitter_ms = " + text + "\n";
             const TempIni ini( line.c_str() );
             Cli ini_cli;
             CHECK( t, parse( ini_cli, { "--config", ini.path() } ) == Status::Run );
-            CHECK( t, ini_cli.config().sources.size() == 1 && jitter_is( ini_cli.config(), ms ) );
+            CHECK( t, ini_cli.config().sources.size() == 1 && jitter_is( ini_cli.config(), ms ) && ini_cli.err.str().empty() );
         }
 
         const TempIni file( "net_src = rtsp://a/s\nrtsp_jitter_ms = 120\n" );
         Cli over;
         CHECK( t, parse( over, { "--rtsp-jitter-ms", "150", "--config", file.path() } ) == Status::Run );
-        CHECK( t, jitter_is( over.config(), 150 ) );
+        CHECK( t, jitter_is( over.config(), 150 ) && over.err.str().empty() );
         Cli off;
         CHECK( t, parse( off, { "--config", file.path(), "--rtsp-jitter-ms", "0" } ) == Status::Run );
-        CHECK( t, jitter_is( off.config(), 0 ) );
+        CHECK( t, jitter_is( off.config(), 0 ) && off.err.str().empty() );
 
         CHECK( t, error_text( { "--rtsp-jitter-ms", "501" },
                               "invalid value for --rtsp-jitter-ms: '501' (expected 0..500)\n" ) );

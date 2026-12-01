@@ -34,7 +34,7 @@ public:
     // Throws on a failed frame-pool mmap (startup only; the variant is left
     // valueless and only destroyed).
     void use_net() { src_.emplace<NetMjpegSource>( log_ ); }
-    void use_rtsp( RtspTransport transport = RtspTransport::Auto, int jitter_ms = 0 )
+    void use_rtsp( RtspTransport transport = RtspTransport::Tcp, int jitter_ms = 0 )
     {
         src_.emplace<NetRtspSource>( log_, transport, jitter_ms );
     }

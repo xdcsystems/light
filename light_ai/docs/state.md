@@ -4114,3 +4114,37 @@ a loopback viewer on the pull port, `40 s` per slot ended by SIGINT. All `7` `[p
 - The A/B of `voluntary_ctxt_switches` for the conditional notify (the waiver above).
 - A lasting step of the network delay, live or injected (`netem`); slots over `40 s`, a soak; `120` or `500 ms`; `udp` or
   `auto`; an external viewer and glass-to-glass latency.
+
+## Wi-Fi defaults for `rtsp://`: `tcp` transport and an automatic `150 ms` jitter buffer, Tier 1 (branch `feat/rtsp-wifi-defaults`, 2026-12-01)
+
+The cameras are on Wi-Fi and `./scripts/run.sh` is usually started without extra options.
+
+- `--rtsp-transport` defaults to `tcp` (was `auto`). `auto` (UDP, then TCP), `tcp` and `udp` stay as explicit values.
+- With at least one `rtsp://` source and no `--rtsp-jitter-ms` / `rtsp_jitter_ms` in either layer,
+  `CliOptions::parse()` sets `150 ms` and logs one `config:` warning (stderr), only after `validate()` succeeds. Without
+  an `rtsp://` source the value stays `0`, with no warning. An explicit `0..500`, `0` included, is used as given
+  (`Config::rtsp_jitter_set`), with no warning.
+- Only configuration defaults and that startup warning changed: no change in the RT path, the threads, the network or
+  the decoder code. The `NetRtspSource` constructor still defaults to `0 ms`; its transport default is now `tcp`, like
+  the other transport defaults.
+- Tier 1, not 2, with more than `5` files: a mechanical change of defaults with its tests and docs.
+
+### Tests, gate and Layer A
+
+- `config`: no source value (V4L2, `http://`, one and two `rtsp://`, mixed, INI sources, CLI sources replacing the
+  INI's), an explicit `0` from either layer, explicit values without a warning, no warning for a rejected
+  configuration. `source_channel`: the endpoint default is `tcp`; the forwarding test includes `auto`.
+- Full gate on A76: `76` unit suites / `11,333` checks and `12` TSan suites / `6,321` checks, `0` failed; clang-tidy
+  `0` findings; `rules-lint: PASS (263 files)`.
+- Layer A: pool `3` is `cmp`-identical to `reference/ref_evening.csv` (SHA-256
+  `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`).
+
+### Not run
+
+- No live run: `tcp` and `150 ms` were run live in the `rtsp://` entries above (transport A/B, jitter buffer, pacer
+  tuning), and this change only makes them the defaults. Their limits still hold: the pacer tuning ABAB was taken before
+  its `100 us` rise cap, and `udp` or `auto` with the buffer on has not been run live, although an explicit `udp` or
+  `auto` now gets the buffer too unless it is turned off. The transport A/B's own decision, by its preset criteria, was
+  to keep that board's local config at `auto`; the `tcp` default is a new choice for Wi-Fi cameras, not a new
+  measurement.
+- Layer A pool `1`.
