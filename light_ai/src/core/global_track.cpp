@@ -22,6 +22,8 @@ namespace
 {
     constexpr float kReidMargin = 0.06f;
     constexpr float kSwitchMargin = 0.07f;
+    // Switching a bound track to another identity requires extra confidence above sim_thr_.
+    constexpr float kSwitchExtra = 0.07f;
     // A binding is weak when its current similarity is this far below the match threshold.
     constexpr float kCurWeakDelta = 0.05f;
     constexpr float kEmaAlpha = 0.20f;
@@ -555,14 +557,14 @@ void GlobalTrackTable::merge_slots( int from, int into, const ReidResult& res, L
 }
 
 // Switches only when the current affinity drops below the threshold and another gallery entry
-// clears sim_thr_. cannot_link does not block it: the current binding is the doubtful one.
+// clears sim_thr_ + kSwitchExtra. cannot_link does not block it: the current binding is the doubtful one.
 GlobalTrackTable::BoundStep GlobalTrackTable::try_switch_bound(
     const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept
 {
     const bool cur_weak = m.cur_sim < ( sim_thr_ - kCurWeakDelta );
     const bool margin_ok = m.second_sim < -1.0f || ( m.best_sim - m.second_sim ) >= kReidMargin;
     if ( !cur_weak || !margin_ok || m.best_slot < 0 || m.best_slot == cur_slot ||
-         m.best_sim < sim_thr_ || m.best_sim <= m.cur_sim + kSwitchMargin )
+         m.best_sim < ( sim_thr_ + kSwitchExtra ) || m.best_sim <= m.cur_sim + kSwitchMargin )
         return BoundStep::Skip;
 
     const int cand_gid = tracks_[m.best_slot].global_id;

@@ -40,7 +40,9 @@ namespace
 
         // Always one fixed core, never AUTO; where a YOLO engine may use it too, the two run() calls are serialized.
         const unsigned mask = reid_cfg::choose_reid_core_mask( pool_size, infer_core );
-        static_cast<void>( eng.set_core_mask( mask ) );
+        const Status mask_st = eng.set_core_mask( mask );
+        if ( !mask_st.ok() )
+            throw std::runtime_error( std::string( "reid: set_core_mask failed: " ) + mask_st.what() );
 
         if ( eng.input_width() < 32 || eng.input_height() < 32 )
             throw std::runtime_error( "reid: invalid model input geometry" );
