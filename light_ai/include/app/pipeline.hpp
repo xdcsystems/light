@@ -72,6 +72,7 @@ private:
     void drain_done_slots( int& ok ) noexcept;
     int publish_oldest() noexcept;  // collect -> analytics -> output; 1 if valid
     int acquire_slot( int& ok, LbGeom eff_lb = {} ) noexcept;
+    int acquire_probe_slot( bool wait ) noexcept;
     void reset_source( int src ) noexcept;
     int64_t now_us() const noexcept;
 

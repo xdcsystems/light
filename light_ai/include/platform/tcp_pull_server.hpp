@@ -11,6 +11,7 @@
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
+#include "platform/pi_mutex.hpp"
 #include "platform/unique_fd.hpp"
 
 class TcpPullServer : private NonMovable<TcpPullServer>
@@ -67,7 +68,7 @@ private:
     const int port_;
     const int sndbuf_bytes_;
     light_ai::platform::UniqueFd lfd_;
-    std::mutex cfd_mx_;
+    light_ai::platform::PiMutex cfd_mx_;
     bool aborted_ = false;
     WriteCtx write_ctx_;
 };

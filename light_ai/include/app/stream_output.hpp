@@ -105,9 +105,11 @@ public:
         }
         if ( active_slot_ != slot )
         {
+            lk.unlock();
             log_.warn() << "stream_output: evicted stalled pending job on slot " << slot << '\n';
             return true;
         }
+        lk.unlock();
         log_.error() << "stream_output: wait_slot_free timeout on active slot " << slot << '\n';
         return false;
     }
@@ -140,6 +142,7 @@ public:
         const bool ok = cv_.wait_for( lk, std::chrono::milliseconds( 2000 ), [this]() noexcept {
             return stop_ || ( !any_pending_locked() && active_slot_ < 0 );
         } );
+        lk.unlock();
         if ( !ok )
             log_.error() << "stream_output: drain timeout\n";
     }

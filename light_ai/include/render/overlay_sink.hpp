@@ -81,6 +81,21 @@ public:
     EncPerfWindow take_enc_perf() noexcept;
 
 private:
+    enum class GpuDrawStatus : uint8_t
+    {
+        Ok,
+        MakeCurrentFailed,
+        SyncFailed
+    };
+
+    enum class TensorDraw : uint8_t
+    {
+        Skipped,
+        OkGpu,
+        OkCpu,
+        SyncFailed
+    };
+
     struct CanvasOverlayCtx
     {
         OverlaySink* sink = nullptr;
@@ -104,16 +119,16 @@ private:
     void init_gpu_drawer_tensors( bool cpu_draw, const TensorSet& tensors );
     void reset_all_sources() noexcept;
     void sync_viewer_session() noexcept;
-    void draw_gpu_slot( int slot, const GpuBoxList& boxes, const CalloutList& callouts ) noexcept;
+    GpuDrawStatus draw_gpu_slot( int slot, const GpuBoxList& boxes, const CalloutList& callouts ) noexcept;
     void draw_cpu_fallback( const CpuDrawTarget& dst,
                             const GpuBoxList& boxes,
                             const CalloutList& callouts ) const noexcept;
-    void draw_prepared_into_canvas( const LbGeom& dst_band,
+    bool draw_prepared_into_canvas( const LbGeom& dst_band,
                                     const GpuBoxList& boxes,
                                     const CalloutList& callouts ) noexcept;
-    bool draw_prepared_into_tensor( const FrameView& frame,
-                                    const GpuBoxList& boxes,
-                                    const CalloutList& callouts ) noexcept;
+    TensorDraw draw_prepared_into_tensor( const FrameView& frame,
+                                          const GpuBoxList& boxes,
+                                          const CalloutList& callouts ) noexcept;
 
 private:
     const Log& log_;

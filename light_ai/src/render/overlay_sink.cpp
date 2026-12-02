@@ -242,20 +242,30 @@ void OverlaySink::prepare_overlay( const FrameView& frame,
         compute_callouts( disp, tgt.band, tgt.sx, tgt.sy, ccfg, callouts_out );
 }
 
-void OverlaySink::draw_gpu_slot( int slot, const GpuBoxList& boxes, const CalloutList& callouts ) noexcept
+OverlaySink::GpuDrawStatus OverlaySink::draw_gpu_slot( int slot,
+                                                       const GpuBoxList& boxes,
+                                                       const CalloutList& callouts ) noexcept
 {
     const auto tg0 = clk::now();
     const bool drawn = drawer_->draw_slot( slot, boxes.d.data(), boxes.n, &callouts );
     const auto tg1 = clk::now();
-    const bool synced = drawn && drawer_->sync_cpu();
-    const auto tg2 = clk::now();
     perf_.gpu_draw_ms_max = std::max( perf_.gpu_draw_ms_max, ms( tg0, tg1 ) );
+    if ( !drawn )
+    {
+        log_.error() << "overlay: GPU draw failed - switching to CPU fallback\n";
+        gpu_disabled_ = true;
+        return GpuDrawStatus::MakeCurrentFailed;
+    }
+    const bool synced = drawer_->sync_cpu();
+    const auto tg2 = clk::now();
     perf_.sync_cpu_ms_max = std::max( perf_.sync_cpu_ms_max, ms( tg1, tg2 ) );
     if ( !synced )
     {
-        log_.error() << "overlay: GPU draw or fence failed/timed out - switching to CPU fallback\n";
+        log_.error() << "overlay: GPU fence failed/timed out - switching to CPU fallback\n";
         gpu_disabled_ = true;
+        return GpuDrawStatus::SyncFailed;
     }
+    return GpuDrawStatus::Ok;
 }
 
 void OverlaySink::draw_cpu_fallback( const CpuDrawTarget& dst,
@@ -269,23 +279,30 @@ void OverlaySink::draw_cpu_fallback( const CpuDrawTarget& dst,
     dma::cache_clean( dst.dirty, dst.dirty_len );
 }
 
-void OverlaySink::draw_prepared_into_canvas( const LbGeom& dst_band,
+bool OverlaySink::draw_prepared_into_canvas( const LbGeom& dst_band,
                                              const GpuBoxList& boxes,
                                              const CalloutList& callouts ) noexcept
 {
     if ( boxes.n <= 0 && callouts.n <= 0 )
-        return;
+        return true;
 
     if ( drawer_ && !gpu_disabled_ )
     {
-        draw_gpu_slot( 0, boxes, callouts );
-        return;
+        switch ( draw_gpu_slot( 0, boxes, callouts ) )
+        {
+            case GpuDrawStatus::Ok:
+                return true;
+            case GpuDrawStatus::SyncFailed:
+                return false;
+            case GpuDrawStatus::MakeCurrentFailed:
+                break;
+        }
     }
     if ( !enc_ )
-        return;
+        return true;
     const CanvasBuffer cv = enc_->canvas_buffer();
     if ( cv.data == nullptr || cv.w <= 0 || cv.h <= 0 || cv.stride_bytes == 0 )
-        return;
+        return true;
     const int y0 = std::clamp( dst_band.top, 0, cv.h );
     const int y1 = std::clamp( dst_band.top + dst_band.h, y0, cv.h );
     const size_t dirty_off = static_cast<size_t>( y0 ) * cv.stride_bytes;
@@ -294,28 +311,36 @@ void OverlaySink::draw_prepared_into_canvas( const LbGeom& dst_band,
     const CpuDrawTarget target { cv.fd, rgb, cv.w, cv.h, static_cast<int>( cv.stride_bytes ),
                                  rgb + dirty_off, dirty_len };
     draw_cpu_fallback( target, boxes, callouts );
+    return true;
 }
 
-bool OverlaySink::draw_prepared_into_tensor( const FrameView& frame,
-                                             const GpuBoxList& boxes,
-                                             const CalloutList& callouts ) noexcept
+OverlaySink::TensorDraw OverlaySink::draw_prepared_into_tensor( const FrameView& frame,
+                                                                const GpuBoxList& boxes,
+                                                                const CalloutList& callouts ) noexcept
 {
     if ( boxes.n <= 0 && callouts.n <= 0 )
-        return false;
+        return TensorDraw::Skipped;
 
     if ( drawer_ && !gpu_disabled_ )
     {
-        draw_gpu_slot( frame.tensor_idx, boxes, callouts );
-        return false;
+        switch ( draw_gpu_slot( frame.tensor_idx, boxes, callouts ) )
+        {
+            case GpuDrawStatus::Ok:
+                return TensorDraw::OkGpu;
+            case GpuDrawStatus::SyncFailed:
+                return TensorDraw::SyncFailed;
+            case GpuDrawStatus::MakeCurrentFailed:
+                break;
+        }
     }
     const TensorRef& tn = frame.tensor;
     if ( tn.data == nullptr )
-        return false;
+        return TensorDraw::Skipped;
     const int row_stride = static_cast<int>( tn.stride_bytes > 0 ? tn.stride_bytes : stride_bytes_ );
     const CpuDrawTarget target { tn.fd, static_cast<uint8_t*>( tn.data ), model_w_, model_h_,
                                  row_stride, tn.data, tn.size };
     draw_cpu_fallback( target, boxes, callouts );
-    return true;
+    return TensorDraw::OkCpu;
 }
 
 double OverlaySink::render_and_publish( const FrameView& frame,
@@ -334,15 +359,18 @@ double OverlaySink::render_and_publish( const FrameView& frame,
 
     if ( prev_live )
     {
-        const bool cpu_drew = draw_prepared_into_tensor( frame, boxes, callouts );
-        const auto t5 = clk::now();
-        const dma::DmaSync rd( tn.fd, false );
-        // Whenever CPU draw did not invalidate cache lines this frame (GPU draw OR
-        // --cpu-draw with 0 boxes), drop stale lines before CPU reads RGA DRAM output.
-        if ( !cpu_drew )
-            dma::cache_drop( tn.data, tn.size );
-        preview_->publish( static_cast<const uint8_t*>( tn.data ) );
-        enc_ms += ms( t5, clk::now() );
+        const TensorDraw td = draw_prepared_into_tensor( frame, boxes, callouts );
+        if ( td != TensorDraw::SyncFailed )
+        {
+            const auto t5 = clk::now();
+            const dma::DmaSync rd( tn.fd, false );
+            // Whenever CPU draw did not invalidate cache lines this frame (GPU draw OR
+            // --cpu-draw with 0 boxes), drop stale lines before CPU reads RGA DRAM output.
+            if ( td != TensorDraw::OkCpu )
+                dma::cache_drop( tn.data, tn.size );
+            preview_->publish( static_cast<const uint8_t*>( tn.data ) );
+            enc_ms += ms( t5, clk::now() );
+        }
     }
     if ( enc_live )
     {
@@ -350,7 +378,7 @@ double OverlaySink::render_and_publish( const FrameView& frame,
         const OverlayDrawHook hook {
             []( const void* raw, const LbGeom& dst ) noexcept {
                 const CanvasOverlayCtx* c = static_cast<const CanvasOverlayCtx*>( raw );
-                c->sink->draw_prepared_into_canvas( dst, *c->boxes, *c->callouts );
+                return c->sink->draw_prepared_into_canvas( dst, *c->boxes, *c->callouts );
             },
             &draw_ctx
         };

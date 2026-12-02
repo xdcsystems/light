@@ -181,6 +181,32 @@ namespace
             CHECK( t, p.rounds() == 0 );
         }
     }
+
+    // B6: BasicSourceProber start() -> stop() -> start() -> stop() resets quit_ and runs rounds on restart.
+    void restart_after_stop( TestRun& t )
+    {
+        Rig r;
+        r.configure_v4l2( 1 );
+        Prober p( r.ch, r.loc, r.log, 1 );
+        p.start();
+        auto deadline = clk::now() + std::chrono::milliseconds( 1000 );
+        while ( !r.ch[0].live() && clk::now() < deadline )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        CHECK( t, r.ch[0].live() );
+        p.stop();
+        const uint64_t rounds_first = p.rounds();
+        CHECK( t, rounds_first >= 1 );
+
+        r.ch[0].detach();
+        CHECK( t, !r.ch[0].live() );
+        p.start();
+        deadline = clk::now() + std::chrono::milliseconds( 1000 );
+        while ( !r.ch[0].live() && clk::now() < deadline )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        CHECK( t, r.ch[0].live() );
+        p.stop();
+        CHECK( t, p.rounds() > rounds_first );
+    }
 }  // namespace
 
 void test_source_prober( TestRun& t )
@@ -190,6 +216,7 @@ void test_source_prober( TestRun& t )
     failed_attach_retries_and_log_throttle( t );
     busy_nodes_reach_the_locator( t );
     start_stop( t );
+    restart_after_stop( t );
 }
 
 void test_source_prober_threads( TestRun& t )
@@ -238,4 +265,5 @@ void test_source_prober_threads( TestRun& t )
     for ( const FakeDevice& d : r.dev )
         opens += d.opens;
     CHECK( t, opens >= detaches );  // every detach was followed by a re-attach (or one is pending)
+    restart_after_stop( t );
 }

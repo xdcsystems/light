@@ -113,9 +113,9 @@ public:
 
     template <class Pool, class AcquireFn>
     bool submit_orient_probe( Pool& pool, int src, const SourceChannel& ch, int fd_src, int rot, int job_idx,
-                              AcquireFn&& acquire_slot ) noexcept
+                              bool wait, AcquireFn&& acquire_slot ) noexcept
     {
-        const int slot = acquire_slot();
+        const int slot = acquire_slot( wait );
         if ( slot < 0 )
             return false;
         SlotResize rs {};
@@ -138,25 +138,29 @@ public:
             return false;
         }
 
-        for ( int off = 0; off < n_rots && !stop.requested(); )
+        int off = 0;
+        for ( ; off < n_rots && !stop.requested(); )
         {
             const int batch = std::min( pool.size(), n_rots - off );
             int sent = 0;
             for ( int b = 0; b < batch; ++b )
             {
-                if ( submit_orient_probe( pool, src, ch, fd_src, rots[off + b], off + b, acquire_slot ) )
-                    ++sent;
+                if ( !submit_orient_probe( pool, src, ch, fd_src, rots[off + b], off + b, b == 0, acquire_slot ) )
+                    break;
+                ++sent;
             }
+            if ( sent == 0 )
+                break;
             for ( int c = 0; c < sent; ++c )
             {
                 InferResult pr {};
                 if ( pool.collect( pr ) && pr.npu_ok && pr.job.frame >= 0 && pr.job.frame < n_rots )
                     scores[pr.job.frame] = auto_orient::score_detections( pr.dets );
             }
-            off += batch;
+            off += sent;
         }
         perf.orient( src, ms( pt0, Timings::clk::now() ) );
-        return !stop.requested();
+        return !stop.requested() && off >= n_rots;
     }
 
     // Runs per-source AutoOrient probing when due. Returns true if the active

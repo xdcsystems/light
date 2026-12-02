@@ -14,7 +14,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -23,6 +22,8 @@
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "platform/joining_thread.hpp"
+#include "platform/pi_mutex.hpp"
+#include "sys/cpu_affinity.hpp"
 
 
 template <class Set, class Locator>
@@ -37,8 +38,8 @@ public:
 
     // set: the configured sources (configure() done). period_ms: the cadence --
     // the default in production, short in the threaded tests.
-    BasicSourceProber( Set& set, Locator& loc, const Log& log, int period_ms = kPeriodMs )
-      : set_( set ), loc_( loc ), log_( log ), period_( period_ms )
+    BasicSourceProber( Set& set, Locator& loc, const Log& log, int period_ms = kPeriodMs, bool pin_worker = false )
+      : set_( set ), loc_( loc ), log_( log ), period_( period_ms ), pin_worker_( pin_worker )
     {
     }
     ~BasicSourceProber() { stop(); }
@@ -49,6 +50,10 @@ public:
     {
         if ( set_.size() <= 0 || th_.joinable() )
             return;
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( mu_ );
+            quit_ = false;
+        }
         stop_req_.store( false, std::memory_order_release );
         set_.set_prober_quit( &stop_req_ );
         th_.start( [this] { loop(); } );
@@ -60,7 +65,7 @@ public:
     {
         stop_req_.store( true, std::memory_order_release );
         {
-            const std::lock_guard<std::mutex> lk( mu_ );
+            const std::lock_guard<light_ai::platform::PiMutex> lk( mu_ );
             quit_ = true;
         }
         cv_.notify_all();
@@ -97,7 +102,9 @@ public:
 private:
     void loop() noexcept
     {
-        std::unique_lock<std::mutex> lk( mu_ );
+        if ( pin_worker_ )
+            pin_current_thread_to_little_cores( "source prober", log_ );
+        std::unique_lock<light_ai::platform::PiMutex> lk( mu_ );
         while ( !quit_ )
         {
             lk.unlock();  // a round never holds the lock: stop() must not wait for it
@@ -109,7 +116,7 @@ private:
 
     bool quitting()
     {
-        const std::lock_guard<std::mutex> lk( mu_ );
+        const std::lock_guard<light_ai::platform::PiMutex> lk( mu_ );
         return quit_;
     }
 
@@ -118,10 +125,11 @@ private:
     Locator& loc_;
     const Log& log_;
     const std::chrono::milliseconds period_;
+    const bool pin_worker_;
     uint64_t rounds_ = 0;  // prober thread only: throttles the "absent" line
 
-    std::mutex mu_;  // guards quit_; cv_ wakes the wait between rounds
-    std::condition_variable cv_;
+    light_ai::platform::PiMutex mu_;  // guards quit_; cv_ wakes the wait between rounds
+    light_ai::platform::PiCondVar cv_;
     std::atomic<bool> stop_req_ { false };
     bool quit_ = false;
     JoiningThread th_;

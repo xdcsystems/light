@@ -60,6 +60,14 @@ void NetEncoder::drop_dirty() noexcept
     dirty_cap_us_ = -1;
 }
 
+void NetEncoder::mark_dirty( int64_t ts_us, int64_t dq_us, int64_t cap_us ) noexcept
+{
+    canvas_dirty_ = true;
+    dirty_ts_us_ = ts_us;
+    dirty_dq_us_ = dq_us;
+    dirty_cap_us_ = cap_us;
+}
+
 // [perf] aoi: the age of the encoded frame; skew (multi-view): the capture spread of the canvas cells.
 void NetEncoder::record_image_age( int64_t now_us, int64_t cap_us ) noexcept
 {
@@ -199,8 +207,12 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     }
     if ( multi )
         tile_cap_us_[static_cast<size_t>( tp.cell )] = cap_us;
-    if ( overlay.fn != nullptr )
-        overlay.fn( overlay.ctx, tp.dst );
+    if ( overlay.fn != nullptr && !overlay.fn( overlay.ctx, tp.dst ) )
+    {
+        record_compose_ms( tile_ms );
+        drop_dirty();
+        return;
+    }
 
     if ( do_enc )
     {
@@ -211,12 +223,7 @@ void NetEncoder::publish( int tensor_fd, const LbGeom& band, int64_t ts_us, int 
     }
     record_compose_ms( tile_ms );
     if ( warm_ready )
-    {
-        canvas_dirty_ = true;
-        dirty_ts_us_ = ts_us;
-        dirty_dq_us_ = dq_us;
-        dirty_cap_us_ = cap_us;
-    }
+        mark_dirty( ts_us, dq_us, cap_us );
 }
 
 int64_t NetEncoder::next_flush_us() const noexcept

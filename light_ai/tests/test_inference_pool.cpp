@@ -7,6 +7,8 @@
 
 #include <poll.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -770,6 +772,119 @@ namespace
             CHECK( t, err.str().find( "rknn_run(slot 0) failed: fake run failure (rc -7)" ) != std::string::npos );
         }
     }
+
+    int acquire_probe_slot_test( const Pool& p, bool wait ) noexcept
+    {
+        int k = p.try_acquire();
+        if ( !wait )
+            return k;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( 500 );
+        while ( k < 0 && std::chrono::steady_clock::now() < deadline )
+        {
+            static_cast<void>( p.wait_any_slot_free( std::chrono::milliseconds( 5 ) ) );
+            k = p.try_acquire();
+        }
+        return k;
+    }
+
+    int submit_probe_wave_test( TestRun& t, Pool& p, int off, int batch )
+    {
+        int sent = 0;
+        for ( int b = 0; b < batch; ++b )
+        {
+            const int slot = acquire_probe_slot_test( p, b == 0 );
+            if ( slot < 0 )
+                break;
+            InferJob pj = job( off + b, 1 );
+            pj.ts_us = -1;
+            CHECK( t, p.submit( slot, pj ) );
+            ++sent;
+        }
+        return sent;
+    }
+
+    int run_probe_wave_test( TestRun& t, Pool& p, bool release_after_first_wave, FakeNpu& npu, std::array<bool, 4>& seen )
+    {
+        int off = 0;
+        while ( off < 4 )
+        {
+            const int sent = submit_probe_wave_test( t, p, off, std::min( p.size(), 4 - off ) );
+            if ( release_after_first_wave && off == 0 )
+            {
+                CHECK_EQ( t, sent, 3 );
+                CHECK_EQ( t, p.pending(), 3 );
+                npu.release();
+            }
+            if ( sent == 0 )
+                break;
+            for ( int c = 0; c < sent; ++c )
+            {
+                InferResult pr {};
+                const bool ok = p.collect( pr ) && pr.npu_ok && pr.job.frame >= 0 && pr.job.frame < 4;
+                CHECK( t, ok );
+                if ( ok )
+                    seen[static_cast<size_t>( pr.job.frame )] = true;
+            }
+            off += sent;
+        }
+        return off;
+    }
+
+    // C1: Abandoned slots from a detached source must not cause an orientation probe wave to
+    // steal in-flight probes via publish_oldest().
+    void probe_wave_with_abandoned_slots( TestRun& t )
+    {
+        // Case 1: 3 slots Abandoned after discard(0), 3 slots free -> 4-rotation wave runs 3 + 1 without stealing.
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            FakeNpu npu;
+            PoolOptions long_opts = fast_opts();
+            long_opts.result_timeout = 2000ms;
+            Pool p( pool_cfg( 3 ), FakeDecode {}, log, long_opts, engine_arg( npu ) );
+            npu.hold();
+            for ( int f = 1; f <= 3; ++f )
+                CHECK( t, p.submit( p.try_acquire(), job( f, 0 ) ) );
+            p.discard( 0 );
+            CHECK( t, p.empty() );
+
+            std::array<bool, 4> seen {};
+            const int off = run_probe_wave_test( t, p, true, npu, seen );
+            CHECK_EQ( t, off, 4 );
+            CHECK( t, std::all_of( seen.cbegin(), seen.cend(), []( bool v ) { return v; } ) );
+            CHECK( t, p.empty() );
+            CHECK( t, err.str().find( "pubfifo: empty" ) == std::string::npos );
+        }
+
+        // Case 2: all 6 slots Abandoned -> probe b == 0 waits via wait_any_slot_free() and completes cleanly.
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            FakeNpu npu;
+            PoolOptions long_opts = fast_opts();
+            long_opts.result_timeout = 2000ms;
+            Pool p( pool_cfg( 3 ), FakeDecode {}, log, long_opts, engine_arg( npu ) );
+            npu.hold();
+            for ( int f = 1; f <= 6; ++f )
+                CHECK( t, p.submit( p.try_acquire(), job( f, 0 ) ) );
+            p.discard( 0 );
+            CHECK( t, p.empty() && p.try_acquire() == -1 );
+
+            std::thread releaser( [&] {
+                std::this_thread::sleep_for( 15ms );
+                npu.release();
+            } );
+            std::array<bool, 4> seen {};
+            const int off = run_probe_wave_test( t, p, false, npu, seen );
+            releaser.join();
+            CHECK_EQ( t, off, 4 );
+            CHECK( t, std::all_of( seen.cbegin(), seen.cend(), []( bool v ) { return v; } ) );
+            CHECK( t, p.empty() );
+            CHECK( t, err.str().find( "pubfifo: empty" ) == std::string::npos );
+        }
+    }
 }  // namespace
 
 void test_inference_pool( TestRun& t )
@@ -788,4 +903,5 @@ void test_inference_pool( TestRun& t )
     done_fd_wakeup( t );
     shared_reid_mutex_contract( t );
     decode_and_sdk_errors( t );
+    probe_wave_with_abandoned_slots( t );
 }

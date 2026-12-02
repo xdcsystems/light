@@ -123,7 +123,7 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   CLI check of one file: `venv/bin/clangd --check=src/a.cpp 2>&1 | grep -E '^E\[[^]]*\] \['` (diagnostics only;
   the exit code is not a verdict: `--check` also fails on refactoring tweaks it cannot apply).
   The diagnostics are hints only; the gate stays the authority.
-- Unit tests alone: `bash scripts/test.sh` (host-side, no SDK; 77 suites / 11,661 checks + 12 TSan suites / 6,331 checks).
+- Unit tests alone: `bash scripts/test.sh` (host-side, no SDK; 77 suites / 11,718 checks + 12 TSan suites / 6,336 checks).
   Single suite / flake hunt: `./build/tests/light_ai_tests [substr...] [--repeat N]` (also `light_ai_tests_tsan`;
   exit 2 on bad args).
 - Live run:
@@ -238,8 +238,11 @@ only `NOLINT` / `NOLINTNEXTLINE`, never a `NOLINTBEGIN` / `NOLINTEND` range.
 - Control flow (gate): no `if` / `else if` ladders (`if constexpr` too; `switch`, tables, early returns,
   independent `if`s), no loop with an empty body, no `for (;;)` / `while (true)`: every loop states its exit condition.
 - Comments match the code and docs (review); max line length `140` (`.clang-format`; gate).
-- Code reuse first (review): reuse or adapt existing types, helpers, and functions (never via inheritance);
-  introduce a new entity or function only when existing abstractions cannot cleanly cover the need within layer
+- Code reuse & STL / Linked-SDK first (review): before introducing any new entity, type definition, helper function,
+  or manual loop, check C++17 STL (`<algorithm>`, `<charconv>`, `<string_view>`, `<optional>`, `<filesystem>`,
+  `<utility>`, `<array>`, `<variant>`), already-linked board SDKs (`MPP`, `librga`, `RKNN`, `FFmpeg /usr/local`,
+  `Khronos EGL/GLES3`), and existing `core/` and `platform/` helpers first. Reuse or adapt existing abstractions
+  (never via inheritance) and introduce new ones only when existing ones cannot cleanly cover the need within layer
   boundaries (`core/` stays SDK-free) — does not block file-local helpers needed for complexity (`<= 20`) and function-size limits.
 
 ## Completed refactoring stages (0–7, `fix/audit-p0` @ `3ccd8ae`, merged in PR #73)
@@ -265,4 +268,4 @@ Full milestone history and A/B records live in [docs/roadmap.md](docs/roadmap.md
 ## Completed soft-rtos & preempt-kernel cycle (`#123`–`#131`, Sprint 1 & Sprint 2)
 - **Kernel & boot cmdline (RK3588):** transitioned to `Linux 5.10.226-preempt #7 SMP PREEMPT` with cleaned `/proc/cmdline` (`isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7 irqaffinity=0-3`) and GPU/`rkvenc-core` IRQ offload to A55 cores `0-3` (`#130`).
 - **Soft-RTOS (`#123`–`#126`, PR `#127`):** stack prefault, `mallopt` tuning, RT page-fault/p99 telemetry (`#123`), lock-free `AsyncLogSink` + `PiMutex`/`PiCondVar` (`#124`), systemd `WatchdogSec=5s` `NOTIFY_SOCKET` client (`#125`), and `cyclictest` jitter bench (`350 us` gate in `#128`).
-- **Sprint 1 (`#131`) & Sprint 2 (`#132`):** RT hot-path/resilience fixes (`StreamOutput`, `H264Encoder`, `SdWatchdog`, `CameraV4L2`, `MuxSession`) and expanded TSan/RT coverage (`71` unit suites / `9,617` checks + `11` TSan suites / `6,188` checks at Sprint 2; current `master`: `77` unit suites / `11,661` checks + `12` TSan suites / `6,331` checks — full milestone progression lives in [docs/state.md](docs/state.md) and `git log`).
+- **Sprint 1 (`#131`) & Sprint 2 (`#132`):** RT hot-path/resilience fixes (`StreamOutput`, `H264Encoder`, `SdWatchdog`, `CameraV4L2`, `MuxSession`) and expanded TSan/RT coverage (`71` unit suites / `9,617` checks + `11` TSan suites / `6,188` checks at Sprint 2; current `master`: `77` unit suites / `11,718` checks + `12` TSan suites / `6,336` checks — full milestone progression lives in [docs/state.md](docs/state.md) and `git log`).
