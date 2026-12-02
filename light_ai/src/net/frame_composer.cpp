@@ -29,14 +29,14 @@ namespace
     // the DRM descriptor (EncoderFramePool) reports it.
     rga_buffer_t nv12( MppBuffer mb, const StreamLayout& lay ) noexcept
     {
-        return wrapbuffer_fd( mpp_buffer_get_fd( mb ), lay.w, lay.h, RK_FORMAT_YCbCr_420_SP, lay.w, lay.vstride );
+        return wrapbuffer_fd_t( mpp_buffer_get_fd( mb ), lay.w, lay.h, lay.w, lay.vstride, RK_FORMAT_YCbCr_420_SP );
     }
 
     // Output canvas (RGB888): lay.w is 16-aligned by make_stream_layout(),
     // matching both RGA3 RGB888 stride rules and Mali G610 DRM_FORMAT_RGB888 pitch.
     rga_buffer_t rgb888( MppBuffer mb, const StreamLayout& lay ) noexcept
     {
-        return wrapbuffer_fd( mpp_buffer_get_fd( mb ), lay.w, lay.h, RK_FORMAT_RGB_888, lay.w, lay.h );
+        return wrapbuffer_fd_t( mpp_buffer_get_fd( mb ), lay.w, lay.h, lay.w, lay.h, RK_FORMAT_RGB_888 );
     }
 
     im_rect rect( const LbGeom& g ) noexcept
@@ -164,7 +164,7 @@ Status FrameComposer::compose_tile( int tensor_fd, const TilePlacement& tp, bool
     }
     prev = tp.dst;
 
-    const rga_buffer_t src = wrapbuffer_fd( tensor_fd, model_w_, model_h_, RK_FORMAT_RGB_888, model_stride_px_, model_h_ );
+    const rga_buffer_t src = wrapbuffer_fd_t( tensor_fd, model_w_, model_h_, model_stride_px_, model_h_, RK_FORMAT_RGB_888 );
     const rga_buffer_t dst = rgb888( target, lay_ );
     im_opt_t opt = rga3_opt();
     if ( !rga_limits::rga3_size_ok( tp.src.w, tp.src.h ) || !rga_limits::rga3_size_ok( tp.dst.w, tp.dst.h ) )

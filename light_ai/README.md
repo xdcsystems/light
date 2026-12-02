@@ -76,7 +76,7 @@ One frame's path: V4L2 or HTTP MJPEG → `MppDecoder` (dma-buf YUV) → `RgaResi
 - **Canonical stream canvases (`NetEncoder`):** `1` source → the letterbox band of its startup geometry (`--src-rot` applied, automatic rotation not), cropped 1:1 from the NPU tensor, width 16-aligned (4:3 → `640×480`, 16:9 → `640×360`, 9:16 → `368×640` only with an explicit `--src-rot`, e.g. `0`; a portrait source under automatic rotation → `640×480`; offline at startup → `640×480`); `2` sources → `1280×480` (`2×1`); `3–4` sources → `1280×960` (`2×2`, unused 4th cell stays gray). Multi-view sessions start on a gray canvas and hold frame `0` (IDR) until all configured tiles refresh or `200 ms` elapses (`SessionWarmup`).
 - **Thread & CPU affinity (`Pipeline`):** `AsyncLogSink` runs on Cortex-A55 (`cpu 0–3`), `SourceProber` runs on a dedicated background thread spawned before `Pipeline::run()` pins RT threads to Cortex-A76 (`cpu 4–7`, `cpu_affinity.hpp`): `pipeline main` (`cpu 4`, `SCHED_FIFO 80`), NPU pool workers (`--pool 3`, `cpu 5–7`, `SCHED_FIFO 70`), and `StreamOutput` (`A76`, `SCHED_FIFO 60`), with `mlockall`/`mallopt` and automatic `SCHED_OTHER` fallback when unprivileged. With `--reid-model`, `ReidWorker` (`BasicReidQueue`) runs an additional `SCHED_OTHER` async RKNN thread on Cortex-A55 (`cpu 0–3`) for person crops.
 
-For the full module & header map (116 headers / 65 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
+For the full module & header map (124 headers / 66 translation units), error model & exit codes, and verified RK3588 hardware/SDK constraints, see [`docs/architecture.md`](docs/architecture.md).
 
 ## Measured Performance
 
@@ -167,7 +167,7 @@ All **32 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 
 | Document | Scope |
 |---|---|
-| [`docs/architecture.md`](docs/architecture.md) | 116-header / 65-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
+| [`docs/architecture.md`](docs/architecture.md) | 124-header / 66-TU module map, `core/` pure-logic inventory, error model & exit codes, and verified RK3588 hardware/SDK constraints. |
 | [`docs/development.md`](docs/development.md) | Hardware/kernel/SDK prerequisites, `ffmpeg-rockchip` 8.1 build, CMake flags, `clang-tidy` / `clangd` operations, 77 test suites, and `scripts/` + `tools/` index. |
 | [`modules/ts_fanout/README.md`](modules/ts_fanout/README.md) | Standalone A55 MPEG-TS multi-viewer TCP fan-out relay (`:1234 → :1236`). |
 | [`docs/viewer.md`](docs/viewer.md) | Legacy Windows laptop `mpv` viewer guide and latency notes. |

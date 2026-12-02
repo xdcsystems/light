@@ -39,19 +39,6 @@ class Log;
 
 class GpuBoxDrawer : private NonMovable<GpuBoxDrawer>
 {
-    // Extension entry points: never assumed to be linkable, always via
-    // eglGetProcAddress with a null check (libmali does not export all of them as symbols).
-
-    using P_CreateImage = EGLImageKHR( EGLAPIENTRYP )( EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint * );
-    using P_DestroyImage = EGLBoolean( EGLAPIENTRYP )( EGLDisplay, EGLImageKHR );
-    using P_CreateSync = EGLSyncKHR( EGLAPIENTRYP )( EGLDisplay, EGLenum, const EGLint * );
-    using P_DestroySync = EGLBoolean( EGLAPIENTRYP )( EGLDisplay, EGLSyncKHR );
-    using P_ClientWaitSync = EGLint( EGLAPIENTRYP )( EGLDisplay, EGLSyncKHR, EGLint, EGLTimeKHR );  // EGL_KHR_fence_sync
-    using P_GetPlatformDisplayEXT = EGLDisplay( EGLAPIENTRYP )( EGLenum, void *, const EGLint * );
-    using P_ImageTargetTexture2DOES = void( GL_APIENTRYP )( GLenum, GLeglImageOES );
-    using P_GenVertexArrays = void( GL_APIENTRYP )( GLsizei, GLuint * );
-    using P_DeleteVertexArrays = void( GL_APIENTRYP )( GLsizei, const GLuint * );
-    using P_BindVertexArray = void( GL_APIENTRYP )( GLuint );
     // libgbm is dlopen'ed (the mali copy first): its entry points come from dlsym.
     using P_GbmCreateDevice = void *( * )( int );
     using P_GbmDestroyDevice = void ( * )( void * );
@@ -121,16 +108,17 @@ private:
         void *dl_gbm = nullptr;
         EGLenum fence_type = 0;
 
-        P_CreateImage create_image = nullptr;
-        P_DestroyImage destroy_image = nullptr;
-        P_CreateSync create_sync = nullptr;
-        P_DestroySync destroy_sync = nullptr;
-        P_ClientWaitSync client_wait = nullptr;
-        P_GetPlatformDisplayEXT get_platform_display = nullptr;
-        P_ImageTargetTexture2DOES image_target_tex = nullptr;
-        P_GenVertexArrays gen_vao = nullptr;
-        P_DeleteVertexArrays del_vao = nullptr;
-        P_BindVertexArray bind_vao = nullptr;
+        PFNEGLCREATEIMAGEKHRPROC create_image = nullptr;
+        PFNEGLDESTROYIMAGEKHRPROC destroy_image = nullptr;
+        PFNEGLCREATESYNCKHRPROC create_sync = nullptr;
+        PFNEGLDESTROYSYNCKHRPROC destroy_sync = nullptr;
+        PFNEGLCLIENTWAITSYNCKHRPROC client_wait = nullptr;
+        PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = nullptr;
+        PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_tex = nullptr;
+        // PFNGL*VERTEXARRAY*OESPROC (gl2ext.h) has identical C ABI to ES 3.0 core gl*VertexArray*.
+        PFNGLGENVERTEXARRAYSOESPROC gen_vao = nullptr;
+        PFNGLDELETEVERTEXARRAYSOESPROC del_vao = nullptr;
+        PFNGLBINDVERTEXARRAYOESPROC bind_vao = nullptr;
     };
 
 public:
