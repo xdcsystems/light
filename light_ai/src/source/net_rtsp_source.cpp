@@ -40,6 +40,12 @@ namespace
         return p != nullptr && p->load( std::memory_order_acquire );
     }
 
+    bool rtsp_cancelled( const RtspInterruptGate& g ) noexcept
+    {
+        return g.worker_stop.load( std::memory_order_acquire ) || raised( g.stop ) ||
+               ( g.attaching && raised( g.prober_quit ) );
+    }
+
     // AVIOInterruptCB: non-zero ends the blocking libavformat call.
     // NOLINTNEXTLINE(misc-const-correctness): AVIOInterruptCB fixes the callback type, opaque is void*
     int interrupt_cb( void* opaque )
@@ -294,7 +300,7 @@ Status NetRtspSource::prime()
     last_unit_us_ = start;
     Status st;
     bool got = false;
-    while ( st.ok() && !got )
+    while ( st.ok() && !got && !rtsp_cancelled( gate_ ) )
     {
         // Packets that arrive earn the longer wait: the key frame may be a GOP away.
         read_limit_us_ = start + ms_to_us( units_ == 0 ? kFirstUnitMs : kPrimeTimeoutMs );
@@ -303,6 +309,8 @@ Status NetRtspSource::prime()
         st = pump();
         got = has_picture();
     }
+    if ( !got && st.ok() && rtsp_cancelled( gate_ ) )
+        return make_status( Errc::Lost, "rtsp: prime interrupted" );
     return got ? Status {} : st;
 }
 
@@ -438,6 +446,8 @@ Status NetRtspSource::pump() noexcept
     const int rc = av_read_frame( fmt_, pkt_ );
     if ( rc == AVERROR( EAGAIN ) )
     {
+        if ( rtsp_cancelled( gate_ ) )
+            return make_status( Errc::Lost, "rtsp: read interrupted" );
         if ( steady_now_us() - last_unit_us_ > ms_to_us( kReadTimeoutMs ) )
             return make_status( Errc::Lost, "rtsp: no packet within the read timeout" );
         std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
@@ -561,8 +571,11 @@ Status NetRtspSource::put_unit( const uint8_t* data, size_t size, int64_t cap_us
     for ( int tries = 1; tries < kPutTries && put.code() == Errc::Timeout && session.ok(); ++tries )
     {
         DecodedFrame frame;
-        if ( dec_.get_frame( frame ).ok() && frame.fd >= 0 )
+        const Status gf = dec_.get_frame( frame );
+        if ( gf.ok() && frame.fd >= 0 )
             session = accept( frame );
+        if ( gf.code() == Errc::Unsupported || gf.code() == Errc::NoMemory )
+            session = gf;
         if ( session.ok() )
             put = dec_.put_packet( data, size, cap_us );
     }
@@ -653,7 +666,7 @@ void NetRtspSource::worker_loop() noexcept
 {
     pin_current_thread_to_little_cores( "rtsp worker", log_ );
     Status st;
-    while ( st.ok() && !gate_.worker_stop.load( std::memory_order_acquire ) )
+    while ( st.ok() && !gate_.worker_stop.load( std::memory_order_acquire ) && !raised( gate_.stop ) )
         st = pump();
     if ( paced_ )
         finish_rx( st );  // on every exit: the pacer must never be left waiting
@@ -718,6 +731,7 @@ void NetRtspSource::mark_lost() noexcept
 
 Status NetRtspSource::take_latest( int& index, uint32_t& size ) noexcept
 {
+    DecodedFrame old;  // released after the lock
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     superseded_seen_ = superseded_;
     if ( lost_ )
@@ -727,7 +741,7 @@ Status NetRtspSource::take_latest( int& index, uint32_t& size ) noexcept
         event_fd_.drain();
         return dequeue_status( EAGAIN );
     }
-    in_flight_.release();
+    old = std::move( in_flight_ );
     in_flight_ = std::move( latest_ );
     last_cap_us_ = latest_cap_us_;
     event_fd_.drain();

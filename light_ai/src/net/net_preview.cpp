@@ -17,6 +17,7 @@ extern "C"
 #include "net/tcp_avio.hpp"
 #include "net/tcp_reg.hpp"
 #include "platform/tcp_pull_server.hpp"
+#include "sys/cpu_affinity.hpp"
 
 namespace
 {
@@ -57,6 +58,7 @@ NetPreview::~NetPreview()
 
 void NetPreview::serve() noexcept
 {
+    pin_current_thread_to_little_cores( "preview serve", log_ );
     TcpPullServer tcp( port_, 2 * 1024 * 1024, 5 );
     const TcpReg<light_ai::platform::PiMutex> tcp_reg( tcp_mx_, active_tcp_, tcp );
     // The bind retries until it succeeds or quit ends the thread; the run

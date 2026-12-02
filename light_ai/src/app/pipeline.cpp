@@ -159,6 +159,23 @@ int Pipeline::acquire_slot( int& ok, LbGeom eff_lb ) noexcept
     return k;
 }
 
+int Pipeline::acquire_probe_slot( bool wait ) noexcept
+{
+    int k = pool_.try_acquire( output_.busy_slot_mask() );
+    if ( k < 0 && wait )
+    {
+        const auto deadline = clk::now() + PoolOptions {}.result_timeout;
+        while ( k < 0 && !stop_.requested() && clk::now() < deadline )
+        {
+            static_cast<void>( pool_.wait_any_slot_free( std::chrono::milliseconds( 5 ) ) );
+            k = pool_.try_acquire( output_.busy_slot_mask() );
+        }
+    }
+    if ( k >= 0 && !output_.wait_slot_free( k ) )
+        return -1;
+    return k;
+}
+
 void Pipeline::sync_and_orient( int src, int fd_src, int& ok ) noexcept
 {
     const SourceChannel& ch = sources_[src];
@@ -168,7 +185,7 @@ void Pipeline::sync_and_orient( int src, int fd_src, int& ok ) noexcept
         reset_source( src );
     }
     const auto publish_fn = [this, &ok]() noexcept { ok += publish_oldest(); };
-    const auto acquire_fn = [this, &ok]() noexcept { return acquire_slot( ok ); };
+    const auto acquire_fn = [this]( bool wait ) noexcept { return acquire_probe_slot( wait ); };
     if ( pre_.update_auto_orient( pool_, stop_, perf_, src, ch, fd_src, analytics_.frame_count( src ), publish_fn,
                                   acquire_fn ) )
         reset_source( src );
@@ -276,7 +293,8 @@ Status Pipeline::run()
     int ok = 0;
     // Hot-attach prober: local so its destructor stops and joins it on any
     // exit. Spawned BEFORE the RT pin so it keeps the scheduler default.
-    SourceSupervisor::SourceProber prober( sources_.sources(), sources_.locator(), log_ );
+    SourceSupervisor::SourceProber prober( sources_.sources(), sources_.locator(), log_,
+                                           SourceSupervisor::SourceProber::kPeriodMs, true );
     prober.start();
     analytics_.init_box_logs( cfg_.box_log, sources_.size(), cfg_.box_log_ts );
     analytics_.init_reid_log( cfg_.reid_log );

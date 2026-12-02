@@ -483,6 +483,43 @@ namespace
             ::close( fd );
     }
 
+    // B2: invalid/closed or errored wake_fd / extra_fd must return false so the caller paces instead of busy-spinning.
+    void wait_broken_wake_and_extra_fd( TestRun& t )
+    {
+        Rig r;
+        r.live( 1 );
+        int src[2] { -1, -1 };
+        int hup[2] { -1, -1 };
+        const int good_extra = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        const int good_wake = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        const int bad_fd = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+        CHECK( t, ::pipe2( src, O_CLOEXEC ) == 0 && ::pipe2( hup, O_CLOEXEC ) == 0 );
+        CHECK( t, good_extra >= 0 && good_wake >= 0 && bad_fd >= 0 );
+        ::close( bad_fd );  // triggers POLLNVAL
+        r.dev[0].poll_fd = src[0];
+
+        // Closed wake_fd -> POLLNVAL in wait_any() and wait_extra_fd().
+        r.set.set_wake_fd( bad_fd );
+        CHECK( t, !r.set.wait_any( 50 ) );
+        CHECK( t, !r.set.wait_any( 50, good_extra ) );
+        CHECK( t, !r.set.wait_extra_fd( 50, good_extra ) );
+
+        // Closed extra_fd -> POLLNVAL in wait_any() and wait_extra_fd().
+        r.set.set_wake_fd( good_wake );
+        CHECK( t, !r.set.wait_any( 50, bad_fd ) );
+        CHECK( t, !r.set.wait_extra_fd( 50, bad_fd ) );
+
+        // Both POLLIN and POLLHUP set on extra_fd -> error bits checked before POLLIN.
+        const char b = 1;
+        CHECK( t, ::write( hup[1], &b, 1 ) == 1 );
+        ::close( hup[1] );
+        CHECK( t, !r.set.wait_any( 50, hup[0] ) );
+        CHECK( t, !r.set.wait_extra_fd( 50, hup[0] ) );
+
+        for ( const int fd : { good_extra, good_wake, src[0], src[1], hup[0] } )
+            ::close( fd );
+    }
+
     // The policy of SourceSupervisor::handle_failure(): only Errc::Lost on a configured channel detaches.
     void failure_policy( TestRun& t )
     {
@@ -514,4 +551,5 @@ void test_source_set( TestRun& t )
     wait_any_wake_fd( t );
     wait_any_extra_fd( t );
     wait_extra_fd_only( t );
+    wait_broken_wake_and_extra_fd( t );
 }

@@ -35,7 +35,7 @@ class NetworkInit;
 // converts the canvas to NV12 for h264_rkmpp.
 struct OverlayDrawHook
 {
-    void ( *fn )( const void* ctx, const LbGeom& dst ) noexcept = nullptr;
+    bool ( *fn )( const void* ctx, const LbGeom& dst ) noexcept = nullptr;
     const void* ctx = nullptr;
 };
 
@@ -130,6 +130,7 @@ private:
     void compose_and_encode( int slot, uint32_t epoch, int64_t now_us, int64_t ts_flag, PerfStamps stamps,
                              Compose&& compose, EncodeLatKind lat_kind, double prior_cmp_ms = 0.0 ) noexcept;
     void drop_dirty() noexcept;
+    void mark_dirty( int64_t ts_us, int64_t dq_us, int64_t cap_us ) noexcept;
     void record_image_age( int64_t now_us, int64_t cap_us ) noexcept;
     void sync_flush_backpressure( uint32_t epoch ) noexcept;
     void run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept;
