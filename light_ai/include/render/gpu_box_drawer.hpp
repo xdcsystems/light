@@ -28,6 +28,7 @@
 #include "core/gpu_box.hpp"  // GpuBox, GpuBoxList
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
+#include "platform/unique_fd.hpp"
 
 class Log;
 
@@ -115,7 +116,7 @@ private:
             GLuint tex = 0, fbo = 0;
         };
         SlotImg slot[kSlots];
-        int gbm_fd = -1;  // the GBM device lives on this fd
+        light_ai::platform::UniqueFd gbm_fd;  // the GBM device lives on this fd
         void *gbm_dev = nullptr;
         void *dl_gbm = nullptr;
         EGLenum fence_type = 0;

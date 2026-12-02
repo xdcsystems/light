@@ -33,7 +33,9 @@
 
 #include "core/non_copyable.hpp"
 #include "core/stop_flag.hpp"
+#include "platform/event_fd.hpp"
 #include "platform/joining_thread.hpp"
+#include "platform/unique_fd.hpp"
 #include "sys/process_env.hpp"
 
 class SignalWaiter : private NonMovable<SignalWaiter>
@@ -60,15 +62,7 @@ private:
         explicit WakeFd( StopFlag& s ) noexcept;
         ~WakeFd();
         StopFlag& stop;
-        int fd = -1;
-    };
-
-    // Closes the descriptor it owns.
-    struct OwnedFd : private NonMovable<OwnedFd>
-    {
-        explicit OwnedFd( int owned ) noexcept : fd( owned ) {}
-        ~OwnedFd();
-        const int fd;
+        light_ai::platform::EventFd ev;
     };
 
     void loop() noexcept;
@@ -77,8 +71,8 @@ private:
 private:
     StopFlag& stop_;
     WakeFd wake_;
-    OwnedFd sig_fd_;   // signalfd for SIGINT/SIGTERM
-    OwnedFd quit_fd_;  // eventfd, written by the destructor only
+    light_ai::platform::UniqueFd sig_fd_;  // signalfd for SIGINT/SIGTERM
+    light_ai::platform::EventFd quit_fd_;  // eventfd, written by the destructor only
     std::atomic<bool> armed_ { false };
     std::atomic<bool> quit_ { false };
     JoiningThread thread_;  // last: started once the descriptors and flags above exist

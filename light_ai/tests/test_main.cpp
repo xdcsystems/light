@@ -28,6 +28,7 @@ int main( int argc, char** argv )
         { "status", &test_status },
         { "stop_flag", &test_stop_flag },
         { "joining_thread", &test_joining_thread },
+        { "unique_fd", &test_unique_fd },
         { "non_copyable", &test_non_copyable },
         { "tcp_retry", &test_tcp_retry },
         { "tcp_send", &test_tcp_send },

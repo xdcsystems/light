@@ -21,7 +21,6 @@
 // (default: ./misc/osnet_x1_0_msmt17_bnneck_fused.rknn, core 4 = RKNN_NPU_CORE_2).
 
 #include <sys/mman.h>
-#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +45,7 @@
 #include "media/rga_resizer.hpp"
 #include "npu/reid_embedding.hpp"
 #include "npu/rknn_engine.hpp"
+#include "platform/unique_fd.hpp"
 
 namespace
 {
@@ -61,7 +61,7 @@ namespace
     // A dma-buf fd with its CPU mapping.
     struct DmaBuf : private NonCopyable<DmaBuf>
     {
-        int fd = -1;
+        light_ai::platform::UniqueFd fd;
         uint8_t* ptr = nullptr;
         size_t bytes = 0;
 
@@ -70,16 +70,14 @@ namespace
         {
             if ( ptr != nullptr )
                 ::munmap( ptr, bytes );
-            if ( fd >= 0 )
-                ::close( fd );
         }
 
         bool alloc( size_t n )
         {
-            fd = dma::alloc_dma_heap_fd( kHeap, n );
-            if ( fd < 0 )
+            fd.reset( dma::alloc_dma_heap_fd( kHeap, n ) );
+            if ( !fd.valid() )
                 return false;
-            void* m = ::mmap( nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+            void* m = ::mmap( nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0 );
             if ( m == MAP_FAILED )
                 return false;
             ptr = static_cast<uint8_t*>( m );
@@ -267,18 +265,18 @@ namespace
         if ( !frame_a.alloc( kSrcBytes ) || !frame_b.alloc( kSrcBytes ) )
             throw std::runtime_error( std::string( "cannot allocate DMA buffers from " ) + kHeap );
         {
-            const dma::DmaSync sync( frame_a.fd, true );
+            const dma::DmaSync sync( frame_a.fd.get(), true );
             fill_pattern( frame_a.ptr, true );
             dma::cache_clean( frame_a.ptr, frame_a.bytes );
         }
         {
-            const dma::DmaSync sync( frame_b.fd, true );
+            const dma::DmaSync sync( frame_b.fd.get(), true );
             fill_pattern( frame_b.ptr, false );
             dma::cache_clean( frame_b.ptr, frame_b.bytes );
         }
 
-        const RgaResizer::CropImage src_a { frame_a.fd, kSrcSide, kSrcSide, kSrcSide, true };
-        const RgaResizer::CropImage src_b { frame_b.fd, kSrcSide, kSrcSide, kSrcSide, true };
+        const RgaResizer::CropImage src_a { frame_a.fd.get(), kSrcSide, kSrcSide, kSrcSide, true };
+        const RgaResizer::CropImage src_b { frame_b.fd.get(), kSrcSide, kSrcSide, kSrcSide, true };
         const TensorRef t = eng.input_tensor( 0 );
         const RgaResizer::CropImage dst_slot0 { t.fd, eng.input_width(), eng.input_height(),
                                                 rga_limits::rgb888_stride_px( t.stride_bytes, eng.input_width() ), t.dma32 };

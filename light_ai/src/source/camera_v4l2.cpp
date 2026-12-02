@@ -5,7 +5,6 @@
 #include <sys/mman.h>
 #include <poll.h>
 #include <fcntl.h>
-#include <unistd.h>
 #include <linux/videodev2.h>
 
 #include "source/camera_v4l2.hpp"
@@ -144,8 +143,8 @@ Status CameraV4L2::fail( const Status& st )
 // open() failure: nothing is open yet, the teardown() inside fail() is a no-op.
 Status CameraV4L2::open_node( const std::string& dev )
 {
-    fd_ = ::open( dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC );
-    if ( fd_ >= 0 )
+    fd_.reset( ::open( dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC ) );
+    if ( fd_.valid() )
         return {};
     const int e = errno;  // before the log write can touch errno
     log_.warn() << "open camera: " << ErrnoText { e } << '\n';
@@ -252,7 +251,7 @@ Status CameraV4L2::map_buffers()
             return fail( setup_errno( "QUERYBUF failed", e ) );
         }
         bufs_[i].length = buf.length;
-        bufs_[i].start = mmap( nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, buf.m.offset );
+        bufs_[i].start = mmap( nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_.get(), buf.m.offset );
         if ( bufs_[i].start == reinterpret_cast<void *>( -1 ) )  // MAP_FAILED: its ((void *) -1) lives in a system header
         {
             const int e = errno;
@@ -276,7 +275,7 @@ Status CameraV4L2::map_buffers()
 // start==nullptr guard.
 void CameraV4L2::teardown() noexcept
 {
-    if ( fd_ >= 0 )
+    if ( fd_.valid() )
     {
         v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         static_cast<void>( xioctl_r( VIDIOC_STREAMOFF, &t ) );
@@ -295,11 +294,7 @@ void CameraV4L2::teardown() noexcept
         b.start = nullptr;
         b.length = 0;
     }
-    if ( fd_ >= 0 )
-    {
-        close( fd_ );
-        fd_ = -1;
-    }
+    fd_.reset();
 }
 
 // Full teardown + the setup path + STREAMON: the one way a camera starts
@@ -337,7 +332,7 @@ CameraV4L2::~CameraV4L2()
 
 int CameraV4L2::xioctl_r( unsigned long req, void* arg ) const noexcept
 {
-    return xioctl_retry( fd_, req, arg );
+    return xioctl_retry( fd_.get(), req, arg );
 }
 
 Status CameraV4L2::dequeue( int& index, uint32_t& size, int timeout_ms ) noexcept  // NOLINT(readability-make-member-function-const)
@@ -405,9 +400,9 @@ int CameraV4L2::dequeue_once( v4l2_buffer& buf, int timeout_ms )
     // stall); in multi-source non-blocking mode (timeout_ms >= 0) a
     // 0/short poll timeout returns EAGAIN so the dispatcher can
     // service other ready cameras immediately.
-    if ( const int perr = poll_frame( fd_, wake_fd_, timeout_ms, static_cast<int>( kDequeuePollMs ), log_ ); perr != 0 )
+    if ( const int perr = poll_frame( fd_.get(), wake_fd_, timeout_ms, static_cast<int>( kDequeuePollMs ), log_ ); perr != 0 )
         return perr;
-    if ( ioctl( fd_, VIDIOC_DQBUF, &buf ) < 0 )
+    if ( ioctl( fd_.get(), VIDIOC_DQBUF, &buf ) < 0 )
     {
         if ( errno == EINTR )
             return EINTR;
@@ -437,7 +432,7 @@ int CameraV4L2::dequeue_once( v4l2_buffer& buf, int timeout_ms )
 // returns 1 if next_buf was dequeued, 0 if no more buffers are ready, or -errno on ENODEV/EIO.
 int CameraV4L2::poll_next_ready( v4l2_buffer& next_buf ) const noexcept
 {
-    const int pr = poll_ready( fd_, -1, 0 );
+    const int pr = poll_ready( fd_.get(), -1, 0 );
     if ( pr <= 0 )
     {
         const int e = ( pr < 0 ) ? errno : 0;
@@ -446,7 +441,7 @@ int CameraV4L2::poll_next_ready( v4l2_buffer& next_buf ) const noexcept
     next_buf = {};
     next_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     next_buf.memory = V4L2_MEMORY_MMAP;
-    if ( ioctl( fd_, VIDIOC_DQBUF, &next_buf ) < 0 )
+    if ( ioctl( fd_.get(), VIDIOC_DQBUF, &next_buf ) < 0 )
     {
         const int e = errno;
         return ( e == ENODEV || e == EIO ) ? -e : 0;

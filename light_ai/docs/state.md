@@ -14,12 +14,12 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`76` suites / `11,596` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`77` suites / `11,658` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
   - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,331` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
     in `venv/`, `98` self-test hits) **`0` findings**; `scripts/rules_lint.sh`
-    **`269` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
+    **`272` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
 - **Authoritative Layer A baseline:**
   - `reference/ref_evening.csv` (`1063` frames, `311,152` bytes), SHA-256
     `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`
@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#77` (through `refactor/mediasource-and-subsystem-helpers`). Raw multi-run
+Chronological milestones `#01–#78` (through `refactor/unique-fd-and-event-fd`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#77` (2026-11-30..12-02)
+### Major Core Milestones `#56–#78` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -1022,3 +1022,28 @@ remains in `git log -p docs/state.md`.
 - **Host tests & doc sync:** Added custom `slice_ms` early-wake and full-elapsed unit tests in
   `tests/test_stop_flag.cpp` (`76` unit suites / `11,596` checks, `12` TSan suites / `6,331`
   checks, `269` lint files).
+
+#### `#78` `platform::UniqueFd` & `platform::EventFd` RAII Unification (`refactor/unique-fd-and-event-fd`, 2026-12-02)
+
+- **New RAII primitives (`TR-02`, `DUP-06`):**
+  - `include/platform/unique_fd.hpp`: non-template, move-only `light_ai::platform::UniqueFd`
+    with zero inheritance and a mandatory self-reset guard (`if (fd_ == fd) return;`).
+  - `include/platform/event_fd.hpp`: non-movable `light_ai::platform::EventFd` composed over
+    `UniqueFd` (`open()`, `close()`, `fd()`, `valid()`, `signal()`, `drain()`), preserving
+    `errno` on `eventfd()` failure and keeping `-Wunused-result` / `-Werror` clean.
+- **Adoption across 10 sites (exact teardown orders preserved):**
+  - `EventFd` (`3` sites): `SignalWaiter` (`WakeFd::ev` + `quit_fd_`, with `thread_.start(...)`
+    moved to the constructor body after `quit_fd_.open()` to eliminate init-order races),
+    `NetRtspSource::event_fd_` (closed after worker/pacer join), and `InferencePool::done_fd_`
+    (closed after worker joins).
+  - `UniqueFd` (`7` sites): `SignalWaiter::sig_fd_`, `SdWatchdog::fd_`, `BufferedSocket::fd_`,
+    `TcpPullServer::lfd_`, `CameraV4L2::fd_` (`VIDIOC_STREAMOFF` + `munmap` before `reset()`),
+    `AnalyticsStage::ReidAuxBuf::fd`, `GpuBoxDrawer::State::gbm_fd` (`destroy_gbm_device` +
+    `dlclose` before `reset()`), and `tools/reid_smoke.cpp` `DmaBuf::fd` (`munmap` before
+    member destruction).
+- **PR #197 nits & host tests:** Set `errno = EINVAL` on invalid bounds in
+  `pin_current_thread_cores()` (`include/platform/cpu_pin.hpp`), tightened `slice_ms = 20`
+  wake check and added `slice_ms <= 0` clamping tests in `tests/test_stop_flag.cpp`, removed
+  redundant wildcard env rule from `.claude/settings.json`, and added suite `#77`
+  `tests/test_unique_fd.cpp` (`77` unit suites / `11,658` checks, `12` TSan suites / `6,331`
+  checks, `272` lint files).

@@ -6,6 +6,7 @@
 #include "core/non_copyable.hpp"
 #include "core/rga_limits.hpp"  // YuvPixelFmt, YuvColorMode
 #include "core/status.hpp"
+#include "platform/unique_fd.hpp"
 
 class Log;
 struct v4l2_buffer;  // <linux/videodev2.h>, included by the .cpp only
@@ -63,7 +64,7 @@ public:
     void requeue( int index ) noexcept;
     void* buffer( int index ) const noexcept { return bufs_[index].start; }
     void set_wake_fd( int fd ) noexcept { wake_fd_ = fd; }
-    int poll_fd() const noexcept { return fd_; }
+    int poll_fd() const noexcept { return fd_.get(); }
     int width() const noexcept { return width_; }
     int height() const noexcept { return height_; }
     uint64_t skip_parts_cnt() const noexcept { return 0; }
@@ -111,7 +112,7 @@ private:
 
 private:
     const Log& log_;
-    int fd_ = -1;
+    light_ai::platform::UniqueFd fd_;
     int wake_fd_ = -1;
     int err_streak_ = 0;
     int64_t last_cap_us_ = -1;
