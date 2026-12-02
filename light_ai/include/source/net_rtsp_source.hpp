@@ -82,6 +82,7 @@
 #include "media/mpp_h264_decoder.hpp"
 #include "media/rkmpp_drm_pool.hpp"
 #include "net/network_init.hpp"
+#include "platform/event_fd.hpp"
 #include "platform/joining_thread.hpp"
 #include "platform/pi_mutex.hpp"
 #include "platform/rtsp_jitter_wait.hpp"
@@ -167,7 +168,7 @@ public:
     Status dequeue( int& index, uint32_t& size, int timeout_ms = -1 ) noexcept;
     void requeue( int index ) noexcept;
     void* buffer( int ) const noexcept { return nullptr; }  // pre-decoded: no packet bytes
-    int poll_fd() const noexcept { return event_fd_; }
+    int poll_fd() const noexcept { return event_fd_.fd(); }
     int width() const noexcept { return width_; }
     int height() const noexcept { return height_; }
     uint64_t skip_parts_cnt() const noexcept { return superseded_seen_; }
@@ -224,8 +225,6 @@ private:
     // Unless a stop was asked for: logs why the session ended, then mark_lost().
     void end_session( const Status& st ) noexcept;
     void mark_lost() noexcept;
-    void signal_event() const noexcept;  // under mx_
-    void drain_event() const noexcept;   // under mx_
     // latest_ -> in_flight_. Ok, Timeout (nothing there) or Lost.
     Status take_latest( int& index, uint32_t& size ) noexcept;
     void log_session_summary() const noexcept;
@@ -245,7 +244,7 @@ private:
     bool lost_ = false;
     uint64_t superseded_seen_ = 0;  // frame thread's copy
     int64_t last_cap_us_ = -1;
-    int event_fd_ = -1;
+    light_ai::platform::EventFd event_fd_;
     int wake_fd_ = -1;
 
     AVFormatContext* fmt_ = nullptr;

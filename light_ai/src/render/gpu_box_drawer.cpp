@@ -443,7 +443,7 @@ bool GpuBoxDrawer::try_node( const char *path, P_GbmCreateDevice create_dev )
         return false;
     }
     st_.dpy = d;
-    st_.gbm_fd = fd;  // kept open: gbm_dev is bound to it
+    st_.gbm_fd.reset( fd );  // kept open: gbm_dev is bound to it
     st_.gbm_dev = dev;
     return true;
 }
@@ -849,10 +849,6 @@ void GpuBoxDrawer::done()
         dlclose( st_.dl_gbm );
         st_.dl_gbm = nullptr;
     }
-    if ( st_.gbm_fd >= 0 )
-    {
-        close( st_.gbm_fd );
-        st_.gbm_fd = -1;
-    }
+    st_.gbm_fd.reset();
     ready_ = false;
 }

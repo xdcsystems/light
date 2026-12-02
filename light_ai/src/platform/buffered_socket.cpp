@@ -9,7 +9,6 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include "platform/buffered_socket.hpp"
 
@@ -104,7 +103,7 @@ Status BufferedSocket::poll_out_until( std::chrono::steady_clock::time_point dea
         if ( rem <= 0 )
             return make_status( Errc::Timeout, is_connect ? "connect: timeout" : "send: timeout" );
         const int slice = static_cast<int>( std::min<long long>( rem, kConnectSliceMs ) );
-        const Polled pr = poll_with_wake( fd_, POLLOUT, wake_fd_, slice, p );
+        const Polled pr = poll_with_wake( fd_.get(), POLLOUT, wake_fd_, slice, p );
         if ( pr == Polled::Timeout || pr == Polled::Intr )
             continue;
         if ( pr == Polled::Wake )
@@ -123,7 +122,7 @@ Status BufferedSocket::wait_connect( std::chrono::steady_clock::time_point deadl
         return st;
     int so_err = 0;
     socklen_t slen = sizeof( so_err );
-    if ( ::getsockopt( fd_, SOL_SOCKET, SO_ERROR, &so_err, &slen ) != 0 )
+    if ( ::getsockopt( fd_.get(), SOL_SOCKET, SO_ERROR, &so_err, &slen ) != 0 )
         return errno_status( Errc::Failed, "connect: getsockopt", errno );
     return so_err == 0 ? Status {} : connect_error( so_err );
 }
@@ -227,18 +226,18 @@ Status BufferedSocket::connect_one( const addrinfo& ai, std::chrono::steady_cloc
     // to the socket() type argument -- putting SOCK_CLOEXEC into
     // hints.ai_socktype makes getaddrinfo fail with EAI_SOCKTYPE, killing
     // the connection outright.
-    fd_ = ::socket( ai.ai_family, ai.ai_socktype | SOCK_CLOEXEC, ai.ai_protocol );
-    if ( fd_ < 0 )
+    fd_.reset( ::socket( ai.ai_family, ai.ai_socktype | SOCK_CLOEXEC, ai.ai_protocol ) );
+    if ( !fd_.valid() )
         return errno_status( Errc::Failed, "socket", errno );  // nothing was opened
     // Non-blocking connect up to the deadline, then back to blocking I/O.
-    const int fl = ::fcntl( fd_, F_GETFL, 0 );
-    if ( fl < 0 || ::fcntl( fd_, F_SETFL, fl | O_NONBLOCK ) != 0 )
+    const int fl = ::fcntl( fd_.get(), F_GETFL, 0 );
+    if ( fl < 0 || ::fcntl( fd_.get(), F_SETFL, fl | O_NONBLOCK ) != 0 )
     {
         const int e = errno;
         close();
         return errno_status( Errc::Failed, "connect: fcntl", e );
     }
-    const int cr = ::connect( fd_, ai.ai_addr, ai.ai_addrlen );
+    const int cr = ::connect( fd_.get(), ai.ai_addr, ai.ai_addrlen );
     const int ce = errno;
     if ( cr != 0 && ce != EINPROGRESS )
     {
@@ -253,14 +252,14 @@ Status BufferedSocket::connect_one( const addrinfo& ai, std::chrono::steady_cloc
             return wst;
         }
     }
-    if ( ::fcntl( fd_, F_SETFL, fl ) != 0 )  // a socket left non-blocking would break the poll + recv contract
+    if ( ::fcntl( fd_.get(), F_SETFL, fl ) != 0 )  // a socket left non-blocking would break the poll + recv contract
     {
         const int e = errno;
         close();
         return errno_status( Errc::Failed, "connect: fcntl", e );
     }
     int nd = 1;
-    ::setsockopt( fd_, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof( nd ) );
+    ::setsockopt( fd_.get(), IPPROTO_TCP, TCP_NODELAY, &nd, sizeof( nd ) );
     return {};
 }
 
@@ -302,7 +301,7 @@ Status BufferedSocket::connect( const std::string& host, int port )
 
 Status BufferedSocket::send_all( const std::string& bytes ) const
 {
-    if ( fd_ < 0 )
+    if ( !fd_.valid() )
         return make_status( Errc::Failed, "send: not connected" );
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( kSendMs );
     size_t off = 0;
@@ -315,7 +314,7 @@ Status BufferedSocket::send_all( const std::string& bytes ) const
         // MSG_NOSIGNAL: a mid-send disconnect must not raise SIGPIPE; the
         // flag keeps this call self-contained even if the global ignore is
         // ever removed.
-        const ssize_t w = ::send( fd_, bytes.data() + off, bytes.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT );
+        const ssize_t w = ::send( fd_.get(), bytes.data() + off, bytes.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT );
         if ( w < 0 && ( errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ) )
             continue;
         if ( w <= 0 )
@@ -332,13 +331,13 @@ Status BufferedSocket::send_all( const std::string& bytes ) const
 
 BufferedSocket::Fill BufferedSocket::fill( int timeout_ms )
 {
-    if ( fd_ < 0 )
+    if ( !fd_.valid() )
         return Fill::Closed;
     uint8_t* const dst = win_.tail();  // compacts the unconsumed bytes to the front
     if ( win_.room() == 0 )
         return Fill::Full;
     pollfd p {};
-    const Polled pr = poll_with_wake( fd_, POLLIN, wake_fd_, timeout_ms >= 0 ? timeout_ms : 0, p );
+    const Polled pr = poll_with_wake( fd_.get(), POLLIN, wake_fd_, timeout_ms >= 0 ? timeout_ms : 0, p );
     if ( pr == Polled::Intr || pr == Polled::Wake )
         return Fill::Interrupted;
     if ( pr == Polled::Error )
@@ -350,7 +349,7 @@ BufferedSocket::Fill BufferedSocket::fill( int timeout_ms )
     if ( ( p.revents & ( POLLERR | POLLHUP ) ) != 0 && ( p.revents & POLLIN ) == 0 )
         return Fill::Closed;
     // MSG_DONTWAIT: a spurious POLLIN must never block the RT pipeline thread in recv().
-    const ssize_t n = ::recv( fd_, dst, win_.room(), MSG_DONTWAIT );
+    const ssize_t n = ::recv( fd_.get(), dst, win_.room(), MSG_DONTWAIT );
     if ( n < 0 )
     {
         if ( errno == EINTR )
@@ -391,10 +390,6 @@ BufferedSocket::Fill BufferedSocket::fill_until( int total_ms, int slice_ms )
 
 void BufferedSocket::close()
 {
-    if ( fd_ >= 0 )
-    {
-        ::close( fd_ );
-        fd_ = -1;
-    }
+    fd_.reset();
     win_.clear();
 }

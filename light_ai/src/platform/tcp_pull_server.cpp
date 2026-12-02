@@ -89,25 +89,25 @@ Status TcpPullServer::listen()
         ::close( fd );
         return errno_status( Errc::Failed, "listen", e );
     }
-    lfd_ = fd;
+    lfd_.reset( fd );
     return {};
 }
 
 Status TcpPullServer::accept_client( const std::atomic<bool>& quit )
 {
     close_client();
-    if ( lfd_ < 0 )
+    if ( !lfd_.valid() )
         return make_status( Errc::Invalid, "no listener" );
 
     while ( !quit.load() )
     {
         Status err;
-        const int ready = poll_listener_ready( lfd_, err );
+        const int ready = poll_listener_ready( lfd_.get(), err );
         if ( ready < 0 )
             return err;
         if ( ready == 0 )
             continue;
-        const int cfd = ::accept4( lfd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC );
+        const int cfd = ::accept4( lfd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC );
         if ( cfd >= 0 )
         {
             // Before adopt_client(): once published, abort_client() may shut the socket down from another thread.
@@ -164,9 +164,5 @@ void TcpPullServer::abort_client() noexcept
 void TcpPullServer::close_all() noexcept
 {
     close_client();
-    if ( lfd_ >= 0 )
-    {
-        ::close( lfd_ );
-        lfd_ = -1;
-    }
+    lfd_.reset();
 }

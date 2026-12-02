@@ -54,7 +54,7 @@ void test_stop_flag( TestRun& t )
         std::atomic<bool> quit { false };
         const auto t0 = std::chrono::steady_clock::now();
         std::thread wake( [&quit] {
-            std::this_thread::sleep_for( std::chrono::milliseconds( 25 ) );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
             quit.store( true, std::memory_order_release );
         } );
         const bool interrupted = sleep_interruptible( quit, 200, 20 );
@@ -62,7 +62,28 @@ void test_stop_flag( TestRun& t )
                             std::chrono::steady_clock::now() - t0 ).count();
         wake.join();
         CHECK( t, interrupted );
-        CHECK( t, el < 180 );
+        CHECK( t, el < 80 );
+    }
+    // Non-positive slice_ms (0 and negative) clamps to 1 ms: completes normally without hanging.
+    {
+        const std::atomic<bool> quit { false };
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool interrupted = sleep_interruptible( quit, 20, 0 );
+        const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0 ).count();
+        CHECK( t, !interrupted );
+        CHECK( t, el >= 20 );
+        CHECK( t, el < 200 );
+    }
+    {
+        const std::atomic<bool> quit { false };
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool interrupted = sleep_interruptible( quit, 20, -5 );
+        const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0 ).count();
+        CHECK( t, !interrupted );
+        CHECK( t, el >= 20 );
+        CHECK( t, el < 200 );
     }
     // attach_wake(): callback fires on request() and wake_fd() reflects attached descriptor.
     {

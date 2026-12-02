@@ -24,6 +24,7 @@
 #include "core/byte_window.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
+#include "platform/unique_fd.hpp"
 
 // connect()'s budget for the next address: rem_ms is what is left of the whole deadline, remaining counts the
 // addresses not yet tried, this one included. The last one gets all of it, any other an equal share (1 ms at
@@ -108,13 +109,13 @@ public:
     Fill fill_until( int total_ms, int slice_ms = 200 );
     // Closes the socket and drops the window. Idempotent.
     void close();
-    bool is_open() const { return fd_ >= 0; }
+    bool is_open() const { return fd_.valid(); }
 
     // The window: the unconsumed bytes received so far.
     const uint8_t* data() const { return win_.data(); }
     size_t size() const { return win_.size(); }
     bool full() const { return win_.full(); }
-    int fd() const noexcept { return fd_; }
+    int fd() const noexcept { return fd_.get(); }
     void consume( size_t n ) { win_.consume( n ); }
     void clear() { win_.clear(); }
 
@@ -166,7 +167,7 @@ private:
     void reap_lookup() noexcept;
 
 private:
-    int fd_ = -1;
+    light_ai::platform::UniqueFd fd_;
     int wake_fd_ = -1;
     const std::atomic<bool>* stop_ = nullptr;
     const std::atomic<bool>* prober_quit_ = nullptr;
