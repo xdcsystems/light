@@ -360,11 +360,7 @@ double OverlaySink::render_and_publish( const FrameView& frame,
 OverlayPerfWindow OverlaySink::take_perf() noexcept
 {
     if ( drawer_ )
-    {
-        const uint64_t ft = drawer_->fence_timeouts();
-        perf_.fence_tmo_cnt = static_cast<uint32_t>( ft - prev_fence_tmo_ );
-        prev_fence_tmo_ = ft;
-    }
+        perf_.fence_tmo_cnt = fence_tmo_.take( drawer_->fence_timeouts() );
     const OverlayPerfWindow out = perf_;
     perf_.reset();
     return out;

@@ -9,6 +9,7 @@
 #include "core/http_url.hpp"
 #include "core/log.hpp"
 #include "core/jpeg_probe.hpp"
+#include "core/perf_clock.hpp"
 #include "source/source_types.hpp"  // dequeue_status
 
 namespace
@@ -401,9 +402,7 @@ Status NetMjpegSource::dequeue( int& index, uint32_t& size, int timeout_ms ) noe
     // The delivered frame is good: only the bad parts behind it stay in the streak, capped below the
     // limit so that the next call still reads (a good frame may be buffered behind them).
     err_streak_ = std::min( tail_bad, kErrStreakMax - 1 );
-    last_cap_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch() )
-                       .count();
+    last_cap_us_ = steady_now_us();
     pool_.mark( slot );
     size = n;
     index = slot;
@@ -413,9 +412,7 @@ Status NetMjpegSource::dequeue( int& index, uint32_t& size, int timeout_ms ) noe
 Status NetMjpegSource::take_primed( int& index, uint32_t& size )
 {
     pool_.mark( 0 );
-    last_cap_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch() )
-                       .count();
+    last_cap_us_ = steady_now_us();
     size = primed_len_;
     index = 0;
     primed_len_ = 0;

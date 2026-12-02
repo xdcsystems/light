@@ -106,8 +106,8 @@ private:
 
         // Per-slot import cache. Geometry (w/h/stride) is shared across
         // slots, only the dma-buf fd differs.
-        // Slot 0 serves the single RGB888 output canvas (H.264 path) or
-        // attach_tensor()/draw(); the raw preview pool uses attach_slot()/draw_slot().
+        // Slot 0 serves the single RGB888 output canvas (H.264 path);
+        // the raw preview pool uses slots 0..kSlots-1 via attach_slot()/draw_slot().
         enum { kSlots = 6 };
         struct SlotImg
         {
@@ -141,24 +141,14 @@ public:
     // is in the returned Status, the step details are in the log.
     Status init();
     // Imports an RGB888 dma-buf as an EGLImage-backed FBO, slot-keyed.
-    // attach_tensor()/draw() keep the single-target semantics (slot 0);
-    // the raw preview pool uses attach_slot()/draw_slot().
     Status attach_slot( int slot, int tensor_dma_fd, int w, int h, uint32_t stride );
-    Status attach_tensor( int tensor_dma_fd, int w, int h, uint32_t stride )
-    {
-        return attach_slot( 0, tensor_dma_fd, w, h, stride );
-    }
     // Async GPU draw: 1-px pixel-snapped outlines for all boxes + callouts in ONE draw call
     // (batched VBO, per-vertex color), alpha-blended
     // (Porter-Duff over; the trail fade of BoxMapper is the alpha source).
     // The commands may still sit in the GL queue on return: sync_cpu() submits and waits for them.
     // false: the context could not be made current, nothing was drawn.
     bool draw_slot( int slot, const GpuBox *boxes, int n, const CalloutList *callouts = nullptr ) noexcept;
-    bool draw( const GpuBox *boxes, int n, const CalloutList *callouts = nullptr ) noexcept
-    {
-        return draw_slot( 0, boxes, n, callouts );
-    }
-    // Blocks until all GPU writes from draw() are visible to CPU/RGA.
+    // Blocks until all GPU writes from draw_slot() are visible to CPU/RGA.
     // Fence sync (EGL_KHR_fence_sync -> EGL_ANDROID_native_fence_sync) when available,
     // glFinish() otherwise. Bounded to kFenceWaitNs (100 ms) plus one kFenceRetryNs (250 ms)
     // retry on EGL_TIMEOUT_EXPIRED_KHR (350 ms cap); returns false on fence failure/timeout
@@ -169,7 +159,6 @@ public:
     // Draw -> RGA/CPU ordering is sync_cpu() only: this RGA driver
     // ignores acquire fences, so a fence fd handoff is not a valid
     // mechanism on this board (retired, see docs/state.md).
-    bool ok() const { return ready_; }
     uint64_t fence_timeouts() const noexcept { return fence_tmo_cnt_; }
 
 private:

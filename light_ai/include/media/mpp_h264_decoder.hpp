@@ -53,7 +53,6 @@ public:
     int h = 0;
     int hor_stride = 0;  // bytes; equal to pixels for 8-bit NV12
     int ver_stride = 0;  // rows; the chroma plane starts at hor_stride * ver_stride
-    MppFrameFormat fmt = MPP_FMT_YUV420SP;
     MppFrameColorRange color_range = MPP_FRAME_RANGE_UNSPECIFIED;
     MppFrameColorSpace color_space = MPP_FRAME_SPC_UNSPECIFIED;
     int64_t pts_us = -1;  // as given to put_packet()
@@ -69,7 +68,6 @@ private:
         h = o.h;
         hor_stride = o.hor_stride;
         ver_stride = o.ver_stride;
-        fmt = o.fmt;
         color_range = o.color_range;
         color_space = o.color_space;
         pts_us = o.pts_us;
@@ -85,7 +83,6 @@ private:
         h = 0;
         hor_stride = 0;
         ver_stride = 0;
-        fmt = MPP_FMT_YUV420SP;
         color_range = MPP_FRAME_RANGE_UNSPECIFIED;
         color_space = MPP_FRAME_SPC_UNSPECIFIED;
         pts_us = -1;
@@ -165,9 +162,6 @@ public:
     Status reset() noexcept;
 
     uint64_t dropped() const noexcept { return dropped_; }
-    uint64_t info_changes() const noexcept { return info_changes_; }
-    // Bytes of one DPB buffer by the last info_change, 0 before it.
-    size_t dpb_buf_size() const noexcept { return dpb_buf_size_; }
 
 private:
     // The steps of init() after pkt_data_ is sized; on a failure init() tears down.
@@ -194,8 +188,6 @@ private:
     // mpp_poll( MPP_POLL_BLOCK ) (mpp/mpp.c, mpp_put_packet).
     std::vector<uint8_t> pkt_data_;
     uint64_t dropped_ = 0;
-    uint64_t info_changes_ = 0;
-    size_t dpb_buf_size_ = 0;
     bool ready_ = false;
     bool eos_sent_ = false;
 };

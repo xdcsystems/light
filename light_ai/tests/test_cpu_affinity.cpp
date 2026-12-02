@@ -1,4 +1,4 @@
-// test_cpu_affinity.cpp: pin_current_thread_to_big_cores is noexcept and survives a throwing Log stream (#96).
+// test_cpu_affinity.cpp: pin_current_thread_rt is noexcept and survives a throwing Log stream (#96).
 // The pin runs inside its own std::thread, so the runner's CPU mask stays untouched.
 
 #include <cstdint>
@@ -27,7 +27,7 @@ void test_cpu_affinity( TestRun& t )
     err.exceptions( std::ios::badbit );
     const Log log( out, err, Log::Level::Debug );
 
-    static_assert( noexcept( pin_current_thread_to_big_cores( "x", log ) ), "the pin is called from noexcept thread bodies" );
+    static_assert( noexcept( pin_current_thread_rt( "x", -1, 0, log ) ), "the pin is called from noexcept thread bodies" );
     static_assert( ( kRtSchedPolicy & SCHED_RESET_ON_FORK ) != 0, "threads of an RT caller must start as SCHED_OTHER" );
     static_assert( ( kRtSchedPolicy & ~SCHED_RESET_ON_FORK ) == SCHED_FIFO, "the RT policy is SCHED_FIFO" );
 
@@ -52,7 +52,7 @@ void test_cpu_affinity( TestRun& t )
     // A leaked throw would hit the noexcept of the pin and call std::terminate: reaching the next line is the check.
     bool returned = false;
     std::thread worker( [&log, &returned]() noexcept {
-        pin_current_thread_to_big_cores( "test worker", log );
+        pin_current_thread_rt( "test worker", -1, 0, log );
         returned = true;
     } );
     worker.join();

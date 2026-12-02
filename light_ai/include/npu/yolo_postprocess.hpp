@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstdint>
-
 #include "core/detection.hpp"     // DetList
 #include "core/log.hpp"
 #include "core/yolo_decoder.hpp"  // YoloDecoder
@@ -26,5 +24,5 @@ public:
 private:
     YoloDecoder dec_;
     const Log& log_;
-    uint64_t sync_err_cnt_ = 0;
+    ErrorThrottle sync_err_ {};
 };

@@ -136,8 +136,6 @@ public:
         return true;
     }
 
-    size_t frame_bytes() const noexcept { return frame_bytes_; }
-
     uint64_t drops() const noexcept
     {
         const std::lock_guard<Mutex> lk( mx_ );

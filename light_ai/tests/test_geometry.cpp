@@ -31,4 +31,18 @@ void test_geometry( TestRun& t )
     CHECK( t, same( band_geom( INT_MAX, INT_MAX, INT_MAX, INT_MAX ), 0, INT_MAX, 0, INT_MAX ) );
     CHECK( t, same( band_geom( INT_MAX, 1, 640, 640 ), 0, 640, 320, 0 ) );
     CHECK( t, same( band_geom( 1, INT_MAX, 640, 640 ), 320, 0, 0, 640 ) );
+
+    // LbGeom equality / inequality operators.
+    constexpr LbGeom a { 10, 620, 20, 360 };
+    constexpr LbGeom b { 10, 620, 20, 360 };
+    constexpr LbGeom diff_left { 11, 620, 20, 360 };
+    constexpr LbGeom diff_w { 10, 619, 20, 360 };
+    constexpr LbGeom diff_top { 10, 620, 21, 360 };
+    constexpr LbGeom diff_h { 10, 620, 20, 359 };
+    static_assert( a == b && !( a != b ), "LbGeom equality must be constexpr" );
+    CHECK( t, a == b && !( a != b ) );
+    CHECK( t, a != diff_left );
+    CHECK( t, a != diff_w );
+    CHECK( t, a != diff_top );
+    CHECK( t, a != diff_h );
 }

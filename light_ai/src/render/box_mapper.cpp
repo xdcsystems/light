@@ -240,11 +240,8 @@ void BoxMapper::det_color( int cls, GpuBox& b ) const noexcept
 
 void BoxMapper::trail_color( int id, GpuBox& b ) const noexcept
 {
-    constexpr uint8_t pal[8][3] = {
-        { 255, 255, 0 }, { 0, 255, 255 }, { 255, 0, 255 }, { 255, 128, 0 },
-        { 0, 255, 0 },   { 200, 0, 0 }, { 128, 128, 255 }, { 255, 64, 64 } };
-    const int i = id & 7;
-    b.r = pal[i][0];
-    b.g = pal[i][1];
-    b.b = pal[i][2];
+    const std::array<uint8_t, 3> rgb = track_accent_rgb( id );
+    b.r = rgb[0];
+    b.g = rgb[1];
+    b.b = rgb[2];
 }

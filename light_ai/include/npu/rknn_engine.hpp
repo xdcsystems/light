@@ -79,9 +79,6 @@ public:
     // any other value: Invalid "invalid core mask", no call.
     Status set_core_mask( unsigned mask ) const;
 
-    void* input_data() const { return ( !in_mems_.empty() && in_mems_[0] ) ? in_mems_[0]->virt_addr : nullptr; }
-    int input_fd() const { return ( !in_mems_.empty() && in_mems_[0] ) ? in_mems_[0]->fd : -1; }
-    uint32_t input_size() const { return ( !in_mems_.empty() && in_mems_[0] ) ? in_mems_[0]->size : 0; }
     TensorRef input_tensor( int slot ) const noexcept;
     uint32_t input_stride_bytes() const noexcept { return in_stride_bytes_; }
 

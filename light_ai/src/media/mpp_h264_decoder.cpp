@@ -70,8 +70,6 @@ void MppH264Decoder::teardown() noexcept
         buf_group_ = nullptr;
     }
     dropped_ = 0;
-    info_changes_ = 0;
-    dpb_buf_size_ = 0;
     ready_ = false;
     eos_sent_ = false;
 }
@@ -145,7 +143,6 @@ Status MppH264Decoder::get_frame( DecodedFrame& out ) noexcept
 Status MppH264Decoder::apply_info_change( MppFrame f ) noexcept
 {
     const size_t buf_size = mpp_frame_get_buf_size( f );
-    ++info_changes_;
     log_.info() << "h264 dec: info_change " << mpp_frame_get_width( f ) << 'x' << mpp_frame_get_height( f )
                 << " stride=" << mpp_frame_get_hor_stride( f ) << 'x' << mpp_frame_get_ver_stride( f )
                 << " fmt=" << static_cast<int>( mpp_frame_get_fmt( f ) ) << " buf_size=" << static_cast<uint64_t>( buf_size )
@@ -155,7 +152,6 @@ Status MppH264Decoder::apply_info_change( MppFrame f ) noexcept
         return st;
     if ( const MPP_RET rc = mpp_buffer_group_limit_config( buf_group_, buf_size, kMaxDpbSlots ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "mpp_buffer_group_limit_config failed", rc );
-    dpb_buf_size_ = buf_size;
     if ( const MPP_RET rc = mpi_->control( ctx_, MPP_DEC_SET_INFO_CHANGE_READY, nullptr ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "MPP_DEC_SET_INFO_CHANGE_READY failed", rc );
     return {};
@@ -192,8 +188,10 @@ Status MppH264Decoder::accept_frame( MppFrame f, DecodedFrame& out, bool& done )
     if ( bad )
     {
         ++dropped_;
-        log_.warn() << "h264 dec: frame dropped: errinfo=" << mpp_frame_get_errinfo( f ) << " discard=" << mpp_frame_get_discard( f )
-                    << " buffer=" << ( buf != nullptr ? 1 : 0 ) << '\n';
+        if ( dropped_ == 1U || ( dropped_ & 63U ) == 0U )
+            log_.warn() << "h264 dec: frame dropped: errinfo=" << mpp_frame_get_errinfo( f )
+                        << " discard=" << mpp_frame_get_discard( f ) << " buffer=" << ( buf != nullptr ? 1 : 0 )
+                        << " dropped=" << dropped_ << '\n';
     }
     if ( marker || bad )
     {
@@ -226,7 +224,6 @@ Status MppH264Decoder::accept_frame( MppFrame f, DecodedFrame& out, bool& done )
     out.h = static_cast<int>( mpp_frame_get_height( f ) );
     out.hor_stride = static_cast<int>( mpp_frame_get_hor_stride( f ) );
     out.ver_stride = static_cast<int>( mpp_frame_get_ver_stride( f ) );
-    out.fmt = MPP_FMT_YUV420SP;
     out.color_range = mpp_frame_get_color_range( f );
     out.color_space = mpp_frame_get_colorspace( f );
     out.pts_us = mpp_frame_get_pts( f );
