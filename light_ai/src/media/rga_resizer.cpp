@@ -1,5 +1,4 @@
-#include <cstddef>  // NULL and memset: the im2d headers and macros use them without including
-#include <cstring>
+#include <cstddef>  // NULL: the im2d headers use it without including
 
 #include <im2d.h>
 #include <rga.h>
@@ -11,12 +10,6 @@
 
 namespace
 {
-    // 6-arg wrapbuffer_fd preserves MPP horizontal/vertical stride alignment.
-    rga_buffer_t wrap( int fd, int w, int h, int w_stride, int h_stride, int fmt )
-    {
-        return wrapbuffer_fd( fd, w, h, fmt, w_stride, h_stride );
-    }
-
     using rga_limits::align16;
 
     // An unknown (0) stride: the 16-aligned size, how every frame buffer here is laid out.
@@ -127,10 +120,11 @@ Status RgaResizer::resize( const ResizeSrc& src_img, const CropImage& dst_img, c
 
     // YUV420SP/422SP source rects must have even sides; a decoder that hands
     // out an odd size loses its last row/column instead of failing the job.
-    const rga_buffer_t src = wrap( src_fd, w_src, h_src, ws, hs, pass_fmt );
+    const rga_buffer_t src = wrapbuffer_fd_t( src_fd, w_src, h_src, ws, hs, pass_fmt );
     // The tensor rows as RknnEngine bound them: every reader (NPU, drawer,
     // composer, dumper, preview) uses this stride, so the writer must too.
-    rga_buffer_t dst = wrap( dst_img.fd, w_dst, h_dst, dst_img.w_stride > 0 ? dst_img.w_stride : w_dst, h_dst, RK_FORMAT_RGB_888 );
+    rga_buffer_t dst = wrapbuffer_fd_t( dst_img.fd, w_dst, h_dst,
+                                        dst_img.w_stride > 0 ? dst_img.w_stride : w_dst, h_dst, RK_FORMAT_RGB_888 );
     // The source says how its YCbCr is coded (MJPEG: full-range BT.601, JFIF). im2d reads the CSC mode from the dst
     // buffer; the default is BT.601 limited range, which clips full-range luma to 16..235. Pass 1 (YUV -> YUV)
     // converts nothing.
@@ -190,8 +184,9 @@ Status RgaResizer::crop_resize( const CropImage& src_img, LbGeom crop_roi, const
     if ( two_pass )
     {
         // aux is RGB888 with 16-aligned strides (see crop_resize in rga_resizer.hpp).
-        if ( Status st = rga_check( improcess( wrap( cur.fd, cur.w, cur.h, cur.w_stride, cur.h, RK_FORMAT_RGB_888 ),
-                                               wrap( aux_fd, w_aux, h_aux, align16( w_aux ), align16( h_aux ), RK_FORMAT_RGB_888 ),
+        if ( Status st = rga_check( improcess( wrapbuffer_fd_t( cur.fd, cur.w, cur.h, cur.w_stride, cur.h, RK_FORMAT_RGB_888 ),
+                                               wrapbuffer_fd_t( aux_fd, w_aux, h_aux, align16( w_aux ), align16( h_aux ),
+                                                                RK_FORMAT_RGB_888 ),
                                                {}, sr, { 0, 0, w_aux, h_aux }, {}, -1, nullptr, &opt, IM_SYNC ),
                                     log_, "RGA crop (pass 1) failed" );
              !st.ok() )
@@ -202,8 +197,8 @@ Status RgaResizer::crop_resize( const CropImage& src_img, LbGeom crop_roi, const
     }
 
     const int wd = dst_img.w_stride > 0 ? dst_img.w_stride : w_dst;
-    return rga_check( improcess( wrap( cur.fd, cur.w, cur.h, cur.w_stride, cur_h_stride, RK_FORMAT_RGB_888 ),
-                                 wrap( dst_img.fd, w_dst, h_dst, wd, h_dst, RK_FORMAT_RGB_888 ),
+    return rga_check( improcess( wrapbuffer_fd_t( cur.fd, cur.w, cur.h, cur.w_stride, cur_h_stride, RK_FORMAT_RGB_888 ),
+                                 wrapbuffer_fd_t( dst_img.fd, w_dst, h_dst, wd, h_dst, RK_FORMAT_RGB_888 ),
                                  {}, sr, { 0, 0, w_dst, h_dst }, {}, -1, nullptr, &opt, IM_SYNC ),
                       log_, "RGA crop failed" );
 }
@@ -216,9 +211,9 @@ Status RgaResizer::downscale_to_aux( const ResizeSrc& src_img, int src_fmt_rk, c
         log_.error() << "RGA: two-pass needed but aux buffer invalid: fd=" << aux.fd << " w=" << aux.w << " h=" << aux.h << '\n';
         return make_status( Errc::Failed, "RGA: two-pass needed but aux buffer invalid" );
     }
-    const rga_buffer_t src = wrap( src_img.fd, src_img.w, src_img.h, resolve_stride( src_img.w_stride, src_img.w ),
-                                   resolve_stride( src_img.h_stride, src_img.h ), src_fmt_rk );
-    const rga_buffer_t mid = wrap( aux.fd, aux.w, aux.h, align16( aux.w ), align16( aux.h ), RK_FORMAT_YCbCr_420_SP );
+    const rga_buffer_t src = wrapbuffer_fd_t( src_img.fd, src_img.w, src_img.h, resolve_stride( src_img.w_stride, src_img.w ),
+                                              resolve_stride( src_img.h_stride, src_img.h ), src_fmt_rk );
+    const rga_buffer_t mid = wrapbuffer_fd_t( aux.fd, aux.w, aux.h, align16( aux.w ), align16( aux.h ), RK_FORMAT_YCbCr_420_SP );
     // An odd source side is cropped down to even here too (the first pass reads YUV).
     const im_rect src_rect { 0, 0, rga_limits::even_down( src_img.w ), rga_limits::even_down( src_img.h ) };
     im_opt_t opt {};
