@@ -1,6 +1,7 @@
-#include <cerrno>
-#include <cstdlib>
+#include <charconv>
+#include <cstddef>
 #include <string>
+#include <string_view>
 
 #include "core/http_url.hpp"
 
@@ -14,19 +15,15 @@ namespace
 
 Status parse_http_url( const std::string& url, HttpUrl& out )
 {
-    // No named constant for the scheme length on purpose: a function-local
-    // static constexpr needs the s_ prefix (naming), a plain constexpr needs
-    // lower_case (naming), and dropping static trips
-    // static-definition-in-anonymous-namespace. No named form passes all
-    // three; magic-number checks are disabled project-wide.
-    if ( url.compare( 0, 7, "http://" ) != 0 )
+    const std::string_view sv( url );
+    if ( sv.size() < 7 || sv.substr( 0, 7 ) != "http://" )
         return invalid( "url must start with http://" );
-    const std::string body = url.substr( 7 );
-    const size_t slash = body.find( '/' );
-    const std::string hp = ( slash == std::string::npos ) ? body : body.substr( 0, slash );
-    out.path = ( slash == std::string::npos ) ? std::string( "/" ) : body.substr( slash );
-    const size_t colon = hp.rfind( ':' );
-    if ( colon == std::string::npos )
+    const std::string_view body = sv.substr( 7 );
+    const std::size_t slash = body.find( '/' );
+    const std::string_view hp = ( slash == std::string_view::npos ) ? body : body.substr( 0, slash );
+    out.path = ( slash == std::string_view::npos ) ? std::string_view( "/" ) : body.substr( slash );
+    const std::size_t colon = hp.rfind( ':' );
+    if ( colon == std::string_view::npos )
     {
         out.host = hp;
         out.port = 80;
@@ -34,14 +31,12 @@ Status parse_http_url( const std::string& url, HttpUrl& out )
     else
     {
         out.host = hp.substr( 0, colon );
-        // strtol with a full parse check (cert-err34-c): no atoi.
-        const char* ps = hp.c_str() + colon + 1;
-        char* end = nullptr;
-        errno = 0;  // strtol changes it only on overflow; a stale errno would reject a valid port
-        const long pv = std::strtol( ps, &end, 10 );
-        if ( errno != 0 || end == ps || *end != '\0' || pv < 1 || pv > 65535 )
+        const std::string_view port_sv = hp.substr( colon + 1 );
+        int pv = 0;
+        const auto [ptr, ec] = std::from_chars( port_sv.data(), port_sv.data() + port_sv.size(), pv );
+        if ( ec != std::errc {} || ptr != port_sv.data() + port_sv.size() || pv < 1 || pv > 65535 )
             return invalid( "bad port in url" );
-        out.port = static_cast<int>( pv );
+        out.port = pv;
     }
     if ( out.host.empty() )
         return invalid( "empty host in url" );

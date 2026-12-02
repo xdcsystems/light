@@ -1,11 +1,10 @@
-#include <algorithm>
-#include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <linux/videodev2.h>
 #include <string>
 #include <string_view>
@@ -45,15 +44,18 @@ namespace
         return ok;
     }
 
-    // "videoN" with N all digits; fills n.
-    bool numeric_video_name( const char* name, int& n )
+    // "videoN" with N all decimal digits fitting in non-negative int; fills n.
+    bool numeric_video_name( std::string_view sv, int& n )
     {
-        if ( std::strncmp( name, "video", 5 ) != 0 || name[5] == '\0' )
+        if ( sv.size() <= 5 || sv.substr( 0, 5 ) != "video" )
             return false;
-        const std::string_view digits( name + 5 );
-        if ( !std::all_of( digits.begin(), digits.end(), []( unsigned char c ) { return std::isdigit( c ) != 0; } ) )
+        const std::string_view digits = sv.substr( 5 );
+        unsigned val = 0;
+        const auto [ptr, ec] = std::from_chars( digits.data(), digits.data() + digits.size(), val );
+        const unsigned max_int = static_cast<unsigned>( std::numeric_limits<int>::max() );
+        if ( ec != std::errc {} || ptr != digits.data() + digits.size() || val > max_int )
             return false;
-        n = static_cast<int>( std::strtol( name + 5, nullptr, 10 ) );
+        n = static_cast<int>( val );
         return true;
     }
 }  // namespace
