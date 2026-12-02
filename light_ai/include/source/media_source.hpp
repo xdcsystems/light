@@ -10,9 +10,9 @@
 #include "source/net_mjpeg_source.hpp"
 #include "source/net_rtsp_source.hpp"
 
-// Dispatch: the 16 uniform per-kind methods use std::visit with a generic lambda:
+// Dispatch: the 17 uniform per-kind methods use std::visit with a generic lambda:
 //   6 on the frame path: dequeue, requeue, buffer, poll_fd, last_cap_us, skip_parts_cnt;
-//   3 on attach / detach only: width, height, teardown;
+//   4 on attach / detach only: width, height, teardown, set_wake_fd;
 //   7 of the pre-decoded dma-buf contract: predecoded, dma_buf_fd, hor_stride, ver_stride,
 //     pixel_fmt, color_mode (frame path; predecoded also on attach / detach), aux_fd (attach).
 // Alternatives are derived, not named, so a new source kind edits the
@@ -47,12 +47,7 @@ public:
     }
     void set_wake_fd( int fd ) noexcept
     {
-        if ( auto* cam = std::get_if<CameraV4L2>( &src_ ) )
-            cam->set_wake_fd( fd );
-        if ( auto* net = std::get_if<NetMjpegSource>( &src_ ) )
-            net->set_wake_fd( fd );
-        if ( auto* rtsp = std::get_if<NetRtspSource>( &src_ ) )
-            rtsp->set_wake_fd( fd );
+        visit_void( [fd]( auto& s ) noexcept { s.set_wake_fd( fd ); } );
     }
 
     // Starts streaming from id, tearing down whatever was open:

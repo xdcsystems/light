@@ -5,6 +5,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <rockchip/rk_mpi.h>
@@ -26,25 +27,45 @@ class Log;
 struct DecodedFrame : private NonCopyable<DecodedFrame>
 {
     DecodedFrame() = default;
-    ~DecodedFrame() { release(); }
-    DecodedFrame( DecodedFrame&& o ) noexcept { take( o ); }
+    ~DecodedFrame()
+    {
+        if ( frame != nullptr )
+            mpp_frame_deinit( &frame );
+    }
+    DecodedFrame( DecodedFrame&& o ) noexcept
+        : frame( std::exchange( o.frame, nullptr ) ),
+          fd( std::exchange( o.fd, -1 ) ),
+          w( std::exchange( o.w, 0 ) ),
+          h( std::exchange( o.h, 0 ) ),
+          hor_stride( std::exchange( o.hor_stride, 0 ) ),
+          ver_stride( std::exchange( o.ver_stride, 0 ) ),
+          color_range( std::exchange( o.color_range, MPP_FRAME_RANGE_UNSPECIFIED ) ),
+          color_space( std::exchange( o.color_space, MPP_FRAME_SPC_UNSPECIFIED ) ),
+          pts_us( std::exchange( o.pts_us, -1 ) ),
+          eos( std::exchange( o.eos, false ) )
+    {}
     DecodedFrame& operator=( DecodedFrame&& o ) noexcept
     {
         if ( this != &o )
         {
-            release();
-            take( o );
+            if ( frame != nullptr )
+                mpp_frame_deinit( &frame );
+            frame = std::exchange( o.frame, nullptr );
+            fd = std::exchange( o.fd, -1 );
+            w = std::exchange( o.w, 0 );
+            h = std::exchange( o.h, 0 );
+            hor_stride = std::exchange( o.hor_stride, 0 );
+            ver_stride = std::exchange( o.ver_stride, 0 );
+            color_range = std::exchange( o.color_range, MPP_FRAME_RANGE_UNSPECIFIED );
+            color_space = std::exchange( o.color_space, MPP_FRAME_SPC_UNSPECIFIED );
+            pts_us = std::exchange( o.pts_us, -1 );
+            eos = std::exchange( o.eos, false );
         }
         return *this;
     }
 
     // Returns the buffer to the DPB pool and resets every field; safe to repeat.
-    void release() noexcept
-    {
-        if ( frame != nullptr )
-            mpp_frame_deinit( &frame );
-        clear();
-    }
+    void release() noexcept { *this = DecodedFrame {}; }
 
 public:
     MppFrame frame = nullptr;
@@ -57,37 +78,6 @@ public:
     MppFrameColorSpace color_space = MPP_FRAME_SPC_UNSPECIFIED;
     int64_t pts_us = -1;  // as given to put_packet()
     bool eos = false;
-
-private:
-    // Moves every field of o into *this, which owns nothing at this point.
-    void take( DecodedFrame& o ) noexcept
-    {
-        frame = o.frame;
-        fd = o.fd;
-        w = o.w;
-        h = o.h;
-        hor_stride = o.hor_stride;
-        ver_stride = o.ver_stride;
-        color_range = o.color_range;
-        color_space = o.color_space;
-        pts_us = o.pts_us;
-        eos = o.eos;
-        o.clear();
-    }
-    // The field defaults, without releasing anything.
-    void clear() noexcept
-    {
-        frame = nullptr;
-        fd = -1;
-        w = 0;
-        h = 0;
-        hor_stride = 0;
-        ver_stride = 0;
-        color_range = MPP_FRAME_RANGE_UNSPECIFIED;
-        color_space = MPP_FRAME_SPC_UNSPECIFIED;
-        pts_us = -1;
-        eos = false;
-    }
 };
 
 // One thread at a time: every method belongs to the thread that currently owns
