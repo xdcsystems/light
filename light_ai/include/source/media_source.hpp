@@ -99,97 +99,41 @@ public:
     // ready in timeout_ms (timeout_ms < 0 = the blocking single-source mode).
     Status dequeue( int& index, uint32_t& size, int timeout_ms = -1 ) noexcept
     {
-        try
-        {
-            return std::visit( [&]( auto& s ) { return s.dequeue( index, size, timeout_ms ); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace (startup only)
-        {
-            return make_status( Errc::Unsupported, "source: variant is valueless" );
-        }
+        return visit_or( make_status( Errc::Unsupported, "source: variant is valueless" ),
+                         [&]( auto& s ) noexcept { return s.dequeue( index, size, timeout_ms ); } );
     }
     void requeue( int idx ) noexcept
     {
-        try
-        {
-            std::visit( [&]( auto& s ) { s.requeue( idx ); }, src_ );
-        }
-        catch ( const std::bad_variant_access& ) {}  // only after a failed use_net() emplace
+        visit_void( [idx]( auto& s ) noexcept { s.requeue( idx ); } );
     }
     // mmap'd MJPEG payload of the dequeued buffer (both: void* bufs_[i].start).
     int poll_fd() const noexcept
     {
-        try
-        {
-            return std::visit( []( const auto& s ) noexcept { return s.poll_fd(); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )
-        {
-            return -1;
-        }
+        return visit_or( -1, []( const auto& s ) noexcept { return s.poll_fd(); } );
     }
     void* buffer( int idx ) const noexcept
     {
-        try
-        {
-            return std::visit( [&]( const auto& s ) { return s.buffer( idx ); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace
-        {
-            return nullptr;
-        }
+        return visit_or<void*>( nullptr, [idx]( const auto& s ) noexcept { return s.buffer( idx ); } );
     }
     int width() const
     {
-        try
-        {
-            return std::visit( []( const auto& s ) { return s.width(); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace
-        {
-            return -1;
-        }
+        return visit_or( -1, []( const auto& s ) noexcept { return s.width(); } );
     }
     int height() const
     {
-        try
-        {
-            return std::visit( []( const auto& s ) { return s.height(); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace
-        {
-            return -1;
-        }
+        return visit_or( -1, []( const auto& s ) noexcept { return s.height(); } );
     }
     int64_t last_cap_us() const noexcept
     {
-        try
-        {
-            return std::visit( []( const auto& s ) { return s.last_cap_us(); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )
-        {
-            return -1;
-        }
+        return visit_or( int64_t { -1 }, []( const auto& s ) noexcept { return s.last_cap_us(); } );
     }
     uint64_t skip_parts_cnt() const noexcept
     {
-        try
-        {
-            return std::visit( []( const auto& s ) { return s.skip_parts_cnt(); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace
-        {
-            return 0;
-        }
+        return visit_or( uint64_t { 0 }, []( const auto& s ) noexcept { return s.skip_parts_cnt(); } );
     }
     void teardown() noexcept
     {
-        try
-        {
-            std::visit( []( auto& s ) { s.teardown(); }, src_ );
-        }
-        catch ( const std::bad_variant_access& ) {}  // only after a failed use_net() emplace
+        visit_void( []( auto& s ) noexcept { s.teardown(); } );
     }
     // Frame thread, a lost source: what it may do without waiting for another
     // thread. A source with a worker (RTSP) only retires -- its next open() or
@@ -228,14 +172,7 @@ public:
     }
     int aux_fd( size_t bytes )
     {
-        try
-        {
-            return std::visit( [bytes]( auto& s ) { return s.aux_fd( bytes ); }, src_ );
-        }
-        catch ( const std::bad_variant_access& )  // only after a failed use_net() emplace
-        {
-            return -1;
-        }
+        return visit_or( -1, [bytes]( auto& s ) noexcept { return s.aux_fd( bytes ); } );
     }
 
 private:
@@ -250,6 +187,31 @@ private:
         catch ( const std::bad_variant_access& )
         {
             return none;
+        }
+    }
+
+    template <class R, class Fn>
+    R visit_or( R none, Fn&& fn ) noexcept
+    {
+        try
+        {
+            return std::visit( fn, src_ );
+        }
+        catch ( const std::bad_variant_access& )
+        {
+            return none;
+        }
+    }
+
+    template <class Fn>
+    void visit_void( Fn&& fn ) noexcept
+    {
+        try
+        {
+            std::visit( fn, src_ );
+        }
+        catch ( const std::bad_variant_access& )
+        {
         }
     }
 

@@ -14,12 +14,12 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`76` suites / `11,592` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`76` suites / `11,596` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
   - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,331` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
     in `venv/`, `98` self-test hits) **`0` findings**; `scripts/rules_lint.sh`
-    **`268` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
+    **`269` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
 - **Authoritative Layer A baseline:**
   - `reference/ref_evening.csv` (`1063` frames, `311,152` bytes), SHA-256
     `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`
@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#76` (through `refactor/reid-embedding-and-overlay-dedup`). Raw multi-run
+Chronological milestones `#01–#77` (through `refactor/mediasource-and-subsystem-helpers`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#76` (2026-11-30..12-02)
+### Major Core Milestones `#56–#77` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -996,3 +996,29 @@ remains in `git log -p docs/state.md`.
   `check_reid_embedding_errors` in `tests/test_global_track.cpp` plus the
   `choose_reid_core_mask(3, 4)` boundary check in `tests/test_reid_worker_tsan.cpp`
   (`76` unit suites / `11,592` checks, `12` TSan suites / `6,331` checks, `268` lint files).
+
+#### `#77` `MediaSource` Variant Dispatch & Subsystem Helper Deduplication (`refactor/mediasource-and-subsystem-helpers`, 2026-12-02)
+
+- **`MediaSource` variant dispatch (`TR-01`):** Added non-const `visit_or` and `visit_void`
+  helpers in `include/source/media_source.hpp` and collapsed the remaining 10
+  `try { std::visit(...); } catch (const std::bad_variant_access&)` dispatch blocks into
+  concise `visit_or`/`visit_void` calls while preserving `noexcept` signatures (marking trivial
+  `CameraV4L2`/`NetMjpegSource` `width()`, `height()`, and `aux_fd()` getters `noexcept`).
+- **Subsystem helper deduplication (`source/`, `net/`, `platform/`, `sys/`, `core/`):**
+  - `DUP-08`: Extracted `BufferedSocket::poll_out_until()` (`include/platform/buffered_socket.hpp`,
+    `src/platform/buffered_socket.cpp`) shared by `wait_connect()` and `wait_writable()`.
+  - `DUP-12`: Shared `xioctl_retry()` in `include/source/source_types.hpp`, reused by
+    `CameraV4L2::xioctl_r()` and `usb_capture_node()` in `src/source/sources.cpp`.
+  - `DUP-13`: Added `light_ai::platform::pin_current_thread_cores()` in
+    `include/platform/cpu_pin.hpp`, reused by `pin_drainer_a55()` (`log_sink.hpp`) and
+    `pin_current_thread_to_little_cores()` (`src/sys/cpu_affinity.cpp`).
+  - `DUP-05`, `DUP-11`, `DUP-15`: Added `AvDictGuard::set()`/`set_int()` (`av_dict_guard.hpp`,
+    reused in `mux_session.cpp`, `net_rtsp_source.cpp`, `h264_encoder.cpp`), overloaded
+    `stream_color::apply_stream_color()` (`stream_color.hpp`, reused in `encoder_frame_pool.cpp`,
+    `h264_encoder.cpp`, `mux_session.cpp`), and extracted `H264Encoder::idr_cooldown_elapsed()`.
+  - `DUP-10`: Added optional `slice_ms = 100` parameter to `sleep_interruptible()`
+    (`include/core/stop_flag.hpp`), replacing `retry_backoff()` in `src/net/net_preview.cpp`
+    and raw `sleep_for` backoffs in `MuxSession::serve()` (`src/net/mux_session.cpp`).
+- **Host tests & doc sync:** Added custom `slice_ms` early-wake and full-elapsed unit tests in
+  `tests/test_stop_flag.cpp` (`76` unit suites / `11,596` checks, `12` TSan suites / `6,331`
+  checks, `269` lint files).

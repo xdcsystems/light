@@ -64,8 +64,8 @@ public:
     void* buffer( int index ) const noexcept { return bufs_[index].start; }
     void set_wake_fd( int fd ) noexcept { wake_fd_ = fd; }
     int poll_fd() const noexcept { return fd_; }
-    int width() const { return width_; }
-    int height() const { return height_; }
+    int width() const noexcept { return width_; }
+    int height() const noexcept { return height_; }
     uint64_t skip_parts_cnt() const noexcept { return 0; }
     int64_t last_cap_us() const noexcept { return last_cap_us_; }
     // The pre-decoded dma-buf contract (source/source_channel.hpp): not this kind, its buffers are MJPEG packets.
@@ -75,7 +75,7 @@ public:
     int ver_stride() const noexcept { return 0; }
     rga_limits::YuvPixelFmt pixel_fmt() const noexcept { return rga_limits::YuvPixelFmt::Nv12; }
     rga_limits::YuvColorMode color_mode() const noexcept { return rga_limits::YuvColorMode::Bt601Full; }
-    int aux_fd( size_t ) { return -1; }
+    int aux_fd( size_t ) noexcept { return -1; }
 
 private:
     // setup_device() with the negotiated mode in got_w/got_h (adopted by reconnect()).

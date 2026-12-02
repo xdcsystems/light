@@ -62,6 +62,7 @@ public:
     uint64_t pts_clamp_cnt() const noexcept { return pts_.clamp_cnt(); }
 
 private:
+    bool idr_cooldown_elapsed( std::chrono::steady_clock::time_point now ) const noexcept;
     void prepare_frame_idr( const NetSessionGate::Session& s ) noexcept;
     void enqueue( int stream_index, int64_t fpts, PacketQueue& queue );  // pkt_ -> the queue
     // EOF flush at exit (the destructor only): send_eof(), collect_pending(), the summary line.
