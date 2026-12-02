@@ -1,6 +1,7 @@
 #include <algorithm>
-#include <climits>
+#include <charconv>
 #include <cstring>
+#include <string_view>
 
 #include "core/line_scan.hpp"
 #include "core/multipart_reader.hpp"
@@ -15,22 +16,17 @@ namespace
     // nothing else, no overflow; -1 otherwise (the part is read without it).
     long parse_length( const uint8_t* v, size_t n )
     {
-        size_t p = 0;
-        while ( p < n && ( v[p] == ' ' || v[p] == '\t' ) )
-            ++p;
-        if ( p >= n || v[p] < '0' || v[p] > '9' )
+        const std::string_view raw( reinterpret_cast<const char*>( v ), n );
+        const size_t first = raw.find_first_not_of( " \t" );
+        if ( first == std::string_view::npos )
+            return -1;
+        const size_t last = raw.find_last_not_of( " \t" );
+        const std::string_view sv = raw.substr( first, last - first + 1 );
+        if ( sv.front() < '0' || sv.front() > '9' )
             return -1;
         long x = 0;
-        while ( p < n && v[p] >= '0' && v[p] <= '9' )
-        {
-            if ( x > ( LONG_MAX - ( v[p] - '0' ) ) / 10 )
-                return -1;  // overflow: not a sane Content-Length
-            x = x * 10 + ( v[p] - '0' );
-            ++p;
-        }
-        while ( p < n && ( v[p] == ' ' || v[p] == '\t' ) )
-            ++p;
-        return p == n ? x : -1;
+        const auto [ptr, ec] = std::from_chars( sv.data(), sv.data() + sv.size(), x );
+        return ( ec == std::errc {} && ptr == sv.data() + sv.size() ) ? x : -1;
     }
 
     MultipartReader::Step make_step( MultipartReader::Event ev, size_t consumed, uint32_t size = 0 )

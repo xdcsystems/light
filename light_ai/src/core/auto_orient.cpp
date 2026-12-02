@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 #include "core/auto_orient.hpp"
 
@@ -11,6 +12,7 @@ namespace
     constexpr float kStrongSignal = 1.20f;
     constexpr float kSingleObserveTrigger = 0.45f;
     constexpr float kExifTieBoost = 0.35f;
+    constexpr std::array<int, 4> kRotDeg = { 0, 90, 180, 270 };
 
     bool is_vertical_coco( int cls ) noexcept
     {
@@ -103,32 +105,13 @@ namespace auto_orient
 
 int deg_to_idx( int deg ) noexcept
 {
-    switch ( deg )
-    {
-        case 90:
-            return 1;
-        case 180:
-            return 2;
-        case 270:
-            return 3;
-        default:
-            return 0;
-    }
+    const auto* const it = std::find( kRotDeg.cbegin(), kRotDeg.cend(), deg );
+    return it != kRotDeg.cend() ? static_cast<int>( it - kRotDeg.cbegin() ) : 0;
 }
 
 int idx_to_deg( int idx ) noexcept
 {
-    switch ( idx & 3 )
-    {
-        case 1:
-            return 90;
-        case 2:
-            return 180;
-        case 3:
-            return 270;
-        default:
-            return 0;
-    }
+    return kRotDeg[static_cast<std::size_t>( idx & 3 )];
 }
 
 void oriented_dims( int raw_w, int raw_h, int rot_deg, int& out_w, int& out_h ) noexcept
@@ -185,7 +168,7 @@ void AutoOrient::set_exif_hint( int rot_deg ) noexcept
 {
     if ( !enabled_ || locked_ || exif_rot_ >= 0 )
         return;
-    if ( rot_deg != 0 && rot_deg != 90 && rot_deg != 180 && rot_deg != 270 )
+    if ( std::find( kRotDeg.cbegin(), kRotDeg.cend(), rot_deg ) == kRotDeg.cend() )
         return;
     exif_rot_ = rot_deg;
     if ( burst_left_ == kMaxBurstRounds )

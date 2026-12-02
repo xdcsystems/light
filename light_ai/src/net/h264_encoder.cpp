@@ -223,7 +223,7 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
         ++eagain_cnt_;
         if ( avcodec_receive_packet( ctx_, pkt ) < 0 )
             break;  // nothing ready to drain: bounded retries exhausted
-        enqueue( s.stream_index, has_prev_fpts_ ? prev_fpts_ : fpts, queue );
+        enqueue( s.stream_index, prev_fpts_.value_or( fpts ), queue );
     }
     if ( ret < 0 && ret != AVERROR( EAGAIN ) )
     {
@@ -255,7 +255,6 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
         return sdk_status( Errc::Failed, "receive_packet", ret );
     }
     prev_fpts_ = fpts;
-    has_prev_fpts_ = true;
     pts_.advance();
     ++session_frames_sent_;
     return {};
@@ -268,14 +267,14 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
 Status H264Encoder::drain_ready( const NetSessionGate::Session& s, PacketQueue& queue )
 {
     AVPacket* const pkt = pkt_.get();
-    const bool stale_epoch = ( s.epoch != seen_epoch_ || !has_prev_fpts_ );
+    const bool stale_epoch = ( s.epoch != seen_epoch_ || !prev_fpts_.has_value() );
     int ret = avcodec_receive_packet( ctx_, pkt );
     while ( ret == 0 )
     {
         if ( stale_epoch )
             av_packet_unref( pkt );
         else
-            enqueue( s.stream_index, prev_fpts_, queue );
+            enqueue( s.stream_index, *prev_fpts_, queue );
         ret = avcodec_receive_packet( ctx_, pkt );
     }
     if ( ret != AVERROR( EAGAIN ) && ret != AVERROR_EOF )
@@ -289,7 +288,7 @@ Status H264Encoder::drain_ready( const NetSessionGate::Session& s, PacketQueue& 
 bool H264Encoder::idr_cooldown_elapsed( std::chrono::steady_clock::time_point now ) const noexcept
 {
     constexpr auto flush_idr_cooldown = std::chrono::milliseconds( 750 );
-    return !has_flush_idr_ || ( now - last_flush_idr_at_ ) >= flush_idr_cooldown;
+    return !last_flush_idr_at_.has_value() || ( now - *last_flush_idr_at_ ) >= flush_idr_cooldown;
 }
 
 void H264Encoder::prepare_frame_idr( const NetSessionGate::Session& s ) noexcept
@@ -300,10 +299,9 @@ void H264Encoder::prepare_frame_idr( const NetSessionGate::Session& s ) noexcept
         pts_.on_epoch( s.frame_step );
         session_frames_sent_ = 0;
         force_idr_ = true;
-        has_flush_idr_ = false;
+        last_flush_idr_at_.reset();
         pending_flush_idr_ = false;
-        prev_fpts_ = 0;
-        has_prev_fpts_ = false;
+        prev_fpts_.reset();
         return;
     }
     if ( !pending_flush_idr_ )
@@ -314,7 +312,6 @@ void H264Encoder::prepare_frame_idr( const NetSessionGate::Session& s ) noexcept
     force_idr_ = true;
     pending_flush_idr_ = false;
     last_flush_idr_at_ = now;
-    has_flush_idr_ = true;
 }
 
 void H264Encoder::enqueue( int stream_index, int64_t fpts, PacketQueue& queue )
@@ -357,7 +354,6 @@ void H264Encoder::enqueue( int stream_index, int64_t fpts, PacketQueue& queue )
         {
             force_idr_ = true;
             last_flush_idr_at_ = now;
-            has_flush_idr_ = true;
             log_.warn() << "enc: packet queue flushed " << pu.flushed << " pkts (drop " << pu.drops
                         << "), IDR next frame\n";
             return;

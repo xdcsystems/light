@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -15,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ts_framing.hpp"
@@ -55,25 +58,25 @@ bool parse_endpoint(const char* text, Endpoint& out) noexcept {
     if (text == nullptr) {
         return false;
     }
-    const std::string s(text);
-    const std::size_t colon = s.rfind(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 >= s.size()) {
+    const std::string_view sv(text);
+    const std::size_t colon = sv.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= sv.size()) {
         return false;
     }
-    const std::string host = s.substr(0, colon);
-    const std::string port_str = s.substr(colon + 1);
-    char* end = nullptr;
-    const long port_val = std::strtol(port_str.c_str(), &end, 10);
-    if (end == nullptr || *end != '\0' || port_val <= 0 || port_val > 65535) {
+    const std::string_view port_sv = sv.substr(colon + 1);
+    int port_val = 0;
+    const auto [ptr, ec] = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), port_val);
+    if (ec != std::errc{} || ptr != port_sv.data() + port_sv.size() || port_val <= 0 || port_val > 65535) {
         return false;
     }
+    std::string host(sv.substr(0, colon));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port_val));
     if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
         return false;
     }
-    out.host = host;
+    out.host = std::move(host);
     out.port = static_cast<uint16_t>(port_val);
     out.addr = addr;
     return true;
@@ -103,7 +106,7 @@ bool parse_args(int argc, char** argv, Config& cfg) noexcept {
         return false;
     }
     for (int i = 1; i < argc; ++i) {
-        const std::string arg(argv[i]);
+        const std::string_view arg(argv[i]);
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             std::exit(0);
@@ -118,21 +121,23 @@ bool parse_args(int argc, char** argv, Config& cfg) noexcept {
                 return false;
             }
         } else if (arg == "--max-clients" && i + 1 < argc) {
-            char* end = nullptr;
-            const long v = std::strtol(argv[++i], &end, 10);
-            if (end == nullptr || *end != '\0' || v <= 0 || v > 1024) {
+            const std::string_view val_sv(argv[++i]);
+            int v = 0;
+            const auto [ptr, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), v);
+            if (ec != std::errc{} || ptr != val_sv.data() + val_sv.size() || v <= 0 || v > 1024) {
                 std::fprintf(stderr, "[ts_fanout] invalid --max-clients: %s\n", argv[i]);
                 return false;
             }
             cfg.max_clients = static_cast<std::size_t>(v);
         } else if (arg == "--idle-grace-ms" && i + 1 < argc) {
-            char* end = nullptr;
-            const long long v = std::strtoll(argv[++i], &end, 10);
-            if (end == nullptr || *end != '\0' || v < 0 || v > 600000) {
+            const std::string_view val_sv(argv[++i]);
+            int64_t v = 0;
+            const auto [ptr, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), v);
+            if (ec != std::errc{} || ptr != val_sv.data() + val_sv.size() || v < 0 || v > 600000) {
                 std::fprintf(stderr, "[ts_fanout] invalid --idle-grace-ms: %s\n", argv[i]);
                 return false;
             }
-            cfg.idle_grace_ms = static_cast<int64_t>(v);
+            cfg.idle_grace_ms = v;
         } else {
             std::fprintf(stderr, "[ts_fanout] unknown or incomplete option: %s\n", argv[i]);
             return false;
