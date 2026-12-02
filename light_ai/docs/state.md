@@ -4401,3 +4401,23 @@ Both bugs come from field tests on the RK3588 board; neither was reproduced agai
   `deadline_miss=0`, `minflt=0`, `majflt=0`, live Re-ID `crops=1..5`, `drops=0`, `ms_max=13.8..27.1`, `0` warn/err lines);
   `dmesg -T` shows only boot-time `RKNPU` init lines, `0` new runtime kernel errors / Oops / BUG / `Unable to handle`.
 - Not run: Layer A replay (`tools/ref_replay.sh`); 2-cam live with an active connected viewer (`enc=0.0` during smoke).
+
+## Re-ID 2-hit UnboundNew confirmation & 5-frame retry backoff, Tier 1 (branch `fix/reid-new-confirm-hits`, 2026-12-02)
+
+- Two-hit new-ID confirmation (`reid_cfg::kNewConfirmHits = 2`, `ReidDecisionKind::UnboundPending` / `"unbound_pending"`):
+  `GlobalTrackTable::apply_unbound_result()` now requires two consecutive unmatched crops before calling `alloc_global_slot()`
+  and emitting `UnboundNew`. On the 1st unmatched crop it increments `LiveLocal::pending_new_hits` (packed into existing
+  padding right after `pending_switch_merge`, preserving `sizeof(LiveLocal) == 36` and `sizeof(GlobalTrackTable) == 538,376 B`),
+  leaves `global_slot = -1` and `tracks_` untouched, and emits `UnboundPending` (`global_id == 0`). `pending_new_hits` resets
+  on `UnboundAmbiguous`, `UnboundMatch`, `UnboundFull`, and `UnboundNew`.
+- 5-frame retry backoff fix: `GlobalTrackTable::try_pick_crop()` now computes `retry_shift = clamp(unbound_attempts - 1, 0, 2)`
+  so retries after `mark_dispatched()` progress `5 -> 10 -> 15` frames instead of `10 -> 15 -> 15`, and stays at `5` frames
+  (`kUnboundRetryFrames`) while `pending_new_hits > 0`.
+- Tests (`tests/test_global_track.cpp`): added `apply_new`/`decide_new`/`show_new` helpers (keeping `show_on` single-call for
+  match assertions), updated `check_saturation`, `check_decision_new_and_rejects`, `check_cross_cam_threshold`, and
+  `check_decision_names`, and added `check_new_id_confirm_two_hits`, `check_pending_aborted_by_match`,
+  `check_pending_reset_on_ambiguous`, and `check_unbound_retry_backoff`.
+- Docs synced: `docs/architecture.md` (`GlobalTrackTable` entry), `README.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `docs/development.md`.
+- Checks: `./scripts/build.sh` rc `0`; `76` unit suites / `11,535` checks (`11,499` + `36`) and `12` TSan suites / `6,329` checks,
+  `0` failed; 2-pass `clang-tidy` `0` findings (`main` + `rules`); `rules_lint` `266` files `0` findings.
+- Not run: `./build/reid_smoke`, live `--pool 3` >= 60 s, `tools/ref_replay.sh` — pure `core/` logic change, NPU/DMA/RTSP untouched.

@@ -584,11 +584,13 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
     {
         if ( !margin_ok )
         {
+            lv.pending_new_hits = 0;
             close_decision( out, ReidDecisionKind::UnboundAmbiguous );
             return false;
         }
         lv.global_slot = m.best_slot;
         lv.unbound_attempts = 0;
+        lv.pending_new_hits = 0;
         bind_slot( m.best_slot, res.src_idx, res.local_id, res.gen, res.ts_us );
         if ( cross_cam || m.best_sim >= eff_thr + kEmaRefreshExtra )
             update_protos( tracks_[m.best_slot], res.src_idx, res.feat.data(), res.dim );
@@ -596,9 +598,17 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
         return true;
     }
 
+    if ( lv.pending_new_hits + 1 < reid_cfg::kNewConfirmHits )
+    {
+        ++lv.pending_new_hits;
+        close_decision( out, ReidDecisionKind::UnboundPending );
+        return false;
+    }
+
     const int nslot = alloc_global_slot();
     if ( nslot < 0 )
     {
+        lv.pending_new_hits = 0;
         close_decision( out, ReidDecisionKind::UnboundFull );
         return false;
     }
@@ -614,6 +624,7 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
     g.cams[res.src_idx] = { res.local_id, res.gen, res.ts_us, true };
     lv.global_slot = nslot;
     lv.unbound_attempts = 0;
+    lv.pending_new_hits = 0;
     link_live_on_cam( res.src_idx, nslot );
     close_decision( out, ReidDecisionKind::UnboundNew, g.global_id );
     return false;
@@ -664,9 +675,11 @@ bool GlobalTrackTable::try_pick_crop( int src_idx,
     const LiveLocal& lv = live_[src_idx][lidx];
     need_init = ( lv.global_slot < 0 );
     frames_since_reid = lv.frames_since_reid;
-    const int unbound_interval = std::min(
-        kUnboundRetryFrames << std::min( lv.unbound_attempts, 2 ),
-        static_cast<int>( reid_cfg::kReidRefreshFrames ) );
+    const int retry_shift = std::min( std::max( 0, lv.unbound_attempts - 1 ), 2 );
+    const int unbound_interval = ( lv.pending_new_hits > 0 )
+                                       ? kUnboundRetryFrames
+                                       : std::min( kUnboundRetryFrames << retry_shift,
+                                                   static_cast<int>( reid_cfg::kReidRefreshFrames ) );
     const int interval = need_init
                                ? unbound_interval
                                : ( ( tracks_[lv.global_slot].samples >= reid_cfg::kReidStableSamples )

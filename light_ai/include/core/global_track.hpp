@@ -21,6 +21,7 @@ namespace reid_cfg
         kReidSlots = 4,
         kReidQueueCap = 4,
         kSwitchConfirmHits = 2,
+        kNewConfirmHits = 2,  // consecutive unmatched crops required before allocating a new global id
         kProtosPerCam = 2,
         kMaxProtos = 4,
         kReidRefreshFrames = 15,
@@ -70,6 +71,7 @@ enum class ReidDecisionKind : uint8_t
     BoundMerge,        // clone merged into an older global id, the clone's slot cleared
     UnboundMatch,      // unbound track bound to a gallery entry
     UnboundAmbiguous,  // a match clears the threshold, but not the margin
+    UnboundPending,    // unmatched crop, waiting for confirmation before allocating a new global id
     UnboundNew,        // new global id allocated
     UnboundFull        // no free or evictable slot (defensive: needs more local tracks than slots)
 };
@@ -94,6 +96,8 @@ constexpr const char* reid_decision_name( ReidDecisionKind kind ) noexcept
             return "unbound_match";
         case ReidDecisionKind::UnboundAmbiguous:
             return "unbound_ambiguous";
+        case ReidDecisionKind::UnboundPending:
+            return "unbound_pending";
         case ReidDecisionKind::UnboundNew:
             return "unbound_new";
         case ReidDecisionKind::UnboundFull:
@@ -104,8 +108,8 @@ constexpr const char* reid_decision_name( ReidDecisionKind kind ) noexcept
 
 // One apply_result() outcome, plain data for the caller to log. global_id is the
 // id the track holds after the call (0: Invalid, DeadLocal, UnboundAmbiguous,
-// UnboundFull); best_gid and the similarities describe the gallery search as it
-// saw the gallery (0 and -2: no search, or no such candidate).
+// UnboundPending, UnboundFull); best_gid and the similarities describe the gallery
+// search as it saw the gallery (0 and -2: no search, or no such candidate).
 struct ReidDecision
 {
     int frame = -1;
@@ -225,6 +229,7 @@ class GlobalTrackTable
         int pending_switch_gid = 0;
         int pending_switch_hits = 0;
         bool pending_switch_merge = false;
+        uint8_t pending_new_hits = 0;
         int frames_since_reid = 0;
         int unbound_attempts = 0;
     };
