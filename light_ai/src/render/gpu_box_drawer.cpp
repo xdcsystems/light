@@ -29,28 +29,6 @@
 #include "core/glyph_font.hpp"
 #include "core/log.hpp"
 
-#ifndef EGL_PLATFORM_GBM_KHR
-#define EGL_PLATFORM_GBM_KHR 0x31D6
-#endif
-#ifndef EGL_FOREVER_KHR
-#define EGL_FOREVER_KHR 0xFFFFFFFFFFFFFFFFull
-#endif
-#ifndef EGL_SYNC_FLUSH_COMMANDS_BIT_KHR
-#define EGL_SYNC_FLUSH_COMMANDS_BIT_KHR 0x0001
-#endif
-#ifndef EGL_TIMEOUT_EXPIRED_KHR
-#define EGL_TIMEOUT_EXPIRED_KHR 0x30F5
-#endif
-#ifndef EGL_CONDITION_SATISFIED_KHR
-#define EGL_CONDITION_SATISFIED_KHR 0x30F6
-#endif
-#ifndef EGL_SYNC_FENCE_KHR
-#define EGL_SYNC_FENCE_KHR 0x30F9
-#endif
-#ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
-#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
-#endif
-
 // Bounded Mali fence wait (EGL_KHR_fence_sync): 100 ms initial wait + one 250 ms retry
 // strictly on EGL_TIMEOUT_EXPIRED_KHR (350 ms total cap). Never EGL_FOREVER_KHR or glFinish().
 // https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_fence_sync.txt
@@ -385,7 +363,7 @@ Status GpuBoxDrawer::init()
 
 bool GpuBoxDrawer::open_display()
 {
-    st_.get_platform_display = reinterpret_cast<P_GetPlatformDisplayEXT>( eglGetProcAddress( "eglGetPlatformDisplayEXT" ) );
+    st_.get_platform_display = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>( eglGetProcAddress( "eglGetPlatformDisplayEXT" ) );
     if ( !st_.get_platform_display )
     {
         log_.warn() << "drawer: eglGetPlatformDisplayEXT missing\n";
@@ -466,15 +444,15 @@ bool GpuBoxDrawer::load_entry_points()
     // Extension entry points: never assumed to be linkable, always via
     // eglGetProcAddress with a null check (the probe proved libmali does
     // not export all of them as symbols).
-    st_.create_image = reinterpret_cast<P_CreateImage>( eglGetProcAddress( "eglCreateImageKHR" ) );
-    st_.destroy_image = reinterpret_cast<P_DestroyImage>( eglGetProcAddress( "eglDestroyImageKHR" ) );
-    st_.create_sync = reinterpret_cast<P_CreateSync>( eglGetProcAddress( "eglCreateSyncKHR" ) );
-    st_.destroy_sync = reinterpret_cast<P_DestroySync>( eglGetProcAddress( "eglDestroySyncKHR" ) );
-    st_.client_wait = reinterpret_cast<P_ClientWaitSync>( eglGetProcAddress( "eglClientWaitSyncKHR" ) );
-    st_.image_target_tex = reinterpret_cast<P_ImageTargetTexture2DOES>( eglGetProcAddress( "glEGLImageTargetTexture2DOES" ) );
-    st_.gen_vao = reinterpret_cast<P_GenVertexArrays>( eglGetProcAddress( "glGenVertexArrays" ) );
-    st_.del_vao = reinterpret_cast<P_DeleteVertexArrays>( eglGetProcAddress( "glDeleteVertexArrays" ) );
-    st_.bind_vao = reinterpret_cast<P_BindVertexArray>( eglGetProcAddress( "glBindVertexArray" ) );
+    st_.create_image = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>( eglGetProcAddress( "eglCreateImageKHR" ) );
+    st_.destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>( eglGetProcAddress( "eglDestroyImageKHR" ) );
+    st_.create_sync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>( eglGetProcAddress( "eglCreateSyncKHR" ) );
+    st_.destroy_sync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>( eglGetProcAddress( "eglDestroySyncKHR" ) );
+    st_.client_wait = reinterpret_cast<PFNEGLCLIENTWAITSYNCKHRPROC>( eglGetProcAddress( "eglClientWaitSyncKHR" ) );
+    st_.image_target_tex = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>( eglGetProcAddress( "glEGLImageTargetTexture2DOES" ) );
+    st_.gen_vao = reinterpret_cast<PFNGLGENVERTEXARRAYSOESPROC>( eglGetProcAddress( "glGenVertexArrays" ) );
+    st_.del_vao = reinterpret_cast<PFNGLDELETEVERTEXARRAYSOESPROC>( eglGetProcAddress( "glDeleteVertexArrays" ) );
+    st_.bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>( eglGetProcAddress( "glBindVertexArray" ) );
 
     if ( !st_.create_image || !st_.destroy_image || !st_.image_target_tex )
     {

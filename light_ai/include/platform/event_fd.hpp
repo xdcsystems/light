@@ -34,6 +34,7 @@ public:
         if ( !valid() )
             return;
         constexpr uint64_t one = 1;
+        // EAGAIN on EFD_NONBLOCK means the counter is saturated (fd is already readable).
         [[maybe_unused]] const ssize_t n = ::write( fd_.get(), &one, sizeof( one ) );
     }
 

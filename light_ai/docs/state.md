@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#78` (through `refactor/unique-fd-and-event-fd`). Raw multi-run
+Chronological milestones `#01–#79` (through `refactor/sdk-header-hygiene`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#78` (2026-11-30..12-02)
+### Major Core Milestones `#56–#79` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -1031,12 +1031,12 @@ remains in `git log -p docs/state.md`.
   - `include/platform/event_fd.hpp`: non-movable `light_ai::platform::EventFd` composed over
     `UniqueFd` (`open()`, `close()`, `fd()`, `valid()`, `signal()`, `drain()`), preserving
     `errno` on `eventfd()` failure and keeping `-Wunused-result` / `-Werror` clean.
-- **Adoption across 10 sites (exact teardown orders preserved):**
-  - `EventFd` (`3` sites): `SignalWaiter` (`WakeFd::ev` + `quit_fd_`, with `thread_.start(...)`
-    moved to the constructor body after `quit_fd_.open()` to eliminate init-order races),
-    `NetRtspSource::event_fd_` (closed after worker/pacer join), and `InferencePool::done_fd_`
-    (closed after worker joins).
-  - `UniqueFd` (`7` sites): `SignalWaiter::sig_fd_`, `SdWatchdog::fd_`, `BufferedSocket::fd_`,
+- **Adoption across 11 sites (exact teardown orders preserved):**
+  - `EventFd` (`3` classes): `SignalWaiter` (`WakeFd::ev` + `quit_fd_`, with `thread_.start(...)`
+    moved to the constructor body because `quit_fd_.open()` is called there, eliminating
+    init-order races), `NetRtspSource::event_fd_` (closed after worker/pacer join), and
+    `InferencePool::done_fd_` (closed after worker joins).
+  - `UniqueFd` (`8` fields): `SignalWaiter::sig_fd_`, `SdWatchdog::fd_`, `BufferedSocket::fd_`,
     `TcpPullServer::lfd_`, `CameraV4L2::fd_` (`VIDIOC_STREAMOFF` + `munmap` before `reset()`),
     `AnalyticsStage::ReidAuxBuf::fd`, `GpuBoxDrawer::State::gbm_fd` (`destroy_gbm_device` +
     `dlclose` before `reset()`), and `tools/reid_smoke.cpp` `DmaBuf::fd` (`munmap` before
@@ -1044,6 +1044,31 @@ remains in `git log -p docs/state.md`.
 - **PR #197 nits & host tests:** Set `errno = EINVAL` on invalid bounds in
   `pin_current_thread_cores()` (`include/platform/cpu_pin.hpp`), tightened `slice_ms = 20`
   wake check and added `slice_ms <= 0` clamping tests in `tests/test_stop_flag.cpp`, removed
-  redundant wildcard env rule from `.claude/settings.json`, and added suite `#77`
+  redundant wildcard env rule from `.claude/settings.json`, and added the 77th suite
   `tests/test_unique_fd.cpp` (`77` unit suites / `11,658` checks, `12` TSan suites / `6,331`
   checks, `272` lint files).
+
+#### `#79` SDK & Header Hygiene + PR #198 Follow-Ups (`refactor/sdk-header-hygiene`, 2026-12-02)
+
+- **SDK hygiene (`LIB-01`..`LIB-04`):**
+  - `LIB-01`: Replaced `wrapbuffer_fd` macro calls with direct `wrapbuffer_fd_t(fd, w, h, ws, hs, fmt)`
+    in `src/media/rga_resizer.cpp` (dropped local `wrap()` helper & unused `<cstring>`, wrapped 2 lines
+    `<= 140` cols) and `src/net/frame_composer.cpp` (reordered `fmt` arg `4 -> 6` at all 3 sites;
+    kept `<cstring>` for `std::memset`).
+  - `LIB-02`: Replaced `imStrError` with direct `imStrError_t` in `include/media/rga_status.hpp`
+    (dropped unused `<cstring>`) and synced the doc comment in `include/net/frame_composer.hpp`.
+  - `LIB-03`: Removed the 7 stale `#ifndef EGL_*` fallback macros (including wrong `0x31D6` for
+    `EGL_PLATFORM_GBM_KHR`) from `src/render/gpu_box_drawer.cpp`; `<EGL/eglext.h>` defines all 7.
+  - `LIB-04`: Replaced the 10 hand-mirrored EGL/GLES function pointer aliases in
+    `include/render/gpu_box_drawer.hpp` / `src/render/gpu_box_drawer.cpp` with Khronos `PFN*PROC`.
+- **PR #198 follow-ups:** Added `[[nodiscard]]` to `UniqueFd::release()`, documented `EAGAIN`
+  saturation in `EventFd::signal()`, synced counts (`124` headers / `66` TUs) in `README.md` &
+  `docs/architecture.md`, listed `cpu_pin.hpp`/`unique_fd.hpp`/`event_fd.hpp` in `platform/`, and
+  corrected `#78` site/suite wording.
+- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,658` checks, `12` TSan / `6,331`
+  checks, 2-pass `clang-tidy` `0`, `rules-lint` `272` files / `0` findings / `7` allowed);
+  `./build/reid_smoke` PASS (`sim_aa=1.0000`, `sim_bb=1.0000`, `sim_ab1=0.1411`, `sim_ab2=0.1411`);
+  65 s live smoke (`--pool 3 --net --net-h264`, loopback TCP viewer) `rc=124`, Mali ES3 VAO + KHR
+  fence active, `[perf] enc` `h264_max=1.2–2.3 ms`, `cmp_max=0.5–0.6 ms`, `ovl gpu_max=0.1–0.6 ms`,
+  `sync_max=0.6–3.8 ms`, `ftmo=0`, `0` warn/err, steady `deadline_miss=0`, `minflt=0, majflt=0`,
+  `0` new `dmesg` errors.

@@ -4,7 +4,7 @@ Deep technical reference for [`light_ai`](../README.md): module/header layout, e
 
 ## Modules & Headers
 
-The codebase contains **113 headers** under [`include/`](../include/) and **65 translation units** (64 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
+The codebase contains **124 headers** under [`include/`](../include/) and **66 translation units** (65 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
 
 ### Pipeline & Hardware Modules (`include/<folder>/`, `src/<folder>/`)
 
@@ -37,7 +37,7 @@ core  <-  platform, config, media  <-  sys  <-  source, npu, net  <-  render  <-
 | `render/` | `gpu_box_drawer.hpp` | Mali G610 EGL/GBM + GLES2/3 batched box, trail & `GL_LUMINANCE_ALPHA` callout label renderer (outline + fill pass; CPU fallback in `core/overlay_raster.hpp`); extensions matched as whole names, `EGL_KHR_fence_sync` preferred |
 | `net/` | `net_encoder.hpp`, `net_preview.hpp` | `h264_rkmpp` MPEG-TS encoder facade (`= default` dtor) and raw RGB24 NUT preview server |
 | `net/` | `tcp_avio.hpp`, `av_common.hpp`, `muxer_teardown.hpp` | FFmpeg AVIO binding over `TcpPullServer`, FFmpeg helpers, RAII muxer teardown |
-| `platform/` | `joining_thread.hpp`, `buffered_socket.hpp`, `tcp_pull_server.hpp`, `log_sink.hpp`, `pi_mutex.hpp`, `rtsp_jitter_wait.hpp`, `stack_thread.hpp` | POSIX/C++17 OS helpers: RAII thread, non-blocking buffered socket, single-viewer TCP pull transport (`TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `SO_SNDBUF`, `POLLOUT` send loop in `src/platform/tcp_send.cpp`), lock-free `AsyncLogSink`, `PiMutex` / `PiCondVar`, the hand-off on the RTSP jitter ring (`push_paced_unit`, `wait_paced_unit`), a joining thread with a chosen stack size (`StackThread`) |
+| `platform/` | `joining_thread.hpp`, `buffered_socket.hpp`, `tcp_pull_server.hpp`, `log_sink.hpp`, `pi_mutex.hpp`, `rtsp_jitter_wait.hpp`, `stack_thread.hpp`, `cpu_pin.hpp`, `unique_fd.hpp`, `event_fd.hpp` | POSIX/C++17 OS helpers: RAII thread, non-blocking buffered socket, single-viewer TCP pull transport (`TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `SO_SNDBUF`, `POLLOUT` send loop in `src/platform/tcp_send.cpp`), lock-free `AsyncLogSink`, `PiMutex` / `PiCondVar`, the hand-off on the RTSP jitter ring (`push_paced_unit`, `wait_paced_unit`), a joining thread with a chosen stack size (`StackThread`), thread CPU pinning (`pin_current_thread_cores`), move-only POSIX fd RAII (`UniqueFd`), non-movable Linux eventfd RAII (`EventFd`) |
 | `sys/` | `cpu_affinity.hpp`, `process_env.hpp`, `signal_waiter.hpp`, `sd_watchdog.hpp` | Cortex-A76 affinity pinning & RT setup, signal mask + `SIGPIPE` setup, `signalfd` + `eventfd` → `StopFlag` bridge, systemd `NOTIFY_SOCKET` watchdog client |
 
 ### SDK-Free Pure-Logic Core (`include/core/`, `src/core/`)
