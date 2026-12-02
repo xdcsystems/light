@@ -49,19 +49,19 @@ private:
     WakeFn wake_fn_ = nullptr;
 };
 
-// A bounded wait interruptible by a stop flag: sleeps ms in 100 ms slices,
-// checking quit between the slices. true = quit was requested (the caller
-// exits at once), false = the full ms elapsed. A free function, not a
-// StopFlag member: the serve threads' quit_ is a plain std::atomic<bool>,
-// not the signal bridge; the prober keeps its cv (a wake at once), this
-// trades up to one slice of wake latency for no mutex at all.
-inline bool sleep_interruptible( const std::atomic<bool>& quit, int ms )
+// A bounded wait interruptible by a stop flag: sleeps ms in slice_ms slices
+// (default 100 ms), checking quit between the slices. true = quit was requested
+// (the caller exits at once), false = the full ms elapsed. A free function, not
+// a StopFlag member: the serve threads' quit_ is a plain std::atomic<bool>, not
+// the signal bridge; the prober keeps its cv (a wake at once), this trades up
+// to one slice of wake latency for no mutex at all.
+inline bool sleep_interruptible( const std::atomic<bool>& quit, int ms, int slice_ms = 100 )
 {
-    constexpr int k_slice_ms = 100;  // the wake cadence: a local constexpr, not an enum (see README, Statics)
+    const int step = slice_ms > 0 ? slice_ms : 1;
     int left = ms;
     while ( left > 0 && !quit.load( std::memory_order_acquire ) )
     {
-        const int slice = std::min( left, k_slice_ms );
+        const int slice = std::min( left, step );
         std::this_thread::sleep_for( std::chrono::milliseconds( slice ) );
         left -= slice;
     }

@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "source/source_types.hpp"
 #include "source/sources.hpp"
 
 template class BasicUsbNodeLocator<UsbHost>;
@@ -33,11 +34,7 @@ namespace
         if ( fd < 0 )
             return false;
         v4l2_capability cap {};
-        int qrc = 0;
-        do
-        {
-            qrc = ::ioctl( fd, VIDIOC_QUERYCAP, &cap );
-        } while ( qrc < 0 && errno == EINTR );
+        const int qrc = xioctl_retry( fd, VIDIOC_QUERYCAP, &cap );
         bool ok = false;
         if ( qrc == 0 && usb_cap_capture_streaming( cap.capabilities, cap.device_caps ) )
         {

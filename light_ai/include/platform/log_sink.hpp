@@ -13,11 +13,11 @@
 #include <cstring>
 #include <exception>
 #include <ostream>
-#include <sched.h>
 #include <thread>
 
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
+#include "platform/cpu_pin.hpp"
 #include "platform/joining_thread.hpp"
 
 namespace light_ai
@@ -28,11 +28,7 @@ namespace detail
 {
 inline void pin_drainer_a55() noexcept
 {
-    cpu_set_t set {};
-    CPU_ZERO( &set );
-    for ( int c = 0; c < 4; ++c )
-        CPU_SET( c, &set );
-    ::sched_setaffinity( 0, sizeof( set ), &set );
+    static_cast<void>( pin_current_thread_cores( 0, 3 ) );
 }
 
 inline void cpu_relax() noexcept

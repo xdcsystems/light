@@ -23,9 +23,9 @@ extern "C"
 }
 
 #include "source/net_rtsp_source.hpp"
-#include "core/perf_clock.hpp"
-
 #include "core/log.hpp"
+#include "core/perf_clock.hpp"
+#include "net/av_dict_guard.hpp"
 #include "source/source_types.hpp"  // dequeue_status
 #include "sys/cpu_affinity.hpp"
 
@@ -217,16 +217,15 @@ Status NetRtspSource::open_demuxer( const std::string& url, bool tcp )
         return make_status( Errc::NoMemory, "avformat_alloc_context failed" );
     fmt_->interrupt_callback = AVIOInterruptCB { interrupt_cb, &gate_ };
 
-    AVDictionary* opts = nullptr;
-    av_dict_set( &opts, "rtsp_transport", transport_name( tcp ), 0 );
-    av_dict_set( &opts, "allowed_media_types", "video", 0 );  // no SETUP of an audio track
-    av_dict_set( &opts, "fflags", "nobuffer", 0 );
-    av_dict_set( &opts, "flags", "low_delay", 0 );  // a codec flag: the RTSP demuxer leaves it unused
-    av_dict_set_int( &opts, "timeout", ms_to_us( kReadTimeoutMs ), 0 );  // socket I/O, microseconds
+    AvDictGuard opts;
+    opts.set( "rtsp_transport", transport_name( tcp ) );
+    opts.set( "allowed_media_types", "video" );  // no SETUP of an audio track
+    opts.set( "fflags", "nobuffer" );
+    opts.set( "flags", "low_delay" );  // a codec flag: the RTSP demuxer leaves it unused
+    opts.set_int( "timeout", ms_to_us( kReadTimeoutMs ) );  // socket I/O, microseconds
     gate_.deadline_us = steady_now_us() + ms_to_us( kOpenTimeoutMs );
     // On a failure avformat_open_input() frees the context and sets fmt_ to nullptr.
-    const int rc = avformat_open_input( &fmt_, url.c_str(), nullptr, &opts );
-    av_dict_free( &opts );
+    const int rc = avformat_open_input( &fmt_, url.c_str(), nullptr, &opts.d );
     if ( rc < 0 )
         return sdk_status( nobody_there( rc ) ? Errc::Absent : Errc::Failed, "rtsp open failed", rc );
     return {};

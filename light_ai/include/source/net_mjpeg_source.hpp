@@ -106,8 +106,8 @@ public:
     void requeue( int index ) noexcept;
     void* buffer( int index ) const noexcept { return pool_.data( index ); }
     int poll_fd() const noexcept { return ( primed_len_ > 0 || part_buffered() ) ? -1 : sock_.fd(); }
-    int width() const { return width_; }
-    int height() const { return height_; }
+    int width() const noexcept { return width_; }
+    int height() const noexcept { return height_; }
     uint64_t skip_parts_cnt() const noexcept { return skip_parts_cnt_; }
     int64_t last_cap_us() const noexcept { return last_cap_us_; }
     // The pre-decoded dma-buf contract (source/source_channel.hpp): not this kind, its buffers are MJPEG packets.
@@ -117,7 +117,7 @@ public:
     int ver_stride() const noexcept { return 0; }
     rga_limits::YuvPixelFmt pixel_fmt() const noexcept { return rga_limits::YuvPixelFmt::Nv12; }
     rga_limits::YuvColorMode color_mode() const noexcept { return rga_limits::YuvColorMode::Bt601Full; }
-    int aux_fd( size_t ) { return -1; }
+    int aux_fd( size_t ) noexcept { return -1; }
 
 private:
     Status send_get( const std::string& host, int port, const std::string& path ) const;

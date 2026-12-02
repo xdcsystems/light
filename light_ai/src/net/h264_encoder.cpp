@@ -40,10 +40,7 @@ H264Encoder::H264Encoder( const EncoderConfig& cfg, const Log& log ) : log_( log
     ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
     // The SPS VUI: set before avcodec_open2(), where the wrapper hands the
     // four fields to MPP, which writes them into the SPS it generates.
-    ctx->color_range = stream_color::kRange;
-    ctx->colorspace = stream_color::kMatrix;
-    ctx->color_primaries = stream_color::kPrimaries;
-    ctx->color_trc = stream_color::kTransfer;
+    stream_color::apply_stream_color( *ctx );
     // net-fps 0 = follow the source. The codec gets the native
     // MPEG-TS time base (1/90000) and stamps pts from the real publish
     // times (VFR): single view follows every publish, multi-view the fastest
@@ -69,7 +66,7 @@ H264Encoder::H264Encoder( const EncoderConfig& cfg, const Log& log ) : log_( log
     // Rate control: pass standard AVOption rc_mode=CBR to h264_rkmpp (no private
     // ABI mirror needed). Unconsumed options stay in opts and are logged cleanly.
     AvDictGuard opts;
-    const bool rc_opt_set = ( av_dict_set( &opts.d, "rc_mode", "CBR", 0 ) >= 0 );
+    const bool rc_opt_set = opts.set( "rc_mode", "CBR" );
     if ( avcodec_open2( ctx, codec, &opts.d ) < 0 )
     {
         avcodec_free_context( &ctx_ );
@@ -289,6 +286,12 @@ Status H264Encoder::drain_ready( const NetSessionGate::Session& s, PacketQueue& 
     return {};
 }
 
+bool H264Encoder::idr_cooldown_elapsed( std::chrono::steady_clock::time_point now ) const noexcept
+{
+    constexpr auto flush_idr_cooldown = std::chrono::milliseconds( 750 );
+    return !has_flush_idr_ || ( now - last_flush_idr_at_ ) >= flush_idr_cooldown;
+}
+
 void H264Encoder::prepare_frame_idr( const NetSessionGate::Session& s ) noexcept
 {
     if ( s.epoch != seen_epoch_ )
@@ -306,8 +309,7 @@ void H264Encoder::prepare_frame_idr( const NetSessionGate::Session& s ) noexcept
     if ( !pending_flush_idr_ )
         return;
     const auto now = std::chrono::steady_clock::now();
-    constexpr auto flush_idr_cooldown = std::chrono::milliseconds( 750 );
-    if ( has_flush_idr_ && ( now - last_flush_idr_at_ ) < flush_idr_cooldown )
+    if ( !idr_cooldown_elapsed( now ) )
         return;
     force_idr_ = true;
     pending_flush_idr_ = false;
@@ -351,8 +353,7 @@ void H264Encoder::enqueue( int stream_index, int64_t fpts, PacketQueue& queue )
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        constexpr auto flush_idr_cooldown = std::chrono::milliseconds( 750 );
-        if ( !has_flush_idr_ || ( now - last_flush_idr_at_ ) >= flush_idr_cooldown )
+        if ( idr_cooldown_elapsed( now ) )
         {
             force_idr_ = true;
             last_flush_idr_at_ = now;

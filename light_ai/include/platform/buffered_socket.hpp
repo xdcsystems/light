@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <string>
 #include <netdb.h>
+#include <poll.h>
 
 #include "core/byte_window.hpp"
 #include "core/non_copyable.hpp"
@@ -151,6 +152,7 @@ private:
     // One address: socket() + non-blocking connect() until deadline. Ok: fd_ is
     // connected and blocking again. Not ok: fd_ is closed.
     Status connect_one( const addrinfo& ai, std::chrono::steady_clock::time_point deadline );
+    Status poll_out_until( std::chrono::steady_clock::time_point deadline, bool is_connect, pollfd& p ) const noexcept;
     Status wait_connect( std::chrono::steady_clock::time_point deadline ) const noexcept;
     // Ok once fd_ is writable; the failures of send_all().
     Status wait_writable( std::chrono::steady_clock::time_point deadline ) const noexcept;
