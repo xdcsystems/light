@@ -2,7 +2,12 @@
 // tools/gen_glyph_font.py). No state: everything reads the constexpr tables.
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <string_view>
 
 #include "core/glyph_font.hpp"
 #include "core/glyph_font_table.hpp"
@@ -189,35 +194,24 @@ namespace glyph_font
     {
         if ( dst == nullptr || dst_cap <= 0 )
             return 0;
-        int n = 0;
-        const auto put = [&dst, &n, dst_cap]( char c ) {
-            if ( n + 1 < dst_cap )
-                dst[n++] = c;
-        };
-        if ( lang_ru )
-        {
-            for ( const char* p = "Человек #"; *p != 0; ++p )
-                put( *p );
-        }
-        else
-        {
-            for ( const char* p = "Person #"; *p != 0; ++p )
-                put( *p );
-        }
+        const std::size_t cap = static_cast<std::size_t>( dst_cap - 1 );
+        const std::string_view prefix = lang_ru ? "Человек #" : "Person #";
+        const std::size_t plen = std::min( prefix.size(), cap );
+        if ( plen > 0 )
+            std::memcpy( dst, prefix.data(), plen );
+        std::size_t n = plen;
         if ( id < 0 )
             id = 0;
-        char digits[10];
-        int d = 0;
-        do
+        std::array<char, 12> digits {};
+        const auto res = std::to_chars( digits.data(), digits.data() + digits.size(), id );
+        if ( res.ec == std::errc {} && n < cap )
         {
-            digits[d++] = static_cast<char>( '0' + id % 10 );
-            id /= 10;
+            const std::size_t dlen = std::min( static_cast<std::size_t>( res.ptr - digits.data() ), cap - n );
+            std::memcpy( dst + n, digits.data(), dlen );
+            n += dlen;
         }
-        while ( id != 0 && d < 10 );
-        while ( d > 0 )
-            put( digits[--d] );
-        dst[n] = 0;
-        return n;
+        dst[n] = '\0';
+        return static_cast<int>( n );
     }
 
     int text_width( std::string_view text ) noexcept

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -252,35 +253,25 @@ public:
             }
         }
 
-        void append_uint( unsigned long long v ) noexcept
+        template <typename T>
+        void append_num( T v, int base ) noexcept
         {
             std::array<char, 24> tmp {};
-            std::size_t n = 0;
-            const unsigned long long base = hex_ ? 16ULL : 10ULL;
-            do
-            {
-                const unsigned d = static_cast<unsigned>( v % base );
-                tmp[n++] = static_cast<char>( d < 10 ? ( '0' + d ) : ( 'a' + ( d - 10 ) ) );
-                v /= base;
-            } while ( v != 0 && n < tmp.size() );
-            while ( n > 0 )
-                append_char( tmp[--n] );
+            const auto res = std::to_chars( tmp.data(), tmp.data() + tmp.size(), v, base );
+            if ( res.ec == std::errc {} )
+                append_bytes( tmp.data(), static_cast<std::size_t>( res.ptr - tmp.data() ) );
         }
+
+        void append_uint( unsigned long long v ) noexcept { append_num( v, hex_ ? 16 : 10 ); }
 
         void append_int( long long v ) noexcept
         {
             if ( hex_ )
             {
-                append_uint( static_cast<unsigned long long>( v ) );
+                append_num( static_cast<unsigned long long>( v ), 16 );
                 return;
             }
-            if ( v < 0 )
-            {
-                append_char( '-' );
-                append_uint( 0ULL - static_cast<unsigned long long>( v ) );
-                return;
-            }
-            append_uint( static_cast<unsigned long long>( v ) );
+            append_num( v, 10 );
         }
 
         void append_fixed( double v, int prec ) noexcept

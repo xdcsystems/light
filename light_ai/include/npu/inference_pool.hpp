@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -311,28 +312,14 @@ private:
 
     bool any_slot_free_or_closed() const noexcept
     {
-        for ( int i = 0; i < n_slots_; ++i )
-        {
-            const InferSlot& s = slots_[static_cast<size_t>( i )];
-            if ( s.is_closed() || s.state() == InferSlot::State::Free )
-                return true;
-        }
-        return false;
+        return std::any_of( slots_.cbegin(), slots_.cbegin() + n_slots_, []( const InferSlot& s ) noexcept {
+            return s.is_closed() || s.state() == InferSlot::State::Free;
+        } );
     }
 
     int fifo_at( int pos ) const noexcept
     {
         return fifo_.d[static_cast<size_t>( ( fifo_.head + pos ) % PodRing<int, kMaxSlots>::cap )];
-    }
-
-    bool contains_src( const PodList<int, kMaxSlots>& list, int src ) const noexcept
-    {
-        for ( int i = 0; i < list.n; ++i )
-        {
-            if ( list.d[static_cast<size_t>( i )] == src )
-                return true;
-        }
-        return false;
     }
 
     int find_ready_fifo_pos() const noexcept
@@ -344,7 +331,8 @@ private:
             const int k = fifo_at( i );
             int src = 0;
             const InferSlot::State st = slots_[static_cast<size_t>( k )].state_and_src( src );
-            if ( contains_src( seen_src, src ) )
+            const auto* const seen_end = seen_src.d.cbegin() + seen_src.n;
+            if ( std::find( seen_src.d.cbegin(), seen_end, src ) != seen_end )
                 continue;
             seen_src.push( src );
             if ( st == InferSlot::State::Done )

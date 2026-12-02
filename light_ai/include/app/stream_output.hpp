@@ -336,23 +336,14 @@ private:
 
     bool any_pending_locked() const noexcept
     {
-        for ( int s = 0; s < kMaxSources; ++s )
-        {
-            if ( pending_idx_[static_cast<std::size_t>( s )] >= 0 )
-                return true;
-        }
-        return false;
+        return std::any_of( pending_idx_.cbegin(), pending_idx_.cend(), []( int jidx ) noexcept { return jidx >= 0; } );
     }
 
     bool slot_pending_locked( int slot ) const noexcept
     {
-        for ( int s = 0; s < kMaxSources; ++s )
-        {
-            const int jidx = pending_idx_[static_cast<std::size_t>( s )];
-            if ( jidx >= 0 && jobs_[static_cast<std::size_t>( jidx )].view.tensor_idx == slot )
-                return true;
-        }
-        return false;
+        return std::any_of( pending_idx_.cbegin(), pending_idx_.cend(), [this, slot]( int jidx ) noexcept {
+            return jidx >= 0 && jobs_[static_cast<std::size_t>( jidx )].view.tensor_idx == slot;
+        } );
     }
 
     // false = stop with nothing left to render. flush_due: only the flush tick arrived.
