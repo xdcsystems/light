@@ -13,7 +13,7 @@
 
 namespace
 {
-    // The Pipeline lives on the stack of main() (no heap): 2,852,440 B with the
+    // The Pipeline lives on the stack of main() (no heap): 2,852,064 B with the
     // multi-prototype Re-ID gallery (docs/state.md), 34 % of the default 8 MiB main-thread
     // stack (ulimit -s 8192). The bound is half of that limit: a member that grows the
     // Pipeline past it has to be weighed against the stack, not slip in. A lower

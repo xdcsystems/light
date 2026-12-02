@@ -10,11 +10,6 @@ namespace
         return std::max( 2, ( v + 1 ) & ~1 );
     }
 
-    int align16( int v )
-    {
-        return ( v + 15 ) & ~15;
-    }
-
     int align64( int v )
     {
         return ( v + 63 ) & ~63;
@@ -39,8 +34,8 @@ StreamLayout make_stream_layout( int model_w, int model_h, const LbGeom& band, i
     l.nsrc = nsrc > 1 ? std::min( nsrc, static_cast<int>( StreamLayout::kMaxTiles ) ) : 1;
     // Single view: the band at its native size (width 16-aligned, height
     // 2-aligned >= 2 for NV12/h264_rkmpp); multi-view: a 4:3 cell of the model input.
-    l.tile_w = l.nsrc > 1 ? align16( model_w ) : align16( band.w );
-    l.tile_h = l.nsrc > 1 ? align16( model_h * 3 / 4 ) : align2( band.h );
+    l.tile_w = l.nsrc > 1 ? rga_limits::align16( model_w ) : rga_limits::align16( band.w );
+    l.tile_h = l.nsrc > 1 ? rga_limits::align16( model_h * 3 / 4 ) : align2( band.h );
     l.w = l.nsrc > 1 ? l.tile_w * 2 : l.tile_w;
     l.h = l.nsrc > 2 ? l.tile_h * 2 : l.tile_h;
     l.vstride = align64( l.h );

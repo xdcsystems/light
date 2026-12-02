@@ -174,7 +174,7 @@ public:
         return true;
     }
 
-    // Shutdown: releases every wait on this slot; run() returns.
+    // Shutdown: releases every wait on this slot.
     void close() noexcept
     {
         {
@@ -238,17 +238,6 @@ public:
             notify_free();
     }
 
-    // Dedicated single-slot worker loop (used by unit tests): blocks until
-    // a job is queued, runs work( const InferJob&, InferOutput& ) WITHOUT the
-    // lock, then publishes the result. Returns once close() is called.
-    template <typename Work>
-    void run( Work&& work )
-    {
-        std::unique_lock<light_ai::platform::PiMutex> lk( mx_ );
-        while ( wait_for_job( lk ) )
-            do_job( work, lk );
-    }
-
 private:
     void notify_free() const noexcept
     {
@@ -272,30 +261,6 @@ private:
     {
         if ( st_ == State::Queued )
             st_ = State::Abandoned;
-    }
-
-    // Worker: blocks until a job is queued. false: the slot is closed (shutdown).
-    bool wait_for_job( std::unique_lock<light_ai::platform::PiMutex>& lk ) noexcept
-    {
-        cv_.wait( lk, [this] { return closed_ || st_ == State::Queued; } );
-        return !closed_;
-    }
-
-    // Worker, with the lock held: runs the job without the lock (rknn_run may
-    // take seconds), then publishes the result under the lock again.
-    template <typename Work>
-    void do_job( Work& work, std::unique_lock<light_ai::platform::PiMutex>& lk )
-    {
-        lk.unlock();
-        work( static_cast<const InferJob&>( job_ ), out_ );
-        lk.lock();
-        const bool freed = ( st_ == State::Abandoned );
-        st_ = freed ? State::Free : State::Done;
-        lk.unlock();
-        cv_.notify_all();
-        if ( freed )
-            notify_free();
-        lk.lock();
     }
 
 private:

@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -26,7 +25,7 @@ class ReidWorker : private NonMovable<ReidWorker>
         std::atomic<uint64_t>* max_ns = nullptr;
         light_ai::platform::PiMutex* npu_core_mx = nullptr;  // nullptr: Re-ID has its NPU core to itself
         const Log* log = nullptr;
-        uint64_t err_cnt = 0;
+        ErrorThrottle err {};
     };
 
     struct LittleCorePin

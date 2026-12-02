@@ -30,6 +30,20 @@ struct LogSinkFn
     void ( *write )( void* ctx, bool is_err, const char* data, std::size_t len ) noexcept = nullptr;
 };
 
+// 8-byte POD log rate-limiter: hit() fires on the 1st call and every (mask + 1)-th call.
+struct ErrorThrottle
+{
+    uint64_t n = 0;
+
+    bool hit( uint64_t mask = 63U ) noexcept
+    {
+        ++n;
+        return n == 1U || ( n & mask ) == 0U;
+    }
+
+    uint64_t count() const noexcept { return n; }
+};
+
 class Log : private NonMovable<Log>
 {
 public:

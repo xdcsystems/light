@@ -44,11 +44,6 @@ namespace
         return im_rect { g.left, g.top, g.w, g.h };
     }
 
-    bool same( const LbGeom& a, const LbGeom& b ) noexcept
-    {
-        return a.left == b.left && a.top == b.top && a.w == b.w && a.h == b.h;
-    }
-
     // A band that matches no real placement: forces the gray refill when
     // a live frame lands in a cell the plate was copied into.
     LbGeom plate_band() noexcept
@@ -160,7 +155,7 @@ Status FrameComposer::compose_tile( int tensor_fd, const TilePlacement& tp, bool
     const int cell = multi ? tp.cell : 0;
     MppBuffer target = canvas_.buf[0];
     LbGeom& prev = bands_[cell];
-    if ( prev.w > 0 && !same( prev, tp.dst ) )
+    if ( prev.w > 0 && prev != tp.dst )
     {
         if ( multi )
             fill_rgb888_gray_rect( target, lay_.w, cell_rect( lay_, cell ) );
@@ -203,7 +198,7 @@ Status FrameComposer::flush_canvas( MppBuffer out )
                       log_, "enc: RGA canvas->NV12 failed" );
 }
 
-Status FrameComposer::compose_idle( const bool* absent, int nabs, int /*slot*/, MppBuffer out )
+Status FrameComposer::compose_idle( const bool* absent, int nabs, MppBuffer out )
 {
     const rga_buffer_t idl = nv12( idle_.buf[0], lay_ );
     im_opt_t opt = rga3_opt();
@@ -225,7 +220,7 @@ Status FrameComposer::compose_idle( const bool* absent, int nabs, int /*slot*/, 
     cvs.color_space_mode = IM_YUV_TO_RGB_BT709_LIMIT;
     for ( int s = 0; s < lay_.nsrc; ++s )
     {
-        if ( !tile_absent( absent, nabs, s ) || same( bands_[s], plate_band() ) )
+        if ( !tile_absent( absent, nabs, s ) || bands_[s] == plate_band() )
             continue;
         const im_rect tile = rect( cell_rect( lay_, s ) );
         if ( const Status tst = rga_check( improcess( idl, cvs, {}, tile, tile, {}, -1, nullptr, &opt, IM_SYNC ),

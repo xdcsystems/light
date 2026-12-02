@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 #include "core/pod_list.hpp"
@@ -47,3 +49,19 @@ struct TrackState
 };
 
 using TrajList = PodList<TrackState, 16>;
+
+// Shared 8-color RGB palette for per-track accent bars and trails.
+constexpr std::array<uint8_t, 3> track_accent_rgb( int id ) noexcept
+{
+    constexpr std::array<std::array<uint8_t, 3>, 8> pal { {
+        { 255, 255, 0 },
+        { 0, 255, 255 },
+        { 255, 0, 255 },
+        { 255, 128, 0 },
+        { 0, 255, 0 },
+        { 200, 0, 0 },
+        { 128, 128, 255 },
+        { 255, 64, 64 },
+    } };
+    return pal[static_cast<std::size_t>( id & 7 )];
+}

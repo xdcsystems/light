@@ -103,7 +103,7 @@ MuxSession::DrainEnd MuxSession::drain_queue( AVFormatContext* fc, const TcpPull
 {
     MuxPerfWindow mperf {};
     auto win_t0 = std::chrono::steady_clock::now();
-    uint64_t prev_ww = tcp != nullptr ? tcp->wait_writable_cnt() : 0;
+    CounterDelta prev_ww( tcp != nullptr ? tcp->wait_writable_cnt() : 0 );
     // The queue's key gate was armed by open() (late join mid-GOP must
     // not decode P-frames against a missing reference) and is re-armed by
     // an overflow flush; pop() drops packets until the first IDR.
@@ -151,7 +151,7 @@ PacketQueue::Popped MuxSession::timed_pop( MuxPerfWindow& mperf )
 
 void MuxSession::maybe_log_perf( MuxPerfWindow& mperf,
                                  std::chrono::steady_clock::time_point& win_t0,
-                                 uint64_t& prev_ww,
+                                 CounterDelta& prev_ww,
                                  const TcpPullServer* tcp,
                                  bool force ) noexcept
 {
@@ -159,9 +159,7 @@ void MuxSession::maybe_log_perf( MuxPerfWindow& mperf,
     const double elapsed = ms_between( win_t0, now );
     if ( ( !force && elapsed < 5000.0 ) || mperf.pkts == 0 )
         return;
-    const uint64_t ww_now = tcp != nullptr ? tcp->wait_writable_cnt() : 0;
-    mperf.wait_writable_cnt = static_cast<uint32_t>( ww_now - prev_ww );
-    prev_ww = ww_now;
+    mperf.wait_writable_cnt = prev_ww.take( tcp != nullptr ? tcp->wait_writable_cnt() : 0 );
     mperf.pkt_q_max_depth = static_cast<uint32_t>( queue_.take_max_depth() );
     log_.info() << "[perf] mux pkts=" << mperf.pkts
                 << " pop_max=" << Fixed { mperf.pop_wait_ms_max, 1 }

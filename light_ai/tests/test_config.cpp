@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,7 @@
 
 #include "check.hpp"
 #include "config/cli.hpp"
+#include "config/option_registry.hpp"
 #include "core/log.hpp"
 #include "suites.hpp"
 
@@ -517,10 +519,35 @@ namespace
         CHECK( t, c.sources[0].rot_deg == 90 && !c.sources[0].rot_auto );
         CHECK( t, c.sources[1].kind == SourceKind::NetMjpeg && c.sources[1].rot_auto );
     }
+
+    void check_parse_enum( TestRun& t )
+    {
+        constexpr std::array<EnumEntry<LabelLang>, 2> langs { {
+            { "en", LabelLang::En },
+            { "ru", LabelLang::Ru },
+        } };
+        LabelLang parsed = LabelLang::En;
+        CHECK( t, parse_enum( langs, "ru", parsed ) && parsed == LabelLang::Ru );
+        CHECK( t, !parse_enum( langs, "de", parsed ) && parsed == LabelLang::Ru );
+        CHECK( t, !parse_enum( langs, "", parsed ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const OptionRegistry reg( log );
+        Config cfg {};
+        const OptionRegistry::Entry* e_lang = reg.find( "--label-lang" );
+        const OptionRegistry::Entry* e_log = reg.find( "--log-level" );
+        const OptionRegistry::Entry* e_rtsp = reg.find( "--rtsp-transport" );
+        CHECK( t, e_lang != nullptr && !reg.apply( *e_lang, cfg, nullptr ) );
+        CHECK( t, e_log != nullptr && !reg.apply( *e_log, cfg, nullptr ) );
+        CHECK( t, e_rtsp != nullptr && !reg.apply( *e_rtsp, cfg, nullptr ) );
+    }
 }  // namespace
 
 void test_config( TestRun& t )
 {
+    check_parse_enum( t );
     check_log_level( t );
     check_stage6_options( t );
     check_net_gop( t );

@@ -70,11 +70,10 @@ namespace
         return engine.run();
     }
 
-    void log_reid_err( const Log* log, const char* op, int slot, const Status& st, uint64_t& err_cnt ) noexcept
+    void log_reid_err( const Log* log, const char* op, int slot, const Status& st, ErrorThrottle& err ) noexcept
     {
-        ++err_cnt;
-        if ( log != nullptr && ( err_cnt == 1 || ( err_cnt & 63U ) == 0U ) )
-            log->warn() << "reid: " << op << "(slot " << slot << ") failed: " << st << " (count=" << err_cnt << ")\n";
+        if ( err.hit() && log != nullptr )
+            log->warn() << "reid: " << op << "(slot " << slot << ") failed: " << st << " (count=" << err.count() << ")\n";
     }
 
     void update_max_ns( std::atomic<uint64_t>* max_ns, std::chrono::steady_clock::time_point t0 ) noexcept
@@ -143,21 +142,21 @@ bool ReidWorker::EngineRunner::operator()( const ReidJob& job, ReidResult& res )
     const Status bind_st = engine->bind_input_slot( job.slot );
     if ( !bind_st.ok() )
     {
-        log_reid_err( log, "bind_input_slot", job.slot, bind_st, err_cnt );
+        log_reid_err( log, "bind_input_slot", job.slot, bind_st, err );
         update_max_ns( max_ns, t0 );
         return false;
     }
     const Status run_st = run_locked( *engine, npu_core_mx );
     if ( !run_st.ok() )
     {
-        log_reid_err( log, "rknn_run", job.slot, run_st, err_cnt );
+        log_reid_err( log, "rknn_run", job.slot, run_st, err );
         update_max_ns( max_ns, t0 );
         return false;
     }
     const Status sync_st = engine->sync_output( 0 );
     if ( !sync_st.ok() )
     {
-        log_reid_err( log, "sync_output", job.slot, sync_st, err_cnt );
+        log_reid_err( log, "sync_output", job.slot, sync_st, err );
         update_max_ns( max_ns, t0 );
         return false;
     }
@@ -188,6 +187,6 @@ void ReidWorker::LittleCorePin::operator()() const noexcept
 ReidWorker::ReidWorker( const char* model_path, int pool_size, int infer_core, const Log& log,
                         light_ai::platform::PiMutex* npu_core_mx )
   : engine_( make_reid_engine( model_path, pool_size, infer_core, log ) )
-  , queue_( EngineRunner { &engine_, &max_ns_, npu_core_mx, &log, 0 }, LittleCorePin { &log } )
+  , queue_( EngineRunner { &engine_, &max_ns_, npu_core_mx, &log, ErrorThrottle {} }, LittleCorePin { &log } )
 {
 }

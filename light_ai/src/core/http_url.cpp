@@ -36,7 +36,6 @@ Status parse_http_url( const std::string& url, HttpUrl& out )
         out.host = hp.substr( 0, colon );
         // strtol with a full parse check (cert-err34-c): no atoi.
         const char* ps = hp.c_str() + colon + 1;
-        errno = 0;
         char* end = nullptr;
         errno = 0;  // strtol changes it only on overflow; a stale errno would reject a valid port
         const long pv = std::strtol( ps, &end, 10 );

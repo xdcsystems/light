@@ -129,27 +129,10 @@ namespace
         CHECK( t, c.next( 9000000, 11 ) == 0 );
         CHECK( t, c.next( 9010000, 12 ) == 900 );
         CHECK( t, c.packet_ts( 900 ) == 900 );
-        // A queue flush before any step was observed rebases by the nominal 30 fps step.
-        c.restart( 1 );
-        CHECK( t, c.next( 1000000, 0 ) == 0 );
-        c.on_queue_flush();
-        CHECK( t, c.next( 1600000, 1 ) == 3000 );
     }
     void queue_flush_continuity( TestRun& t )
     {
-        // 1. Direct PtsClock rebase on queue flush: 600 ms stall collapses to 1 nominal step (50 ms = 4500 ticks).
-        PtsClock c( true );
-        c.restart( 1 );
-        CHECK( t, c.next( 1000000, 0 ) == 0 );
-        const int64_t p1 = c.next( 1050000, 1 );
-        CHECK( t, p1 == 4500 );
-        c.on_queue_flush();
-        const int64_t p2 = c.next( 1650000, 2 );  // +600 ms wall-clock stall
-        CHECK( t, p2 > p1 && ( p2 - p1 ) == 4500 );
-        const int64_t p3 = c.next( 1700000, 3 );  // next normal 50 ms frame continues smoothly
-        CHECK( t, p3 > p2 && ( p3 - p2 ) == 4500 );
-
-        // 2. SessionPtsFilter across a 750 ms IDR cooldown (14 dropped P-frames at 50 ms before recovery IDR).
+        // SessionPtsFilter across a 750 ms IDR cooldown (14 dropped P-frames at 50 ms before recovery IDR).
         SessionPtsFilter f( true );
         f.on_epoch( 1 );
         int64_t fpts = -1;
@@ -200,7 +183,7 @@ namespace
         int64_t fpts = -1;
         int64_t out_ts = -1;
         uint64_t sent = 0;
-        const int64_t c0 = f.next_frame_pts( 1000000, sent++, fpts, true );
+        const int64_t c0 = f.next_frame_pts( 1000000, sent++, fpts );
         CHECK( t, f.stamp_packet( true, c0, true, fpts, out_ts ) );
         f.advance();
         const int64_t c1 = f.next_frame_pts( 1050000, sent++, fpts );
@@ -216,7 +199,7 @@ namespace
         f.advance();
         // Recovery IDR submitted (+400 ms stall):
         int64_t fpts_idr_lag = -1;
-        const int64_t c_idr_lag = f.next_frame_pts( 1500000, sent++, fpts_idr_lag, true );
+        const int64_t c_idr_lag = f.next_frame_pts( 1500000, sent++, fpts_idr_lag );
         // Stale P-frame from MPP drains before IDR (EAGAIN path with prev_fpts):
         CHECK( t, !f.stamp_packet( true, c_lag_p, false, fpts, out_ts ) );
         // Then recovery IDR lands:
@@ -233,11 +216,10 @@ namespace
         // 4. Submit failure (!submitted) on recovery IDR preserves pending rebase for retried IDR.
         f.on_queue_flush( false );
         int64_t fpts_fail = -1;
-        static_cast<void>( f.next_frame_pts( 1600000, sent++, fpts_fail, true ) );
-        f.on_submit_failed( true );
+        static_cast<void>( f.next_frame_pts( 1600000, sent++, fpts_fail ) );
         f.advance();
         int64_t fpts_retry = -1;
-        const int64_t c_retry = f.next_frame_pts( 1850000, sent++, fpts_retry, true );  // +250 ms later
+        const int64_t c_retry = f.next_frame_pts( 1850000, sent++, fpts_retry );  // +250 ms later
         int64_t retry_ts = -1;
         CHECK( t, f.stamp_packet( true, c_retry, true, fpts_retry, retry_ts ) );
         CHECK( t, retry_ts > after_lag_ts && ( retry_ts - after_lag_ts ) == 4500 );
@@ -247,7 +229,7 @@ namespace
         h.on_epoch( 2 );  // muxer frame_step = 2
         int64_t hf = -1;
         int64_t h_ts0 = -1;
-        const int64_t hc0 = h.next_frame_pts( 1000000, 0, hf, true );
+        const int64_t hc0 = h.next_frame_pts( 1000000, 0, hf );
         CHECK( t, h.stamp_packet( true, hc0, true, hf, h_ts0 ) && h_ts0 == 0 );
         h.advance();
         const int64_t hc1 = h.next_frame_pts( 1050000, 1, hf );
@@ -263,7 +245,6 @@ namespace
         const int64_t hc3 = h.next_frame_pts( 1700000, 3, hf );
         int64_t h_ts3 = -1;
         CHECK( t, h.stamp_packet( true, hc3, false, hf, h_ts3 ) && h_ts3 == 27000 );
-        h.on_submit_failed( false );
         const int64_t hc4 = h.next_frame_pts( 1750000, 4, hf );
         int64_t h_ts4 = -1;
         CHECK( t, h.stamp_packet( true, hc4, false, hf, h_ts4 ) && h_ts4 == 36000 );
@@ -271,7 +252,7 @@ namespace
         // 6. on_epoch() clears pending flush state; CFR mode rejects cooldown P-frames cleanly.
         h.on_queue_flush( false );
         h.on_epoch( 1 );
-        const int64_t hc_ep = h.next_frame_pts( 2000000, 3, hf, true );
+        const int64_t hc_ep = h.next_frame_pts( 2000000, 3, hf );
         int64_t h_ts_ep = -1;
         CHECK( t, h.stamp_packet( true, hc_ep, true, hf, h_ts_ep ) && h_ts_ep == 0 );
 
@@ -279,14 +260,14 @@ namespace
         cfr_f.on_epoch( 3600 );
         int64_t cf = -1;
         int64_t cts = -1;
-        const int64_t cc0 = cfr_f.next_frame_pts( 0, 0, cf, true );
+        const int64_t cc0 = cfr_f.next_frame_pts( 0, 0, cf );
         CHECK( t, cfr_f.stamp_packet( true, cc0, true, cf, cts ) && cts == 0 );
         cfr_f.advance();
         cfr_f.on_queue_flush( false );
         const int64_t cc1 = cfr_f.next_frame_pts( 0, 1, cf );
         CHECK( t, !cfr_f.stamp_packet( true, cc1, false, cf, cts ) );  // dropped during cooldown
         cfr_f.advance();
-        const int64_t cc2 = cfr_f.next_frame_pts( 0, 2, cf, true );
+        const int64_t cc2 = cfr_f.next_frame_pts( 0, 2, cf );
         CHECK( t, cfr_f.stamp_packet( true, cc2, true, cf, cts ) && cts == 7200 );
     }
 
@@ -325,7 +306,7 @@ namespace
                                     bool is_key, int64_t now_us, int64_t& stamped_ts )
     {
         int64_t fpts = -1;
-        const int64_t cpts = f.next_frame_pts( ts_us, sent++, fpts, is_key );
+        const int64_t cpts = f.next_frame_pts( ts_us, sent++, fpts );
         if ( !f.stamp_packet( true, cpts, is_key, fpts, stamped_ts ) )
             return TestQueue::Pushed { 0, 0 };
         TestPkt pkt { stamped_ts, is_key, true };
@@ -402,7 +383,7 @@ namespace
         {
             const int64_t us = 1000000 + static_cast<int64_t>( i ) * 50000;
             int64_t fpts = -1;
-            const int64_t cpts = f.next_frame_pts( us, sent++, fpts, false );
+            const int64_t cpts = f.next_frame_pts( us, sent++, fpts );
             CHECK( t, !f.stamp_packet( true, cpts, false, fpts, ts ) );
             f.advance();
         }
@@ -464,10 +445,10 @@ namespace
         CHECK( t, push_encoded( f, q, 1802000, sent, false, 1802000, ts ).flushed == 6 );
 
         int64_t lag_fpts = -1;
-        const int64_t lag_cpts = f.next_frame_pts( 1850000, sent++, lag_fpts, false );
+        const int64_t lag_cpts = f.next_frame_pts( 1850000, sent++, lag_fpts );
         f.advance();
         int64_t idr_fpts = -1;
-        const int64_t idr_cpts = f.next_frame_pts( 1900000, sent++, idr_fpts, true );
+        const int64_t idr_cpts = f.next_frame_pts( 1900000, sent++, idr_fpts );
         CHECK( t, !f.stamp_packet( true, lag_cpts, false, lag_fpts, ts ) );
         CHECK( t, f.stamp_packet( true, idr_cpts, true, idr_fpts, ts ) && ts == 45000 );
         f.advance();

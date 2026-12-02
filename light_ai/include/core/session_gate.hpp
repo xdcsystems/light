@@ -59,19 +59,9 @@ public:
     bool active() const { return active_.load(); }
     uint32_t epoch() const { return epoch_.load(); }
 
-    // Pipeline thread: f( const Session& ) under the gate mutex while a
-    // session is open. false = no session (the frame is dropped with it).
-    template <class F>
-    bool run( F&& f )
-    {
-        const std::lock_guard<Mutex> lk( mx_ );
-        if ( !active_.load() )
-            return false;
-        std::forward<F>( f )( static_cast<const Session&>( session_ ) );
-        return true;
-    }
-
-    // Epoch-checked run: drops frames composed under a stale session epoch.
+    // Pipeline thread: runs f( const Session& ) under the gate mutex while a
+    // session is open and its epoch matches expected_epoch; drops frames
+    // composed under a stale session epoch.
     template <class F>
     bool run( uint32_t expected_epoch, F&& f )
     {

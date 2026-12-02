@@ -11,7 +11,6 @@
 #include <string_view>
 #include <ini.h>
 
-#include "config/cli.hpp"
 #include "config/config_file.hpp"
 #include "config/option_registry.hpp"
 #include "core/log.hpp"

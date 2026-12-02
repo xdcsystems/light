@@ -59,11 +59,6 @@ namespace
     }
 }  // namespace
 
-void pin_current_thread_to_big_cores( const char* who, const Log& log ) noexcept
-{
-    pin_current_thread_rt( who, -1, 0, log );
-}
-
 void pin_current_thread_rt( const char* who, int cpu, int rt_prio, const Log& log ) noexcept
 {
     cpu_set_t cpuset;

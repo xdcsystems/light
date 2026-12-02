@@ -81,7 +81,7 @@ public:
     // get the plate. Multi-view: out == nullptr updates the canvas only.
     // Single view: out is required (the idle canvas is copied directly).
     // Status::Failed on an RGA failure (imStrError is logged before return).
-    Status compose_idle( const bool* absent, int nabs, int slot, MppBuffer out );
+    Status compose_idle( const bool* absent, int nabs, MppBuffer out );
 
     // Session start (multi-view; single view: no-op): the whole composite
     // canvas gray, no cell remembers a band or the plate.
