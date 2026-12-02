@@ -14,7 +14,7 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`77` suites / `11,658` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`77` suites / `11,661` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
   - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,331` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#79` (through `refactor/sdk-header-hygiene`). Raw multi-run
+Chronological milestones `#01–#80` (through `refactor/parsing-and-path-bugfixes`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#79` (2026-11-30..12-02)
+### Major Core Milestones `#56–#80` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -1072,3 +1072,21 @@ remains in `git log -p docs/state.md`.
   fence active, `[perf] enc` `h264_max=1.2–2.3 ms`, `cmp_max=0.5–0.6 ms`, `ovl gpu_max=0.1–0.6 ms`,
   `sync_max=0.6–3.8 ms`, `ftmo=0`, `0` warn/err, steady `deadline_miss=0`, `minflt=0, majflt=0`,
   `0` new `dmesg` errors.
+
+#### `#80` Parsing & Path Bug Fixes (`refactor/parsing-and-path-bugfixes`, 2026-12-02)
+
+- **`STL-03` (`src/core/http_url.cpp`, `tests/test_http_url.cpp`):** Replaced `std::strtol` +
+  `errno` and two temporary `std::string` allocations (`body`, `hp`) in `parse_http_url()` with
+  `std::string_view` slicing and `std::from_chars()`. Kept the stale-`errno` check and added
+  `+3` RFC 3986 / overflow port rejection checks (`+80`, leading space, 21-digit overflow).
+- **`STL-04` (`src/app/analytics_stage.cpp`):** Replaced `path.rfind('.')` in `source_box_log()`
+  with `std::filesystem::path` (`parent_path / (stem + suf + extension)`), fixing suffix
+  placement on `./boxes`, dotted parent directories (`build/run.1/boxes`), and dotfiles.
+- **`STL-07` (`src/source/sources.cpp`):** Switched `numeric_video_name()` to `std::string_view`
+  + `std::from_chars()` into `unsigned` bounded by `INT_MAX`, eliminating silent `strtol` ->
+  `int` overflow and removing unused `<algorithm>`, `<cctype>`, `<cstdlib>`.
+- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,661` checks, `12` TSan / `6,331`
+  checks, 2-pass `clang-tidy` `0`, `rules-lint` `272` files / `0` findings / `7` allowed); `20 s`
+  smoke (`--device /dev/video99 --pool 3` + Re-ID) `rc=124` triggered fallback discovery to
+  `/dev/video20` (`471` frames, `24.131 FPS`, `0` unexpected warnings/errors, `0` new `dmesg`
+  errors).

@@ -27,7 +27,8 @@ void test_http_url( TestRun& t )
     errno = EINVAL;
     CHECK( t, parse_http_url( "http://h:8080/video", u ).ok() && u.port == 8080 );
     CHECK( t, invalid_is( parse_http_url( "https://h/", u ), "url must start with http://" ) );
-    for ( const char* bad : { "http://h:0/", "http://h:65536/", "http://h:/", "http://h:80x/", "http://h:-1/" } )
+    for ( const char* bad : { "http://h:0/", "http://h:65536/", "http://h:/", "http://h:80x/",
+                              "http://h:-1/", "http://h:+80/", "http://h: 80/", "http://h:999999999999999999999/" } )
         CHECK( t, invalid_is( parse_http_url( bad, u ), "bad port in url" ) );
     CHECK( t, invalid_is( parse_http_url( "http://:8080/video", u ), "empty host in url" ) );
     CHECK( t, invalid_is( parse_http_url( "http:///video", u ), "empty host in url" ) );

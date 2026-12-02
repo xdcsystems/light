@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <string>
 
 #include "app/analytics_stage.hpp"
@@ -15,14 +16,14 @@
 namespace
 {
     // Per-source box-log path: with several sources "boxes.csv" becomes
-    // "boxes_s1.csv" (suffix before the extension; no dot -> append).
+    // "boxes_s1.csv" (suffix before extension; dotfiles and dotted parent dirs preserved).
     std::string source_box_log( const std::string& path, int idx, int nsrc )
     {
         if ( path.empty() || nsrc <= 1 )
             return path;
-        const size_t dot = path.rfind( '.' );
+        const std::filesystem::path p( path );
         const std::string suf = "_s" + std::to_string( idx );
-        return dot == std::string::npos ? path + suf : path.substr( 0, dot ) + suf + path.substr( dot );
+        return ( p.parent_path() / ( p.stem().string() + suf + p.extension().string() ) ).string();
     }
 
     // The aux image of one Re-ID crop, sized from the even ROI sides crop_resize uses; {} with no aux buffer.
