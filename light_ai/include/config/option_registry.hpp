@@ -67,6 +67,5 @@ public:
     void print_usage( std::ostream& os ) const;
 
 private:
-    std::array<Entry, kOptionCount> table_ {};
     const Log& log_;
 };
