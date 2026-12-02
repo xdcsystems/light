@@ -126,11 +126,16 @@ needed. The viewer's launcher script was left unchanged (this machine has no `wa
 
 ### Squares and Flat Black in Dark Areas
 
-- **The shadow detail at source codes below `16` is lost on the board; no viewer setting restores it.** The pipeline outputs `clip(Y, 16, 235)` of a
-  full-range camera JPEG (measured with a gray ramp), so source codes `0`-`16` arrive as one value, shown as black.
-  `--video-output-levels=limited` only raises black to gray.
-- The stream carries no `color_range` or matrix tag. `mpv` assumes limited `bt.709` for `1280x480`; the board's matrix
-  is not measured, so colour accuracy is not established.
+- **Board-side shadow clipping fixed in `fix/rga-color-range-and-vui` (see [state.md](state.md)).** At the time of the 2026-11-30 audit,
+  the pipeline output `clip(Y, 16, 235)` of full-range camera JPEGs (`0`–`16` crushed to black; `--video-output-levels=limited` only raised
+  black to gray). `fix/rga-color-range-and-vui` switched input and output colour-range conversion explicitly (`RgaResizer` ->
+  `IM_YUV_TO_RGB_BT601_FULL`, `FrameComposer::flush_canvas()` -> `IM_RGB_TO_YUV_BT709_LIMIT`, `compose_idle()` ->
+  `IM_YUV_TO_RGB_BT709_LIMIT`), verified on the board pipeline (`MJPEG -> light_ai -> H.264/TS`: gray-ramp MAE `9.02 -> 0.40`, source codes
+  `0/4/8/12/16 -> 16/19/22/26/29`, colour-ramp MAE `<= 0.69`).
+- **H.264 SPS VUI metadata fixed in `fix/rga-color-range-and-vui` (see [state.md](state.md)).** `h264_rkmpp` now writes SPS VUI tags
+  natively (`video_full_range_flag=0` / `tv`, `primaries/transfer/matrix = 1/1/1` / `bt709`), replacing the untagged stream observed during
+  the 2026-11-30 audit. **Caveat:** visual rendering of the new VUI tags on Windows 10 / Intel GM965 has not yet been re-checked live after
+  `fix/rga-color-range-and-vui`.
 - Block-boundary contrast in the dark region of one frame, offline: the decoded video `0.97` (`1.0` = no excess),
   `direct3d` `1.26` with more flat 8x8 blocks (`56 %` against `44 %`), `gpu` / `d3d11` `0.94`, with `--deband=yes`
   `0.91` and no flat blocks. The `gpu` / `d3d11` paths with less block contrast are not usable live on this GPU.
