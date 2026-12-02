@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#80` (through `refactor/parsing-and-path-bugfixes`). Raw multi-run
+Chronological milestones `#01–#81` (through `refactor/core-charconv-and-rt-stl`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#80` (2026-11-30..12-02)
+### Major Core Milestones `#56–#81` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -1090,3 +1090,29 @@ remains in `git log -p docs/state.md`.
   smoke (`--device /dev/video99 --pool 3` + Re-ID) `rc=124` triggered fallback discovery to
   `/dev/video20` (`471` frames, `24.131 FPS`, `0` unexpected warnings/errors, `0` new `dmesg`
   errors).
+
+#### `#81` Core `<charconv>` & RT STL Hygiene (`refactor/core-charconv-and-rt-stl`, 2026-12-02)
+
+- **Core `<charconv>` (`STL-01`, `STL-02` — both kept, 0 `bugprone-exception-escape` on GCC 10.2.1 + `clang-tidy-11`):**
+  - `STL-01` (`include/core/log.hpp`): Replaced `Log::Line::append_uint`/`append_int` digit loops with
+    shared `append_num<T>` over `std::to_chars`, preserving `LLONG_MIN`, two's-complement signed hex,
+    lowercase hex, RT zero-alloc, and `kBufSize` truncation.
+  - `STL-02` (`src/core/glyph_font.cpp`): Rewrote `glyph_font::format_person()` with `std::string_view`,
+    `std::memcpy`, and `std::to_chars`, preserving capacity guards, negative-ID clamping, UTF-8 RU
+    prefix, and mid-number truncation.
+- **RT loops, variant & RAII (`STL-05`, `STL-06`, `STL-08`, `STL-09`):**
+  - `STL-05` (`include/app/stream_output.hpp`): Replaced `any_pending_locked()`/`slot_pending_locked()`
+    loops with `std::any_of`.
+  - `STL-06` (`include/source/media_source.hpp`): Replaced `set_wake_fd()`'s 3-way `std::get_if` ladder
+    with `visit_void` and updated the dispatch summary (`17` uniform methods).
+  - `STL-08` (`include/media/mpp_h264_decoder.hpp`): Rewrote `DecodedFrame` move members via
+    `std::exchange` and `release()` via `*this = DecodedFrame {}`, dropping `take()`/`clear()` and dead
+    destructor stores.
+  - `STL-09` (`include/npu/inference_pool.hpp`): Replaced `any_slot_free_or_closed()` with `std::any_of`
+    and `contains_src()` in `find_ready_fifo_pos()` with `std::find`.
+- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,661` checks, `12` TSan / `6,331` checks,
+  2-pass `clang-tidy` `0`, `rules-lint` `272` files / `0` findings / `7` allowed); `./build/reid_smoke`
+  PASS (`sim_aa=1.0000`, `sim_bb=1.0000`, `sim_ab1=0.1411`, `sim_ab2=0.1411`); 65 s live smoke
+  (`--device /dev/video20 --pool 3 --net --net-h264` + Re-ID, loopback viewer) `rc=124`, `1595` frames
+  (`24.752 FPS`), `[perf] enc` `h264_max=1.2–1.4 ms`, `cmp_max=0.5–0.6 ms`, `ovl gpu_max=0.1–0.5 ms`,
+  `sync_max=0.6–3.1 ms`, `ftmo=0`, `0` warn/err, steady `deadline_miss=0`, `minflt=0, majflt=0`, `0` new `dmesg` errors.
