@@ -292,7 +292,7 @@ Subsystem-grouped invariants and hard-won board findings (`RK3588`, `5.10.226-pr
 
 ### RT-Linux, Camera & Toolchain Traps
 
-- **RT kernel & `cyclictest` records (`L1727` vs. `L1964`):**
+- **RT kernel & `cyclictest` records (`#33` vs. `#40`):**
   - Board runs `5.10.226-preempt #7 SMP PREEMPT` (`isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7
     irqaffinity=0-3`) with a `350 us` `cyclictest` gate in `scripts/run_bench.sh` (vs.
     `642 us` on stock `PREEMPT_VOLUNTARY`).
@@ -387,7 +387,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
     `info_change`).
   - `~BufferedSocket()` waits without bound if `gai_cancel()` returns `EAI_NOTCANCELED`
     (bounded only by `/etc/resolv.conf` `timeout x attempts` to avoid UB freeing
-    glibc-owned memory); a single silent address can consume the full `5 s` connect budget.
+    glibc-owned memory).
   - Possible TS-packet truncation in `ts_fanout` on upstream close before viewer resync:
     `fix/ts-fanout-and-pr161-polish` added `0xFF` stuffing (`ts_framing.hpp`) verified on
     loopback, but real-player playback across the padded seam and rollout to the installed
