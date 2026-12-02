@@ -616,7 +616,6 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
     GlobalTrack& g = tracks_[nslot];
     g.used = true;
     g.global_id = next_global_id_++;
-    g.birth_us = res.ts_us;
     g.last_seen_us = res.ts_us;
     g.dim = res.dim;
     g.samples = 1;

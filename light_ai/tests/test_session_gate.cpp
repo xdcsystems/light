@@ -29,14 +29,14 @@ void test_session_gate( TestRun& t )
     int calls = 0;
     // Closed: run() does not call f.
     CHECK( t, !g.active() && g.epoch() == 0 );
-    CHECK( t, !g.run( [&]( const SessionGate::Session& ) { ++calls; } ) );
+    CHECK( t, !g.run( 0, [&]( const SessionGate::Session& ) { ++calls; } ) );
     CHECK( t, calls == 0 );
 
     // Open: f sees the session as published.
     g.open( make( 4 ) );
     CHECK( t, g.active() && g.epoch() == 4 );
     SessionGate::Session seen;
-    CHECK( t, g.run( [&]( const SessionGate::Session& s ) {
+    CHECK( t, g.run( 4, [&]( const SessionGate::Session& s ) {
         ++calls;
         seen = s;
     } ) );
@@ -45,12 +45,12 @@ void test_session_gate( TestRun& t )
     // Closed again: the epoch stays readable, run() refuses.
     g.close();
     CHECK( t, !g.active() && g.epoch() == 4 );
-    CHECK( t, !g.run( [&]( const SessionGate::Session& ) { ++calls; } ) );
+    CHECK( t, !g.run( 4, [&]( const SessionGate::Session& ) { ++calls; } ) );
     CHECK( t, calls == 1 );
 
     // The next session replaces the fields.
     g.open( make( 5 ) );
-    g.run( [&]( const SessionGate::Session& s ) { seen = s; } );
+    g.run( 5, [&]( const SessionGate::Session& s ) { seen = s; } );
     CHECK( t, seen.epoch == 5 && consistent( seen ) );
 
     // Epoch-checked run() rejects stale epochs and accepts the matching one.

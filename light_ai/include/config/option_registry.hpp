@@ -7,12 +7,34 @@
 
 #pragma once
 #include <array>
+#include <cstddef>
 #include <ostream>
 #include <string_view>
 
 #include "core/log.hpp"
 
 struct Config;
+
+template <typename E>
+struct EnumEntry
+{
+    const char* name;
+    E value;
+};
+
+template <typename E, std::size_t N>
+bool parse_enum( const std::array<EnumEntry<E>, N>& table, std::string_view val, E& out ) noexcept
+{
+    for ( const auto& entry : table )
+    {
+        if ( val == entry.name )
+        {
+            out = entry.value;
+            return true;
+        }
+    }
+    return false;
+}
 
 class OptionRegistry
 {
@@ -29,12 +51,6 @@ public:
     {
         const char* name;
         Option opt;
-    };
-
-    struct LevelMap
-    {
-        const char* name;
-        Log::Level level;
     };
 
     enum

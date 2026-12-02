@@ -350,4 +350,15 @@ void test_callout_layout( TestRun& t )
     check_m4_m7_callout_fixes( t );
     check_text_scale( t );
     check_permutation_invariance( t );
+
+    // Shared 8-color track accent palette wraps via (id & 7) and matches callout item RGB.
+    {
+        constexpr std::array<uint8_t, 3> c0 = track_accent_rgb( 0 );
+        constexpr std::array<uint8_t, 3> c8 = track_accent_rgb( 8 );
+        constexpr std::array<uint8_t, 3> c7 = track_accent_rgb( 7 );
+        constexpr std::array<uint8_t, 3> cm1 = track_accent_rgb( -1 );
+        CHECK( t, c0 == c8 && c0[0] == 255 && c0[1] == 255 && c0[2] == 0 );
+        CHECK( t, c7 == cm1 && c7[0] == 255 && c7[1] == 64 && c7[2] == 64 );
+        CHECK( t, track_accent_rgb( 1 ) != c0 );
+    }
 }

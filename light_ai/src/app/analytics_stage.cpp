@@ -251,9 +251,9 @@ void AnalyticsStage::run_reid_stage( const FrameView& view, int frame, bool rga_
         {
             reid_worker_->release_slot( rslot );
             ++reid_perf_.drops;
-            if ( reid_crop_fail_++ % 256 == 0 )
+            if ( reid_crop_fail_.hit( 255U ) )
                 log_.warn() << "reid: crop " << reqs[i].srect.w << 'x' << reqs[i].srect.h << " failed: " << cst
-                            << " (" << reid_crop_fail_ << " so far)\n";
+                            << " (" << reid_crop_fail_.count() << " so far)\n";
             continue;
         }
         const ReidJob job { rslot, view.src_idx, reqs[i].local_id, reqs[i].gen,

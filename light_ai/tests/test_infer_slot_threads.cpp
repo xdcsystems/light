@@ -306,14 +306,22 @@ void test_infer_slot_threads( TestRun& t )
     constexpr int rounds = 1000;
 
     std::thread worker( [&] {
-        slot.run( []( const InferJob& j, InferOutput& out ) {
-            out.dets.clear();
+        while ( !slot.is_closed() )
+        {
+            InferJob j {};
+            if ( !slot.begin_work( j ) )
+            {
+                std::this_thread::yield();
+                continue;
+            }
+            InferOutput out {};
             out.npu_ok = j.rga_ok;
             if ( j.rga_ok )
                 out.dets.push( Detection { static_cast<float>( j.frame ), 0.0f, 1.0f, 1.0f, 0, 1.0f } );
             out.infer_ms = 1.0;
             out.post_ms = 0.5;
-        } );
+            slot.finish_work( out );
+        }
     } );
 
     int completed = 0;
@@ -344,12 +352,21 @@ void test_infer_slot_threads( TestRun& t )
     std::atomic<bool> worker_started { false };
 
     std::thread wedged_worker( [&] {
-        wedged_slot.run( [&]( const InferJob&, InferOutput& out ) {
+        while ( !wedged_slot.is_closed() )
+        {
+            InferJob j {};
+            if ( !wedged_slot.begin_work( j ) )
+            {
+                std::this_thread::yield();
+                continue;
+            }
             worker_started.store( true );
             while ( hold_worker.load() )
                 std::this_thread::sleep_for( 100us );
+            InferOutput out {};
             out.npu_ok = true;
-        } );
+            wedged_slot.finish_work( out );
+        }
     } );
 
     CHECK( t, wedged_slot.submit( make_job( 42 ) ) );

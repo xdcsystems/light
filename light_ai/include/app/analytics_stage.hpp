@@ -108,7 +108,7 @@ private:
     ReidAuxBuf reid_aux_ {};  // declared before reid_worker_: destroyed after it
     std::optional<ReidWorker> reid_worker_ {};
     GlobalTrackTable global_tracks_ {};
-    uint64_t reid_crop_fail_ = 0;
+    ErrorThrottle reid_crop_fail_ {};
     ReidPerfWindow reid_perf_ {};
     std::ofstream reid_log_ {};  // --reid-log; not open: no decision is collected
     int model_w_ = 0;

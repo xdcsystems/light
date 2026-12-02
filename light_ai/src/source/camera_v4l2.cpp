@@ -10,6 +10,7 @@
 
 #include "source/camera_v4l2.hpp"
 #include "core/log.hpp"
+#include "core/perf_clock.hpp"
 #include "source/source_types.hpp"  // dequeue_status
 
 namespace
@@ -363,9 +364,7 @@ Status CameraV4L2::dequeue( int& index, uint32_t& size, int timeout_ms ) noexcep
     }
     else
     {
-        last_cap_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
-                           std::chrono::steady_clock::now().time_since_epoch() )
-                           .count();
+        last_cap_us_ = steady_now_us();
     }
     // No streak reset here: corrupt buffers that skip_to_newest() saw after its last clean one stay counted.
     size = buf.bytesused;

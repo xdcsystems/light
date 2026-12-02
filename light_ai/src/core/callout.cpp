@@ -270,13 +270,10 @@ namespace
 
     void assign_accent( int id, CalloutItem& item ) noexcept
     {
-        constexpr uint8_t pal[8][3] = {
-            { 255, 255, 0 }, { 0, 255, 255 }, { 255, 0, 255 }, { 255, 128, 0 },
-            { 0, 255, 0 },   { 200, 0, 0 },   { 128, 128, 255 }, { 255, 64, 64 } };
-        const int idx = id & 7;
-        item.r = pal[idx][0];
-        item.g = pal[idx][1];
-        item.b = pal[idx][2];
+        const std::array<uint8_t, 3> rgb = track_accent_rgb( id );
+        item.r = rgb[0];
+        item.g = rgb[1];
+        item.b = rgb[2];
     }
 
     // The candidates come out ordered by track identity (display id, id, gen), not

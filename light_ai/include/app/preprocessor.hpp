@@ -59,8 +59,6 @@ public:
     void init( const CalConfig& cal, int model_w, int model_h, uint32_t input_stride_bytes, const TensorSet& tensors );
 
     const RgaResizer& rga() const noexcept { return rga_; }
-    int model_w() const noexcept { return model_w_; }
-    int model_h() const noexcept { return model_h_; }
 
     void reset_orient( int src, const SourceChannel& ch ) noexcept;
     LbGeom expected_band( int src, const SourceChannel& ch ) const noexcept

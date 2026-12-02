@@ -34,7 +34,6 @@
 class Log;
 struct AVCodecContext;
 struct AVFrame;
-struct AVPacket;
 
 class H264Encoder : private NonMovable<H264Encoder>
 {

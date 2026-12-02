@@ -19,7 +19,7 @@ namespace
         CHECK( t, auto_orient::score_detections( mixed ) > 0.8f );
 
         AutoOrient ao;
-        ao.reset( true, 0, false );
+        ao.reset( true, 0 );
         CHECK( t, !ao.observe_single( 90, qnan ) );
         ao.set_exif_hint( 90 );
         const float zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -38,7 +38,7 @@ namespace
         // Weak phantoms separated by empty/noisy rounds (Probe4 -> Watch -> Probe4) must not lock.
         {
             AutoOrient ao;
-            ao.reset( true, 0, false );
+            ao.reset( true, 0 );
             const float phantom90[4] = { 0.0f, 0.633977f, 0.0f, 0.0f };
             const float empty[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             const float noisy[4] = { 0.50f, 0.52f, 0.0f, 0.0f };
@@ -64,7 +64,7 @@ namespace
         // Alternating leaders reset other angles' votes and drop to Watch once the burst ends.
         {
             AutoOrient ao;
-            ao.reset( true, 0, false );
+            ao.reset( true, 0 );
             const float mod90[4] = { 0.0f, 0.65f, 0.0f, 0.0f };
             const float mod270[4] = { 0.0f, 0.0f, 0.0f, 0.65f };
             CHECK( t, !ao.commit_all4( mod90 ).locked );
@@ -100,7 +100,7 @@ void test_auto_orient( TestRun& t )
     // 2. Explicit --src-rot locks immediately and ignores EXIF/probes.
     {
         AutoOrient ao;
-        ao.reset( false, 180, true );
+        ao.reset( false, 180 );
         CHECK( t, !ao.enabled() && ao.locked() && ao.active_rot() == 180 );
         ao.set_exif_hint( 270 );
         CHECK( t, ao.active_rot() == 180 );
@@ -110,7 +110,7 @@ void test_auto_orient( TestRun& t )
     // 3. Phone-on-side scenario: 270 deg strongly outperforms 0/90/180 and locks on round 1.
     {
         AutoOrient ao;
-        ao.reset( true, 0, true );
+        ao.reset( true, 0 );
         CHECK( t, ao.next_action( 0 ) == AutoOrient::Action::ProbeAll );
         const float scores[4] = { 0.0f, 0.36f, 0.45f, 3.80f };
         const AutoOrient::Result r = ao.commit_all4( scores );
@@ -121,7 +121,7 @@ void test_auto_orient( TestRun& t )
     // 4. Moderate signal requires two agreeing rounds before locking.
     {
         AutoOrient ao;
-        ao.reset( true, 0, false );
+        ao.reset( true, 0 );
         const float mod[4] = { 0.0f, 0.70f, 0.0f, 0.0f };
         const AutoOrient::Result r1 = ao.commit_all4( mod );
         CHECK( t, r1.changed && !r1.locked && r1.rot_deg == 90 );
@@ -132,7 +132,7 @@ void test_auto_orient( TestRun& t )
     // 5. Empty room enters Watch mode after burst rounds, then wakes on single-angle detection.
     {
         AutoOrient ao;
-        ao.reset( true, 0, true );
+        ao.reset( true, 0 );
         const float empty[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for ( int i = 0; i < 3; ++i )
             static_cast<void>( ao.commit_all4( empty ) );

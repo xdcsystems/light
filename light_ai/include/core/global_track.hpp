@@ -155,7 +155,6 @@ struct GlobalTrack
 {
     bool used = false;
     int global_id = 0;
-    int64_t birth_us = 0;
     int64_t last_seen_us = 0;
     int dim = 0;
     int samples = 0;
@@ -246,7 +245,6 @@ public:
     explicit GlobalTrackTable( float sim_thr = 0.62f ) noexcept;
 
     void set_sim_thr( float thr ) noexcept { sim_thr_ = thr; }
-    float sim_thr() const noexcept { return sim_thr_; }
     void reset() noexcept;
 
     // Synchronizes camera `src_idx`: deactivates vanished tracks, evicts expired

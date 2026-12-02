@@ -5,7 +5,6 @@
 // argv loop: defaults < config file < CLI.
 
 #pragma once
-#include <string>
 
 #include "core/log.hpp"
 

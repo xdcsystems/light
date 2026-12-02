@@ -20,10 +20,9 @@ bool YoloDecode::operator()( const RknnEngine& npu, const InferJob& job, DetList
         if ( !sync_st.ok() )
         {
             out.clear();
-            ++sync_err_cnt_;
-            if ( sync_err_cnt_ == 1 || ( sync_err_cnt_ & 63U ) == 0U )
+            if ( sync_err_.hit() )
                 log_.warn() << "yolo: sync_output[" << gi << "] failed: " << sync_st
-                            << " (count=" << sync_err_cnt_ << ")\n";
+                            << " (count=" << sync_err_.count() << ")\n";
             return false;
         }
         const uint16_t* data = reinterpret_cast<const uint16_t*>( npu.output_data( gi ) );

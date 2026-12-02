@@ -14,9 +14,9 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`76` suites / `11,535` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`76` suites / `11,560` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
-  - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,329` checks** (`0` failed).
+  - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,330` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
     in `venv/`, `98` self-test hits) **`0` findings**; `scripts/rules_lint.sh`
     **`266` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
@@ -47,9 +47,9 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
     active source via `p25` over `21` intervals), `nominal_fps = 30`, `net_bitrate = 2000` kbps,
     `net_gop = 75`, `omit_video_pes_length = 0`, SPS VUI `tv` / `bt709`.
 - **Memory & footprint:**
-  - `sizeof(Pipeline) = 2,852,440 B` (`static_assert <= 4 MiB` stack guard in `src/main.cpp`),
-    including `sizeof(GlobalTrackTable) = 538,376 B` (2-hit `UnboundPending` packed inside
-    existing `LiveLocal` padding, `sizeof(LiveLocal) = 36 B`).
+  - `sizeof(Pipeline) = 2,852,064 B` (`static_assert <= 4 MiB` stack guard in `src/main.cpp`),
+    including `sizeof(GlobalTrackTable) = 537,864 B` (2-hit `UnboundPending` packed inside
+    existing `LiveLocal` padding, `sizeof(LiveLocal) = 36 B`; `-512 B` from `birth_us` removal).
   - Typical 2-cam `--pool 3` + RTSP + Re-ID steady `VmRSS`: `~355–367 MiB`,
     `minflt = 0 majflt = 0`, `deadline_miss = 0` post-warmup.
 
@@ -965,3 +965,18 @@ remains in `git log -p docs/state.md`.
   `sizeof(GlobalTrackTable) == 538,376 B` unchanged) and fixed `try_pick_crop()` retry
   backoff to `5 -> 10 -> 15` frames (`5` while `pending_new_hits > 0`), bringing the host
   gate to `76` unit suites / `11,535` checks and `12` TSan suites / `6,329` checks.
+
+#### `#75` Dead-Code Sweep, Stateless `core/` & `config/` Dedup, and M1/M2 Hardening (`refactor/dead-code-and-core-dedup`, 2026-12-02)
+
+- **Dead-code & test-only cleanup:** Removed obsolete `PtsClock` VFR flush-rebase helpers/fields,
+  `SessionPtsFilter::on_submit_failed`, `AutoOrient::raw_portrait_`, `GlobalTrack::birth_us`
+  (`sizeof(GlobalTrackTable) 538,376 -> 537,864 B`, `sizeof(Pipeline) 2,852,440 -> 2,852,064 B`),
+  unused getters/includes across `core/`, `config/`, `media/`, `npu/`, `render/`, `net/`, `app/`,
+  and obsolete 1-arg `BasicSessionGate::run`, `pin_current_thread_to_big_cores`, and
+  `InferSlot::run` (migrated regression `#96` and TSan tests to live production APIs).
+- **Stateless `core/` & `config/` dedup:** Consolidated `rga_limits::align16`, `steady_now_us()`,
+  `track_accent_rgb()`, `LbGeom::operator==`/`!=`, 8-byte POD `ErrorThrottle`, seeded
+  `CounterDelta(init)`, `MppDecoder::drop_packet()`, and zero-alloc `EnumEntry<E>`/`parse_enum`.
+- **M1/M2 hardening:** Aligned `reid_cfg::choose_reid_core_mask()` to `pool_size < 3` (disjoint
+  core 0 if `pool == 2` with `--core 4`), and throttled `MppH264Decoder::accept_frame()` bad-frame
+  warnings to 1st and every 64th drop while preserving per-frame `dropped_` accounting.

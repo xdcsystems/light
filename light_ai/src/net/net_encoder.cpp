@@ -307,13 +307,13 @@ void NetEncoder::publish_idle( int64_t ts_us, const bool* absent, int nabs ) noe
     if ( !do_enc )
     {
         // Held, queue busy, or all VPU slots busy: multi-view still plates absent cells.
-        if ( lay.nsrc > 1 && !composer_.compose_idle( absent, nabs, ring_.current(), nullptr ).ok() )
+        if ( lay.nsrc > 1 && !composer_.compose_idle( absent, nabs, nullptr ).ok() )
             queue_.fail( epoch );
         return;
     }
     compose_and_encode(
         enc_slot, epoch, now_us, ts_us, PerfStamps {},
-        [&]( int slot, MppBuffer out ) { return composer_.compose_idle( absent, nabs, slot, out ); }, EncodeLatKind::Idle );
+        [&]( int /*slot*/, MppBuffer out ) { return composer_.compose_idle( absent, nabs, out ); }, EncodeLatKind::Idle );
 }
 
 void NetEncoder::run_encoded( uint32_t epoch, std::chrono::steady_clock::time_point now ) noexcept

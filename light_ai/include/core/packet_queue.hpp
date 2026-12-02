@@ -29,21 +29,14 @@
 #pragma once
 
 #include <array>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
 
 #include "core/non_copyable.hpp"
+#include "core/perf_clock.hpp"
 #include "core/pod_ring.hpp"
-
-inline int64_t packet_queue_now_us() noexcept
-{
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::steady_clock::now().time_since_epoch() )
-        .count();
-}
 
 template <class Pkt, class Ops, int N, class Mutex = std::mutex, class CondVar = std::condition_variable>
 class BasicPacketQueue : private NonMovable<BasicPacketQueue<Pkt, Ops, N, Mutex, CondVar>>
@@ -126,7 +119,7 @@ public:
         return res;
     }
 
-    Pushed push( Pkt& src, int64_t now_us = packet_queue_now_us() )
+    Pushed push( Pkt& src, int64_t now_us = steady_now_us() )
     {
         return push( src, now_us, []( Pkt& /*src*/, int /*flushed*/ ) noexcept {} );
     }
@@ -140,7 +133,7 @@ public:
     // Producer: snapshot of queued packet count and oldest packet age under mx_.
     // While wait_key_ is armed, leading non-key packets will be discarded by pop()/push()
     // and do not count as live backlog (so backpressure never blocks the needed IDR).
-    Backlog backlog( int64_t now_us = packet_queue_now_us() ) const
+    Backlog backlog( int64_t now_us = steady_now_us() ) const
     {
         const std::lock_guard<Mutex> lk( mx_ );
         int skip = 0;

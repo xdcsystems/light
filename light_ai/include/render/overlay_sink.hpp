@@ -22,6 +22,7 @@
 #include "core/frame_view.hpp"      // FrameView, TensorSet
 #include "core/global_track.hpp"    // reid_cfg::kMaxSources
 #include "core/net_perf.hpp"        // OverlayPerfWindow, EncPerfWindow
+#include "core/perf_clock.hpp"      // CounterDelta
 #include "core/track.hpp"           // TrajList
 #include "core/tracker.hpp"
 #include "net/net_encoder.hpp"
@@ -119,7 +120,7 @@ private:
     int model_h_ = 0;
     uint32_t stride_bytes_ = 0;
     OverlayPerfWindow perf_ {};
-    uint64_t prev_fence_tmo_ = 0;
+    CounterDelta fence_tmo_ {};
     bool was_viewer_live_ = false;
     uint32_t last_enc_epoch_ = 0;
     uint32_t last_prev_epoch_ = 0;

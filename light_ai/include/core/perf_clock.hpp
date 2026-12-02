@@ -31,6 +31,12 @@ inline int64_t steady_us( PerfClock::time_point tp ) noexcept
     return std::chrono::duration_cast<std::chrono::microseconds>( tp.time_since_epoch() ).count();
 }
 
+// Current steady-clock time as microseconds since epoch.
+inline int64_t steady_now_us() noexcept
+{
+    return steady_us( PerfClock::now() );
+}
+
 // The window maximum: note() keeps the larger sample (a NaN never replaces
 // it), take() returns it and starts the next window at 0.
 class MaxMs
@@ -54,11 +60,14 @@ private:
 };
 
 // A monotonic uint64 counter read once per window: take( now ) returns the
-// growth since the previous take (the first one: since 0), truncated to
+// growth since the previous take (the first one: since init), truncated to
 // uint32, and remembers now.
 class CounterDelta
 {
 public:
+    CounterDelta() noexcept = default;
+    explicit CounterDelta( uint64_t init ) noexcept : prev_( init ) {}
+
     uint32_t take( uint64_t now ) noexcept
     {
         const auto out = static_cast<uint32_t>( now - prev_ );

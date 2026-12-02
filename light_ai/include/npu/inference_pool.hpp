@@ -212,7 +212,7 @@ public:
             if ( slots_[static_cast<size_t>( i )].state() != InferSlot::State::Free )
                 continue;
             const bool avoided = ( avoid_mask & ( 1u << static_cast<unsigned>( i ) ) ) != 0U;
-            const bool lb_match = same_lb( last_lb_[static_cast<size_t>( i )], eff_lb );
+            const bool lb_match = last_lb_[static_cast<size_t>( i )] == eff_lb;
             const int tier = ( avoided ? 0 : 2 ) + ( lb_match ? 1 : 0 );
             if ( tier > best_tier )
             {
@@ -317,11 +317,6 @@ private:
     private:
         std::vector<Engine>* engines_;
     };
-
-    bool same_lb( const LbGeom& a, const LbGeom& b ) const noexcept
-    {
-        return a.left == b.left && a.w == b.w && a.top == b.top && a.h == b.h;
-    }
 
     bool any_slot_free_or_closed() const noexcept
     {
@@ -457,7 +452,7 @@ private:
         const std::size_t wi = static_cast<std::size_t>( w );
         Engine& eng = engines_[wi];
         Decode& dec = decoders_[wi];
-        uint64_t err_cnt = 0;
+        ErrorThrottle err {};
         int k = -1;
         while ( next_work_slot( k ) )
         {
@@ -468,9 +463,9 @@ private:
             InferOutput out {};
             const Status bind_st = eng.bind_input_slot( k );
             if ( !bind_st.ok() )
-                log_worker_err( w, k, "bind_input_slot", bind_st, err_cnt );
+                log_worker_err( w, k, "bind_input_slot", bind_st, err );
             else
-                run_job( w, k, eng, dec, job, out, err_cnt );
+                run_job( w, k, eng, dec, job, out, err );
             slot.finish_work( out );
             if ( done_fd_ >= 0 )  // after finish_work(): a woken pipeline thread sees the slot Done
             {
@@ -480,12 +475,11 @@ private:
         }
     }
 
-    void log_worker_err( int w, int slot, const char* op, const Status& st, uint64_t& err_cnt ) const noexcept
+    void log_worker_err( int w, int slot, const char* op, const Status& st, ErrorThrottle& err ) const noexcept
     {
-        ++err_cnt;
-        if ( err_cnt == 1 || ( err_cnt & 63U ) == 0U )
+        if ( err.hit() )
             log_.warn() << "npu[" << w << "]: " << op << "(slot " << slot << ") failed: " << st
-                        << " (count=" << err_cnt << ")\n";
+                        << " (count=" << err.count() << ")\n";
     }
 
     // eng.run(), under core2_run_mx_ when its core may also run Re-ID. The lock covers run() alone.
@@ -499,7 +493,7 @@ private:
 
     // One job on worker w's thread: inference, then the postprocess. infer_ms includes the wait for core 2.
     void run_job( int w, int slot, const Engine& eng, Decode& dec, const InferJob& job, InferOutput& out,
-                  uint64_t& err_cnt ) const
+                  ErrorThrottle& err ) const
     {
         out.dets.clear();
         out.npu_ok = false;
@@ -514,7 +508,7 @@ private:
         out.infer_ms = ms( t0, Timings::clk::now() );
         if ( !run_st.ok() )
         {
-            log_worker_err( w, slot, "rknn_run", run_st, err_cnt );
+            log_worker_err( w, slot, "rknn_run", run_st, err );
             return;
         }
         const auto t1 = Timings::clk::now();

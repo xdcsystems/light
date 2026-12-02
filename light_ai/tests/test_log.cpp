@@ -16,6 +16,34 @@ namespace
         log.info() << "nested\n";
         return v;
     }
+
+    // ErrorThrottle: 8-byte POD, fires on 1st call and every (mask + 1)-th call.
+    void check_error_throttle( TestRun& t )
+    {
+        static_assert( sizeof( ErrorThrottle ) == 8, "ErrorThrottle must stay 8 bytes" );
+        ErrorThrottle thr {};
+        static_assert( noexcept( thr.hit() ) && noexcept( thr.count() ), "ErrorThrottle must be noexcept" );
+        CHECK_EQ( t, thr.count(), uint64_t { 0 } );
+        CHECK( t, thr.hit() );
+        CHECK_EQ( t, thr.count(), uint64_t { 1 } );
+        int mid_hits = 0;
+        for ( int i = 2; i < 64; ++i )
+            mid_hits += static_cast<int>( thr.hit() );
+        CHECK_EQ( t, mid_hits, 0 );
+        CHECK( t, thr.hit() );
+        CHECK_EQ( t, thr.count(), uint64_t { 64 } );
+        CHECK( t, !thr.hit() );
+        CHECK_EQ( t, thr.count(), uint64_t { 65 } );
+
+        ErrorThrottle wide {};
+        CHECK( t, wide.hit( 255U ) );
+        int wide_mid = 0;
+        for ( int i = 2; i < 256; ++i )
+            wide_mid += static_cast<int>( wide.hit( 255U ) );
+        CHECK_EQ( t, wide_mid, 0 );
+        CHECK( t, wide.hit( 255U ) );
+        CHECK_EQ( t, wide.count(), uint64_t { 256 } );
+    }
 }  // namespace
 
 void test_log( TestRun& t )
@@ -132,4 +160,5 @@ void test_log( TestRun& t )
         CHECK( t, lines == k_threads * k_lines );
         CHECK( t, intact );
     }
+    check_error_throttle( t );
 }

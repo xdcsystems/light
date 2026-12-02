@@ -31,11 +31,6 @@ extern "C"
 
 namespace
 {
-    int64_t mono_us() noexcept
-    {
-        return steady_us( PerfClock::now() );
-    }
-
     constexpr int64_t ms_to_us( int ms ) noexcept
     {
         return int64_t { ms } * 1000;
@@ -130,7 +125,7 @@ bool RtspInterruptGate::expired() const noexcept
         if ( attaching && raised( prober_quit ) )
             return true;
     }
-    return mono_us() > deadline_us;
+    return steady_now_us() > deadline_us;
 }
 
 Status NetRtspSource::setup_device( const std::string& url )
@@ -228,7 +223,7 @@ Status NetRtspSource::open_demuxer( const std::string& url, bool tcp )
     av_dict_set( &opts, "fflags", "nobuffer", 0 );
     av_dict_set( &opts, "flags", "low_delay", 0 );  // a codec flag: the RTSP demuxer leaves it unused
     av_dict_set_int( &opts, "timeout", ms_to_us( kReadTimeoutMs ), 0 );  // socket I/O, microseconds
-    gate_.deadline_us = mono_us() + ms_to_us( kOpenTimeoutMs );
+    gate_.deadline_us = steady_now_us() + ms_to_us( kOpenTimeoutMs );
     // On a failure avformat_open_input() frees the context and sets fmt_ to nullptr.
     const int rc = avformat_open_input( &fmt_, url.c_str(), nullptr, &opts );
     av_dict_free( &opts );
@@ -299,7 +294,7 @@ bool NetRtspSource::has_picture() const noexcept
 
 Status NetRtspSource::prime()
 {
-    const int64_t start = mono_us();
+    const int64_t start = steady_now_us();
     last_unit_us_ = start;
     Status st;
     bool got = false;
@@ -307,7 +302,7 @@ Status NetRtspSource::prime()
     {
         // Packets that arrive earn the longer wait: the key frame may be a GOP away.
         read_limit_us_ = start + ms_to_us( units_ == 0 ? kFirstUnitMs : kPrimeTimeoutMs );
-        if ( mono_us() >= read_limit_us_ )
+        if ( steady_now_us() >= read_limit_us_ )
             return make_status( Errc::Timeout, units_ == 0 ? "rtsp: no video packet" : "rtsp: no decoded picture" );
         st = pump();
         got = has_picture();
@@ -327,7 +322,7 @@ void NetRtspSource::close_session() noexcept
     {
         // TEARDOWN goes through the interrupt callback too: after a stop request it still gets kCloseTimeoutMs.
         gate_.closing = true;
-        gate_.deadline_us = mono_us() + ms_to_us( kCloseTimeoutMs );
+        gate_.deadline_us = steady_now_us() + ms_to_us( kCloseTimeoutMs );
         avformat_close_input( &fmt_ );
         gate_.closing = false;
     }
@@ -369,7 +364,7 @@ Status NetRtspSource::start() noexcept
         return {};
     gate_.attaching = false;
     read_limit_us_ = std::numeric_limits<int64_t>::max();
-    last_unit_us_ = mono_us();
+    last_unit_us_ = steady_now_us();
     // Before the threads: constant while they run.
     paced_ = jitter_ms_ > 0;
     rx_done_ = false;
@@ -448,11 +443,11 @@ void NetRtspSource::log_session_summary() const noexcept
 
 Status NetRtspSource::pump() noexcept
 {
-    gate_.deadline_us = std::min( mono_us() + ms_to_us( kReadTimeoutMs ), read_limit_us_ );
+    gate_.deadline_us = std::min( steady_now_us() + ms_to_us( kReadTimeoutMs ), read_limit_us_ );
     const int rc = av_read_frame( fmt_, pkt_ );
     if ( rc == AVERROR( EAGAIN ) )
     {
-        if ( mono_us() - last_unit_us_ > ms_to_us( kReadTimeoutMs ) )
+        if ( steady_now_us() - last_unit_us_ > ms_to_us( kReadTimeoutMs ) )
             return make_status( Errc::Lost, "rtsp: no packet within the read timeout" );
         std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
         return {};
@@ -461,7 +456,7 @@ Status NetRtspSource::pump() noexcept
         return sdk_status( Errc::Lost, "av_read_frame failed", rc );
     Status st;
     if ( pkt_->stream_index == video_index_ )
-        st = on_video_packet( mono_us() );
+        st = on_video_packet( steady_now_us() );
     av_packet_unref( pkt_ );
     return st;
 }

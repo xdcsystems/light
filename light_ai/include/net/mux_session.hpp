@@ -33,6 +33,7 @@
 #include "core/net_perf.hpp"
 #include "core/non_copyable.hpp"
 #include "core/param_set_cache.hpp"
+#include "core/perf_clock.hpp"
 #include "core/session_gate.hpp"
 #include "core/status.hpp"
 #include "net/av_packet.hpp"
@@ -110,7 +111,7 @@ private:
     PacketQueue::Popped timed_pop( MuxPerfWindow& mperf );
     void maybe_log_perf( MuxPerfWindow& mperf,
                          std::chrono::steady_clock::time_point& win_t0,
-                         uint64_t& prev_ww,
+                         CounterDelta& prev_ww,
                          const TcpPullServer* tcp,
                          bool force ) noexcept;
     int mux_write( AVFormatContext* fc, AVPacket* pkt );

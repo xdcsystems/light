@@ -7,13 +7,12 @@ extern "C"
 #include <libavcodec/codec_par.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
-#include <libavutil/mem.h>
 #include <libavutil/pixfmt.h>
 }
 
 #include "net/av_common.hpp"
 #include "core/log.hpp"
-#include "net/muxer_teardown.hpp"
+#include "core/perf_clock.hpp"
 #include "net/net_preview.hpp"
 #include "net/net_preview_detail.hpp"
 #include "net/tcp_avio.hpp"
@@ -22,13 +21,6 @@ extern "C"
 
 namespace
 {
-    int64_t now_steady_us()
-    {
-        return std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch() )
-            .count();
-    }
-
     size_t frame_byte_size( int h, int stride ) noexcept
     {
         if ( h <= 0 || stride <= 0 )
@@ -213,7 +205,7 @@ bool NetPreview::viewer_connected() const
         return true;
     const int64_t step_us = 1000000 / pace_fps_;
     const int64_t next_us = next_send_us_.load( std::memory_order_relaxed );
-    return next_us == 0 || now_steady_us() + step_us / 8 >= next_us;
+    return next_us == 0 || steady_now_us() + step_us / 8 >= next_us;
 }
 
 void NetPreview::publish( const uint8_t* rgb ) noexcept
@@ -223,7 +215,7 @@ void NetPreview::publish( const uint8_t* rgb ) noexcept
     if ( pace_fps_ > 0 )
     {
         const int64_t step_us = 1000000 / pace_fps_;
-        const int64_t now_us = now_steady_us();
+        const int64_t now_us = steady_now_us();
         const int64_t next_us = next_send_us_.load( std::memory_order_relaxed );
         if ( next_us > 0 && now_us + step_us / 8 < next_us )
             return;

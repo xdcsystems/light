@@ -160,10 +160,9 @@ float score_detections( const DetList& dets ) noexcept
 
 }  // namespace auto_orient
 
-void AutoOrient::reset( bool auto_enabled, int manual_rot_deg, bool raw_portrait ) noexcept
+void AutoOrient::reset( bool auto_enabled, int manual_rot_deg ) noexcept
 {
     std::fill( std::begin( votes_ ), std::end( votes_ ), 0 );
-    raw_portrait_ = raw_portrait;
     exif_rot_ = -1;
     enabled_ = auto_enabled;
     if ( !auto_enabled )

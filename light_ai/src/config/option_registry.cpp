@@ -130,41 +130,27 @@ namespace
 
     bool apply_label_lang( Config& c, const char* v )
     {
-        if ( !v )
+        if ( v == nullptr )
             return false;
-        const std::string_view sv( v );
-        if ( sv == "en" )
-        {
-            c.stream.label_lang = LabelLang::En;
-            return true;
-        }
-        if ( sv == "ru" )
-        {
-            c.stream.label_lang = LabelLang::Ru;
-            return true;
-        }
-        return false;
+        constexpr std::array<EnumEntry<LabelLang>, 2> langs { {
+            { "en", LabelLang::En },
+            { "ru", LabelLang::Ru },
+        } };
+        return parse_enum( langs, std::string_view( v ), c.stream.label_lang );
     }
 
     bool apply_log_level( Config& c, const char* v )
     {
-        if ( !v )
+        if ( v == nullptr )
             return false;
-        constexpr std::array<OptionRegistry::LevelMap, 5> levels { {
+        constexpr std::array<EnumEntry<Log::Level>, 5> levels { {
             { "debug", Log::Level::Debug },
             { "info", Log::Level::Info },
             { "warn", Log::Level::Warn },
             { "error", Log::Level::Error },
             { "off", Log::Level::Off },
         } };
-        const std::string_view sv( v );
-        const auto* const it = std::find_if( levels.begin(), levels.end(), [sv]( const OptionRegistry::LevelMap& m ) {
-            return sv == m.name;
-        } );
-        if ( it == levels.end() )
-            return false;
-        c.log_level = it->level;
-        return true;
+        return parse_enum( levels, std::string_view( v ), c.log_level );
     }
 
     bool apply_reid_model( Config& c, const char* v )
@@ -192,25 +178,14 @@ namespace
 
     bool apply_rtsp_transport( Config& c, const char* v )
     {
-        if ( !v )
+        if ( v == nullptr )
             return false;
-        const std::string_view sv( v );
-        if ( sv == "auto" )
-        {
-            c.rtsp_transport = RtspTransport::Auto;
-            return true;
-        }
-        if ( sv == "tcp" )
-        {
-            c.rtsp_transport = RtspTransport::Tcp;
-            return true;
-        }
-        if ( sv == "udp" )
-        {
-            c.rtsp_transport = RtspTransport::Udp;
-            return true;
-        }
-        return false;
+        constexpr std::array<EnumEntry<RtspTransport>, 3> transports { {
+            { "auto", RtspTransport::Auto },
+            { "tcp", RtspTransport::Tcp },
+            { "udp", RtspTransport::Udp },
+        } };
+        return parse_enum( transports, std::string_view( v ), c.rtsp_transport );
     }
 
     bool parse_src_rot( const char* v, int& deg )

@@ -45,6 +45,9 @@ namespace
         CHECK_EQ( t, steady_us( PerfClock::time_point {} ), int64_t { 0 } );
         const PerfClock::time_point tp( std::chrono::nanoseconds( 12345999 ) );
         CHECK_EQ( t, steady_us( tp ), int64_t { 12345 } );  // truncated, not rounded
+        const int64_t t0 = steady_now_us();
+        const int64_t t1 = steady_now_us();
+        CHECK( t, t1 >= t0 );
     }
 
     void counter_delta( TestRun& t )
@@ -55,6 +58,12 @@ namespace
         CHECK_EQ( t, d.take( 12 ), 7U );
         // A delta above uint32 is truncated, as the static_cast at the old sites did.
         CHECK_EQ( t, d.take( 12 + ( uint64_t { 1 } << 32 ) + 3 ), 3U );
+
+        // Non-zero session seed reports only per-session growth.
+        CounterDelta seeded( 100 );
+        CHECK_EQ( t, seeded.take( 100 ), 0U );
+        CHECK_EQ( t, seeded.take( 107 ), 7U );
+        CHECK_EQ( t, seeded.take( 107 ), 0U );
     }
 
     void lap( TestRun& t )

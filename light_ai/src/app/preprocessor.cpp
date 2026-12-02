@@ -37,17 +37,15 @@ void Preprocessor::init( const CalConfig& cal, int model_w, int model_h, uint32_
 
 void Preprocessor::reset_orient( int src, const SourceChannel& ch ) noexcept
 {
-    const SourceGeom& ss = ch.geom();
     OrientState& os = orient_[static_cast<size_t>( src )];
-    os.orient.reset( ch.rot_auto(), ch.rot_deg(), ss.raw_h > ss.raw_w );
+    os.orient.reset( ch.rot_auto(), ch.rot_deg() );
     os.cur_rot = os.orient.active_rot();
 }
 
 void Preprocessor::prepare_tensor_band( int slot, const TensorRef& tn, const LbGeom& eff_lb ) noexcept
 {
     LbGeom& band = tensor_band_[static_cast<size_t>( slot )];
-    if ( tn.data != nullptr && band.w > 0 &&
-         ( band.left != eff_lb.left || band.top != eff_lb.top || band.w != eff_lb.w || band.h != eff_lb.h ) )
+    if ( tn.data != nullptr && band.w > 0 && band != eff_lb )
     {
         dma::fill_and_flush( tn.fd, tn.data, 128, tn.size );
         band = {};
@@ -83,7 +81,7 @@ void Preprocessor::after_resize_ok( int src, int frame_idx, const TensorRef& tn,
     cal_dumper_.maybe( frame_idx, tn.fd, static_cast<const uint8_t*>( tn.data ), tn.size );
     const LbGeom& lg = rs.rga;
     const LbGeom& eb = rs.band;
-    if ( !lb_warned_ && ( lg.left != eb.left || lg.top != eb.top || lg.w != eb.w || lg.h != eb.h ) )
+    if ( !lb_warned_ && lg != eb )
     {
         lb_warned_ = true;
         log_.warn() << "pipeline: RGA letterbox drift (src " << src << "): x=" << lg.left << " top=" << lg.top

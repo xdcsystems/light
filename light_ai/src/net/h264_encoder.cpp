@@ -15,6 +15,7 @@ extern "C"
 #include "net/av_dict_guard.hpp"
 #include "core/log.hpp"
 #include "core/param_set_cache.hpp"  // annexb::is_idr
+#include "core/perf_clock.hpp"
 #include "net/h264_encoder.hpp"
 #include "net/stream_color.hpp"
 
@@ -186,9 +187,8 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
     // and a UDP (re)open alike, so a UDP receiver that stayed listening
     // across a reopen resumes at once instead of at the next GOP boundary.
     prepare_frame_idr( s );
-    const bool forcing_idr = force_idr_;
     int64_t fpts = 0;
-    fr->pts = pts_.next_frame_pts( ts_us, session_frames_sent_, fpts, forcing_idr );
+    fr->pts = pts_.next_frame_pts( ts_us, session_frames_sent_, fpts );
 
     // Force an IDR frame through standard FFmpeg AVFrame::pict_type
     // (handled directly by h264_rkmpp via MPP_ENC_SET_IDR_FRAME), with the
@@ -241,7 +241,6 @@ Status H264Encoder::encode( AVFrame* fr, int64_t ts_us, const NetSessionGate::Se
         // session_frames_sent_ stays put (the frame was never encoded).
         log_.warn() << "enc: send_frame: input queue full, frame dropped, IDR next frame\n";
         force_idr_ = true;
-        pts_.on_submit_failed( forcing_idr );
         pts_.advance();
         return {};
     }
@@ -333,7 +332,7 @@ void H264Encoder::enqueue( int stream_index, int64_t fpts, PacketQueue& queue )
     // Overflow = serve() stalled (slow viewer / Wi-Fi burst): the queue
     // flushed itself and re-armed its key gate (core/packet_queue.hpp);
     // an IDR on the next frame makes the gap one frame, not a full GOP.
-    const PacketQueue::Pushed pu = queue.push( pkt_.slot(), packet_queue_now_us(), [&]( AVPacket*& p, int flushed ) {
+    const PacketQueue::Pushed pu = queue.push( pkt_.slot(), steady_now_us(), [&]( AVPacket*& p, int flushed ) {
         if ( is_key )
         {
             const int64_t rebased_ts = pts_.rebase_flushed_key( has_pts, raw_pkt_pts, fpts, flushed );

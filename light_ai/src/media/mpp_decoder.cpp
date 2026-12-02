@@ -192,11 +192,7 @@ void MppDecoder::teardown() noexcept
     // mpp_packet_deinit / mpp_frame_deinit / mpp_buffer_put would decrement
     // refcounts in an already freed pool ("non-positive ref_count" +
     // "invalid mem pool ptr" at exit). The buffer groups go after destroy.
-    if ( pkt_ )
-    {
-        mpp_packet_deinit( &pkt_ );
-        pkt_ = nullptr;
-    }
+    drop_packet();
     if ( pkt_buf_ )
     {
         mpp_buffer_put( pkt_buf_ );

@@ -35,7 +35,7 @@ public:
         float second_score = 0.0f;
     };
 
-    void reset( bool auto_enabled, int manual_rot_deg, bool raw_portrait ) noexcept;
+    void reset( bool auto_enabled, int manual_rot_deg ) noexcept;
     void set_exif_hint( int rot_deg ) noexcept;
 
     Action next_action( int frame_idx ) const noexcept;
@@ -72,7 +72,6 @@ private:
     Phase phase_ = Phase::Locked;
     bool enabled_ = false;
     bool locked_ = true;
-    bool raw_portrait_ = false;
     int exif_rot_ = -1;
     int active_rot_ = 0;
     int burst_left_ = 0;

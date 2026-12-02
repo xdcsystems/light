@@ -18,6 +18,16 @@ struct LbGeom
     int h = 0;   // landscape: the visible band is a horizontal strip [top, top + h)
 };
 
+constexpr bool operator==( const LbGeom& a, const LbGeom& b ) noexcept
+{
+    return a.left == b.left && a.w == b.w && a.top == b.top && a.h == b.h;
+}
+
+constexpr bool operator!=( const LbGeom& a, const LbGeom& b ) noexcept
+{
+    return !( a == b );
+}
+
 // Single-owner letterbox geometry: one formula for the RGA crop,
 // the encoder crop and the postprocess scale. Integer truncation.
 LbGeom band_geom( int w_src, int h_src, int w_dst, int h_dst ) noexcept;

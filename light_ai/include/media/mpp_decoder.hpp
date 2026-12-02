@@ -92,7 +92,7 @@ private:
     // the decoder provably holds no reference --
     // each call site in decode() carries the reasoning in its comment.
     // The null-check here lets every path use the same call.
-    void drop_packet()
+    void drop_packet() noexcept
     {
         if ( pkt_ )
         {
