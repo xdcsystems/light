@@ -1,6 +1,4 @@
-#include <chrono>
 #include <cstddef>
-#include <thread>
 
 extern "C"
 {
@@ -13,6 +11,7 @@ extern "C"
 #include "net/av_common.hpp"
 #include "core/log.hpp"
 #include "core/perf_clock.hpp"
+#include "core/stop_flag.hpp"
 #include "net/net_preview.hpp"
 #include "net/net_preview_detail.hpp"
 #include "net/tcp_avio.hpp"
@@ -26,14 +25,6 @@ namespace
         if ( h <= 0 || stride <= 0 )
             return 0;
         return static_cast<size_t>( stride ) * static_cast<size_t>( h );
-    }
-
-    // 200 ms between failed sessions, so a persistent accept / open error cannot spin a core; ends early on quit.
-    void retry_backoff( const std::atomic<bool>& quit ) noexcept
-    {
-        constexpr int steps = 10;
-        for ( int i = 0; i < steps && !quit.load( std::memory_order_relaxed ); ++i )
-            std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
     }
 }  // namespace
 
@@ -80,7 +71,7 @@ void NetPreview::serve() noexcept
         {
             if ( !quit_.load() )
                 log_.warn() << "net: accept failed: " << ast << '\n';
-            retry_backoff( quit_ );
+            static_cast<void>( sleep_interruptible( quit_, 200, 20 ) );
             continue;
         }
 
@@ -89,7 +80,7 @@ void NetPreview::serve() noexcept
         if ( const Status ost = open_session( tcp, s.avio, s.fc, st ); !ost.ok() )
         {
             log_.error() << "net: " << ost << '\n';
-            retry_backoff( quit_ );
+            static_cast<void>( sleep_interruptible( quit_, 200, 20 ) );
             continue;
         }
         const uint64_t frame_step = compute_frame_step( st );

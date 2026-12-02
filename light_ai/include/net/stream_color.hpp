@@ -9,6 +9,9 @@
 
 extern "C"
 {
+#include <libavcodec/avcodec.h>
+#include <libavcodec/codec_par.h>
+#include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
 }
 
@@ -18,4 +21,28 @@ namespace stream_color
     constexpr AVColorSpace kMatrix = AVCOL_SPC_BT709;
     constexpr AVColorPrimaries kPrimaries = AVCOL_PRI_BT709;
     constexpr AVColorTransferCharacteristic kTransfer = AVCOL_TRC_BT709;
+
+    inline void apply_stream_color( AVFrame& fr ) noexcept
+    {
+        fr.color_range = kRange;
+        fr.colorspace = kMatrix;
+        fr.color_primaries = kPrimaries;
+        fr.color_trc = kTransfer;
+    }
+
+    inline void apply_stream_color( AVCodecContext& ctx ) noexcept
+    {
+        ctx.color_range = kRange;
+        ctx.colorspace = kMatrix;
+        ctx.color_primaries = kPrimaries;
+        ctx.color_trc = kTransfer;
+    }
+
+    inline void apply_stream_color( AVCodecParameters& par ) noexcept
+    {
+        par.color_range = kRange;
+        par.color_space = kMatrix;
+        par.color_primaries = kPrimaries;
+        par.color_trc = kTransfer;
+    }
 }  // namespace stream_color

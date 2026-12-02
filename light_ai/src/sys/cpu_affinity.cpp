@@ -10,6 +10,7 @@
 
 #include "core/log.hpp"
 #include "core/status.hpp"
+#include "platform/cpu_pin.hpp"
 #include "sys/cpu_affinity.hpp"
 
 namespace
@@ -117,11 +118,7 @@ void pin_current_thread_rt( const char* who, int cpu, int rt_prio, const Log& lo
 
 void pin_current_thread_to_little_cores( const char* who, const Log& log ) noexcept
 {
-    cpu_set_t cpuset;
-    CPU_ZERO( &cpuset );
-    for ( int c = kLittleCpuFirst; c <= kLittleCpuLast; ++c )
-        CPU_SET( c, &cpuset );
-    const bool pinned = sched_setaffinity( 0, sizeof( cpuset ), &cpuset ) == 0;
+    const bool pinned = light_ai::platform::pin_current_thread_cores( kLittleCpuFirst, kLittleCpuLast );
     const int pin_err = pinned ? 0 : errno;
     sched_param sp {};
     sp.sched_priority = 0;

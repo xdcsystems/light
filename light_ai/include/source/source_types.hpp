@@ -7,10 +7,23 @@
 #include <cerrno>
 #include <cstdint>
 #include <string>
+#include <sys/ioctl.h>
 #include <vector>
 
 #include "core/geometry.hpp"
 #include "core/status.hpp"
+
+// Non-throwing ioctl wrapper: EINTR retry only, errno is the caller's error report.
+template <class T>
+inline int xioctl_retry( int fd, unsigned long req, T* arg ) noexcept
+{
+    int r = 0;
+    do
+    {
+        r = ::ioctl( fd, req, arg );
+    } while ( r < 0 && errno == EINTR );
+    return r;
+}
 
 // Outcome of one dequeue attempt (SourceChannel::poll, from the Status of the
 // device's dequeue; the failure itself is in EncodedFrame::st).

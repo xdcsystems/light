@@ -94,7 +94,7 @@ bool BufferedSocket::wake_signalled() const noexcept
     return ::poll( &p, 1, 0 ) > 0 && ( p.revents & kWakeEvents ) != 0;
 }
 
-Status BufferedSocket::wait_connect( std::chrono::steady_clock::time_point deadline ) const noexcept
+Status BufferedSocket::poll_out_until( std::chrono::steady_clock::time_point deadline, bool is_connect, pollfd& p ) const noexcept
 {
     using clk = std::chrono::steady_clock;
     // The flags only: poll_with_wake() below watches wake_fd_ itself.
@@ -102,50 +102,42 @@ Status BufferedSocket::wait_connect( std::chrono::steady_clock::time_point deadl
     {
         const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>( deadline - clk::now() ).count();
         if ( rem <= 0 )
-            return make_status( Errc::Timeout, "connect: timeout" );
+            return make_status( Errc::Timeout, is_connect ? "connect: timeout" : "send: timeout" );
         const int slice = static_cast<int>( std::min<long long>( rem, kConnectSliceMs ) );
-        pollfd p {};
         const Polled pr = poll_with_wake( fd_, POLLOUT, wake_fd_, slice, p );
         if ( pr == Polled::Timeout || pr == Polled::Intr )
             continue;
         if ( pr == Polled::Wake )
             break;
         if ( pr == Polled::Error )
-            return errno_status( Errc::Failed, "connect: poll", errno );
-        int so_err = 0;
-        socklen_t slen = sizeof( so_err );
-        if ( ::getsockopt( fd_, SOL_SOCKET, SO_ERROR, &so_err, &slen ) != 0 )
-            return errno_status( Errc::Failed, "connect: getsockopt", errno );
-        return so_err == 0 ? Status {} : connect_error( so_err );
+            return errno_status( is_connect ? Errc::Failed : Errc::Lost, is_connect ? "connect: poll" : "send: poll", errno );
+        return {};
     }
-    return make_status( Errc::Timeout, "connect: cancelled" );
+    return make_status( Errc::Timeout, is_connect ? "connect: cancelled" : "send: cancelled" );
+}
+
+Status BufferedSocket::wait_connect( std::chrono::steady_clock::time_point deadline ) const noexcept
+{
+    pollfd p {};
+    if ( const Status st = poll_out_until( deadline, true, p ); !st.ok() )
+        return st;
+    int so_err = 0;
+    socklen_t slen = sizeof( so_err );
+    if ( ::getsockopt( fd_, SOL_SOCKET, SO_ERROR, &so_err, &slen ) != 0 )
+        return errno_status( Errc::Failed, "connect: getsockopt", errno );
+    return so_err == 0 ? Status {} : connect_error( so_err );
 }
 
 Status BufferedSocket::wait_writable( std::chrono::steady_clock::time_point deadline ) const noexcept
 {
-    using clk = std::chrono::steady_clock;
-    // The flags only: poll_with_wake() below watches wake_fd_ itself.
-    while ( !cancelled() )
-    {
-        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>( deadline - clk::now() ).count();
-        if ( rem <= 0 )
-            return make_status( Errc::Timeout, "send: timeout" );
-        const int slice = static_cast<int>( std::min<long long>( rem, kConnectSliceMs ) );
-        pollfd p {};
-        const Polled pr = poll_with_wake( fd_, POLLOUT, wake_fd_, slice, p );
-        if ( pr == Polled::Timeout || pr == Polled::Intr )
-            continue;
-        if ( pr == Polled::Wake )
-            break;
-        if ( pr == Polled::Error )
-            return errno_status( Errc::Lost, "send: poll", errno );
-        if ( ( p.revents & POLLNVAL ) != 0 )
-            return make_status( Errc::Lost, "send: bad fd" );
-        if ( ( p.revents & ( POLLERR | POLLHUP ) ) != 0 && ( p.revents & POLLOUT ) == 0 )
-            return make_status( Errc::Lost, "send: peer closed" );
-        return {};
-    }
-    return make_status( Errc::Timeout, "send: cancelled" );
+    pollfd p {};
+    if ( const Status st = poll_out_until( deadline, false, p ); !st.ok() )
+        return st;
+    if ( ( p.revents & POLLNVAL ) != 0 )
+        return make_status( Errc::Lost, "send: bad fd" );
+    if ( ( p.revents & ( POLLERR | POLLHUP ) ) != 0 && ( p.revents & POLLOUT ) == 0 )
+        return make_status( Errc::Lost, "send: peer closed" );
+    return {};
 }
 
 int BufferedSocket::await_lookup( std::chrono::steady_clock::time_point deadline, bool bounded ) noexcept

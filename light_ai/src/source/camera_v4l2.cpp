@@ -11,7 +11,7 @@
 #include "source/camera_v4l2.hpp"
 #include "core/log.hpp"
 #include "core/perf_clock.hpp"
-#include "source/source_types.hpp"  // dequeue_status
+#include "source/source_types.hpp"  // dequeue_status, xioctl_retry
 
 namespace
 {
@@ -337,13 +337,7 @@ CameraV4L2::~CameraV4L2()
 
 int CameraV4L2::xioctl_r( unsigned long req, void* arg ) const noexcept
 {
-    int r = 0;
-    do
-    {
-        r = ioctl( fd_, req, arg );
-    }
-    while ( r < 0 && errno == EINTR );
-    return r;
+    return xioctl_retry( fd_, req, arg );
 }
 
 Status CameraV4L2::dequeue( int& index, uint32_t& size, int timeout_ms ) noexcept  // NOLINT(readability-make-member-function-const)

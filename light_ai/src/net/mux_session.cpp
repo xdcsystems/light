@@ -14,9 +14,11 @@ extern "C"
 }
 
 #include "net/av_common.hpp"  // av_err_str
+#include "net/av_dict_guard.hpp"
 #include "core/fixed_fmt.hpp"
 #include "core/log.hpp"
 #include "core/perf_clock.hpp"
+#include "core/stop_flag.hpp"
 #include "net/muxer_teardown.hpp"
 #include "net/mux_session.hpp"
 #include "net/stream_color.hpp"
@@ -88,9 +90,9 @@ void MuxSession::serve() noexcept
                                     : "enc: udp path reset, reopening in 500 ms" ) << "\n";
 
             if ( !tcp_pull )
-                std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
+                static_cast<void>( sleep_interruptible( quit_, 500 ) );
             if ( tcp_pull && session_ms < 1000 )
-                std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) );
+                static_cast<void>( sleep_interruptible( quit_, 200 ) );
         }
     }
 }
@@ -279,10 +281,7 @@ Status MuxSession::setup_stream( AVFormatContext* fc, AVStream** st_out, int64_t
     st->codecpar->format = AV_PIX_FMT_NV12;
     st->codecpar->width = lay.w;
     st->codecpar->height = lay.h;
-    st->codecpar->color_range = stream_color::kRange;
-    st->codecpar->color_space = stream_color::kMatrix;
-    st->codecpar->color_primaries = stream_color::kPrimaries;
-    st->codecpar->color_trc = stream_color::kTransfer;
+    stream_color::apply_stream_color( *st->codecpar );
     st->codecpar->bit_rate = cfg_.bit_rate();  // the codec context belongs to the pipeline thread
     st->time_base = cfg_.vfr() ? AVRational { 1, 90000 } : AVRational { 1, cfg_.fps };
     st->avg_frame_rate = cfg_.vfr() ? AVRational { 0, 1 } : AVRational { cfg_.fps, 1 };
@@ -291,12 +290,11 @@ Status MuxSession::setup_stream( AVFormatContext* fc, AVStream** st_out, int64_t
     // and populate 16-bit PES_packet_length (<= 65535 B; larger frames fall back
     // to 0 in mpegtsenc) so the libavformat mpegts demuxer completes a PES
     // without waiting for the next PUSI.
-    AVDictionary* mux_opts = nullptr;
-    av_dict_set( &mux_opts, "mpegts_flags", "+pat_pmt_at_frames+resend_headers", 0 );
-    av_dict_set( &mux_opts, "sdt_period", "0.25", 0 );
-    av_dict_set( &mux_opts, "omit_video_pes_length", "0", 0 );
-    const int ret2 = avformat_write_header( fc, &mux_opts );
-    av_dict_free( &mux_opts );
+    AvDictGuard mux_opts;
+    mux_opts.set( "mpegts_flags", "+pat_pmt_at_frames+resend_headers" );
+    mux_opts.set( "sdt_period", "0.25" );
+    mux_opts.set( "omit_video_pes_length", "0" );
+    const int ret2 = avformat_write_header( fc, &mux_opts.d );
     if ( ret2 < 0 )
     {
         log_.error() << "enc: write_header failed: " << av_err_str( ret2 ) << '\n';
