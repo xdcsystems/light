@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <exception>
 #include <string>
-#include <unistd.h>
 
 #include "app/analytics_stage.hpp"
 #include "core/fixed_fmt.hpp"
@@ -38,9 +37,7 @@ namespace
 
 void AnalyticsStage::ReidAuxBuf::reset() noexcept
 {
-    if ( fd >= 0 )
-        ::close( fd );
-    fd = -1;
+    fd.reset();
     dma32 = false;
 }
 
@@ -123,19 +120,24 @@ void AnalyticsStage::start_reid( const InferConfig& cfg, int pool_size, light_ai
 
 bool AnalyticsStage::alloc_reid_aux( size_t bytes ) noexcept
 {
-    reid_aux_.fd = dma::alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", bytes );
-    reid_aux_.dma32 = reid_aux_.fd >= 0;
-    if ( reid_aux_.dma32 )
+    const int fd32 = dma::alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", bytes );
+    if ( fd32 >= 0 )
+    {
+        reid_aux_.fd.reset( fd32 );
+        reid_aux_.dma32 = true;
         return true;
+    }
     const int err32 = errno;
-    reid_aux_.fd = dma::alloc_dma_heap_fd( "/dev/dma_heap/system", bytes );
-    if ( reid_aux_.fd < 0 )
+    const int fd_sys = dma::alloc_dma_heap_fd( "/dev/dma_heap/system", bytes );
+    if ( fd_sys < 0 )
     {
         const int err = errno;
         log_.error() << "reid: no aux dma-buf of " << bytes << " bytes (system-dma32: " << ErrnoText { err32 }
                      << "; system: " << ErrnoText { err } << ") - Re-ID off, worker released\n";
         return false;
     }
+    reid_aux_.fd.reset( fd_sys );
+    reid_aux_.dma32 = false;
     log_.warn() << "reid: system-dma32 aux failed (" << ErrnoText { err32 }
                 << "), using the system heap: two-pass crops with a side under " << rga_limits::kMinPx
                 << " px (RGA2) will be skipped, RGA3 crops stay on\n";
@@ -246,7 +248,7 @@ void AnalyticsStage::run_reid_stage( const FrameView& view, int frame, bool rga_
         const RgaResizer::CropImage dst_img { dst.fd, rw, rh, rga_limits::rgb888_stride_px( dst.stride_bytes, rw ),
                                               dst.dma32 };
         // reid_aux_ exists whenever a crop can need two passes (start_reid()); a one-pass crop ignores it.
-        const RgaResizer::AuxImage aux = reid_crop_aux( reid_aux_.fd, reid_aux_.dma32, reqs[i].srect, rw, rh );
+        const RgaResizer::AuxImage aux = reid_crop_aux( reid_aux_.fd.get(), reid_aux_.dma32, reqs[i].srect, rw, rh );
         if ( const Status cst = rga.crop_resize( src_img, reqs[i].srect, dst_img, aux ); !cst.ok() )
         {
             reid_worker_->release_slot( rslot );

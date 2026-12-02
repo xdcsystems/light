@@ -30,9 +30,6 @@
 
 #pragma once
 
-#include <sys/eventfd.h>
-#include <unistd.h>
-
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -55,6 +52,7 @@
 #include "core/timings.hpp"  // Timings::clk, ms()
 #include "npu/dup_context_tag.hpp"
 #include "npu/infer_slot.hpp"
+#include "platform/event_fd.hpp"
 #include "platform/joining_thread.hpp"
 #include "platform/pi_mutex.hpp"
 #include "sys/cpu_affinity.hpp"
@@ -131,8 +129,7 @@ public:
         for ( int w = 1; w < n_workers_; ++w )
             throw_on( engines_[static_cast<size_t>( w )].setup_io_shared( shared, false ), "rknn setup_io_shared" );
         set_core_masks( cfg.core );
-        done_fd_ = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );  // best effort: -1 leaves the pipeline on its poll timeout
-        if ( done_fd_ < 0 )
+        if ( !done_fd_.open() )  // best effort: closed leaves the pipeline on its poll timeout
         {
             const int err = errno;
             log_.warn() << "pool: eventfd() failed (" << ErrnoText { err } << "); falling back to poll timeout\n";
@@ -173,16 +170,10 @@ public:
     // --- pipeline thread -------------------------------------------------
 
     // Readable once a worker has finished a slot since the last clear_done_fd(); -1 if eventfd() failed.
-    int done_fd() const noexcept { return done_fd_; }
+    int done_fd() const noexcept { return done_fd_.fd(); }
 
     // Resets the completion counter (EAGAIN when it is already zero). Call before looking for ready results.
-    void clear_done_fd() const noexcept
-    {
-        if ( done_fd_ < 0 )
-            return;
-        uint64_t val = 0;
-        static_cast<void>( ::read( done_fd_, &val, sizeof( val ) ) );
-    }
+    void clear_done_fd() const noexcept { done_fd_.drain(); }
 
     int pending() const { return fifo_.size(); }  // submitted, not collected yet
     bool empty() const { return fifo_.empty(); }
@@ -426,11 +417,7 @@ private:
             slot.close();
         for ( int w = 0; w < n_workers_; ++w )
             workers_[static_cast<size_t>( w )].join();
-        if ( done_fd_ >= 0 )  // after the joins: no worker can write to it any more
-        {
-            ::close( done_fd_ );
-            done_fd_ = -1;
-        }
+        done_fd_.close();  // after the joins: no worker can write to it any more
     }
 
     bool next_work_slot( int& out_slot ) noexcept
@@ -467,11 +454,7 @@ private:
             else
                 run_job( w, k, eng, dec, job, out, err );
             slot.finish_work( out );
-            if ( done_fd_ >= 0 )  // after finish_work(): a woken pipeline thread sees the slot Done
-            {
-                constexpr uint64_t one = 1;
-                static_cast<void>( ::write( done_fd_, &one, sizeof( one ) ) );
-            }
+            done_fd_.signal();  // after finish_work(): a woken pipeline thread sees the slot Done
         }
     }
 
@@ -538,6 +521,6 @@ private:
     mutable int next_slot_ = 0;
     std::array<LbGeom, kMaxSlots> last_lb_ {};
     mutable light_ai::platform::PiMutex core2_run_mx_;  // before workers_: outlives them
-    int done_fd_ = -1;  // before workers_: open while they run, closed by stop_workers() after the joins
+    light_ai::platform::EventFd done_fd_;  // before workers_: open while they run, closed by stop_workers() after the joins
     std::array<JoiningThread, kMaxWorkers> workers_ {};  // last: joined before everything above dies
 };

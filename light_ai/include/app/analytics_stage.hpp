@@ -24,6 +24,7 @@
 #include "npu/infer_slot.hpp"
 #include "npu/reid_worker.hpp"
 #include "platform/pi_mutex.hpp"
+#include "platform/unique_fd.hpp"
 #include "render/box_smoother.hpp"
 
 class AnalyticsStage : private NonMovable<AnalyticsStage>
@@ -52,7 +53,7 @@ private:
         void reset() noexcept;
 
     public:
-        int fd = -1;
+        light_ai::platform::UniqueFd fd;
         bool dma32 = false;  // from system-dma32: usable by RGA2
     };
 

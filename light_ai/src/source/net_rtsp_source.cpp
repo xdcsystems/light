@@ -6,10 +6,8 @@
 #include <mutex>
 #include <new>
 #include <poll.h>
-#include <sys/eventfd.h>
 #include <system_error>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 
 extern "C"
@@ -137,8 +135,7 @@ Status NetRtspSource::setup_device( const std::string& url )
     };
     if ( url.compare( 0, 7, "rtsp://" ) != 0 || url.size() <= 7 )
         return warn( make_status( Errc::Invalid, "not an rtsp:// url" ) );
-    event_fd_ = ::eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
-    if ( event_fd_ < 0 )
+    if ( !event_fd_.open() )
         return warn( errno_status( Errc::Failed, "eventfd failed", errno ) );
     gate_.worker_stop.store( false, std::memory_order_release );
     gate_.attaching = true;
@@ -351,13 +348,12 @@ void NetRtspSource::close_session() noexcept
     height_ = 0;
     hor_stride_ = 0;
     ver_stride_ = 0;
-    if ( event_fd_ >= 0 )
-        drain_event();
+    event_fd_.drain();
 }
 
 Status NetRtspSource::start() noexcept
 {
-    if ( fmt_ == nullptr || event_fd_ < 0 )
+    if ( fmt_ == nullptr || !event_fd_.valid() )
         return make_status( Errc::Failed, "rtsp start: not set up" );
     if ( worker_.joinable() )
         return {};
@@ -412,11 +408,7 @@ void NetRtspSource::teardown() noexcept
     close_session();
     aux_pool_.reset();
     aux_bytes_ = 0;
-    if ( event_fd_ >= 0 )
-    {
-        ::close( event_fd_ );
-        event_fd_ = -1;
-    }
+    event_fd_.close();
 }
 
 void NetRtspSource::log_session_summary() const noexcept
@@ -653,7 +645,7 @@ void NetRtspSource::publish( DecodedFrame& frame ) noexcept
         old = std::move( latest_ );
         latest_cap_us_ = frame.pts_us;
         latest_ = std::move( frame );
-        signal_event();
+        event_fd_.signal();
     }
 }
 
@@ -721,21 +713,7 @@ void NetRtspSource::mark_lost() noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     lost_ = true;
-    signal_event();
-}
-
-void NetRtspSource::signal_event() const noexcept
-{
-    const uint64_t one = 1;
-    // EAGAIN would mean the counter is full: the fd is readable then anyway.
-    [[maybe_unused]] const ssize_t n = ::write( event_fd_, &one, sizeof( one ) );
-}
-
-void NetRtspSource::drain_event() const noexcept
-{
-    uint64_t count = 0;
-    // EAGAIN: already drained.
-    [[maybe_unused]] const ssize_t n = ::read( event_fd_, &count, sizeof( count ) );
+    event_fd_.signal();
 }
 
 Status NetRtspSource::take_latest( int& index, uint32_t& size ) noexcept
@@ -746,13 +724,13 @@ Status NetRtspSource::take_latest( int& index, uint32_t& size ) noexcept
         return dequeue_status( EIO );  // the fd stays readable up to the teardown
     if ( latest_.fd < 0 )
     {
-        drain_event();
+        event_fd_.drain();
         return dequeue_status( EAGAIN );
     }
     in_flight_.release();
     in_flight_ = std::move( latest_ );
     last_cap_us_ = latest_cap_us_;
-    drain_event();
+    event_fd_.drain();
     index = 0;
     size = 1;
     return {};
@@ -762,13 +740,13 @@ Status NetRtspSource::dequeue( int& index, uint32_t& size, int timeout_ms ) noex
 {
     index = -1;
     size = 0;
-    if ( event_fd_ < 0 )
+    if ( !event_fd_.valid() )
         return dequeue_status( ENODEV );
     if ( const Status st = take_latest( index, size ); st.code() != Errc::Timeout )
         return st;
     if ( timeout_ms == 0 )
         return dequeue_status( EAGAIN );
-    pollfd fds[2] = { { event_fd_, POLLIN, 0 }, { wake_fd_, POLLIN, 0 } };  // a negative fd is ignored
+    pollfd fds[2] = { { event_fd_.fd(), POLLIN, 0 }, { wake_fd_, POLLIN, 0 } };  // a negative fd is ignored
     const int rc = ::poll( fds, 2, timeout_ms < 0 ? static_cast<int>( kPollMs ) : timeout_ms );
     if ( rc < 0 )
         return dequeue_status( errno == EINTR ? EINTR : EIO );

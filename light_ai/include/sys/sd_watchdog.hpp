@@ -16,6 +16,7 @@
 
 #include "core/non_copyable.hpp"
 #include "core/perf_clock.hpp"
+#include "platform/unique_fd.hpp"
 
 namespace sd_watchdog_detail
 {
@@ -76,8 +77,8 @@ public:
         if ( len >= sizeof( addr_.sun_path ) )
             return;
 
-        fd_ = ::socket( AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 );
-        if ( fd_ < 0 )
+        fd_.reset( ::socket( AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 ) );
+        if ( !fd_.valid() )
             return;
 
         addr_.sun_family = AF_UNIX;
@@ -87,11 +88,7 @@ public:
         addr_len_ = static_cast<socklen_t>( offsetof( sockaddr_un, sun_path ) + len );
     }
 
-    ~SdWatchdog()
-    {
-        if ( fd_ >= 0 )
-            ::close( fd_ );
-    }
+    ~SdWatchdog() = default;
 
     // The notify socket is open: READY=1 / STOPPING=1 are sent.
     bool active() const noexcept { return notify_active(); }
@@ -121,17 +118,17 @@ public:
     }
 
 private:
-    bool notify_active() const noexcept { return fd_ >= 0; }
+    bool notify_active() const noexcept { return fd_.valid(); }
 
     void send_msg( const char* msg, std::size_t len ) noexcept
     {
         if ( !notify_active() )
             return;
-        ::sendto( fd_, msg, len, MSG_NOSIGNAL | MSG_DONTWAIT,
+        ::sendto( fd_.get(), msg, len, MSG_NOSIGNAL | MSG_DONTWAIT,
                   reinterpret_cast<const sockaddr*>( &addr_ ), addr_len_ );
     }
 
-    int fd_ = -1;
+    light_ai::platform::UniqueFd fd_;
     double ping_interval_ms_ = static_cast<double>( kPingIntervalMs );
     bool watchdog_enabled_ = false;
     sockaddr_un addr_ {};
