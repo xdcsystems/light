@@ -40,6 +40,7 @@
 #include "net/av_packet_queue.hpp"
 #include "net/tcp_avio.hpp"
 #include "platform/joining_thread.hpp"
+#include "platform/pi_mutex.hpp"
 
 class Log;
 class TcpPullServer;
@@ -127,7 +128,7 @@ private:
     ParamSetCache params_;
     uint32_t sessions_ = 0;             // the last session's epoch (1, 2, ...)
     std::atomic<bool> quit_ { false };  // stop() -> the accept poll and the session loop
-    std::mutex tcp_mx_;
+    light_ai::platform::PiMutex tcp_mx_;
     TcpPullServer* active_tcp_ = nullptr;
     JoiningThread thread_;              // last: started by start(), after every member above
 };

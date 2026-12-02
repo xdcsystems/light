@@ -65,7 +65,7 @@ Status TcpPullServer::listen()
 {
     close_all();
     {
-        const std::lock_guard<std::mutex> lk( cfd_mx_ );
+        const std::lock_guard<light_ai::platform::PiMutex> lk( cfd_mx_ );
         aborted_ = false;  // an abort_client() of an earlier listener must not reject the new one's viewers
     }
     const int fd = ::socket( AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0 );
@@ -131,7 +131,7 @@ Status TcpPullServer::accept_client( const std::atomic<bool>& quit )
 
 bool TcpPullServer::adopt_client( int cfd ) noexcept
 {
-    const std::lock_guard<std::mutex> lk( cfd_mx_ );
+    const std::lock_guard<light_ai::platform::PiMutex> lk( cfd_mx_ );
     if ( aborted_ )
     {
         ::close( cfd );
@@ -145,7 +145,7 @@ void TcpPullServer::close_client() noexcept
 {
     int fd = -1;
     {
-        const std::lock_guard<std::mutex> lk( cfd_mx_ );
+        const std::lock_guard<light_ai::platform::PiMutex> lk( cfd_mx_ );
         fd = write_ctx_.cfd.exchange( -1, std::memory_order_acq_rel );
     }
     if ( fd >= 0 )
@@ -154,7 +154,7 @@ void TcpPullServer::close_client() noexcept
 
 void TcpPullServer::abort_client() noexcept
 {
-    const std::lock_guard<std::mutex> lk( cfd_mx_ );
+    const std::lock_guard<light_ai::platform::PiMutex> lk( cfd_mx_ );
     aborted_ = true;
     const int fd = write_ctx_.cfd.load( std::memory_order_acquire );
     if ( fd >= 0 )

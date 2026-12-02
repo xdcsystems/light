@@ -2,7 +2,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <thread>
 
 extern "C"
 {
@@ -24,6 +23,7 @@ extern "C"
 #include "net/stream_color.hpp"
 #include "net/tcp_reg.hpp"
 #include "platform/tcp_pull_server.hpp"
+#include "sys/cpu_affinity.hpp"
 
 MuxSession::MuxSession( const EncoderConfig& cfg, PacketQueue& queue, NetSessionGate& gate, const Log& log )
   : log_( log )
@@ -49,7 +49,7 @@ void MuxSession::stop()
     quit_.store( true );
     queue_.stop();  // wakes a drain blocked in pop()
     {
-        const std::lock_guard<std::mutex> lk( tcp_mx_ );
+        const std::lock_guard<light_ai::platform::PiMutex> lk( tcp_mx_ );
         if ( active_tcp_ != nullptr )
             active_tcp_->abort_client();
     }
@@ -58,13 +58,14 @@ void MuxSession::stop()
 
 void MuxSession::serve() noexcept
 {
+    pin_current_thread_to_little_cores( "mux serve", log_ );
     // Empty host = pull mode: listen on TCP, the viewer connects on its own.
     const bool tcp_pull = cfg_.host.empty();
     const std::string url = tcp_pull ? std::string() 
                                      : ( "udp://" + cfg_.host + ':' + std::to_string( cfg_.port ) + "?pkt_size=1316" );
 
     TcpPullServer tcp( cfg_.port, 64 * 1024, 5 );
-    const TcpReg<std::mutex> tcp_reg( tcp_mx_, active_tcp_, tcp );
+    const TcpReg<light_ai::platform::PiMutex> tcp_reg( tcp_mx_, active_tcp_, tcp );
     if ( tcp_pull )
     {
         // The bind retries until it succeeds or stop() ends the thread;
@@ -254,7 +255,6 @@ Status MuxSession::open_transport( const std::string& url, AVFormatContext* fc, 
     if ( const int ret = avio_open( &t.udp_pb, url.c_str(), AVIO_FLAG_WRITE ); ret < 0 )
     {
         log_.warn() << "enc: udp open failed: " << av_err_str( ret ) << '\n';
-        std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
         return sdk_status( Errc::Failed, "udp open failed", ret );
     }
     fc->pb = t.udp_pb;
@@ -298,7 +298,6 @@ Status MuxSession::setup_stream( AVFormatContext* fc, AVStream** st_out, int64_t
     if ( ret2 < 0 )
     {
         log_.error() << "enc: write_header failed: " << av_err_str( ret2 ) << '\n';
-        std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
         return sdk_status( Errc::Failed, "write_header failed", ret2 );
     }
     const AVRational tb = st->time_base;
@@ -334,7 +333,6 @@ void MuxSession::run_session( TcpPullServer& tcp, bool tcp_pull, const std::stri
     if ( avformat_alloc_output_context2( &raw, nullptr, "mpegts", tcp_pull ? nullptr : url.c_str() ) < 0 || !raw )
     {
         log_.error() << "enc: avformat_alloc_output_context2 failed\n";
-        std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
         return;
     }
     // Live stream: the muxer must not hold packets for batching.

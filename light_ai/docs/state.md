@@ -14,9 +14,9 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`77` suites / `11,661` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`77` suites / `11,718` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
-  - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,331` checks** (`0` failed).
+  - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,336` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
     in `venv/`, `98` self-test hits) **`0` findings**; `scripts/rules_lint.sh`
     **`272` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#82` (through `refactor/fanout-and-optional-stl`). Raw multi-run
+Chronological milestones `#01–#83` (through `fix/cross-subsystem-boundary-hardening`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#82` (2026-11-30..12-02)
+### Major Core Milestones `#56–#83` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -1139,3 +1139,30 @@ remains in `git log -p docs/state.md`.
   `rc=124`, `1579` frames (`24.504 FPS`), `[perf] enc` `h264_max=1.2–1.5 ms`, `cmp_max=0.5–0.6 ms`,
   `ovl gpu_max=0.1–0.5 ms`, `sync_max=0.6–2.1 ms`, `ftmo=0`, `0` warn/err, steady
   `deadline_miss=0`, `minflt=0, majflt=0`, `0` new `dmesg` errors.
+
+#### `#83` Cross-Subsystem Boundary Hardening B1–B6 & STL/SDK-First Rule (`fix/cross-subsystem-boundary-hardening`, 2026-12-02)
+
+- **Audit verdict (B1–B6):** `0` `CRITICAL`, `1` `HIGH` (`C1`), `1` `HIGH/MEDIUM` (`A1`), `1` `MEDIUM/LOW` (`C2`),
+  `8` confirmed `LOW` fixed (`A3`, `A4`, `B1`, `B2`, `B4`, `B5`, `B6`, `C4`), `3` anti-patterns explicitly rejected
+  (`A2` no `glFlush`/`glFinish` on `EGL_NO_SYNC_KHR`, `B3` no `reset_stall_clocks` on failure per Audit M-12, `C5` no
+  unconditional watchdog ping inside slot starvation loops).
+- **Fixes applied:**
+  - `C1` (`pipeline`, `preprocessor`): added `acquire_probe_slot(bool wait)` (never calls `publish_oldest()`);
+    `probe_rot_batch()` submits wave-bounded batches, advances `off += sent`, and returns `!stop.requested() && off >= n_rots`.
+  - `A1`/`A3` (`net_encoder`, `overlay_sink`): `OverlayDrawHook::fn` returns `bool`; `GpuDrawStatus` & `TensorDraw`
+    distinguish `MakeCurrentFailed` (falls through to CPU overlay) from `SyncFailed` (skips encode/preview without
+    mid-run `glFinish`/`drawer_->done()`).
+  - `C2`/`B6`/`C4` (`tcp_pull_server`, `mux_session`, `net_preview`, `source_prober`, `pipeline`): migrated mutexes/condvars
+    to `PiMutex`/`PiCondVar`, pinned `mux serve`/`preview serve`/`source prober` to A55 (`cpu 0-3`), reset `quit_` in
+    `BasicSourceProber::start()`, removed 3 uninterruptible 500 ms sleeps in `MuxSession`.
+  - `A4`/`B1`/`B2`/`B4`/`B5` (`stream_output`, `source_set`, `net_rtsp_source`): unlock `PiMutex` before timeout logs;
+    check `rtsp_cancelled()` in `prime()`/`pump()`/`worker_loop()`; check `POLLERR|POLLHUP|POLLNVAL` before `POLLIN` on
+    `wake_fd` and `extra_fd`; release `in_flight_` outside `mx_` in `take_latest()`; propagate fatal `get_frame` errors
+    in `put_unit()`.
+- **Regression tests & docs:** added C1/B2/B6 tests (`test_inference_pool`, `test_source_set`, `test_source_prober` incl.
+  TSan) and documented the **STL / Linked-SDK First** rule in `CONTRIBUTING.md` and `CLAUDE.md`.
+- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,718` checks, `12` TSan / `6,336` checks, 2-pass `clang-tidy`
+  `0`, `rules-lint` `272` files / `0` findings / `7` allowed); `./build/reid_smoke` PASS (`sim_aa=sim_bb=1.0000`,
+  `sim_ab=0.1411`); S1 65 s `--cpu-draw --pool 3` + Re-ID + H.264 TCP loopback viewer (`smoke_rc=124`, `1275` frames /
+  `19.779 FPS`, `1102` decoded viewer frames, `4–6` dets/frame, `cmp_max=0.5 ms`, `h264_max=1.2 ms`, `0` warn/err, steady
+  `deadline_miss=0`, `minflt=0, majflt=0`, `0` new `dmesg -T` errors).

@@ -157,9 +157,15 @@ public:
         const int rc = ::poll( fds.data(), poll_cnt, timeout_ms );
         if ( rc < 0 )
             return errno == EINTR;
+        const auto has_err = [&]( int idx ) noexcept
+        {
+            return idx >= 0 && ( fds[static_cast<std::size_t>( idx )].revents & ( POLLERR | POLLHUP | POLLNVAL ) ) != 0;
+        };
+        if ( has_err( wake_idx ) || has_err( extra_idx ) )
+            return false;
         const auto triggered = [&]( int idx ) noexcept
         {
-            return idx >= 0 && ( fds[static_cast<std::size_t>( idx )].revents & ( POLLIN | POLLERR | POLLHUP | POLLNVAL ) ) != 0;
+            return idx >= 0 && ( fds[static_cast<std::size_t>( idx )].revents & POLLIN ) != 0;
         };
         if ( rc == 0 || triggered( wake_idx ) || triggered( extra_idx ) )
             return true;
@@ -177,7 +183,7 @@ public:
     // The full-pool wait: extra_fd (the pool's done fd) and the wake fd only. No source fd: a ready frame cannot
     // be submitted then, and it would end every wait at once. True when the wait itself did the pacing (an fd
     // fired, the timeout passed, EINTR). False when the caller has to pace: no extra_fd, poll() failed, or
-    // extra_fd reports POLLERR / POLLHUP / POLLNVAL (it would end every following wait at once).
+    // extra_fd / wake_fd_ reports POLLERR / POLLHUP / POLLNVAL (it would end every following wait at once).
     bool wait_extra_fd( int timeout_ms, int extra_fd ) const noexcept
     {
         if ( extra_fd < 0 )
@@ -187,7 +193,11 @@ public:
         const int rc = ::poll( fds.data(), nfds, timeout_ms );
         if ( rc < 0 )
             return errno == EINTR;
-        return ( fds[0].revents & ( POLLERR | POLLHUP | POLLNVAL ) ) == 0;
+        if ( ( fds[0].revents & ( POLLERR | POLLHUP | POLLNVAL ) ) != 0 )
+            return false;
+        if ( nfds == 2 && ( fds[1].revents & ( POLLERR | POLLHUP | POLLNVAL ) ) != 0 )
+            return false;
+        return true;
     }
 
     bool fd_not_ready( const Chan& c, int wait_ms ) const noexcept
