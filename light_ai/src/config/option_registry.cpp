@@ -225,10 +225,7 @@ namespace
         c.infer.pool = n;
         return true;
     }
-}  // namespace
-
-OptionRegistry::OptionRegistry( const Log& log )
-  : table_ { {
+    constexpr std::array<OptionRegistry::Entry, OptionRegistry::kOptionCount> kOptions = { {
         { "--box-log",      { true, "per-frame box CSV for jitter A/B (raw vs smoothed)", nullptr,
                               +[]( Config& c, const char* v ) { return set_str( v, c.box_log ); } } },
         { "--box-log-ts",   { false, "write <box-log>.ts sidecar (frame,ts_us,src_w,src_h) alongside --box-log", nullptr,
@@ -291,18 +288,18 @@ OptionRegistry::OptionRegistry( const Log& log )
                               "auto|tcp|udp", &apply_rtsp_transport } },
         { "--src-rot",      { true, "override auto rotation for preceding source via RGA: 0|90|180|270 degrees",
                               "0|90|180|270", &apply_src_rot } },
-    } }
-  , log_( log )
-{
-}
+    } };
+}  // namespace
+
+OptionRegistry::OptionRegistry( const Log& log ) : log_( log ) {}
 
 const OptionRegistry::Entry* OptionRegistry::find( std::string_view name ) const
 {
     // view compare, not strcmp: a string_view is not NUL-terminated
     // in general; the table names are literals, so == is exact.
-    const auto *const it = std::find_if( table_.begin(), table_.end(),
-                                  [name]( const Entry& e ) { return e.name == name; } );
-    return it != table_.end() ? &*it : nullptr;
+    const auto* const it = std::find_if( kOptions.cbegin(), kOptions.cend(),
+                                         [name]( const Entry& e ) { return e.name == name; } );
+    return it != kOptions.cend() ? &*it : nullptr;
 }
 
 bool OptionRegistry::apply( const Entry& e, Config& cfg, const char* val ) const
@@ -326,7 +323,7 @@ bool OptionRegistry::apply( const Entry& e, Config& cfg, const char* val ) const
 void OptionRegistry::print_usage( std::ostream& os ) const
 {
     os << "usage: light_ai [options]\noptions:\n";
-    for ( const auto& e : table_ )
+    for ( const auto& e : kOptions )
     {
         const Option& o = e.opt;
         os << "  " << e.name << ( o.needs_value ? " <value>" : "" ) << " - " << o.desc << '\n';

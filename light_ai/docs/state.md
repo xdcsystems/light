@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#81` (through `refactor/core-charconv-and-rt-stl`). Raw multi-run
+Chronological milestones `#01–#82` (through `refactor/fanout-and-optional-stl`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#81` (2026-11-30..12-02)
+### Major Core Milestones `#56–#82` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -1116,3 +1116,26 @@ remains in `git log -p docs/state.md`.
   (`--device /dev/video20 --pool 3 --net --net-h264` + Re-ID, loopback viewer) `rc=124`, `1595` frames
   (`24.752 FPS`), `[perf] enc` `h264_max=1.2–1.4 ms`, `cmp_max=0.5–0.6 ms`, `ovl gpu_max=0.1–0.5 ms`,
   `sync_max=0.6–3.1 ms`, `ftmo=0`, `0` warn/err, steady `deadline_miss=0`, `minflt=0, majflt=0`, `0` new `dmesg` errors.
+
+#### `#82` `ts_fanout` & Optional C++17 STL Hygiene (`refactor/fanout-and-optional-stl`, 2026-12-02)
+
+- **`STL-10` (`modules/ts_fanout/ts_fanout.cpp`):** Rewrote `parse_endpoint()` and `parse_args()`
+  (`--max-clients`, `--idle-grace-ms`) with `std::string_view` + `std::from_chars()`, eliminating
+  two temporary `std::string` allocations, fixing `ERANGE` overflow checks, and rejecting
+  `'+'`/leading whitespace while keeping NUL-terminated `host` for `::inet_pton`.
+- **`STL-12` (`src/core/multipart_reader.cpp`):** Rewrote `parse_length()` with `std::string_view`
+  OWS trimming and `std::from_chars()`, dropping `<climits>` while preserving RFC 7230 rejection.
+- **`STL-13` (`src/core/auto_orient.cpp`):** Consolidated `{ 0, 90, 180, 270 }` into single-source
+  `constexpr std::array<int, 4> kRotDeg` for `deg_to_idx()`, `idx_to_deg()`, and `set_exif_hint()`.
+- **`STL-14` (`include/config/option_registry.hpp`, `src/config/option_registry.cpp`):** Moved the
+  32-entry table from member `table_` to anonymous-namespace `constexpr kOptions` in `.rodata`.
+- **`STL-17` (`include/net/h264_encoder.hpp`, `src/net/h264_encoder.cpp`):** Replaced
+  `has_flush_idr_`/`last_flush_idr_at_` and `has_prev_fpts_`/`prev_fpts_` pairs with
+  `std::optional`, using strictly `noexcept` observers (`has_value()`, `*`, `value_or()`, `reset()`).
+- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,661` checks, `12` TSan / `6,331`
+  checks, 2-pass `clang-tidy` `0`, `rules-lint` `272` files / `0` findings / `7` allowed);
+  `light-ai-fanout` CLI smoke PASS (`--help`, rejects `+1234`, overflow `--max-clients`, `+100`);
+  65 s live smoke (`--device /dev/video20 --pool 3 --net --net-h264` + Re-ID, loopback TCP viewer)
+  `rc=124`, `1579` frames (`24.504 FPS`), `[perf] enc` `h264_max=1.2–1.5 ms`, `cmp_max=0.5–0.6 ms`,
+  `ovl gpu_max=0.1–0.5 ms`, `sync_max=0.6–2.1 ms`, `ftmo=0`, `0` warn/err, steady
+  `deadline_miss=0`, `minflt=0, majflt=0`, `0` new `dmesg` errors.

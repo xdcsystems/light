@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 #include "core/encoder_config.hpp"
 #include "core/non_copyable.hpp"
@@ -76,11 +77,9 @@ private:
     AvPacket pkt_;                   // the packet being received
     SessionPtsFilter pts_;           // rebased per session epoch, filters stale packets
     bool force_idr_ = false;         // the next encode becomes an IDR
-    bool has_flush_idr_ = false;
     bool pending_flush_idr_ = false;
-    std::chrono::steady_clock::time_point last_flush_idr_at_ {};
-    bool has_prev_fpts_ = false;     // true once at least one frame submitted in this epoch
-    int64_t prev_fpts_ = 0;          // session-relative fpts of previously submitted frame
+    std::optional<std::chrono::steady_clock::time_point> last_flush_idr_at_;
+    std::optional<int64_t> prev_fpts_;  // session-relative fpts of previously submitted frame
     uint32_t seen_epoch_ = 0;        // the session the state above belongs to
     // Frames accepted by avcodec_send_frame over the encoder's lifetime, never
     // reset: gates the EOF drain of drain(), so the destructor releases the MPP
