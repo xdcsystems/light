@@ -258,6 +258,17 @@ void OverlaySink::draw_gpu_slot( int slot, const GpuBoxList& boxes, const Callou
     }
 }
 
+void OverlaySink::draw_cpu_fallback( const CpuDrawTarget& dst,
+                                     const GpuBoxList& boxes,
+                                     const CalloutList& callouts ) const noexcept
+{
+    const dma::DmaSync wr( dst.fd, true );
+    dma::cache_drop( dst.dirty, dst.dirty_len );
+    draw_boxes_cpu( dst.rgb, dst.w, dst.h, dst.row_stride, boxes.d.data(), boxes.n );
+    draw_callouts_cpu( dst.rgb, dst.w, dst.h, dst.row_stride, callouts );
+    dma::cache_clean( dst.dirty, dst.dirty_len );
+}
+
 void OverlaySink::draw_prepared_into_canvas( const LbGeom& dst_band,
                                              const GpuBoxList& boxes,
                                              const CalloutList& callouts ) noexcept
@@ -280,11 +291,9 @@ void OverlaySink::draw_prepared_into_canvas( const LbGeom& dst_band,
     const size_t dirty_off = static_cast<size_t>( y0 ) * cv.stride_bytes;
     const size_t dirty_len = static_cast<size_t>( y1 - y0 ) * cv.stride_bytes;
     uint8_t* rgb = static_cast<uint8_t*>( cv.data );
-    const dma::DmaSync wr( cv.fd, true );
-    dma::cache_drop( rgb + dirty_off, dirty_len );
-    draw_boxes_cpu( rgb, cv.w, cv.h, static_cast<int>( cv.stride_bytes ), boxes.d.data(), boxes.n );
-    draw_callouts_cpu( rgb, cv.w, cv.h, static_cast<int>( cv.stride_bytes ), callouts );
-    dma::cache_clean( rgb + dirty_off, dirty_len );
+    const CpuDrawTarget target { cv.fd, rgb, cv.w, cv.h, static_cast<int>( cv.stride_bytes ),
+                                 rgb + dirty_off, dirty_len };
+    draw_cpu_fallback( target, boxes, callouts );
 }
 
 bool OverlaySink::draw_prepared_into_tensor( const FrameView& frame,
@@ -302,13 +311,10 @@ bool OverlaySink::draw_prepared_into_tensor( const FrameView& frame,
     const TensorRef& tn = frame.tensor;
     if ( tn.data == nullptr )
         return false;
-    const dma::DmaSync wr( tn.fd, true );
-    dma::cache_drop( tn.data, tn.size );
     const int row_stride = static_cast<int>( tn.stride_bytes > 0 ? tn.stride_bytes : stride_bytes_ );
-    uint8_t* rgb = static_cast<uint8_t*>( tn.data );
-    draw_boxes_cpu( rgb, model_w_, model_h_, row_stride, boxes.d.data(), boxes.n );
-    draw_callouts_cpu( rgb, model_w_, model_h_, row_stride, callouts );
-    dma::cache_clean( tn.data, tn.size );
+    const CpuDrawTarget target { tn.fd, static_cast<uint8_t*>( tn.data ), model_w_, model_h_,
+                                 row_stride, tn.data, tn.size };
+    draw_cpu_fallback( target, boxes, callouts );
     return true;
 }
 

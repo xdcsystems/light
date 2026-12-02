@@ -23,20 +23,18 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <rknn_api.h>
 
-#include "core/fp16.hpp"
 #include "core/frame_view.hpp"
 #include "core/geometry.hpp"
 #include "core/log.hpp"
@@ -46,6 +44,7 @@
 #include "media/dma_heap.hpp"
 #include "media/dma_sync.hpp"
 #include "media/rga_resizer.hpp"
+#include "npu/reid_embedding.hpp"
 #include "npu/rknn_engine.hpp"
 
 namespace
@@ -189,42 +188,27 @@ namespace
         const int8_t* raw = eng.output_data( 0 );
         if ( raw == nullptr )
             return "no output buffer";
-        const size_t dim = attr.n_elems;
-        emb.assign( dim, 0.0f );
-        for ( size_t i = 0; i < dim; ++i )
+        if ( attr.n_elems == 0 || attr.n_elems > static_cast<uint32_t>( std::numeric_limits<int>::max() ) )
+            return "invalid embedding dimension";
+        emb.resize( attr.n_elems );
+        const reid_cfg::ReidExtractErr err = reid_npu::extract_rknn_reid_embedding(
+            attr, raw, emb.data(), static_cast<int>( emb.size() ), kNormMin, &pre_norm );
+        switch ( err )
         {
-            switch ( attr.type )
-            {
-                case RKNN_TENSOR_FLOAT16: {
-                    uint16_t h = 0;
-                    std::memcpy( &h, raw + i * sizeof( h ), sizeof( h ) );
-                    emb[i] = fp16_to_float( h );
-                    break;
-                }
-                case RKNN_TENSOR_FLOAT32:
-                    std::memcpy( &emb[i], raw + i * sizeof( float ), sizeof( float ) );
-                    break;
-                case RKNN_TENSOR_INT8:
-                    emb[i] = static_cast<float>( static_cast<int>( raw[i] ) - attr.zp ) * attr.scale;
-                    break;
-                case RKNN_TENSOR_UINT8:
-                    emb[i] = static_cast<float>( static_cast<int>( static_cast<uint8_t>( raw[i] ) ) - attr.zp ) * attr.scale;
-                    break;
-                default:
-                    return "unsupported output tensor type";
-            }
-            if ( !std::isfinite( emb[i] ) )
-                return "non-finite embedding element " + std::to_string( i );
+            case reid_cfg::ReidExtractErr::Ok:
+                return {};
+            case reid_cfg::ReidExtractErr::NullInput:
+                return "no output buffer";
+            case reid_cfg::ReidExtractErr::BadDim:
+                return "invalid embedding dimension";
+            case reid_cfg::ReidExtractErr::UnsupportedType:
+                return "unsupported output tensor type";
+            case reid_cfg::ReidExtractErr::NonFinite:
+                return "non-finite embedding element";
+            case reid_cfg::ReidExtractErr::NormTooSmall:
+                return "embedding norm too small";
         }
-        double sq = 0.0;
-        for ( const float v : emb )
-            sq += static_cast<double>( v ) * v;
-        pre_norm = static_cast<float>( std::sqrt( sq ) );
-        if ( !( pre_norm > kNormMin ) )
-            return "embedding norm too small";
-        for ( float& v : emb )
-            v /= pre_norm;
-        return {};
+        return "embedding extraction failed";
     }
 
     float dot( const std::vector<float>& a, const std::vector<float>& b ) noexcept

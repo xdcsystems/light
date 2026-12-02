@@ -14,12 +14,12 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`76` suites / `11,560` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`76` suites / `11,592` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
-  - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,330` checks** (`0` failed).
+  - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,331` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
     in `venv/`, `98` self-test hits) **`0` findings**; `scripts/rules_lint.sh`
-    **`266` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
+    **`268` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
 - **Authoritative Layer A baseline:**
   - `reference/ref_evening.csv` (`1063` frames, `311,152` bytes), SHA-256
     `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`
@@ -440,7 +440,7 @@ Only genuinely unresolved risks are carried forward here (already-fixed items su
 
 ## Condensed Decision Log
 
-Chronological milestones `#01–#74` (through `fix/reid-new-confirm-hits`). Raw multi-run
+Chronological milestones `#01–#76` (through `refactor/reid-embedding-and-overlay-dedup`). Raw multi-run
 tables, superseded boilerplate, and patch-script postmortems are omitted; full raw history
 remains in `git log -p docs/state.md`.
 
@@ -761,7 +761,7 @@ remains in `git log -p docs/state.md`.
     `color_space=gbr`) showed `101–126` pauses `> 60 ms` vs MJPEG `89`: gave **Go** for
     `MppH264Decoder + NetRtspSource` + pacing, noting RTSP alone will not remove pauses.
 
-### Major Core Milestones `#56–#74` (2026-11-30..12-02)
+### Major Core Milestones `#56–#76` (2026-11-30..12-02)
 
 #### `#56` RGA Colour Range / Matrix & H.264 VUI (`fix/rga-color-range-and-vui`, 2026-11-30)
 
@@ -980,3 +980,19 @@ remains in `git log -p docs/state.md`.
 - **M1/M2 hardening:** Aligned `reid_cfg::choose_reid_core_mask()` to `pool_size < 3` (disjoint
   core 0 if `pool == 2` with `--core 4`), and throttled `MppH264Decoder::accept_frame()` bad-frame
   warnings to 1st and every 64th drop while preserving per-frame `dropped_` accounting.
+
+#### `#76` Shared Re-ID Embedding Extraction & Overlay CPU Fallback Dedup (`refactor/reid-embedding-and-overlay-dedup`, 2026-12-02)
+
+- **Shared Re-ID embedding extraction:** Extracted RKNN Re-ID output dequantization
+  (`Float32`/`Float16`/`Int8`/`Uint8`), finiteness check, pre-normalization norm guard, and
+  L2 normalization into SDK-free `include/core/reid_embedding.hpp` plus thin RKNN adapter
+  `include/npu/reid_embedding.hpp`, reused by both `src/npu/reid_worker.cpp` and
+  `tools/reid_smoke.cpp`.
+- **Overlay CPU fallback dedup:** Extracted the duplicated `DmaSync` + `cache_drop` +
+  `draw_boxes_cpu` + `draw_callouts_cpu` + `cache_clean` sequence in
+  `src/render/overlay_sink.cpp` into private `OverlaySink::draw_cpu_fallback()` with
+  private `OverlaySink::CpuDrawTarget` in `include/render/overlay_sink.hpp`.
+- **Host test coverage & doc sync:** Added `check_reid_embedding_types` and
+  `check_reid_embedding_errors` in `tests/test_global_track.cpp` plus the
+  `choose_reid_core_mask(3, 4)` boundary check in `tests/test_reid_worker_tsan.cpp`
+  (`76` unit suites / `11,592` checks, `12` TSan suites / `6,331` checks, `268` lint files).
