@@ -1,13 +1,11 @@
-#include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 
-#include "core/fp16.hpp"
-#include "sys/cpu_affinity.hpp"
+#include "npu/reid_embedding.hpp"
 #include "npu/reid_worker.hpp"
+#include "sys/cpu_affinity.hpp"
 
 namespace
 {
@@ -15,21 +13,6 @@ namespace
     static_assert( static_cast<unsigned>( RKNN_NPU_CORE_0 ) == 1U && static_cast<unsigned>( RKNN_NPU_CORE_2 ) == 4U &&
                            static_cast<unsigned>( RKNN_NPU_CORE_0_1_2 ) == 7U,
                    "rknn_core_mask values drifted" );
-
-    // The output types extract_embedding() converts: keep the two in step.
-    bool is_supported_reid_output_type( rknn_tensor_type tp ) noexcept
-    {
-        switch ( tp )
-        {
-            case RKNN_TENSOR_FLOAT32:
-            case RKNN_TENSOR_FLOAT16:
-            case RKNN_TENSOR_INT8:
-            case RKNN_TENSOR_UINT8:
-                return true;
-            default:
-                return false;
-        }
-    }
 
     RknnEngine make_reid_engine( const char* model_path, int pool_size, int infer_core, const Log& log )
     {
@@ -50,7 +33,7 @@ namespace
         const auto& outs = eng.output_attrs();
         if ( outs.size() != 1 || outs[0].n_elems == 0 || outs[0].n_elems > reid_cfg::kReidDimMax )
             throw std::runtime_error( "reid: unsupported output tensor count or dimension" );
-        if ( !is_supported_reid_output_type( outs[0].type ) )
+        if ( !reid_npu::is_supported_reid_output_type( outs[0].type ) )
             throw std::runtime_error( "reid: unsupported output tensor type" );
 
         const int out_dim = static_cast<int>( outs[0].n_elems );
@@ -90,47 +73,6 @@ namespace
         }
     }
 
-    bool extract_embedding( const rknn_tensor_attr& attr, const int8_t* raw, ReidResult& res ) noexcept
-    {
-        if ( !raw )
-            return false;
-        const int dim = static_cast<int>( attr.n_elems );
-        if ( dim <= 0 || dim > reid_cfg::kReidDimMax )
-            return false;
-
-        const int zp = attr.zp;
-        const float sc = attr.scale;
-        switch ( attr.type )
-        {
-            case RKNN_TENSOR_FLOAT32:
-                std::memcpy( res.feat.data(), raw, static_cast<std::size_t>( dim ) * sizeof( float ) );
-                break;
-            case RKNN_TENSOR_FLOAT16:
-            {
-                const auto* fp16 = reinterpret_cast<const uint16_t*>( raw );
-                std::transform( fp16, fp16 + dim, res.feat.begin(), fp16_to_float );
-                break;
-            }
-            case RKNN_TENSOR_INT8:
-                std::transform( raw, raw + dim, res.feat.begin(), [zp, sc]( int8_t q ) {
-                    return static_cast<float>( static_cast<int>( q ) - zp ) * sc;
-                } );
-                break;
-            case RKNN_TENSOR_UINT8:
-            {
-                const auto* u8 = reinterpret_cast<const uint8_t*>( raw );
-                std::transform( u8, u8 + dim, res.feat.begin(), [zp, sc]( uint8_t q ) {
-                    return static_cast<float>( static_cast<int>( q ) - zp ) * sc;
-                } );
-                break;
-            }
-            default: return false;
-        }
-
-        res.dim = dim;
-        return l2_normalize( res.feat.data(), dim );
-    }
-
 }  // namespace
 
 bool ReidWorker::EngineRunner::operator()( const ReidJob& job, ReidResult& res ) noexcept
@@ -161,7 +103,12 @@ bool ReidWorker::EngineRunner::operator()( const ReidJob& job, ReidResult& res )
         return false;
     }
     const auto& outs = engine->output_attrs();
-    const bool ok = !outs.empty() && extract_embedding( outs[0], engine->output_data( 0 ), res );
+    const bool ok = !outs.empty() &&
+                    reid_npu::extract_rknn_reid_embedding(
+                        outs[0], engine->output_data( 0 ), res.feat.data(), reid_cfg::kReidDimMax ) ==
+                        reid_cfg::ReidExtractErr::Ok;
+    if ( ok )
+        res.dim = static_cast<int>( outs[0].n_elems );
     update_max_ns( max_ns, t0 );
     return ok;
 }

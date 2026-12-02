@@ -38,6 +38,7 @@ void test_reid_worker_tsan( TestRun& t )
     // (pool_size, infer_core) -> mask: core 2, or core 0 when single-worker (pool < 3) YOLO sits on core 2; never AUTO.
     CHECK( t, reid_cfg::choose_reid_core_mask( 3, 0 ) == 4U );
     CHECK( t, reid_cfg::choose_reid_core_mask( 3, 3 ) == 4U );
+    CHECK( t, reid_cfg::choose_reid_core_mask( 3, 4 ) == 4U );
     CHECK( t, reid_cfg::choose_reid_core_mask( 2, 4 ) == 1U );
     CHECK( t, reid_cfg::choose_reid_core_mask( 1, 4 ) == 1U );
     CHECK( t, reid_cfg::choose_reid_core_mask( 0, 4 ) == 1U );

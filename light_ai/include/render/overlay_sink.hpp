@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -87,12 +88,26 @@ private:
         const CalloutList* callouts = nullptr;
     };
 
+    struct CpuDrawTarget
+    {
+        int fd = -1;
+        uint8_t* rgb = nullptr;
+        int w = 0;
+        int h = 0;
+        int row_stride = 0;
+        const void* dirty = nullptr;
+        size_t dirty_len = 0;
+    };
+
 private:
     void init_gpu_drawer_canvas( bool cpu_draw, const CanvasBuffer& canvas );
     void init_gpu_drawer_tensors( bool cpu_draw, const TensorSet& tensors );
     void reset_all_sources() noexcept;
     void sync_viewer_session() noexcept;
     void draw_gpu_slot( int slot, const GpuBoxList& boxes, const CalloutList& callouts ) noexcept;
+    void draw_cpu_fallback( const CpuDrawTarget& dst,
+                            const GpuBoxList& boxes,
+                            const CalloutList& callouts ) const noexcept;
     void draw_prepared_into_canvas( const LbGeom& dst_band,
                                     const GpuBoxList& boxes,
                                     const CalloutList& callouts ) noexcept;

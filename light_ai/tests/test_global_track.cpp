@@ -1,10 +1,12 @@
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string_view>
 
 #include "check.hpp"
 #include "core/global_track.hpp"
+#include "core/reid_embedding.hpp"
 #include "suites.hpp"
 
 namespace
@@ -785,6 +787,98 @@ namespace
         }
     }
 
+    void check_reid_embedding_types( TestRun& t )
+    {
+        std::array<float, 4> out {};
+        float pre_norm = 0.0f;
+
+        {
+            const std::array<float, 2> raw { 3.0f, 4.0f };
+            const reid_cfg::ReidExtractSpec spec { reid_cfg::ReidTensorType::Float32, 2, 0, 1.0f, 1e-6f };
+            CHECK( t, reid_cfg::extract_reid_embedding( spec, raw.data(), out.data(), 4, &pre_norm ) ==
+                          reid_cfg::ReidExtractErr::Ok );
+            CHECK_NEAR( t, pre_norm, 5.0f, 1e-5f );
+            CHECK_NEAR( t, out[0], 0.6f, 1e-5f );
+            CHECK_NEAR( t, out[1], 0.8f, 1e-5f );
+        }
+        {
+            const std::array<uint16_t, 3> raw { 0x3C00U, 0x4000U, 0x4000U };  // 1.0, 2.0, 2.0
+            const reid_cfg::ReidExtractSpec spec { reid_cfg::ReidTensorType::Float16, 3, 0, 1.0f, 1e-6f };
+            CHECK( t, reid_cfg::extract_reid_embedding( spec, raw.data(), out.data(), 4, &pre_norm ) ==
+                          reid_cfg::ReidExtractErr::Ok );
+            CHECK_NEAR( t, pre_norm, 3.0f, 1e-5f );
+            CHECK_NEAR( t, out[0], 1.0f / 3.0f, 1e-5f );
+            CHECK_NEAR( t, out[1], 2.0f / 3.0f, 1e-5f );
+            CHECK_NEAR( t, out[2], 2.0f / 3.0f, 1e-5f );
+        }
+        {
+            const std::array<int8_t, 2> raw { -4, -2 };  // (-4 - (-10))*0.5 = 3.0, (-2 - (-10))*0.5 = 4.0
+            const reid_cfg::ReidExtractSpec spec { reid_cfg::ReidTensorType::Int8, 2, -10, 0.5f, 1e-6f };
+            CHECK( t, reid_cfg::extract_reid_embedding( spec, raw.data(), out.data(), 4, &pre_norm ) ==
+                          reid_cfg::ReidExtractErr::Ok );
+            CHECK_NEAR( t, pre_norm, 5.0f, 1e-5f );
+            CHECK_NEAR( t, out[0], 0.6f, 1e-5f );
+            CHECK_NEAR( t, out[1], 0.8f, 1e-5f );
+        }
+        {
+            const std::array<uint8_t, 2> raw { 140U, 144U };  // (140 - 128)*0.25 = 3.0, (144 - 128)*0.25 = 4.0
+            const reid_cfg::ReidExtractSpec spec { reid_cfg::ReidTensorType::Uint8, 2, 128, 0.25f, 1e-6f };
+            CHECK( t, reid_cfg::extract_reid_embedding( spec, raw.data(), out.data(), 4, &pre_norm ) ==
+                          reid_cfg::ReidExtractErr::Ok );
+            CHECK_NEAR( t, pre_norm, 5.0f, 1e-5f );
+            CHECK_NEAR( t, out[0], 0.6f, 1e-5f );
+            CHECK_NEAR( t, out[1], 0.8f, 1e-5f );
+        }
+    }
+
+    void check_reid_embedding_errors( TestRun& t )
+    {
+        std::array<float, 4> out {};
+        const std::array<float, 2> good { 3.0f, 4.0f };
+        const reid_cfg::ReidExtractSpec f32_2 { reid_cfg::ReidTensorType::Float32, 2, 0, 1.0f, 1e-6f };
+
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, nullptr, out.data(), 4 ) ==
+                      reid_cfg::ReidExtractErr::NullInput );
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, good.data(), nullptr, 4 ) ==
+                      reid_cfg::ReidExtractErr::NullInput );
+
+        const reid_cfg::ReidExtractSpec dim_zero { reid_cfg::ReidTensorType::Float32, 0, 0, 1.0f, 1e-6f };
+        const reid_cfg::ReidExtractSpec dim_neg { reid_cfg::ReidTensorType::Float32, -1, 0, 1.0f, 1e-6f };
+        CHECK( t, reid_cfg::extract_reid_embedding( dim_zero, good.data(), out.data(), 4 ) ==
+                      reid_cfg::ReidExtractErr::BadDim );
+        CHECK( t, reid_cfg::extract_reid_embedding( dim_neg, good.data(), out.data(), 4 ) ==
+                      reid_cfg::ReidExtractErr::BadDim );
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, good.data(), out.data(), 1 ) ==
+                      reid_cfg::ReidExtractErr::BadDim );
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, good.data(), out.data(), 0 ) ==
+                      reid_cfg::ReidExtractErr::BadDim );
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, good.data(), out.data(), -1 ) ==
+                      reid_cfg::ReidExtractErr::BadDim );
+
+        const reid_cfg::ReidExtractSpec unsup { reid_cfg::ReidTensorType::Unsupported, 2, 0, 1.0f, 1e-6f };
+        CHECK( t, reid_cfg::extract_reid_embedding( unsup, good.data(), out.data(), 4 ) ==
+                      reid_cfg::ReidExtractErr::UnsupportedType );
+
+        const std::array<float, 2> nan_raw { std::numeric_limits<float>::quiet_NaN(), 1.0f };
+        const std::array<float, 2> inf_raw { std::numeric_limits<float>::infinity(), 1.0f };
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, nan_raw.data(), out.data(), 4 ) ==
+                      reid_cfg::ReidExtractErr::NonFinite );
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, inf_raw.data(), out.data(), 4 ) ==
+                      reid_cfg::ReidExtractErr::NonFinite );
+
+        float pre_norm = -1.0f;
+        const std::array<float, 2> zero_raw { 0.0f, 0.0f };
+        CHECK( t, reid_cfg::extract_reid_embedding( f32_2, zero_raw.data(), out.data(), 4, &pre_norm ) ==
+                      reid_cfg::ReidExtractErr::NormTooSmall );
+        CHECK_NEAR( t, pre_norm, 0.0f, 1e-6f );
+
+        const std::array<float, 2> tiny_raw { 1e-4f, 0.0f };
+        const reid_cfg::ReidExtractSpec tiny_spec { reid_cfg::ReidTensorType::Float32, 2, 0, 1.0f, 1e-3f };
+        CHECK( t, reid_cfg::extract_reid_embedding( tiny_spec, tiny_raw.data(), out.data(), 4, &pre_norm ) ==
+                      reid_cfg::ReidExtractErr::NormTooSmall );
+        CHECK_NEAR( t, pre_norm, 1e-4f, 1e-6f );
+    }
+
 }  // namespace
 
 void test_global_track( TestRun& t )
@@ -917,4 +1011,6 @@ void test_global_track( TestRun& t )
     check_pending_aborted_by_match( t );
     check_pending_reset_on_ambiguous( t );
     check_unbound_retry_backoff( t );
+    check_reid_embedding_types( t );
+    check_reid_embedding_errors( t );
 }
