@@ -9,7 +9,7 @@ tidy-report.txt
 temp*.txt
 tools/bench_npu
 
-# local runtime profile: copied from config/light_ai.ini.example, never tracked, kept out of build/
+# local runtime profiles (config/*.ini, see config/README.md): never tracked, kept out of build/
 /config/*.ini
 
 # python
