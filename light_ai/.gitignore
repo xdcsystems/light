@@ -25,6 +25,8 @@ artifacts/
 misc/preds_*.csv
 misc/boxlog_*.csv
 misc/*.mjpeg
+misc/*.sha256
+misc/SHA256SUMS.txt
 !misc/README.md
 
 # clangd index cache
