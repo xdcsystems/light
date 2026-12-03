@@ -103,7 +103,7 @@ sudo -n ./build/light_ai \
     --label-lang ru --pool 3 --net --net-h264 --net-fps 0 --net-bitrate 3000 --frames 3000
 
 # Production profile via INI config (copy template once; CLI flags override INI):
-cp scripts/light_ai.ini.example build/light_ai.ini
+cp config/light_ai.ini.example config/light_ai.ini   # git-ignored local profile
 ./scripts/run.sh --log-level warn --frames 600
 
 # Legacy UDP push viewer (explicit IPv4 bind required on Windows):

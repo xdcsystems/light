@@ -9,6 +9,9 @@ tidy-report.txt
 temp*.txt
 tools/bench_npu
 
+# local runtime profiles (config/*.ini, see config/README.md): never tracked, kept out of build/
+/config/*.ini
+
 # python
 venv/
 
