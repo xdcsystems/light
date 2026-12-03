@@ -1292,6 +1292,94 @@ namespace
         CHECK( t, tab.probe_pool_used() == 0 );
     }
 
+    // Same-camera clone healing: G1 holds cam 1's u1 and cam 0's u0; clone G2 was minted on cam 0 from v0 (0.60 to
+    // u0, below sim_thr 0.62). Once its pooled probe clears sim_thr + kSwitchExtra (0.69) on G1's cam 0 prototype, it
+    // merges into G1 after two confirmations; a probe that stays in [0.62, 0.69), or a cannot_link pair, does not.
+    void check_same_cam_clone_merge( TestRun& t )
+    {
+        constexpr std::array<float, 3> u0 { 0.8352f, 0.0f, 0.55f };  // 0.55 to u1 = [0, 0, 1]
+        constexpr std::array<float, 3> v0 { 0.7184f, 0.6956f, 0.0f };  // 0.60 to u0, 0 to u1
+        // G1 minted on cam 1 from u1, then bound on cam 0 by one strong crop u0 (0.55 >= xcam_thr + 0.12), which seeds u0.
+        const auto seed_g1 = [&]( GlobalTrackTable& tab ) {
+            CHECK( t, show_new( tab, 1, 1, 100000, 0.0f, 0.0f, 1.0f ).global_id == 1 );
+            const ReidDecision bound = show_on( tab, 0, 2, 110000, u0[0], u0[1], u0[2] );
+            CHECK( t, bound.decision == ReidDecisionKind::UnboundMatch && bound.global_id == 1 );
+            leave( tab, 0, 120000 );
+            CHECK( t, show_new( tab, 0, 3, 130000, v0[0], v0[1], v0[2] ).global_id == 2 );
+        };
+        GlobalTrackTable tab( 0.62f );
+        seed_g1( tab );
+        // Raw cur_sim 0.60 >= 0.57 keeps BoundSwitch out; the pooled probe (3 x v0 + u0) scores ~0.76 on u0.
+        const ReidDecision hit1 = decide( tab, 0, 3, 140000, u0[0], u0[1], u0[2] );
+        CHECK( t, hit1.decision == ReidDecisionKind::BoundPending && hit1.global_id == 2 );
+        const ReidDecision hit2 = decide( tab, 0, 3, 150000, u0[0], u0[1], u0[2] );
+        CHECK( t, hit2.decision == ReidDecisionKind::BoundMerge && hit2.global_id == 1 );
+        CHECK( t, tab.active_global_count() == 1 );
+
+        // (a) w = 0.75 v0 + 0.25 u0: the pooled probe scores ~0.64, then ~0.67 on u0, never 0.69.
+        tab.reset();
+        seed_g1( tab );
+        for ( const int64_t ts : { 140000, 150000, 160000 } )
+            CHECK( t, decide( tab, 0, 3, ts, 0.7476f, 0.5217f, 0.1375f ).decision == ReidDecisionKind::BoundKeep );
+        CHECK( t, tab.active_global_count() == 2 );
+
+        // (b) G2 was minted while G1's track lived on cam 0 too: the cannot_link pair never merges.
+        tab.reset();
+        CHECK( t, show_new( tab, 1, 1, 100000, 0.0f, 0.0f, 1.0f ).global_id == 1 );
+        TrajList both = one_track( 2 );
+        both.push( one_track( 3 ).d[0] );
+        tab.sync_cam( 0, both, 110000 );
+        CHECK( t, decide( tab, 0, 2, 110000, u0[0], u0[1], u0[2] ).global_id == 1 );
+        CHECK( t, decide_new( tab, 0, 3, 120000, v0[0], v0[1], v0[2] ).global_id == 2 );
+        TrajList stay = one_track( 3 );
+        tab.sync_cam( 0, stay, 130000 );
+        for ( const int64_t ts : { 140000, 150000, 160000 } )
+            CHECK( t, decide( tab, 0, 3, ts, u0[0], u0[1], u0[2] ).decision == ReidDecisionKind::BoundKeep );
+        CHECK( t, tab.active_global_count() == 2 );
+    }
+
+    // Guarded first-on-cam seeding: a seasoned (>= 3 samples) cam 1 identity bound on cam 0 by a crop that was not
+    // seed-quality takes its first cam 0 prototype from a seed-quality crop in [xcam_thr 0.36, sim_thr 0.56) -- only
+    // as the uncontested best match (margin >= kCrossCamMargin over the runner-up).
+    void check_first_on_cam_proto_seeding( TestRun& t )
+    {
+        // G1 = [1, 0, 0] seasoned on cam 1 (with_g2: G2 = [0, 1, 0] there too), bound on cam 0 by an unseeded 0.50 crop.
+        const auto bind_g1 = [&]( GlobalTrackTable& tab, bool with_g2 ) {
+            CHECK( t, show_new( tab, 1, 1, 100000, 1.0f, 0.0f ).global_id == 1 );
+            CHECK( t, decide( tab, 1, 1, 110000, 1.0f, 0.0f ).decision == ReidDecisionKind::BoundKeep );
+            CHECK( t, decide( tab, 1, 1, 120000, 1.0f, 0.0f ).decision == ReidDecisionKind::BoundKeep );
+            if ( with_g2 )
+                CHECK( t, show_new( tab, 1, 3, 130000, 0.0f, 1.0f ).global_id == 2 );
+            TrajList cam0 = one_track( 2 );
+            tab.sync_cam( 0, cam0, 140000 );
+            ReidDecision d {};
+            CHECK( t, tab.apply_result( unseeded( make_res( 0, 2, 2, 140000, 0.5f, 0.0f, 0.866f ) ), &d ) );
+            CHECK( t, d.decision == ReidDecisionKind::UnboundMatch && d.global_id == 1 );
+        };
+        GlobalTrackTable tab( 0.56f );
+        bind_g1( tab, false );
+        const ReidDecision seed = decide( tab, 0, 2, 150000, 0.45f, 0.0f, 0.893f );
+        CHECK( t, seed.decision == ReidDecisionKind::BoundKeep && seed.global_id == 1 );
+        CHECK_NEAR( t, seed.cur_sim, 0.45f, 1e-3f );
+        CHECK_NEAR( t, decide( tab, 0, 2, 160000, 0.45f, 0.0f, 0.893f ).cur_sim, 1.0f, 1e-3f );  // absorbed on cam 0
+        // Two cameras' prototypes: 45 s TTL, so G1 is still there after 25 s inactive (one camera's 20 s would drop it).
+        leave( tab, 0, 170000 );
+        leave( tab, 1, 170000 );
+        const ReidDecision back = show_on( tab, 0, 4, 170000 + 25LL * 1000 * 1000, 0.45f, 0.0f, 0.893f );
+        CHECK( t, back.decision == ReidDecisionKind::UnboundMatch && back.global_id == 1 );
+
+        // Contested: margin 0.45 - 0.42 = 0.03 < 0.06, or G2 (0.50) ranks above G1 (0.45): no cam 0 prototype.
+        constexpr std::array<std::array<float, 3>, 2> contested { { { 0.45f, 0.42f, 0.788f }, { 0.45f, 0.50f, 0.740f } } };
+        for ( const std::array<float, 3>& v : contested )
+        {
+            tab.reset();
+            bind_g1( tab, true );
+            const ReidDecision d = decide( tab, 0, 2, 150000, v[0], v[1], v[2] );
+            CHECK( t, d.decision == ReidDecisionKind::BoundKeep && d.global_id == 1 );
+            CHECK_NEAR( t, decide( tab, 0, 2, 160000, v[0], v[1], v[2] ).cur_sim, 0.45f, 1e-3f );  // not absorbed
+        }
+    }
+
     // Q1.14 prototype storage keeps cosine similarity within 1e-3 of float32 across 512 dimensions.
     void check_q14_accuracy( TestRun& t )
     {
@@ -1498,6 +1586,8 @@ void test_global_track( TestRun& t )
     check_same_cam_veto( t );
     check_young_slot_floor( t );
     check_unseeded_pooled_gate( t );
+    check_same_cam_clone_merge( t );
+    check_first_on_cam_proto_seeding( t );
     check_q14_accuracy( t );
     check_reid_embedding_types( t );
     check_reid_embedding_errors( t );
