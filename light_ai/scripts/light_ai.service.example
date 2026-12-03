@@ -32,7 +32,7 @@ MemorySwapMax=0
 
 Environment=ENABLE_RT_UNLIMITED=1
 ExecStartPre=+/mnt/nvme_data/linaro/Projects/light/light_ai/scripts/isolate_rt.sh on
-ExecStart=/usr/bin/taskset -c 0-3 /mnt/nvme_data/linaro/Projects/light/light_ai/build/light_ai --config /mnt/nvme_data/linaro/Projects/light/light_ai/build/light_ai.ini
+ExecStart=/usr/bin/taskset -c 0-3 /mnt/nvme_data/linaro/Projects/light/light_ai/build/light_ai --config /mnt/nvme_data/linaro/Projects/light/light_ai/config/light_ai.ini
 ExecStopPost=+/mnt/nvme_data/linaro/Projects/light/light_ai/scripts/isolate_rt.sh off
 
 [Install]

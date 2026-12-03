@@ -1,12 +1,12 @@
 # light_ai production profile template (flat key = value; no [sections]).
-# Copy to build/light_ai.ini and launch via: ./scripts/run.sh [cli-overrides]
+# Copy to config/light_ai.ini (git-ignored, outside build/) and launch via: ./scripts/run.sh [cli-overrides]
 # Flags are opt-in only (true/yes/on/1); comment out a flag line to disable it.
 # Any CLI flag overrides this file; passing --device/--net-src on the CLI
 # replaces the entire source list defined below.
 
 # Video sources (up to 4 total; AutoOrient detects rotated streams automatically)
 device = /dev/video20
-net_src = http://192.168.1.2:8080/video
+net_src = http://<phone-host>:8080/video
 # RTP transport of the rtsp:// sources: tcp (default) | udp | auto (udp first, then tcp)
 # rtsp_transport = tcp
 # Pre-decode jitter buffer for rtsp:// sources, 0..500 ms. Unset: 150 with an rtsp:// source (warned at startup),
