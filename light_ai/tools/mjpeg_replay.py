@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mjpeg_replay.py -- serve a recorded MJPEG clip ONCE, paced, to one HTTP client.
 
-The layer-A replay of the reference detections (reference/README.md, issue #32):
+The layer-A replay of the reference detections (tests/data/README, issue #32):
 light_ai reads the clip through its net source (--net-src http://127.0.0.1:PORT/),
 and every clip frame must be decoded and inferred exactly once, in order.
 The net source drops frames in three places; the server avoids each one:
@@ -12,7 +12,7 @@ The net source drops frames in three places; the server avoids each one:
     pipeline's throughput; the hold (--hold) between part 0 and part 1 covers
     the startup between the prime and the second dequeue (decoder init, the
     rest of the Pipeline ctor, run(), frame 0) -- measured with strace on the
-    board: ~5 ms at --pool 3, ~31 ms at --pool 1 (reference/README.md); the
+    board: ~5 ms at --pool 3, ~31 ms at --pool 1 (tests/data/README); the
     default 0.5 s keeps a wide margin and stays far below the 2 s watchdog
     (NetMjpegSource kPollMs, SourceSet kStallMs);
   - a corrupt frame: every frame is checked here (SOI, EOI, SOF size) first.

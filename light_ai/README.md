@@ -174,6 +174,6 @@ All **32 options** (plus `--help` / `-h`) are shared between the CLI parser and 
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Coding rules (`gate` vs `review`), error/exception policy, comment style, and PR verification gate. |
 | [`CLAUDE.md`](CLAUDE.md) | On-board developer workflow, USB replug commands, and audit stage notes. |
 | [`docs/roadmap.md`](docs/roadmap.md) & [`docs/state.md`](docs/state.md) | Milestone tracker (`M1–M3.10`, `M5`, `M6`), INT8 quantization lineage (`v1–v5`), and A/B validation logs. |
-| [`reference/README.md`](reference/README.md), [`tests/data/README`](tests/data/README), [`misc/README.md`](misc/README.md) | Layer A / Layer B reference detection contracts and local model inventory. |
+| [`tests/data/README`](tests/data/README), [`misc/README.md`](misc/README.md) | Layer A / Layer B reference detection contracts and local model inventory. |
 
 **Licensing:** `light_ai` source code is licensed under the **[MIT License](LICENSE)**. Third-party dependencies (`inih` BSD-3-Clause, DejaVu Sans glyph data (Bitstream Vera license), `rockchip_mpp`/`librga` Apache-2.0, `FFmpeg` LGPL-2.1+/GPL note, `librknnrt.so` proprietary Rockchip runtime, and untracked `YOLOv5` / `OSNet` `.rknn` models) are detailed in **[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)**.
