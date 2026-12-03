@@ -43,7 +43,7 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
   - `--rtsp-transport tcp` (default; `auto` and `udp` remain explicit options), automatic
     `--rtsp-jitter-ms 150` when an `rtsp://` source is configured without an explicit override
     (logged once on stderr), and `~5 Mbit/s` target phone profile.
-  - Production INI (`scripts/light_ai.ini.example`): `net_fps = 0` (VFR paced by fastest
+  - Production INI (`config/light_ai.ini.example`): `net_fps = 0` (VFR paced by fastest
     active source via `p25` over `21` intervals), `nominal_fps = 30`, `net_bitrate = 2000` kbps,
     `net_gop = 75`, `omit_video_pes_length = 0`, SPS VUI `tv` / `bt709`.
 - **Memory & footprint:**

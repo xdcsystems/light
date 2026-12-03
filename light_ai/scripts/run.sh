@@ -3,7 +3,9 @@ set -e
 
 PROJ_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)"
 BIN="$PROJ_ROOT/build/light_ai"
-DEFAULT_CFG="$PROJ_ROOT/build/light_ai.ini"
+# Local profile: config/light_ai.ini (git-ignored). It never lives in build/, which is disposable.
+DEFAULT_CFG="$PROJ_ROOT/config/light_ai.ini"
+LEGACY_CFG="$PROJ_ROOT/build/light_ai.ini"
 ISOLATE_SCRIPT="$PROJ_ROOT/scripts/isolate_rt.sh"
 
 cd "$PROJ_ROOT"
@@ -55,7 +57,11 @@ if [ "$has_config" -eq 0 ]; then
     if [ ! -f "$CFG" ]; then
         echo "run.sh: config not found: $CFG" >&2
         if [ "$CFG" = "$DEFAULT_CFG" ]; then
-            echo "run.sh: copy template first: cp scripts/light_ai.ini.example build/light_ai.ini" >&2
+            if [ -f "$LEGACY_CFG" ]; then
+                echo "run.sh: found the old location $LEGACY_CFG, move it: mv \"$LEGACY_CFG\" \"$DEFAULT_CFG\"" >&2
+            else
+                echo "run.sh: copy template first: cp \"$PROJ_ROOT/config/light_ai.ini.example\" \"$DEFAULT_CFG\"" >&2
+            fi
         fi
         exit 2
     fi

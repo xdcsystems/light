@@ -10,7 +10,8 @@ rules see [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
   The git root is `/mnt/nvme_data/linaro/Projects/light`: the repo also holds `light_control/` and
   `light_sensor/` -- other projects, strictly out of scope: never read for the task, edit, stage,
   or commit anything outside `light_ai/`.
-- User-owned local dirs (never delete or rewrite): `dataset*/`, `venv/`, `artifacts/`, `build-tidy/`.
+- User-owned local dirs and files (never delete or rewrite): `dataset*/`, `venv/`, `artifacts/`, `build-tidy/`,
+  `config/light_ai.ini` (the git-ignored runtime profile `scripts/run.sh` loads; template: `config/light_ai.ini.example`).
 - Everything the project generates stays inside `light_ai/build/` (git-ignored): CMake tree,
   test builds, tidy logs and cache, run logs, CSVs, frames, baselines. Never `/tmp` or home (eMMC
   wears out). Claude Code's own `$TMPDIR` (`/mnt/nvme_data/claude/tmp`, NVMe) is for session scratch only.
