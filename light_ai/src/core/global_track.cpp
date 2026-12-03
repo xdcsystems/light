@@ -311,6 +311,28 @@ namespace
         return m;
     }
 
+    // Picks an older, unlinked merge target for a single-camera clone: prefers a strong same-camera match
+    // (>= sim_thr + kSwitchExtra with kReidMargin), otherwise a cross-camera match (>= xcam_thr with
+    // kCrossCamMargin) on a slot that has no prototype from src_idx yet. Returns -1 if none qualifies.
+    int pick_merge_target( const std::array<GlobalTrack, reid_cfg::kMaxGlobalTracks>& tracks,
+                           const GlobalTrack& cur,
+                           const ReidSplitMatch& xm,
+                           int src_idx,
+                           float sim_thr ) noexcept
+    {
+        const auto eligible = [&]( int slot ) noexcept {
+            return slot >= 0 && tracks[slot].global_id < cur.global_id && ( cur.cannot_link & slot_bit( slot ) ) == 0;
+        };
+        const bool sc_margin = xm.sc_sec < -1.0f || ( xm.sc_best - xm.sc_sec ) >= kReidMargin;
+        if ( eligible( xm.sc_slot ) && xm.sc_best >= ( sim_thr + kSwitchExtra ) && sc_margin )
+            return xm.sc_slot;
+        const bool xc_margin = xm.xc_sec < -1.0f || ( xm.xc_best - xm.xc_sec ) >= kCrossCamMargin;
+        if ( eligible( xm.xc_slot ) && xm.xc_best >= cross_cam_threshold( sim_thr ) && xc_margin &&
+             cam_proto_count( tracks[xm.xc_slot], src_idx ) == 0 )
+            return xm.xc_slot;
+        return -1;
+    }
+
     // The --reid-log record of one apply_result() call; each is a no-op for a null out.
     void open_decision( ReidDecision* out, const ReidResult& res ) noexcept
     {
@@ -664,9 +686,11 @@ int GlobalTrackTable::accumulate_probe( const ReidResult& res, LiveLocal& lv, bo
 }
 
 // A clone: a second identity of a person the gallery already knew, typically born on a camera before it could be
-// matched. It is merged into an older identity of another camera after two confirmations, while the track still
-// resembles its current slot (raw cur_sim >= sim_thr - 0.05) and pooled at least two seed-quality crops. A weaker
-// binding is left to BoundSwitch.
+// matched. It is merged into an older, unlinked identity after two confirmations, while the track still resembles its
+// current slot (raw cur_sim >= sim_thr - 0.05) and pooled at least two seed-quality crops: a strong match on the
+// prototypes of its own camera (same-camera clone, >= sim_thr + kSwitchExtra) wins over one on another camera's
+// prototypes (cross-camera clone, >= xcam_thr, the target has none from this camera yet). A weaker binding is left
+// to BoundSwitch.
 GlobalTrackTable::BoundStep GlobalTrackTable::try_merge_clone( const ReidResult& res,
                                                                LiveLocal& lv,
                                                                int cur_slot,
@@ -680,16 +704,10 @@ GlobalTrackTable::BoundStep GlobalTrackTable::try_merge_clone( const ReidResult&
     if ( !cur_ok || !res.seed_ok || probe_n < 2 || active_on_other_cam( cur, res.src_idx ) || has_other_cam_proto( cur, res.src_idx ) )
         return BoundStep::Skip;
 
-    // Candidates are other identities that another camera knows: ranked before the older / linked checks.
+    // Candidates are ranked on each side before the older / linked checks of pick_merge_target().
     const ReidSplitMatch xm = search_gallery_split( tracks_, res, probe.data(), cur_slot );
-    const int cand = xm.xc_slot;
+    const int cand = pick_merge_target( tracks_, cur, xm, res.src_idx, sim_thr_ );
     if ( cand < 0 )
-        return BoundStep::Skip;
-    const bool margin_ok = xm.xc_sec < -1.0f || ( xm.xc_best - xm.xc_sec ) >= kCrossCamMargin;
-    const bool older_target = tracks_[cand].global_id < cur.global_id;
-    const bool linked = ( cur.cannot_link & slot_bit( cand ) ) != 0;
-    if ( xm.xc_best < cross_cam_threshold( sim_thr_ ) || !margin_ok || !older_target || linked ||
-         cam_proto_count( tracks_[cand], res.src_idx ) != 0 )
         return BoundStep::Skip;
 
     const int cand_gid = tracks_[cand].global_id;
@@ -771,8 +789,13 @@ bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv,
 
     lv.clear_pending();
     GlobalTrack& g = tracks_[cur_slot];
-    // Young slots (< 3 samples) accept poses down to xcam_thr so a pose shift seeds, but a foreign swap does not.
-    if ( res.seed_ok && ( m.cur_sim >= sim_thr_ || ( g.samples < 3 && m.cur_sim >= cross_cam_threshold( sim_thr_ ) ) ) )
+    // With no prototype from this camera yet, cur_sim is a cross-camera similarity.
+    const bool first_on_cam = cam_proto_count( g, res.src_idx ) == 0 && m.best_slot == cur_slot &&
+                              ( m.second_sim < -1.0f || ( m.cur_sim - m.second_sim ) >= kCrossCamMargin );
+    // Young slots (< 3 samples) and a camera's uncontested first prototype accept poses down to xcam_thr, so a pose
+    // shift seeds, but a foreign swap below xcam_thr, or a contested one, does not.
+    if ( res.seed_ok &&
+         ( m.cur_sim >= sim_thr_ || ( ( g.samples < 3 || first_on_cam ) && m.cur_sim >= cross_cam_threshold( sim_thr_ ) ) ) )
         update_protos( g, res.src_idx, res.feat.data(), res.dim );
     if ( has_other_cam_proto( g, res.src_idx ) )
         release_probe( lv );  // a multi-camera identity needs no pooled probe
