@@ -28,6 +28,9 @@ namespace
     constexpr float kCrossCamDelta = 0.20f;
     constexpr float kCrossCamFloor = 0.30f;
     constexpr float kCrossCamMargin = 0.06f;
+    // A cross-camera candidate whose prototypes from the probe's own camera score below this floor is contradicted
+    // there: it is not bound (it still ranks, so it keeps blocking an ambiguous runner-up through xc_sec).
+    constexpr float kSameCamVetoFloor = 0.30f;
     // One crop binds a track without a pooled probe only when it clears its threshold by this much.
     constexpr float kStrongExtra = 0.12f;
     // Crop quality in tensor pixels: smaller or oddly shaped crops give unreliable features.
@@ -575,7 +578,7 @@ void GlobalTrackTable::sync_cam( int src_idx, TrajList& trajs, int64_t ts_us ) n
         item.gen = tr.gen;
         item.frames_since_reid = ( prev >= 0 ) ? ( item.frames_since_reid + 1 ) : reid_cfg::kReidRefreshFrames;
         const int gslot = find_global_by_local( src_idx, tr.id, tr.gen );
-        item.global_slot = gslot;
+        item.rebind( gslot );
         tr.global_id = ( gslot >= 0 ) ? tracks_[gslot].global_id : 0;
         next[out_n++] = item;
     }
@@ -643,11 +646,9 @@ int GlobalTrackTable::accumulate_probe( const ReidResult& res, LiveLocal& lv, bo
     std::copy_n( res.feat.begin(), res.dim, probe.begin() );  // unpooled: score with the raw feature
     if ( poolable && res.seed_ok && lv.probe_slot < 0 )
         lv.probe_slot = static_cast<int8_t>( alloc_probe_slot() );  // -1 with a full pool: unpooled
-    if ( lv.probe_slot < 0 )
-        return 0;
+    if ( lv.probe_slot < 0 || !poolable || !res.seed_ok )
+        return 0;  // probe holds the unpooled raw feature
     ProbeBuf& pb = probe_pool_[lv.probe_slot];
-    if ( !poolable || !res.seed_ok )
-        return pb.count;
     if ( pb.dim != 0 && pb.dim != res.dim )
     {
         pb = ProbeBuf {};
@@ -770,8 +771,8 @@ bool GlobalTrackTable::apply_bound_result( const ReidResult& res, LiveLocal& lv,
 
     lv.clear_pending();
     GlobalTrack& g = tracks_[cur_slot];
-    // The first prototypes seed unconditionally (g.samples < 3): one pose outlier must not lock the EMA out.
-    if ( res.seed_ok && ( m.cur_sim >= sim_thr_ || g.samples < 3 ) )
+    // Young slots (< 3 samples) accept poses down to xcam_thr so a pose shift seeds, but a foreign swap does not.
+    if ( res.seed_ok && ( m.cur_sim >= sim_thr_ || ( g.samples < 3 && m.cur_sim >= cross_cam_threshold( sim_thr_ ) ) ) )
         update_protos( g, res.src_idx, res.feat.data(), res.dim );
     if ( has_other_cam_proto( g, res.src_idx ) )
         release_probe( lv );  // a multi-camera identity needs no pooled probe
@@ -791,10 +792,15 @@ bool GlobalTrackTable::resolve_unbound_candidate( const ReidResult& res,
     if ( c.sec > -1.0f && ( c.best - c.sec ) < c.margin )
     {
         lv.pending_new_hits = 0;
+        lv.clear_pending();
         close_decision( out, ReidDecisionKind::UnboundAmbiguous );
         return false;
     }
-    if ( probe_n < 2 && c.best < c.thr + kStrongExtra && !c.lenient )
+    // Without a probe_pool_ slot (pool full) a seed-quality track confirms on two consecutive hits of one candidate
+    // instead of two pooled crops, so it cannot stay pending forever; a non-seed crop never takes this path.
+    const bool pool_fallback_ok = res.seed_ok && lv.probe_slot < 0 &&
+                                  lv.count_pending( tracks_[c.slot].global_id, false ) >= 2;
+    if ( probe_n < 2 && !pool_fallback_ok && c.best < c.thr + kStrongExtra && !c.lenient )
     {
         lv.pending_new_hits = 0;
         close_decision( out, ReidDecisionKind::UnboundPending );
@@ -803,6 +809,7 @@ bool GlobalTrackTable::resolve_unbound_candidate( const ReidResult& res,
     lv.global_slot = c.slot;
     lv.unbound_attempts = 0;
     lv.pending_new_hits = 0;
+    lv.clear_pending();
     bind_slot( c.slot, res.src_idx, res.local_id, res.gen, res.ts_us );
     if ( res.seed_ok )
         update_protos( tracks_[c.slot], res.src_idx, probe.data(), res.dim );
@@ -811,10 +818,11 @@ bool GlobalTrackTable::resolve_unbound_candidate( const ReidResult& res,
     return true;
 }
 
-// A new global id, seeded with the pooled probe, after kNewConfirmHits consecutive unmatched seed-quality crops. A
-// crop that is not seed-quality neither counts nor mints. The probe slot stays with the track for a later clone merge.
+// A new global id, seeded with the pooled probe, after kNewConfirmHits unmatched seed-quality crops (non-seed misses
+// neither count nor reset). A crop that is not seed-quality never mints. The probe slot stays with the track for a later clone merge.
 bool GlobalTrackTable::alloc_new_global( const ReidResult& res, LiveLocal& lv, const ReidFeat& probe, ReidDecision* out ) noexcept
 {
+    lv.clear_pending();  // a miss drops any unbound candidate seen before
     if ( !res.seed_ok )
     {
         close_decision( out, ReidDecisionKind::UnboundPending );
@@ -852,7 +860,8 @@ bool GlobalTrackTable::alloc_new_global( const ReidResult& res, LiveLocal& lv, c
 }
 
 // Same-camera evidence has precedence: a candidate the track's own camera knows (>= sim_thr) is bound, ambiguous or
-// pending, and the cross-camera search (the lower xcam_thr) runs only without one.
+// pending, and the cross-camera search (the lower xcam_thr) runs only without one. A cross-camera best that has
+// prototypes of this camera scoring below kSameCamVetoFloor is vetoed: the crop counts as a miss.
 bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& lv, ReidDecision* out ) noexcept
 {
     ReidFeat probe {};
@@ -863,7 +872,9 @@ bool GlobalTrackTable::apply_unbound_result( const ReidResult& res, LiveLocal& l
     if ( sm.sc_slot >= 0 && sm.sc_best >= sim_thr_ )
         return resolve_unbound_candidate( res, lv, { sm.sc_slot, sm.sc_best, sm.sc_sec, sim_thr_, kReidMargin, !res.seed_ok },
                                           probe, probe_n, out );
-    if ( sm.xc_slot >= 0 && sm.xc_best >= xcam_thr )
+    const bool xc_hit = sm.xc_slot >= 0 && sm.xc_best >= xcam_thr;
+    const float xc_sc = xc_hit ? best_proto_sim( tracks_[sm.xc_slot], probe.data(), res.dim, res.src_idx ) : kNoSim;
+    if ( xc_hit && ( xc_sc <= kNoSim || xc_sc >= kSameCamVetoFloor ) )
         return resolve_unbound_candidate( res, lv, { sm.xc_slot, sm.xc_best, sm.xc_sec, xcam_thr, kCrossCamMargin, false },
                                           probe, probe_n, out );
     return alloc_new_global( res, lv, probe, out );

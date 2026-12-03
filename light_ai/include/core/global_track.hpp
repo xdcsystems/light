@@ -21,7 +21,7 @@ namespace reid_cfg
         kReidSlots = 4,
         kReidQueueCap = 4,
         kSwitchConfirmHits = 2,
-        kNewConfirmHits = 3,  // consecutive unmatched seed-quality crops required before allocating a new global id
+        kNewConfirmHits = 3,  // unmatched seed-quality crops (non-seed misses neither count nor reset) before a new global id
         kProtosPerCam = 4,
         kMaxProtos = 8,
         kProbePoolCap = 16,   // pooled probe accumulators shared by the unbound / single-camera tracks
@@ -238,7 +238,8 @@ class GlobalTrackTable
 {
     struct LiveLocal
     {
-        // Consecutive confirmations of one candidate in one mode (clone merge or switch).
+        // Consecutive confirmations of one candidate in one mode: clone merge, or switch (also the unbound bind
+        // of a track without a probe_pool_ slot).
         int count_pending( int gid, bool merge ) noexcept
         {
             const bool again = pending_switch_merge == merge && pending_switch_gid == gid;
@@ -252,6 +253,13 @@ class GlobalTrackTable
             pending_switch_gid = 0;
             pending_switch_hits = 0;
             pending_switch_merge = false;
+        }
+        // Sets global_slot; a binding lost here must not leave a switch count for the unbound pool-full fallback.
+        void rebind( int gslot ) noexcept
+        {
+            if ( global_slot >= 0 && gslot < 0 )
+                clear_pending();
+            global_slot = gslot;
         }
 
     public:
@@ -349,7 +357,8 @@ private:
     void release_probe( LiveLocal& lv ) noexcept;
     void release_vanished_probes( int src_idx, const std::array<LiveLocal, reid_cfg::kMaxLocalTracks>& next ) noexcept;
     // Pools res.feat of a seed-quality crop into lv's probe and returns the pooled crop count (0 without a pool
-    // slot); probe is the L2-normalized pooled vector, or res.feat itself without pooling.
+    // slot, or for a crop that is not pooled: not poolable or not seed-quality); probe is the L2-normalized pooled
+    // vector, or res.feat itself without pooling.
     int accumulate_probe( const ReidResult& res, LiveLocal& lv, bool poolable, ReidFeat& probe ) noexcept;
     BoundStep try_merge_clone( const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m,
                                const ReidFeat& probe, int probe_n, ReidDecision* out ) noexcept;

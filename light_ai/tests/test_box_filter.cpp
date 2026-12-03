@@ -85,6 +85,7 @@ namespace
             worst_dx = std::fmax( worst_dx, std::fabs( o.cx - truth.cx ) );
             worst_dy = std::fmax( worst_dy, std::fabs( o.cy - truth.cy ) );
         }
+        CHECK( t, worst_step > 0.0f );  // the jitter does leave the dead zone, or the bounds are vacuous
         CHECK( t, worst_step < max_step );
         CHECK( t, worst_dx <= box_filter::dead_zone( 0, tc, p ) + 1.0f );
         CHECK( t, worst_dy <= box_filter::dead_zone( 1, tc, p ) + 1.0f );
@@ -425,7 +426,7 @@ void test_box_filter( TestRun& t )
     still_under_jitter( t, box_filter::kRawBoxParams, 40.0f, 60.0f, 1.5f );      // a bottle: dz 2 px (the floor)
     still_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 1.0f );  // a person: dz 8.25 / 15 px
     still_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 1.25f );
-    bounded_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 2.0f, 1.0f );
+    bounded_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 2.5f, 3.0f );  // breaks tapered dz, stays bounded
     walk_lag( t, box_filter::kTrackBoxParams, 2.0f, 2.5f );  // brisk walk: the taper (40 px/s) leaves ~1.7 px
     walk_lag( t, box_filter::kTrackBoxParams, 10.0f, 2.5f );
     size_split_suppresses_breathing( t );

@@ -14,7 +14,7 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
 ## Current master Snapshot & Coverage Gaps
 
 - **Verification gate (`master`, `BUILD_ON_A76=auto`):**
-  - Host unit tests (`light_ai_tests`): **`77` suites / `11,718` checks** (`0` failed),
+  - Host unit tests (`light_ai_tests`): **`77` suites / `11,935` checks** (`0` failed),
     including Layer B (`reference_chain`, `44` checks).
   - ThreadSanitizer (`light_ai_tests_tsan`): **`12` suites / `6,336` checks** (`0` failed).
   - Static analysis: 2-pass `clang-tidy` (`main` = `clang-tidy-11`, `rules` = `clang-tidy==23.1.4`
@@ -1182,7 +1182,13 @@ remains in `git log -p docs/state.md`.
   - Split same-cam vs cross-cam scoring (`xcam_thr = clamp(sim_thr - 0.20, 0.30, sim_thr)`, margin `0.06`, strict same-cam
     precedence), cross-cam `try_merge_clone()`, nascent-slot (`samples <= 2`) eviction on `BoundSwitch`, and 3-tier TTL
     (`45 s` multi-cam / `20 s` single-cam / `8 s` provisional).
-- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,888` checks, `12` TSan / `6,336` checks, 2-pass `clang-tidy`
-  `0`, `rules-lint` `272` files / `0` findings); offline K4 `person_jitter` still-frozen `dev_s0` `89.62%` (`lag_p90=7.45 px`),
-  `dev_s1` `96.51%` (`lag_p90=11.18 px`); `GlobalTrackTable` replay (`--reid-thr 0.56`): `dev` `3 -> 1` GID, `holdout`
-  `18 -> 8` GIDs with cross-camera P1 (`G1`) / P2 (`G2`) unification.
+- **PR #204 review fixes:** an unpooled crop (`!seed_ok`, or no pool slot) reports `probe_n = 0`, never the stale
+  `pb.count`; a young slot (`samples < 3`) takes a prototype only from `cur_sim >= xcam_thr` (a crossing swap that does
+  not switch no longer fuses two identities); with `probe_pool_` full a seed-quality track confirms on two consecutive
+  hits of one candidate (no `UnboundPending` livelock; unseeded crops never take this path). Rejected: excluding slots
+  with own-camera prototypes from the cross-camera ranking (replay `dev` `1 -> 2`, `holdout` `8 -> 9` GIDs: the same
+  person re-entering a camera scores `~0.30-0.36` to its own prototypes); kept instead a post-ranking veto
+  (`kSameCamVetoFloor = 0.30`) that leaves `xc_sec` (and `try_merge_clone()`) unchanged.
+- **Offline K4 metrics:** `person_jitter` still-frozen `dev_s0` `89.62%` (`lag_p90=7.45 px`), `dev_s1` `96.51%`
+  (`lag_p90=11.18 px`); `GlobalTrackTable` replay (`--reid-thr 0.56`): `dev` `3 -> 1` GID, `holdout` `18 -> 8` GIDs with
+  cross-camera P1 (`G1`) / P2 (`G2`) unification (per-track GIDs unchanged by the review fixes).

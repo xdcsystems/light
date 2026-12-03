@@ -1195,6 +1195,101 @@ namespace
         // Now that the pool has free slots, cam 1's single-cam bound track acquires a slot on its next seed_ok crop.
         CHECK( t, decide( tab, 1, 99, 330000, 0.0f, 1.0f ).decision == ReidDecisionKind::BoundKeep );
         CHECK( t, tab.probe_pool_used() == 1 );
+
+        // 6. Full pool, no livelock: a 17th seed-quality track (cam 2) matching the cam-1-only G1 in
+        // [xcam_thr, xcam_thr + 0.12) cannot pool two crops, so it confirms on two consecutive hits instead.
+        tab.reset();
+        tab.sync_cam( 0, full_cam0, 400000 );
+        for ( int i = 0; i < reid_cfg::kProbePoolCap; ++i )
+            CHECK( t, decide( tab, 0, i + 1, 400000, 1.0f, 0.0f ).decision == ReidDecisionKind::UnboundPending );
+        CHECK( t, tab.probe_pool_used() == reid_cfg::kProbePoolCap );
+        CHECK( t, show_new( tab, 1, 99, 410000, 0.0f, 1.0f ).global_id == 1 );
+        const std::array<float, 2> v45 = sim_to_x( 0.45f );  // similarity 0.45 to [0, 1, 0] when swapped
+        const ReidDecision hit1 = show_on( tab, 2, 50, 420000, v45[1], v45[0] );
+        CHECK( t, hit1.decision == ReidDecisionKind::UnboundPending && hit1.global_id == 0 );
+        const ReidDecision hit2 = decide( tab, 2, 50, 430000, v45[1], v45[0] );
+        CHECK( t, hit2.decision == ReidDecisionKind::UnboundMatch && hit2.global_id == 1 );
+        CHECK( t, tab.probe_pool_used() == reid_cfg::kProbePoolCap );
+    }
+
+    // Same-camera veto: G1 ([1, 0, 0] on cam 0, A = [0.6, -0.3, 0.742] on cam 1) is a cross-camera candidate of the
+    // cam-0 probe P = [0.1, 0, 0.995] (0.80 to A), but its own cam-0 prototype scores 0.10 < 0.30: (a) P never binds
+    // to G1; (b) G1 still ranks, so with G2 (Q = [0, 0.55, 0.835], cam 1 only, 0.83 to P) on top it stays the xc
+    // runner-up within kCrossCamMargin (0.03) and keeps the bind to G2 ambiguous.
+    void check_same_cam_veto( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.62f );
+        fresh_gallery_of_one( tab, 0.62f );
+        const ReidDecision g1_cam1 = show_on( tab, 1, 2, 120000, 0.6f, -0.3f, 0.742f );  // 0.60 >= 0.54: one crop
+        CHECK( t, g1_cam1.decision == ReidDecisionKind::UnboundMatch && g1_cam1.global_id == 1 );
+        leave( tab, 1, 130000 );
+
+        // (a) 0.80 cross-camera (>= 0.42 + 0.12) would bind on one crop; the veto makes it a miss.
+        const ReidDecision vetoed = show_on( tab, 0, 3, 140000, 0.1f, 0.0f, 0.995f );
+        CHECK( t, vetoed.decision == ReidDecisionKind::UnboundPending && vetoed.global_id == 0 );
+        CHECK( t, vetoed.best_gid == 1 );
+        CHECK_NEAR( t, vetoed.best_sim, 0.80f, 5e-3f );
+        leave( tab, 0, 150000 );
+
+        // G2 on cam 1: 0.46 to G1's cam-1 prototype (< sim_thr), 0 to its cam-0 one, so a new id.
+        CHECK( t, show_new( tab, 1, 4, 160000, 0.0f, 0.55f, 0.835f ).global_id == 2 );
+        leave( tab, 1, 170000 );
+        // (b) G2 is the xc best (0.83), the vetoed G1 the runner-up (0.80): ambiguous, no bind.
+        const ReidDecision amb = show_on( tab, 0, 5, 180000, 0.1f, 0.0f, 0.995f );
+        CHECK( t, amb.decision == ReidDecisionKind::UnboundAmbiguous && amb.global_id == 0 );
+        CHECK( t, amb.best_gid == 2 );
+        CHECK_NEAR( t, amb.second_sim, 0.80f, 5e-3f );
+    }
+
+    // A young slot (< 3 samples) seeds a pose down to xcam_thr, but a seed-quality foreign crop below it (a crossing
+    // swap that does not switch) never becomes a prototype.
+    void check_young_slot_floor( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.62f );
+        TrajList cam0 = one_track( 1 );
+        tab.sync_cam( 0, cam0, 100000 );
+        CHECK( t, decide_new( tab, 0, 1, 100000, 1.0f, 0.0f ).global_id == 1 );  // samples == 1
+        const std::array<float, 2> v15 = sim_to_x( 0.15f );
+        const ReidDecision outlier = decide( tab, 0, 1, 110000, v15[0], v15[1] );
+        CHECK( t, outlier.decision == ReidDecisionKind::BoundKeep && outlier.global_id == 1 );
+        CHECK_NEAR( t, outlier.cur_sim, 0.15f, 1e-3f );
+        // Not absorbed: the outlier still scores ~0.15, not 1.0.
+        CHECK_NEAR( t, decide( tab, 0, 1, 120000, v15[0], v15[1] ).cur_sim, 0.15f, 1e-3f );
+        // A pose shift at 0.50 (>= xcam_thr 0.42) does seed the young slot.
+        const std::array<float, 2> v50 = sim_to_x( 0.50f );
+        CHECK_NEAR( t, decide( tab, 0, 1, 130000, v50[0], -v50[1] ).cur_sim, 0.50f, 1e-3f );
+        CHECK_NEAR( t, decide( tab, 0, 1, 140000, v50[0], -v50[1] ).cur_sim, 1.0f, 1e-3f );
+    }
+
+    // Crops that are not seed-quality never count as pooled evidence: an unbound cam-1 track holding two pooled crops
+    // still waits on an unseeded crop in [xcam_thr, xcam_thr + 0.12), and a fresh track without a probe slot does not
+    // confirm a cross-camera bind on two such crops either.
+    void check_unseeded_pooled_gate( TestRun& t )
+    {
+        GlobalTrackTable tab( 0.62f );
+        const std::array<float, 2> v45 = sim_to_x( 0.45f );
+
+        // pb.count == 2 from two unmatched seed-quality crops (a third would mint), then one unseeded 0.45 crop.
+        fresh_gallery_of_one( tab, 0.62f );
+        CHECK( t, show_on( tab, 1, 2, 120000, 0.0f, 1.0f ).decision == ReidDecisionKind::UnboundPending );
+        CHECK( t, decide( tab, 1, 2, 130000, 0.0f, 1.0f ).decision == ReidDecisionKind::UnboundPending );
+        CHECK( t, tab.probe_pool_used() == 1 );
+        ReidDecision weak {};
+        CHECK( t, !tab.apply_result( unseeded( make_res( 1, 2, 2, 140000, v45[0], v45[1] ) ), &weak ) );
+        CHECK( t, weak.decision == ReidDecisionKind::UnboundPending && weak.global_id == 0 );
+        CHECK_NEAR( t, weak.best_sim, 0.45f, 1e-3f );
+
+        // A fresh track (never seed-quality: no probe slot) stays pending on two consecutive unseeded 0.45 crops.
+        fresh_gallery_of_one( tab, 0.62f );
+        TrajList cam1 = one_track( 3 );
+        tab.sync_cam( 1, cam1, 120000 );
+        for ( int i = 0; i < 2; ++i )
+        {
+            ReidDecision d {};
+            CHECK( t, !tab.apply_result( unseeded( make_res( 1, 3, 3, 120000 + 10000 * i, v45[0], v45[1] ) ), &d ) );
+            CHECK( t, d.decision == ReidDecisionKind::UnboundPending && d.global_id == 0 );
+        }
+        CHECK( t, tab.probe_pool_used() == 0 );
     }
 
     // Q1.14 prototype storage keeps cosine similarity within 1e-3 of float32 across 512 dimensions.
@@ -1400,6 +1495,9 @@ void test_global_track( TestRun& t )
     check_unbound_retry_backoff( t );
     check_seed_ok_gating( t );
     check_probe_pool_lifecycle( t );
+    check_same_cam_veto( t );
+    check_young_slot_floor( t );
+    check_unseeded_pooled_gate( t );
     check_q14_accuracy( t );
     check_reid_embedding_types( t );
     check_reid_embedding_errors( t );
