@@ -691,7 +691,7 @@ under `README.md`. References map to [Platform constraints](architecture.md#veri
 Completed on `fix/audit-p0` (up to `3ccd8ae`, PR #71; merged into `master` in PR #73). See [CLAUDE.md](../CLAUDE.md) and [state.md](state.md) for verification details.
 
 - [x] **Stage 0 — Safety net & reference chain (PR #6, issue #32):**
-      Extracted SDK-free domain types into `include/core/` and `src/core/`, added standalone host unit tests (`tests/CMakeLists.txt`), Layer A MJPEG replay (`misc/ref_evening.mjpeg` + `reference/ref_evening.csv`), and Layer B golden regression (`tests/test_reference_chain.cpp`).
+      Extracted SDK-free domain types into `include/core/` and `src/core/`, added standalone host unit tests (`tests/CMakeLists.txt`), Layer A MJPEG replay (`misc/ref_evening.mjpeg` + `tests/data/ref_evening.csv`), and Layer B golden regression (`tests/test_reference_chain.cpp`).
 - [x] **Stage 1 — Global state removal (PRs #7–#9, #51):**
       Replaced globals with `ProcessEnv` and `SignalWaiter` (`StopFlag`), grouped `Config` by consumer (`sources`, `InferConfig`, `CalConfig`, `StreamConfig`), and injected `const Log&` across all components (leaving `std::cout`/`std::cerr` ownership only in `src/main.cpp`).
 - [x] **Stage 2 — `InferencePool` & `InferSlot` (PR #10):**
@@ -717,7 +717,7 @@ Completed on `fix/audit-p0` (up to `3ccd8ae`, PR #71; merged into `master` in PR
 - [x] **Stage 3 — Encoder PTS/drain, pipeline stride/RGA & perf (`80d424e`, PR #76):**
       Forced `LOW_DELAY` drain and `AVDictionary` CBR/IDR in `H264Encoder`; added `SessionPtsFilter` (`pts_clock.hpp`) for viewer reconnects; propagated real `TensorRef::stride_bytes` across `OverlaySink`/`GpuBoxDrawer`/`NetPreview`; used grow-only `MppDecoder::pkt_buf_` and targeted `DmaSync`.
 - [x] **Stage 4 — Accuracy, tracker tuning & V4L2 `device_caps` (`f1c224a`, PR #77):**
-      Filtered metadata V4L2 nodes via `usb_cap_capture_streaming`; raised `Tracker::kMaxMiss` to `6`, disabled width/height growth on round-2 `anchor_clipped`, and added height-prior relaxation (`kHpDecayStreak = 8`); enabled `YoloDecoder` band-edge recall + deterministic `Box::seq` NMS; skipped `cls == 0` in `BoxSmoother`; re-baselined Layer A (`reference/ref_evening.csv`) and Layer B.
+      Filtered metadata V4L2 nodes via `usb_cap_capture_streaming`; raised `Tracker::kMaxMiss` to `6`, disabled width/height growth on round-2 `anchor_clipped`, and added height-prior relaxation (`kHpDecayStreak = 8`); enabled `YoloDecoder` band-edge recall + deterministic `Box::seq` NMS; skipped `cls == 0` in `BoxSmoother`; re-baselined Layer A (`tests/data/ref_evening.csv`) and Layer B.
 - [x] **Stage 5 — Non-overlapping EN/RU track callouts (`17ede94` + `b518c76`, PR #78):**
       Added `GlyphFont` (8x8 ASCII+Cyrillic `128x96` `GL_ALPHA` atlas, free functions) and `compute_callouts()` 14-candidate pill placer with `--label-lang en|ru`; batched `GpuBoxDrawer` (`4608` verts) and matched CPU fallback (`draw_callouts_cpu`); added `TrackState::global_id` (`display_id()`).
 - [x] **Stage 6 — Cross-camera Re-ID, RGA rotation & 4-source grid (`8c6b879`, PR #79):**

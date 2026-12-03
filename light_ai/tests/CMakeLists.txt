@@ -140,7 +140,7 @@ add_executable(light_ai_tests
 )
 # Same inih switch as the main target: the config-file handler relies on it.
 target_compile_definitions(light_ai_tests PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
-# The MJPEG fixtures (tests/data/, see its README): read at run time from the source tree.
+# The fixtures (tests/data/, see its README): read at run time from the source tree.
 target_compile_definitions(light_ai_tests PRIVATE LIGHT_AI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 target_include_directories(light_ai_tests PRIVATE

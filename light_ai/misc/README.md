@@ -9,7 +9,7 @@ For model conversion/licensing details, see [`THIRD_PARTY_LICENSES.md`](../THIRD
 - `rknn_toolkit_lite2-2.5.0-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl`  
   Offline Python wheel for `rknn-toolkit-lite2==2.5.0` (`aarch64`, `cp39`), downloaded and SHA-256 verified by [`scripts/install_rknn.sh`](../scripts/install_rknn.sh).
 - `ref_evening.mjpeg`  
-  Reference 1,063-frame MJPEG test clip used by Layer A regression checks ([`reference/README.md`](../reference/README.md)).
+  Reference 1,063-frame MJPEG test clip used by Layer A regression checks ([`tests/data/README`](../tests/data/README)).
 
 ## Models (Located in `misc/`)
 

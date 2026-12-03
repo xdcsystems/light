@@ -77,17 +77,17 @@ namespace box_filter
     // inline function of a header.
     //
     // BoxSmoother, raw YOLO boxes of mostly static objects: jitter 2-4 px median,
-    // 5-9 px p90 frame to frame (chairs in reference/ref_evening.csv) -- a low still
+    // 5-9 px p90 frame to frame (chairs in tests/data/ref_evening.csv) -- a low still
     // cutoff and a 2 % dead zone.
     constexpr BoxFilterParams kRawBoxParams { 0.5f, 0.01f, 1.0f, 0.02f, 2.0f, 0.5f };
     // OverlaySink, person boxes from the Kalman posterior, already smooth in
     // position: a higher still cutoff and speed gain than the raw boxes keep the box
     // on a walking person (the dead zone still holds a standing one still). cx / cy
-    // values: the Optuna fit on reference/ref_evening.csv, together with Tracker's
+    // values: the Optuna fit on tests/data/ref_evening.csv, together with Tracker's
     // kQAccel / kRMeas (tests/data/README); that fit used this one clip only.
     // w / h have a calmer profile of their own: the breathing of the size is most of
     // the jitter of a standing person. Chosen offline on 2-camera clips and
-    // reference/ref_evening.csv.
+    // tests/data/ref_evening.csv.
     // Scale-aware set (K4, CandF3_scale_aware): a wide dead zone on the size axes and a
     // fraction-of-size one on position hold a standing person still at any distance; the
     // position dead zone tapers away between 15 and 50 px/s so a walk is followed.
