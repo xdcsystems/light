@@ -1,6 +1,6 @@
 // Golden test of the time-dependent half of the reference detections (issue #32,
-// layer B; reference/README.md). Recorded raw detections of the reference clip
-// (tests/data/ref_evening_raw.csv, a slice of reference/ref_evening.csv) go through
+// layer B; tests/data/README). Recorded raw detections of the reference clip
+// (tests/data/ref_evening_raw.csv, a slice of tests/data/ref_evening.csv) go through
 // the chain of Pipeline::publish_oldest() + OverlaySink with FIXED timestamps:
 //   BoxSmoother::update( raw -> sm ), Tracker::update( raw, ts -> tracks ),
 //   BoxMapper::fill( sm, tracks, tracker, boxes, lb, sx, sy, ts ) at the production
@@ -67,7 +67,7 @@
 
 namespace
 {
-    constexpr int64_t kStepUs = 47037;      // the clip's frame period: 1063 frames in 50 s (reference/README.md)
+    constexpr int64_t kStepUs = 47037;      // the clip's frame period: 1063 frames in 50 s (tests/data/README)
     constexpr int64_t kJumpUs = 1200000;    // the stall at a cut of the fixture
     constexpr int64_t kDtClampUs = 500000;  // Tracker kDtMaxMs, for the coverage check only
     enum : int

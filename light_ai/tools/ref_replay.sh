@@ -1,5 +1,5 @@
 #!/bin/bash
-# ref_replay.sh: one layer-A replay of the reference detections (reference/README.md, issue #32).
+# ref_replay.sh: one layer-A replay of the reference detections (tests/data/README, issue #32).
 # Serves CLIP through tools/mjpeg_replay.py on loopback, runs light_ai on it with no viewer
 # (recognition only) and --box-log OUT, and proves the run drop-free: every clip frame
 # decoded and inferred exactly once, in order (pipeline frame N = clip frame N).

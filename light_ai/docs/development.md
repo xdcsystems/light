@@ -148,7 +148,7 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
 - **Replay, verification & benchmarks (`tools/`):**
   - [`tools/reid_smoke.cpp`](../tools/reid_smoke.cpp) — 5-second hardware Re-ID smoke (`build/reid_smoke [--model <path>] [--core <mask>]`, default `misc/osnet_x1_0_msmt17_bnneck_fused.rknn`, core `4`): RGA `crop_resize` of two synthetic frames into one input slot (`A1 -> B1 -> A2 -> B2`), DMA sync, NPU run; exit `0` PASS (`sim(A1,A2)`, `sim(B1,B2)` `> 0.99`, `sim(A,B)` `< 0.70`, every element finite), `1` FAIL, `2` bad command line, `3` startup failure. Run it on the board after any change in `src/npu/`, `src/media/rga*`, `reid*`, never while `light_ai` runs (both submit to NPU core 2).
   - [`tools/person_jitter.cpp`](../tools/person_jitter.cpp) — person display-jitter and lag probe over a `--box-log` CSV (`build/person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]`), built by CMake.
-  - [`tools/ref_replay.sh`](../tools/ref_replay.sh) + [`tools/mjpeg_replay.py`](../tools/mjpeg_replay.py) — Layer A drop-free MJPEG regression replay (`reference/ref_evening.csv`).
+  - [`tools/ref_replay.sh`](../tools/ref_replay.sh) + [`tools/mjpeg_replay.py`](../tools/mjpeg_replay.py) — Layer A drop-free MJPEG regression replay (`tests/data/ref_evening.csv`).
   - [`tools/oracle_check.py`](../tools/oracle_check.py) — C++ `--box-log` vs. Python RKNNLite parity verifier over `--cal` PPM dumps.
   - [`tools/ab_run.py`](../tools/ab_run.py), [`tools/compare.py`](../tools/compare.py), [`tools/list_missed.py`](../tools/list_missed.py) — offline model A/B comparison scripts.
   - [`tools/bench_npu.c`](../tools/bench_npu.c), [`tools/bench_npu_pool.cpp`](../tools/bench_npu_pool.cpp) — pure NPU throughput microbenchmarks.

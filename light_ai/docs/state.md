@@ -21,7 +21,7 @@ open risks, INT8 build history, and condensed decision logs. Section links map t
     in `venv/`, `98` self-test hits) **`0` findings**; `scripts/rules_lint.sh`
     **`272` files, `0` findings** (`7` allowed in `scripts/rules_allow.txt`).
 - **Authoritative Layer A baseline:**
-  - `reference/ref_evening.csv` (`1063` frames, `311,152` bytes), SHA-256
+  - `tests/data/ref_evening.csv` (`1063` frames, `311,152` bytes), SHA-256
     `6bbc3d74bccfadb2be64fe7edcc00441cc07eef7282a754fc379983d11b3f24e`
     (`--pool 1` and `--pool 3` `cmp`-identical).
   - Re-baselined in `fix/rga-color-range-and-vui` after switching `RgaResizer` to
@@ -780,7 +780,7 @@ remains in `git log -p docs/state.md`.
     unchanged (`Y` mode `127`, text min `15`).
   - Live dark-scene check (`90` decoded frames): pixels with `Y <= 16` fell `17.80% -> 0.059%`;
     `Y == 16` share of `Y <= 40` fell `56.28% -> 0.12%`.
-- **YOLOv5 A/B & Layer A re-baseline (`reference/ref_evening.csv`):**
+- **YOLOv5 A/B & Layer A re-baseline (`tests/data/ref_evening.csv`):**
   - `person` detections `557 -> 567` (`+1.8%`, `566` frames): `+12` visually verified dark
     silhouettes on formerly empty frames (`conf 0.259..0.598`, median `0.457`), `-3`
     borderline drops (`0.251..0.273`), `554` matched pairs (`IoU` median `0.974`).

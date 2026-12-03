@@ -1,5 +1,5 @@
 // tools/person_jitter.cpp -- the jitter of the displayed person box on the Layer A
-// replay (#97 item 4). Layer A (reference/ref_evening.csv, the --box-log of the
+// replay (#97 item 4). Layer A (tests/data/ref_evening.csv, the --box-log of the
 // replay) has no person display boxes: BoxSmoother skips cls 0, and Layer B
 // (tests/test_reference_chain.cpp) stops at the tracker output (post == trajs).
 // This probe feeds every `raw` line of the CSV through the real chain of the
@@ -39,7 +39,7 @@
 // Build and run (from light_ai/): CMakeLists.txt builds it with the rest of the
 // project as build/person_jitter (./scripts/build.sh).
 //   ./build/person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]   (options in any order)
-//   ./build/person_jitter reference/ref_evening.csv
+//   ./build/person_jitter tests/data/ref_evening.csv
 
 #include <algorithm>
 #include <cerrno>
@@ -61,7 +61,7 @@
 
 namespace
 {
-    constexpr int64_t kStepUs = 47037;  // the clip's frame period: 1063 frames in 50 s (reference/README.md)
+    constexpr int64_t kStepUs = 47037;  // the clip's frame period: 1063 frames in 50 s (tests/data/README)
     constexpr float kStillPxS = 20.0f;  // a still person: posterior speed below 20 px/s (~0.9 px per frame)
     constexpr float kLagMinIou = 0.3f;  // a raw box below this IoU with the posterior is not the track's
 
