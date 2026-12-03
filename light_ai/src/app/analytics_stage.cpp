@@ -260,7 +260,7 @@ void AnalyticsStage::run_reid_stage( const FrameView& view, int frame, bool rga_
             continue;
         }
         const ReidJob job { rslot, view.src_idx, reqs[i].local_id, reqs[i].gen,
-                            view.ts_us, frame, reqs[i].srect.w, reqs[i].srect.h };
+                            view.ts_us, frame, reqs[i].srect.w, reqs[i].srect.h, reqs[i].seed_ok };
         if ( reid_worker_->submit( job ) )
         {
             ++reid_perf_.crops;

@@ -179,6 +179,7 @@ private:
             res.frame = job.frame;
             res.crop_w = job.crop_w;
             res.crop_h = job.crop_h;
+            res.seed_ok = job.seed_ok;
             res.ok = runner_( job, res );
             // Decrement inflight and publish Free BEFORE enqueueing result (immune to results_ eviction).
             if ( job.src_idx >= 0 && job.src_idx < reid_cfg::kMaxSources )
