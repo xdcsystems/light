@@ -48,6 +48,11 @@ struct BoxFilterParams
     float size_d_cutoff_hz = 0.0f;    // <= 0 -> use d_cutoff_hz
     float size_dz_frac = -1.0f;       // < 0  -> use dz_frac
     float size_dz_min_px = -1.0f;     // < 0  -> use dz_min_px
+    // Opt-in speed taper of the POSITION dead zone (cx, cy only): full dead zone below
+    // dz_taper_lo_pxs, linearly down to 0 at dz_taper_hi_pxs, so a walking person is not
+    // held back by the backlash while a standing one stays still. 0 / 0 = disabled.
+    float dz_taper_lo_pxs = 0.0f;  // position speed (px/s) where deadzone taper starts (0 = disabled)
+    float dz_taper_hi_pxs = 0.0f;  // position speed (px/s) where position deadzone tapers to 0
 };
 
 // Center + size box (the TrackState convention).
@@ -83,9 +88,13 @@ namespace box_filter
     // w / h have a calmer profile of their own: the breathing of the size is most of
     // the jitter of a standing person. Chosen offline on 2-camera clips and
     // reference/ref_evening.csv.
+    // Scale-aware set (K4, CandF3_scale_aware): a wide dead zone on the size axes and a
+    // fraction-of-size one on position hold a standing person still at any distance; the
+    // position dead zone tapers away between 15 and 50 px/s so a walk is followed.
     constexpr BoxFilterParams kTrackBoxParams {
-        2.245f, 0.35f, 4.259f, 0.004f, 1.185f, 0.5f,
-        0.6f,   0.01f, 1.0f,   0.02f,  2.5f
+        3.5f, 0.80f, 4.259f, 0.025f, 3.5f, 0.5f,
+        3.0f, 0.10f, 1.0f,   0.12f,  6.0f,
+        15.0f, 50.0f
     };
 
     // One axis of the One-Euro filter.
@@ -127,6 +136,20 @@ namespace box_filter
         const BoxFilterParams ap = axis_params( i, p );
         const float size = ( i == 0 || i == 2 ) ? f[2] : f[3];
         return std::max( ap.dz_min_px, ap.dz_frac * size );
+    }
+
+    // dead_zone() of axis i, tapered by the filtered axis speed dx (px/s) on the position axes (i < 2)
+    // when the profile opts in (dz_taper_hi_pxs > dz_taper_lo_pxs); the size axes are never tapered.
+    inline float tapered_dead_zone( int axis, const float f[kAxes], float dx, const BoxFilterParams& p ) noexcept
+    {
+        const float dz = dead_zone( axis, f, p );
+        if ( axis < 2 && p.dz_taper_hi_pxs > p.dz_taper_lo_pxs && p.dz_taper_hi_pxs > 0.0f )
+        {
+            const float scale = std::clamp(
+                ( p.dz_taper_hi_pxs - std::fabs( dx ) ) / ( p.dz_taper_hi_pxs - p.dz_taper_lo_pxs ), 0.0f, 1.0f );
+            return dz * scale;
+        }
+        return dz;
     }
 
     // The One-Euro smoothing factor of a first-order low-pass at cutoff_hz.
@@ -194,7 +217,7 @@ public:
             f[i] = box_filter::one_euro( ax_[i], v[i], dt_s, box_filter::axis_params( i, p ) );
         for ( int i = 0; i < kAxes; ++i )
         {
-            const float dz = box_filter::dead_zone( i, f, p );
+            const float dz = box_filter::tapered_dead_zone( i, f, ax_[i].dx, p );
             out_[i] = std::clamp( out_[i], f[i] - dz, f[i] + dz );
         }
     }

@@ -21,9 +21,10 @@ namespace reid_cfg
         kReidSlots = 4,
         kReidQueueCap = 4,
         kSwitchConfirmHits = 2,
-        kNewConfirmHits = 2,  // consecutive unmatched crops required before allocating a new global id
-        kProtosPerCam = 2,
-        kMaxProtos = 4,
+        kNewConfirmHits = 3,  // consecutive unmatched seed-quality crops required before allocating a new global id
+        kProtosPerCam = 4,
+        kMaxProtos = 8,
+        kProbePoolCap = 16,   // pooled probe accumulators shared by the unbound / single-camera tracks
         kReidRefreshFrames = 15,
         kReidStableFrames = 30,
         kReidStableSamples = 5,
@@ -43,6 +44,9 @@ struct ReidJob
     int frame = -1;
     int crop_w = 0;
     int crop_h = 0;
+    // Seed-quality crop (see GlobalTrackTable::select_crops): may seed or refine a gallery prototype. A crop that
+    // is only good enough to match (seed_ok == false) never mints a new global id and never stores a prototype.
+    bool seed_ok = true;
 };
 
 struct ReidResult
@@ -58,6 +62,7 @@ struct ReidResult
     int frame = -1;
     int crop_w = 0;
     int crop_h = 0;
+    bool seed_ok = true;  // copied from the job
 };
 
 // The branch GlobalTrackTable::apply_result() took for one result.
@@ -132,6 +137,7 @@ struct ReidCropReq
     int local_id = 0;
     uint32_t gen = 0;
     LbGeom srect {};
+    bool seed_ok = true;
 };
 
 struct LocalBinding
@@ -142,13 +148,13 @@ struct LocalBinding
     bool active = false;
 };
 
-// One L2-normalized appearance of a global track as one camera saw it.
+// One L2-normalized appearance of a global track as one camera saw it, quantized to Q1.14 (value * 16384).
 struct ReidProto
 {
     bool used = false;
     int src_idx = 0;
     int samples = 0;
-    std::array<float, reid_cfg::kReidDimMax> feat {};
+    std::array<int16_t, reid_cfg::kReidDimMax> feat {};
 };
 
 struct GlobalTrack
@@ -171,18 +177,46 @@ bool l2_normalize( float* vec, int dim ) noexcept;
 // Inner product of two unit feature vectors (cosine similarity).
 float dot_feature( const float* a, const float* b, int dim ) noexcept;
 
-// best / second / cur rank every candidate. The *_other_* triple skips the track's own slot, so a
-// clone merge sees its best outside candidate even while the clone itself scores higher.
+// Q1.14 prototype helpers (value * 16384, clamped to +-32767): unit vectors keep ~1e-4 cosine accuracy.
+// quantize_q14 writes dim values; dot_q14 is the inner product of a float vector with a Q1.14 one;
+// ema_update_q14 folds a unit vector into a prototype (0.80 old + 0.20 new, renormalized), false on a bad vector.
+void quantize_q14( const float* src, int16_t* dst, int dim ) noexcept;
+float dot_q14( const float* a, const int16_t* q, int dim ) noexcept;
+bool ema_update_q14( int16_t* proto, const float* vec, int dim ) noexcept;
+
+// best / second / cur rank every candidate (switch decisions of a bound track).
 struct ReidSimMatch
 {
     int best_slot = -1;
     float best_sim = -2.0f;
     float second_sim = -2.0f;
     float cur_sim = -2.0f;
-    int best_other_slot = -1;
-    float best_other_sim = -2.0f;
-    float second_other_sim = -2.0f;
 };
+
+// The gallery ranked twice for one probe: over the prototypes the track's own camera stored (sc), and over the
+// ones of every other camera (xc). A slot may rank in both. Slot -1: no candidate; second -2: no runner-up.
+struct ReidSplitMatch
+{
+    int sc_slot = -1;
+    float sc_best = -2.0f;
+    float sc_sec = -2.0f;
+    int xc_slot = -1;
+    float xc_best = -2.0f;
+    float xc_sec = -2.0f;
+};
+
+// One gallery candidate of an unbound track with the threshold and margin it has to clear.
+struct ReidCandidate
+{
+    int slot = -1;
+    float best = -2.0f;
+    float sec = -2.0f;      // runner-up on the same side, -2: none
+    float thr = 0.0f;
+    float margin = 0.0f;
+    bool lenient = false;   // binds on one crop without the strong-match bonus
+};
+
+using ReidFeat = std::array<float, reid_cfg::kReidDimMax>;
 
 struct CropBounds
 {
@@ -229,8 +263,19 @@ class GlobalTrackTable
         int pending_switch_hits = 0;
         bool pending_switch_merge = false;
         uint8_t pending_new_hits = 0;
+        int8_t probe_slot = -1;  // index into probe_pool_, -1: none (keeps a 2 KiB probe off the sync_cam() stack)
         int frames_since_reid = 0;
         int unbound_attempts = 0;
+    };
+    static_assert( sizeof( LiveLocal ) <= 40, "sync_cam() copies LiveLocal[kMaxLocalTracks] on the RT stack" );
+
+    // Running sum of the seed-quality crops of one unbound or single-camera track (normalized on use).
+    struct ProbeBuf
+    {
+        bool used = false;
+        int dim = 0;
+        int count = 0;
+        std::array<float, reid_cfg::kReidDimMax> sum {};
     };
 
     // One rule for a bound track: not met, met but unconfirmed, or applied.
@@ -247,8 +292,9 @@ public:
     void set_sim_thr( float thr ) noexcept { sim_thr_ = thr; }
     void reset() noexcept;
 
-    // Synchronizes camera `src_idx`: deactivates vanished tracks, evicts expired
-    // global tracks (> 45 s), and writes TrackState::global_id onto live trajs.
+    // Synchronizes camera `src_idx`: deactivates vanished tracks, evicts expired global tracks (inactive for
+    // > 45 s with prototypes of two cameras, > 20 s with one camera, > 8 s while barely sampled) and writes
+    // TrackState::global_id onto live trajs.
     void sync_cam( int src_idx, TrajList& trajs, int64_t ts_us ) noexcept;
 
     // Writes current global_id onto live trajs without advancing frame counters.
@@ -267,6 +313,8 @@ public:
     // Quality gate: at least 40 x 112 tensor pixels with height / width in 1.0..4.5.
     // Clipped (touching the band edge, or squeezed below its height prior) and occluded
     // (IoU with a peer track >= 0.30) tracks are refused here, so results are always clean.
+    // Each request carries seed_ok: width >= 80 and height / width <= 3.4 tensor pixels. Smaller or
+    // thinner crops may still match the gallery but never seed a prototype or a new global id.
     int select_crops( int src_idx,
                       const TrajList& trajs,
                       const LbGeom& lb,
@@ -282,6 +330,9 @@ public:
 
     int active_global_count() const noexcept;
 
+    // Diagnostics and tests: how many probe_pool_ slots are taken.
+    int probe_pool_used() const noexcept;
+
 private:
     int find_live_idx( int src_idx, int local_id, uint32_t gen ) const noexcept;
     int find_global_by_local( int src_idx, int local_id, uint32_t gen ) const noexcept;
@@ -291,11 +342,24 @@ private:
     void link_live_on_cam( int src_idx, int gslot ) noexcept;
     void update_protos( GlobalTrack& g, int src_idx, const float* feat, int dim ) noexcept;
     void sync_global_entry( int s, int src_idx, const TrajList& trajs, int64_t ts_us ) noexcept;
-    BoundStep try_merge_clone( const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept;
-    void merge_slots( int from, int into, const ReidResult& res, LiveLocal& lv ) noexcept;
+    // probe_pool_ lifecycle: the slot is taken on the first seed-quality crop of an unbound (or single-camera)
+    // track and given back on a bind to a multi-camera identity, a merge, a switch, the track's death or reset().
+    int alloc_probe_slot() noexcept;
+    void release_probe_slot( int slot ) noexcept;
+    void release_probe( LiveLocal& lv ) noexcept;
+    void release_vanished_probes( int src_idx, const std::array<LiveLocal, reid_cfg::kMaxLocalTracks>& next ) noexcept;
+    // Pools res.feat of a seed-quality crop into lv's probe and returns the pooled crop count (0 without a pool
+    // slot); probe is the L2-normalized pooled vector, or res.feat itself without pooling.
+    int accumulate_probe( const ReidResult& res, LiveLocal& lv, bool poolable, ReidFeat& probe ) noexcept;
+    BoundStep try_merge_clone( const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m,
+                               const ReidFeat& probe, int probe_n, ReidDecision* out ) noexcept;
+    void merge_slots( int from, int into, const ReidResult& res, const ReidFeat& probe, LiveLocal& lv ) noexcept;
     BoundStep try_switch_bound( const ReidResult& res, LiveLocal& lv, int cur_slot, const ReidSimMatch& m, ReidDecision* out ) noexcept;
     bool apply_bound_result( const ReidResult& res, LiveLocal& lv, int cur_slot, ReidDecision* out ) noexcept;
     bool apply_unbound_result( const ReidResult& res, LiveLocal& lv, ReidDecision* out ) noexcept;
+    bool resolve_unbound_candidate( const ReidResult& res, LiveLocal& lv, const ReidCandidate& c, const ReidFeat& probe,
+                                    int probe_n, ReidDecision* out ) noexcept;
+    bool alloc_new_global( const ReidResult& res, LiveLocal& lv, const ReidFeat& probe, ReidDecision* out ) noexcept;
     bool try_pick_crop( int src_idx,
                         const TrajList& trajs,
                         int k,
@@ -311,6 +375,9 @@ private:
 private:
     std::array<GlobalTrack, reid_cfg::kMaxGlobalTracks> tracks_ {};
     std::array<std::array<LiveLocal, reid_cfg::kMaxLocalTracks>, reid_cfg::kMaxSources> live_ {};
+    std::array<ProbeBuf, reid_cfg::kProbePoolCap> probe_pool_ {};
     int next_global_id_ = 1;
     float sim_thr_ = 0.62f;
 };
+
+static_assert( sizeof( GlobalTrackTable ) <= 700 * 1024, "GlobalTrackTable must fit stack budget" );

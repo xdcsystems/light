@@ -1166,3 +1166,23 @@ remains in `git log -p docs/state.md`.
   `sim_ab=0.1411`); S1 65 s `--cpu-draw --pool 3` + Re-ID + H.264 TCP loopback viewer (`smoke_rc=124`, `1275` frames /
   `19.779 FPS`, `1102` decoded viewer frames, `4–6` dets/frame, `cmp_max=0.5 ms`, `h264_max=1.2 ms`, `0` warn/err, steady
   `deadline_miss=0`, `minflt=0, majflt=0`, `0` new `dmesg -T` errors).
+
+#### `#84` Stage 1 (K4) Tracker Anti-Jitter & Cross-Camera Re-ID (`fix/k4-tracker-reid`, 2026-12-03)
+
+- **Tracker anti-jitter (`include/core/box_filter.hpp`, `tests/test_box_filter.cpp`):** Added opt-in position-only speed
+  taper (`dz_taper_lo_pxs` / `dz_taper_hi_pxs`, default `0`) and `tapered_dead_zone()` (leaving `kRawBoxParams`,
+  `BoxSmoother`, and `reference_chain` untouched). Updated `kTrackBoxParams` to scale-aware `CandF3_scale_aware`
+  (`3.5 / 0.80`, `dz 2.5% / 3.5 px`, size `12% / 6.0 px`, taper `[15, 50] px/s`).
+- **Cross-camera Re-ID (`global_track.{hpp,cpp}`, `reid_queue.hpp`, `analytics_stage.cpp`, `test_global_track.cpp`):**
+  - Quantized `ReidProto::feat` to Q1.14 `int16_t` (`kProtosPerCam=4`, `kMaxProtos=8`, `kNewConfirmHits=3`,
+    `sizeof(GlobalTrackTable)=573,896 B / 560.45 KiB`); added `probe_pool_[16]` (`int8_t probe_slot` in `LiveLocal`) for
+    zero-stack-storm multi-crop pooling across `UnboundPending` and single-cam `UnboundNew`.
+  - Plumbed `seed_ok` (`w >= 80 && ar <= 3.4` in `select_crops()`, keeping quality gate `40x112`, `ar<=4.5`, clipped/occluded
+    unchanged): non-seed crops match without updating prototypes or minting GIDs.
+  - Split same-cam vs cross-cam scoring (`xcam_thr = clamp(sim_thr - 0.20, 0.30, sim_thr)`, margin `0.06`, strict same-cam
+    precedence), cross-cam `try_merge_clone()`, nascent-slot (`samples <= 2`) eviction on `BoundSwitch`, and 3-tier TTL
+    (`45 s` multi-cam / `20 s` single-cam / `8 s` provisional).
+- **Verification:** `./scripts/build.sh` PASS (`77` unit / `11,888` checks, `12` TSan / `6,336` checks, 2-pass `clang-tidy`
+  `0`, `rules-lint` `272` files / `0` findings); offline K4 `person_jitter` still-frozen `dev_s0` `89.62%` (`lag_p90=7.45 px`),
+  `dev_s1` `96.51%` (`lag_p90=11.18 px`); `GlobalTrackTable` replay (`--reid-thr 0.56`): `dev` `3 -> 1` GID, `holdout`
+  `18 -> 8` GIDs with cross-camera P1 (`G1`) / P2 (`G2`) unification.

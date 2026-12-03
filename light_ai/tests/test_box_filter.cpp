@@ -108,7 +108,7 @@ namespace
     // follows a walk, and a set with unset size_* fields equals its explicit symmetric twin.
     void size_split_suppresses_breathing( TestRun& t )
     {
-        const BoxFilterParams no_split { 2.245f, 0.35f, 4.259f, 0.004f, 1.185f, 0.5f };
+        const BoxFilterParams no_split { 2.245f, 0.35f, 4.259f, 0.004f, 1.185f, 0.5f };  // the former track set, no size profile
         BoxFilter f;
         BoxFilter f_no_split;
         const BoxCWH start { 400.0f, 300.0f, 100.0f, 200.0f };
@@ -135,13 +135,15 @@ namespace
         CHECK( t, moved_no_split > 0 );  // the same breathing moves a box without the size profile
         CHECK( t, x_true - f.out().cx < 2.5f );
 
-        // The size dead zone: 2.5 px at least, 2 % of the box size on the axis; cx keeps its own.
+        // The scale-aware dead zones of kTrackBoxParams: size axes 6 px at least / 12 % of the box size on the
+        // axis; cx keeps its own (3.5 px at least / 2.5 %).
         const float wide[BoxFilter::kAxes] = { 400.0f, 300.0f, 330.0f, 600.0f };
         const float small[BoxFilter::kAxes] = { 400.0f, 300.0f, 50.0f, 50.0f };
-        CHECK_NEAR( t, box_filter::dead_zone( 2, wide, box_filter::kTrackBoxParams ), 6.6f, 1e-4f );
-        CHECK_NEAR( t, box_filter::dead_zone( 3, wide, box_filter::kTrackBoxParams ), 12.0f, 1e-4f );
-        CHECK_NEAR( t, box_filter::dead_zone( 2, small, box_filter::kTrackBoxParams ), 2.5f, 1e-6f );
-        CHECK_NEAR( t, box_filter::dead_zone( 0, wide, box_filter::kTrackBoxParams ), 1.32f, 1e-4f );
+        CHECK_NEAR( t, box_filter::dead_zone( 2, wide, box_filter::kTrackBoxParams ), 39.6f, 1e-3f );
+        CHECK_NEAR( t, box_filter::dead_zone( 3, wide, box_filter::kTrackBoxParams ), 72.0f, 1e-3f );
+        CHECK_NEAR( t, box_filter::dead_zone( 0, wide, box_filter::kTrackBoxParams ), 8.25f, 1e-4f );
+        CHECK_NEAR( t, box_filter::dead_zone( 2, small, box_filter::kTrackBoxParams ), 6.0f, 1e-5f );
+        CHECK_NEAR( t, box_filter::dead_zone( 0, small, box_filter::kTrackBoxParams ), 3.5f, 1e-6f );
 
         const BoxFilterParams twin { 0.5f, 0.01f, 1.0f, 0.02f, 2.0f, 0.5f, 0.5f, 0.01f, 1.0f, 0.02f, 2.0f };
         BoxFilter f_raw;
@@ -184,11 +186,16 @@ namespace
         CHECK( t, f.out().cy == 200.0f && f.out().w == 80.0f && f.out().h == 120.0f );
     }
 
-    // A box stands for 30 frames, then walks at spd px/frame. The output starts
-    // within a few frames, then moves every frame, never faster than 1.15x the walk
-    // (no catch-up burst), and the lag stays bounded.
+    // A box stands for 30 frames, then walks at spd px/frame. The output starts within a few frames, then
+    // moves every frame and never steps back; the lag stays bounded. kRawBoxParams (no taper): never faster
+    // than 1.15x the walk (no catch-up burst), starts within 6 px of walk. kTrackBoxParams (dz_min_px 3.5 and
+    // the opt-in [15, 50] px/s taper): the dead zone shrinks as the walk speeds up, so the output may release a
+    // little faster (<= 1.35x) and starts within dz_min_px + 0.5 px of walk.
     void slow_walk( TestRun& t, const BoxFilterParams& p, float spd )
     {
+        const bool tapered = p.dz_taper_hi_pxs > p.dz_taper_lo_pxs;
+        const float max_burst = tapered ? 1.35f : 1.15f;
+        const float max_first_walk_px = tapered ? ( p.dz_min_px + 0.5f ) : 6.0f;
         BoxFilter f;
         f.reset( BoxCWH { 140.0f, 160.0f, 80.0f, 120.0f } );
         for ( int k = 0; k < 30; ++k )
@@ -212,10 +219,69 @@ namespace
             prev = f.out().cx;
         }
         CHECK( t, first_move > 0 && first_move <= 20 );  // starts within 1 s...
-        CHECK( t, static_cast<float>( first_move - 1 ) * spd <= 6.0f );  // ...and within 6 px of walk
+        CHECK( t, static_cast<float>( first_move - 1 ) * spd <= max_first_walk_px );  // ...and within a few px of walk
         CHECK( t, frozen_after == 0 );
-        CHECK( t, max_step <= 1.15f * spd );
-        CHECK( t, x_true - f.out().cx <= 9.0f );  // lag: the dead zone (2 px) + the low-pass
+        CHECK( t, max_step <= max_burst * spd );
+        CHECK( t, x_true - f.out().cx <= 9.0f );  // lag: the dead zone (2 / 3.5 px) + the low-pass
+    }
+
+    float box_iou_cwh( const BoxCWH& a, const BoxCWH& b )
+    {
+        const float iw = std::fmax( 0.0f, std::fmin( a.cx + a.w * 0.5f, b.cx + b.w * 0.5f ) -
+                                              std::fmax( a.cx - a.w * 0.5f, b.cx - b.w * 0.5f ) );
+        const float ih = std::fmax( 0.0f, std::fmin( a.cy + a.h * 0.5f, b.cy + b.h * 0.5f ) -
+                                              std::fmax( a.cy - a.h * 0.5f, b.cy - b.h * 0.5f ) );
+        const float inter = iw * ih;
+        return inter / ( a.w * a.h + b.w * b.h - inter );
+    }
+
+    // A small / distant person walks towards the camera: 40 x 100 -> 120 x 300 over 4 s at 25 FPS. The scale-aware
+    // size dead zone (6 px at least, 12 %) must release within 15 frames and keep the drawn box on the real one.
+    void small_box_resizes( TestRun& t )
+    {
+        constexpr int frames = 100;
+        constexpr float dt_25 = 0.04f;
+        BoxFilter f;
+        f.reset( BoxCWH { 400.0f, 300.0f, 40.0f, 100.0f } );
+        int first_resize = -1;
+        float min_iou = 1.0f;
+        for ( int k = 1; k <= frames; ++k )
+        {
+            const float s = static_cast<float>( k ) / static_cast<float>( frames );
+            const BoxCWH in { 400.0f, 300.0f, 40.0f + 80.0f * s, 100.0f + 200.0f * s };
+            f.step( in, dt_25, box_filter::kTrackBoxParams );
+            if ( first_resize < 0 && ( f.out().w != 40.0f || f.out().h != 100.0f ) )
+                first_resize = k;
+            min_iou = std::fmin( min_iou, box_iou_cwh( f.out(), in ) );
+        }
+        CHECK( t, first_resize > 0 && first_resize <= 15 );
+        CHECK( t, min_iou > 0.70f );
+    }
+
+    // The speed taper is opt-in: kRawBoxParams (taper 0 / 0) has tapered_dead_zone == dead_zone at any speed;
+    // kTrackBoxParams tapers the position axes to 0 from 50 px/s on and never the size axes.
+    void taper_is_opt_in( TestRun& t )
+    {
+        const float box[BoxFilter::kAxes] = { 400.0f, 300.0f, 200.0f, 400.0f };
+        const BoxFilterParams& raw = box_filter::kRawBoxParams;
+        const BoxFilterParams& trk = box_filter::kTrackBoxParams;
+        CHECK( t, raw.dz_taper_lo_pxs == 0.0f && raw.dz_taper_hi_pxs == 0.0f );
+        for ( int i = 0; i < BoxFilter::kAxes; ++i )
+        {
+            CHECK( t, box_filter::tapered_dead_zone( i, box, 100.0f, raw ) == box_filter::dead_zone( i, box, raw ) );
+            CHECK( t, box_filter::tapered_dead_zone( i, box, 0.0f, raw ) == box_filter::dead_zone( i, box, raw ) );
+        }
+        for ( int i = 0; i < 2; ++i )
+        {
+            const float full = box_filter::dead_zone( i, box, trk );
+            CHECK_NEAR( t, box_filter::tapered_dead_zone( i, box, 0.0f, trk ), full, 1e-6f );
+            CHECK_NEAR( t, box_filter::tapered_dead_zone( i, box, 15.0f, trk ), full, 1e-6f );
+            CHECK_NEAR( t, box_filter::tapered_dead_zone( i, box, 32.5f, trk ), 0.5f * full, 1e-5f );
+            CHECK_NEAR( t, box_filter::tapered_dead_zone( i, box, 50.0f, trk ), 0.0f, 1e-6f );
+            CHECK_NEAR( t, box_filter::tapered_dead_zone( i, box, -120.0f, trk ), 0.0f, 1e-6f );  // the speed's sign is irrelevant
+        }
+        for ( int i = 2; i < BoxFilter::kAxes; ++i )
+            CHECK( t, box_filter::tapered_dead_zone( i, box, 100.0f, trk ) == box_filter::dead_zone( i, box, trk ) );
     }
 
     // Hysteresis: a box whose filtered value sits just inside the dead zone of the
@@ -357,12 +423,14 @@ void test_box_filter( TestRun& t )
     still_under_jitter( t, box_filter::kRawBoxParams, 200.0f, 300.0f, 1.0f );    // a chair: dz 4 / 6 px
     still_under_jitter( t, box_filter::kRawBoxParams, 200.0f, 300.0f, 3.0f );
     still_under_jitter( t, box_filter::kRawBoxParams, 40.0f, 60.0f, 1.5f );      // a bottle: dz 2 px (the floor)
-    still_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 1.0f );  // a person: dz 1.32 / 2.4 px
+    still_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 1.0f );  // a person: dz 8.25 / 15 px
     still_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 1.25f );
-    bounded_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 2.0f, 1.0f );  // wider than dz 1.32 px
-    walk_lag( t, box_filter::kTrackBoxParams, 2.0f, 2.5f );  // slow, brisk walk: ~1.7 px (old set 3.3-3.5)
+    bounded_under_jitter( t, box_filter::kTrackBoxParams, 330.0f, 600.0f, 2.0f, 1.0f );
+    walk_lag( t, box_filter::kTrackBoxParams, 2.0f, 2.5f );  // brisk walk: the taper (40 px/s) leaves ~1.7 px
     walk_lag( t, box_filter::kTrackBoxParams, 10.0f, 2.5f );
     size_split_suppresses_breathing( t );
+    small_box_resizes( t );
+    taper_is_opt_in( t );
     step_response( t, box_filter::kRawBoxParams );
     step_response( t, box_filter::kTrackBoxParams );
     const float speeds[5] = { 0.2f, 0.5f, 1.0f, 2.0f, 5.0f };
