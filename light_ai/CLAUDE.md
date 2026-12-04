@@ -37,6 +37,18 @@ rules see [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 - Everything regenerable the project generates stays inside `light_ai/build/` (git-ignored). Never `/tmp` or home (eMMC
   wears out). Claude Code's own `$TMPDIR` (`/mnt/nvme_data/claude/tmp`, NVMe) is for session scratch only.
   `build.sh` / `tidy_run.sh` warn when their output is on eMMC (`scripts/storage_guard.sh`).
+- **Scripts: check the existing ones first.** Before writing a new script that is kept (measurement, A/B, capture,
+  helper, wrapper going to `scripts/`, `tools/` or `artifacts/scripts/`; a throwaway in the session `$TMPDIR` is exempt),
+  search those three directories for one that already does the job (by purpose: `grep -rlI` on the tool, port, option or
+  file it would touch, and the header comments). Reuse it as is or through its arguments. A tracked one is extended only
+  by the main session, in the task's branch and PR (or reported as a follow-up). An `artifacts/scripts/` one is never
+  rewritten: a variant is a new file next to it. Only the main session writes scripts; `board-check` and
+  `commit-reviewer` never do, they report the gap. Write a new script only when none fits, and say which ones you
+  checked and why they do not fit (in the PR body, the reply to the user, or the handback report). Placement as above:
+  ad-hoc -> `artifacts/scripts/`, reusable -> `scripts/` / `tools/` by PR. A new ad-hoc script takes any INI profile
+  from `config/` (`--config config/<name>.ini`), creates the `build/` subdirs it writes to (`mkdir -p`), never writes
+  to `/tmp` or home, nor over existing `dataset*/` or `artifacts/` files, and has a usage comment right after the
+  shebang.
 - Models (`*.rknn`) are not in git: they live in `light_ai/misc/` (default: `./misc/yolov5s_relu_int8_mmse_v5.rknn`).
 
 ## Board SDK (self-built libraries, forks)

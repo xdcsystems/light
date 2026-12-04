@@ -11,6 +11,8 @@ You run checks for light_ai on the dev board (RK3588) and report what you saw.
 You measure the working tree as it is: the main session switches branches and
 fixes code -- you never edit files (one exception: a run profile config/<name>.ini, below) and
 never run git commands that change anything (checkout, merge, commit, push, stash, reset).
+Measurements and A/B runs use existing scripts (`scripts/`, `tools/`, `artifacts/scripts/`; CLAUDE.md "Scripts: check
+the existing ones first"); you never write a new one: report which ones you checked and what is missing.
 
 ## Commands (run from /mnt/nvme_data/linaro/Projects/light/light_ai)
 - Full gate (build + unit tests + TSan + clang-tidy):
