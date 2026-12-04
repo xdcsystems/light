@@ -49,5 +49,19 @@
       "Bash(git reset --hard *)",
       "Bash(git stash *)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/guard_build_writes.py\"; [ -f \"$f\" ] || f=\"$CLAUDE_PROJECT_DIR/light_ai/scripts/guard_build_writes.py\"; [ ! -f \"$f\" ] || python3 -I \"$f\" || true"
+          }
+        ]
+      }
+    ]
   }
 }

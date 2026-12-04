@@ -10,7 +10,8 @@ rules see [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
   The git root is `/mnt/nvme_data/linaro/Projects/light`: the repo also holds `light_control/` and
   `light_sensor/` -- other projects, strictly out of scope: never read for the task, edit, stage,
   or commit anything outside `light_ai/`.
-- User-owned local dirs (never delete or rewrite): `dataset*/`, `venv/`, `artifacts/`, `build-tidy/`.
+- User-owned local dirs (never delete or rewrite): `dataset*/`, `venv/`, `artifacts/`, `build-tidy/`; agents may
+  only add new files to `dataset*/` and `artifacts/` (next bullets).
 - Runtime profiles (`--config` INI files) live only in `config/` ([config/README.md](config/README.md)): the user
   looks for the settings there. Agents may create and edit `config/*.ini` (git-ignored; the template
   `config/light_ai.ini.example` is tracked): a profile for a task or a run gets its own name (`config/<name>.ini`);
@@ -18,8 +19,22 @@ rules see [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
   Never overwrite or delete a profile you did not create (another name -> pick a new one). The right to edit there
   follows each agent's role: `commit-reviewer` edits nothing, `gate-fixer` only code.
   Never write an INI or other settings file into `build/`.
-- Everything else the project generates stays inside `light_ai/build/` (git-ignored): CMake tree,
-  test builds, tidy logs and cache, run logs, CSVs, frames, baselines. Never `/tmp` or home (eMMC
+- **HARD RULE -- `build/` is disposable.** `rm -rf build` at any moment must cost nothing but a rebuild, a re-run and
+  a refilled cache. It holds only what scripts and runs regenerate: CMake tree, binaries, test builds, tidy logs and
+  cache, gate / test / run logs, the CSVs and frames of a run that can be repeated. Never write anything else there:
+  no document, report, audit, review, task spec, PR body, diff, note, `state.json` / `ledger.json` / `handoff.md`, script, INI or
+  settings file, recording, captured dataset, model, or a baseline you mean to keep. Each has its home:
+  INI profiles -> `config/`; recordings, captured frames, datasets -> `dataset*/` (new ones: `dataset_<name>/`); models -> `misc/` (in use) or
+  `artifacts/archive_models/`; baselines to keep -> `artifacts/baselines/`; ad-hoc measurement scripts ->
+  `artifacts/scripts/` (reusable ones -> `scripts/` / `tools/` by PR); reports, audits, task specs, reviews -> the
+  Google Drive project folder `gdrive:light_ai_docs/` (project knowledge -> `docs/` by PR); PR bodies, diffs, notes,
+  scratch -> the session `$TMPDIR` scratchpad; `state.json` / `ledger.json` / `handoff.md` -> `artifacts/agent_state/`
+  (they must outlive a session). In `artifacts/` and `dataset*/` agents add new files, never delete
+  or rewrite existing ones. Enforced for every session and subagent by the `PreToolUse` hook
+  `scripts/guard_build_writes.py` (`.claude/settings.json`, sessions started in `light_ai/`): it denies Write/Edit
+  under `build/` and, best effort, shell writes (`>`, `tee`, `cp`, `mv`, `-o`, ...) of documents, settings, scripts,
+  diffs and JSON into it. The rule is wider than the hook: never work around it; a denied write goes to its home.
+- Everything regenerable the project generates stays inside `light_ai/build/` (git-ignored). Never `/tmp` or home (eMMC
   wears out). Claude Code's own `$TMPDIR` (`/mnt/nvme_data/claude/tmp`, NVMe) is for session scratch only.
   `build.sh` / `tidy_run.sh` warn when their output is on eMMC (`scripts/storage_guard.sh`).
 - Models (`*.rknn`) are not in git: they live in `light_ai/misc/` (default: `./misc/yolov5s_relu_int8_mmse_v5.rknn`).
@@ -139,8 +154,11 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   does not relay a signal sent from its own process group. To exercise SIGINT, make the timeout shorter
   than the frame budget (e.g. `15` s); exit 124 = stopped by timer (normal).
   Redirect to `build/run.log` and read with `tail`/`grep`.
-  After every `sudo` run that writes files (`build/cal.ppm`, `build/<cal-dir>/`, `dataset/`, logs),
-  restore ownership: `sudo -n chown -R linaro: build dataset`.
+  A calibration or dataset capture (`--cal` frames) goes to a new `dataset_<name>/` directory, never into `build/`:
+  always pass `--cal-dir dataset_<name>` (without it the frames go to `dataset/cal_NNNN.ppm` and overwrite the
+  user's frames of the same name).
+  After every `sudo` run that writes files, restore ownership: `sudo -n chown -R linaro: build dataset`
+  (and `sudo -n chown -R linaro: dataset_<name>` for a capture written there).
 - Hardware NPU / Re-ID gate: every PR that touches `src/npu/`, `include/npu/`, `src/media/rga*`, `src/app/pipeline.cpp` or
   `reid*` needs, besides the full gate: `./build/reid_smoke` (5 s, never while `light_ai` runs: both use NPU core 2; RGA crop -> DMA sync -> NPU on one slot, PASS = exit 0;
   skipped only if the model is not in `misc/`, then say so in `Not run:`), a live `--pool 3` run with Re-ID of >= 60 s, and
@@ -172,7 +190,8 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   - `commit-reviewer`: clean-context review of each commit's diff, project rules and hygiene before it is pushed
     or added to a PR ([.claude/agents/commit-reviewer.md](.claude/agents/commit-reviewer.md)); never edits files or touches git.
 - Branch switching for A/B runs stays in the main session: check out, then ask `board-check` to measure;
-  keep baseline logs (`build/run_*.log`) to avoid re-measuring.
+  keep the baseline logs you will compare against in `artifacts/baselines/` (`build/run_*.log` dies with
+  `rm -rf build`) to avoid re-measuring.
 
 ## Teamwork & Quota Discipline
 - **Tier routing (assign minimal Tier before launch):**

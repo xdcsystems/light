@@ -87,6 +87,14 @@ BUILD_ON_A76=0 ./scripts/build.sh  # unpinned, no preflight
 - **FFmpeg (`FFMPEG_PKGCONF_DIR`):** Defaults to `/usr/local/lib/pkgconfig` (`ffmpeg-rockchip` 8.1, `libavcodec.so.62`).
 - **RKNN SDK (`RKNN_ROOT`):** Locate `rknn_api.h` and `librknnrt.so` via `-DRKNN_ROOT=/path/to/rknpu2` or standard `/usr/local`, `/usr` paths.
 
+### Disposable `build/`
+
+`build/` holds only regenerable output: deleting it costs a rebuild, a re-run and a refilled tidy cache, nothing else.
+Hand-written or irreplaceable files have their own homes (INI -> `config/`, captures -> `dataset_*/`, kept baselines
+and ad-hoc scripts -> `artifacts/`, reports -> the project Drive folder); the full list is in
+[`CLAUDE.md`](../CLAUDE.md). The Claude Code `PreToolUse` hook [`scripts/guard_build_writes.py`](../scripts/guard_build_writes.py)
+enforces it for agents.
+
 ### `clang-tidy` Gate Operations (`scripts/tidy_run.sh`)
 
 Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_probe/` self-tests, and NOLINT allowlist policy (`scripts/rules_allow.txt`) are documented canonically in [`CONTRIBUTING.md`](../CONTRIBUTING.md#pre-pr-verification-gate). Operational details:

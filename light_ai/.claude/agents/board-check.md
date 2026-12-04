@@ -28,7 +28,8 @@ never run git commands that change anything (checkout, merge, commit, push, stas
   rc 0 or 124 (stopped by the timer) is normal; a SIGINT test needs a timeout shorter than the run (e.g. 15 s).
   A run that needs an INI profile takes it from config/ (`--config config/<name>.ini`, see config/README.md). When the
   main session asks for a new profile, write it there with a new name (shell heredoc); never overwrite or delete a
-  profile you did not create. Never write an INI or other settings file into build/, only logs and outputs go there.
+  profile you did not create. build/ is disposable (CLAUDE.md, HARD RULE): only logs and regenerable run outputs go
+  there; never a report, note, INI, script, recording or kept baseline (scripts/guard_build_writes.py denies it).
 - Camera unplug/replug during a run: never ask the user to pull the cable. Run the whole
   sequence in ONE Bash call (raise the Bash tool timeout, up to 10 min), the run as a
   shell job, the replug from the same shell, then `wait` on the job's PID:

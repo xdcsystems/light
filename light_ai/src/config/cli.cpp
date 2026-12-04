@@ -78,7 +78,7 @@ int CliOptions::validate() const
                         "  --cal-dir sets the directory for the --cal N --cal-interval K\n"
                         "  frame series (default dataset/) and for the single-shot\n"
                         "  --dump-cal (default build/cal.ppm), e.g.:\n"
-                        "    light_ai --cal 5 --cal-interval 60 --cal-dir build/calrun\n";
+                        "    light_ai --cal 5 --cal-interval 60 --cal-dir dataset_calrun\n";
         return 2;
     }
     // --box-log-ts is a sidecar of the --box-log CSV and takes its name from it.

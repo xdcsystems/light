@@ -114,7 +114,7 @@ ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzedurati
 - **Busy port resilience:** If `--net-port` is in use, `retry_listen()` logs one warning and retries every `2 s` while recognition continues uninterrupted.
 - **Source size change:** If a source reconnects at another resolution, `SourceChannel` re-initializes its decoder (`source sN: geometry changed A -> B, re-initializing the decoder`) and resets that source's tracks and orientation.
 - **Graceful shutdown:** `ProcessEnv` + `SignalWaiter` handle `SIGINT`/`SIGTERM` without globals during `Pipeline::run()`, draining the pool, printing `TOTAL` timings, flushing `h264_rkmpp`, and calling `STREAMOFF`.
-- **File ownership after `sudo`:** Restore ownership of `build/cal.ppm` / `dataset/` created under `sudo` with `sudo -n chown -R "$(id -un):" build dataset`.
+- **File ownership after `sudo`:** Restore ownership of the logs in `build/` and of a `dataset/` or `dataset_<name>/` capture (`--cal`, `--cal-dir`) created under `sudo` with `sudo -n chown -R "$(id -un):" build dataset` (plus the `dataset_<name>` directory). Captures never go to `build/`, which stays disposable.
 
 <details>
 <summary>🔹 <kbd>Expand</kbd> <strong>Full CLI &amp; INI option reference (32 options + <code>--help</code> in <code>src/config/option_registry.cpp</code>)</strong></summary>
