@@ -11,7 +11,7 @@ from postprocess import decode_outputs
 from rknnlite.api import RKNNLite
 
 p = argparse.ArgumentParser()
-p.add_argument('--model', required=True, help='e.g. yolov5s_relu_int8_v2.rknn (the model these frames were checked with)')
+p.add_argument('--model', required=True, help='e.g. artifacts/archive_models/yolov5s_relu_int8_v2.rknn (the model these frames were checked with)')
 p.add_argument('img', help='e.g. dataset_mix/n1_cal_0000.ppm')
 p.add_argument('--out', help='default: build/visualize/pred_<IMG stem>.jpg')
 a = p.parse_args()
