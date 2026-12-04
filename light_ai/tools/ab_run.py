@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+# Usage: python3 tools/ab_run.py --model M.rknn --pattern 'GLOB[,GLOB...]' --out OUT.csv [--conf 0.18] [--gamma 1.0]
+# Detections of the RKNNLite oracle (tools/postprocess.py decode) per frame -> CSV name,cls,score,x1,y1,x2,y2.
+# The former tools/save_board_csv.py is: --model yolov5s_relu_int8_v2.rknn
+#   --pattern 'dataset_mix/n1_cal_*.ppm,dataset_mix/n2_cal_*.ppm' --out misc/board_preds.csv --gamma 2.0
 import glob, csv, sys, argparse
 import numpy as np
 from PIL import Image
