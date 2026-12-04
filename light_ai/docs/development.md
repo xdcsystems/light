@@ -87,6 +87,14 @@ BUILD_ON_A76=0 ./scripts/build.sh  # unpinned, no preflight
 - **FFmpeg (`FFMPEG_PKGCONF_DIR`):** Defaults to `/usr/local/lib/pkgconfig` (`ffmpeg-rockchip` 8.1, `libavcodec.so.62`).
 - **RKNN SDK (`RKNN_ROOT`):** Locate `rknn_api.h` and `librknnrt.so` via `-DRKNN_ROOT=/path/to/rknpu2` or standard `/usr/local`, `/usr` paths.
 
+### Disposable `build/`
+
+`build/` holds only regenerable output: deleting it costs a rebuild, a re-run and a refilled tidy cache, nothing else.
+Hand-written or irreplaceable files have their own homes (INI -> `config/`, captures -> `dataset_*/`, kept baselines
+and ad-hoc scripts -> `artifacts/`, reports -> the project Drive folder); the full list is in
+[`CLAUDE.md`](../CLAUDE.md). The Claude Code `PreToolUse` hook [`scripts/guard_build_writes.py`](../scripts/guard_build_writes.py)
+enforces it for agents.
+
 ### `clang-tidy` Gate Operations (`scripts/tidy_run.sh`)
 
 Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_probe/` self-tests, and NOLINT allowlist policy (`scripts/rules_allow.txt`) are documented canonically in [`CONTRIBUTING.md`](../CONTRIBUTING.md#pre-pr-verification-gate). Operational details:
@@ -150,6 +158,7 @@ Rule definitions, function-size limits, `rules_lint.sh` checks, `tests/tidy_prob
   - [`tools/person_jitter.cpp`](../tools/person_jitter.cpp) — person display-jitter and lag probe over a `--box-log` CSV (`build/person_jitter <box-log.csv> [--ts <sidecar.csv>] [--size <WxH>]`), built by CMake.
   - [`tools/ref_replay.sh`](../tools/ref_replay.sh) + [`tools/mjpeg_replay.py`](../tools/mjpeg_replay.py) — Layer A drop-free MJPEG regression replay (`tests/data/ref_evening.csv`).
   - [`tools/oracle_check.py`](../tools/oracle_check.py) — C++ `--box-log` vs. Python RKNNLite parity verifier over `--cal` PPM dumps.
-  - [`tools/ab_run.py`](../tools/ab_run.py), [`tools/compare.py`](../tools/compare.py), [`tools/list_missed.py`](../tools/list_missed.py) — offline model A/B comparison scripts.
+  - [`tools/tcp_viewer.py`](../tools/tcp_viewer.py) — TCP pull viewer for `--net` runs (`--port N [--secs S] [--reconnect] [--segment OUT.ts] [--dump OUT.ts] [--rate-Bps R]`): byte count, video PES segment with arrival marks, raw dump with per-recv timestamps, slow-client throttling; use it instead of writing another loopback viewer.
+  - [`tools/ab_run.py`](../tools/ab_run.py), [`tools/compare.py`](../tools/compare.py), [`tools/list_missed.py`](../tools/list_missed.py) — offline model A/B comparison scripts; [`tools/visualize.py`](../tools/visualize.py) (oracle boxes on one frame), [`tools/night_survey.py`](../tools/night_survey.py) (`[--band]` brightness survey of night frames).
   - [`tools/bench_npu.c`](../tools/bench_npu.c), [`tools/bench_npu_pool.cpp`](../tools/bench_npu_pool.cpp) — pure NPU throughput microbenchmarks.
   - [`tools/gen_glyph_font.py`](../tools/gen_glyph_font.py) — bakes the callout label font (DejaVu Sans) into the generated `include/core/glyph_font_table.hpp`.

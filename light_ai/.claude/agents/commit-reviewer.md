@@ -37,14 +37,17 @@ that change anything (add, commit, checkout, merge, stash, reset, push).
    constructor / lambda parameters, dependent locals in templates, `const` methods, `const&` instead of a
    copy), preallocated outputs cleared by the callee, branch tables, code reuse first (flag redundant new
    types, helpers, or functions when existing abstractions can be reused or adapted cleanly within layer
-   boundaries, without blocking file-local decomposition helpers needed for cognitive complexity <= 20 and function-size limits).
+   boundaries, without blocking file-local decomposition helpers needed for cognitive complexity <= 20 and function-size limits;
+   a new tracked script in `scripts/` / `tools/` that duplicates an existing one is a finding).
    A justified disagreement on whether existing abstractions "cannot cleanly cover" the need is a nit, not a blocker.
    A `#else` branch for another arch is invisible to the gate on this board: review it for every rule.
    Every new or changed `NOLINT(...)`: its reason after `: ` is true for the code at that line, and a
    NOLINT(custom-...) or NOLINT(misc-const-correctness) site is described in CONTRIBUTING.md (its allowlist
    line is checked by the gate).
-5. Comments and docs: every changed comment matches the code; docs/state.md or AUDIT_REPORT.md
-   status is not claimed as done when the code says otherwise.
+5. Comments and docs: every changed comment matches the code; docs/state.md or docs/roadmap.md
+   status is not claimed as done when the code says otherwise. A tracked script, tool or doc that makes anything
+   but regenerable output land in build/ (documents, settings, recordings, baselines to keep) breaks the
+   disposable-build rule of CLAUDE.md: a finding.
 6. Behavioural invariants: output side sleeps without viewer, recognition is viewer-independent
    (runs whenever >= 1 source is live, sleeps when all sources are absent), tracker output stays
    byte-identical where the task says so, and any new OS/driver/scheduler call satisfies Rule 9
