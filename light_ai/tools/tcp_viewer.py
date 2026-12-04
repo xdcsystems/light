@@ -113,13 +113,20 @@ class Segment:
 
     def close(self):
         self.out.close()
+
+    def report(self):
         if self.t0 is not None:
             print(f'segment: pes={self.pes} wall_start={self.t0:.6f} wall_end={self.t1:.6f} dwall_s={self.t1 - self.t0:.6f}')
 
 
 class Dump:
     def __init__(self, path):
-        self.out, self.csv, self.off = open_out(path, 'wb'), open_out(path + '.chunks.csv', 'w'), 0
+        self.out, self.off = open_out(path, 'wb'), 0
+        try:
+            self.csv = open_out(path + '.chunks.csv', 'w')
+        except OSError:
+            self.out.close()
+            raise
 
     def feed(self, chunk, t_ns):
         self.out.write(chunk)
@@ -127,8 +134,10 @@ class Dump:
         self.off += len(chunk)
 
     def close(self):
-        self.out.close()
-        self.csv.close()
+        try:
+            self.out.close()
+        finally:
+            self.csv.close()
 
 
 class Viewer:
@@ -164,8 +173,11 @@ class Viewer:
         if self.a.throttle_secs > 0 and time.monotonic() - self.start >= self.a.throttle_secs:
             return
         until = time.monotonic() + n / self.a.rate_Bps
-        while self.running() and time.monotonic() < until:  # short naps: a signal or the deadline ends it
-            time.sleep(min(0.1, until - time.monotonic()))
+        while self.running():  # short naps: a signal or the deadline ends it
+            rem = until - time.monotonic()  # read the clock once: a negative sleep raises ValueError
+            if rem <= 0:
+                break
+            time.sleep(min(0.1, rem))
 
     def take(self, chunk):
         t_ns = time.monotonic_ns()  # right after recv, before any parsing
@@ -198,31 +210,40 @@ class Viewer:
                 heard = time.monotonic()  # after take(): our own throttle nap is not server silence
 
     def run(self):
-        s = self.connect()
-        while s is not None:
-            self.read(s)
-            if not self.a.reconnect or not self.running():
-                break
-            print('viewer: bytes so far', self.total, flush=True)
-            time.sleep(0.5)
-            if self.segment:
-                self.segment.reset()
+        try:
             s = self.connect()
-        span = (self.last - self.first) if self.first else 0.0
-        print(f'viewer: bytes={self.total} span_s={span:.1f} conns={self.conns}', flush=True)
-        if self.segment:
-            self.segment.close()
-        if self.dump:
-            self.dump.close()
+            while s is not None:
+                self.read(s)
+                if not self.a.reconnect or not self.running():
+                    break
+                print('viewer: bytes so far', self.total, flush=True)
+                time.sleep(0.5)
+                if self.segment:
+                    self.segment.reset()
+                s = self.connect()
+            span = (self.last - self.first) if self.first else 0.0
+            print(f'viewer: bytes={self.total} span_s={span:.1f} conns={self.conns}', flush=True)
+            if self.segment:
+                self.segment.report()  # only after a clean run: an exception skips the summary lines
+        finally:
+            try:
+                if self.segment:
+                    self.segment.close()
+            finally:
+                if self.dump:
+                    self.dump.close()
         return 0 if self.conns else 1
 
 
 def main():
     a, p = parse_args()
+    segment = None
     try:
         segment = Segment(a.segment, a.segment_after) if a.segment else None
         dump = Dump(a.dump) if a.dump else None
     except OSError as e:
+        if segment is not None:
+            segment.close()
         p.error(f'output file: {e}')
     v = Viewer(a, segment, dump)
 
