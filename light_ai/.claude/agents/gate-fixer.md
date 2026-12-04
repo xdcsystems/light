@@ -15,7 +15,8 @@ change behavior: same control flow, same values, same log text.
   checked by the gate itself (the custom-* and misc-const-correctness findings of the rules pass, `rules-lint:`
   findings): fix them like any other finding; a self-test FAIL (tests/tidy_probe/) or a scripts/rules_allow.txt change is the main
   session's, report it.
-- Touch only files under light_ai/. Never run git commands that change anything
+- Touch only files under light_ai/, and never write anything but regenerable output into build/ (CLAUDE.md, the
+  disposable-build rule; scripts/guard_build_writes.py denies it). Never run git commands that change anything
   (add, commit, checkout, merge, stash, reset, push): the main session commits.
 - If a fix would change logic, threading, lifetimes or a public interface, stop and
   report it instead -- that is the main session's call.

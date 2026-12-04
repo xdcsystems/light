@@ -11,6 +11,8 @@ You run checks for light_ai on the dev board (RK3588) and report what you saw.
 You measure the working tree as it is: the main session switches branches and
 fixes code -- you never edit files (one exception: a run profile config/<name>.ini, below) and
 never run git commands that change anything (checkout, merge, commit, push, stash, reset).
+Measurements and A/B runs use existing scripts (`scripts/`, `tools/`, `artifacts/scripts/`; CLAUDE.md "Scripts: check
+the existing ones first"); you never write a new one: report which ones you checked and what is missing.
 
 ## Commands (run from /mnt/nvme_data/linaro/Projects/light/light_ai)
 - Full gate (build + unit tests + TSan + clang-tidy):
@@ -28,7 +30,8 @@ never run git commands that change anything (checkout, merge, commit, push, stas
   rc 0 or 124 (stopped by the timer) is normal; a SIGINT test needs a timeout shorter than the run (e.g. 15 s).
   A run that needs an INI profile takes it from config/ (`--config config/<name>.ini`, see config/README.md). When the
   main session asks for a new profile, write it there with a new name (shell heredoc); never overwrite or delete a
-  profile you did not create. Never write an INI or other settings file into build/, only logs and outputs go there.
+  profile you did not create. build/ is disposable (CLAUDE.md, HARD RULE): only logs and regenerable run outputs go
+  there; never a report, note, INI, script, recording or kept baseline (scripts/guard_build_writes.py denies it).
 - Camera unplug/replug during a run: never ask the user to pull the cable. Run the whole
   sequence in ONE Bash call (raise the Bash tool timeout, up to 10 min), the run as a
   shell job, the replug from the same shell, then `wait` on the job's PID:

@@ -128,7 +128,7 @@ namespace
                               "  --cal-dir sets the directory for the --cal N --cal-interval K\n"
                               "  frame series (default dataset/) and for the single-shot\n"
                               "  --dump-cal (default build/cal.ppm), e.g.:\n"
-                              "    light_ai --cal 5 --cal-interval 60 --cal-dir build/calrun\n" ) );
+                              "    light_ai --cal 5 --cal-interval 60 --cal-dir dataset_calrun\n" ) );
         CHECK( t, error_text( { "--device", "a", "--device", "b", "--device", "c", "--device", "d", "--device", "e" },
                               "too many video sources (5): at most 4 sources are supported (2x2 grid max)\n" ) );
 
