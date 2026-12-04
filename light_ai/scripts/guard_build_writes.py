@@ -7,7 +7,9 @@ regenerates. The hook denies
   - a Bash command that writes a document, settings, script, diff or JSON note into build/ (best effort: it reads
     the command text, not what a called script or interpreter writes; heredoc bodies are skipped, while a quoted
     `-> build/x.md` in a one-line argument still reads as a redirect: put such text in a heredoc or a file)
-    (`>`, `>>`, `tee`, `cp`, `mv`, `install`, `ln`, `rsync`, `-o`, `--output`).
+    (`>`, `>>`, `tee`, `cp`, `mv`, `install`, `ln`, `rsync`, `-o`, `--output`; `rsync` by its last argument only).
+    Leading `sudo` / `env` with the flags listed in SUDO_FLAGS / ENV_FLAGS and `NAME=value` prefixes are skipped;
+    other wrappers (`timeout`, `nice`, ...) and clustered or long wrapper flags hide the command from the check.
 Input: the hook JSON on stdin. Output: a deny decision on stdout, or nothing (exit 0) to let the call run.
 """
 import json
@@ -35,7 +37,8 @@ NO_OUTPUT_O = ('grep', 'egrep', 'fgrep', 'rg', 'git')  # their -o is not an outp
 ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 SUDO_FLAGS = (('-n', '-E', '-H', '-i', '-k', '-s'), ('-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-T', '-U'))
 ENV_FLAGS = (('-i', '-0'), ('-u', '-C', '-S'))
-TARGET_DIR_TOOLS = ('cp', 'mv', 'install', 'ln')  # -t / --target-directory DIR (rsync's -t keeps times)
+# -t / --target-directory DIR (rsync's -t keeps times) -> the short flags that take an argument (`-S.bak`, `-gstaff`)
+TARGET_DIR_TOOLS = {'cp': 'S', 'mv': 'S', 'ln': 'S', 'install': 'Sgom'}
 
 
 def unquote(word):
@@ -72,15 +75,32 @@ def strip_wrappers(words):
     return words
 
 
+def cluster_dir(word, arg_flags):
+    """The text after t in a short-flag cluster ('' = DIR is the next word), or None: no t, or a flag with an argument
+    comes first (the rest of the word is that argument)."""
+    for k, flag in enumerate(word[1:], 1):
+        if flag == 't':
+            return word[k + 1:]
+        if flag in arg_flags:
+            return None
+    return None
+
+
 def copy_target_dir(words):
-    """(DIR, index of a separate DIR word or -1) of `-t DIR`, `-tDIR`, `--target-directory[=]DIR`, or (None, -1)."""
+    """(DIR, index of a separate DIR word or -1) of `-t DIR`, `-tDIR`, `--target-directory[=]DIR` and of a short-flag
+    cluster ending in t (`-rt DIR`) or with DIR after t (`-rtDIR`), or (None, -1)."""
     for i, word in enumerate(words[1:], 1):
-        if word in ('-t', '--target-directory') and i + 1 < len(words):
+        if word == '--':  # operands only from here
+            break
+        if word == '--target-directory' and i + 1 < len(words):
             return words[i + 1], i + 1
         if word.startswith('--target-directory='):
             return word.split('=', 1)[1], -1
-        if len(word) > 2 and word.startswith('-t') and not word.startswith('--'):
-            return word[2:], -1
+        tail = cluster_dir(word, TARGET_DIR_TOOLS[words[0]]) if word.startswith('-') and not word.startswith('--') else None
+        if tail:
+            return tail, -1
+        if tail == '' and i + 1 < len(words):
+            return words[i + 1], i + 1
     return None, -1
 
 
