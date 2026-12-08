@@ -1,5 +1,7 @@
 # light_sensor
 
+> Part of **[`light`](../README.md)** — 3-tier autonomous local-first Smart Home system (*"Butler"*): **Tier 1 (Real-Time MCU Sensor)** -> [`light_control`](../light_control/README.md) (OpenWrt Router Hub) <-> [`light_ai`](../light_ai/README.md) (RK3588 Edge AI Brain).
+
 A compact, memory‑safe sensor node for ambient light measurement (BH1750) with UDP reporting. Designed for embedded platforms (ESP32, Linux) under strict memory constraints: no dynamic/static allocation, no raw pointers.
 
 ## Key Features

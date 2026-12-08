@@ -1,5 +1,7 @@
 # `light_ai` — Zero-Copy Video Analytics on RK3588
 
+> Part of **[`light`](../README.md)** — 3-tier autonomous local-first Smart Home system (*"Butler"*): [`light_sensor`](../light_sensor/README.md) (Tier 1 MCU) -> [`light_control`](../light_control/README.md) (Tier 2 OpenWrt Router Hub) <-> **Tier 3 (RK3588 Edge AI Coordinator)**.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: RK3588](https://img.shields.io/badge/Platform-RK3588%20(aarch64)-green.svg)](docs/development.md#prerequisites)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](CMakeLists.txt)

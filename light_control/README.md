@@ -1,5 +1,7 @@
 # light_control
 
+> Part of **[`light`](../README.md)** — 3-tier autonomous local-first Smart Home system (*"Butler"*): [`light_sensor`](../light_sensor/README.md) (Tier 1 MCU) -> **Tier 2 (OpenWrt Router Hub & LuCI GUI)** <-> [`light_ai`](../light_ai/README.md) (Tier 3 RK3588 Brain).
+
 A network node / server with AI capabilities on OpenWrt. Provides lighting control, UBus API, and UDP reception.  
 Works on TP‑Link TL‑WDR4300 v1 (ath79/generic), OpenWrt 23.05.5 r24106‑10cc5fcd00.
 
@@ -208,5 +210,5 @@ The Tuya v3.3 implementation assumes that the local_key is provided in raw strin
 
 - Add new UBus methods (brightness control, scenes).
 - Integrate with ESP32 (UDP communication, state synchronization).
-- Build a LuCI visualization interface.
+- [Done] LuCI web GUI package (`openwrt_pkg/luci-app-light-control`: status, settings, scenes, RPCD ACLs).
 - Add a local neural network (ready‑made open‑source models) for statistics analysis and adaptive control.    
