@@ -1,4 +1,4 @@
-# `light` — Autonomous Local-First Smart Home System (*"Butler" / «Дворецкий»*)
+# `light` — Autonomous Local-First Smart Home System (*"Butler"*)
 
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](light_ai/CMakeLists.txt)
 [![Offline First](https://img.shields.io/badge/Cloud-Zero%20Cloud%20%7C%20100%25%20LAN-blue.svg)](#architecture--design-philosophy)
@@ -33,7 +33,7 @@ Anyone can reproduce the system using documented off-the-shelf hardware and the 
 |---|---|---|---|---|---|
 | **Tier 1** | **[`light_sensor/`](light_sensor/README.md)** | ESP32 + BH1750 (`~$6`) | ESP-IDF 6.0.2 / POSIX / Stub CI | **Zero dynamic/static allocations, zero raw pointers** (stack & fixed buffers only); hardware-free stub test mode | Real-time ambient light acquisition |
 | **Tier 2** | **[`light_control/`](light_control/README.md)** | TP-Link TL-WDR4300 v1 MIPS `ath79` (`~$15` used) | OpenWrt 23.05 (musl) + **`luci-app-light-control`** | **Zero heap/static allocations in core**, deterministic `uloop` shutdown (no `SIGKILL`), UBus/UCI, **local Tuya v3.3** (AES-128-ECB + CRC32 + heartbeat), full **LuCI Web UI** | Router-resident control hub, scenes & UI with no dedicated server |
-| **Tier 3** | **[`light_ai/`](light_ai/README.md)** | Rockchip RK3588 SBC (`~$100–150`) | ARM64 Linux preempt (`SCHED_FIFO`) | **Zero-copy `dma-buf`**, no OpenCV/GStreamer, no virtual dispatch on frame path; **66.1 FPS** live 3-cam `2×2` + async Re-ID (`~6.1 ms/crop`), `1.0–1.4 ms` H.264 `DRM_PRIME` encode | **"Butler" («Дворецкий»)** — system brain, coordinator & edge vision |
+| **Tier 3** | **[`light_ai/`](light_ai/README.md)** | Rockchip RK3588 SBC (`~$100–150`) | ARM64 Linux preempt (`SCHED_FIFO`) | **Zero-copy `dma-buf`**, no OpenCV/GStreamer, no virtual dispatch on frame path; **66.1 FPS** live 3-cam `2×2` + async Re-ID (`~6.1 ms/crop`), `1.0–1.4 ms` H.264 `DRM_PRIME` encode | **"Butler"** — system brain, coordinator & edge vision |
 
 ---
 
