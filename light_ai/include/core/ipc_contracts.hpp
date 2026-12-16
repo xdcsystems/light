@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: MIT
+// include/core/ipc_contracts.hpp
+// Cross-process POSIX SHM ABI, Vyukov bounded lock-free MPMC ring, PROT_READ-safe SeqlockBox,
+// 4 KiB TelemetrySnapshotShm, and AF_UNIX SOCK_SEQPACKET curiosity protocol (Master Plan v3.0 s2.1).
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+#include "core/crc32c.hpp"
+
+namespace ipc
+{
+    inline constexpr uint32_t kIpcMagic = 0x4C414931u;             // "LAI1"
+    inline constexpr uint32_t kIpcAbiVersion = 2u;
+    inline constexpr uint32_t kTelemetryMagic = 0x4C544531u;       // "LTE1"
+    inline constexpr uint32_t kTelemetryAbiVersion = 2u;
+    inline constexpr uint32_t kCurioMagic = 0x43555231u;           // "CUR1"
+    inline constexpr uint32_t kCurioMaxPayloadBytes = 30720u;      // Header(32B) + Payload <= 32 KiB
+    inline constexpr uint32_t kRingPayloadMaxBytes = 248u;
+    inline constexpr uint32_t kVoiceToCoreProsodyWaterline = 48u;  // 16 slots reserved for control events
+
+    static_assert( __atomic_always_lock_free( sizeof( uint32_t ), nullptr ), "uint32_t must be lock-free" );
+    static_assert( __atomic_always_lock_free( sizeof( uint64_t ), nullptr ), "uint64_t must be lock-free" );
+
+    // C++17 cross-process lock-free atomic wrappers over plain SHM integers (preserve standard-layout/trivially-copyable ABI).
+    template <typename T>
+    inline T atomic_load_acquire( const T& obj ) noexcept
+    {
+        static_assert( std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> );
+        return __atomic_load_n( &obj, __ATOMIC_ACQUIRE );
+    }
+
+    template <typename T>
+    inline T atomic_load_relaxed( const T& obj ) noexcept
+    {
+        static_assert( std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> );
+        return __atomic_load_n( &obj, __ATOMIC_RELAXED );
+    }
+
+    template <typename T>
+    inline void atomic_store_release( T& obj, const std::common_type_t<T> val ) noexcept
+    {
+        static_assert( std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> );
+        __atomic_store_n( &obj, val, __ATOMIC_RELEASE );
+    }
+
+    template <typename T>
+    inline void atomic_store_relaxed( T& obj, const std::common_type_t<T> val ) noexcept
+    {
+        static_assert( std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> );
+        __atomic_store_n( &obj, val, __ATOMIC_RELAXED );
+    }
+
+    template <typename T>
+    inline bool atomic_cas_acq_rel( T& obj, T& expected, const std::common_type_t<T> desired ) noexcept
+    {
+        static_assert( std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> );
+        return __atomic_compare_exchange_n( &obj, &expected, desired, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+    }
+
+    template <typename T>
+    inline T atomic_fetch_add_acq_rel( T& obj, const std::common_type_t<T> delta ) noexcept
+    {
+        static_assert( std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> );
+        return __atomic_fetch_add( &obj, delta, __ATOMIC_ACQ_REL );
+    }
+
+    enum class AudioAecMode : uint32_t
+    {
+        NativeCodecAec3 = 0,  // On-board I2S codec (e.g. ES8389) + WebRTC AEC3
+        UsbAec = 1,
+        HalfDuplex = 2,
+    };
+
+    enum class BioPhase : uint8_t
+    {
+        Awake = 0,
+        QuietWatch = 1,
+        SleepConsolidation = 2,
+        WakeOnDemand = 3,
+        DegradedFreeze = 4,
+        DegradedSlowTime = 5,
+    };
+
+    enum class CircadianPhase : uint8_t
+    {
+        Wake = 0,
+        Twilight = 1,
+        SleepQuiet = 2,
+    };
+
+    enum class ActionDirective : uint8_t
+    {
+        SilentWatch = 0,
+        SpeakRespond = 1,
+        SpeakInitiate = 2,
+        OrientTrack = 3,
+        SleepConsolidate = 4,
+    };
+
+    enum class DialogFsmState : uint8_t
+    {
+        IdleObserve = 0,
+        Listening = 1,
+        Thinking = 2,
+        Speaking = 3,
+        BargeInRecovery = 4,
+    };
+
+    enum class VoiceToCoreType : uint16_t
+    {
+        ProsodyFrame = 1,
+        VoiceIdEmbedding = 2,       // notification -> VoiceIdMailbox (seqlock)
+        EventBargeIn = 3,           // stage 1: STN/GPe 0 DA; stage 2: valence update 1-2 s later
+        EventSocialReward = 4,      // {da_social_q16, episode_id}
+        EventCuriosityNovelty = 5,  // {novelty_q16, topic_hash}, DA_curiosity <= 0.25 * DA_social, no STDP
+        EpisodePodReady = 6,        // notification -> EpisodePodMailbox (seqlock <= 4 KiB)
+        KwsWakeTrigger = 7,         // exit SleepConsolidation -> WakeOnDemand (< 200 ms)
+    };
+
+    enum class CoreToVoiceType : uint16_t
+    {
+        CuratorDirective = 1,
+        CmdConsolidateEpisodes = 2,
+        SceneContextUpdate = 3,
+        ThermalPolicyUpdate = 4,
+    };
+
+    enum class CurioMsgType : uint16_t
+    {
+        CmdFetchQuery = 1,
+        CmdAbortAll = 2,
+        CmdPing = 3,
+        RespCleanText = 10,
+        RespRejected = 11,
+        RespPong = 12,
+    };
+
+    // Ring payloads: alignof(T) <= 8; transferred strictly via std::memcpy into/out of RingSlot256::payload.
+    struct alignas( 8 ) EventBargeIn
+    {
+        uint64_t ts_mono_ns;
+        uint32_t gen_id;
+        uint8_t stage;          // 1 = motor_stop (STN/GPe, 0 DA), 2 = valence_update (1-2 s)
+        uint8_t stop_word_hit;  // 1 = explicit stop-word matched
+        int16_t valence_q15;
+    };
+    static_assert( sizeof( EventBargeIn ) == 16 && alignof( EventBargeIn ) <= 8 );
+    static_assert( sizeof( EventBargeIn ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<EventBargeIn> );
+
+    struct alignas( 8 ) EventSocialReward
+    {
+        uint64_t ts_mono_ns;
+        uint64_t episode_id;
+        int32_t da_social_q16;
+        uint32_t knowledge_id;
+    };
+    static_assert( sizeof( EventSocialReward ) == 24 && alignof( EventSocialReward ) <= 8 );
+    static_assert( sizeof( EventSocialReward ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<EventSocialReward> );
+
+    struct alignas( 8 ) EventCuriosityNovelty
+    {
+        uint64_t ts_mono_ns;
+        uint64_t topic_hash;  // stored in SQLite INTEGER via core::bit_cast<int64_t>
+        uint32_t novelty_q16;
+        uint32_t flags;       // bit0 = has_speak_candidate (routed via SPEAK_INITIATE gate)
+    };
+    static_assert( sizeof( EventCuriosityNovelty ) == 24 && alignof( EventCuriosityNovelty ) <= 8 );
+    static_assert( sizeof( EventCuriosityNovelty ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<EventCuriosityNovelty> );
+
+    struct alignas( 8 ) ProsodyFrame
+    {
+        uint64_t ts_mono_ns;
+        float f0_hz;
+        float energy_dbfs;
+        float speech_rate_sps;
+        float vad_prob;
+        uint8_t is_speech;
+        uint8_t pad[7];
+    };
+    static_assert( sizeof( ProsodyFrame ) == 32 && alignof( ProsodyFrame ) <= 8 );
+    static_assert( sizeof( ProsodyFrame ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<ProsodyFrame> );
+
+    struct alignas( 8 ) VoiceIdEmbedding
+    {
+        uint64_t ts_mono_ns;
+        uint32_t utterance_id;
+        uint32_t mailbox_seq;  // matches VoiceIdMailbox::seq (even)
+        float snr_db;
+        float duration_sec;
+    };
+    static_assert( sizeof( VoiceIdEmbedding ) == 24 && alignof( VoiceIdEmbedding ) <= 8 );
+    static_assert( sizeof( VoiceIdEmbedding ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<VoiceIdEmbedding> );
+
+    struct alignas( 8 ) EpisodePodReady
+    {
+        uint64_t ts_mono_ns;
+        uint32_t mailbox_seq;  // matches EpisodePodMailbox::seq (even)
+        uint32_t payload_bytes;
+        uint32_t episode_count;
+        uint32_t flags;
+    };
+    static_assert( sizeof( EpisodePodReady ) == 24 && alignof( EpisodePodReady ) <= 8 );
+    static_assert( sizeof( EpisodePodReady ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<EpisodePodReady> );
+
+    struct alignas( 8 ) KwsWakeTrigger
+    {
+        uint64_t ts_mono_ns;
+        uint32_t wake_seq;  // matches SharedControlBlock::kws_wake_seq
+        uint16_t confidence_q16;
+        uint16_t source_flags;  // bit0 = kws_aurora, bit1 = manual_wake
+    };
+    static_assert( sizeof( KwsWakeTrigger ) == 16 && alignof( KwsWakeTrigger ) <= 8 );
+    static_assert( sizeof( KwsWakeTrigger ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<KwsWakeTrigger> );
+
+    struct alignas( 8 ) CuratorDirectivePayload
+    {
+        uint64_t ts_mono_ns;
+        uint32_t gen_id;
+        uint8_t directive;          // ActionDirective
+        uint8_t tone_tag;           // 0=calm, 1=warm, 2=curious, 3=cautious, 4=sleepy
+        uint8_t scene_tag;          // 0=empty, 1=person_near, 2=person_returned, 3=motion
+        uint8_t proactive_allowed;  // 1 = SPEAK_INITIATE anti-spam gate passed
+        uint64_t topic_hash_hint;
+    };
+    static_assert( sizeof( CuratorDirectivePayload ) == 24 && alignof( CuratorDirectivePayload ) <= 8 );
+    static_assert( sizeof( CuratorDirectivePayload ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<CuratorDirectivePayload> );
+
+    struct alignas( 8 ) CmdConsolidateEpisodes
+    {
+        uint64_t ts_mono_ns;
+        uint64_t bion_generation_id;
+        uint16_t backup_pages_per_step;  // 64..128 pages (< 200 ms KWS preemption)
+        uint8_t run_emmc_backup;
+        uint8_t run_fts_optimize;
+        uint8_t pad[4];
+    };
+    static_assert( sizeof( CmdConsolidateEpisodes ) == 24 && alignof( CmdConsolidateEpisodes ) <= 8 );
+    static_assert( sizeof( CmdConsolidateEpisodes ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<CmdConsolidateEpisodes> );
+
+    struct alignas( 8 ) SceneContextUpdate
+    {
+        uint64_t ts_mono_ns;
+        uint32_t active_person_count;  // 0..16
+        uint32_t nearest_track_id;
+        float approach_vel_norm;
+        float visual_novelty;
+        uint64_t face_match_hash;  // 0 if Face-ID disabled or no match (0 PII)
+    };
+    static_assert( sizeof( SceneContextUpdate ) == 32 && alignof( SceneContextUpdate ) <= 8 );
+    static_assert( sizeof( SceneContextUpdate ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<SceneContextUpdate> );
+
+    struct alignas( 8 ) ThermalPolicyUpdate
+    {
+        uint64_t ts_mono_ns;
+        uint8_t thermal_level;  // 0=normal, 1=L1(>=70C), 2=L2(>=75C), 3=L3(>=80C) with hysteresis
+        uint8_t pause_curiosity;
+        uint8_t max_llama_threads;
+        uint8_t pause_noncritical_llm;  // 1 on L2+
+        uint8_t pause_voice;            // 1 on L3 (emergency silent pause without systemctl)
+        uint8_t pad[3];
+        float temp_soc_c;
+        float temp_gpu_c;
+    };
+    static_assert( sizeof( ThermalPolicyUpdate ) == 24 && alignof( ThermalPolicyUpdate ) <= 8 );
+    static_assert( sizeof( ThermalPolicyUpdate ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<ThermalPolicyUpdate> );
+
+    // Seqlock mailboxes (`seq` at offset 0 is the even/odd seqlock counter).
+    struct alignas( 64 ) VoiceIdMailbox
+    {
+        uint32_t seq;
+        uint32_t utterance_id;
+        uint64_t ts_mono_ns;
+        uint16_t emb_fp16[192];  // 384 B, L2-normalized CAM++ embedding
+        float snr_db;
+        float duration_sec;
+        uint8_t pad[40];
+    };
+    static_assert( sizeof( VoiceIdMailbox ) == 448 && offsetof( VoiceIdMailbox, seq ) == 0 );
+    static_assert( std::is_trivially_copyable_v<VoiceIdMailbox> );
+
+    struct alignas( 64 ) EpisodePodMailbox
+    {
+        uint32_t seq;
+        uint32_t payload_bytes;  // <= 4072
+        uint64_t ts_mono_ns;
+        uint32_t episode_count;
+        uint32_t flags;
+        uint8_t data[4072];
+    };
+    static_assert( sizeof( EpisodePodMailbox ) == 4096 && offsetof( EpisodePodMailbox, seq ) == 0 );
+    static_assert( std::is_trivially_copyable_v<EpisodePodMailbox> );
+
+    // Strict-aliasing-clean C++17 Seqlock container (no reinterpret_cast, no const_cast, PROT_READ-safe loads).
+    // Zero-initialized by default so initial words[0] == seq == 0 (even).
+    template <typename T>
+    struct alignas( alignof( T ) ) SeqlockBox
+    {
+        static_assert( std::is_trivially_copyable_v<T> );
+        static_assert( ( sizeof( T ) % sizeof( uint32_t ) ) == 0u );
+        static_assert( alignof( T ) >= alignof( uint32_t ) );
+        uint32_t words[sizeof( T ) / sizeof( uint32_t )]{};  // words[0] == T::seq
+    };
+
+    template <typename T>
+    inline void seqlock_write( SeqlockBox<T>& box, const T& local_src ) noexcept
+    {
+        constexpr size_t word_count = sizeof( T ) / sizeof( uint32_t );
+        uint32_t tmp[word_count] = {};
+        std::memcpy( tmp, &local_src, sizeof( T ) );
+
+        // Self-heal even if a prior writer crashed mid-write leaving words[0] odd in persistent SHM.
+        const uint32_t odd_seq = ( atomic_load_relaxed( box.words[0] ) + 1u ) | 1u;
+        atomic_store_relaxed( box.words[0], odd_seq );
+        std::atomic_thread_fence( std::memory_order_release );
+
+        for ( size_t i = 1u; i < word_count; ++i )
+        {
+            atomic_store_relaxed( box.words[i], tmp[i] );
+        }
+
+        atomic_store_release( box.words[0], odd_seq + 1u );
+    }
+
+    template <typename T>
+    inline bool seqlock_read( const SeqlockBox<T>& box_mmap_ro, T& local_dst, const uint32_t max_retries = 5u ) noexcept
+    {
+        constexpr size_t word_count = sizeof( T ) / sizeof( uint32_t );
+        uint32_t tmp[word_count] = {};
+
+        for ( uint32_t attempt = 0u; attempt < max_retries; ++attempt )
+        {
+            const uint32_t s1 = atomic_load_acquire( box_mmap_ro.words[0] );
+            if ( ( s1 & 1u ) != 0u )
+            {
+                continue;
+            }
+            tmp[0] = s1;
+            for ( size_t i = 1u; i < word_count; ++i )
+            {
+                tmp[i] = atomic_load_relaxed( box_mmap_ro.words[i] );
+            }
+            std::atomic_thread_fence( std::memory_order_acquire );
+            const uint32_t s2 = atomic_load_relaxed( box_mmap_ro.words[0] );
+            if ( s1 == s2 )
+            {
+                std::memcpy( &local_dst, tmp, sizeof( T ) );
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Vyukov bounded lock-free MPMC/MPSC ring slot (256 B = 4 cache lines).
+    struct alignas( 64 ) RingSlot256
+    {
+        uint32_t seq;          // per-slot sequence (init = slot index 0..CapacityPow2-1)
+        uint16_t type;         // VoiceToCoreType / CoreToVoiceType
+        uint16_t payload_len;  // <= kRingPayloadMaxBytes (248)
+        uint8_t payload[kRingPayloadMaxBytes];
+    };
+    static_assert( sizeof( RingSlot256 ) == 256 );
+    static_assert( offsetof( RingSlot256, seq ) == 0 && offsetof( RingSlot256, payload ) == 8 );
+
+    template <uint32_t CapacityPow2>
+    struct alignas( 64 ) MpmcRing256
+    {
+        static_assert( CapacityPow2 > 1u && ( CapacityPow2 & ( CapacityPow2 - 1u ) ) == 0u );
+        alignas( 64 ) uint32_t head;
+        alignas( 64 ) uint32_t tail;
+        alignas( 64 ) RingSlot256 slots[CapacityPow2];
+    };
+
+    template <uint32_t CapacityPow2>
+    inline void ring_init( MpmcRing256<CapacityPow2>& ring ) noexcept
+    {
+        atomic_store_relaxed( ring.head, 0u );
+        atomic_store_relaxed( ring.tail, 0u );
+        for ( uint32_t i = 0u; i < CapacityPow2; ++i )
+        {
+            atomic_store_relaxed( ring.slots[i].seq, i );
+        }
+        std::atomic_thread_fence( std::memory_order_release );
+    }
+
+    template <uint32_t CapacityPow2>
+    inline uint32_t ring_used_approx( const MpmcRing256<CapacityPow2>& ring ) noexcept
+    {
+        const uint32_t tail = atomic_load_acquire( ring.tail );
+        const uint32_t head = atomic_load_acquire( ring.head );
+        const uint32_t used = head - tail;
+        return ( used <= CapacityPow2 ) ? used : CapacityPow2;
+    }
+
+    template <uint32_t CapacityPow2, typename PayloadT>
+    inline bool ring_try_push( MpmcRing256<CapacityPow2>& ring, const uint16_t msg_type, const PayloadT& msg ) noexcept
+    {
+        static_assert( sizeof( PayloadT ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<PayloadT> );
+
+        constexpr uint32_t mask = CapacityPow2 - 1u;
+        constexpr uint32_t max_cas_retries = 1024u;
+        uint32_t pos = atomic_load_relaxed( ring.head );
+        for ( uint32_t spin = 0u; spin < max_cas_retries; ++spin )
+        {
+            RingSlot256& slot = ring.slots[pos & mask];
+            const uint32_t seq = atomic_load_acquire( slot.seq );
+            const int32_t diff = static_cast<int32_t>( seq - pos );
+            if ( diff == 0 )
+            {
+                if ( atomic_cas_acq_rel( ring.head, pos, pos + 1u ) )
+                {
+                    slot.type = msg_type;
+                    slot.payload_len = static_cast<uint16_t>( sizeof( PayloadT ) );
+                    std::memcpy( slot.payload, &msg, sizeof( PayloadT ) );
+                    atomic_store_release( slot.seq, pos + 1u );
+                    return true;
+                }
+                continue;
+            }
+            if ( diff < 0 )
+            {
+                return false;
+            }
+            pos = atomic_load_relaxed( ring.head );
+        }
+        return false;
+    }
+
+    template <uint32_t CapacityPow2, typename PayloadT>
+    inline bool ring_try_push_waterline( MpmcRing256<CapacityPow2>& ring,
+                                         const uint16_t msg_type,
+                                         const PayloadT& msg,
+                                         const uint32_t waterline ) noexcept
+    {
+        if ( ring_used_approx( ring ) >= waterline )
+        {
+            return false;
+        }
+        return ring_try_push( ring, msg_type, msg );
+    }
+
+    template <uint32_t CapacityPow2>
+    inline bool ring_try_pop( MpmcRing256<CapacityPow2>& ring,
+                              uint16_t& out_type,
+                              uint16_t& out_len,
+                              uint8_t ( &out_buf )[kRingPayloadMaxBytes] ) noexcept
+    {
+        constexpr uint32_t mask = CapacityPow2 - 1u;
+        constexpr uint32_t max_cas_retries = 1024u;
+        uint32_t pos = atomic_load_relaxed( ring.tail );
+        for ( uint32_t spin = 0u; spin < max_cas_retries; ++spin )
+        {
+            RingSlot256& slot = ring.slots[pos & mask];
+            const uint32_t seq = atomic_load_acquire( slot.seq );
+            const int32_t diff = static_cast<int32_t>( seq - ( pos + 1u ) );
+            if ( diff == 0 )
+            {
+                if ( atomic_cas_acq_rel( ring.tail, pos, pos + 1u ) )
+                {
+                    out_type = slot.type;
+                    out_len = slot.payload_len;
+                    const uint16_t copy_len =
+                        ( out_len <= kRingPayloadMaxBytes ) ? out_len : static_cast<uint16_t>( kRingPayloadMaxBytes );
+                    std::memcpy( out_buf, slot.payload, copy_len );
+                    atomic_store_release( slot.seq, pos + CapacityPow2 );
+                    return true;
+                }
+                continue;
+            }
+            if ( diff < 0 )
+            {
+                return false;
+            }
+            pos = atomic_load_relaxed( ring.tail );
+        }
+        return false;
+    }
+
+    struct alignas( 64 ) SharedControlBlock
+    {
+        // Cache line 0 (bytes 0..63): immutable SHM header written once at creation
+        uint32_t abi_magic;
+        uint32_t abi_version;
+        uint32_t shm_bytes;
+        uint32_t reserved0[13];
+
+        // Cache line 1 (bytes 64..127): written ONLY by light-ai-voice, read by light-ai-core
+        alignas( 64 ) uint64_t voice_heartbeat_ns;
+        uint32_t voice_pid;
+        uint32_t voice_epoch;            // incremented on light-ai-voice start/restart
+        uint32_t voice_ring_reset_ack;   // handshake ack for core_epoch
+        uint32_t llm_burst_active;
+        uint32_t dialog_fsm_state;
+        uint32_t active_gen_id;
+        uint32_t audio_aec_mode;         // AudioAecMode: 0=NativeCodecAec3, 1=UsbAec, 2=HalfDuplex
+        uint32_t barge_in_seq;           // monotonic priority counter (never dropped)
+        uint32_t kws_wake_seq;           // monotonic priority counter (never dropped)
+        uint32_t curiosity_enabled;      // mirrored into TelemetrySnapshotShm by core
+        uint32_t curiosity_facts_today;  // mirrored into TelemetrySnapshotShm by core
+        uint32_t pad_voice[3];
+
+        // Cache line 2 (bytes 128..191): written ONLY by light-ai-core, read by light-ai-voice
+        alignas( 64 ) uint64_t core_heartbeat_ns;
+        uint32_t core_pid;
+        uint32_t core_epoch;           // incremented on light-ai-core start/restart
+        uint32_t core_ring_reset_ack;  // handshake ack for voice_epoch
+        uint32_t bio_phase;
+        uint32_t circadian_phase;
+        uint32_t person_absent_sec;
+        uint32_t thermal_level;
+        uint32_t pad_core[7];
+    };
+    static_assert( sizeof( SharedControlBlock ) == 192 );
+    static_assert( offsetof( SharedControlBlock, voice_heartbeat_ns ) == 64 );
+    static_assert( offsetof( SharedControlBlock, core_heartbeat_ns ) == 128 );
+    static_assert( std::is_trivially_copyable_v<SharedControlBlock> );
+
+    struct alignas( 4096 ) CoreIpcShm
+    {
+        SharedControlBlock ctrl{};
+        MpmcRing256<64> voice_to_core{};
+        MpmcRing256<32> core_to_voice{};
+        SeqlockBox<VoiceIdMailbox> voice_id_box;
+        SeqlockBox<EpisodePodMailbox> episode_pod_box;
+    };
+    static_assert( sizeof( CoreIpcShm ) == 32768 );
+    static_assert( std::is_trivially_copyable_v<CoreIpcShm> );
+
+    // 4 KiB read-only seqlock SHM for modules/telemetry (strictly 0 PII)
+    struct alignas( 4096 ) TelemetrySnapshotShm
+    {
+        uint32_t seq;  // seqlock counter (odd = writer active, even = committed)
+        uint32_t abi_magic;
+        uint32_t abi_version;
+        uint32_t reserved0;
+        uint64_t ts_mono_ns;
+        float da_level;
+        float sht_level;
+        float ne_level;
+        float ach_level;
+        float adenosine_level;
+        float melatonin_level;
+        uint8_t bio_phase;
+        uint8_t circadian_phase;
+        uint8_t dialog_fsm;
+        uint8_t thermal_level;
+        uint16_t active_neurons;
+        uint16_t active_compartments;
+        uint32_t active_synapses;
+        uint32_t w_hot_bytes;
+        float vision_fps;
+        float gpu_wall_ms;
+        float rt_p99_jitter_ms;
+        float temp_soc_c;
+        float temp_gpu_c;
+        float temp_nvme_c;
+        uint32_t rss_core_kib;
+        uint32_t rss_voice_kib;
+        uint32_t rss_telemetry_kib;
+        uint32_t rss_curiosity_kib;
+        uint64_t bion_generation_id;
+        float cluster_spike_hz[16];
+        uint32_t curiosity_enabled;
+        uint32_t curiosity_facts_today;
+        float biocore_time_scale;  // 1.0 = normal RT; < 1.0 = DegradedSlowTime; 0.0 = DegradedFreeze
+        uint32_t padding_to_4096[977];
+    };
+    static_assert( sizeof( TelemetrySnapshotShm ) == 4096 && offsetof( TelemetrySnapshotShm, seq ) == 0 );
+    static_assert( sizeof( SeqlockBox<TelemetrySnapshotShm> ) == 4096 );
+    static_assert( std::is_trivially_copyable_v<TelemetrySnapshotShm> );
+
+    // AF_UNIX SOCK_SEQPACKET (/run/light_ai_curiosity/curiosity.sock, 0660, SO_PEERCRED, <= 32 KiB)
+    // crc32c covers CurioHeader bytes [0..24) concatenated with payload[0..payload_len).
+    struct alignas( 8 ) CurioHeader
+    {
+        uint32_t magic;
+        uint16_t version;
+        uint16_t msg_type;  // CurioMsgType
+        uint64_t req_id;
+        uint32_t payload_len;  // <= kCurioMaxPayloadBytes
+        uint32_t flags;        // bits[0..1]: ring_id (1,2,3); bit[2]: truncated
+        uint32_t crc32c;       // CRC32C over header[0..24) || payload[0..payload_len)
+        uint32_t reserved;
+    };
+    static_assert( sizeof( CurioHeader ) == 32 && offsetof( CurioHeader, crc32c ) == 24 );
+    static_assert( std::is_trivially_copyable_v<CurioHeader> );
+
+    inline uint32_t curio_header_crc32c( const CurioHeader& hdr, const void* const payload, const size_t payload_len ) noexcept
+    {
+        const uint32_t hdr_crc = core::crc32c( &hdr, offsetof( CurioHeader, crc32c ) );
+        return core::crc32c_update( hdr_crc, payload, payload_len );
+    }
+
+    struct alignas( 8 ) CurioCmdFetchQuery
+    {
+        uint64_t topic_hash;
+        uint32_t max_clean_chars;  // <= 1536
+        uint16_t url_bytes;        // followed by url[url_bytes] + query[query_bytes] UTF-8
+        uint16_t query_bytes;
+    };
+    static_assert( sizeof( CurioCmdFetchQuery ) == 16 && std::is_trivially_copyable_v<CurioCmdFetchQuery> );
+
+    struct alignas( 8 ) CurioCmdAbortAll
+    {
+        uint64_t ts_mono_ns;
+        uint32_t reason_code;  // 1=vad_speech, 2=person_detected, 3=barge_in, 4=thermal_l1
+        uint32_t pad;
+    };
+    static_assert( sizeof( CurioCmdAbortAll ) == 16 && std::is_trivially_copyable_v<CurioCmdAbortAll> );
+
+    struct alignas( 8 ) CurioPingPong
+    {
+        uint64_t ts_mono_ns;
+        uint32_t worker_rss_kib;
+        uint32_t active_requests;
+    };
+    static_assert( sizeof( CurioPingPong ) == 16 && std::is_trivially_copyable_v<CurioPingPong> );
+
+    struct alignas( 8 ) CurioRespCleanTextHeader
+    {
+        uint64_t topic_hash;
+        uint32_t http_status;
+        uint32_t raw_bytes_read;
+        uint16_t final_url_bytes;   // followed by final_url UTF-8
+        uint16_t clean_text_bytes;  // followed by sanitized clean_text UTF-8 (<= 1536 chars)
+        uint32_t redirect_hops;     // <= 3
+    };
+    static_assert( sizeof( CurioRespCleanTextHeader ) == 24 && std::is_trivially_copyable_v<CurioRespCleanTextHeader> );
+
+    struct alignas( 8 ) CurioRespRejected
+    {
+        uint64_t topic_hash;
+        uint32_t reject_code;  // 1=ssrf_blocked, 2=allowlist_denied, 3=size_exceeded, 4=timeout, 5=aborted
+        uint32_t http_status;
+    };
+    static_assert( sizeof( CurioRespRejected ) == 16 && std::is_trivially_copyable_v<CurioRespRejected> );
+}  // namespace ipc

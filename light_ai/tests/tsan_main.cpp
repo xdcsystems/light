@@ -24,6 +24,7 @@ int main( int argc, char** argv )
         { "stream_output_threads", &test_stream_output_threads },
         { "tcp_pull_threads", &test_tcp_pull_threads },
         { "rtsp_jitter_threads", &test_rtsp_jitter_threads },
+        { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }

@@ -1,0 +1,19 @@
+# config/udev/99-light-ai-hw.rules
+# Install to /etc/udev/rules.d/99-light-ai-hw.rules and reload udev rules.
+# Hardware accelerators and DMA heaps for light-ai-core / light-ai-voice
+SUBSYSTEM=="dma_heap", KERNEL=="cma-uncached|system-uncached-dma32|system-dma32", GROUP="video", MODE="0660"
+KERNEL=="rga", GROUP="video", MODE="0660"
+KERNEL=="mali0", GROUP="video", MODE="0660"
+KERNEL=="mpp_service", GROUP="video", MODE="0660"
+
+# Stable DRM matching for GPU and RKNPU (replaces fragile renderD128|renderD129)
+SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="rknpu", GROUP="render", MODE="0660"
+
+# Audio subsystem
+SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+
+# Thermal actuator sysfs permissions for group light-ai (no root helper)
+SUBSYSTEM=="hwmon", ACTION=="add|change", TEST=="pwm1", RUN+="/bin/chgrp light-ai /sys%p/pwm1", RUN+="/bin/chmod 0664 /sys%p/pwm1"
+SUBSYSTEM=="hwmon", ACTION=="add|change", TEST=="pwm1_enable", RUN+="/bin/chgrp light-ai /sys%p/pwm1_enable", RUN+="/bin/chmod 0664 /sys%p/pwm1_enable"
+SUBSYSTEM=="cpu", KERNEL=="cpu4|cpu6", ACTION=="add|change", TEST=="cpufreq/scaling_max_freq", RUN+="/bin/chgrp light-ai /sys%p/cpufreq/scaling_max_freq", RUN+="/bin/chmod 0664 /sys%p/cpufreq/scaling_max_freq"
