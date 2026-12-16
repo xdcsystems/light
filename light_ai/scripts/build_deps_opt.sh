@@ -74,11 +74,14 @@ build_ffmpeg_lgpl() {
     mkdir -p "$src_copy" "$obj_dir"
 
     echo "==> Exporting clean ffmpeg-rockchip snapshot from $FFMPEG_SRC"
+    local ff_rev="8.1-vendor"
     if [ -d "$FFMPEG_SRC/.git" ]; then
+        ff_rev="$(git -C "$FFMPEG_SRC" rev-parse --short=10 HEAD 2>/dev/null || echo 8.1-vendor)"
         git -C "$FFMPEG_SRC" archive HEAD | tar -x -C "$src_copy"
     else
         cp -a "$FFMPEG_SRC/." "$src_copy/"
     fi
+    printf '%s\n' "$ff_rev" > "$src_copy/VERSION"
 
     symlink_rockchip_libs
 
@@ -86,8 +89,13 @@ build_ffmpeg_lgpl() {
     (
         cd "$obj_dir"
         export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        local cpu_flags="-march=armv8.2-a+dotprod+fp16+crypto -mtune=cortex-a76.cortex-a55"
         "$src_copy/configure" \
             --prefix="$PREFIX" \
+            --arch=aarch64 \
+            --enable-neon \
+            --enable-asm \
+            --enable-vfp \
             --enable-version3 \
             --enable-shared \
             --disable-static \
@@ -102,6 +110,9 @@ build_ffmpeg_lgpl() {
             --disable-manpages \
             --disable-podpages \
             --disable-txtpages \
+            --extra-version="rk3588-lgplv3" \
+            --extra-cflags="$cpu_flags" \
+            --extra-cxxflags="$cpu_flags" \
             --extra-ldflags="-Wl,--disable-new-dtags -Wl,-rpath,$PREFIX/lib"
         make -j"$JOBS"
         make install
