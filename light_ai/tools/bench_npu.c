@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     rknn_output out; memset(&out, 0, sizeof(out));
     out.index = 0; out.want_float = 0; out.is_prealloc = 0;
 
-    for (int i = 0; i < 10; i++) {   // прогрев
+    for (int i = 0; i < 10; i++) {   // warmup
         rknn_inputs_set(ctx, 1, &in);
         rknn_run(ctx, NULL);
         rknn_outputs_get(ctx, 1, &out, NULL);

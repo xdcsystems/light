@@ -22,7 +22,7 @@ for path in FRAMES:
     parts = []
     for (grid, stride), out in zip(HEADS, outs):
         a = out.reshape(3, 85, grid, grid)
-        obj = a[:, 4]                      # уже пост-сигмоида
+        obj = a[:, 4]                      # already post-sigmoid
         hot10 = int((obj > 0.10).sum())
         hot50 = int((obj > 0.50).sum())
         parts.append(f'{grid}x{grid}: max_obj={obj.max():.3f} '

@@ -9,16 +9,24 @@ tidy-report.txt
 temp*.txt
 tools/bench_npu
 
-# local runtime profiles (config/*.ini, see config/README.md): never tracked, kept out of build/
+# local runtime profiles and generated service configs: never tracked, kept out of build/
 /config/*.ini
+/config/*.conf
+/config/systemd/*.service
 
 # python
 venv/
 
-# models and datasets are not tracked (see README, Build):
-# the wheel lives in GitHub Releases (rknn-toolkit-lite2-v2.5.0),
-# installed by scripts/install_rknn.sh (download + SHA256 verify)
+# models, bio-state, databases, secrets, and datasets are not tracked
 *.rknn
+*.gguf
+*.onnx
+*.bion
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.token
 *.whl
 dataset*/
 dataset_*.tgz

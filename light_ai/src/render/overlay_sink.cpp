@@ -94,7 +94,7 @@ void OverlaySink::init( const StreamConfig& stream,
 // keeps its live-only diagnostic role (no idle frames there).
 void OverlaySink::reset_source( int src_idx ) noexcept
 {
-    if ( src_idx < 0 || src_idx >= reid_cfg::kMaxSources )
+    if ( src_idx < 0 || src_idx >= kMaxSources )
         return;
     callout_hist_[src_idx].entries.clear();
     track_filt_[src_idx].clear();
@@ -102,7 +102,7 @@ void OverlaySink::reset_source( int src_idx ) noexcept
 
 void OverlaySink::reset_all_sources() noexcept
 {
-    for ( int s = 0; s < reid_cfg::kMaxSources; ++s )
+    for ( int s = 0; s < kMaxSources; ++s )
         reset_source( s );
 }
 
@@ -228,7 +228,7 @@ void OverlaySink::prepare_overlay( const FrameView& frame,
     }
     const OverlayTarget tgt = make_overlay_target( layout_, tiled_, frame.lb, frame.src_idx, frame.src_w, frame.src_h );
     TrajList disp = trajs;
-    const bool valid_src = frame.src_idx >= 0 && frame.src_idx < reid_cfg::kMaxSources;
+    const bool valid_src = frame.src_idx >= 0 && frame.src_idx < kMaxSources;
     if ( valid_src )
         track_filt_[frame.src_idx].apply( disp, frame.ts_us, box_filter::kTrackBoxParams );
     boxes_out.clear();

@@ -23,7 +23,7 @@ case "$MODE" in
             systemctl set-property --runtime "$u" AllowedCPUs=0-3
         done
 
-        # Сохраняем исходные значения VM/THP один раз (повторный on их не затрёт)
+        # Save original VM/THP values once (repeated "on" will not overwrite them)
         if [ ! -f "$STATE_FILE" ]; then
             {
                 [ -r /proc/sys/vm/swappiness ]    && echo "SWAPPINESS=$(cat /proc/sys/vm/swappiness)"
@@ -40,7 +40,7 @@ case "$MODE" in
             } > "$STATE_FILE"
         fi
 
-        # Снижаем фоновый шум ядра по памяти (swap остаётся страховкой под 4 ГБ ОЗУ)
+        # Reduce kernel memory background noise (swap stays as safety net for 4 GB RAM)
         [ -w /proc/sys/vm/swappiness ]    && echo 1  > /proc/sys/vm/swappiness
         [ -w /proc/sys/vm/stat_interval ] && echo 60 > /proc/sys/vm/stat_interval
         [ -w "$THP_FILE" ]                && echo never > "$THP_FILE" 2>/dev/null || true
@@ -50,7 +50,7 @@ case "$MODE" in
             echo -1 > /proc/sys/kernel/sched_rt_runtime_us 2>/dev/null || true
         fi
 
-        # Запрещаем глубокие C-states на время RT-прогона (fd держится открытым в system.slice)
+        # Disable deep C-states during RT run (fd kept open in system.slice)
         if [ "${SKIP_DMA_LATENCY:-0}" != "1" ] && [ -w /dev/cpu_dma_latency ]; then
             if ! systemctl is-active --quiet "$DMA_UNIT"; then
                 systemctl reset-failed "$DMA_UNIT" 2>/dev/null || true
@@ -62,7 +62,7 @@ case "$MODE" in
             fi
         fi
 
-        # Системные и сетевые прерывания -> A55 (0-3)
+        # System and network IRQs -> A55 (0-3)
         pin_irq 'eth0-'        '0-3'
         pin_irq 'dw-mci'       '0-1'
         pin_irq 'mmc0'         '0-1'
@@ -70,16 +70,16 @@ case "$MODE" in
         pin_irq 'i2c|spi'      '0-1'
         pin_irq 'xhci-hcd'     '2'
 
-        # GPU и H.264-энкодер -> A55 (0-3), чтобы разгрузить CPU 4 (pipeline main)
+        # GPU and H.264 encoder IRQs -> A55 (0-3) to keep CPU 4 (pipeline main) clear
         pin_irq 'fb000000\.gpu' '0-3'
         pin_irq 'rkvenc-core'   '0-3'
 
-        # RGA и JPEG -> CPU 4
+        # RGA and JPEG IRQs -> CPU 4
         pin_irq 'rga3'          '4'
         pin_irq 'rga2'          '4'
         pin_irq 'jpegd'         '4'
 
-        # Три ядра NPU -> отдельные ядра 5, 6, 7
+        # Three NPU cores -> dedicated A76 cores 5, 6, 7
         npu_cores=(5 6 7)
         idx=0
         awk '/fdab0000\.npu/ {gsub(/:/, "", $1); print $1}' /proc/interrupts | while read -r irq; do
@@ -89,10 +89,10 @@ case "$MODE" in
         ;;
 
     off)
-        # Отпускаем /dev/cpu_dma_latency (возвращаем C-states)
+        # Release /dev/cpu_dma_latency (restore C-states)
         systemctl stop "$DMA_UNIT" 2>/dev/null || true
 
-        # Восстанавливаем исходные VM/THP
+        # Restore original VM/THP settings
         if [ -f "$STATE_FILE" ]; then
             while IFS='=' read -r k v; do
                 [ -z "$v" ] && continue
@@ -112,7 +112,7 @@ case "$MODE" in
             fi
         fi
 
-        # Возвращаем все 8 ядер для ОС и сборок (разводку IRQ оставляем — она полезна всегда)
+        # Restore all 8 cores for OS and builds (keep IRQ affinity as it is always beneficial)
         for u in init.scope system.slice user.slice; do
             systemctl set-property --runtime "$u" AllowedCPUs=0-7
         done

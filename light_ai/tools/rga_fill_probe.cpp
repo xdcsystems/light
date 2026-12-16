@@ -1,7 +1,7 @@
-/* rga_fill_probe: какие форматы проходят через RGA fill/rectangle
- * на этой плате (RK3588, RGA3x2 + RGA2E). Ожидание по гипотезе:
+/* rga_fill_probe: which formats work with RGA fill/rectangle
+ * on this board (RK3588, RGA3x2 + RGA2E). Expected:
  * fill RGB888 — "invalid function policy", NV12/RGBA8888 — OK.
- * Сборка: c++ -O2 tools/rga_fill_probe.cpp -o /tmp/rga_fill_probe \
+ * Build: c++ -O2 tools/rga_fill_probe.cpp -o build/rga_fill_probe \
  *   $(pkg-config --cflags --libs librga)
  */
 #include <cstddef> /* NULL — im2d_single.h uses it without including */
@@ -27,7 +27,7 @@ int main()
     test( "fill RGBA8888 640x640", 640, 640, RK_FORMAT_RGBA_8888, 0xff40ff40 );
     test( "fill RGB565 640x640", 640, 640, RK_FORMAT_RGB_565, 0x40ff40 );
     test( "fill NV12 640x640", 640, 640, RK_FORMAT_YCbCr_420_SP, 0x40ff40 );
-    // Репро реального кейса: тонкая полоса нечётной ширины
+    // Repro real case: thin band with odd width
     {
         std::vector<uint8_t> buf( 640 * 640 * 3 + 4096 );
         rga_buffer_t rb = wrapbuffer_virtualaddr( buf.data(), 640, 640, RK_FORMAT_RGB_888 );

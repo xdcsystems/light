@@ -6,15 +6,17 @@
 #include "config/cli.hpp"  // CliOptions: argv + config-file reading/validation
 #include "core/log.hpp"
 #include "core/stop_flag.hpp"
+#include "core/throw_on.hpp"
 #include "platform/log_sink.hpp"
 #include "sys/cpu_affinity.hpp"
 #include "sys/process_env.hpp"
+#include "sys/rpath_verify.hpp"
 #include "sys/signal_waiter.hpp"
 
 namespace
 {
-    // The Pipeline lives on the stack of main() (no heap): 2,852,064 B with the
-    // multi-prototype Re-ID gallery (docs/state.md), 34 % of the default 8 MiB main-thread
+    // The Pipeline lives on the stack of main() (no heap), bounded well below
+    // half of the default 8 MiB main-thread
     // stack (ulimit -s 8192). The bound is half of that limit: a member that grows the
     // Pipeline past it has to be weighed against the stack, not slip in. A lower
     // ulimit -s at run time is not checked.
@@ -63,6 +65,12 @@ int main( int argc, char** argv )
         configure_rt_allocator( cli_log );  // mallopt is MT-Unsafe: before the first thread (the sink's drainer)
         light_ai::platform::AsyncLogSink async_sink( std::cout, std::cerr );
         const Log log( async_sink.sink_fn(), cli.config().log_level );
+#ifdef LIGHT_AI_DEPS_LIB_PREFIX
+        constexpr std::string_view deps_prefix = LIGHT_AI_DEPS_LIB_PREFIX;
+#else
+        constexpr std::string_view deps_prefix = light_ai::sys::kDefaultDepsLibPrefix;
+#endif
+        throw_on( light_ai::sys::verify_ffmpeg_rpath( deps_prefix, log ), "rpath_verify" );
         StopFlag stop;
         SignalWaiter waiter( env, stop );
         Pipeline p( cli.config(), stop, log );

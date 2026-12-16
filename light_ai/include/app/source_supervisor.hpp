@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "config/config.hpp"
-#include "core/global_track.hpp"
+#include "core/frame_view.hpp"
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
 #include "core/source_failure.hpp"
@@ -25,7 +25,7 @@ class SourceSupervisor : private NonMovable<SourceSupervisor>
 public:
     enum
     {
-        kMaxSources = reid_cfg::kMaxSources
+        kMaxSources = ::kMaxSources
     };
     using SourceSet = BasicSourceSet<SourceChannel, kMaxSources>;
     using SourceProber = BasicSourceProber<SourceSet, UsbNodeLocator>;

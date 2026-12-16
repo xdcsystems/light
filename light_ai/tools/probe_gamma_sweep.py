@@ -5,10 +5,10 @@ from rknnlite.api import RKNNLite
 
 FRAMES = ['dataset_night/cal_0067.ppm', 'dataset_night/cal_0068.ppm',
           'dataset_night/cal_0096.ppm', 'dataset_night/cal_0152.ppm',
-          'dataset_night/cal_0037.ppm',   # живой контроль
-          'dataset_night/cal_0149.ppm']   # пограничный
+          'dataset_night/cal_0037.ppm',   # live control
+          'dataset_night/cal_0149.ppm']   # borderline
 
-# файлы уже с гаммой 2.0 из пайплайна; здесь — ДОПОЛНИТЕЛЬНЫЕ преобразования
+# files already have base gamma 2.0 from pipeline; apply extra transforms here
 def gam(x, g):  return (x / 255.0) ** g * 255.0
 def gain(x, k): return np.minimum(255.0, x * k)
 TF = [

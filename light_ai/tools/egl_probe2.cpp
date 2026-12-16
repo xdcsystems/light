@@ -1,13 +1,13 @@
-/* egl_probe2: разделение причин EGL_BAD_ALLOC (0x3003) при импорте
- * dma-buf в EGLImage (Mali G610).
- *   A: dumb 224x224 RGB888 (pitch 672, размер 150528 = 36.75 стр)  — репро
- *   B: dumb 224x256 RGB888 (pitch 672, размер 172032 = 42 стр)     — импорт как 224x224
- *   C: dumb 256x224 RGB888 (pitch 768 = 64x12, размер 172032)      — импорт как 224x224
- *   D: реальный rknn-тензор из модели (путь в argv[1])
- * Сборка: c++ -O2 tools/egl_probe2.cpp -o /tmp/egl_probe2 \
+/* egl_probe2: isolate causes of EGL_BAD_ALLOC (0x3003) when importing
+ * dma-buf into EGLImage (Mali G610).
+ *   A: dumb 224x224 RGB888 (pitch 672, size 150528 = 36.75 pages) -- repro
+ *   B: dumb 224x256 RGB888 (pitch 672, size 172032 = 42 pages)    -- import as 224x224
+ *   C: dumb 256x224 RGB888 (pitch 768 = 64x12, size 172032)     -- import as 224x224
+ *   D: real rknn tensor from model (path in argv[1])
+ * Build: c++ -O2 tools/egl_probe2.cpp -o build/egl_probe2 \
  *   $(pkg-config --cflags --libs egl glesv2) -ldl -lrknnrt \
  *   -I/mnt/nvme_data/work/rknn_model_zoo/3rdparty/rknpu2/include
- * Запуск: sudo LD_LIBRARY_PATH=/usr/local/lib /tmp/egl_probe2 [model.rknn]
+ * Run: sudo LD_LIBRARY_PATH=/usr/local/lib ./build/egl_probe2 [model.rknn]
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -120,13 +120,13 @@ static void close_dumb( Dumb &d )
     if ( d.prime >= 0 )
         close( d.prime );
     if ( d.fd >= 0 )
-        close( d.fd ); /* handle освобождается при close */
+        close( d.fd ); /* handle released on close */
     d = Dumb {};
 }
 
 int main( int argc, char **argv )
 {
-    /* EGL/GBM — ровно как в drawer'е */
+    /* EGL/GBM -- same setup as drawer */
     P_GetPlatformDisplayEXT getPD = (P_GetPlatformDisplayEXT)eglGetProcAddress( "eglGetPlatformDisplayEXT" );
     void *hG = dlopen( "/usr/lib/aarch64-linux-gnu/mali/libgbm.so.1", RTLD_NOW | RTLD_GLOBAL );
     if ( !hG )
@@ -156,7 +156,7 @@ int main( int argc, char **argv )
         return 1;
     }
 
-    /* A: точная геометрия тензора 224x224 — ожидаем повтор 0x3003 */
+    /* A: exact 224x224 tensor geometry -- expect 0x3003 repro */
     Dumb a = make_dumb( 224, 224, 24 );
     printf( "A dumb 224x224: pitch=%u size=%llu (%%4096=%llu, pitch%%64=%u)\n",
             a.pitch,
@@ -165,7 +165,7 @@ int main( int argc, char **argv )
             a.pitch % 64 );
     bool a_ok = a.prime >= 0 && import_test( "A import 224x224/672", a.prime, 224, 224, a.pitch );
 
-    /* B: тот же stride, но буфер добит до границы страницы */
+    /* B: same stride, buffer padded to page boundary */
     Dumb b = make_dumb( 224, 256, 24 );
     printf( "B dumb 224x256: pitch=%u size=%llu (%%4096=%llu)\n",
             b.pitch,
@@ -173,7 +173,7 @@ int main( int argc, char **argv )
             (unsigned long long)( b.size % 4096 ) );
     bool b_ok = b.prime >= 0 && import_test( "B import 224x256 as 224/672", b.prime, 224, 224, b.pitch );
 
-    /* C: stride кратен 64 (768) и размер нацелен */
+    /* C: stride multiple of 64 (768) and page-aligned size */
     Dumb c = make_dumb( 256, 224, 24 );
     printf( "C dumb 256x224: pitch=%u size=%llu (%%4096=%llu, pitch%%64=%u)\n",
             c.pitch,
@@ -182,7 +182,7 @@ int main( int argc, char **argv )
             c.pitch % 64 );
     bool c_ok = c.prime >= 0 && import_test( "C import 256x224 as 224/768", c.prime, 224, 224, c.pitch );
 
-    /* D: настоящий rknn-тензор из модели */
+    /* D: real rknn tensor from model */
     const char *model = argc > 1 ? argv[1] : "/usr/share/model/RK3588/mobilenet_v1.rknn";
     FILE *fp = fopen( model, "rb" );
     if ( !fp )

@@ -22,7 +22,6 @@
 #include "core/detection.hpp"
 #include "core/frame_view.hpp"
 #include "core/geometry.hpp"
-#include "core/global_track.hpp"
 #include "core/gpu_box.hpp"
 #include "core/log.hpp"
 #include "core/net_perf.hpp"
@@ -40,7 +39,7 @@ class BasicStreamOutput : private NonMovable<BasicStreamOutput<Sink>>
 public:
     enum
     {
-        kMaxSources = reid_cfg::kMaxSources,
+        kMaxSources = ::kMaxSources,
         kJobPoolSize = kMaxSources + 2, // kMaxSources pending + 1 active + 1 producer staging
         kFlushBackoffUs = 2000          // shortest tick wait after a flush that left its tick due (no busy spin)
     };

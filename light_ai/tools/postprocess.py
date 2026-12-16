@@ -1,28 +1,28 @@
 import numpy as np
 
-# Якоря YOLOv5s по умолчанию, в порядке масштабов 80/40/20
+# Default YOLOv5s anchors, ordered by 80/40/20 grids
 ANCHORS = np.array([
     [[10, 13], [16, 30], [33, 23]],          # 80x80, stride 8
     [[30, 61], [62, 45], [59, 119]],         # 40x40, stride 16
     [[116, 90], [156, 198], [373, 326]],     # 20x20, stride 32
 ], dtype=np.float32)
 STRIDES = np.array([8.0, 16.0, 32.0], dtype=np.float32)
-NUM_CLASSES = 80   # COCO; поправьте, если свой набор
+NUM_CLASSES = 80   # COCO; adjust for custom dataset
 
 def decode_outputs(outputs, conf_thres=0.25, iou_thres=0.45):
-    """outputs: список из 3 карт (255,H,W) без батча.
-       Возвращает (N,6): x1,y1,x2,y2,score,cls"""
+    """outputs: list of 3 feature maps (255,H,W) without batch.
+       Returns (N,6): x1,y1,x2,y2,score,cls"""
     all_pred = []
     for out, anchors, stride in zip(outputs, ANCHORS, STRIDES):
         _, h, w = out.shape
-        out = out.reshape(3, 5 + NUM_CLASSES, h, w)   # 3 якоря × 85
+        out = out.reshape(3, 5 + NUM_CLASSES, h, w)   # 3 anchors x 85
         gy, gx = np.meshgrid(np.arange(h), np.arange(w), indexing='ij')
         grid = np.stack([gx, gy], axis=-1).astype(np.float32)  # (h,w,2)
-        grid = grid[:, :, None, :]                    # (h,w,1,2) — для якорей
+        grid = grid[:, :, None, :]                    # (h,w,1,2) -- for anchors
 
-        # выходы уже после sigmoid: 0..1
+        # outputs already post-sigmoid: 0..1
         # xy = (t*2 - 0.5 + grid) * stride ; wh = (t*2)^2 * anchor
-        # из (3,2,h,w) -> (h,w,3,2)
+        # from (3,2,h,w) -> (h,w,3,2)
         xy = (np.transpose(out[:, 0:2], (2, 3, 0, 1)) * 2 - 0.5 + grid) * stride
         wh = (np.transpose(out[:, 2:4], (2, 3, 0, 1)) * 2) ** 2 * anchors[None, None]
 

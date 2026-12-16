@@ -25,7 +25,7 @@
 #   (clang-query takes a regex string as written: "[.]" for a dot, never "\\.")
 Checks: '-*,readability-function-cognitive-complexity,misc-const-correctness,custom-*'
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*/light_ai/(src|include|tests|modules)/.*'
+HeaderFilterRegex: '.*/light_ai/(src|include|tests|modules/(telemetry|curiosity|seed_evolve)|tools|externals/biocore/include)/.*'
 CheckOptions:
   - { key: readability-function-cognitive-complexity.Threshold,    value: '20' }  # flag functions above this
   - { key: readability-function-cognitive-complexity.IgnoreMacros, value: true }  # code expanded from a macro is not counted
@@ -160,7 +160,7 @@ CustomChecks:
         Level: Warning
   - Name: no-std-stream
     Query: |
-      match declRefExpr(unless(isExpansionInFileMatching("/tests/[^/]+[.](cpp|hpp)$")), unless(isExpansionInFileMatching("/src/main[.]cpp$")), to(varDecl(hasAnyName("::std::cout", "::std::cerr", "::std::clog", "::std::wcout", "::std::wcerr", "::std::wclog")))).bind("d")
+      match declRefExpr(unless(isExpansionInFileMatching("/tests/[^/]+[.](cpp|hpp)$")), unless(isExpansionInFileMatching("(/src/main(_core|_voice)?[.]cpp$|/modules/[^/]+/[^/]*_main[.]cpp$|/tools/[^/]+[.]cpp$)")), to(varDecl(hasAnyName("::std::cout", "::std::cerr", "::std::clog", "::std::wcout", "::std::wcerr", "::std::wclog")))).bind("d")
     Diagnostic:
       - BindName: d
         Message: "std::cout / cerr / clog (and the w- forms) outside src/main.cpp: use the injected const Log& (CONTRIBUTING, I/O & logging)"

@@ -6,7 +6,7 @@ def load(p):
     with open(p) as f:
         rows = list(csv.DictReader(f))
     for r in rows:
-        r['name'] = os.path.splitext(r['name'])[0]   # n1_cal_0000.png и .ppm → одно имя
+        r['name'] = os.path.splitext(r['name'])[0]   # n1_cal_0000.png and .ppm -> same name
     return rows
 
 def iou(a, b):
@@ -46,10 +46,10 @@ for name in frames:
             dsum += abs(float(r['score']) - float(B[best]['score']))
     extra += len(B) - len(used)
 
-print(f'эталон: {len(ref)} детекций, плата: {len(brd)}')
-print(f'совпало (IoU>0.5): {matched}, пропущено: {missed}, лишних: {extra}')
-print(f'средняя |Δscore|: {dsum/matched if matched else 0:.3f}')
-print('по классам (совпало/всего):')
+print(f'ref: {len(ref)} detections, board: {len(brd)}')
+print(f'matched (IoU>0.5): {matched}, missed: {missed}, extra: {extra}')
+print(f'mean |dscore|: {dsum/matched if matched else 0:.3f}')
+print('by class (matched/total):')
 for c in sorted(per_cls, key=lambda x: -per_cls[x][1]):
     m, t = per_cls[c]
     print(f'  cls{c}: {m}/{t}')

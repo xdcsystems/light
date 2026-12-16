@@ -11,6 +11,8 @@
 #include "core/geometry.hpp"
 #include "core/pod_list.hpp"
 
+inline constexpr int kMaxSources = 4;
+
 // One model-input tensor (a dma-buf, RGB888, model_w x model_h).
 struct TensorRef
 {

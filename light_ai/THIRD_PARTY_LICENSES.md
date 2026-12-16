@@ -1,40 +1,31 @@
-# Third-Party Licenses and Compliance Levels
+# Third-Party Licenses and Compliance Matrix
 
-`light_ai` is licensed under the [MIT License](LICENSE). Because the pipeline integrates vendored headers, open-source system libraries, Rockchip proprietary NPU runtime components, and external neural-network models, each layer carries distinct licensing obligations.
+`light_ai` is licensed under the [MIT License](LICENSE). Because the Bio-AI architecture
+integrates first-party MIT code, vendored open-source headers, isolated LGPLv3/GPLv3
+components, proprietary RK3588 system drivers, and optional research/commercial model weights,
+each layer enforces a strict licensing boundary audited by `scripts/audit_licenses.sh` and
+`scripts/rules_lint.sh`.
 
-## 1. License Hierarchy Summary
+## 1. License Isolation Matrix
 
-| Layer | Component | License | Distributed in Git | Key Obligations / Notes |
-|---|---|---|---|---|
-| **Project source** | `light_ai` (`include/`, `src/`, `modules/`, `tests/`, `scripts/`, `tools/`) | **MIT** | Yes | Retain copyright and MIT permission notice ([LICENSE](LICENSE)) |
-| **Vendored C/C++** | [`externals/inih`](externals/inih/LICENSE.txt) (`ini.c`, `ini.h`) | **BSD-3-Clause** (New BSD) | Yes | Retain Ben Hoyt copyright notice and BSD-3 disclaimer |
-| **Font glyph data** | [`include/core/glyph_font_table.hpp`](include/core/glyph_font_table.hpp): DejaVu Sans 2.37 (`fonts-dejavu-core`) rasterized at 22 px by [`tools/gen_glyph_font.py`](tools/gen_glyph_font.py) | **Bitstream Vera Fonts license + DejaVu changes (public domain)** | Yes (bitmap data only, no font file) | Keep the copyright, trademark and permission notice ([`externals/fonts/DejaVu-LICENSE`](externals/fonts/DejaVu-LICENSE)) with every copy; modified fonts may not use the Bitstream / Vera names |
-| **System SDK (OS)** | `rockchip_mpp` (`rk_mpi.h`) | **Apache-2.0** | No (system lib) | Apache-2.0 notice and patent grant |
-| **System SDK (OS)** | `librga` (`im2d.h`, `rga.h`) | **Apache-2.0** | No (system lib) | Apache-2.0 notice and patent grant |
-| **System Media** | `FFmpeg` (`libavformat`, `libavcodec`, `libavutil`) | **LGPL-2.1+** *(or GPL-2.0+/3.0+)* | No (system lib) | **See FFmpeg Compliance Note below** |
-| **System GPU** | `EGL`, `GLESv2`, `libgbm` (Mali / Mesa) | **Vendor / Khronos / MIT** | No (system lib) | Dynamically linked / `dlopen`ed at runtime |
-| **NPU Runtime** | Rockchip `rknnrt` (`librknnrt.so`, `rknn_api.h`) | **Proprietary** (Rockchip) | No (SDK runtime) | Rockchip Electronics Co., Ltd. All rights reserved |
-| **Models (`.rknn`)** | YOLOv5s detector & OSNet Re-ID models (`misc/*.rknn`) | **AGPL-3.0** *(Ultralytics YOLOv5)* / **Apache-2.0** *(rknn_model_zoo)* / **MIT** *(OSNet / torchreid)* | No (`.gitignore`d) | Not tracked in Git; user-supplied at runtime (`--model`, `--reid-model`) |
-| **Class labels** | [`include/npu/coco_names.hpp`](include/npu/coco_names.hpp) | **CC BY 4.0** (MS COCO taxonomy) | Yes | Standard 80 COCO class name strings |
+| Component / Layer | License | Tracked in Git | Contour & Mandatory Rule |
+|---|---|---|---|
+| `light_ai` first-party (`include/`, `src/`, `modules/{telemetry,curiosity,seed_evolve}/`, `tests/`, `scripts/`, `tools/`) | **MIT** | Yes | Root [LICENSE](LICENSE); strict `-Werror`, 2-pass `clang-tidy`, `rules_lint.sh` (`U7 no-cyrillic`) |
+| `externals/biocore/{CMakeLists.txt,include/biocore/*.hpp,src/*.cpp}` | **MIT** (`SPDX-License-Identifier: MIT`) | Yes | First-party MIT BioCore contour (`LIGHT_AI_WARN_FLAGS`, non-`SYSTEM` `PUBLIC` include, 2-pass `clang-tidy`) |
+| `externals/biocore/third_party/bioneuroncore/*` (upstream `BioNeuronCore` + `evolution/orchestrator_evolution.cpp`) + `seed_genome.bion` | **Source-Available Non-Commercial / R&D** (Vitaly A. Feshin, MindCopy) | **No** (out-of-tree `-DBIOCORE_UPSTREAM_DIR=...` or private submodule) | Root MIT does not apply. Compiled with `-Wno-error`, `PRIVATE SYSTEM` includes, excluded from `clang-tidy`. `evolution/` restricted solely to `EXCLUDE_FROM_ALL` `modules/seed_evolve/` (`no-evolution-leak`). Commercial use requires separate written agreement (Stage 5) |
+| `kernels/*.{cl,clh}` (clean-room OpenCL 3.0 kernels) | **MIT** | Yes | Clean-room first-party OpenCL C 3.0 kernels (`#pragma OPENCL FP_CONTRACT OFF`, `U7 no-cyrillic`) |
+| `externals/inih` (`ini.c`, `ini.h`) | **BSD-3-Clause** | Yes | Retain Ben Hoyt copyright notice ([`externals/inih/LICENSE.txt`](externals/inih/LICENSE.txt)); local `.clang-tidy` `Checks: '-*'` |
+| `externals/opencl_headers` (`CL/*.h`) | **Apache-2.0** | Yes | Khronos Group OpenCL-Headers ([`externals/opencl_headers/LICENSE`](externals/opencl_headers/LICENSE)); `SYSTEM` include, local `.clang-tidy` `Checks: '-*'` |
+| `include/core/glyph_font_table.hpp` (DejaVu Sans 2.37 bitmap data) | **Bitstream Vera + DejaVu (Public Domain)** | Yes (legacy until Stage 3 removal) | Retain [`externals/fonts/DejaVu-LICENSE`](externals/fonts/DejaVu-LICENSE) |
+| `ffmpeg-rockchip` (`/opt/light_ai/deps`) | **LGPL-3.0** | No (built via `scripts/build_deps_opt.sh`) | Built strictly with `--enable-version3 --disable-gpl --disable-nonfree --enable-shared --enable-rkmpp --enable-rkrga --enable-libdrm`; strict `DT_RPATH=/opt/light_ai/deps/lib` + runtime `dl_iterate_phdr` check (`rpath_verify`); LGPLv3 Installation Information preserved |
+| `modules/piper_worker` (`piper1-gpl` + `espeak-ng`) | **GPL-3.0** / **GPL-3.0+** | Own `LICENSE` (Stage 4) | Strict OS-process and codebase isolation (`posix_spawn`, zero linking to `core/`/`platform/`, only MIT `core/piper_framing.hpp` enforced by `piper-isolation`) |
+| `OpenSSL 3.x LTS`, `libcurl >= 8.x`, `zlib`, `nghttp2`, `lexbor`, `abseil-cpp`, `webrtc-audio-processing-1`, `SpeexDSP` (`/opt/light_ai/deps`) | **Apache-2.0** / **MIT-like** / **zlib** / **BSD-3-Clause** | No (Stage 4 deps) | Isolated in `/opt/light_ai/deps` (system Debian 11 `libssl1.1` is EOL and forbidden) |
+| `llama.cpp`, `sherpa-onnx`, `Silero VAD`, `small-zipformer-ru`, `CAM++ (ModelScope 200k)`, `Qwen2.5-0.5B` / `Qwen3-0.6B` | **MIT** / **Apache-2.0** | No | Commercial-safe open-source runtimes and weights |
+| `SQLite` | **Public Domain** | No (system lib) | Commercial-safe |
+| `YOLOv5s` (`misc/*.rknn`), `InsightFace` (optional), `ru_RU-irina-medium` | **AGPL-3.0** / **NC Research** / **CC-BY-SA-4.0** | No (`.gitignore`d) | R&D only on Stages 1-4; replaced or commercially licensed in Stage 5 |
+| `rockchip_mpp`, `librga`, `librknnrt`, `libmali` | **Apache-2.0** / **Proprietary (Rockchip / ARM)** | No (preinstalled OS drivers) | Dynamic system libraries on RK3588; never redistributed in Git |
+| `include/npu/coco_names.hpp` | **CC BY 4.0** | Yes | Standard 80 COCO class names |
 
----
-
-## 2. Critical Compliance Notes
-
-### FFmpeg LGPL vs. GPL (Important for Binary Redistribution)
-`light_ai` dynamically links against `libavformat`, `libavcodec`, and `libavutil` (pinned to `/usr/local/lib/pkgconfig` in [`CMakeLists.txt`](CMakeLists.txt)). At runtime, `light_ai` uses only the `h264_rkmpp` hardware encoder, `rawvideo` NUT muxer, and MPEG-TS muxer, none of which require GPL-only FFmpeg components.
-
-- **LGPL build (recommended for redistribution):** Configure `ffmpeg-rockchip` **without** `--enable-gpl`, `--enable-version3`, `--enable-libx264`, or `--enable-libx265`. In that configuration FFmpeg is **LGPL-2.1-or-later**, which is compatible with dynamic linking alongside proprietary `librknnrt.so`.
-- **GPL build (dev board default for CLI tools):** If FFmpeg in `/usr/local/lib` was configured with `--enable-gpl --enable-version3` (for example, to use `libx264`/`libx265` in standalone `ffmpeg` CLI commands), those shared libraries carry **GPLv3** terms. **Do not distribute compiled `light_ai` binaries linked against a GPL-configured FFmpeg together with proprietary `librknnrt.so`**, as GPL copyleft conflicts with closed-source NPU runtime terms.
-
-### Rockchip NPU Runtime (`rknnrt` / `rknn-toolkit-lite2`)
-- `rknn_api.h` and `librknnrt.so` are proprietary Rockchip SDK deliverables (`Copyright (c) 2026 by Rockchip Electronics Co., Ltd. All rights reserved.`) and are **not** stored in this repository.
-- `scripts/install_rknn.sh` downloads the Python `rknn_toolkit_lite2` wheel (for offline diagnostic scripts in `scripts/` and `tools/` only) from GitHub Releases and verifies its SHA-256 checksum; the C++ binary does not depend on Python.
-
-### Neural Network Models (`.rknn`)
-- Pre-converted `.rknn` models and calibration image datasets are excluded from Git via [`.gitignore`](.gitignore).
-- If you export or redistribute YOLOv5 weights derived from Ultralytics YOLOv5, note that Ultralytics YOLOv5 is dual-licensed under **AGPL-3.0** and a commercial Ultralytics license. Rockchip `rknn_model_zoo` conversion scripts are **Apache-2.0**.
-- Pretrained OSNet Re-ID weights (`osnet_x1_0_imagenet`, `osnet_x0_25_market` from `deep-person-reid` / `torchreid`) are licensed under **MIT**.
-
-### Unit Test Target (`light_ai_tests`)
-- The host unit-test project ([`tests/CMakeLists.txt`](tests/CMakeLists.txt)) links only against the C++17 standard library and POSIX threads (`pthread`), with zero SDK, FFmpeg, or proprietary dependencies.
+## 2. Automated Enforcement
+- `./scripts/audit_licenses.sh` verifies LGPLv3 `ffmpeg-rockchip`, strict `DT_RPATH=/opt/light_ai/deps/lib` (zero `RUNPATH`, zero `/usr/local/lib/libav*`), zero `orchestrator_evolution` symbols in linker map files, and `public-hygiene`.
+- `./scripts/rules_lint.sh` enforces `no-cyrillic` (U7), `no-evolution-leak`, `piper-isolation`, and clean SDK include boundaries.

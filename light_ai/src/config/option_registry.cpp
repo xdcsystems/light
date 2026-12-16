@@ -153,19 +153,6 @@ namespace
         return parse_enum( levels, std::string_view( v ), c.log_level );
     }
 
-    bool apply_reid_model( Config& c, const char* v )
-    {
-        if ( !v )
-            return false;
-        const std::string_view sv( v );
-        if ( sv.empty() || sv == "none" || sv == "off" )
-        {
-            c.infer.reid_model.clear();
-            return true;
-        }
-        c.infer.reid_model = v;
-        return true;
-    }
 
     // rtsp_jitter_set: an explicit value, 0 included, keeps CliOptions::parse() from choosing one.
     bool apply_rtsp_jitter_ms( Config& c, const char* v )
@@ -276,12 +263,6 @@ namespace
                               "http://host:port/path or rtsp://host[:port]/path", &apply_net_src } },
         { "--pool",         { true, "NPU context pool: 0|1 = single context (baseline), 3 = one engine per core", "0|1|3",
                               &apply_pool } },
-        { "--reid-log",     { true, "cross-camera CSV of Re-ID gallery decisions (needs a Re-ID model)", nullptr,
-                              +[]( Config& c, const char* v ) { return set_str( v, c.reid_log ); } } },
-        { "--reid-model",   { true, "Re-ID RKNN model path (default ./misc/osnet_x1_0_imagenet.rknn; 'none' disables)",
-                              nullptr, &apply_reid_model } },
-        { "--reid-thr",     { true, "Re-ID cosine similarity threshold 0.0..1.0 (default 0.62)", "0.0..1.0",
-                              +[]( Config& c, const char* v ) { return set_float_01( v, c.infer.reid_thr ); } } },
         { "--rtsp-jitter-ms", { true, "rtsp:// jitter buffer, 0..500 ms; auto 150 ms when rtsp:// is configured, pass 0 to disable",
                               "0..500", &apply_rtsp_jitter_ms } },
         { "--rtsp-transport", { true, "RTP transport of the rtsp:// sources: auto (udp, then tcp) | tcp | udp (default tcp)",

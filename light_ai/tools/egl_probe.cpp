@@ -1,6 +1,6 @@
-/* M3.7 разведка: EGL/GLES (Mali G610) + импорт dma-buf RGB888 + GL-запись + native fence.
- * Сборка: c++ -O2 tools/egl_probe.cpp -o /tmp/egl_probe $(pkg-config --cflags --libs egl glesv2) -ldl
- * Запуск: sudo LD_LIBRARY_PATH=/usr/local/lib /tmp/egl_probe
+/* M3.7 probe: EGL/GLES (Mali G610) + dma-buf RGB888 import + GL write + native fence.
+ * Build: c++ -O2 tools/egl_probe.cpp -o build/egl_probe $(pkg-config --cflags --libs egl glesv2) -ldl
+ * Run: sudo LD_LIBRARY_PATH=/usr/local/lib ./build/egl_probe
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -30,7 +30,7 @@
 #ifndef EGL_PLATFORM_GBM_KHR
 #define EGL_PLATFORM_GBM_KHR 0x31D6
 #endif
-/* DRM_IOCTL_MODE_MAP_DUMB: выдать mmap-смещение dumb-буфера */
+/* DRM_IOCTL_MODE_MAP_DUMB: get mmap offset of dumb buffer */
 #ifndef DRM_IOCTL_MODE_MAP_DUMB
 struct drm_mode_map_dumb
 {
@@ -41,7 +41,7 @@ struct drm_mode_map_dumb
 #define DRM_IOCTL_MODE_MAP_DUMB M37_IOCTL( 0x73, struct drm_mode_map_dumb )
 #endif
 
-/* --- типы точек входа расширений (получаем через eglGetProcAddress) --- */
+/* --- extension entry point typedefs (loaded via eglGetProcAddress) --- */
 typedef EGLImageKHR( EGLAPIENTRYP P_eglCreateImageKHR )( EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint * );
 typedef EGLBoolean( EGLAPIENTRYP P_eglDestroyImageKHR )( EGLDisplay, EGLImageKHR );
 typedef EGLSyncKHR( EGLAPIENTRYP P_eglCreateSyncKHR )( EGLDisplay, EGLenum, const EGLint * );
@@ -92,11 +92,11 @@ static const char *FS = "precision mediump float; uniform vec4 u_col; void main(
 
 int main( void )
 {
-    /* 1. Клиентские расширения (до eglInitialize) */
+    /* 1. Client extensions (before eglInitialize) */
     const char *client_exts = eglQueryString( EGL_NO_DISPLAY, EGL_EXTENSIONS );
     printf( "client exts: %s\n", client_exts ? client_exts : "(none)" );
 
-    /* 2. Display: default -> X11 -> GBM (libmali -x11-gbm требует явную платформу) */
+    /* 2. Display: default -> X11 -> GBM (libmali -x11-gbm requires explicit platform) */
     EGLint maj = 0, min = 0;
     EGLDisplay dpy = EGL_NO_DISPLAY;
     const char *how = "default";
@@ -112,7 +112,7 @@ int main( void )
 
     if ( dpy == EGL_NO_DISPLAY && fn_eglGetPlatformDisplayEXT )
     {
-        /* X11: сначала default, затем явный дисплей :1 (под sudo DISPLAY теряется) */
+        /* X11: try default first, then explicit :1 (DISPLAY may be stripped under sudo) */
         void *hX = dlopen( "libX11.so.6", RTLD_NOW | RTLD_GLOBAL );
         if ( hX )
         {
@@ -138,7 +138,7 @@ int main( void )
     }
     if ( dpy == EGL_NO_DISPLAY && fn_eglGetPlatformDisplayEXT )
     {
-        /* GBM: сначала малиевский libgbm, затем системный */
+        /* GBM: try Mali libgbm first, then system */
         void *hG = dlopen( "/usr/lib/aarch64-linux-gnu/mali/libgbm.so.1", RTLD_NOW | RTLD_GLOBAL );
         if ( !hG )
             hG = dlopen( "libgbm.so.1", RTLD_NOW | RTLD_GLOBAL );
@@ -173,11 +173,11 @@ int main( void )
 
     if ( dpy == EGL_NO_DISPLAY )
     {
-        printf( "FATAL: eglInitialize failed на всех платформах (0x%x)\n", eglGetError() );
+        printf( "FATAL: eglInitialize failed on all platforms (0x%x)\n", eglGetError() );
         return 1;
     }
     printf( "EGL %d.%d vendor='%s' version='%s'\n", maj, min, eglQueryString( dpy, EGL_VENDOR ), eglQueryString( dpy, EGL_VERSION ) );
-    printf( "display: инициализирован через %s\n", how );
+    printf( "display: initialized via %s\n", how );
     const char *disp_exts = eglQueryString( dpy, EGL_EXTENSIONS );
     printf( "display exts: %s\n", disp_exts );
 
@@ -200,7 +200,7 @@ int main( void )
                 has( disp_exts, e.name ) ? "YES" : "no",
                 ( !has( disp_exts, e.name ) && e.critical ) ? "  <-- CRITICAL" : "" );
 
-    /* 2b. Точки входа расширений — через eglGetProcAddress */
+    /* 2b. Extension entry points via eglGetProcAddress */
     fn_eglCreateImageKHR = (P_eglCreateImageKHR)eglGetProcAddress( "eglCreateImageKHR" );
     fn_eglDestroyImageKHR = (P_eglDestroyImageKHR)eglGetProcAddress( "eglDestroyImageKHR" );
     fn_eglCreateSyncKHR = (P_eglCreateSyncKHR)eglGetProcAddress( "eglCreateSyncKHR" );
@@ -221,7 +221,7 @@ int main( void )
 
     if ( !fn_eglCreateImageKHR || !fn_glEGLImageTargetTexture2DOES )
     {
-        printf( "FATAL: нет точек входа image-расширений\n" );
+        printf( "FATAL: missing EGL image extension entry points\n" );
         return 1;
     }
 
@@ -260,7 +260,7 @@ int main( void )
         return 1;
     }
 
-    /* 4. Surfaceless, иначе 1x1 pbuffer */
+    /* 4. Surfaceless, fallback to 1x1 pbuffer */
     if ( !eglMakeCurrent( dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx ) )
     {
         printf( "surfaceless failed, pbuffer fallback (0x%x)\n", eglGetError() );
@@ -281,7 +281,7 @@ int main( void )
     printf( "  GL_OES_EGL_image: %s\n", has( gl_exts, "GL_OES_EGL_image" ) ? "YES" : "no" );
     printf( "  GL_OES_EGL_image_external: %s\n", has( gl_exts, "GL_OES_EGL_image_external" ) ? "YES" : "no" );
 
-    /* 5. dma-buf RGB888 через DRM dumb buffer: import -> GL write -> CPU read */
+    /* 5. dma-buf RGB888 via DRM dumb buffer: import -> GL write -> CPU read */
     int drm_fd = -1, dfd = -1, bpp = 24;
     uint32_t pitch = 0, handle = 0;
     for ( const char *d : { "/dev/dri/card0", "/dev/dri/card1" } )
@@ -289,14 +289,14 @@ int main( void )
         int fd = open( d, O_RDWR | O_CLOEXEC );
         if ( fd < 0 )
             continue;
-        drm_mode_create_dumb cd {}; /* bpp=24 -> RGB888, как тензор */
+        drm_mode_create_dumb cd {}; /* bpp=24 -> RGB888, matching tensor */
         cd.width = 640;
         cd.height = 640;
         cd.bpp = 24;
         cd.flags = 0;
         if ( ioctl( fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd ) != 0 || cd.pitch == 0 )
         {
-            drm_mode_create_dumb cd32 {}; /* fallback: XRGB8888, 4 байта/пиксель */
+            drm_mode_create_dumb cd32 {}; /* fallback: XRGB8888, 4 bytes/pixel */
             cd32.width = 640;
             cd32.height = 640;
             cd32.bpp = 32;
@@ -326,10 +326,10 @@ int main( void )
     }
     if ( drm_fd < 0 )
     {
-        printf( "FATAL: dumb buffer не создался ни на одной карте (см. dmesg)\n" );
+        printf( "FATAL: dumb buffer creation failed on all DRM cards (see dmesg)\n" );
         return 0;
     }
-    /* mmap: dumb-буфер мапится по drm-fd через MAP_DUMB-оффсет (не по dma-buf fd) */
+    /* mmap: dumb buffer maps via drm-fd using MAP_DUMB offset (not dma-buf fd) */
     size_t sz = (size_t)pitch * 640;
     drm_mode_map_dumb md {};
     md.handle = handle;
@@ -411,7 +411,7 @@ int main( void )
 
     glUseProgram( prog );
     glViewport( 0, 0, 640, 640 );
-    /* Тест A: clear красным -> порядок байтов в памяти */
+    /* Test A: clear red -> verify byte order in memory */
     glUniform4f( ucol, 1.0f, 0.0f, 0.0f, 1.0f );
     GLfloat full[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
     GLuint vbo;
@@ -422,7 +422,7 @@ int main( void )
     glBufferData( GL_ARRAY_BUFFER, sizeof( full ), full, GL_STATIC_DRAW );
     glDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
 
-    /* Тест B: зелёная полоса ровно в row=320 -> точность и питч */
+    /* Test B: green band at row=320 -> verify accuracy and pitch */
     glUniform4f( ucol, 0.0f, 1.0f, 0.0f, 1.0f );
     GLfloat line[] = { -1, 0.0f, 1, 0.0f, -1, -0.003125f, 1, -0.003125f };
     glBindBuffer( GL_ARRAY_BUFFER, vbo );
@@ -431,7 +431,7 @@ int main( void )
     glFinish();
 
     buf_sync( dfd, true, true );
-    dump_rows( m, pitch, bpp, "after GL draw (expect: row 320 = GREEN, остальн. = RED)" );
+    dump_rows( m, pitch, bpp, "after GL draw (expect: row 320 = GREEN, rest = RED)" );
     buf_sync( dfd, true, false );
 
     /* 6. Native fence */
@@ -451,7 +451,7 @@ int main( void )
             printf( "native fence: eglCreateSyncKHR failed (0x%x)\n", eglGetError() );
     }
     else
-        printf( "native fence: нет EGL_ANDROID_native_fence_sync или точки входа\n" );
+        printf( "native fence: missing EGL_ANDROID_native_fence_sync or entry point\n" );
 
     if ( fn_eglDestroyImageKHR )
         fn_eglDestroyImageKHR( dpy, img );

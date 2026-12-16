@@ -11,9 +11,9 @@ for name in ('cal_0067', 'cal_0068', 'cal_0037'):
          ((lum >= 100) & (lum < 200)).mean(), (lum >= 200).mean()]
     print(f"{name}: 0: {b[0]*100:4.1f}%  1-9: {b[1]*100:4.1f}%  10-49: {b[2]*100:4.1f}%  "
           f"50-99: {b[3]*100:4.1f}%  100-199: {b[4]*100:4.1f}%  >=200: {b[5]*100:4.1f}%")
-    # bounding box засвета (>=200): компактная лужа или размазана по кадру
+    # bright region bounding box (>=200): compact spot or spread across frame
     ys, xs = np.nonzero(lum.reshape(360, 640) >= 200)
     if ys.size:
-        print(f"   >=200: {ys.size} пикс., x=[{xs.min()},{xs.max()}] y=[{ys.min()},{ys.max()}]")
+        print(f"   >=200: {ys.size} px, x=[{xs.min()},{xs.max()}] y=[{ys.min()},{ys.max()}]")
     else:
-        print('   >=200: нет')
+        print('   >=200: none')

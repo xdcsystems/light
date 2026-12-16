@@ -2,7 +2,7 @@
 #include "x.hpp"
 #include <gst/gst.h>
 // xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-// жжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжжж
+// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 int a();  // NOLINT(custom-no-virtual)
 // NOLINTNEXTLINE(custom-no-static-local): a reason, but not on the allowlist
 int b();

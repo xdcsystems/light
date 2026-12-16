@@ -4,14 +4,14 @@ from PIL import Image
 from rknnlite.api import RKNNLite
 
 BAND_TOP, BAND_BOT = 140, 500
-TARGET = 55.0        # целевая медиана полосы (после базовой гаммы)
-GAIN_CAP = 6.0       # потолок адаптивного усиления
+TARGET = 55.0        # target band median (after base gamma)
+GAIN_CAP = 6.0       # adaptive gain cap
 
 FRAMES = ['dataset_night/cal_0067.ppm', 'dataset_night/cal_0068.ppm',
           'dataset_night/cal_0096.ppm', 'dataset_night/cal_0152.ppm',
           'dataset_night/cal_0037.ppm', 'dataset_night/cal_0149.ppm',
-          'dataset_night/cal_0030.ppm',  # средний тёмный
-          'dataset_night/cal_0163.ppm']  # светлый контроль
+          'dataset_night/cal_0030.ppm',  # medium dark
+          'dataset_night/cal_0163.ppm']  # bright control
 
 rknn = RKNNLite()
 rknn.load_rknn('./yolov5s_relu_int8_v2.rknn')

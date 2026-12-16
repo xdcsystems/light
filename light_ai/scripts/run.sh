@@ -68,7 +68,7 @@ if [ "$has_config" -eq 0 ]; then
     CFG_ARGS=(--config "$CFG")
 fi
 
-# Изоляция A55 (ОС + фоновые потоки) / A76 (горячие потоки light_ai)
+# Isolate A55 (OS + background threads) / A76 (hot light_ai threads)
 if [ "${SKIP_ISOLATE:-0}" != "1" ] && [ -r "$ISOLATE_SCRIPT" ] && command -v systemd-run >/dev/null 2>&1; then
     SUDO=()
     RUN_AS=()

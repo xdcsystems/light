@@ -21,7 +21,6 @@
 #include "core/detection.hpp"       // DetList
 #include "core/encoder_config.hpp"  // StreamLayout, make_overlay_target
 #include "core/frame_view.hpp"      // FrameView, TensorSet
-#include "core/global_track.hpp"    // reid_cfg::kMaxSources
 #include "core/net_perf.hpp"        // OverlayPerfWindow, EncPerfWindow
 #include "core/perf_clock.hpp"      // CounterDelta
 #include "core/track.hpp"           // TrajList
@@ -140,8 +139,8 @@ private:
     std::optional<GpuBoxDrawer> drawer_ {};
     bool gpu_disabled_ = false;
     BoxMapper mapper_ {};
-    std::array<CalloutHistory, reid_cfg::kMaxSources> callout_hist_ {};
-    std::array<TrackBoxFilters, reid_cfg::kMaxSources> track_filt_ {};
+    std::array<CalloutHistory, kMaxSources> callout_hist_ {};
+    std::array<TrackBoxFilters, kMaxSources> track_filt_ {};
     StreamLayout layout_ {};  // h264 stream geometry (tiled_): 1:1 overlay target
     bool tiled_ = false;
     LabelLang label_lang_ = LabelLang::En;
