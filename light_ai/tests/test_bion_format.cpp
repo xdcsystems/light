@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+// Unit tests for core/bion_format.hpp (non-cyclic CRC32C, 64B alignment, zero padding, corruption & schema checks).
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "check.hpp"
+#include "core/bion_format.hpp"
+#include "suites.hpp"
+
+namespace
+{
+    std::vector<uint8_t> build_valid_bion_v15( bion::HeaderV15& out_header )
+    {
+        const uint64_t lengths[bion::kSecCount] = { 130u, 96u, 65u, 40u, 19u };
+        uint64_t offset = bion::kHeaderBytes;
+
+        out_header = bion::HeaderV15{};
+        std::memcpy( out_header.magic, bion::kMagic, sizeof( bion::kMagic ) );
+        out_header.format_version = bion::kFormatVersion;
+        out_header.endian_marker = bion::kEndianMarker;
+        out_header.header_bytes = bion::kHeaderBytes;
+        out_header.generation_id = 7uLL;
+        out_header.timestamp_utc_ns = 1700000000000000000uLL;
+        out_header.struct_schema_hash = 0x1122334455667788uLL;
+        out_header.active_neurons = 256u;
+        out_header.active_compartments = 1280u;
+        out_header.active_synapses = 8192u;
+        out_header.min_axonal_delay_ticks = 4u;
+        out_header.m_total_ref_mol[0] = 1.0;
+
+        for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+        {
+            out_header.sections[i].section_id = i;
+            out_header.sections[i].flags = 0u;
+            out_header.sections[i].offset_bytes = offset;
+            out_header.sections[i].length_bytes = lengths[i];
+            offset = bion::align_up_64( offset + lengths[i] );
+        }
+        out_header.total_file_bytes = offset;
+
+        std::vector<uint8_t> buf( static_cast<size_t>( offset ), 0u );
+        for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+        {
+            const bion::SectionEntry& sec = out_header.sections[i];
+            for ( uint64_t k = 0u; k < sec.length_bytes; ++k )
+            {
+                buf[static_cast<size_t>( sec.offset_bytes + k )] = static_cast<uint8_t>( ( ( i + 1u ) * 37u + k ) & 0xFFu );
+            }
+        }
+
+        const Status st = bion::finalize_header_v15( out_header, buf.data(), offset );
+        if ( st.ok() )
+        {
+            std::memcpy( buf.data(), &out_header, sizeof( out_header ) );
+        }
+        return buf;
+    }
+
+    void check_valid_file_and_non_cyclic_crc( TestRun& t )
+    {
+        CHECK_EQ( t, bion::align_up_64( 0u ), 0u );
+        CHECK_EQ( t, bion::align_up_64( 1u ), 64u );
+        CHECK_EQ( t, bion::align_up_64( 64u ), 64u );
+        CHECK_EQ( t, bion::align_up_64( 65u ), 128u );
+
+        bion::HeaderV15 hdr{};
+        const std::vector<uint8_t> file = build_valid_bion_v15( hdr );
+        CHECK( t, bion::validate_header_v15( hdr, file.size() ).ok() );
+        CHECK( t, bion::validate_file_v15( file.data(), file.size() ).ok() );
+        CHECK( t, bion::validate_schema_compatibility( hdr, 0x1122334455667788uLL ).ok() );
+        CHECK( t, !bion::validate_schema_compatibility( hdr, 0x9999999999999999uLL ).ok() );
+
+        // Non-cyclic property: changing total_file_crc32c does NOT change compute_header_crc32c
+        bion::HeaderV15 copy = hdr;
+        copy.total_file_crc32c ^= 0xFFFFFFFFu;
+        CHECK_EQ( t, bion::compute_header_crc32c( copy ), hdr.header_crc32c );
+    }
+
+    void check_corruption_detection( TestRun& t )
+    {
+        bion::HeaderV15 hdr{};
+        const std::vector<uint8_t> clean = build_valid_bion_v15( hdr );
+
+        // Flip 1 bit in header metadata
+        std::vector<uint8_t> bad_hdr = clean;
+        bad_hdr[24] ^= 0x01u;
+        CHECK( t, !bion::validate_file_v15( bad_hdr.data(), bad_hdr.size() ).ok() );
+
+        // Flip 1 bit in section payload
+        std::vector<uint8_t> bad_sec = clean;
+        bad_sec[static_cast<size_t>( hdr.sections[2].offset_bytes + 5u )] ^= 0x80u;
+        CHECK( t, !bion::validate_file_v15( bad_sec.data(), bad_sec.size() ).ok() );
+
+        // Non-zero byte in 64-byte padding tail must be rejected even if total_file_crc32c is recomputed
+        std::vector<uint8_t> bad_pad = clean;
+        const size_t pad_pos = static_cast<size_t>( hdr.sections[0].offset_bytes + hdr.sections[0].length_bytes );
+        bad_pad[pad_pos] = 0xAAu;
+        bion::HeaderV15 pad_hdr = hdr;
+        pad_hdr.total_file_crc32c = bion::compute_total_file_crc32c( bad_pad.data(), bad_pad.size() );
+        std::memcpy( bad_pad.data(), &pad_hdr, sizeof( pad_hdr ) );
+        CHECK( t, !bion::validate_file_v15( bad_pad.data(), bad_pad.size() ).ok() );
+
+        // Truncated file size mismatch
+        CHECK( t, !bion::validate_file_v15( clean.data(), clean.size() - 64u ).ok() );
+    }
+
+    void check_bad_metadata_rejection( TestRun& t )
+    {
+        bion::HeaderV15 hdr{};
+        const std::vector<uint8_t> clean = build_valid_bion_v15( hdr );
+
+        // Bad magic
+        bion::HeaderV15 bad_magic = hdr;
+        bad_magic.magic[0] = 'X';
+        CHECK( t, !bion::validate_header_v15( bad_magic, clean.size() ).ok() );
+
+        // Bad version
+        bion::HeaderV15 bad_ver = hdr;
+        bad_ver.format_version = 14u;
+        CHECK_EQ( t, bion::validate_header_v15( bad_ver, clean.size() ).code(), Errc::Unsupported );
+
+        // Bad endian marker
+        bion::HeaderV15 bad_endian = hdr;
+        bad_endian.endian_marker = 0x3412u;
+        CHECK_EQ( t, bion::validate_header_v15( bad_endian, clean.size() ).code(), Errc::Unsupported );
+
+        // Unaligned section offset
+        bion::HeaderV15 bad_align = hdr;
+        bad_align.sections[1].offset_bytes += 8u;
+        CHECK( t, !bion::validate_header_v15( bad_align, clean.size() ).ok() );
+
+        // Neuron pool overflow (> 384)
+        bion::HeaderV15 bad_neurons = hdr;
+        bad_neurons.active_neurons = 385u;
+        CHECK( t, !bion::validate_header_v15( bad_neurons, clean.size() ).ok() );
+    }
+}  // namespace
+
+void test_bion_format( TestRun& t )
+{
+    check_valid_file_and_non_cyclic_crc( t );
+    check_corruption_detection( t );
+    check_bad_metadata_rejection( t );
+}

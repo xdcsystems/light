@@ -87,6 +87,11 @@ int main( int argc, char** argv )
         { "pi_mutex", &test_pi_mutex },
         { "sd_watchdog", &test_sd_watchdog },
         { "ts_fanout", &test_ts_fanout },
+        { "bit_cast_crc32c", &test_bit_cast_crc32c },
+        { "ipc_contracts", &test_ipc_contracts },
+        { "bion_format", &test_bion_format },
+        { "thermal_policy", &test_thermal_policy },
+        { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

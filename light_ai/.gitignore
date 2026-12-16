@@ -3,6 +3,8 @@
 /build
 *.o
 *.d
+!/config/sysusers.d/
+!/config/tmpfiles.d/
 *.bak
 *.bak-p*
 tidy-report.txt

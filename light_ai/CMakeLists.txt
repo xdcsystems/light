@@ -110,9 +110,9 @@ message(STATUS "RKNN lib:     ${RKNN_RT_LIBRARY}")
 # Cacheable two-branch TARGET_CPU_FLAGS (no -O* here: CMAKE_BUILD_TYPE controls optimization)
 if(NOT DEFINED TARGET_CPU_FLAGS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set(TARGET_CPU_FLAGS "-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a76")
+        set(TARGET_CPU_FLAGS "-march=armv8.2-a+dotprod+fp16+crc -mtune=cortex-a76")
     else()
-        set(TARGET_CPU_FLAGS "-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a76.cortex-a55")
+        set(TARGET_CPU_FLAGS "-march=armv8.2-a+dotprod+fp16+crc -mtune=cortex-a76.cortex-a55")
     endif()
     set(TARGET_CPU_FLAGS "${TARGET_CPU_FLAGS}" CACHE STRING "Target aarch64 CPU tuning flags")
 endif()
@@ -135,6 +135,9 @@ add_executable(light_ai
     $<TARGET_OBJECTS:light_ai_tracker>
     src/main.cpp
     src/core/status.cpp
+    src/core/crc32c.cpp
+    src/core/bion_format.cpp
+    src/core/thermal_policy.cpp
     src/core/geometry.cpp
     src/npu/rknn_engine.cpp
     src/media/rga_resizer.cpp

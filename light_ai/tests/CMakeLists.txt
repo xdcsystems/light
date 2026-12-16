@@ -96,6 +96,11 @@ add_executable(light_ai_tests
     test_session_gate.cpp
     test_infer_slot_threads.cpp
     test_ts_fanout.cpp
+    test_bit_cast_crc32c.cpp
+    test_ipc_contracts.cpp
+    test_bion_format.cpp
+    test_thermal_policy.cpp
+    test_ipc_mpmc_tsan.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp
@@ -109,6 +114,9 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/idle_plate.cpp
     ${LIGHT_AI_ROOT}/src/core/perf_reporter.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
+    ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
+    ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
+    ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/http_url.cpp
     ${LIGHT_AI_ROOT}/src/core/http_head.cpp
@@ -151,6 +159,9 @@ target_include_directories(light_ai_tests PRIVATE
 # -O2 after the -O3 of Release (the last -O wins): the ~100 TUs of the plain test binary build faster. light_ai itself
 # stays at -O3 (the root CMakeLists.txt).
 target_compile_options(light_ai_tests PRIVATE -Wall -Wextra -O2)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    target_compile_options(light_ai_tests PRIVATE -march=armv8.2-a+dotprod+fp16+crc)
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(light_ai_tests PRIVATE Threads::Threads anl)  # anl: BufferedSocket's getaddrinfo_a
@@ -172,6 +183,8 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_stream_output_threads.cpp
     test_tcp_pull_threads.cpp
     test_rtsp_jitter_threads.cpp
+    test_ipc_mpmc_tsan.cpp
+    ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
@@ -185,6 +198,9 @@ target_include_directories(light_ai_tests_tsan PRIVATE
     ${LIGHT_AI_ROOT}/include
 )
 target_compile_options(light_ai_tests_tsan PRIVATE -Wall -Wextra -fsanitize=thread -O1 -g)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    target_compile_options(light_ai_tests_tsan PRIVATE -march=armv8.2-a+dotprod+fp16+crc)
+endif()
 target_link_options(light_ai_tests_tsan PRIVATE -fsanitize=thread)
 target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads)
 
