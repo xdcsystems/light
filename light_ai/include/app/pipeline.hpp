@@ -64,7 +64,7 @@ private:
     Step step( int& ok, Status& st ) noexcept;
     // step()'s exit for a failed frame (f.st): Fatal with st filled, else Skipped after step_done_perf( t0 ).
     Step fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st ) noexcept;
-    // The per-step upkeep of idle_perf() and step_done_perf(): watchdog ping, RT fault sample, Re-ID perf; returns now.
+    // The per-step upkeep of idle_perf() and step_done_perf(): watchdog ping, RT fault sample; returns now.
     PerfClock::time_point common_perf() noexcept;
     void step_done_perf( PerfClock::time_point t0 ) noexcept;
     void idle_perf() noexcept;

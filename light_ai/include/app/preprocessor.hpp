@@ -12,7 +12,6 @@
 #include "core/auto_orient.hpp"
 #include "core/frame_view.hpp"
 #include "core/geometry.hpp"
-#include "core/global_track.hpp"
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
 #include "core/perf_reporter.hpp"
@@ -29,7 +28,7 @@ class Preprocessor : private NonMovable<Preprocessor>
 public:
     enum
     {
-        kMaxSources = reid_cfg::kMaxSources,
+        kMaxSources = ::kMaxSources,
         kMaxSlots = TensorSet::cap
     };
 

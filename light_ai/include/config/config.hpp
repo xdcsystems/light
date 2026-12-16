@@ -49,8 +49,6 @@ struct SourceEndpoint
 struct InferConfig
 {
     std::string model = "./misc/yolov5s_relu_int8_mmse_v5.rknn";         // --model
-    std::string reid_model = "./misc/osnet_x1_0_imagenet.rknn";           // --reid-model ('none'/'off'/'' = local IDs)
-    float reid_thr = 0.62f;  // --reid-thr: cross-camera cosine similarity threshold
     // Detection thresholds, CLI-tunable via --conf / --iou.
     float conf_thr = 0.25f;
     float iou_thr = 0.45f;
@@ -131,6 +129,4 @@ struct Config
     std::string box_log;
     // --box-log-ts: also write <box-log>.ts (frame,ts_us,src_w,src_h); needs box_log.
     bool box_log_ts = false;
-    // --reid-log: one cross-camera CSV of Re-ID gallery decisions; needs a Re-ID model.
-    std::string reid_log;
 };

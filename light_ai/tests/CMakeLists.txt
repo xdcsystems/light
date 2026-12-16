@@ -90,8 +90,7 @@ add_executable(light_ai_tests
     test_glyph_font.cpp
     test_callout_layout.cpp
     test_overlay_raster.cpp
-    test_global_track.cpp
-    test_reid_worker_tsan.cpp
+    test_rpath_verify.cpp
     test_preview_ring.cpp
     test_packet_queue.cpp
     test_session_gate.cpp
@@ -117,7 +116,6 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/yolo_decoder.cpp
     ${LIGHT_AI_ROOT}/src/core/associator.cpp
     ${LIGHT_AI_ROOT}/src/core/auto_orient.cpp
-    ${LIGHT_AI_ROOT}/src/core/global_track.cpp
     ${LIGHT_AI_ROOT}/src/core/trail_window.cpp
     ${LIGHT_AI_ROOT}/src/platform/buffered_socket.cpp
     ${LIGHT_AI_ROOT}/src/source/mjpeg_slot_pool.cpp
@@ -131,6 +129,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/sys/process_env.cpp
     ${LIGHT_AI_ROOT}/src/sys/signal_waiter.cpp
     ${LIGHT_AI_ROOT}/src/sys/cpu_affinity.cpp
+    ${LIGHT_AI_ROOT}/src/sys/rpath_verify.cpp
     ${LIGHT_AI_ROOT}/src/core/timings.cpp
     ${LIGHT_AI_ROOT}/src/app/console_reporter.cpp
     ${LIGHT_AI_ROOT}/src/npu/cal_dumper.cpp
@@ -167,7 +166,6 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_preview_ring.cpp
     test_packet_queue.cpp
     test_session_gate.cpp
-    test_reid_worker_tsan.cpp
     test_pi_mutex.cpp
     test_async_log_sink.cpp
     test_infer_slot_threads.cpp
@@ -176,7 +174,6 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_rtsp_jitter_threads.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
-    ${LIGHT_AI_ROOT}/src/core/global_track.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
     ${LIGHT_AI_ROOT}/src/app/console_reporter.cpp
     ${LIGHT_AI_ROOT}/src/sys/cpu_affinity.cpp

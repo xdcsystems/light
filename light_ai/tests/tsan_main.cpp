@@ -18,7 +18,6 @@ int main( int argc, char** argv )
         { "preview_ring_threads", &test_preview_ring_threads },
         { "packet_queue_threads", &test_packet_queue_threads },
         { "session_gate_threads", &test_session_gate_threads },
-        { "reid_worker_tsan", &test_reid_worker_tsan },
         { "pi_mutex", &test_pi_mutex },
         { "async_log_sink_threads", &test_async_log_sink_threads },
         { "infer_slot_threads", &test_infer_slot_threads },

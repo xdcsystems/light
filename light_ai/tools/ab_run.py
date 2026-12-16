@@ -14,17 +14,17 @@ from rknnlite.api import RKNNLite
 
 p = argparse.ArgumentParser()
 p.add_argument('--model', required=True)
-p.add_argument('--pattern', required=True, help='glob дневных кадров, через запятую если несколько')
+p.add_argument('--pattern', required=True, help='glob of day frames, comma-separated if multiple')
 p.add_argument('--out', required=True)
 p.add_argument('--conf', type=float, default=0.18)
-p.add_argument('--gamma', type=float, default=1.0, help='1.0 для дня; 2.0 было для ночных серий')
+p.add_argument('--gamma', type=float, default=1.0, help='1.0 for day; 2.0 was used for night series')
 a = p.parse_args()
 
 rk = RKNNLite()
 rk.load_rknn(a.model)
 rk.init_runtime()
 paths = sorted(sum([glob.glob(g) for g in a.pattern.split(',')], []))
-assert paths, 'под паттерн ничего не нашлось: ' + a.pattern
+assert paths, 'no files matched pattern: ' + a.pattern
 rows = []
 for path in paths:
     arr = np.asarray(Image.open(path).convert('RGB'), dtype=np.float32) / 255.0
@@ -37,4 +37,4 @@ with open(a.out, 'w', newline='') as f:
     w = csv.writer(f)
     w.writerow(['name', 'cls', 'score', 'x1', 'y1', 'x2', 'y2'])
     w.writerows(rows)
-print(a.model.split('/')[-1], '->', a.out, '|', len(paths), 'кадров |', len(rows), 'детекций')
+print(a.model.split('/')[-1], '->', a.out, '|', len(paths), 'frames |', len(rows), 'detections')

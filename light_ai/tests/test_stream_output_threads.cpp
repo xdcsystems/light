@@ -70,7 +70,7 @@ namespace
 
         void reset_source( int src ) noexcept
         {
-            if ( src >= 0 && src < reid_cfg::kMaxSources )
+            if ( src >= 0 && src < kMaxSources )
                 resets_[static_cast<std::size_t>( src )].fetch_add( 1, std::memory_order_relaxed );
         }
 
@@ -87,7 +87,7 @@ namespace
         {
             maybe_wait_gate();
             rendered_cnt_.fetch_add( 1, std::memory_order_relaxed );
-            if ( frame.src_idx >= 0 && frame.src_idx < reid_cfg::kMaxSources )
+            if ( frame.src_idx >= 0 && frame.src_idx < kMaxSources )
                 last_ts_[static_cast<std::size_t>( frame.src_idx )].store( frame.ts_us, std::memory_order_release );
             const std::lock_guard<light_ai::platform::PiMutex> lk( perf_mx_ );
             pending_ovl_.gpu_draw_ms_max = 1.25;
@@ -215,8 +215,8 @@ namespace
         std::atomic<int> after_pub_cnt_ { 0 };
         std::atomic<int64_t> min_after_pub_us_ { 1000000000 };
         std::atomic<bool>* released_out_ = nullptr;
-        std::array<std::atomic<int64_t>, reid_cfg::kMaxSources> last_ts_ {};
-        std::array<std::atomic<int>, reid_cfg::kMaxSources> resets_ {};
+        std::array<std::atomic<int64_t>, kMaxSources> last_ts_ {};
+        std::array<std::atomic<int>, kMaxSources> resets_ {};
 
         light_ai::platform::PiMutex perf_mx_;
         OverlayPerfWindow pending_ovl_ {};
@@ -231,7 +231,7 @@ namespace
     struct FakeSrcs
     {
         int size() const noexcept { return 4; }
-        bool absent_mask( std::array<bool, reid_cfg::kMaxSources>& out ) const noexcept
+        bool absent_mask( std::array<bool, kMaxSources>& out ) const noexcept
         {
             out = { true, false, true, false };
             return true;

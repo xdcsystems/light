@@ -97,7 +97,7 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   Check: `ldd build/light_ai | grep -E 'av|mpp|rga|rknn'`.
 
 ## Workflow
-- Tasks arrive as GitHub issues ("Выполни issue #N"): read the issue, post the plan as a comment
+- Tasks arrive as GitHub issues ("Execute issue #N"): read the issue, post the plan as a comment
   on it (`gh issue comment N --body-file ...`), wait for the user's OK there, then code.
 - Shared working copy: run `git status` before any checkout or merge. Uncommitted changes
   under `light_ai/` -> stop and ask the user; changes elsewhere are the user's -- leave them,
@@ -119,7 +119,7 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   that rule to `fix/audit-pN-*` for the audit's duration (as #106 did for `fix/audit-p2-*`).
 - Before a PR, the full gate must be green on this board:
       ./scripts/build.sh > build/gate.log 2>&1; echo rc=$?; tail -n 40 build/gate.log
-  (CMake build + 77 unit suites + 12 TSan suites + 2-pass clang-tidy gate; `SKIP_TESTS=1` /
+  (CMake build + 76 unit suites + 11 TSan suites + 2-pass clang-tidy gate; `SKIP_TESTS=1` /
   `SKIP_TSAN=1` / `SKIP_TIDY=1` to narrow intermediate iterations). Note: under boot-time
   `isolcpus=4-7`, CFS does not load-balance builds onto A76 `4-7`: the script pins them itself (`BUILD_ON_A76`,
   next bullet); a bare `taskset -c 0-7 ./scripts/build.sh` stays forbidden.
@@ -157,7 +157,7 @@ their `.pc` files say 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
   CLI check of one file: `venv/bin/clangd --check=src/a.cpp 2>&1 | grep -E '^E\[[^]]*\] \['` (diagnostics only;
   the exit code is not a verdict: `--check` also fails on refactoring tweaks it cannot apply).
   The diagnostics are hints only; the gate stays the authority.
-- Unit tests alone: `bash scripts/test.sh` (host-side, no SDK; 77 suites / 11,980 checks + 12 TSan suites / 6,336 checks).
+- Unit tests alone: `bash scripts/test.sh` (host-side, no SDK; 76 suites / 11,499 checks + 11 TSan suites / 6,323 checks).
   Single suite / flake hunt: `./build/tests/light_ai_tests [substr...] [--repeat N]` (also `light_ai_tests_tsan`;
   exit 2 on bad args).
 - Live run:

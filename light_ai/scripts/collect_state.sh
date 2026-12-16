@@ -44,7 +44,7 @@ ls -la /tmp/*.log /tmp/cal* 2>/dev/null || echo "/tmp logs: none"
 ls dataset/ 2>/dev/null | head -5 || true
 
 echo; echo "==== SDK ===="
-ls /mnt/nvme_data/work/rknn_model_zoo/3rdparty/rknpu2/include/ 2>/dev/null || echo "SDK path unavailable"
+ls "${RKNN_ROOT:-/usr/include/rknn}/include/" 2>/dev/null || echo "SDK path unavailable (set RKNN_ROOT)"
 ls /usr/local/lib/librknn* 2>/dev/null
 
 echo; echo "==== camera / NPU ===="

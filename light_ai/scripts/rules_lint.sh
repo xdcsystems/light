@@ -2,37 +2,15 @@
 # rules_lint.sh: the project rules that clang-tidy cannot see (AST matchers have no #include), part of the tidy
 # gate (scripts/tidy_run.sh runs it after its self-test; #93). Stdlib python, the whole tree, well under 1 s.
 # Usage: bash scripts/rules_lint.sh [root]   (default: the project root; the self-test passes tests/tidy_probe/lint)
-# Scans <root>/{src,include,tests}/**/*.{cpp,hpp,h} and the headers <root>/modules/**/*.{hpp,h} (shared with tests/; the
-# stand-alone .cpp of a module stays out), never <root>/tests/tidy_probe/ (the self-test fixtures).
-# Rules (CONTRIBUTING.md, Coding Rules):
-#   line-length      a line longer than 140 columns (.clang-format ColumnLimit; UTF-8 counts characters)
-#   header-ext       a .h header: headers use .hpp (#112 renamed the last legacy .h)
-#   include-order    a <...> include after the first "..." include (system and SDK headers first)
-#   banned-include   GStreamer or OpenCV (<gst/...>, <gstreamer...>, <opencv...>)
-#   core-include     include/core/ and src/core/ include only the C++17 standard library headers (the C++ names:
-#                    <cstdint>, not <stdint.h>) and core/* (SDK-free core: host tests)
-#   sdk-include      an SDK header outside the vendor include paths: <rga/...> (the distro librga 2.2.0 headers,
-#                    against the vendor 1.10.6 library: <im2d.h>, <rga.h>) or a bare MPP header (<rk_*.h>,
-#                    <vpu.h>, <vpu_api.h>, <mpp_*.h>: names that would reach the distro 1.5.0 headers of
-#                    /usr/include/rockchip if it got onto the include path; <rockchip/...> resolves in /usr/local/include)
-#   nolint           a NOLINT / NOLINTNEXTLINE whose check list switches a project rule off: an entry matching a
-#                    custom-* name of scripts/tidy_rules.yaml or misc-const-correctness (#94; it must be enabled in
-#                    the Checks of that file) as clang-tidy globs it ('*' the only wildcard: '*', 'cust*',
-#                    '*-catch-all', 'misc-*'); every NOLINT of a line counts. Each one must be in the allowlist
-#                    (CONTRIBUTING lists the sites)
-#   nolint-reason    such a NOLINT(...) without ": <reason>" after it
-#   nolint-range     a NOLINTBEGIN / NOLINTEND whose check list names a project rule (the same globs), or a bare
-#                    NOLINTBEGIN (every check, detail '*'; its bare NOLINTEND is not reported again): never
-#                    allowed, an allowlist line (no line number) must not cover a whole range; an allowlist line
-#                    for it fails as well
-#   nolint-blanket   a NOLINT without a check list, prose included (clang-tidy honours one anywhere in a line):
-#                    it would switch the custom checks off too; never allowed, like nolint-range
-# Allowlist: <root>/scripts/rules_allow.txt, one line per allowed finding: "<path> <rule> [<detail>]" (no line
-# numbers: an edit above a site does not break it). A finding not on it fails, and so does an entry that matches
-# no finding (stale).
-# Output: one "path:line: rule: detail -- message" line per failing finding, sorted, then the summary line
-# "rules-lint: PASS|FAIL ...". Exit 0 clean, 1 findings (or a policed built-in check not enabled in
-# scripts/tidy_rules.yaml), 2 usage (no root, no scripts/tidy_rules.yaml).
+# Scans first-party C++ sources/headers under src/, include/, tests/, modules/{telemetry,curiosity,seed_evolve}/,
+# modules/**/*.hpp (except modules/piper_worker/), and externals/biocore/{include,src}/, skipping tests/tidy_probe/,
+# externals/biocore/third_party/, externals/inih/, externals/opencl_headers/, and kernels/.
+# Also enforces:
+#   no-cyrillic        directive U7: zero U+0400..U+04FF in any tracked text file (git ls-files -z)
+#   no-evolution-leak  forbids references to third_party/bioneuroncore/evolution/ or orchestrator_evolution outside modules/seed_evolve/
+#   piper-isolation    forbids #include from light_ai include/ inside modules/piper_worker/ except "core/piper_framing.hpp"
+# Allowlist: <root>/scripts/rules_allow.txt, one line per allowed finding: "<path> <rule> [<detail>]".
+# Exit 0 clean, 1 findings, 2 usage.
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 ROOT=${1:-"$HERE/.."}
 if [ ! -d "$ROOT" ]; then
@@ -41,7 +19,7 @@ if [ ! -d "$ROOT" ]; then
 fi
 ROOT="$(cd "$ROOT" && pwd -P)"
 exec python3 -I - "$ROOT" "$HERE/tidy_rules.yaml" <<'PYEOF'
-import os, re, sys
+import os, re, subprocess, sys
 
 root = sys.argv[1]
 if not os.path.exists(sys.argv[2]):
@@ -49,14 +27,10 @@ if not os.path.exists(sys.argv[2]):
     sys.exit(2)
 with open(sys.argv[2], encoding="utf-8") as f:
     CFG = f.read()
-CUSTOM = ["custom-" + m for m in re.findall(r'^\s*-\s*Name:\s*(\S+)', CFG, re.M)]  # as clang-tidy names them
+CUSTOM = ["custom-" + m for m in re.findall(r'^\s*-\s*Name:\s*(\S+)', CFG, re.M)]
 if not CUSTOM:
     print("rules-lint: FAIL -- no custom check names in " + sys.argv[2])
     sys.exit(1)
-# The built-in checks of the rules pass that enforce a project rule (#94): their NOLINTs are policed like the
-# custom ones. Each must be enabled by name in the Checks of the config: the last entry naming it exactly, with or
-# without a leading '-', counts (a later glob such as '-misc-*' is not resolved here; the probe hits of
-# expected_rules.txt catch a check switched off that way), or this list has drifted from it.
 BUILTIN = ("misc-const-correctness",)
 CHECKS = re.search(r"^Checks:\s*'([^']*)'", CFG, re.M)
 ENTRIES = [c.strip() for c in CHECKS.group(1).split(",")] if CHECKS else []
@@ -79,9 +53,16 @@ NOLINT = re.compile(r'NOLINT(NEXTLINE|BEGIN|END)?')
 PAREN = re.compile(r'\(([^)]*)\)')
 BANNED = ("gst/", "gstreamer", "opencv")
 MPP_BARE = re.compile(r'(rk_[a-z0-9_]+|vpu(_api)?|mpp_[^/]*)\.h')
+CYRILLIC = re.compile(r'[\u0400-\u04FF]')
+EVO_LEAK = re.compile(r'(?:bioneuroncore/evolution/|orchestrator_evolution)')
+PIPER_DOMAINS = (
+    "core/", "platform/", "config/", "media/", "sys/",
+    "source/", "npu/", "audio/", "speech/", "app/", "biocore/",
+    "net/", "render/",
+)
 
 findings = []  # (path, line, rule, detail, message)
-NEVER = ("nolint-range", "nolint-blanket")  # rules no allowlist line can allow
+NEVER = ("nolint-range", "nolint-blanket", "no-cyrillic", "no-evolution-leak", "piper-isolation")
 
 
 def add(path, line, rule, detail, message):
@@ -89,22 +70,20 @@ def add(path, line, rule, detail, message):
 
 
 def glob_re(entry):
-    # clang-tidy's NOLINT globs: '*' is the only wildcard ('?' and '[' are literal)
     return re.compile(".*".join(re.escape(p) for p in entry.split("*")))
 
 
 def check_nolint(rel, n, text):
-    # every NOLINT of the line: its own (...) right after it, its reason up to the next NOLINT
     marks = list(NOLINT.finditer(text))
     for i, m in enumerate(marks):
         kind = m.group(1) or ""
         after = text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
         paren = PAREN.match(after)
         if paren is None:
-            if kind == "BEGIN":  # a bare range switches every check off, the custom ones too
+            if kind == "BEGIN":
                 add(rel, n, "nolint-range", "*",
                     "NOLINTBEGIN / NOLINTEND cannot switch a project rule off: NOLINT or NOLINTNEXTLINE at the site")
-            elif kind != "END":  # a bare END only closes a bare BEGIN, reported there
+            elif kind != "END":
                 add(rel, n, "nolint-blanket", "",
                     "NOLINT without a check list (clang-tidy reads one anywhere in a line, prose too) "
                     "switches the custom checks off")
@@ -126,12 +105,15 @@ def check_file(rel, path):
     if rel.endswith(".h"):
         add(rel, 1, "header-ext", "", "headers use .hpp, no .h (CONTRIBUTING, Header extensions)")
     core = rel.startswith("include/core/") or rel.startswith("src/core/")
+    check_evo = not rel.startswith("modules/seed_evolve/")
     seen_quote = False
     with open(path, encoding="utf-8", errors="replace") as f:
         for n, line in enumerate(f, 1):
             text = line.rstrip("\r\n")
             if len(text) > MAX_COLS:
                 add(rel, n, "line-length", "", "%d columns > %d" % (len(text), MAX_COLS))
+            if check_evo and EVO_LEAK.search(text):
+                add(rel, n, "no-evolution-leak", "", "evolution/ and orchestrator_evolution are restricted to modules/seed_evolve/")
             m = INC.match(text)
             if m:
                 kind, target = m.group(1), m.group(2)
@@ -153,25 +135,144 @@ def check_file(rel, path):
                 check_nolint(rel, n, text)
 
 
+def check_piper_isolation(rel, path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for n, line in enumerate(f, 1):
+            text = line.rstrip("\r\n")
+            if EVO_LEAK.search(text):
+                add(rel, n, "no-evolution-leak", "", "evolution/ and orchestrator_evolution are restricted to modules/seed_evolve/")
+            m = INC.match(text)
+            if not m:
+                continue
+            target = m.group(2)
+            if target == "core/piper_framing.hpp":
+                continue
+            if target.startswith(PIPER_DOMAINS) or ".." in target or "/include/" in target:
+                add(rel, n, "piper-isolation", target,
+                    "modules/piper_worker/ may include only core/piper_framing.hpp from light_ai include/")
+
+
+def check_cmake_evo(rel, path):
+    if rel == "modules/seed_evolve/CMakeLists.txt":
+        return
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for n, line in enumerate(f, 1):
+            if EVO_LEAK.search(line):
+                add(rel, n, "no-evolution-leak", "", "evolution/ and orchestrator_evolution are restricted to modules/seed_evolve/")
+
+
+def list_text_files_for_u7():
+    is_fixture = not os.path.exists(os.path.join(root, "scripts", "tidy_rules.yaml"))
+    rels = []
+    if not is_fixture:
+        try:
+            out = subprocess.check_output(["git", "-C", root, "ls-files", "-z", "."], stderr=subprocess.DEVNULL)
+            for fb in out.split(b"\0"):
+                if not fb:
+                    continue
+                rel = fb.decode("utf-8", "replace")
+                if rel.startswith("tests/tidy_probe/"):
+                    continue
+                rels.append(rel)
+            return sorted(rels)
+        except Exception:
+            pass
+    for dirpath, dirs, names in os.walk(root):
+        dirs.sort()
+        for name in sorted(names):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            rels.append(rel)
+    return sorted(rels)
+
+
 files = 0
 HEADERS = (".hpp", ".h")
 SOURCES = (".cpp",) + HEADERS
-for top, suffixes in (("src", SOURCES), ("include", SOURCES), ("tests", SOURCES), ("modules", HEADERS)):
+FIRST_PARTY_MODS = ("telemetry", "curiosity", "seed_evolve")
+
+for top, suffixes in (("src", SOURCES), ("include", SOURCES), ("tests", SOURCES)):
     base = os.path.join(root, top)
+    if not os.path.isdir(base):
+        continue
     for dirpath, dirs, names in os.walk(base):
-        rel_dir = os.path.relpath(dirpath, root)
-        if rel_dir == os.path.join("tests", "tidy_probe"):
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        if rel_dir == "tests/tidy_probe":
             dirs[:] = []
             continue
         dirs.sort()
         for name in sorted(names):
             if name.endswith(suffixes):
                 files += 1
-                rel = os.path.join(rel_dir, name)
+                rel = rel_dir + "/" + name
                 check_file(rel, os.path.join(dirpath, name))
 
+# modules/: first-party modules checked in full; other modules check .hpp/.h except piper_worker/
+mod_root = os.path.join(root, "modules")
+if os.path.isdir(mod_root):
+    for dirpath, dirs, names in os.walk(mod_root):
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        dirs.sort()
+        parts = rel_dir.split("/")
+        mod_name = parts[1] if len(parts) > 1 else ""
+        for name in sorted(names):
+            rel = rel_dir + "/" + name
+            full = os.path.join(dirpath, name)
+            if mod_name == "piper_worker":
+                if name.endswith(SOURCES):
+                    files += 1
+                    check_piper_isolation(rel, full)
+            elif mod_name in FIRST_PARTY_MODS:
+                if name.endswith(SOURCES):
+                    files += 1
+                    check_file(rel, full)
+            else:
+                if name.endswith(HEADERS):
+                    files += 1
+                    check_file(rel, full)
+
+# externals/biocore/{include,src}: first-party MIT contour (never third_party/)
+for sub in ("externals/biocore/include", "externals/biocore/src"):
+    base = os.path.join(root, sub)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirs, names in os.walk(base):
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        dirs.sort()
+        for name in sorted(names):
+            if name.endswith(SOURCES):
+                files += 1
+                check_file(rel_dir + "/" + name, os.path.join(dirpath, name))
+
+# CMakeLists.txt evolution-leak check
+for dirpath, dirs, names in os.walk(root):
+    rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+    if rel_dir in ("build", "venv", "tests/tidy_probe", "externals/biocore/third_party"):
+        dirs[:] = []
+        continue
+    dirs[:] = [d for d in sorted(dirs) if d not in (".git", "build", "venv")]
+    if "CMakeLists.txt" in names:
+        rel = "CMakeLists.txt" if rel_dir == "." else rel_dir + "/CMakeLists.txt"
+        check_cmake_evo(rel, os.path.join(dirpath, "CMakeLists.txt"))
+
+# Directive U7: no-cyrillic across tracked text files
+for rel in list_text_files_for_u7():
+    if rel == "scripts/rules_lint.sh":
+        continue
+    full = os.path.join(root, rel)
+    try:
+        raw = open(full, "rb").read()
+    except OSError:
+        continue
+    if b"\x00" in raw:
+        continue
+    for n, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+        if CYRILLIC.search(line):
+            add(rel, n, "no-cyrillic", "", "Cyrillic characters (U+0400..U+04FF) are forbidden in tracked files (U7)")
+            break
+
 allow_path = os.path.join(root, "scripts", "rules_allow.txt")
-allow = []  # [key, line number, used]
+allow = []
 if os.path.exists(allow_path):
     with open(allow_path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):

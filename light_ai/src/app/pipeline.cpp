@@ -92,7 +92,6 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
     pre_.init( cfg_.cal, model_w, model_h, eng.input_stride_bytes(), tensors );
     sources_.configure( cfg_.sources, model_w, model_h );
 
-    analytics_.init( cfg_.infer, model_w, model_h, pool_.size(), pool_.shared_reid_mutex() );
 
     // Before output_.init(): a single view live at startup gives the stream its
     // real aspect. output_.init() then takes ~150 ms after STREAMON / connect:
@@ -124,7 +123,7 @@ int64_t Pipeline::now_us() const noexcept
 
 void Pipeline::reset_source( int src ) noexcept
 {
-    analytics_.reset_source_analytics( src, now_us() );
+    analytics_.reset_source_analytics( src );
     output_.reset_source( src );
     perf_.source_reset( src );
 }
@@ -196,8 +195,6 @@ PerfClock::time_point Pipeline::common_perf() noexcept
     const auto now = clk::now();
     watchdog_.ping_if_due( now );
     sample_rt_faults_if_due( perf_, now );
-    if ( analytics_.has_reid() )
-        perf_.record_reid( analytics_.take_reid_perf() );
     return now;
 }
 
@@ -297,7 +294,6 @@ Status Pipeline::run()
                                            SourceSupervisor::SourceProber::kPeriodMs, true );
     prober.start();
     analytics_.init_box_logs( cfg_.box_log, sources_.size(), cfg_.box_log_ts );
-    analytics_.init_reid_log( cfg_.reid_log );
     prefault_current_thread_stack();
     pin_current_thread_rt( "pipeline main", 4, 80, log_ );
 
@@ -363,7 +359,7 @@ int Pipeline::publish_oldest() noexcept
         view.dq_us = res_.job.dq_us;
         view.cap_us = res_.job.cap_us;
 
-        analytics_.process( res_, view, pre_.rga() );
+        analytics_.process( res_, view );
         const bool defer_enc = sources_.size() > 1 && pool_.front_done();
         // [perf] pub: dequeue -> the hand-off to the output stage.
         const int64_t pub_now_us = steady_us( clk::now() );

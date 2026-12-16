@@ -182,27 +182,19 @@ namespace
         using Status = CliOptions::ParseStatus;
         Cli four;
         CHECK( t, parse( four, { "--device", "/dev/video0", "--device", "/dev/video1", "--net-src", "http://c/s",
-                                 "--src-rot", "90", "--net-src", "http://d/s", "--src-rot", "270",
-                                 "--reid-model", "misc/osnet_x0_25_market.rknn", "--reid-thr", "0.65" } )
+                                 "--src-rot", "90", "--net-src", "http://d/s", "--src-rot", "270" } )
                   == Status::Run );
         CHECK( t, four.config().sources.size() == 4 );
         CHECK( t, four.config().sources[0].rot_auto && four.config().sources[1].rot_auto );
         CHECK( t, !four.config().sources[2].rot_auto && !four.config().sources[3].rot_auto );
         CHECK( t, four.config().sources[2].rot_deg == 90 && four.config().sources[3].rot_deg == 270 );
-        CHECK( t, four.config().infer.reid_model == "misc/osnet_x0_25_market.rknn" );
-        CHECK_NEAR( t, four.config().infer.reid_thr, 0.65f, 1e-6f );
         CHECK( t, rejected( { "--src-rot", "90" } ) );
         CHECK( t, rejected( { "--net-src", "http://c/s", "--src-rot", "45" } ) );
-        CHECK( t, rejected( { "--reid-thr", "1.5" } ) );
 
         Cli def_cli;
         CHECK( t, parse( def_cli, {} ) == Status::Run );
-        CHECK( t, def_cli.config().infer.reid_model == "./misc/osnet_x1_0_imagenet.rknn" );
         CHECK( t, def_cli.config().sources[0].rot_auto && def_cli.config().sources[0].rot_deg == 0 );
 
-        Cli off_cli;
-        CHECK( t, parse( off_cli, { "--reid-model", "none" } ) == Status::Run );
-        CHECK( t, off_cli.config().infer.reid_model.empty() );
 
         Cli man0_cli;
         CHECK( t, parse( man0_cli, { "--device", "/dev/video0", "--src-rot", "0" } ) == Status::Run );
@@ -342,28 +334,6 @@ namespace
         CHECK( t, parse( ini_cli, { "--config", ru_ini.path() } ) == Status::Run && ini_cli.config().stream.label_lang == LabelLang::Ru );
     }
 
-    // --reid-log: a path from the CLI or the INI file; rejected when Re-ID is disabled.
-    void check_reid_log( TestRun& t )
-    {
-        using Status = CliOptions::ParseStatus;
-        Cli def;
-        CHECK( t, parse( def, {} ) == Status::Run && def.config().reid_log.empty() );
-        Cli on;
-        CHECK( t, parse( on, { "--reid-log", "r.csv" } ) == Status::Run && on.config().reid_log == "r.csv" );
-
-        const TempIni ini( "reid_log = i.csv\n" );
-        Cli ini_cli;
-        CHECK( t, parse( ini_cli, { "--config", ini.path() } ) == Status::Run && ini_cli.config().reid_log == "i.csv" );
-
-        const char* const err = "--reid-log: Re-ID is disabled (--reid-model is none), there are no decisions to log.\n"
-                                "  --reid-log writes one CSV line per Re-ID result; keep a Re-ID model, e.g.:\n"
-                                "    light_ai --reid-log build/reid.csv\n";
-        CHECK( t, error_text( { "--reid-log", "r.csv", "--reid-model", "none" }, err ) );
-        CHECK( t, error_text( { "--reid-model", "off", "--reid-log", "r.csv" }, err ) );
-        CHECK( t, rejected( { "--reid-model", "", "--reid-log", "r.csv" } ) );
-        Cli no_log;  // an empty path leaves the log off, so the model may be disabled
-        CHECK( t, parse( no_log, { "--reid-log", "", "--reid-model", "none" } ) == Status::Run );
-    }
 
     // True when every source and the config itself carry transport.
     bool transport_is( const Config& c, RtspTransport transport )
@@ -552,7 +522,6 @@ void test_config( TestRun& t )
     check_stage6_options( t );
     check_net_gop( t );
     check_box_log_ts( t );
-    check_reid_log( t );
     check_label_lang( t );
     check_rtsp_source( t );
     check_rtsp_transport( t );
@@ -666,7 +635,6 @@ void test_config( TestRun& t )
         CHECK( t, text.find( "  --cpu-draw - " ) != std::string::npos );
         CHECK( t, text.find( "  --label-lang <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --log-level <value> - " ) != std::string::npos );
-        CHECK( t, text.find( "  --reid-log <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --rtsp-jitter-ms <value> - " ) != std::string::npos );
         CHECK( t, text.find( "  --rtsp-transport <value> - " ) != std::string::npos );
     }

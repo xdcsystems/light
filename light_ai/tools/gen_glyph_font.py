@@ -53,8 +53,7 @@ CHARSET = (
     "0123456789"
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     "abcdefghijklmnopqrstuvwxyz"
-    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+    "".join(chr(c) for c in list(range(0x0410, 0x0416)) + [0x0401] + list(range(0x0416, 0x0430)) + list(range(0x0430, 0x0436)) + [0x0451] + list(range(0x0436, 0x0450)))
     "#№.,;:!?(){}«»–—×·°"
 )
 # The 8 offsets of the former outline passes, in atlas px.

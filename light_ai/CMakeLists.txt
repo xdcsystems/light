@@ -1,21 +1,35 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.16)
 project(light_ai C CXX)
 
-# The launcher of scripts/a76_slot.sh (BUILD_ON_A76=1). CMake reads no variable of this name: forward it to the global
-# property. Unlike CMAKE_CXX_COMPILER_LAUNCHER, the property stays out of compile_commands.json (tidy and its cache).
+if(NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    message(FATAL_ERROR "light_ai Bio-AI builds strictly on CoolPi RK3588 Linux aarch64.")
+endif()
+
+# Forward A76 slot launcher without polluting compile_commands.json
 if(CMAKE_RULE_LAUNCH_COMPILE)
     set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE "${CMAKE_RULE_LAUNCH_COMPILE}")
 endif()
 
+# Homogeneous C++17 across root CMakeLists.txt, tests/, modules/*, and externals/biocore/
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# The self-built MPP / RGA .pc files of /usr/local win over the distro ones, also for a direct cmake call (the same
-# prepend as scripts/build.sh). PKG_CONFIG_PATH only prepends: the distro .pc files stay visible for egl / glesv2.
+# Isolated third-party prefix (/opt/light_ai/deps) MUST precede /usr/local/lib/pkgconfig
+set(LIGHT_AI_DEPS_DIR "/opt/light_ai/deps" CACHE PATH "Isolated third-party deps prefix")
+set(LIGHT_AI_DEPS_PKGCONF_DIR "${LIGHT_AI_DEPS_DIR}/lib/pkgconfig" CACHE PATH "Isolated pkg-config dir")
 set(LOCAL_PKGCONF_DIR "/usr/local/lib/pkgconfig")
+
+if(NOT EXISTS "${LIGHT_AI_DEPS_PKGCONF_DIR}/libavformat.pc")
+    message(FATAL_ERROR
+        "LGPLv3 ffmpeg-rockchip not found in ${LIGHT_AI_DEPS_PKGCONF_DIR}. "
+        "Run ./scripts/build_deps_opt.sh --only ffmpeg-lgpl first.")
+endif()
+
+# Prepend /usr/local/lib/pkgconfig for self-built MPP / RGA (distro .pc stay visible for egl/glesv2)
 if(IS_DIRECTORY "${LOCAL_PKGCONF_DIR}" AND NOT "$ENV{PKG_CONFIG_PATH}" MATCHES "^${LOCAL_PKGCONF_DIR}(:|$)")
     if("$ENV{PKG_CONFIG_PATH}" STREQUAL "")
         set(ENV{PKG_CONFIG_PATH} "${LOCAL_PKGCONF_DIR}")
@@ -27,99 +41,106 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPP REQUIRED rockchip_mpp)
 pkg_check_modules(RGA REQUIRED librga)
-
-# M3.7: GPU box drawing (Mali G610) — EGL/GBM + GLES2/3 (ES3 context, ES2 fallback), entry points via
-# eglGetProcAddress at runtime; libdl for the dlopen'ed libgbm.
 pkg_check_modules(EGL REQUIRED egl glesv2)
 
-# Self-built ffmpeg (prefix /usr/local) — for the M3.5 phase A0 preview only.
-# Pin libav* to the self-built ffmpeg in /usr/local. The distro ffmpeg 4.x
-# headers/libs must never leak back into the build: they caused the ABI
-# mismatch crashes (codecpar segfault, 'No codec tag defined').
-# PKG_CONFIG_LIBDIR *replaces* the pkg-config search list, so the distro
-# .pc files cannot be picked up. Override: cmake -DFFMPEG_PKGCONF_DIR=...
-if(NOT DEFINED FFMPEG_PKGCONF_DIR)
-    set(FFMPEG_PKGCONF_DIR "/usr/local/lib/pkgconfig")
-endif()
-if(NOT EXISTS "${FFMPEG_PKGCONF_DIR}/libavformat.pc")
-    message(FATAL_ERROR "libavformat.pc not found in ${FFMPEG_PKGCONF_DIR}\n"
-        "Install the self-built ffmpeg as shared libs first:\n"
-        "  cd ~/work/ffmpeg-rockchip && ./configure --enable-shared "
-        "--disable-static --prefix=/usr/local <flags>\n"
-        "  make -j$(nproc) && sudo make install && sudo ldconfig")
-endif()
-set(ENV{PKG_CONFIG_LIBDIR} "${FFMPEG_PKGCONF_DIR}")
-# PKG_CONFIG_PATH is searched before PKG_CONFIG_LIBDIR and would beat the FFMPEG_PKGCONF_DIR override: unset it
-# for the AV check only.
-set(SAVED_PKG_CONFIG_PATH "$ENV{PKG_CONFIG_PATH}")
-unset(ENV{PKG_CONFIG_PATH})
+# Strict PKG_CONFIG_LIBDIR lookup helper for /opt/light_ai/deps packages:
+# clears PKG_CONFIG_PATH during the call so /usr/local/lib/pkgconfig (GPL ffmpeg) can never leak in.
+function(light_ai_pkg_check_opt prefix)
+    set(_saved_libdir "$ENV{PKG_CONFIG_LIBDIR}")
+    set(_saved_path "$ENV{PKG_CONFIG_PATH}")
+    unset(ENV{PKG_CONFIG_PATH})
+    set(ENV{PKG_CONFIG_LIBDIR} "${LIGHT_AI_DEPS_PKGCONF_DIR}")
+    pkg_check_modules(${prefix} REQUIRED IMPORTED_TARGET ${ARGN})
+    get_target_property(_opt_inc PkgConfig::${prefix} INTERFACE_INCLUDE_DIRECTORIES)
+    if(_opt_inc)
+        set_target_properties(PkgConfig::${prefix} PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES ""
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_opt_inc}"
+        )
+    endif()
+    if(NOT _saved_libdir STREQUAL "")
+        set(ENV{PKG_CONFIG_LIBDIR} "${_saved_libdir}")
+    else()
+        unset(ENV{PKG_CONFIG_LIBDIR})
+    endif()
+    if(NOT _saved_path STREQUAL "")
+        set(ENV{PKG_CONFIG_PATH} "${_saved_path}")
+    else()
+        unset(ENV{PKG_CONFIG_PATH})
+    endif()
+endfunction()
 
-pkg_check_modules(AV REQUIRED libavformat libavcodec libavutil)
+light_ai_pkg_check_opt(AV libavformat libavcodec libavutil)
 
-if(NOT SAVED_PKG_CONFIG_PATH STREQUAL "")
-    set(ENV{PKG_CONFIG_PATH} "${SAVED_PKG_CONFIG_PATH}")
-endif()
+# Strict DT_RPATH pointing ONLY to /opt/light_ai/deps/lib (--disable-new-dtags; zero /usr/local/lib fallback).
+set(CMAKE_SKIP_BUILD_RPATH FALSE)
+set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
+set(CMAKE_INSTALL_RPATH "${LIGHT_AI_DEPS_DIR}/lib")
+add_link_options(-Wl,--disable-new-dtags)
 
-# --- RKNN runtime -----------------------------------------------------------
-# rknn_api.h and librknnrt.so are located via standard CMake find calls.
-# Override: cmake -DRKNN_ROOT=/path/to/rknpu2 .. (or export the
-# RKNN_ROOT environment variable). The legacy hardcoded NVMe path is
-# kept only as HINTS — checked first on the dev board, while on any
-# other machine CMake silently proceeds to the standard system paths.
+# External SDK paths (zero hardcoded host mount paths in git)
+set(RKNN_ROOT "" CACHE PATH "Path to rknpu2 SDK containing include/rknn_api.h")
+set(OCL_HEADERS_ROOT "" CACHE PATH "Optional path to OpenCL 3.0 headers (fallback: externals/opencl_headers)")
+set(LIGHT_AI_CORE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "Header-only include/core/ contracts")
+set(BIOCORE_UPSTREAM_DIR "" CACHE PATH "Optional out-of-tree path to private BioNeuronCore upstream")
+
 find_path(RKNN_API_INCLUDE_DIR rknn_api.h
     HINTS ${RKNN_ROOT}/include $ENV{RKNN_ROOT}/include
-          /mnt/nvme_data/work/rknn_model_zoo/3rdparty/rknpu2/include
+          ${RKNN_ROOT} $ENV{RKNN_ROOT}
+          ${LIGHT_AI_DEPS_DIR}/include
     PATHS /usr/local/include /usr/include
-    PATH_SUFFIXES rknn
+    PATH_SUFFIXES rknn include
 )
-
 find_library(RKNN_RT_LIBRARY rknnrt
     HINTS ${RKNN_ROOT}/lib $ENV{RKNN_ROOT}/lib
-    PATHS /usr/local/lib /usr/lib
+    PATHS /usr/local/lib /usr/lib /usr/lib/aarch64-linux-gnu
 )
-
 if(NOT RKNN_API_INCLUDE_DIR)
     message(FATAL_ERROR
-        "rknn_api.h not found.\n"
-        "Set -DRKNN_ROOT=/path/to/rknpu2 (the dir containing include/ and lib/),\n"
-        "or install the Rockchip NPU runtime system-wide (rknn_api.h in /usr/include[/rknn]).")
+        "rknn_api.h not found. Pass -DRKNN_ROOT=/path/to/rknpu2 or export RKNN_ROOT.")
 endif()
 if(NOT RKNN_RT_LIBRARY)
     message(FATAL_ERROR
-        "librknnrt.so not found (looked in RKNN_ROOT/lib, /usr/local/lib, /usr/lib).\n"
-        "Set -DRKNN_ROOT=/path/to/rknpu2 or install librknnrt.so system-wide.")
+        "librknnrt.so not found. Pass -DRKNN_ROOT=/path/to/rknpu2 or install librknnrt.so.")
 endif()
 message(STATUS "RKNN include: ${RKNN_API_INCLUDE_DIR}")
 message(STATUS "RKNN lib:     ${RKNN_RT_LIBRARY}")
 
-set(CMAKE_BUILD_RPATH "/usr/local/lib")
-set(CMAKE_INSTALL_RPATH "/usr/local/lib")
+# Cacheable two-branch TARGET_CPU_FLAGS (no -O* here: CMAKE_BUILD_TYPE controls optimization)
+if(NOT DEFINED TARGET_CPU_FLAGS)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(TARGET_CPU_FLAGS "-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a76")
+    else()
+        set(TARGET_CPU_FLAGS "-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a76.cortex-a55")
+    endif()
+    set(TARGET_CPU_FLAGS "${TARGET_CPU_FLAGS}" CACHE STRING "Target aarch64 CPU tuning flags")
+endif()
+separate_arguments(TARGET_CPU_FLAGS_LIST UNIX_COMMAND "${TARGET_CPU_FLAGS}")
 
-# The SDK-free tracker, built once and linked into light_ai and person_jitter: one compile-DB entry per TU.
+# Deterministic IEEE-754 flags (0 ULP A55 vs A76) and strict first-party warning flags
+set(LIGHT_AI_FP_FLAGS -fno-fast-math -ffp-contract=off -fno-math-errno)
+set(LIGHT_AI_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
+
+# SDK-free tracker object library shared by light_ai and person_jitter
 add_library(light_ai_tracker OBJECT
     src/core/tracker.cpp
     src/core/associator.cpp
     src/core/trail_window.cpp
 )
 target_include_directories(light_ai_tracker PRIVATE include)
-
-# RGA crop/resize + RKNN engine (+ the status/geometry TUs they need), built once for light_ai and reid_smoke.
-add_library(light_ai_npu_io OBJECT
-    src/npu/rknn_engine.cpp
-    src/media/rga_resizer.cpp
-    src/core/status.cpp
-    src/core/geometry.cpp
-)
-target_include_directories(light_ai_npu_io PRIVATE include ${RGA_INCLUDE_DIRS} ${RKNN_API_INCLUDE_DIR})
+target_compile_options(light_ai_tracker PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} -Wall -Wextra)
 
 add_executable(light_ai
     $<TARGET_OBJECTS:light_ai_tracker>
-    $<TARGET_OBJECTS:light_ai_npu_io>
     src/main.cpp
+    src/core/status.cpp
+    src/core/geometry.cpp
+    src/npu/rknn_engine.cpp
+    src/media/rga_resizer.cpp
     src/source/camera_v4l2.cpp
     src/media/mpp_decoder.cpp
     src/media/mpp_h264_decoder.cpp
-    src/npu/reid_worker.cpp
     src/npu/yolo_postprocess.cpp
     src/app/pipeline.cpp
     src/app/preprocessor.cpp
@@ -160,7 +181,6 @@ add_executable(light_ai
     src/core/multipart_reader.cpp
     src/core/yolo_decoder.cpp
     src/core/auto_orient.cpp
-    src/core/global_track.cpp
     src/platform/buffered_socket.cpp
     src/source/mjpeg_slot_pool.cpp
     src/net/encoder_frame_pool.cpp
@@ -173,9 +193,31 @@ add_executable(light_ai
     src/sys/process_env.cpp
     src/sys/signal_waiter.cpp
     src/sys/cpu_affinity.cpp
+    src/sys/rpath_verify.cpp
     externals/inih/ini.c
 )
-target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
+target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1 LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/")
+target_include_directories(light_ai PRIVATE include)
+target_include_directories(light_ai SYSTEM PRIVATE
+    externals/inih
+    ${MPP_INCLUDE_DIRS}
+    ${RGA_INCLUDE_DIRS}
+    ${RKNN_API_INCLUDE_DIR}
+    ${EGL_INCLUDE_DIRS}
+)
+target_link_libraries(light_ai PRIVATE
+    PkgConfig::AV
+    ${MPP_LIBRARIES}
+    ${RGA_LIBRARIES}
+    ${RKNN_RT_LIBRARY}
+    pthread
+    anl
+    ${EGL_LIBRARIES}
+    dl
+)
+target_link_directories(light_ai PRIVATE "${LIGHT_AI_DEPS_DIR}/lib")
+target_compile_options(light_ai PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} -Wall -Wextra)
+target_link_options(light_ai PRIVATE "-Wl,-Map=${CMAKE_BINARY_DIR}/light_ai.map")
 
 # Offline display-jitter probe over a --box-log CSV (tools/person_jitter.cpp), host only.
 add_executable(person_jitter
@@ -183,77 +225,4 @@ add_executable(person_jitter
     $<TARGET_OBJECTS:light_ai_tracker>
 )
 target_include_directories(person_jitter PRIVATE include)
-
-# On-board hardware Re-ID smoke (RGA crop_resize -> DMA sync -> RknnEngine on one slot).
-add_executable(reid_smoke
-    tools/reid_smoke.cpp
-    $<TARGET_OBJECTS:light_ai_npu_io>
-)
-target_include_directories(reid_smoke PRIVATE include ${RGA_INCLUDE_DIRS} ${RKNN_API_INCLUDE_DIR})
-target_link_libraries(reid_smoke PRIVATE ${RGA_LIBRARIES} ${RKNN_RT_LIBRARY} pthread dl)
-target_link_directories(reid_smoke PRIVATE ${RGA_LIBRARY_DIRS})
-
-target_include_directories(light_ai PRIVATE
-    include
-    externals/inih
-    ${MPP_INCLUDE_DIRS}
-    ${RGA_INCLUDE_DIRS}
-    ${RKNN_API_INCLUDE_DIR}
-    ${AV_INCLUDE_DIRS}
-    ${EGL_INCLUDE_DIRS}
-)
-
-target_link_libraries(light_ai PRIVATE
-    ${MPP_LIBRARIES}
-    ${RGA_LIBRARIES}
-    ${AV_LIBRARIES}
-    ${RKNN_RT_LIBRARY}
-    pthread
-    anl   # getaddrinfo_a / gai_suspend / gai_cancel (BufferedSocket hostname lookup)
-    ${EGL_LIBRARIES}
-    dl
-)
-
-target_link_directories(light_ai PRIVATE ${MPP_LIBRARY_DIRS} ${RGA_LIBRARY_DIRS} ${AV_LIBRARY_DIRS})
-
-# --- CPU flags (RK3588: 4x Cortex-A76 cpu4-7 + 4x Cortex-A55 cpu0-3) --------
-#
-# Both clusters expose an IDENTICAL feature set (verified on the board 2026-11-03,
-# /proc/cpuinfo, cpu0 == cpu4): fp asimd aes sha2 crc32 atomics (LSE)
-# fphp asimdhp lrcpc dcpop asimddp (dotprod). A binary built with +dotprod/+crypto 
-# is therefore legal on ALL eight cores. Instruction set aside, the hot
-# threads (pipeline main + NPU workers) are pinned to the A76 cluster by
-# cpu_affinity.cpp (best-effort; 2026-11-12 audit follow-up): a bursty
-# cv-woken worker may drift to A55 under CFS/EAS. Network/background
-# threads stay with the scheduler.
-# LSE atomics (std::atomic stop flag) are valid on A55 as well.
-# Clang rejects the dotted "cortex-a76.cortex-a55" form in -mtune (GCC-only big.LITTLE syntax),
-# so the compiler branches are separate.
-# -DTARGET_CPU_FLAGS="..." from the CLI enters the cache BEFORE this
-# block, and DEFINED sees both cache and normal variables: the default is set only
-# when no override was given. Previously a plain set() shadowed the cache and
-# silently overwrote the CLI value.
-
-if(NOT DEFINED TARGET_CPU_FLAGS)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set(TARGET_CPU_FLAGS "-mcpu=cortex-a76+crypto+dotprod")
-    else()
-        set(TARGET_CPU_FLAGS "-mcpu=cortex-a76+dotprod+crypto -mtune=cortex-a76.cortex-a55")
-    endif()
-    set(TARGET_CPU_FLAGS "${TARGET_CPU_FLAGS}" CACHE STRING
-        "CPU flags for the target SoC")
-endif()
-
-# spaces -> semicolons so CMake passes each flag to the compiler as a separate argument
-string(REPLACE " " ";" TARGET_CPU_FLAGS_LIST "${TARGET_CPU_FLAGS}")
-
-# No -O level here: CMAKE_BUILD_TYPE sets it (Release, the default: -O3 -DNDEBUG; RelWithDebInfo: -O2 -g -DNDEBUG;
-# Debug: -g).
-target_compile_options(light_ai PRIVATE
-    ${TARGET_CPU_FLAGS_LIST}
-    -Wall -Wextra
-)
-target_compile_options(light_ai_tracker PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra)
-target_compile_options(light_ai_npu_io PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra)
-target_compile_options(person_jitter PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra -Werror)
-target_compile_options(reid_smoke PRIVATE ${TARGET_CPU_FLAGS_LIST} -Wall -Wextra -Werror)
+target_compile_options(person_jitter PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} -Wall -Wextra -Werror)

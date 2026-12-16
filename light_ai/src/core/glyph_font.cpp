@@ -195,7 +195,7 @@ namespace glyph_font
         if ( dst == nullptr || dst_cap <= 0 )
             return 0;
         const std::size_t cap = static_cast<std::size_t>( dst_cap - 1 );
-        const std::string_view prefix = lang_ru ? "Человек #" : "Person #";
+        const std::string_view prefix = lang_ru ? "\xD0\xA7\xD0\xB5\xD0\xBB\xD0\xBE\xD0\xB2\xD0\xB5\xD0\xBA #" : "Person #";
         const std::size_t plen = std::min( prefix.size(), cap );
         if ( plen > 0 )
             std::memcpy( dst, prefix.data(), plen );

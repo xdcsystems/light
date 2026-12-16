@@ -28,4 +28,4 @@ for x1, y1, x2, y2, s, c in dets:
     d.rectangle([x1, y1, x2, y2], outline='red', width=3)
     d.text((x1, max(0, y1 - 14)), f'cls {int(c)} {s:.2f}', fill='red')
 img.save(out, quality=90)
-print('сохранено:', out + ', детекций:', len(dets))
+print('saved:', out + ', detections:', len(dets))

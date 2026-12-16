@@ -20,7 +20,7 @@ Restart=always
 RestartSec=2s
 
 User=linaro
-WorkingDirectory=/mnt/nvme_data/linaro/Projects/light/light_ai
+WorkingDirectory=@LIGHT_AI_ROOT@
 Slice=light_ai.slice
 AllowedCPUs=0-7
 LimitRTPRIO=90
@@ -31,9 +31,9 @@ MemoryMax=1G
 MemorySwapMax=0
 
 Environment=ENABLE_RT_UNLIMITED=1
-ExecStartPre=+/mnt/nvme_data/linaro/Projects/light/light_ai/scripts/isolate_rt.sh on
-ExecStart=/usr/bin/taskset -c 0-3 /mnt/nvme_data/linaro/Projects/light/light_ai/build/light_ai --config /mnt/nvme_data/linaro/Projects/light/light_ai/config/light_ai.ini
-ExecStopPost=+/mnt/nvme_data/linaro/Projects/light/light_ai/scripts/isolate_rt.sh off
+ExecStartPre=+@LIGHT_AI_ROOT@/scripts/isolate_rt.sh on
+ExecStart=/usr/bin/taskset -c 0-3 @LIGHT_AI_ROOT@/build/light_ai --config @LIGHT_AI_ROOT@/config/light_ai.ini
+ExecStopPost=+@LIGHT_AI_ROOT@/scripts/isolate_rt.sh off
 
 [Install]
 WantedBy=multi-user.target

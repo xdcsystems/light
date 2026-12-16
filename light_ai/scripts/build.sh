@@ -35,7 +35,10 @@ echo "BUILD_ON_A76=$BUILD_ON_A76 (-j$JOBS)"
 # PKG_CONFIG_PATH prepends -- distro .pc files stay visible for
 # MPP/RGA/EGL, self-built libav* win by search order. PKG_CONFIG_LIBDIR
 # (LIBDIR-replace) would hide rockchip_mpp.pc from this loop.
-if [ -f /usr/local/lib/pkgconfig/libavformat.pc ]; then
+DEPS_DIR="${LIGHT_AI_DEPS_DIR:-/opt/light_ai/deps}"
+if [ -f "$DEPS_DIR/lib/pkgconfig/libavformat.pc" ]; then
+    export PKG_CONFIG_PATH="$DEPS_DIR/lib/pkgconfig:/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+elif [ -f /usr/local/lib/pkgconfig/libavformat.pc ]; then
     export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 fi
 
@@ -50,8 +53,12 @@ done
 echo "==> CMake + build:"
 # BUILD_TYPE=RelWithDebInfo scripts/build.sh  -- for gdb sessions
 BUILD_TYPE="${BUILD_TYPE:-Release}"
+CMAKE_EXTRA_ARGS=(-DLIGHT_AI_DEPS_DIR="$DEPS_DIR")
+[ -n "${RKNN_ROOT:-}" ] && CMAKE_EXTRA_ARGS+=(-DRKNN_ROOT="$RKNN_ROOT")
+[ -n "${OCL_HEADERS_ROOT:-}" ] && CMAKE_EXTRA_ARGS+=(-DOCL_HEADERS_ROOT="$OCL_HEADERS_ROOT")
+[ -n "${BIOCORE_UPSTREAM_DIR:-}" ] && CMAKE_EXTRA_ARGS+=(-DBIOCORE_UPSTREAM_DIR="$BIOCORE_UPSTREAM_DIR")
 cmake -S "$PROJ_ROOT" -B "$BUILD_DIR" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-      -DCMAKE_RULE_LAUNCH_COMPILE="$LAUNCH"
+      -DCMAKE_RULE_LAUNCH_COMPILE="$LAUNCH" "${CMAKE_EXTRA_ARGS[@]}"
 cmake --build "$BUILD_DIR" -j"$JOBS"
 
 # The ts_fanout relay (modules/ts_fanout, its own Makefile): built into build/, the module directory stays clean.

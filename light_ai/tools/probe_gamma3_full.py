@@ -4,7 +4,7 @@ import numpy as np
 from PIL import Image
 from rknnlite.api import RKNNLite
 
-BRIGHT_FROM = 155   # cal_0155..0199 — светлый домен
+BRIGHT_FROM = 155   # cal_0155..0199 -- bright domain
 
 rknn = RKNNLite()
 rknn.load_rknn('./yolov5s_relu_int8_v2.rknn')
@@ -33,12 +33,12 @@ for path in sorted(glob.glob('dataset_night/cal_*.ppm')):
         h10, h50 = measure(x)
         dom[domname][tag][0] += h10
         dom[domname][tag][1] += h50
-        dom[domname][tag][2] += 1 if h10 > 0 else 0   # кадры с активностью
+        dom[domname][tag][2] += 1 if h10 > 0 else 0   # active frames
         dom[domname][tag][3] += 1 if h50 > 0 else 0
     if domname == 'dark':
-        o10, _ = measure(img)  # orig уже посчитан выше; считаем через кэш ниже
+        o10, _ = measure(img)  # orig computed above; reuse cache below
 print()
-print(f"{'домен':8} {'вариант':8} hot>0.1  hot>0.5  кадров: акт.10/акт.50")
+print(f"{'domain':8} {'variant':8} hot>0.1  hot>0.5  frames: act10/act50")
 for d in dom:
     for t in ('orig', 'g3'):
         a = dom[d][t]

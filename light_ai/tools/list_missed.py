@@ -19,7 +19,7 @@ def iou(a, b):
 
 ref = load('misc/ref_preds.csv')
 brd = load('misc/board_preds.csv')
-print('пропущенные на плате (FP32-скор → ближайший INT8-скор того же класса):')
+print('missed on board (FP32 score -> nearest INT8 score of same class):')
 for r in ref:
     cands = [b for b in brd if b['name'] == r['name'] and b['cls'] == r['cls']]
     if not cands or max(iou(r, b) for b in cands) <= 0.5:

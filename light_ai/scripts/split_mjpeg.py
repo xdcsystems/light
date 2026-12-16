@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""split_mjpeg.py <raw_file> <out_dir> — разделить склеенный MJPEG на JPEG."""
+"""split_mjpeg.py <raw_file> <out_dir> -- split concatenated MJPEG into JPEGs."""
 import sys, os
 data = open(sys.argv[1], 'rb').read()
 out = sys.argv[2]; os.makedirs(out, exist_ok=True)

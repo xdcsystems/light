@@ -5,7 +5,7 @@ from rknnlite.api import RKNNLite
 sys.path.insert(0, 'tools')
 from postprocess import decode_outputs
 
-IMAGES = sorted(glob.glob('dataset_mix/*.ppm'))[:100]   # первые 20 кадров
+IMAGES = sorted(glob.glob('dataset_mix/*.ppm'))[:100]   # first frames
 MODEL = 'yolov5s_relu_int8_v2.rknn'
 
 rk = RKNNLite()
@@ -23,12 +23,12 @@ for path in IMAGES:
     name = os.path.basename(path)
     if len(dets) == 0:
         n_empty += 1
-        print(f'{name}: нет детекций')
+        print(f'{name}: no detections')
     else:
         n_det += len(dets)
         tops = ', '.join(f'cls{int(c)}:{s:.2f}' for _, _, _, _, s, c in dets[:3])
-        print(f'{name}: {len(dets)} дет. [{tops}]')
+        print(f'{name}: {len(dets)} det. [{tops}]')
 
-print(f'\nитого: {n_det} детекций на {len(IMAGES)} кадрах, '
-      f'{n_empty} кадров без детекций, '
-      f'{t_all/len(IMAGES)*1000:.1f} мс/кадр (инференс)')
+print(f'\ntotal: {n_det} detections on {len(IMAGES)} frames, '
+      f'{n_empty} frames without detections, '
+      f'{t_all/len(IMAGES)*1000:.1f} ms/frame (inference)')
