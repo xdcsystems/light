@@ -97,6 +97,7 @@ int main( int argc, char** argv )
         { "biocore_state", &test_biocore_state },
         { "biocore_soak_16n", &test_biocore_soak_16n },
         { "biocore_ion_soak_2h", &test_biocore_ion_soak_2h },
+        { "telemetry", &test_telemetry },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

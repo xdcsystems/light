@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT
+// Security and functional unit tests for modules/telemetry (Master Plan v3.0 s1684, s4.5.5).
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "check.hpp"
+#include "core/ipc_contracts.hpp"
+#include "core/log.hpp"
+#include "http_server.hpp"
+#include "shm_reader.hpp"
+#include "suites.hpp"
+#include "telemetry_config.hpp"
+
+namespace
+{
+    struct ScopedShm
+    {
+        std::string name;
+        int fd = -1;
+        void* map = nullptr;
+
+        ~ScopedShm()
+        {
+            if ( map != nullptr )
+            {
+                ::munmap( map, sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ) );
+            }
+            if ( fd >= 0 )
+            {
+                ::close( fd );
+            }
+            if ( !name.empty() )
+            {
+                ::shm_unlink( name.c_str() );
+            }
+        }
+    };
+
+    struct ScopedTempDir
+    {
+        std::filesystem::path dir;
+        ~ScopedTempDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all( dir, ec );
+        }
+    };
+
+    bool write_file_mode( const std::filesystem::path& p, const std::string& content, const mode_t mode )
+    {
+        std::ofstream ofs( p, std::ios::binary | std::ios::trunc );
+        if ( !ofs.is_open() )
+        {
+            return false;
+        }
+        ofs.write( content.data(), static_cast<std::streamsize>( content.size() ) );
+        ofs.close();
+        return ::chmod( p.c_str(), mode ) == 0;
+    }
+
+    int connect_loopback( const uint16_t port )
+    {
+        const int fd = ::socket( AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0 );
+        if ( fd < 0 )
+        {
+            return -1;
+        }
+        sockaddr_in sa {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons( port );
+        ::inet_pton( AF_INET, "127.0.0.1", &sa.sin_addr );
+        if ( ::connect( fd, reinterpret_cast<const sockaddr*>( &sa ), sizeof( sa ) ) != 0 )
+        {
+            ::close( fd );
+            return -1;
+        }
+        return fd;
+    }
+
+    void pump_server_ms( telemetry::TelemetryHttpServer& srv, const uint64_t duration_ms )
+    {
+        const auto start = std::chrono::steady_clock::now();
+        bool done = false;
+        while ( !done )
+        {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - start ).count();
+            const uint64_t now_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now().time_since_epoch() ).count() );
+            (void)srv.step( now_ms, 5, -1 );
+            if ( elapsed >= static_cast<long long>( duration_ms ) )
+            {
+                done = true;
+            }
+        }
+    }
+
+    std::string send_http_and_pump( telemetry::TelemetryHttpServer& srv, const uint16_t port, const std::string& raw_req )
+    {
+        const int cfd = connect_loopback( port );
+        if ( cfd < 0 )
+        {
+            return {};
+        }
+        size_t sent = 0u;
+        while ( sent < raw_req.size() )
+        {
+            const ssize_t n = ::send( cfd, raw_req.data() + sent, raw_req.size() - sent, MSG_NOSIGNAL );
+            if ( n <= 0 )
+            {
+                ::close( cfd );
+                return {};
+            }
+            sent += static_cast<size_t>( n );
+        }
+
+        const int flags = ::fcntl( cfd, F_GETFL, 0 );
+        (void)::fcntl( cfd, F_SETFL, flags | O_NONBLOCK );
+
+        std::string resp;
+        char buf[1024] {};
+        for ( int round = 0; round < 60; ++round )
+        {
+            pump_server_ms( srv, 5u );
+            bool eof = false;
+            for ( int r = 0; r < 8; ++r )
+            {
+                const ssize_t nr = ::recv( cfd, buf, sizeof( buf ), 0 );
+                if ( nr > 0 )
+                {
+                    resp.append( buf, static_cast<size_t>( nr ) );
+                    continue;
+                }
+                if ( nr == 0 )
+                {
+                    eof = true;
+                }
+                break;
+            }
+            if ( eof )
+            {
+                break;
+            }
+        }
+        ::close( cfd );
+        return resp;
+    }
+
+    void test_config_and_auth( TestRun& t )
+    {
+        CHECK( t, telemetry::is_loopback_address( "127.0.0.1" ) );
+        CHECK( t, telemetry::is_loopback_address( "::1" ) );
+        CHECK( t, telemetry::is_loopback_address( "localhost" ) );
+        CHECK( t, !telemetry::is_loopback_address( "0.0.0.0" ) );
+        CHECK( t, !telemetry::is_loopback_address( "::" ) );
+        CHECK( t, !telemetry::is_loopback_address( "10.0.0.5" ) );
+
+        CHECK( t, telemetry::constant_time_equals( "secret-token-42", "secret-token-42" ) );
+        CHECK( t, !telemetry::constant_time_equals( "secret-token-42", "secret-token-43" ) );
+        CHECK( t, !telemetry::constant_time_equals( "secret-token-42", "xecret-token-42" ) );
+        CHECK( t, !telemetry::constant_time_equals( "secret-token-42", "secret-token-4" ) );
+        CHECK( t, !telemetry::constant_time_equals( "", "" ) );
+
+        ScopedTempDir tmp;
+        tmp.dir = std::filesystem::current_path() / ( "telemetry_cfg_test_" + std::to_string( ::getpid() ) );
+        std::filesystem::create_directories( tmp.dir );
+
+        const std::filesystem::path bad_perm_tok = tmp.dir / "bad_perm.tok";
+        const std::filesystem::path empty_tok = tmp.dir / "empty.tok";
+        const std::filesystem::path ok_tok = tmp.dir / "ok.tok";
+        CHECK( t, write_file_mode( bad_perm_tok, "abc123\n", 0644 ) );
+        CHECK( t, write_file_mode( empty_tok, "  \n", 0600 ) );
+        CHECK( t, write_file_mode( ok_tok, "tok_0600_secret\n", 0600 ) );
+
+        std::string loaded;
+        CHECK( t, telemetry::load_bearer_token( bad_perm_tok.string(), loaded ).code() == Errc::Invalid );
+        CHECK( t, telemetry::load_bearer_token( empty_tok.string(), loaded ).code() == Errc::Invalid );
+        CHECK( t, telemetry::load_bearer_token( ok_tok.string(), loaded ).ok() );
+        CHECK_EQ( t, loaded, std::string( "tok_0600_secret" ) );
+
+        const std::filesystem::path lan_no_tok = tmp.dir / "lan_no_tok.conf";
+        CHECK( t, write_file_mode( lan_no_tok, "[telemetry]\nbind_host = 0.0.0.0\nport = 8088\n", 0600 ) );
+        telemetry::TelemetryConfig cfg;
+        CHECK( t, telemetry::load_telemetry_config( lan_no_tok.string(), cfg, loaded ).code() == Errc::Invalid );
+
+        const std::filesystem::path bad_sse_ini = tmp.dir / "bad_sse.conf";
+        CHECK( t, write_file_mode( bad_sse_ini, "[telemetry]\nmax_sse_clients = 8\n", 0600 ) );
+        CHECK( t, telemetry::load_telemetry_config( bad_sse_ini.string(), cfg, loaded ).code() == Errc::Invalid );
+
+        const std::filesystem::path loop_ini = tmp.dir / "loop.conf";
+        CHECK( t, write_file_mode( loop_ini, "[telemetry]\nbind_host = 127.0.0.1\nport = 8088\n", 0600 ) );
+        CHECK( t, telemetry::load_telemetry_config( loop_ini.string(), cfg, loaded ).ok() );
+        CHECK_EQ( t, cfg.max_sse_clients, 4u );
+        CHECK_EQ( t, cfg.write_timeout_ms, 5000u );
+    }
+
+    void init_test_shm( ScopedShm& shm, const std::string& name )
+    {
+        shm.name = name;
+        ::shm_unlink( shm.name.c_str() );
+        shm.fd = ::shm_open( shm.name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 );
+        if ( shm.fd >= 0 && ::ftruncate( shm.fd, sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ) ) == 0 )
+        {
+            shm.map =
+                    ::mmap( nullptr, sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ), PROT_READ | PROT_WRITE, MAP_SHARED, shm.fd, 0 );
+            if ( shm.map == reinterpret_cast<void*>( -1 ) )
+            {
+                shm.map = nullptr;
+            }
+        }
+    }
+
+    void test_shm_reader_prot_read( TestRun& t )
+    {
+        const std::string shm_name = "/light_ai_telem_test_" + std::to_string( ::getpid() );
+        telemetry::TelemetryShmReader reader( shm_name );
+        ipc::TelemetrySnapshotShm out {};
+        bool attached = false;
+
+        CHECK( t, !reader.read_snapshot( 1000000ULL, out, attached ).ok() );
+        CHECK( t, !attached );
+
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+        {
+            return;
+        }
+
+        ipc::TelemetrySnapshotShm src {};
+        src.abi_magic = ipc::kTelemetryMagic;
+        src.abi_version = ipc::kTelemetryAbiVersion;
+        src.ts_mono_ns = 987654321ULL;
+        src.da_level = 0.42f;
+        src.active_neurons = 256u;
+        src.biocore_time_scale = 1.0f;
+        src.cluster_spike_hz[0] = 12.5f;
+        auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+        ipc::seqlock_write( *box, src );
+
+        CHECK( t, reader.read_snapshot( 300000000ULL, out, attached ).ok() );
+        CHECK( t, attached );
+        CHECK_EQ( t, out.ts_mono_ns, 987654321ULL );
+        CHECK_EQ( t, out.active_neurons, 256u );
+        CHECK( t, out.da_level > 0.41f && out.da_level < 0.43f );
+    }
+
+    void test_http_security_and_sse( TestRun& t )
+    {
+        const std::string shm_name = "/light_ai_telem_http_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+        {
+            return;
+        }
+
+        ipc::TelemetrySnapshotShm src {};
+        src.abi_magic = ipc::kTelemetryMagic;
+        src.abi_version = ipc::kTelemetryAbiVersion;
+        src.active_neurons = 256u;
+        src.biocore_time_scale = 1.0f;
+        auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+        ipc::seqlock_write( *box, src );
+
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.sse_interval_ms = 50u;
+        cfg.write_timeout_ms = 180u;
+        cfg.max_sse_clients = 4u;
+
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+        CHECK( t, srv.start().ok() );
+        const uint16_t port = srv.bound_port();
+        CHECK( t, port > 0u );
+
+        // 1. Disallowed HTTP methods -> 405 + Allow: GET + Cache-Control: no-store + 0 wildcard CORS.
+        const std::string post_resp = send_http_and_pump( srv, port, "POST /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n" );
+        CHECK( t, post_resp.find( "405 Method Not Allowed" ) != std::string::npos );
+        CHECK( t, post_resp.find( "Allow: GET\r\n" ) != std::string::npos );
+        CHECK( t, post_resp.find( "Cache-Control: no-store\r\n" ) != std::string::npos );
+        CHECK( t, post_resp.find( "X-Content-Type-Options: nosniff\r\n" ) != std::string::npos );
+        CHECK( t, post_resp.find( "Access-Control-Allow-Origin" ) == std::string::npos );
+
+        // 2. Missing / wrong Bearer token -> 401.
+        const std::string noauth_resp = send_http_and_pump( srv, port, "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n" );
+        CHECK( t, noauth_resp.find( "401 Unauthorized" ) != std::string::npos );
+        const std::string badauth_resp = send_http_and_pump( srv,
+                port,
+                "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong_tok\r\n\r\n" );
+        CHECK( t, badauth_resp.find( "401 Unauthorized" ) != std::string::npos );
+
+        // 3. Valid Bearer token on /api/v1/snapshot -> 200 OK with expected JSON fields and 0 PII.
+        const std::string ok_resp = send_http_and_pump( srv,
+                port,
+                "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n" );
+        CHECK( t, ok_resp.find( "200 OK" ) != std::string::npos );
+        CHECK( t, ok_resp.find( "\"active_neurons\":256" ) != std::string::npos );
+        CHECK( t, ok_resp.find( "Cache-Control: no-store\r\n" ) != std::string::npos );
+
+        // 4. Unknown path -> 404.
+        const std::string nf_resp =
+                send_http_and_pump( srv, port, "GET /unknown HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n" );
+        CHECK( t, nf_resp.find( "404 Not Found" ) != std::string::npos );
+
+        // 5. MAX_SSE_CLIENTS = 4; 5th SSE client gets 503 Service Unavailable.
+        std::vector<int> sse_fds;
+        const std::string sse_req = "GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n";
+        for ( int i = 0; i < 4; ++i )
+        {
+            const int fd = connect_loopback( port );
+            CHECK( t, fd >= 0 );
+            (void)::send( fd, sse_req.data(), sse_req.size(), MSG_NOSIGNAL );
+            const int fl = ::fcntl( fd, F_GETFL, 0 );
+            (void)::fcntl( fd, F_SETFL, fl | O_NONBLOCK );
+            sse_fds.push_back( fd );
+        }
+        pump_server_ms( srv, 90u );
+        CHECK_EQ( t, srv.active_sse_count(), 4u );
+
+        const std::string fifth_resp = send_http_and_pump( srv, port, sse_req );
+        CHECK( t, fifth_resp.find( "503 Service Unavailable" ) != std::string::npos );
+
+        char buf[1024] {};
+        const ssize_t sse_bytes = ::recv( sse_fds[0], buf, sizeof( buf ), 0 );
+        const std::string sse_text = ( sse_bytes > 0 ) ? std::string( buf, static_cast<size_t>( sse_bytes ) ) : std::string();
+        CHECK( t, sse_text.find( "text/event-stream" ) != std::string::npos );
+        CHECK( t, sse_text.find( "event: telemetry\n" ) != std::string::npos );
+
+        for ( const int fd : sse_fds )
+        {
+            ::close( fd );
+        }
+        pump_server_ms( srv, 30u );
+
+        // 6. Slow / stalled header client evicted after write_timeout_ms (180 ms).
+        const int slow_fd = connect_loopback( port );
+        CHECK( t, slow_fd >= 0 );
+        const std::string partial = "GET /health";
+        (void)::send( slow_fd, partial.data(), partial.size(), MSG_NOSIGNAL );
+        pump_server_ms( srv, 240u );
+        char peek_buf = 0;
+        const ssize_t pr = ::recv( slow_fd, &peek_buf, 1u, MSG_DONTWAIT );
+        CHECK_EQ( t, pr, static_cast<ssize_t>( 0 ) );
+        ::close( slow_fd );
+    }
+}  // namespace
+
+void test_telemetry( TestRun& t )
+{
+    test_config_and_auth( t );
+    test_shm_reader_prot_read( t );
+    test_http_security_and_sse( t );
+}

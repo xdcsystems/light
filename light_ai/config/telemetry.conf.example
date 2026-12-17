@@ -1,0 +1,14 @@
+# config/telemetry.conf.example
+# Install to /etc/light_ai/telemetry.conf for light-ai-telemetry.service.
+# Default bind_host is strictly loopback (127.0.0.1:8088); access remotely over SSH tunnel.
+# If bind_host is changed to a non-loopback address, token_file MUST point to a 0600 file
+# owned by light-ai-telemetry (non-empty Bearer secret).
+
+[telemetry]
+bind_host = 127.0.0.1
+port = 8088
+shm_name = /light_ai_telemetry_v1
+# token_file = /etc/light_ai/telemetry.token
+sse_interval_ms = 250
+write_timeout_ms = 5000
+max_sse_clients = 4
