@@ -9,10 +9,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
+#include "biocore/da_stdp_math.hpp"
+#include "biocore/grn68.hpp"
 #include "core/bit_cast.hpp"
 #include "core/crc32c.hpp"
 
@@ -41,6 +45,7 @@ namespace
     constexpr double kStdpLtdGain = 0.002;
     constexpr double kWeightMin = 0.01;
     constexpr double kWeightMax = 4.0;
+    constexpr double kDaStdpLearnRate = 0.02;
     constexpr uint64_t kFnvOffsetBasis = 14695981039346656037uLL;
     constexpr uint64_t kFnvPrime = 1099511628211uLL;
 
@@ -53,6 +58,21 @@ namespace
             fnv *= kFnvPrime;
         }
         crc = core::crc32c_update( crc, data, len );
+    }
+
+    // A synapse touches the BG motor / gating slice when its pre neuron or its post neuron is in [208, 256); the slice
+    // exists only in a >= 256N connectome.
+    bool touches_motor_slice( const uint16_t pre, const uint16_t post_comp, const uint16_t comps_per_neuron,
+                              const uint16_t neurons ) noexcept
+    {
+        if ( neurons < biocore::kBgMotorSliceEnd || comps_per_neuron == 0u )
+        {
+            return false;
+        }
+        const uint16_t post = static_cast<uint16_t>( post_comp / comps_per_neuron );
+        const auto in_slice = []( const uint16_t n ) noexcept
+        { return n >= biocore::kBgMotorSliceBegin && n < biocore::kBgMotorSliceEnd; };
+        return in_slice( pre ) || in_slice( post );
     }
 
     template <typename T>
@@ -337,7 +357,7 @@ namespace biocore
             for ( uint16_t lc = 0u; lc < comps_per_neuron_; ++lc )
             {
                 const size_t c = ( static_cast<size_t>( n ) * comps_per_neuron_ ) + lc;
-                parent_local_[c] = ( lc == 0u ) ? -1 : static_cast<int32_t>( lc - 1u );
+                parent_local_[c] = static_cast<int32_t>( lc ) - 1;
                 g_axial_[c] = ( lc == 0u ) ? 0.0 : kAxialConductance;
                 for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
                 {
@@ -358,11 +378,16 @@ namespace biocore
             syn_pre_neuron_[s] = pre;
             syn_post_comp_[s] = static_cast<uint16_t>( ( post_n * comps_per_neuron_ ) + post_lc );
             syn_delay_ticks_[s] = static_cast<uint16_t>( min_axonal_delay_ticks_ + ( s % 4u ) );
-            syn_type_[s] = static_cast<uint8_t>( ( ( s % 5u ) == 4u ) ? 1u : 0u );
-            const double weight = ( syn_type_[s] == 0u ) ? 0.45 : 0.35;
+            const SynType type = ( ( s % 5u ) == 4u ) ? SynType::kD2 : SynType::kD1;
+            syn_type_[s] = syn_type_byte( type );
+            const double weight = ( type == SynType::kD1 ) ? 0.45 : 0.35;
             w_init_[s] = weight;
             w_curr_[s] = weight;
             w_late_[s] = weight;
+            if ( touches_motor_slice( pre, syn_post_comp_[s], comps_per_neuron_, active_neurons_ ) )
+            {
+                set_bit( syn_structural_lock_.data(), s );
+            }
         }
     }
 
@@ -476,12 +501,8 @@ namespace biocore
 
     void CpuNeonFp64Backend::apply_da_stdp_pass( const float da_delta, const uint8_t da_stdp_gate ) noexcept
     {
-        if ( da_stdp_gate == 0u )
-        {
-            return;
-        }
         const double rpe = static_cast<double>( da_delta );
-        if ( !std::isfinite( rpe ) )
+        if ( da_stdp_gate == 0u || !std::isfinite( rpe ) )
         {
             return;
         }
@@ -491,7 +512,8 @@ namespace biocore
             {
                 continue;
             }
-            w_curr_[s] = std::clamp( w_curr_[s] + ( 0.02 * rpe * e_ij_[s] ), kWeightMin, kWeightMax );
+            w_curr_[s] = da_apply( w_curr_[s], e_ij_[s], rpe, kDaStdpLearnRate, kWeightMin, kWeightMax, da_stdp_gate,
+                                   syn_type_from_byte( syn_type_[s] ) );
             w_late_[s] = ( 0.999 * w_late_[s] ) + ( 0.001 * w_curr_[s] );
         }
     }
@@ -614,6 +636,7 @@ namespace biocore
             }
         }
 
+        const uint64_t tick_before = tick_count_;
         uint32_t total_spikes = 0u;
         uint8_t nan_flag = 0u;
         for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
@@ -627,6 +650,14 @@ namespace biocore
         if ( cfg.run_slow_stdp != 0u )
         {
             apply_da_stdp_pass( cfg.da_delta, cfg.da_stdp_gate );
+        }
+
+        // Low-frequency GRN loop: one regulated slow tick per kGrnSlowTickPeriodTicks fast ticks crossed.
+        const uint64_t slow_ticks = ( tick_count_ / kGrnSlowTickPeriodTicks ) - ( tick_before / kGrnSlowTickPeriodTicks );
+        if ( slow_ticks != 0uLL )
+        {
+            const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * cfg.dt_ms * 1.0e-3;
+            grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
         }
 
         last_dt_ms_ = cfg.dt_ms;
@@ -675,6 +706,84 @@ namespace biocore
     void CpuNeonFp64Backend::run_sleep_ion_renormalize( double out_delta_mol[kIonCount] ) noexcept
     {
         renormalize_ion_pools_fp64( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data(), out_delta_mol );
+    }
+
+    double CpuNeonFp64Backend::compute_live_ion_drift_max() const noexcept
+    {
+        if ( !initialized_ || ion_pools_.empty() )
+        {
+            return std::numeric_limits<double>::infinity();
+        }
+        return compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
+    }
+
+    bool CpuNeonFp64Backend::synapse_active( const std::size_t s ) const noexcept
+    {
+        return s < active_synapses_ && is_bit_set( syn_active_.data(), static_cast<uint32_t>( s ) );
+    }
+
+    bool CpuNeonFp64Backend::motor_slice_locked() const noexcept
+    {
+        for ( uint16_t s = 0u; s < active_synapses_; ++s )
+        {
+            const bool touches = touches_motor_slice( syn_pre_neuron_[s], syn_post_comp_[s], comps_per_neuron_, active_neurons_ );
+            if ( touches && !is_bit_set( syn_structural_lock_.data(), s ) )
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Status CpuNeonFp64Backend::apply_sleep_synapse_commit( const uint64_t* const syn_active,
+                                                           const double* const w_late,
+                                                           const std::size_t n ) noexcept
+    {
+        if ( !initialized_ || syn_active == nullptr || w_late == nullptr || n != active_synapses_ )
+        {
+            return make_status( Errc::Invalid, "biocore sleep commit: bad buffers" );
+        }
+        for ( uint32_t s = 0u; s < n; ++s )
+        {
+            const bool changed = is_bit_set( syn_active, s ) != is_bit_set( syn_active_.data(), s );
+            const bool weight_ok = std::isfinite( w_late[s] ) && w_late[s] >= 0.0 && w_late[s] <= kWeightMax;
+            if ( !weight_ok || ( changed && is_bit_set( syn_structural_lock_.data(), s ) ) )
+            {
+                return make_status( Errc::Invalid, "biocore sleep commit: locked synapse or bad weight" );
+            }
+        }
+        for ( uint32_t s = 0u; s < n; ++s )
+        {
+            const bool now = is_bit_set( syn_active, s );
+            if ( now == is_bit_set( syn_active_.data(), s ) )
+            {
+                continue;
+            }
+            syn_active_[s >> 6u] ^= ( 1uLL << ( s & 63u ) );
+            w_curr_[s] = now ? w_late[s] : 0.0;
+            w_late_[s] = now ? w_late[s] : 0.0;
+            e_ij_[s] = 0.0;
+            prune_streak_[s] = 0u;
+        }
+        return {};
+    }
+
+    void CpuNeonFp64Backend::debug_perturb_ion( const std::size_t comp, const uint32_t ion, const double delta_mol ) noexcept
+    {
+        if ( comp < ion_pools_.size() && ion < kIonCount )
+        {
+            ion_pools_[comp].intra_mol[ion] += delta_mol;
+        }
+    }
+
+    void CpuNeonFp64Backend::debug_set_synapse( const std::size_t s, const double w, const uint8_t prune_streak ) noexcept
+    {
+        if ( s < active_synapses_ && s < w_late_.size() )
+        {
+            w_curr_[s] = w;
+            w_late_[s] = w;
+            prune_streak_[s] = prune_streak;
+        }
     }
 
     double CpuNeonFp64Backend::synapse_weight( const size_t idx ) const noexcept
@@ -800,8 +909,10 @@ namespace biocore
         write_span( out_bytes, cur, firing_rate_ema_.data(), firing_rate_ema_.size() );
         write_span( out_bytes, cur, homeo_scale_.data(), homeo_scale_.size() );
 
+        // Section 4 shares one FP64 wire format with grn68 (grn68_serialize_section4).
         cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
-        write_span( out_bytes, cur, grn_matrix_.data(), grn_matrix_.size() );
+        const size_t grn_cap = ( cur <= out_bytes.size() ) ? ( out_bytes.size() - cur ) : 0u;
+        static_cast<void>( grn68_serialize_section4( grn_matrix_.data(), active_neurons_, out_bytes.data() + cur, grn_cap ) );
     }
 
     Status CpuNeonFp64Backend::export_bion_v15( const uint64_t generation_id,
@@ -921,7 +1032,7 @@ namespace biocore
 
         cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
         end = cur + static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes );
-        ok = ok && read_span( file_bytes, end, cur, grn_matrix_.data(), grn_matrix_.size() ) && cur == end;
+        ok = ok && end >= cur && grn68_deserialize_section4( grn_matrix_.data(), active_neurons_, file_bytes + cur, end - cur );
         return ok;
     }
 
@@ -945,7 +1056,7 @@ namespace biocore
         const std::array<double, 6> levels{ mods_.da, mods_.sht, mods_.ne, mods_.ach, mods_.adenosine, mods_.melatonin };
         return std::all_of( levels.begin(), levels.end(), in_unit_range ) && all_finite( post_trace_ ) &&
                all_in_range( firing_rate_ema_, 0.0, 1.0 ) && all_finite( homeo_scale_ ) && all_finite( mod_table_256nt_ ) &&
-               all_finite( grn_matrix_ );
+               all_in_range( grn_matrix_, 0.0, 1.0 );
     }
 
     Status CpuNeonFp64Backend::validate_state() const noexcept

@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <mutex>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -15,42 +18,91 @@
 
 namespace
 {
-    constexpr double kEpsIonMaxAbs = 1.0e-9;
     constexpr std::size_t kAbortPollStride = 64u;  // poll abort every <= 64 iterations in Phase B loops
 
     bool is_safe_ref_mol( const double v ) noexcept { return std::isfinite( v ) && v > 0.0; }
+
+    bool bit_of( const std::vector<uint64_t>& words, const std::size_t i ) noexcept
+    {
+        const std::size_t word = i >> 6u;
+        return word < words.size() && ( ( words[word] >> ( i & 63u ) ) & 1uLL ) != 0uLL;
+    }
+
+    void put_bit( std::vector<uint64_t>& words, const std::size_t i, const bool on ) noexcept
+    {
+        const std::size_t word = i >> 6u;
+        if ( word >= words.size() )
+        {
+            return;
+        }
+        const uint64_t mask = 1uLL << ( i & 63u );
+        words[word] = on ? ( words[word] | mask ) : ( words[word] & ~mask );
+    }
+
+    void resize_arena( biocore::BioEngineShadow& s )
+    {
+        s.m_total_ref.assign( biocore::kIonCount, 0.0 );
+        s.prune_streak.assign( biocore::kBioEngineWorstSynapses, 0u );
+        s.w_late.assign( biocore::kBioEngineWorstSynapses, 0.0 );
+        s.w_init.assign( biocore::kBioEngineWorstSynapses, 0.0 );
+        s.syn_active.assign( biocore::kBioEngineLockWordCount, 0uLL );
+        s.syn_structural_lock.assign( biocore::kBioEngineLockWordCount, 0uLL );
+    }
+
+    template <typename Src, typename Dst>
+    void copy_prefix( const Src& src, Dst& dst ) noexcept
+    {
+        const std::size_t n = std::min( src.size(), dst.size() );
+        std::copy_n( src.begin(), n, dst.begin() );
+    }
 }  // namespace
 
 namespace biocore
 {
     inline namespace BIOCORE_FLAVOUR_NS
     {
+        // Not noexcept: the arena allocation may throw bad_alloc, converted to Errc::NoMemory.
         Status BioEngine::init(
-                CpuNeonFp64Backend& backend, const uint16_t max_neurons, const uint16_t max_comps, const uint16_t max_syn ) noexcept
+                CpuNeonFp64Backend& backend, const uint16_t max_neurons, const uint16_t max_comps, const uint16_t max_syn )
         {
             if ( initialized_ )
             {
                 return make_status( Errc::Busy, "BioEngine already initialized" );
             }
-            if ( max_neurons > kBioEngineWorstNeurons || max_comps > kBioEngineWorstComps || max_syn > kBioEngineWorstSynapses )
+            if ( !backend.initialized() || backend.active_neurons() == 0u || backend.comps_per_neuron() == 0u )
             {
-                return make_status( Errc::Invalid, "BioEngine init: size exceeds worst case" );
+                return make_status( Errc::Invalid, "BioEngine init: backend not initialized" );
+            }
+            if ( max_neurons == 0u || max_comps == 0u || max_neurons < backend.active_neurons() ||
+                 max_neurons > kBioEngineWorstNeurons )
+            {
+                return make_status( Errc::Invalid, "BioEngine init: max_neurons / max_comps out of range" );
+            }
+            const uint32_t want_comps = static_cast<uint32_t>( max_neurons ) * backend.comps_per_neuron();
+            if ( max_comps % max_neurons != 0u || max_comps != want_comps || max_comps > kBioEngineWorstComps )
+            {
+                return make_status( Errc::Invalid, "BioEngine init: max_comps must equal max_neurons * comps_per_neuron" );
+            }
+            if ( max_syn < backend.active_synapses() || max_syn > kBioEngineWorstSynapses )
+            {
+                return make_status( Errc::Invalid, "BioEngine init: max_syn out of range" );
+            }
+            try
+            {
+                // Pre-allocate arenas to worst-case dimensions so the hot path never reallocates.
+                resize_arena( active_ );
+                resize_arena( shadow_ );
+            }
+            catch ( const std::bad_alloc& )
+            {
+                return make_status( Errc::NoMemory, "BioEngine init: arena allocation failed" );
             }
             backend_ = &backend;
-            active_.m_total_ref.assign( kIonCount, 0.0 );
-            active_.prune_streak.assign( kBioEngineWorstSynapses, 0u );
-            active_.w_late.assign( kBioEngineWorstSynapses, 0.0 );
-            active_.syn_structural_lock.assign( kBioEngineLockWordCount, 0uLL );
-            active_.neuron_count = max_neurons;
-            active_.comp_count = max_comps;
-            active_.synapse_count = max_syn;
-            shadow_.m_total_ref.assign( kIonCount, 0.0 );
-            shadow_.prune_streak.assign( kBioEngineWorstSynapses, 0u );
-            shadow_.w_late.assign( kBioEngineWorstSynapses, 0.0 );
-            shadow_.syn_structural_lock.assign( kBioEngineLockWordCount, 0uLL );
-            shadow_.neuron_count = max_neurons;
-            shadow_.comp_count = max_comps;
-            shadow_.synapse_count = max_syn;
+            max_neurons_ = max_neurons;
+            cpn_ = backend.comps_per_neuron();
+            ring_depth_ = backend.delay_ring_depth();
+            sync_arena_from_backend( active_ );
+            reset_shadow_from_active();
             grn68_init( grn_cold_ );
             last_delta_mol_.fill( 0.0 );
             last_run_logged_delta_ = false;
@@ -60,57 +112,122 @@ namespace biocore
 
         void BioEngine::set_phase_hook( const PhaseHook h, void* const ctx ) noexcept
         {
+            const std::lock_guard<std::mutex> lk( hook_mutex_ );
             phase_hook_ = h;
             phase_hook_ctx_ = ctx;
         }
 
+        // Snapshot the hook pointer under the mutex, then call it outside to avoid holding a lock during the callback.
         void BioEngine::fire_hook( const SleepPhase ph ) noexcept
         {
-            const PhaseHook h = phase_hook_;
+            PhaseHook h = nullptr;
+            void* ctx = nullptr;
+            {
+                const std::lock_guard<std::mutex> lk( hook_mutex_ );
+                h = phase_hook_;
+                ctx = phase_hook_ctx_;
+            }
             if ( h != nullptr )
             {
-                h( ph, phase_hook_ctx_ );
+                h( ph, ctx );
             }
+        }
+
+        Status BioEngine::step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept
+        {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            if ( backend_ == nullptr )
+            {
+                out = FastStepMetrics {};
+                return make_status( Errc::Failed, "BioEngine::step_fused before init()" );
+            }
+            return backend_->step_fused( cfg, spikes, -1, -1, out );
         }
 
         double BioEngine::last_m_delta( const std::size_t ion_idx ) const noexcept
         {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
             return ( ion_idx < kIonCount ) ? last_delta_mol_[ion_idx] : 0.0;
         }
 
+        bool BioEngine::last_run_logged_delta() const noexcept
+        {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            return last_run_logged_delta_;
+        }
+
+        BioEngineCounts BioEngine::active_counts() const noexcept
+        {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            uint32_t on = 0u;
+            for ( std::size_t i = 0u; i < active_.synapse_count; ++i )
+            {
+                on += bit_of( active_.syn_active, i ) ? 1u : 0u;
+            }
+            return BioEngineCounts { active_.neuron_count, active_.comp_count, active_.synapse_count, on };
+        }
+
+        double BioEngine::active_m_total_ref( const std::size_t ion_idx ) const noexcept
+        {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            return ( ion_idx < active_.m_total_ref.size() ) ? active_.m_total_ref[ion_idx] : 0.0;
+        }
+
+        uint64_t BioEngine::last_w_hot_bytes() const noexcept
+        {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            return committed_w_hot_bytes_;
+        }
+
+        // Caller holds commit_mutex_ (or is init()): pulls the live backend synapse and ion state into dst.
+        void BioEngine::sync_arena_from_backend( BioEngineShadow& dst ) const noexcept
+        {
+            for ( std::size_t i = 0u; i < kIonCount; ++i )
+            {
+                dst.m_total_ref[i] = backend_->get_m_total_ref_mol( i );
+            }
+            copy_prefix( backend_->w_late_view(), dst.w_late );
+            copy_prefix( backend_->w_init_view(), dst.w_init );
+            copy_prefix( backend_->prune_streak_view(), dst.prune_streak );
+            copy_prefix( backend_->syn_active_view(), dst.syn_active );
+            copy_prefix( backend_->syn_structural_lock_view(), dst.syn_structural_lock );
+            // Dimensions too: Phase A always starts from the live backend, never from a previous cycle's growth.
+            dst.neuron_count = backend_->active_neurons();
+            dst.comp_count = backend_->active_compartments();
+            dst.synapse_count = backend_->active_synapses();
+        }
+
+        // std::copy on pre-sized vectors: no reallocation.
         void BioEngine::reset_shadow_from_active() noexcept
         {
-            shadow_.m_total_ref = active_.m_total_ref;
-            shadow_.prune_streak = active_.prune_streak;
-            shadow_.w_late = active_.w_late;
-            shadow_.syn_structural_lock = active_.syn_structural_lock;
+            copy_prefix( active_.m_total_ref, shadow_.m_total_ref );
+            copy_prefix( active_.prune_streak, shadow_.prune_streak );
+            copy_prefix( active_.w_late, shadow_.w_late );
+            copy_prefix( active_.w_init, shadow_.w_init );
+            copy_prefix( active_.syn_active, shadow_.syn_active );
+            copy_prefix( active_.syn_structural_lock, shadow_.syn_structural_lock );
             shadow_.neuron_count = active_.neuron_count;
             shadow_.comp_count = active_.comp_count;
             shadow_.synapse_count = active_.synapse_count;
         }
 
-        double BioEngine::compute_eps_i( const std::size_t ion_idx ) const noexcept
+        // Max live relative drift over all ions; +Inf (fail closed) without a backend.
+        double BioEngine::compute_eps_i() const noexcept
         {
-            if ( ion_idx >= kIonCount )
-            {
-                return 0.0;
-            }
-            const double ref = shadow_.m_total_ref[ion_idx];
-            if ( !is_safe_ref_mol( ref ) )
-            {
-                return 0.0;
-            }
-            // Live molar sum stand-in: at this stage of PR-2B the shadow carries the committed reference; the
-            // backend's live pools are read via its own run_sleep_ion_renormalize() path during Phase B. We
-            // approximate the residual as 0.0 here (synthetic drift is injected by tests with a known delta).
-            return 0.0;
+            return ( backend_ == nullptr ) ? std::numeric_limits<double>::infinity() : backend_->compute_live_ion_drift_max();
         }
 
-        bool BioEngine::l2_budget_ok_for( const uint16_t neurons, const uint16_t comps, const uint16_t synapses ) const noexcept
+        // Canonical AoSoA-16 L2 working set check (delegates directly to compute_l2_budget).
+        bool BioEngine::l2_budget_ok_for( const uint16_t neurons, const uint16_t comps, const uint32_t synapses ) noexcept
         {
-            const BucketSpec spec { neurons, static_cast<uint16_t>( comps / std::max<uint16_t>( 1u, neurons ) ) };
-            const LayoutBudgetResult r = compute_l2_budget( &spec, 1u, synapses, 32u );
-            return r.within_l2_budget;
+            if ( neurons == 0u || comps % neurons != 0u )
+            {
+                return false;
+            }
+            const BucketSpec bucket { neurons, static_cast<uint16_t>( comps / neurons ) };
+            const LayoutBudgetResult budget = compute_l2_budget( &bucket, 1u, synapses, ring_depth_ );
+            last_w_hot_bytes_ = budget.w_hot_bytes;
+            return budget.within_l2_budget;
         }
 
         Status BioEngine::sleep_phase_a_pause() noexcept
@@ -121,17 +238,19 @@ namespace biocore
             {
                 return make_status( Errc::Timeout, "aborted in Phase A" );
             }
-            for ( std::size_t i = 0u; i < kIonCount; ++i )
+            // Live steps hold commit_mutex_ too: the snapshot is consistent with the backend at one instant.
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const double eps = std::fabs( compute_eps_i() );
+            // NaN compares false: written as !(eps <= max) so a non-finite drift always fails closed.
+            if ( !( eps <= kEpsIonMaxAbs ) )
             {
-                if ( std::fabs( compute_eps_i( i ) ) > kEpsIonMaxAbs )
-                {
-                    return make_status( Errc::Invalid, "Phase A eps_i exceeded 1e-9" );
-                }
+                return make_status( Errc::Invalid, "Phase A eps_i not finite or above 1e-9" );
             }
-            reset_shadow_from_active();
+            sync_arena_from_backend( shadow_ );
             return {};
         }
 
+        // Prunes weak, streaky, unlocked active synapses in shadow_ (bit cleared, weight zeroed).
         Status BioEngine::sleep_phase_b_prune() noexcept
         {
             phase_.store( SleepPhase::kRebuilding, std::memory_order_release );
@@ -143,142 +262,185 @@ namespace biocore
                 {
                     return make_status( Errc::Timeout, "aborted in Phase B (prune)" );
                 }
-                const std::size_t word = ( i >> 6u );
-                const std::size_t slot = ( i & 63u );
-                const bool locked =
-                        ( word < shadow_.syn_structural_lock.size() ) && ( ( shadow_.syn_structural_lock[word] >> slot ) & 1uLL ) != 0uLL;
-                const bool weak = shadow_.w_late[i] < ( kPruneFracOfInit * 1.0 );
+                const bool locked = bit_of( shadow_.syn_structural_lock, i );
+                const bool weak = shadow_.w_late[i] < ( kPruneFracOfInit * shadow_.w_init[i] );
                 const bool streaky = shadow_.prune_streak[i] >= kPruneStreakThreshold;
-                if ( !locked && weak && streaky )
+                if ( bit_of( shadow_.syn_active, i ) && !locked && weak && streaky )
                 {
+                    put_bit( shadow_.syn_active, i, false );
                     shadow_.w_late[i] = 0.0;
                     shadow_.prune_streak[i] = 0u;
                 }
             }
-            return {};
+            return check_abort() ? make_status( Errc::Timeout, "aborted in Phase B (prune)" ) : Status {};
         }
 
+        // Re-activates slots that were inactive before this cycle (active_ snapshot), within the canonical L2 budget.
         Status BioEngine::sleep_phase_b_sprout() noexcept
         {
-            if ( check_abort() )
-            {
-                return make_status( Errc::Timeout, "aborted in Phase B (sprout)" );
-            }
-            // Sprouting cap: respect the AoSoA-16 L2 budget bound on dynamic synapses at the shadow's compartment
-            // count. The actual edge-list mutation lives in the backend (PR-2C); here we only validate the cap.
-            const BucketSpec spec { shadow_.neuron_count,
-                    static_cast<uint16_t>( shadow_.comp_count / std::max<uint16_t>( 1u, shadow_.neuron_count ) ) };
-            const LayoutBudgetResult r = compute_l2_budget( &spec, 1u, shadow_.synapse_count, 32u );
-            if ( !r.within_l2_budget )
+            fire_hook( SleepPhase::kRebuilding );
+            if ( !l2_budget_ok_for( shadow_.neuron_count, shadow_.comp_count, shadow_.synapse_count ) )
             {
                 return make_status( Errc::NoMemory, "Phase B sprout: L2 budget exceeded" );
             }
-            if ( shadow_.synapse_count > kMaxDynamicSynapses384N )
+            uint32_t budget = kSproutBudgetPerCycle;
+            const std::size_t n = shadow_.synapse_count;
+            for ( std::size_t i = 0u; i < n && budget > 0u; ++i )
             {
-                shadow_.synapse_count = static_cast<uint16_t>( kMaxDynamicSynapses384N );
+                if ( ( i & ( kAbortPollStride - 1u ) ) == 0u && check_abort() )
+                {
+                    return make_status( Errc::Timeout, "aborted in Phase B (sprout)" );
+                }
+                const bool candidate = !bit_of( active_.syn_active, i ) && !bit_of( shadow_.syn_active, i ) &&
+                                       !bit_of( shadow_.syn_structural_lock, i ) && shadow_.w_init[i] > 0.0;
+                if ( candidate )
+                {
+                    put_bit( shadow_.syn_active, i, true );
+                    shadow_.w_late[i] = kSproutWeightFrac * shadow_.w_init[i];
+                    shadow_.prune_streak[i] = 0u;
+                    --budget;
+                }
             }
-            return {};
+            return check_abort() ? make_status( Errc::Timeout, "aborted in Phase B (sprout)" ) : Status {};
         }
 
+        // Grows shadow_ to the init() capacity; comp_count scales with neuron_count (exact multiple of cpn_).
         Status BioEngine::sleep_phase_b_neurogenesis() noexcept
         {
+            new_comps_ = 0u;
             if ( check_abort() )
             {
                 return make_status( Errc::Timeout, "aborted in Phase B (neurogenesis)" );
             }
-            // Neurogenesis grows the connectome 256N -> 384N. Guard with the L2 hot budget before activating.
-            const uint16_t target_n = std::max<uint16_t>( shadow_.neuron_count, static_cast<uint16_t>( kMinProductionConnectomeNeurons ) );
-            const uint16_t grown_n = std::min<uint16_t>( kBioEngineWorstNeurons, target_n );
-            if ( !l2_budget_ok_for( grown_n, shadow_.comp_count, shadow_.synapse_count ) )
+            const uint16_t grown_n = max_neurons_;
+            const uint32_t grown_c = static_cast<uint32_t>( grown_n ) * cpn_;
+            if ( grown_n <= shadow_.neuron_count || grown_c > kBioEngineWorstComps )
+            {
+                return l2_budget_ok_for( shadow_.neuron_count, shadow_.comp_count, shadow_.synapse_count )
+                               ? Status {}
+                               : make_status( Errc::NoMemory, "Phase B neurogenesis: L2 budget exceeded" );
+            }
+            if ( !l2_budget_ok_for( grown_n, static_cast<uint16_t>( grown_c ), shadow_.synapse_count ) )
             {
                 return make_status( Errc::NoMemory, "Phase B neurogenesis: L2 budget would blow" );
             }
+            new_comps_ = static_cast<uint16_t>( grown_c - shadow_.comp_count );
             shadow_.neuron_count = grown_n;
+            shadow_.comp_count = static_cast<uint16_t>( grown_c );
             return {};
         }
 
+        // Rebases the conservation reference ONLY by the initial (rest) mass of the compartments neurogenesis added:
+        // every compartment starts at rest, so its initial mass is m_total_ref / old_comps. Never by drift.
         Status BioEngine::sleep_phase_b_rebase_ions() noexcept
         {
             if ( check_abort() )
             {
                 return make_status( Errc::Timeout, "aborted in Phase B (rebase)" );
             }
-            // Shadow-only M_total_ref rebase: sum the backend's live ion deltas (via its own renormalize hook)
-            // into a scratch array, add them to shadow_.m_total_ref[], re-verify eps_i <= 1e-9 on the shadow.
-            std::array<double, kIonCount> delta_mol {};
-            if ( backend_ != nullptr )
-            {
-                backend_->run_sleep_ion_renormalize( delta_mol.data() );
-            }
+            const uint32_t old_comps = static_cast<uint32_t>( shadow_.comp_count ) - new_comps_;
             for ( std::size_t i = 0u; i < kIonCount; ++i )
             {
-                if ( !std::isfinite( delta_mol[i] ) )
+                const double ref = shadow_.m_total_ref[i];
+                const double per_comp = ( old_comps > 0u ) ? ( ref / static_cast<double>( old_comps ) ) : 0.0;
+                const double rebased = ref + ( per_comp * static_cast<double>( new_comps_ ) );
+                if ( !is_safe_ref_mol( ref ) || !is_safe_ref_mol( rebased ) )
                 {
-                    return make_status( Errc::Invalid, "Phase B rebase: non-finite delta" );
+                    return make_status( Errc::Invalid, "Phase B rebase: shadow m_total_ref is not finite and positive" );
                 }
-                shadow_.m_total_ref[i] += delta_mol[i];
-                if ( std::fabs( compute_eps_i( i ) ) > kEpsIonMaxAbs )
-                {
-                    return make_status( Errc::Invalid, "Phase B rebase: eps_i exceeded 1e-9 post-rebase" );
-                }
-                last_delta_mol_[i] = delta_mol[i];
+                shadow_.m_total_ref[i] = rebased;
             }
             return {};
         }
 
+        // Lock -> re-check abort -> re-check eps_i -> flush structure -> renormalize -> swap -> record under lock.
         Status BioEngine::sleep_phase_c_commit() noexcept
         {
             phase_.store( SleepPhase::kCommitting, std::memory_order_release );
             fire_hook( SleepPhase::kCommitting );
-            // Atomic swap (bounded, O(1) per vector swap): even an abort fired inside the hook completes the swap.
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            if ( check_abort() )
+            {
+                return make_status( Errc::Timeout, "aborted in Phase C (pre-commit)" );
+            }
+            const double eps = std::fabs( compute_eps_i() );
+            if ( !( eps <= kEpsIonMaxAbs ) )
+            {
+                return make_status( Errc::Invalid, "Phase C eps_i not finite or above 1e-9" );
+            }
+            // The flush is validated before the backend's first write: a refusal leaves the backend untouched.
+            const Status flushed =
+                    backend_->apply_sleep_synapse_commit( shadow_.syn_active.data(), shadow_.w_late.data(), shadow_.synapse_count );
+            if ( !flushed.ok() )
+            {
+                return flushed;
+            }
+            std::array<double, kIonCount> delta_mol {};
+            backend_->run_sleep_ion_renormalize( delta_mol.data() );
             std::swap( active_, shadow_ );
+            for ( std::size_t i = 0u; i < kIonCount; ++i )
+            {
+                last_delta_mol_[i] = std::isfinite( delta_mol[i] ) ? delta_mol[i] : 0.0;
+            }
+            committed_w_hot_bytes_ = last_w_hot_bytes_;
             last_run_logged_delta_ = true;
-            clear_abort();
-            phase_.store( SleepPhase::kIdle, std::memory_order_release );
             return {};
         }
 
-        Status BioEngine::run_sleep_consolidation() noexcept
+        Status BioEngine::run_phases() noexcept
         {
-            if ( !initialized_ || backend_ == nullptr )
-            {
-                return make_status( Errc::Failed, "BioEngine::run_sleep_consolidation before init()" );
-            }
-            last_run_logged_delta_ = false;
-            last_delta_mol_.fill( 0.0 );
             const Status a = sleep_phase_a_pause();
             if ( !a.ok() )
             {
-                phase_.store( SleepPhase::kIdle, std::memory_order_release );
                 return a;
             }
             const Status p = sleep_phase_b_prune();
             if ( !p.ok() )
             {
-                phase_.store( SleepPhase::kIdle, std::memory_order_release );
                 return p;
-            }
-            const Status s = sleep_phase_b_sprout();
-            if ( !s.ok() )
-            {
-                phase_.store( SleepPhase::kIdle, std::memory_order_release );
-                return s;
             }
             const Status g = sleep_phase_b_neurogenesis();
             if ( !g.ok() )
             {
-                phase_.store( SleepPhase::kIdle, std::memory_order_release );
                 return g;
+            }
+            const Status s = sleep_phase_b_sprout();
+            if ( !s.ok() )
+            {
+                return s;
             }
             const Status r = sleep_phase_b_rebase_ions();
             if ( !r.ok() )
             {
-                phase_.store( SleepPhase::kIdle, std::memory_order_release );
                 return r;
             }
             return sleep_phase_c_commit();
         }
 
-        void bio_engine_one_flavour_per_binary() noexcept {}
+        Status BioEngine::run_sleep_consolidation() noexcept
+        {
+            SleepPhase expected = SleepPhase::kIdle;
+            if ( !phase_.compare_exchange_strong( expected, SleepPhase::kPausing,
+                                                  std::memory_order_acq_rel, std::memory_order_acquire ) )
+            {
+                return make_status( Errc::Busy, "BioEngine::run_sleep_consolidation already running" );
+            }
+            if ( !initialized_ || backend_ == nullptr )
+            {
+                phase_.store( SleepPhase::kIdle, std::memory_order_release );
+                return make_status( Errc::Failed, "BioEngine::run_sleep_consolidation before init()" );
+            }
+            {
+                const std::lock_guard<std::mutex> lk( commit_mutex_ );
+                last_run_logged_delta_ = false;
+                last_delta_mol_.fill( 0.0 );
+            }
+            const Status st = run_phases();
+            phase_.store( SleepPhase::kIdle, std::memory_order_release );
+            return st;
+        }
     }  // namespace BIOCORE_FLAVOUR_NS
+
+    // ODR marker in outer namespace so mangling is BIOCORE_FLAVOUR_NS-independent.
+    void bio_engine_one_flavour_per_binary() noexcept {}
 }  // namespace biocore

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // externals/biocore/include/biocore/da_stdp_math.hpp
 // Closed-form 3-factor DA-STDP primitives (pre-trace, post-trace, DA/eligibility). Every function here is pure
-// (no I/O, no state, no PRNG), deterministic FP64 (0 ULP A55 vs A76), and noexcept. The .cpp carries
-// #pragma STDC FP_CONTRACT OFF so the compiler cannot fold a multiply-add into an FMA; combined with
-// -ffp-contract=off at the build level it protects the per-platform 0-ULP guarantee. Simultaneous pre+post spike
-// (dt_ms == 0) is defined to return zero eligibility update: see dt_zero_policy() below.
+// (no I/O, no state, no PRNG), deterministic FP64 (0 ULP A55 vs A76), and noexcept. FP contraction (FMA fusion)
+// is disabled project-wide via -ffp-contract=off in LIGHT_AI_FP_FLAGS; no per-TU pragma required.
+// Simultaneous pre+post spike (dt_ms == 0) is defined to return zero eligibility update: see dt_zero_policy() below.
+// D1 synapses potentiate on positive DA; D2 synapses depress on positive DA (SYN_TYPE_* polarity switch in da_apply).
+// When da_stdp_gate == 0 (QuietWatch / DA_curiosity decoupled), da_apply() returns w clamped to [w_min, w_max].
 #pragma once
 
-#include <cstddef>
+#include <cstdint>
 
 #include "biocore/flavour.hpp"
 
@@ -15,17 +16,38 @@ namespace biocore
 {
     inline namespace BIOCORE_FLAVOUR_NS
     {
+        // D1: potentiation on +DA (normal LTP path). D2: depression on +DA (inverted LTD path).
+        enum class SynType : uint8_t
+        {
+            kD1 = 0,
+            kD2 = 1,
+        };
+
+        // CpuNeonFp64Backend::syn_type_ stores SynType values directly (0 = kD1 excitatory, 1 = kD2 inhibitory). Any
+        // other byte is not a valid synapse type and maps to kD1 (the backend import rejects such a byte anyway).
+        constexpr uint8_t syn_type_byte( const SynType t ) noexcept { return static_cast<uint8_t>( t ); }
+        constexpr SynType syn_type_from_byte( const uint8_t b ) noexcept
+        {
+            return ( b == syn_type_byte( SynType::kD2 ) ) ? SynType::kD2 : SynType::kD1;
+        }
+
         // Returns the pair-based eligibility update dE_ij for one pre-post spike pair separated by dt_ms (ms).
         // dt_ms > 0: pre fires before post (LTP window, exp(-dt / tau_pre)).
         // dt_ms < 0: post fires before pre (LTD window, -exp(dt / tau_post)).
         // dt_ms == 0 (bit-equal to +0.0 or -0.0): dt_zero_policy() wins; this function returns 0.0.
         // pre_trace and post_trace are the running exponentially-decayed spike traces at the spike boundary (both in
         // [0, 1]); dt_ms is already analytically decayed by the caller.
-        double stdp_eligibility_update( double pre_trace, double post_trace, double dt_ms, double tau_pre_ms, double tau_post_ms ) noexcept;
+        double stdp_eligibility_update( double pre_trace, double post_trace, double dt_ms, double tau_pre_ms,
+                                        double tau_post_ms ) noexcept;
 
-        // Clamp-safe 3-factor DA application: w' = clamp( w + lr * da_delta * e_ij, w_min, w_max ).
-        // Returns the new weight. Does not update e_ij itself (that is a separate decay step).
-        double da_apply( double w, double e_ij, double da_delta, double lr, double w_min, double w_max ) noexcept;
+        // Clamp-safe 3-factor DA application: w' = clamp(w + lr * da_delta * e_ij, w_min, w_max).
+        // gate == 0: returns w clamped to [w_min, w_max] (QuietWatch / DA_curiosity decoupled from STDP).
+        // syn_type == kD2: flips the sign of da_delta before applying (D2 depression on +DA).
+        // Validates first: w_min and w_max finite and w_min <= w_max (else w is returned unchanged, never clamped
+        // against invalid bounds); then lr >= 0 and all other inputs finite (else w clamped to [w_min, w_max], or
+        // w_min for a non-finite w).
+        double da_apply( double w, double e_ij, double da_delta, double lr, double w_min, double w_max,
+                         uint8_t da_stdp_gate, SynType syn_type ) noexcept;
 
         // Analytic eligibility decay over dt_ms: e' = e * exp(-dt_ms / tau_e_ms). dt_ms < 0 is treated as 0 (no
         // backwards decay). tau_e_ms <= 0 returns 0.0 (fully-decayed by policy). FP64, no FMA, no errno.
@@ -36,10 +58,9 @@ namespace biocore
         // simultaneity, which is the easiest invariant to unit-test and the one the orchestrator relies on when it
         // merges the Phase C delta log.
         double dt_zero_policy( double pre_trace, double post_trace, double tau_pre_ms, double tau_post_ms ) noexcept;
-
-        // ODR marker: every TU that defines something in BIOCORE_FLAVOUR_NS emits exactly one such symbol with a
-        // name that is the same across flavours, so a double-link of biocore + biocore_cpu fails with "multiple
-        // definition of ...one_flavour_per_binary" (externals/biocore/include/biocore/flavour.hpp).
-        void da_stdp_math_one_flavour_per_binary() noexcept;
     }  // namespace BIOCORE_FLAVOUR_NS
+
+    // ODR marker: placed in the outer namespace so mangling is BIOCORE_FLAVOUR_NS-independent. A double-link of
+    // biocore + biocore_cpu fails with "multiple definition" rather than silently ignoring the duplicate.
+    void da_stdp_math_one_flavour_per_binary() noexcept;
 }  // namespace biocore

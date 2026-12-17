@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "biocore/hines_cn_sg.hpp"
 
@@ -210,9 +211,9 @@ namespace biocore
                                   const size_t comp_count,
                                   const double m_total_ref[kIonCount] ) noexcept
     {
-        if ( pools == nullptr || comp_count == 0u )
+        if ( pools == nullptr || comp_count == 0u || m_total_ref == nullptr )
         {
-            return 0.0;
+            return std::numeric_limits<double>::infinity();
         }
 
         double max_rel_err = 0.0;
@@ -224,9 +225,10 @@ namespace biocore
                 total_mol += pools[c].intra_mol[ion] + pools[c].extra_mol[ion];
             }
             const double ref = m_total_ref[ion];
-            if ( ref <= 0.0 || !std::isfinite( total_mol ) )
+            // Fail closed: a non-finite or non-positive reference / total is +Inf drift, never 0 (NaN compares false).
+            if ( !std::isfinite( ref ) || !( ref > 0.0 ) || !std::isfinite( total_mol ) )
             {
-                return 1.0;
+                return std::numeric_limits<double>::infinity();
             }
             const double rel_err = std::fabs( total_mol - ref ) / ref;
             max_rel_err = std::max( max_rel_err, rel_err );

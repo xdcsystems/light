@@ -1,17 +1,36 @@
 // SPDX-License-Identifier: MIT
 // externals/biocore/include/biocore/bio_engine.hpp
-// Sleep-consolidation orchestrator wrapping CpuNeonFp64Backend. Allocates its two 384N/1920C/16384S arenas
-// (active_, shadow_) ONCE in init() -- zero new/delete/unique_ptr on the hot path. Phase B mutations happen
-// strictly on shadow_; Phase C performs an O(1) swap. Abort is polled every <= 64 elements in Phase B loops via
-// a zero-allocation function-pointer PhaseHook (no std::function, no allocation anywhere).
+// Sleep-consolidation orchestrator wrapping CpuNeonFp64Backend (PR-2B). Allocates its two worst-case
+// 384N / 1920C / 16384S arenas (active_, shadow_) ONCE in init() -- zero new/delete/unique_ptr on the hot path.
+//
+// Phase A: under commit_mutex_, fail closed unless live ion drift is finite and <= 1e-9, then snapshot the live
+//          backend (ion references, weights, prune streaks, syn_active, structural locks) directly into shadow_
+//          without mutating active_ until Phase C commits.
+// Phase B: all mutations (prune / sprout / neurogenesis / ion-reference rebase) run exclusively on shadow_; never
+//          touches the live backend. abort_flag_ polled every <= 64 iterations; no mutex held.
+// Phase C: lock commit_mutex_ FIRST, re-check abort_flag_ (abort -> Errc::Timeout, backend untouched) and live
+//          eps_i <= 1e-9, flush the shadow_ synapse structure (pruned and sprouted synapses) into the backend,
+//          then run_sleep_ion_renormalize(), swap active_ <-> shadow_ and record ion deltas, all under the lock.
+//          The abort flag is never cleared by the engine: the caller clears it (clear_abort()) after a wake.
+//          Neurogenesis growth (neuron / comp counts, rebased m_total_ref) is committed to active_ only: the backend
+//          arenas are fixed by its init(), so its own dimensions and ion reference stay put, and every Phase A
+//          re-snapshots dimensions and references from the backend. Growing the backend is a later stage.
+//
+// Thread model: the simulation loop steps the backend ONLY through BioEngine::step_fused(), which takes
+// commit_mutex_, so Phase A and Phase C are serialized with every live step. The metric accessors also lock it.
+//
+// Backend selection: PR-2B ships only the CPU backend (backend_ is a CpuNeonFp64Backend*); a GPU backend under
+// BIOCORE_ENABLE_OPENCL is a later stage and will add its own init() overload.
 #pragma once
 
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
+#include "biocore/aosoa16_layout.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/flavour.hpp"
 #include "biocore/grn68.hpp"
@@ -39,40 +58,63 @@ namespace biocore
             std::vector<double> m_total_ref;
             std::vector<uint8_t> prune_streak;
             std::vector<double> w_late;
+            std::vector<double> w_init;  // snapshot from backend at init/Phase A; used by Phase B pruning
+            std::vector<uint64_t> syn_active;
             std::vector<uint64_t> syn_structural_lock;
             uint16_t neuron_count { 0u };
             uint16_t comp_count { 0u };
             uint16_t synapse_count { 0u };
         };
 
+        // Copy of the committed (active_) dimensions, read under commit_mutex_.
+        struct BioEngineCounts
+        {
+            uint16_t neurons { 0u };
+            uint16_t comps { 0u };
+            uint16_t synapses { 0u };
+            uint32_t active_synapses { 0u };
+        };
+
         inline constexpr uint16_t kBioEngineWorstNeurons = 384u;
         inline constexpr uint16_t kBioEngineWorstComps = 1920u;
         inline constexpr uint16_t kBioEngineWorstSynapses = 16384u;
-        // >=1 structural-lock word per synapse-block of 64; worst case 16384 / 64 = 256 words. Rounded up to the
-        // same 256 words the backend itself holds (cpu_neon_fp64_backend.hpp: syn_structural_lock_[256]).
+        // 16384 / 64 = 256 lock words (matches cpu_neon_fp64_backend's syn_structural_lock_[256]).
         inline constexpr std::size_t kBioEngineLockWordCount = 256u;
 
         // Pruning policy: a synapse is pruned when w_late < kPruneFracOfInit * w_init AND prune_streak >=
         // kPruneStreakThreshold AND its structural-lock bit is 0.
         inline constexpr double kPruneFracOfInit = 0.05;
         inline constexpr uint8_t kPruneStreakThreshold = 3u;
+        // Sprouting: at most kSproutBudgetPerCycle slots that were already inactive before the cycle (never the ones
+        // pruned in the same cycle) are re-activated per cycle, lowest index first, at kSproutWeightFrac * w_init.
+        inline constexpr uint32_t kSproutBudgetPerCycle = 64u;
+        inline constexpr double kSproutWeightFrac = 0.25;
+        // Maximum live relative ion drift accepted by Phase A.
+        inline constexpr double kEpsIonMaxAbs = 1.0e-9;
 
         class BioEngine
         {
         public:
             BioEngine() noexcept = default;
 
-            // Reserves active_ and shadow_ to the engine-wide worst case (384N / 1920C / 16384S). After this call
-            // the hot path never (re)allocates. Returns Errc::Invalid on a bad backend reference or size above
-            // worst case; Errc::Busy if init() has already succeeded.
-            Status init( CpuNeonFp64Backend& backend, uint16_t max_neurons, uint16_t max_comps, uint16_t max_syn ) noexcept;
+            // Reserves active_ and shadow_ to the engine-wide worst case (384N / 1920C / 16384S) and syncs the
+            // initial state from backend. max_* are the growth capacity. Validates: backend.initialized(),
+            // max_comps > 0, max_neurons in [backend.active_neurons(), 384], max_comps == max_neurons *
+            // backend.comps_per_neuron() (comp_count stays an exact multiple of neuron_count), max_syn in
+            // [backend.active_synapses(), 16384]. Returns Errc::Busy if init() already succeeded; Errc::NoMemory
+            // on allocation failure; Errc::Invalid on constraint violations.
+            Status init( CpuNeonFp64Backend& backend, uint16_t max_neurons, uint16_t max_comps, uint16_t max_syn );
 
             void set_phase_hook( PhaseHook h, void* ctx ) noexcept;
 
+            // Live step of the wrapped backend under commit_mutex_ (the only step path while the engine is used).
+            Status step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept;
+
             // Orchestrates the full SLEEP_CONSOLIDATION: pause -> rebuild on shadow_ -> commit. Returns Errc::Ok
-            // on normal completion, Errc::Timeout on an abort, Errc::Invalid on a precondition failure (Phase A
-            // ion-drift sanity, L2 budget breach), and leaves active_ intact on anything but Errc::Ok. On an
-            // abort between Phase A and Phase C the shadow arena is simply discarded (no partial mutation lands).
+            // on normal completion, Errc::Timeout on an abort (the backend is left unmodified: Phase A/B never write
+            // it, Phase C re-checks the abort under commit_mutex_ before its first write), Errc::Invalid on a
+            // precondition failure (including a non-finite or > 1e-9 live ion drift), Errc::NoMemory on L2 budget
+            // breach, Errc::Failed before init().
             Status run_sleep_consolidation() noexcept;
 
             void request_abort() noexcept { abort_flag_.store( true, std::memory_order_release ); }
@@ -81,10 +123,12 @@ namespace biocore
             SleepPhase phase() const noexcept { return phase_.load( std::memory_order_acquire ); }
             bool abort_requested() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
             double last_m_delta( std::size_t ion_idx ) const noexcept;
-            bool last_run_logged_delta() const noexcept { return last_run_logged_delta_; }
+            bool last_run_logged_delta() const noexcept;
+            BioEngineCounts active_counts() const noexcept;
+            double active_m_total_ref( std::size_t ion_idx ) const noexcept;
+            uint64_t last_w_hot_bytes() const noexcept;
             Grn68ColdState& grn_cold() noexcept { return grn_cold_; }
             const Grn68ColdState& grn_cold() const noexcept { return grn_cold_; }
-            const BioEngineShadow& active_shadow() const noexcept { return active_; }
 
         private:
             Status sleep_phase_a_pause() noexcept;
@@ -93,27 +137,38 @@ namespace biocore
             Status sleep_phase_b_neurogenesis() noexcept;
             Status sleep_phase_b_rebase_ions() noexcept;
             Status sleep_phase_c_commit() noexcept;
+            Status run_phases() noexcept;
 
             void fire_hook( SleepPhase ph ) noexcept;
             bool check_abort() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
+            void sync_arena_from_backend( BioEngineShadow& dst ) const noexcept;
             void reset_shadow_from_active() noexcept;
-            double compute_eps_i( std::size_t ion_idx ) const noexcept;
-            bool l2_budget_ok_for( uint16_t neurons, uint16_t comps, uint16_t synapses ) const noexcept;
+            double compute_eps_i() const noexcept;
+            bool l2_budget_ok_for( uint16_t neurons, uint16_t comps, uint32_t synapses ) noexcept;
 
         private:
             std::atomic<SleepPhase> phase_ { SleepPhase::kIdle };
             std::atomic<bool> abort_flag_ { false };
+            mutable std::mutex commit_mutex_;  // backend steps, Phase A snapshot, Phase C commit, metrics
+            mutable std::mutex hook_mutex_;    // set_phase_hook / fire_hook synchronization
             BioEngineShadow active_ {};
             BioEngineShadow shadow_ {};
             Grn68ColdState grn_cold_ {};
             PhaseHook phase_hook_ { nullptr };
             void* phase_hook_ctx_ { nullptr };
             CpuNeonFp64Backend* backend_ { nullptr };
+            uint16_t max_neurons_ { 0u };
+            uint16_t cpn_ { 0u };
+            uint32_t ring_depth_ { 0u };
+            uint16_t new_comps_ { 0u };  // compartments added by this cycle's neurogenesis (Phase B rebase input)
             bool initialized_ { false };
-            bool last_run_logged_delta_ { false };
-            std::array<double, kIonCount> last_delta_mol_ {};
+            bool last_run_logged_delta_ { false };   // guarded by commit_mutex_
+            uint64_t last_w_hot_bytes_ { 0uLL };     // guarded by commit_mutex_ once committed (Phase B scratch)
+            uint64_t committed_w_hot_bytes_ { 0uLL };  // guarded by commit_mutex_
+            std::array<double, kIonCount> last_delta_mol_ {};  // guarded by commit_mutex_
         };
-
-        void bio_engine_one_flavour_per_binary() noexcept;
     }  // namespace BIOCORE_FLAVOUR_NS
+
+    // ODR marker in outer namespace so mangling is BIOCORE_FLAVOUR_NS-independent.
+    void bio_engine_one_flavour_per_binary() noexcept;
 }  // namespace biocore

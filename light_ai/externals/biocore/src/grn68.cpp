@@ -2,65 +2,81 @@
 // externals/biocore/src/grn68.cpp
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "biocore/grn68.hpp"
 
 namespace
 {
-    // Section 4 wire layout (see grn68.hpp block comment): header + 2*68 float32.
-    constexpr std::size_t kSection4HeaderBytes = 32u;
-    constexpr std::size_t kSection4PayloadBytes = 2u * biocore::kGrnGeneCount * sizeof( float );
-    constexpr std::size_t kSection4TotalBytes = kSection4HeaderBytes + kSection4PayloadBytes;
+    // Split point for the two buses: genes [0, kGrnHomeoSplit) drive homeo_scale_bus;
+    // genes [kGrnHomeoSplit, kGrnGeneCount) drive plasticity_mult_bus.
+    constexpr std::size_t kGrnHomeoSplit = biocore::kGrnGeneCount / 2u;  // 34
+    constexpr double kGrnNeutral = 0.5;
 
-    // The "slow" time constant driving gene expression toward its target: tau_s_from_mods() maps DA / adenosine /
-    // melatonin to a positive FP64 tau in seconds. Monotone, deterministic, noexcept. Baseline ~ 60 s; higher DA
-    // shortens tau (faster relaxation), higher adenosine / melatonin lengthens it (more inertia).
+    double finite_or( const double v, const double fallback ) noexcept { return std::isfinite( v ) ? v : fallback; }
+
+    double unit_or( const double v, const double fallback ) noexcept
+    {
+        return std::isfinite( v ) ? std::clamp( v, 0.0, 1.0 ) : fallback;
+    }
+
+    // Slow time constant (seconds) derived from neuromodulator state.
+    // Baseline 60 s; +DA shortens tau (faster adaptation); +adenosine/+melatonin lengthens it.
     double tau_s_from_mods( const biocore::NeuromodulatorState& mods ) noexcept
     {
         constexpr double k_tau_base_s = 60.0;
         constexpr double k_tau_min_s = 5.0;
         constexpr double k_tau_max_s = 1800.0;
-        const double da = std::isfinite( mods.da ) ? std::clamp( mods.da, 0.0, 1.0 ) : 0.5;
-        const double ade = std::isfinite( mods.adenosine ) ? std::clamp( mods.adenosine, 0.0, 1.0 ) : 0.0;
-        const double mel = std::isfinite( mods.melatonin ) ? std::clamp( mods.melatonin, 0.0, 1.0 ) : 0.0;
+        const double da = unit_or( mods.da, 0.5 );
+        const double ade = unit_or( mods.adenosine, 0.0 );
+        const double mel = unit_or( mods.melatonin, 0.0 );
         const double scale = 1.0 - ( 0.5 * da ) + ade + mel;
         const double raw = k_tau_base_s * std::max( 0.1, scale );
         return std::clamp( raw, k_tau_min_s, k_tau_max_s );
     }
 
-    // Writes a double into the little-endian wire buffer. The host build is little-endian AArch64; a non-LE host is
-    // out of scope (the project is RK3588-only).
-    void put_f64_le( uint8_t* const dst, const double v ) noexcept { std::memcpy( dst, &v, sizeof( double ) ); }
-
-    double get_f64_le( const uint8_t* const src ) noexcept
+    // Neuromodulatory drive of gene g relative to the NeuromodulatorState defaults (0 in the neutral state).
+    double mod_drive( const std::size_t g, const biocore::NeuromodulatorState& mods ) noexcept
     {
-        double v = 0.0;
-        std::memcpy( &v, src, sizeof( double ) );
-        return v;
+        const biocore::NeuromodulatorState ref {};
+        if ( g < kGrnHomeoSplit )
+        {
+            return ( unit_or( mods.da, ref.da ) - ref.da ) - ( unit_or( mods.adenosine, ref.adenosine ) - ref.adenosine );
+        }
+        return ( unit_or( mods.ne, ref.ne ) - ref.ne ) + ( unit_or( mods.ach, ref.ach ) - ref.ach ) -
+               ( unit_or( mods.melatonin, ref.melatonin ) - ref.melatonin );
     }
 
-    void put_f32_le( uint8_t* const dst, const float v ) noexcept { std::memcpy( dst, &v, sizeof( float ) ); }
-
-    float get_f32_le( const uint8_t* const src ) noexcept
+    // One exact-exponential regulated step over a row of kGrnGeneCount genes. The regulated targets are computed from
+    // the pre-step row (prev) so the update order of the genes does not matter.
+    void regulate_row( double* const row, const double* const basal, const double decay,
+                       const biocore::NeuromodulatorState& mods ) noexcept
     {
-        float v = 0.0f;
-        std::memcpy( &v, src, sizeof( float ) );
-        return v;
+        constexpr std::size_t n = biocore::kGrnGeneCount;
+        std::array<double, biocore::kGrnGeneCount> prev {};
+        for ( std::size_t g = 0u; g < n; ++g )
+        {
+            prev[g] = unit_or( row[g], kGrnNeutral );
+        }
+        for ( std::size_t g = 0u; g < n; ++g )
+        {
+            const double up = prev[( g + n - 1u ) % n];
+            const double down = prev[( g + 1u ) % n];
+            const double base = ( basal != nullptr ) ? unit_or( basal[g], kGrnNeutral ) : kGrnNeutral;
+            const double x_inf =
+                    std::clamp( base + ( biocore::kGrnModGain * mod_drive( g, mods ) ) + ( biocore::kGrnCoupling * ( up - down ) ),
+                                0.0, 1.0 );
+            row[g] = std::clamp( ( prev[g] * decay ) + ( x_inf * ( 1.0 - decay ) ), 0.0, 1.0 );
+        }
     }
 
-    void put_u32_le( uint8_t* const dst, const uint32_t v ) noexcept { std::memcpy( dst, &v, sizeof( uint32_t ) ); }
-
-    uint32_t get_u32_le( const uint8_t* const src ) noexcept
-    {
-        uint32_t v = 0u;
-        std::memcpy( &v, src, sizeof( uint32_t ) );
-        return v;
-    }
+    bool valid_tick( const double dt_s ) noexcept { return std::isfinite( dt_s ) && dt_s > 0.0; }
 }  // namespace
 
 namespace biocore
@@ -69,15 +85,12 @@ namespace biocore
     {
         void grn68_init( Grn68ColdState& s ) noexcept
         {
-            for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
-            {
-                s.gene_expression[i] = 0.5f;
-                s.gene_target[i] = 0.5f;
-            }
+            s.gene_expression.fill( kGrnNeutral );
+            s.gene_target.fill( kGrnNeutral );
             s.slow_tick_s = 0.0;
             s.homeo_scale_bus = 1.0;
             s.plasticity_mult_bus = 1.0;
-            for ( unsigned char& byte : s.pad )
+            for ( uint8_t& byte : s.pad )
             {
                 byte = 0u;
             }
@@ -85,120 +98,93 @@ namespace biocore
 
         void grn68_slow_tick( Grn68ColdState& s, const double dt_s, const NeuromodulatorState& mods ) noexcept
         {
-            if ( !std::isfinite( dt_s ) || dt_s <= 0.0 )
+            if ( !valid_tick( dt_s ) )
             {
                 return;
             }
-            const double tau_s = tau_s_from_mods( mods );
-            const double alpha = std::clamp( dt_s / tau_s, 0.0, 1.0 );
-            double mean_exp = 0.0;
+            const double decay = std::exp( -dt_s / tau_s_from_mods( mods ) );
+            regulate_row( s.gene_expression.data(), s.gene_target.data(), decay, mods );
+            double mean_homeo = 0.0;
+            double mean_plast = 0.0;
             for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
             {
-                const double cur = static_cast<double>( s.gene_expression[i] );
-                const double tgt = static_cast<double>( s.gene_target[i] );
-                const double next = std::clamp( cur + ( alpha * ( tgt - cur ) ), 0.0, 1.0 );
-                s.gene_expression[i] = static_cast<float>( next );
-                mean_exp += next;
+                const bool homeo = i < kGrnHomeoSplit;
+                mean_homeo += homeo ? s.gene_expression[i] : 0.0;
+                mean_plast += homeo ? 0.0 : s.gene_expression[i];
             }
-            mean_exp /= static_cast<double>( kGrnGeneCount );
+            mean_homeo /= static_cast<double>( kGrnHomeoSplit );
+            mean_plast /= static_cast<double>( kGrnGeneCount - kGrnHomeoSplit );
             s.slow_tick_s += dt_s;
-            // Slow outputs track mean gene expression around the neutral baseline 0.5. Both buses are clamped to
-            // the safe band [0.5, 1.5]: the hot loop can rely on them without re-sanitizing.
-            const double drive = std::clamp( 1.0 + ( mean_exp - 0.5 ), 0.5, 1.5 );
-            s.homeo_scale_bus = drive;
-            s.plasticity_mult_bus = drive;
+            // Map mean expression [0,1] to bus scale [0.5, 1.5]: 1.0 at neutral (mean = 0.5).
+            s.homeo_scale_bus = std::clamp( 1.0 + ( mean_homeo - 0.5 ), 0.5, 1.5 );
+            s.plasticity_mult_bus = std::clamp( 1.0 + ( mean_plast - 0.5 ), 0.5, 1.5 );
         }
 
-        void grn68_publish_to_hot(
-                const Grn68ColdState& s, std::vector<double>& homeo_scale_hot, std::vector<double>& plasticity_mult_hot ) noexcept
+        void grn68_slow_tick_matrix( double* const grn_matrix, const std::size_t n_active, const double dt_s,
+                                     const NeuromodulatorState& mods ) noexcept
         {
-            for ( double& v : homeo_scale_hot )
+            if ( grn_matrix == nullptr || !valid_tick( dt_s ) )
             {
-                v = s.homeo_scale_bus;
+                return;
             }
-            for ( double& v : plasticity_mult_hot )
+            const double decay = std::exp( -dt_s / tau_s_from_mods( mods ) );
+            for ( std::size_t n = 0u; n < n_active; ++n )
             {
-                v = s.plasticity_mult_bus;
+                regulate_row( grn_matrix + ( n * kGrnGeneCount ), nullptr, decay, mods );
             }
         }
 
-        std::size_t grn68_serialize_section4( const Grn68ColdState& s, uint8_t* const out, const std::size_t out_cap ) noexcept
+        void grn68_publish_to_hot( const Grn68ColdState& s, std::vector<double>& homeo_scale_hot,
+                                   std::vector<double>& plasticity_mult_hot ) noexcept
         {
-            if ( out == nullptr || out_cap < kSection4TotalBytes )
+            const double homeo = finite_or( s.homeo_scale_bus, 1.0 );
+            const double plast = finite_or( s.plasticity_mult_bus, 1.0 );
+            std::fill( homeo_scale_hot.begin(), homeo_scale_hot.end(), homeo );
+            std::fill( plasticity_mult_hot.begin(), plasticity_mult_hot.end(), plast );
+        }
+
+        std::size_t grn68_serialize_section4( const double* const grn_matrix, const std::size_t n_active,
+                                              uint8_t* const out, const std::size_t out_cap ) noexcept
+        {
+            constexpr std::size_t k_row_bytes = static_cast<std::size_t>( kGrnGeneCount ) * sizeof( double );
+            if ( grn_matrix == nullptr || out == nullptr || n_active == 0u ||
+                 n_active > ( std::numeric_limits<std::size_t>::max() / k_row_bytes ) )
             {
                 return 0u;
             }
-            put_u32_le( out + 0u, static_cast<uint32_t>( kGrnGeneCount ) );
-            put_u32_le( out + 4u, 0u );
-            put_f64_le( out + 8u, s.slow_tick_s );
-            put_f64_le( out + 16u, s.homeo_scale_bus );
-            put_f64_le( out + 24u, s.plasticity_mult_bus );
-            uint8_t* cursor = out + kSection4HeaderBytes;
-            for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
+            const std::size_t bytes = grn68_section4_bytes( n_active );
+            if ( out_cap < bytes )
             {
-                put_f32_le( cursor, s.gene_expression[i] );
-                cursor += sizeof( float );
+                return 0u;
             }
-            for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
-            {
-                put_f32_le( cursor, s.gene_target[i] );
-                cursor += sizeof( float );
-            }
-            return kSection4TotalBytes;
+            std::memcpy( out, grn_matrix, bytes );
+            return bytes;
         }
 
-        bool grn68_deserialize_section4( Grn68ColdState& s, const uint8_t* const bytes, const std::size_t len ) noexcept
+        bool grn68_deserialize_section4( double* const grn_matrix, const std::size_t n_active, const uint8_t* const bytes,
+                                         const std::size_t len ) noexcept
         {
-            if ( bytes == nullptr || len < kSection4TotalBytes )
+            constexpr std::size_t k_row_bytes = static_cast<std::size_t>( kGrnGeneCount ) * sizeof( double );
+            if ( grn_matrix == nullptr || bytes == nullptr || n_active == 0u ||
+                 n_active > ( std::numeric_limits<std::size_t>::max() / k_row_bytes ) ||
+                 len != grn68_section4_bytes( n_active ) )
             {
                 return false;
             }
-            const uint32_t count = get_u32_le( bytes + 0u );
-            if ( count != kGrnGeneCount )
+            const std::size_t count = static_cast<std::size_t>( kGrnGeneCount ) * n_active;
+            for ( std::size_t i = 0u; i < count; ++i )
             {
-                return false;
-            }
-            const double slow_tick_s = get_f64_le( bytes + 8u );
-            const double homeo = get_f64_le( bytes + 16u );
-            const double plast = get_f64_le( bytes + 24u );
-            if ( !std::isfinite( slow_tick_s ) || slow_tick_s < 0.0 )
-            {
-                return false;
-            }
-            if ( !std::isfinite( homeo ) || !std::isfinite( plast ) )
-            {
-                return false;
-            }
-            Grn68ColdState staged {};
-            grn68_init( staged );
-            staged.slow_tick_s = slow_tick_s;
-            staged.homeo_scale_bus = std::clamp( homeo, 0.5, 1.5 );
-            staged.plasticity_mult_bus = std::clamp( plast, 0.5, 1.5 );
-            const uint8_t* cursor = bytes + kSection4HeaderBytes;
-            for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
-            {
-                const float v = get_f32_le( cursor );
-                if ( !std::isfinite( v ) )
+                double v = 0.0;
+                std::memcpy( &v, bytes + ( i * sizeof( double ) ), sizeof( double ) );
+                if ( !std::isfinite( v ) || v < 0.0 || v > 1.0 )
                 {
                     return false;
                 }
-                staged.gene_expression[i] = std::clamp( v, 0.0f, 1.0f );
-                cursor += sizeof( float );
             }
-            for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
-            {
-                const float v = get_f32_le( cursor );
-                if ( !std::isfinite( v ) )
-                {
-                    return false;
-                }
-                staged.gene_target[i] = std::clamp( v, 0.0f, 1.0f );
-                cursor += sizeof( float );
-            }
-            s = staged;
+            std::memcpy( grn_matrix, bytes, len );
             return true;
         }
-
-        void grn68_one_flavour_per_binary() noexcept {}
     }  // namespace BIOCORE_FLAVOUR_NS
+
+    void grn68_one_flavour_per_binary() noexcept {}
 }  // namespace biocore
