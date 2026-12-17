@@ -73,6 +73,18 @@ check_binary() {
 AUDITED_BINS=0
 if [ -x "$BUILD_DIR/light_ai" ]; then check_binary "$BUILD_DIR/light_ai" 0; AUDITED_BINS=$((AUDITED_BINS + 1)); fi
 if [ -x "$BUILD_DIR/light-ai-core" ]; then check_binary "$BUILD_DIR/light-ai-core" 1; AUDITED_BINS=$((AUDITED_BINS + 1)); fi
+for tool in bion_inspect ocl_precompile rga2_smoke; do
+    if [ -x "$BUILD_DIR/$tool" ]; then
+        check_binary "$BUILD_DIR/$tool" 1
+    elif [ "$AUDITED_BINS" -gt 0 ] && [ -f "$PROJ_ROOT/tools/$tool.cpp" ]; then
+        fail "missing Stage 1 tool binary: $BUILD_DIR/$tool"
+    fi
+done
+if [ -x "$BUILD_DIR/bion_inspect" ]; then
+    if ldd "$BUILD_DIR/bion_inspect" 2>/dev/null | grep -Eq 'OpenCL|librga|rockchip_mpp|rknnrt|biocore'; then
+        fail "bion_inspect must stay strictly core/ only (forbidden accelerator/biocore link)"
+    fi
+fi
 if [ "$AUDITED_BINS" -eq 0 ]; then
     fail "no production binary found in $BUILD_DIR (expected light_ai or light-ai-core)"
 fi
@@ -102,7 +114,7 @@ ip_allow_paths = {
     "tests/test_curiosity.cpp",
     "config/systemd/light-ai-curiosity.service.example",
 }
-strict_prefixes = ("src/", "include/", "modules/", "externals/biocore/", "scripts/", "config/", "kernels/", "CMakeLists.txt", "tests/CMakeLists.txt")
+strict_prefixes = ("src/", "include/", "modules/", "externals/biocore/", "scripts/", "config/", "kernels/", "tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "CMakeLists.txt", "tests/CMakeLists.txt")
 hits = []
 for fb in files:
     if not fb:

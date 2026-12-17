@@ -244,6 +244,13 @@ for sub in ("externals/biocore/include", "externals/biocore/src"):
                 files += 1
                 check_file(rel_dir + "/" + name, os.path.join(dirpath, name))
 
+# Stage 1+ Bio-AI tools/*.cpp (keep legacy tools/person_jitter.cpp exempt)
+for rel in ("tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp"):
+    full = os.path.join(root, rel)
+    if os.path.isfile(full):
+        files += 1
+        check_file(rel, full)
+
 # CMakeLists.txt evolution-leak check
 for dirpath, dirs, names in os.walk(root):
     rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")

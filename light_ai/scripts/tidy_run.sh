@@ -65,6 +65,7 @@ for arg in ${TIDY_FILES:-}; do
     src/*.cpp) ;;
     tests/*/*) f="" ;;
     tests/*.cpp) ;;
+    tools/*.cpp) ;;
     *) f="" ;;
   esac
   if [ -z "$f" ] || [ ! -f "$f" ]; then
@@ -322,7 +323,7 @@ if [ -n "$SEL" ]; then
   # shellcheck disable=SC2086  # SEL: paths without blanks
   TUS=$(printf '%s\n' $SEL | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
 else
-  TUS=$( { find src -name '*.cpp'; find tests -maxdepth 1 -name '*.cpp'; [ -d externals/biocore/src ] && find externals/biocore/src -name '*.cpp'; for m in telemetry curiosity seed_evolve; do [ -d "modules/$m" ] && find "modules/$m" -name '*.cpp'; done; } | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
+  TUS=$( { find src -name '*.cpp'; find tests -maxdepth 1 -name '*.cpp'; [ -d externals/biocore/src ] && find externals/biocore/src -name '*.cpp'; for t in tools/bion_inspect.cpp tools/ocl_precompile.cpp tools/rga2_smoke.cpp; do [ -f "$t" ] && echo "$t"; done; for m in telemetry curiosity seed_evolve; do [ -d "modules/$m" ] && find "modules/$m" -name '*.cpp'; done; } | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
   if ! echo "$TUS" | grep -q '^src/' || ! echo "$TUS" | grep -q '^tests/'; then
     echo "tidy: FAIL -- no TU found under src/ or tests/"
     exit 1

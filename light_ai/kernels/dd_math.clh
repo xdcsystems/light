@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+// kernels/dd_math.clh -- double-double (float2 hi+lo) math and canary kernel for Mali-G610 (OpenCL 3.0).
+#pragma OPENCL FP_CONTRACT OFF
+
+typedef struct { float hi; float lo; } dd_t;
+
+static inline dd_t two_sum(float a, float b) {
+    float s = a + b;
+    float bb = s - a;
+    return (dd_t){ s, (a - (s - bb)) + (b - bb) };
+}
+
+static inline dd_t quick_two_sum(float a, float b) {
+    float s = a + b;
+    return (dd_t){ s, b - (s - a) };
+}
+
+static inline dd_t two_prod(float a, float b) {
+    float p = a * b;
+    return (dd_t){ p, fma(a, b, -p) };
+}
+
+static inline dd_t dd_add(dd_t a, dd_t b) {
+    dd_t s = two_sum(a.hi, b.hi);
+    dd_t t = two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = quick_two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return quick_two_sum(s.hi, s.lo);
+}
+
+static inline dd_t dd_sub(dd_t a, dd_t b) {
+    dd_t s = two_sum(a.hi, -b.hi);
+    dd_t t = two_sum(a.lo, -b.lo);
+    s.lo += t.hi;
+    s = quick_two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return quick_two_sum(s.hi, s.lo);
+}
+
+static inline dd_t dd_mul_f(dd_t a, float b) {
+    dd_t p = two_prod(a.hi, b);
+    p.lo += a.lo * b;
+    return quick_two_sum(p.hi, p.lo);
+}
+
+static inline dd_t dd_mul(dd_t a, dd_t b) {
+    dd_t p = two_prod(a.hi, b.hi);
+    p.lo += fma(a.hi, b.lo, a.lo * b.hi);
+    return quick_two_sum(p.hi, p.lo);
+}
+
+static inline dd_t dd_div(dd_t a, dd_t b) {
+    float q1 = a.hi / b.hi;
+    dd_t  r1 = dd_sub(a, dd_mul_f(b, q1));
+    float q2 = r1.hi / b.hi;
+    dd_t  r2 = dd_sub(r1, dd_mul_f(b, q2));
+    float q3 = r2.hi / b.hi;
+    dd_t  s1 = two_sum(q1, q2);
+    return two_sum(s1.hi, s1.lo + q3);
+}
+
+static inline float bernoulli_f32(float x) {
+    const int use_poly = (fabs(x) < 1.0e-2f);
+    const int is_large = (x > 88.0f);
+    const int is_neg   = (x < -18.0f);
+    const float x_safe = select(x, 1.0f, use_poly | is_large | is_neg);
+    const float x2     = x * x;
+    const float poly   = fma(x2, fma(x2, -1.0f / 720.0f, 1.0f / 12.0f), fma(-0.5f, x, 1.0f));
+    float res = select(x_safe / expm1(x_safe), poly, use_poly);
+    res       = select(res, 0.0f, is_large);
+    return select(res, -x, is_neg);
+}
+
+static inline dd_t bernoulli_dd(dd_t x) {
+    const int use_poly = (fabs(x.hi) < 1.0e-2f);
+    const int is_large = (x.hi > 88.0f);
+    const int is_neg   = (x.hi < -36.0f);
+    const int masked   = use_poly | is_large | is_neg;
+
+    const dd_t x2   = dd_mul(x, x);
+    const dd_t c4   = (dd_t){ -0x1.6c16c2p-10f,  0x1.27d27ep-35f };
+    const dd_t c2   = (dd_t){  0x1.555556p-4f,  -0x1.555556p-29f };
+    const dd_t poly = dd_add(dd_sub((dd_t){ 1.0f, 0.0f }, dd_mul_f(x, 0.5f)),
+                             dd_mul(x2, dd_add(c2, dd_mul(x2, c4))));
+
+    const dd_t x_safe = (dd_t){ select(x.hi, 1.0f, masked), select(x.lo, 0.0f, masked) };
+    const int  k      = (int)rint(x_safe.hi * 0x1.715476p+0f);
+    const dd_t ln2    = (dd_t){ 0x1.62e430p-1f, -0x1.05c610p-29f };
+    const dd_t r      = dd_sub(x_safe, dd_mul_f(ln2, (float)k));
+    dd_t term = r;
+    dd_t sum  = r;
+    term = dd_mul_f(dd_mul(term, r), 0.5f);
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.555556p-2f, -0x1.555556p-27f });
+    sum  = dd_add(sum, term);
+    term = dd_mul_f(dd_mul(term, r), 0.25f);
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.99999ap-3f, -0x1.99999ap-29f });
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.555556p-3f, -0x1.555556p-28f });
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.24924ap-3f, -0x1.b6db6ep-28f });
+    sum  = dd_add(sum, term);
+    term = dd_mul_f(dd_mul(term, r), 0.125f);
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.c71c72p-4f, -0x1.c71c72p-31f });
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.99999ap-4f, -0x1.99999ap-30f });
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.745d18p-4f, -0x1.745d18p-29f });
+    sum  = dd_add(sum, term);
+    term = dd_mul(dd_mul(term, r), (dd_t){ 0x1.555556p-4f, -0x1.555556p-29f });
+    sum  = dd_add(sum, term);
+    const dd_t exp_r  = dd_add((dd_t){ 1.0f, 0.0f }, sum);
+    const dd_t exp_x  = (dd_t){ ldexp(exp_r.hi, k), ldexp(exp_r.lo, k) };
+    const dd_t ex     = dd_sub(exp_x, (dd_t){ 1.0f, 0.0f });
+    const dd_t main_v = dd_div(x_safe, ex);
+
+    dd_t res;
+    res.hi = select(main_v.hi, poly.hi, use_poly);
+    res.lo = select(main_v.lo, poly.lo, use_poly);
+    res.hi = select(res.hi, 0.0f, is_large);
+    res.lo = select(res.lo, 0.0f, is_large);
+    res.hi = select(res.hi, -x.hi, is_neg);
+    res.lo = select(res.lo, -x.lo, is_neg);
+    return res;
+}
+
+__kernel void biocore_dd_canary(__global const float* in, __global float* out) {
+    if (get_global_id(0) != 0) {
+        return;
+    }
+    const dd_t ts = two_sum(in[0], in[1]);
+    const dd_t tp = two_prod(in[2], in[3]);
+    out[0] = ts.hi;
+    out[1] = ts.lo;
+    out[2] = tp.hi;
+    out[3] = tp.lo;
+}
