@@ -132,6 +132,10 @@ add_executable(light_ai_tests
     test_biocore_state.cpp
     test_biocore_soak_16n.cpp
     test_biocore_ion_soak_2h.cpp
+    test_da_stdp_math.cpp
+    test_basal_ganglia.cpp
+    test_grn68.cpp
+    test_bio_engine_sleep.cpp
     test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
