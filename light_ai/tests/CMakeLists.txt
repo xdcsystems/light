@@ -132,6 +132,7 @@ add_executable(light_ai_tests
     test_biocore_state.cpp
     test_biocore_soak_16n.cpp
     test_biocore_ion_soak_2h.cpp
+    test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp
@@ -175,6 +176,10 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/platform/tcp_pull_server.cpp
     ${LIGHT_AI_ROOT}/src/platform/tcp_send.cpp
     ${LIGHT_AI_ROOT}/externals/inih/ini.c
+    ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_config.cpp
+    ${LIGHT_AI_ROOT}/modules/telemetry/shm_reader.cpp
+    ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
+    ${LIGHT_AI_ROOT}/modules/telemetry/http_server.cpp
 )
 # Same inih switch as the main target: the config-file handler relies on it.
 target_compile_definitions(light_ai_tests PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
@@ -185,6 +190,7 @@ target_include_directories(light_ai_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${LIGHT_AI_ROOT}/include
     ${LIGHT_AI_ROOT}/externals/inih
+    ${LIGHT_AI_ROOT}/modules/telemetry
 )
 
 # -O2 after the -O3 of Release (the last -O wins): the ~100 TUs of the plain test binary build faster. light_ai itself
@@ -195,7 +201,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(light_ai_tests PRIVATE light_ai::biocore_cpu Threads::Threads anl)  # anl: BufferedSocket's getaddrinfo_a
+target_link_libraries(light_ai_tests PRIVATE light_ai::biocore_cpu Threads::Threads anl rt)  # anl: BufferedSocket's getaddrinfo_a
 
 # Threaded suites under ThreadSanitizer (the SourceChannel hand-over, the
 # SourceProber thread against a detaching frame thread): a data

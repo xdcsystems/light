@@ -1,0 +1,40 @@
+[Unit]
+Description=light_ai Bio-AI Headless Telemetry HTTP/SSE (Read-Only SHM)
+After=light-ai-core.service
+Wants=light-ai-core.service
+StartLimitIntervalSec=120s
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=light-ai-telemetry
+Group=light-ai
+UMask=0077
+ExecStart=/opt/light_ai/bin/light-ai-telemetry --config /etc/light_ai/telemetry.conf
+AllowedCPUs=0-3
+MemoryMax=24M
+MemorySwapMax=0
+OOMScoreAdjust=800
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

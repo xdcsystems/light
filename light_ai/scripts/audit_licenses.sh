@@ -80,6 +80,14 @@ for tool in bion_inspect ocl_precompile rga2_smoke; do
         fail "missing Stage 1 tool binary: $BUILD_DIR/$tool"
     fi
 done
+if [ -x "$BUILD_DIR/light-ai-telemetry" ]; then
+    check_binary "$BUILD_DIR/light-ai-telemetry" 1
+    if ldd "$BUILD_DIR/light-ai-telemetry" 2>/dev/null | grep -Eq 'OpenCL|librga|rockchip_mpp|rknnrt|biocore|libssl|libcrypto|libav|libswresample'; then
+        fail "light-ai-telemetry must have zero AI/media/DB/OpenSSL/curl dependencies"
+    fi
+elif [ "$AUDITED_BINS" -gt 0 ] && [ -d "$PROJ_ROOT/modules/telemetry" ]; then
+    fail "missing Stage 2 telemetry binary: $BUILD_DIR/light-ai-telemetry"
+fi
 if [ -x "$BUILD_DIR/bion_inspect" ]; then
     if ldd "$BUILD_DIR/bion_inspect" 2>/dev/null | grep -Eq 'OpenCL|librga|rockchip_mpp|rknnrt|biocore'; then
         fail "bion_inspect must stay strictly core/ only (forbidden accelerator/biocore link)"
@@ -114,7 +122,7 @@ ip_allow_paths = {
     "tests/test_curiosity.cpp",
     "config/systemd/light-ai-curiosity.service.example",
 }
-strict_prefixes = ("src/", "include/", "modules/", "externals/biocore/", "scripts/", "config/", "kernels/", "tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "CMakeLists.txt", "tests/CMakeLists.txt")
+strict_prefixes = ("src/", "include/", "modules/", "externals/biocore/", "scripts/", "config/", "kernels/", "tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "modules/telemetry/", "CMakeLists.txt", "tests/CMakeLists.txt")
 hits = []
 for fb in files:
     if not fb:

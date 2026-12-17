@@ -66,6 +66,7 @@ for arg in ${TIDY_FILES:-}; do
     tests/*/*) f="" ;;
     tests/*.cpp) ;;
     tools/*.cpp) ;;
+    modules/telemetry/*.cpp|modules/curiosity/*.cpp|modules/seed_evolve/*.cpp) ;;
     *) f="" ;;
   esac
   if [ -z "$f" ] || [ ! -f "$f" ]; then

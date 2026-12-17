@@ -271,3 +271,26 @@ target_include_directories(rga2_smoke SYSTEM PRIVATE ${RGA_INCLUDE_DIRS})
 target_link_directories(rga2_smoke PRIVATE ${RGA_LIBRARY_DIRS})
 target_link_libraries(rga2_smoke PRIVATE ${RGA_LIBRARIES})
 target_compile_options(rga2_smoke PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+# Stage 2 headless telemetry HTTP/SSE daemon (PR-2A, < 10 MiB RSS, 0 AI/media/DB/OpenSSL deps)
+add_executable(light-ai-telemetry
+    modules/telemetry/telemetry_main.cpp
+    modules/telemetry/telemetry_config.cpp
+    modules/telemetry/shm_reader.cpp
+    modules/telemetry/telemetry_json.cpp
+    modules/telemetry/http_server.cpp
+    src/core/status.cpp
+    src/core/crc32c.cpp
+    src/sys/process_env.cpp
+    src/sys/signal_waiter.cpp
+    src/sys/rpath_verify.cpp
+    externals/inih/ini.c
+)
+target_compile_definitions(light-ai-telemetry PRIVATE
+    INI_CALL_HANDLER_ON_NEW_SECTION=1
+    LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/"
+)
+target_include_directories(light-ai-telemetry PRIVATE include modules/telemetry)
+target_include_directories(light-ai-telemetry SYSTEM PRIVATE externals/inih)
+target_link_libraries(light-ai-telemetry PRIVATE pthread rt dl)
+target_compile_options(light-ai-telemetry PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})

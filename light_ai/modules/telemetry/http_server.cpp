@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: MIT
+// modules/telemetry/http_server.cpp
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <locale>
+#include <sstream>
+#include <string>
+#include <utility>
+
+#include "http_server.hpp"
+#include "telemetry_json.hpp"
+
+namespace telemetry
+{
+    namespace
+    {
+        constexpr size_t kMaxRxBytes = 8192u;
+        constexpr uint64_t kNsPerMs = 1000000ULL;
+
+        uint64_t steady_now_ms() noexcept
+        {
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            return static_cast<uint64_t>( std::chrono::duration_cast<std::chrono::milliseconds>( now ).count() );
+        }
+
+        bool iequals_ascii( const std::string& a, const char* const b ) noexcept
+        {
+            const size_t len = std::strlen( b );
+            if ( a.size() != len )
+            {
+                return false;
+            }
+            for ( size_t i = 0u; i < len; ++i )
+            {
+                const int ca = std::tolower( static_cast<unsigned char>( a[i] ) );
+                const int cb = std::tolower( static_cast<unsigned char>( b[i] ) );
+                if ( ca != cb )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        std::string trim_ows( const std::string& s )
+        {
+            size_t b = 0u;
+            while ( b < s.size() && ( s[b] == ' ' || s[b] == '\t' || s[b] == '\r' ) )
+            {
+                ++b;
+            }
+            size_t e = s.size();
+            while ( e > b && ( s[e - 1u] == ' ' || s[e - 1u] == '\t' || s[e - 1u] == '\r' ) )
+            {
+                --e;
+            }
+            return s.substr( b, e - b );
+        }
+
+        bool parse_request_line( const std::string& line, std::string& out_method, std::string& out_path )
+        {
+            const size_t sp1 = line.find( ' ' );
+            if ( sp1 == std::string::npos )
+            {
+                return false;
+            }
+            const size_t sp2 = line.find( ' ', sp1 + 1u );
+            if ( sp2 == std::string::npos )
+            {
+                return false;
+            }
+            out_method = line.substr( 0u, sp1 );
+            const std::string target = line.substr( sp1 + 1u, sp2 - ( sp1 + 1u ) );
+            const size_t q = target.find( '?' );
+            out_path = ( q == std::string::npos ) ? target : target.substr( 0u, q );
+            return !out_method.empty() && !out_path.empty();
+        }
+
+        std::string extract_bearer_token( const std::string& headers )
+        {
+            size_t pos = 0u;
+            while ( pos < headers.size() )
+            {
+                const size_t crlf = headers.find( "\r\n", pos );
+                const size_t end = ( crlf == std::string::npos ) ? headers.size() : crlf;
+                const std::string line = headers.substr( pos, end - pos );
+                pos = ( crlf == std::string::npos ) ? headers.size() : ( crlf + 2u );
+
+                const size_t colon = line.find( ':' );
+                if ( colon == std::string::npos )
+                {
+                    continue;
+                }
+                if ( !iequals_ascii( line.substr( 0u, colon ), "authorization" ) )
+                {
+                    continue;
+                }
+                const std::string val = trim_ows( line.substr( colon + 1u ) );
+                if ( val.size() > 7u && iequals_ascii( val.substr( 0u, 7u ), "bearer " ) )
+                {
+                    return trim_ows( val.substr( 7u ) );
+                }
+                return {};
+            }
+            return {};
+        }
+
+        bool set_nonblocking_and_nodelay( const int fd ) noexcept
+        {
+            const int flags = ::fcntl( fd, F_GETFL, 0 );
+            if ( flags < 0 || ::fcntl( fd, F_SETFL, flags | O_NONBLOCK ) != 0 )
+            {
+                return false;
+            }
+            const int on = 1;
+            (void)::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof( on ) );
+            return true;
+        }
+
+        int create_and_bind_v4( const in_addr& addr, const uint16_t port, uint16_t& out_port, Status& out_err ) noexcept
+        {
+            const int fd = ::socket( AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0 );
+            if ( fd < 0 )
+            {
+                out_err = Status( Errc::Failed, "socket(AF_INET) failed", Status::Sys::Errno, errno );
+                return -1;
+            }
+            const int on = 1;
+            (void)::setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) );
+
+            sockaddr_in sa {};
+            sa.sin_family = AF_INET;
+            sa.sin_addr = addr;
+            sa.sin_port = htons( port );
+            if ( ::bind( fd, reinterpret_cast<const sockaddr*>( &sa ), sizeof( sa ) ) != 0 )
+            {
+                const int err = errno;
+                ::close( fd );
+                out_err = Status( ( err == EADDRINUSE ) ? Errc::Busy : Errc::Failed, "bind(AF_INET) failed", Status::Sys::Errno, err );
+                return -1;
+            }
+            sockaddr_in bound {};
+            socklen_t blen = sizeof( bound );
+            if ( ::getsockname( fd, reinterpret_cast<sockaddr*>( &bound ), &blen ) == 0 )
+            {
+                out_port = ntohs( bound.sin_port );
+            }
+            return fd;
+        }
+
+        int create_and_bind_v6( const in6_addr& addr, const uint16_t port, uint16_t& out_port, Status& out_err ) noexcept
+        {
+            const int fd = ::socket( AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0 );
+            if ( fd < 0 )
+            {
+                out_err = Status( Errc::Failed, "socket(AF_INET6) failed", Status::Sys::Errno, errno );
+                return -1;
+            }
+            const int on = 1;
+            (void)::setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) );
+
+            sockaddr_in6 sa {};
+            sa.sin6_family = AF_INET6;
+            sa.sin6_addr = addr;
+            sa.sin6_port = htons( port );
+            if ( ::bind( fd, reinterpret_cast<const sockaddr*>( &sa ), sizeof( sa ) ) != 0 )
+            {
+                const int err = errno;
+                ::close( fd );
+                out_err = Status( ( err == EADDRINUSE ) ? Errc::Busy : Errc::Failed, "bind(AF_INET6) failed", Status::Sys::Errno, err );
+                return -1;
+            }
+            sockaddr_in6 bound {};
+            socklen_t blen = sizeof( bound );
+            if ( ::getsockname( fd, reinterpret_cast<sockaddr*>( &bound ), &blen ) == 0 )
+            {
+                out_port = ntohs( bound.sin6_port );
+            }
+            return fd;
+        }
+
+        constexpr char kBusyResp[] =
+                "HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+
+        int bind_telemetry_socket( const std::string& resolved_host, const uint16_t port, uint16_t& out_port, Status& out_err ) noexcept
+        {
+            in_addr a4 {};
+            if ( ::inet_pton( AF_INET, resolved_host.c_str(), &a4 ) == 1 )
+            {
+                return create_and_bind_v4( a4, port, out_port, out_err );
+            }
+            in6_addr a6 {};
+            if ( ::inet_pton( AF_INET6, resolved_host.c_str(), &a6 ) == 1 )
+            {
+                return create_and_bind_v6( a6, port, out_port, out_err );
+            }
+            out_err = Status( Errc::Invalid, "bind_host must be numeric IPv4/IPv6 or localhost" );
+            return -1;
+        }
+    }  // namespace
+
+    TelemetryHttpServer::TelemetryHttpServer(
+            TelemetryConfig cfg, std::string expected_token, TelemetryShmReader& shm_reader, const Log& log ) noexcept
+      : cfg_( std::move( cfg ) ), expected_token_( std::move( expected_token ) ), shm_reader_( shm_reader ), log_( log )
+    {}
+
+    TelemetryHttpServer::~TelemetryHttpServer() { close_all(); }
+
+    Status TelemetryHttpServer::start() noexcept
+    {
+        close_all();
+        std::string token_unused;
+        const Status cfg_st = validate_telemetry_config( cfg_, token_unused );
+        if ( !cfg_st.ok() )
+        {
+            return cfg_st;
+        }
+
+        if ( !is_loopback_address( cfg_.bind_host ) && expected_token_.empty() )
+        {
+            return Status( Errc::Invalid, "non-loopback bind_host requires non-empty Bearer token" );
+        }
+
+        const std::string resolved_host = ( cfg_.bind_host == "localhost" ) ? std::string( "127.0.0.1" ) : cfg_.bind_host;
+        Status bind_err;
+        const int raw_fd = bind_telemetry_socket( resolved_host, cfg_.port, bound_port_, bind_err );
+        if ( raw_fd < 0 )
+        {
+            return bind_err;
+        }
+        if ( ::listen( raw_fd, 16 ) != 0 )
+        {
+            const int err = errno;
+            ::close( raw_fd );
+            return Status( Errc::Failed, "listen failed", Status::Sys::Errno, err );
+        }
+        listen_fd_.reset( raw_fd );
+        next_sse_ms_ = steady_now_ms() + cfg_.sse_interval_ms;
+        return Status();
+    }
+
+    uint16_t TelemetryHttpServer::bound_port() const noexcept { return bound_port_; }
+
+    uint32_t TelemetryHttpServer::active_sse_count() const noexcept
+    {
+        uint32_t cnt = 0u;
+        for ( const ClientConn& c : conns_ )
+        {
+            if ( c.fd.valid() && c.is_sse )
+            {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    void TelemetryHttpServer::close_conn( ClientConn& conn ) noexcept
+    {
+        conn.fd.reset();
+        conn.rx_buf.clear();
+        conn.tx_buf.clear();
+        conn.tx_offset = 0u;
+        conn.last_progress_ms = 0u;
+        conn.is_sse = false;
+        conn.close_after_tx = false;
+    }
+
+    void TelemetryHttpServer::close_all() noexcept
+    {
+        listen_fd_.reset();
+        bound_port_ = 0u;
+        for ( ClientConn& c : conns_ )
+        {
+            close_conn( c );
+        }
+    }
+
+    void TelemetryHttpServer::queue_response( ClientConn& conn, const int code, const char* const reason, const char* const content_type,
+            const char* const extra_headers, const std::string& body, const bool keep_open, const uint64_t now_ms ) noexcept
+    {
+        std::ostringstream oss;
+        oss.imbue( std::locale::classic() );
+        oss << "HTTP/1.1 " << code << " " << reason << "\r\n"
+            << "Content-Type: " << content_type << "\r\n"
+            << "Cache-Control: no-store\r\n"
+            << "X-Content-Type-Options: nosniff\r\n";
+        if ( extra_headers != nullptr && extra_headers[0] != '\0' )
+        {
+            oss << extra_headers;
+        }
+        if ( keep_open )
+        {
+            oss << "Connection: keep-alive\r\n\r\n";
+        }
+        else
+        {
+            oss << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n" << body;
+        }
+        conn.tx_buf = oss.str();
+        conn.tx_offset = 0u;
+        conn.close_after_tx = !keep_open;
+        conn.last_progress_ms = now_ms;
+        (void)drain_tx( conn, now_ms );
+    }
+
+    bool TelemetryHttpServer::drain_tx( ClientConn& conn, const uint64_t now_ms ) noexcept
+    {
+        while ( conn.tx_offset < conn.tx_buf.size() )
+        {
+            const char* const ptr = conn.tx_buf.data() + conn.tx_offset;
+            const size_t rem = conn.tx_buf.size() - conn.tx_offset;
+            const ssize_t sent = ::send( conn.fd.get(), ptr, rem, MSG_NOSIGNAL );
+            if ( sent > 0 )
+            {
+                conn.tx_offset += static_cast<size_t>( sent );
+                conn.last_progress_ms = now_ms;
+                continue;
+            }
+            if ( sent < 0 && errno == EINTR )
+            {
+                continue;
+            }
+            if ( sent < 0 && ( errno == EAGAIN || errno == EWOULDBLOCK ) )
+            {
+                return true;
+            }
+            close_conn( conn );
+            return false;
+        }
+        conn.tx_buf.clear();
+        conn.tx_offset = 0u;
+        if ( conn.close_after_tx )
+        {
+            close_conn( conn );
+            return false;
+        }
+        return true;
+    }
+
+    void TelemetryHttpServer::accept_pending( const uint64_t now_ms ) noexcept
+    {
+        for ( size_t iter = 0u; iter < kMaxConns; ++iter )
+        {
+            const int cfd = ::accept4( listen_fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC );
+            if ( cfd < 0 )
+            {
+                if ( errno == EINTR )
+                {
+                    continue;
+                }
+                break;
+            }
+            if ( !set_nonblocking_and_nodelay( cfd ) )
+            {
+                ::close( cfd );
+                continue;
+            }
+            bool adopted = false;
+            for ( ClientConn& slot : conns_ )
+            {
+                if ( !slot.fd.valid() )
+                {
+                    slot.fd.reset( cfd );
+                    slot.rx_buf.clear();
+                    slot.tx_buf.clear();
+                    slot.tx_offset = 0u;
+                    slot.last_progress_ms = now_ms;
+                    slot.is_sse = false;
+                    slot.close_after_tx = false;
+                    adopted = true;
+                    break;
+                }
+            }
+            if ( !adopted )
+            {
+                (void)::send( cfd, kBusyResp, sizeof( kBusyResp ) - 1u, MSG_NOSIGNAL );
+                ::close( cfd );
+            }
+        }
+    }
+
+    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string& path, const uint64_t now_ms ) noexcept
+    {
+        if ( path == "/health" )
+        {
+            bool attached = shm_reader_.is_attached();
+            if ( !attached )
+            {
+                ipc::TelemetrySnapshotShm tmp {};
+                (void)shm_reader_.read_snapshot( now_ms * kNsPerMs, tmp, attached );
+            }
+            std::string body;
+            format_health_json( attached, body );
+            queue_response( conn, 200, "OK", "application/json", nullptr, body, false, now_ms );
+            return;
+        }
+        if ( path == "/api/v1/snapshot" )
+        {
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            const Status st = shm_reader_.read_snapshot( now_ms * kNsPerMs, snap, attached );
+            if ( !st.ok() )
+            {
+                queue_response( conn,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        "Retry-After: 1\r\n",
+                        "{\"error\":\"shm_unavailable\"}\n",
+                        false,
+                        now_ms );
+                return;
+            }
+            std::string body;
+            format_telemetry_json( snap, body );
+            queue_response( conn, 200, "OK", "application/json", nullptr, body, false, now_ms );
+            return;
+        }
+        if ( path == "/api/v1/stream" )
+        {
+            if ( active_sse_count() >= cfg_.max_sse_clients )
+            {
+                queue_response( conn,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        "Retry-After: 1\r\n",
+                        "{\"error\":\"max_sse_clients_reached\"}\n",
+                        false,
+                        now_ms );
+                return;
+            }
+            conn.is_sse = true;
+            conn.rx_buf.clear();
+            queue_response( conn, 200, "OK", "text/event-stream", nullptr, std::string(), true, now_ms );
+            return;
+        }
+        queue_response( conn, 404, "Not Found", "application/json", nullptr, "{\"error\":\"not_found\"}\n", false, now_ms );
+    }
+
+    void TelemetryHttpServer::process_request( ClientConn& conn, const uint64_t now_ms ) noexcept
+    {
+        const size_t eoh = conn.rx_buf.find( "\r\n\r\n" );
+        if ( eoh == std::string::npos )
+        {
+            return;
+        }
+        const size_t line_end = conn.rx_buf.find( "\r\n" );
+        const std::string req_line = conn.rx_buf.substr( 0u, line_end );
+        const std::string headers = ( line_end + 2u < eoh ) ? conn.rx_buf.substr( line_end + 2u, eoh - ( line_end + 2u ) ) : std::string();
+
+        std::string method;
+        std::string path;
+        if ( !parse_request_line( req_line, method, path ) )
+        {
+            queue_response( conn, 400, "Bad Request", "application/json", nullptr, "{\"error\":\"bad_request\"}\n", false, now_ms );
+            return;
+        }
+        if ( method != "GET" )
+        {
+            queue_response( conn,
+                    405,
+                    "Method Not Allowed",
+                    "application/json",
+                    "Allow: GET\r\n",
+                    "{\"error\":\"method_not_allowed\"}\n",
+                    false,
+                    now_ms );
+            return;
+        }
+        if ( !expected_token_.empty() )
+        {
+            const std::string bearer = extract_bearer_token( headers );
+            if ( !constant_time_equals( expected_token_, bearer ) )
+            {
+                queue_response( conn,
+                        401,
+                        "Unauthorized",
+                        "application/json",
+                        "WWW-Authenticate: Bearer\r\n",
+                        "{\"error\":\"unauthorized\"}\n",
+                        false,
+                        now_ms );
+                return;
+            }
+        }
+        dispatch_get( conn, path, now_ms );
+    }
+
+    void TelemetryHttpServer::handle_readable( ClientConn& conn, const uint64_t now_ms ) noexcept
+    {
+        std::array<char, 1024> buf {};
+        for ( size_t iter = 0u; iter < 8u; ++iter )
+        {
+            const ssize_t n = ::recv( conn.fd.get(), buf.data(), buf.size(), 0 );
+            if ( n > 0 )
+            {
+                if ( conn.is_sse )
+                {
+                    continue;
+                }
+                if ( conn.rx_buf.size() + static_cast<size_t>( n ) > kMaxRxBytes )
+                {
+                    queue_response( conn,
+                            431,
+                            "Request Header Fields Too Large",
+                            "application/json",
+                            nullptr,
+                            "{\"error\":\"headers_too_large\"}\n",
+                            false,
+                            now_ms );
+                    return;
+                }
+                conn.rx_buf.append( buf.data(), static_cast<size_t>( n ) );
+                conn.last_progress_ms = now_ms;
+                if ( conn.rx_buf.find( "\r\n\r\n" ) != std::string::npos )
+                {
+                    process_request( conn, now_ms );
+                    return;
+                }
+                continue;
+            }
+            if ( n == 0 )
+            {
+                close_conn( conn );
+                return;
+            }
+            if ( errno == EINTR )
+            {
+                continue;
+            }
+            if ( errno == EAGAIN || errno == EWOULDBLOCK )
+            {
+                return;
+            }
+            close_conn( conn );
+            return;
+        }
+    }
+
+    void TelemetryHttpServer::emit_sse_tick( const uint64_t now_ms ) noexcept
+    {
+        if ( active_sse_count() == 0u )
+        {
+            return;
+        }
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        const Status st = shm_reader_.read_snapshot( now_ms * kNsPerMs, snap, attached );
+        std::string frame;
+        if ( st.ok() )
+        {
+            std::string json;
+            format_telemetry_json( snap, json );
+            frame = "event: telemetry\ndata: " + json + "\n";
+        }
+        else
+        {
+            frame = ": waiting_shm\n\n";
+        }
+
+        for ( ClientConn& c : conns_ )
+        {
+            if ( !c.fd.valid() || !c.is_sse || c.tx_offset < c.tx_buf.size() )
+            {
+                continue;
+            }
+            c.tx_buf = frame;
+            c.tx_offset = 0u;
+            c.last_progress_ms = now_ms;
+            (void)drain_tx( c, now_ms );
+        }
+    }
+
+    void TelemetryHttpServer::handle_poll_events( const std::array<pollfd, kMaxConns + 2u>& pfds,
+            const std::array<size_t, kMaxConns + 2u>& slot_map, const nfds_t nfds, const uint64_t now_ms ) noexcept
+    {
+        for ( nfds_t p = 1u; p < nfds; ++p )
+        {
+            const size_t idx = slot_map[p];
+            if ( idx >= kMaxConns )
+            {
+                continue;
+            }
+            ClientConn& conn = conns_[idx];
+            if ( !conn.fd.valid() )
+            {
+                continue;
+            }
+            const short rev = pfds[p].revents;
+            if ( ( rev & ( POLLERR | POLLHUP | POLLNVAL ) ) != 0 )
+            {
+                close_conn( conn );
+                continue;
+            }
+            if ( ( rev & POLLOUT ) != 0 && conn.tx_offset < conn.tx_buf.size() && !drain_tx( conn, now_ms ) )
+            {
+                continue;
+            }
+            if ( ( rev & POLLIN ) != 0 )
+            {
+                handle_readable( conn, now_ms );
+            }
+        }
+    }
+
+    void TelemetryHttpServer::evict_timed_out( const uint64_t now_ms ) noexcept
+    {
+        for ( ClientConn& c : conns_ )
+        {
+            if ( !c.fd.valid() )
+            {
+                continue;
+            }
+            const bool waiting_tx = ( c.tx_offset < c.tx_buf.size() );
+            const bool waiting_hdr = ( !c.is_sse && c.tx_buf.empty() );
+            if ( ( waiting_tx || waiting_hdr ) && ( now_ms - c.last_progress_ms ) >= cfg_.write_timeout_ms )
+            {
+                log_.warn() << "Telemetry client timed out after " << cfg_.write_timeout_ms << " ms\n";
+                close_conn( c );
+            }
+        }
+    }
+
+    Status TelemetryHttpServer::step( const uint64_t now_ms, const int poll_timeout_ms, const int wake_fd ) noexcept
+    {
+        if ( !listen_fd_.valid() )
+        {
+            return Status( Errc::Invalid, "telemetry server not started" );
+        }
+
+        std::array<pollfd, kMaxConns + 2u> pfds {};
+        std::array<size_t, kMaxConns + 2u> slot_map {};
+        nfds_t nfds = 0u;
+
+        pfds[nfds] = pollfd { listen_fd_.get(), POLLIN, 0 };
+        slot_map[nfds] = kMaxConns;
+        ++nfds;
+
+        if ( wake_fd >= 0 )
+        {
+            pfds[nfds] = pollfd { wake_fd, POLLIN, 0 };
+            slot_map[nfds] = kMaxConns + 1u;
+            ++nfds;
+        }
+
+        for ( size_t i = 0u; i < kMaxConns; ++i )
+        {
+            const ClientConn& c = conns_[i];
+            if ( !c.fd.valid() )
+            {
+                continue;
+            }
+            const short events = ( c.tx_offset < c.tx_buf.size() ) ? static_cast<short>( POLLIN | POLLOUT ) : POLLIN;
+            pfds[nfds] = pollfd { c.fd.get(), events, 0 };
+            slot_map[nfds] = i;
+            ++nfds;
+        }
+
+        const int pr = ::poll( pfds.data(), nfds, poll_timeout_ms );
+        if ( pr < 0 && errno != EINTR )
+        {
+            return Status( Errc::Failed, "poll failed", Status::Sys::Errno, errno );
+        }
+
+        const uint64_t post_ms = steady_now_ms();
+        const uint64_t effective_ms = ( post_ms >= now_ms ) ? post_ms : now_ms;
+        if ( pr > 0 && ( pfds[0].revents & POLLIN ) != 0 )
+        {
+            accept_pending( effective_ms );
+        }
+        if ( pr > 0 )
+        {
+            handle_poll_events( pfds, slot_map, nfds, effective_ms );
+        }
+        if ( effective_ms >= next_sse_ms_ )
+        {
+            next_sse_ms_ = effective_ms + cfg_.sse_interval_ms;
+            emit_sse_tick( effective_ms );
+        }
+        evict_timed_out( effective_ms );
+        return Status();
+    }
+
+    void TelemetryHttpServer::run( const StopFlag& stop ) noexcept
+    {
+        while ( !stop.requested() )
+        {
+            const uint64_t now_ms = steady_now_ms();
+            int timeout_ms = 0;
+            if ( next_sse_ms_ > now_ms )
+            {
+                timeout_ms = static_cast<int>( std::min<uint64_t>( next_sse_ms_ - now_ms, 50u ) );
+            }
+            const Status st = step( now_ms, timeout_ms, stop.wake_fd() );
+            if ( !st.ok() )
+            {
+                log_.error() << "Telemetry loop error: " << st << "\n";
+                break;
+            }
+        }
+    }
+}  // namespace telemetry
