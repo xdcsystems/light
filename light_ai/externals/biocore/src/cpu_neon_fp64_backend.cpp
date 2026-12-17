@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: MIT
+// externals/biocore/src/cpu_neon_fp64_backend.cpp
+// Deterministic IEEE-754 FP64 CPU reference BioCore engine (0 ULP A55 vs A76, 0 hot-path allocs).
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#include "biocore/cpu_neon_fp64_backend.hpp"
+#include "core/bit_cast.hpp"
+#include "core/crc32c.hpp"
+
+namespace
+{
+    constexpr double kRestVmMv = -65.0;
+    constexpr double kSpikeThresholdMv = 0.0;
+    constexpr double kCapUfCm2 = 1.0;
+    constexpr double kAxialConductance = 0.25;
+    constexpr double kFaradayScale = 1.0e-7;
+    // Na+/K+ ATPase linearized around the resting intracellular Na+ level (1/ms): every cycle moves 3 Na+ out, 2 K+ in.
+    constexpr double kNaKPumpRatePerMs = 2.0e-3;
+    constexpr double kNaPerPumpCycle = 3.0;
+    constexpr double kKPerPumpCycle = 2.0;
+    // First-order restoring fluxes (1/ms) towards rest: K+ buffering (Kir / glia), Ca2+ (PMCA / NCX), Cl- (KCC2).
+    constexpr double kKBufferRatePerMs = 2.0e-3;
+    constexpr double kCaExtrusionRatePerMs = 5.0e-3;
+    constexpr double kClRestoreRatePerMs = 2.0e-3;
+    constexpr double kSgPassiveNaPerm = 1.0e-7;
+    constexpr double kThermalVoltageMv = 26.7;
+    constexpr double kStdpDecayPre = 0.995;
+    constexpr double kStdpDecayPost = 0.995;
+    constexpr double kEligibilityDecay = 0.999;
+    constexpr double kFiringRateDecay = 0.9995;
+    constexpr double kStdpLtpGain = 0.004;
+    constexpr double kStdpLtdGain = 0.002;
+    constexpr double kWeightMin = 0.01;
+    constexpr double kWeightMax = 4.0;
+    constexpr uint64_t kFnvOffsetBasis = 14695981039346656037uLL;
+    constexpr uint64_t kFnvPrime = 1099511628211uLL;
+
+    void hash_bytes( const void* const data, const size_t len, uint64_t& fnv, uint32_t& crc ) noexcept
+    {
+        const auto* const bytes = static_cast<const uint8_t*>( data );
+        for ( size_t i = 0u; i < len; ++i )
+        {
+            fnv ^= static_cast<uint64_t>( bytes[i] );
+            fnv *= kFnvPrime;
+        }
+        crc = core::crc32c_update( crc, data, len );
+    }
+
+    template <typename T>
+    void write_pod( std::vector<uint8_t>& buf, size_t& cursor, const T& val ) noexcept
+    {
+        std::memcpy( buf.data() + cursor, &val, sizeof( T ) );
+        cursor += sizeof( T );
+    }
+
+    template <typename T>
+    void write_span( std::vector<uint8_t>& buf, size_t& cursor, const T* const data, const size_t count ) noexcept
+    {
+        const size_t bytes = count * sizeof( T );
+        if ( bytes > 0u )
+        {
+            std::memcpy( buf.data() + cursor, data, bytes );
+            cursor += bytes;
+        }
+    }
+
+    template <typename T>
+    bool read_pod( const uint8_t* const buf, const size_t end, size_t& cursor, T& out ) noexcept
+    {
+        if ( sizeof( T ) > ( end - cursor ) )
+        {
+            return false;
+        }
+        std::memcpy( &out, buf + cursor, sizeof( T ) );
+        cursor += sizeof( T );
+        return true;
+    }
+
+    template <typename T>
+    bool read_span( const uint8_t* const buf, const size_t end, size_t& cursor, T* const out, const size_t count ) noexcept
+    {
+        const size_t bytes = count * sizeof( T );
+        if ( bytes > ( end - cursor ) )
+        {
+            return false;
+        }
+        if ( bytes > 0u )
+        {
+            std::memcpy( out, buf + cursor, bytes );
+            cursor += bytes;
+        }
+        return true;
+    }
+
+    bool read_delay_ring_bit( const std::vector<uint64_t>& d_ring,
+                              const uint32_t slot,
+                              const uint16_t neuron_idx ) noexcept
+    {
+        const size_t base = static_cast<size_t>( slot ) * 6u;
+        const size_t word = static_cast<size_t>( neuron_idx ) / 64u;
+        const uint32_t bit = static_cast<uint32_t>( neuron_idx % 64u );
+        return ( ( d_ring[base + word] >> bit ) & 1uLL ) != 0uLL;
+    }
+
+    void set_delay_ring_bit( std::vector<uint64_t>& d_ring, const uint32_t slot, const uint16_t neuron_idx ) noexcept
+    {
+        const size_t base = static_cast<size_t>( slot ) * 6u;
+        const size_t word = static_cast<size_t>( neuron_idx ) / 64u;
+        const uint32_t bit = static_cast<uint32_t>( neuron_idx % 64u );
+        d_ring[base + word] |= ( 1uLL << bit );
+    }
+
+    bool is_bit_set( const uint64_t* const words, const uint32_t idx ) noexcept
+    {
+        return ( ( words[idx / 64u] >> ( idx % 64u ) ) & 1uLL ) != 0uLL;
+    }
+
+    void set_bit( uint64_t* const words, const uint32_t idx ) noexcept
+    {
+        words[idx / 64u] |= ( 1uLL << ( idx % 64u ) );
+    }
+
+    template <typename T>
+    void hash_vec( const std::vector<T>& vec, uint64_t& fnv, uint32_t& crc ) noexcept
+    {
+        hash_bytes( vec.data(), vec.size() * sizeof( T ), fnv, crc );
+    }
+
+    template <typename T>
+    void hash_pod( const T& val, uint64_t& fnv, uint32_t& crc ) noexcept
+    {
+        hash_bytes( &val, sizeof( T ), fnv, crc );
+    }
+
+    bool all_finite( const std::vector<double>& vec ) noexcept
+    {
+        return std::all_of( vec.begin(), vec.end(), []( const double x ) noexcept { return std::isfinite( x ); } );
+    }
+
+    bool all_in_range( const std::vector<double>& vec, const double lo, const double hi ) noexcept
+    {
+        return std::all_of( vec.begin(), vec.end(), [lo, hi]( const double x ) noexcept { return x >= lo && x <= hi; } );
+    }
+
+    bool in_unit_range( const double x ) noexcept
+    {
+        return x >= 0.0 && x <= 1.0;
+    }
+
+    size_t compute_topology_section_len( const uint16_t active_compartments, const uint16_t active_synapses ) noexcept
+    {
+        return ( 6u * sizeof( uint64_t ) ) + ( 256u * sizeof( uint64_t ) ) + ( 256u * sizeof( uint64_t ) ) +
+               ( static_cast<size_t>( active_synapses ) * sizeof( uint8_t ) ) +
+               ( static_cast<size_t>( active_compartments ) * ( sizeof( int32_t ) + ( 2u * sizeof( double ) ) ) ) +
+               ( static_cast<size_t>( active_synapses ) * ( ( 3u * sizeof( uint16_t ) ) + sizeof( uint8_t ) + sizeof( double ) ) );
+    }
+
+    size_t compute_fast_section_len( const uint16_t active_neurons,
+                                     const uint16_t active_compartments,
+                                     const uint16_t active_synapses,
+                                     const uint32_t delay_ring_depth ) noexcept
+    {
+        return sizeof( bion::FastStateHeader ) +
+               ( static_cast<size_t>( active_compartments ) *
+                 ( sizeof( double ) + sizeof( biocore::HhGates ) + sizeof( biocore::IonMolarPool ) ) ) +
+               ( static_cast<size_t>( active_synapses ) * ( 4u * sizeof( double ) ) ) +
+               ( static_cast<size_t>( active_neurons ) * sizeof( double ) ) +
+               ( static_cast<size_t>( delay_ring_depth ) * 6u * sizeof( uint64_t ) );
+    }
+
+    size_t compute_slow_section_len( const uint16_t active_neurons ) noexcept
+    {
+        return sizeof( biocore::NeuromodulatorState ) + sizeof( biocore::CuratorVoiceState ) + sizeof( bion::BioRngState ) +
+               ( static_cast<size_t>( active_neurons ) * ( 2u * sizeof( double ) ) );
+    }
+
+    bool validate_ion_pool( const biocore::IonMolarPool& pool ) noexcept
+    {
+        for ( uint32_t ion = 0u; ion < biocore::kIonCount; ++ion )
+        {
+            const double in_m = pool.intra_mol[ion];
+            const double ex_m = pool.extra_mol[ion];
+            const bool in_range = in_m >= 0.0 && ex_m >= 0.0 && ( in_m + ex_m ) < biocore::kIonMaxPoolMol;  // false for NaN
+            if ( !in_range )
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Hines order: local compartment 0 is the root (-1), every other parent index is below its child.
+    bool validate_parents( const uint16_t comps_per_neuron, const std::vector<int32_t>& parent_local ) noexcept
+    {
+        for ( size_t c = 0u; c < parent_local.size(); ++c )
+        {
+            const auto lc = static_cast<int32_t>( c % comps_per_neuron );
+            const int32_t p = parent_local[c];
+            const bool good = ( lc == 0 ) ? ( p == -1 ) : ( p >= 0 && p < lc );
+            if ( !good )
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool validate_cable_params( const std::vector<double>& cm, const std::vector<double>& g_axial ) noexcept
+    {
+        const bool cm_ok = std::all_of( cm.begin(), cm.end(), []( const double x ) noexcept { return std::isfinite( x ) && x > 0.0; } );
+        const bool ga_ok =
+            std::all_of( g_axial.begin(), g_axial.end(), []( const double x ) noexcept { return std::isfinite( x ) && x >= 0.0; } );
+        return cm_ok && ga_ok;
+    }
+
+    bool validate_gates( const std::vector<biocore::HhGates>& gates ) noexcept
+    {
+        return std::all_of( gates.begin(), gates.end(), []( const biocore::HhGates& g ) noexcept {
+            return in_unit_range( g.m ) && in_unit_range( g.h ) && in_unit_range( g.n );
+        } );
+    }
+}  // namespace
+
+namespace biocore
+{
+    void CpuNeonFp64Backend::reset() noexcept
+    {
+        *this = CpuNeonFp64Backend{};
+    }
+
+    Status CpuNeonFp64Backend::init( const BioBackendInitConfig& cfg )
+    {
+        if ( holds_production_state() )
+        {
+            return make_status( Errc::Busy, "biocore live production connectome; checkpoint and reset() before init" );
+        }
+        if ( cfg.active_neurons == 0u || cfg.active_neurons > bion::kMaxNeuronsPool )
+        {
+            return make_status( Errc::Invalid, "biocore active_neurons out of bounds" );
+        }
+        if ( cfg.active_compartments < cfg.active_neurons || cfg.active_compartments > bion::kMaxCompsPool ||
+             ( cfg.active_compartments % cfg.active_neurons ) != 0u )
+        {
+            return make_status( Errc::Invalid, "biocore active_compartments must be a valid multiple of active_neurons" );
+        }
+        if ( cfg.active_synapses > bion::kMaxSynapsesPool || cfg.min_axonal_delay_ticks == 0u )
+        {
+            return make_status( Errc::Invalid, "biocore synapse count or axonal delay invalid" );
+        }
+
+        const uint16_t comps_per_n = static_cast<uint16_t>( cfg.active_compartments / cfg.active_neurons );
+        const uint32_t ring_depth = compute_delay_ring_depth(
+            std::max<uint32_t>( cfg.min_axonal_delay_ticks, kDefaultMaxAxonalDelayTicks ), cfg.min_axonal_delay_ticks );
+        const BucketSpec bucket{ cfg.active_neurons, comps_per_n };
+        const LayoutBudgetResult budget = compute_l2_budget( &bucket, 1u, cfg.active_synapses, ring_depth );
+        if ( !budget.within_l2_budget )
+        {
+            return make_status( Errc::Invalid, "biocore topology exceeds 768 KiB L2 hot budget" );
+        }
+
+        initialized_ = false;  // an allocation below may throw: the new counts must not stay live over the old arrays
+        active_neurons_ = cfg.active_neurons;
+        comps_per_neuron_ = comps_per_n;
+        active_compartments_ = cfg.active_compartments;
+        active_synapses_ = cfg.active_synapses;
+        min_axonal_delay_ticks_ = cfg.min_axonal_delay_ticks;
+        delay_ring_depth_ = ring_depth;
+        delay_ring_cursor_ = 0u;
+        w_hot_bytes_ = budget.w_hot_bytes;
+        tick_count_ = 0uLL;
+        last_dt_ms_ = 0.05;
+        last_fused_k_ = std::min<uint32_t>( 10u, min_axonal_delay_ticks_ );
+
+        assign_arenas();
+        init_topology_and_pools();
+        build_post_synaptic_csr();
+        initialized_ = true;
+        return {};
+    }
+
+    void CpuNeonFp64Backend::assign_arenas()
+    {
+        parent_local_.assign( active_compartments_, -1 );
+        cm_.assign( active_compartments_, kCapUfCm2 );
+        g_axial_.assign( active_compartments_, kAxialConductance );
+        v_m_.assign( active_compartments_, kRestVmMv );
+        gates_.assign( active_compartments_, HhGates{} );
+        ion_pools_.assign( active_compartments_, IonMolarPool{} );
+        comp_i_syn_.assign( active_compartments_, 0.0 );
+        comp_g_tot_.assign( active_compartments_, 0.0 );
+        comp_i_drive_.assign( active_compartments_, 0.0 );
+        hines_diag_.assign( comps_per_neuron_, 0.0 );
+        hines_rhs_.assign( comps_per_neuron_, 0.0 );
+        hines_upper_.assign( comps_per_neuron_, 0.0 );
+
+        neuron_ext_current_.assign( active_neurons_, 0.0 );
+        neuron_prev_v_.assign( active_neurons_, kRestVmMv );
+        post_trace_.assign( active_neurons_, 0.0 );
+        firing_rate_ema_.assign( active_neurons_, 0.0 );
+        homeo_scale_.assign( active_neurons_, 1.0 );
+
+        syn_pre_neuron_.assign( active_synapses_, 0u );
+        syn_post_comp_.assign( active_synapses_, 0u );
+        syn_delay_ticks_.assign( active_synapses_, min_axonal_delay_ticks_ );
+        syn_type_.assign( active_synapses_, 0u );
+        prune_streak_.assign( active_synapses_, 0u );
+        w_init_.assign( active_synapses_, 0.5 );
+        w_curr_.assign( active_synapses_, 0.5 );
+        w_late_.assign( active_synapses_, 0.5 );
+        e_ij_.assign( active_synapses_, 0.0 );
+        pre_trace_.assign( active_synapses_, 0.0 );
+
+        d_ring_.assign( static_cast<size_t>( delay_ring_depth_ ) * 6u, 0uLL );
+        mod_table_256nt_.assign( kModTableEntries, 1.0 );
+        grn_matrix_.assign( static_cast<size_t>( kGrnGeneCount ) * static_cast<size_t>( active_neurons_ ), 0.5 );
+    }
+
+    void CpuNeonFp64Backend::init_topology_and_pools() noexcept
+    {
+        active_mask_.fill( 0uLL );
+        syn_active_.fill( 0uLL );
+        syn_structural_lock_.fill( 0uLL );
+        m_total_ref_mol_.fill( 0.0 );
+
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            set_bit( active_mask_.data(), n );
+            for ( uint16_t lc = 0u; lc < comps_per_neuron_; ++lc )
+            {
+                const size_t c = ( static_cast<size_t>( n ) * comps_per_neuron_ ) + lc;
+                parent_local_[c] = ( lc == 0u ) ? -1 : static_cast<int32_t>( lc - 1u );
+                g_axial_[c] = ( lc == 0u ) ? 0.0 : kAxialConductance;
+                for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
+                {
+                    ion_pools_[c].intra_mol[ion] = kRestIntraMol[ion];
+                    ion_pools_[c].extra_mol[ion] = kRestExtraMol[ion];
+                    m_total_ref_mol_[ion] += kRestIntraMol[ion] + kRestExtraMol[ion];
+                }
+            }
+        }
+
+        for ( uint16_t s = 0u; s < active_synapses_; ++s )
+        {
+            set_bit( syn_active_.data(), s );
+            const uint16_t pre = static_cast<uint16_t>( s % active_neurons_ );
+            const uint16_t post_n = static_cast<uint16_t>( ( pre + 1u + ( s / active_neurons_ ) ) % active_neurons_ );
+            const uint16_t post_lc =
+                static_cast<uint16_t>( ( comps_per_neuron_ > 1u ) ? ( 1u + ( s % ( comps_per_neuron_ - 1u ) ) ) : 0u );
+            syn_pre_neuron_[s] = pre;
+            syn_post_comp_[s] = static_cast<uint16_t>( ( post_n * comps_per_neuron_ ) + post_lc );
+            syn_delay_ticks_[s] = static_cast<uint16_t>( min_axonal_delay_ticks_ + ( s % 4u ) );
+            syn_type_[s] = static_cast<uint8_t>( ( ( s % 5u ) == 4u ) ? 1u : 0u );
+            const double weight = ( syn_type_[s] == 0u ) ? 0.45 : 0.35;
+            w_init_[s] = weight;
+            w_curr_[s] = weight;
+            w_late_[s] = weight;
+        }
+    }
+
+    void CpuNeonFp64Backend::build_post_synaptic_csr()
+    {
+        post_syn_row_ptr_.assign( static_cast<size_t>( active_neurons_ ) + 1u, 0u );
+        for ( uint16_t s = 0u; s < active_synapses_; ++s )
+        {
+            const uint16_t post_n = static_cast<uint16_t>( syn_post_comp_[s] / comps_per_neuron_ );
+            ++post_syn_row_ptr_[static_cast<size_t>( post_n ) + 1u];
+        }
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            post_syn_row_ptr_[static_cast<size_t>( n ) + 1u] += post_syn_row_ptr_[n];
+        }
+        post_syn_indices_.assign( active_synapses_, 0u );
+        std::vector<uint32_t> write_pos = post_syn_row_ptr_;
+        for ( uint16_t s = 0u; s < active_synapses_; ++s )
+        {
+            const uint16_t post_n = static_cast<uint16_t>( syn_post_comp_[s] / comps_per_neuron_ );
+            const uint32_t slot = write_pos[post_n]++;
+            post_syn_indices_[slot] = s;
+        }
+    }
+
+    Status CpuNeonFp64Backend::run_canary() noexcept
+    {
+        const double b0 = bernoulli_fp64( 0.0 );
+        const double b_neg = bernoulli_fp64( -50.0 );
+        const double b_pos = bernoulli_fp64( 800.0 );
+        const double eq_flux = sg_flux_fp64( 1.0, 1.0, std::exp( 1.0 ), 1.0 );
+        if ( std::fabs( b0 - 1.0 ) > 1.0e-15 || std::fabs( b_neg - 50.0 ) > 1.0e-12 || b_pos != 0.0 ||
+             std::fabs( eq_flux ) > 1.0e-14 )
+        {
+            return make_status( Errc::Failed, "biocore CPU FP64 numerical canary failed" );
+        }
+        return {};
+    }
+
+    void CpuNeonFp64Backend::apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept
+    {
+        std::fill( comp_i_syn_.begin(), comp_i_syn_.end(), 0.0 );
+        const uint32_t ring_mask = delay_ring_depth_ - 1u;
+
+        for ( uint16_t s = 0u; s < active_synapses_; ++s )
+        {
+            if ( !is_bit_set( syn_active_.data(), s ) )
+            {
+                continue;
+            }
+            pre_trace_[s] *= kStdpDecayPre;
+            e_ij_[s] *= kEligibilityDecay;
+
+            const uint32_t read_slot = ( delay_ring_cursor_ - syn_delay_ticks_[s] ) & ring_mask;
+            if ( read_delay_ring_bit( d_ring_, read_slot, syn_pre_neuron_[s] ) )
+            {
+                const double sign = ( syn_type_[s] == 0u ) ? 1.0 : -1.0;
+                const uint16_t post_comp = syn_post_comp_[s];
+                comp_i_syn_[post_comp] += sign * w_curr_[s] * 6.0;
+                pre_trace_[s] += 1.0;
+
+                if ( cfg.da_stdp_gate != 0u )
+                {
+                    // Anti-causal (post-before-pre) LTD eligibility update.
+                    const uint16_t post_n = static_cast<uint16_t>( post_comp / comps_per_neuron_ );
+                    e_ij_[s] -= kStdpLtdGain * post_trace_[post_n];
+                }
+            }
+        }
+    }
+
+    void CpuNeonFp64Backend::apply_post_spike_ltp( const uint16_t post_neuron, const uint8_t da_stdp_gate ) noexcept
+    {
+        if ( da_stdp_gate == 0u )
+        {
+            return;
+        }
+        const uint32_t begin = post_syn_row_ptr_[post_neuron];
+        const uint32_t end = post_syn_row_ptr_[static_cast<size_t>( post_neuron ) + 1u];
+        for ( uint32_t idx = begin; idx < end; ++idx )
+        {
+            const uint16_t s = post_syn_indices_[idx];
+            if ( is_bit_set( syn_active_.data(), s ) )
+            {
+                // Causal (pre-before-post) LTP eligibility update.
+                e_ij_[s] += kStdpLtpGain * pre_trace_[s];
+            }
+        }
+    }
+
+    void CpuNeonFp64Backend::apply_homeostatic_pumps( const size_t comp_idx, const double dt_ms ) noexcept
+    {
+        const double v_dimless = v_m_[comp_idx] / kThermalVoltageMv;
+        IonMolarPool& pool = ion_pools_[comp_idx];
+
+        // Passive Na+ leak: Scharfetter-Gummel electrodiffusion down the electrochemical gradient.
+        const double na_leak = sg_flux_fp64( v_dimless, pool.intra_mol[kIonNa], pool.extra_mol[kIonNa], kSgPassiveNaPerm );
+        apply_conservative_ion_flux( pool, kIonNa, dt_ms * na_leak );
+
+        // Na+/K+ ATPase, driven by the intracellular Na+ load; it never runs backwards. Fluxes use the pre-pump levels.
+        const double na_load = std::max( pool.intra_mol[kIonNa] - kRestIntraMol[kIonNa], 0.0 );
+        const double pump_cycles = dt_ms * ( kNaKPumpRatePerMs / kNaPerPumpCycle ) * na_load;
+        const double k_buffer = dt_ms * kKBufferRatePerMs * ( kRestIntraMol[kIonK] - pool.intra_mol[kIonK] );
+        const double ca_restore = dt_ms * kCaExtrusionRatePerMs * ( kRestIntraMol[kIonCa] - pool.intra_mol[kIonCa] );
+        const double cl_restore = dt_ms * kClRestoreRatePerMs * ( kRestIntraMol[kIonCl] - pool.intra_mol[kIonCl] );
+        apply_conservative_ion_flux( pool, kIonNa, -( kNaPerPumpCycle * pump_cycles ) );
+        apply_conservative_ion_flux( pool, kIonK, ( kKPerPumpCycle * pump_cycles ) + k_buffer );
+        apply_conservative_ion_flux( pool, kIonCa, ca_restore );
+        apply_conservative_ion_flux( pool, kIonCl, cl_restore );
+    }
+
+    void CpuNeonFp64Backend::apply_da_stdp_pass( const float da_delta, const uint8_t da_stdp_gate ) noexcept
+    {
+        if ( da_stdp_gate == 0u )
+        {
+            return;
+        }
+        const double rpe = static_cast<double>( da_delta );
+        if ( !std::isfinite( rpe ) )
+        {
+            return;
+        }
+        for ( uint16_t s = 0u; s < active_synapses_; ++s )
+        {
+            if ( !is_bit_set( syn_active_.data(), s ) )
+            {
+                continue;
+            }
+            w_curr_[s] = std::clamp( w_curr_[s] + ( 0.02 * rpe * e_ij_[s] ), kWeightMin, kWeightMax );
+            w_late_[s] = ( 0.999 * w_late_[s] ) + ( 0.001 * w_curr_[s] );
+        }
+    }
+
+    void CpuNeonFp64Backend::update_neuromodulators( const double dt_ms, const uint32_t tick_spikes ) noexcept
+    {
+        const double dt_s = dt_ms * 1.0e-3;
+        const double activity = static_cast<double>( tick_spikes ) / static_cast<double>( active_neurons_ );
+        mods_.da = std::clamp( mods_.da + ( dt_s * ( 0.5 - mods_.da ) * 0.2 ), 0.0, 1.0 );
+        mods_.ne = std::clamp( mods_.ne + ( dt_s * ( ( 0.4 + activity ) - mods_.ne ) * 0.5 ), 0.0, 1.0 );
+        mods_.sht = std::clamp( mods_.sht + ( dt_s * ( 0.5 - mods_.sht ) * 0.1 ), 0.0, 1.0 );
+        mods_.ach = std::clamp( mods_.ach + ( dt_s * ( ( 0.35 + ( 0.5 * activity ) ) - mods_.ach ) * 0.3 ), 0.0, 1.0 );
+        mods_.adenosine = std::clamp( mods_.adenosine + ( dt_s * ( 1.0e-4 + ( 1.0e-3 * activity ) ) ), 0.0, 1.0 );
+    }
+
+    void CpuNeonFp64Backend::step_single_tick( const FastStepConfig& cfg, uint32_t& tick_spikes, uint8_t& nan_flag ) noexcept
+    {
+        apply_synaptic_inputs_and_stdp( cfg );
+
+        const uint32_t ring_mask = delay_ring_depth_ - 1u;
+        const uint32_t write_slot = delay_ring_cursor_ & ring_mask;
+        const size_t ring_base = static_cast<size_t>( write_slot ) * 6u;
+        for ( size_t w = 0u; w < 6u; ++w )
+        {
+            d_ring_[ring_base + w] = 0uLL;
+        }
+
+        const double scale = -( cfg.dt_ms * kFaradayScale );
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            if ( !is_bit_set( active_mask_.data(), n ) )
+            {
+                continue;
+            }
+            const size_t base = static_cast<size_t>( n ) * comps_per_neuron_;
+            const HhCurrentResult hh = step_hh_gates_and_currents(
+                gates_[base], v_m_[base], cfg.dt_ms, neuron_ext_current_[n] + comp_i_syn_[base] );
+            comp_g_tot_[base] = hh.g_total_ms_cm2;
+            comp_i_drive_[base] = hh.i_drive_ua_cm2;
+            apply_conservative_ion_flux( ion_pools_[base], kIonNa, scale * hh.i_na_ua_cm2 );
+            apply_conservative_ion_flux( ion_pools_[base], kIonK, scale * hh.i_k_ua_cm2 );
+            apply_conservative_ion_flux( ion_pools_[base], kIonCa, 0.5 * scale * hh.i_ca_ua_cm2 );
+            apply_conservative_ion_flux( ion_pools_[base], kIonCl, -scale * hh.i_cl_ua_cm2 );
+            apply_homeostatic_pumps( base, cfg.dt_ms );
+
+            for ( uint16_t lc = 1u; lc < comps_per_neuron_; ++lc )
+            {
+                const size_t c = base + lc;
+                constexpr double g_dend_leak = 0.3;
+                constexpr double e_dend_leak = -54.387;
+                comp_g_tot_[c] = g_dend_leak;
+                comp_i_drive_[c] = ( g_dend_leak * e_dend_leak ) + comp_i_syn_[c];
+                apply_conservative_ion_flux( ion_pools_[c], kIonCl, -scale * g_dend_leak * ( v_m_[c] - e_dend_leak ) );
+                apply_homeostatic_pumps( c, cfg.dt_ms );
+            }
+
+            solve_hines_cn_tree( comps_per_neuron_,
+                                 parent_local_.data() + base,
+                                 cm_.data() + base,
+                                 g_axial_.data() + base,
+                                 comp_g_tot_.data() + base,
+                                 comp_i_drive_.data() + base,
+                                 cfg.dt_ms,
+                                 v_m_.data() + base,
+                                 hines_diag_.data(),
+                                 hines_rhs_.data(),
+                                 hines_upper_.data() );
+
+            const double v_soma = v_m_[base];
+            if ( !std::isfinite( v_soma ) )
+            {
+                nan_flag = 1u;
+            }
+            post_trace_[n] *= kStdpDecayPost;
+            firing_rate_ema_[n] *= kFiringRateDecay;
+            if ( neuron_prev_v_[n] < kSpikeThresholdMv && v_soma >= kSpikeThresholdMv )
+            {
+                set_delay_ring_bit( d_ring_, write_slot, n );
+                post_trace_[n] += 1.0;
+                firing_rate_ema_[n] = std::min( firing_rate_ema_[n] + 0.01, 1.0 );
+                apply_post_spike_ltp( n, cfg.da_stdp_gate );
+                ++tick_spikes;
+            }
+            neuron_prev_v_[n] = v_soma;
+        }
+
+        delay_ring_cursor_ = ( delay_ring_cursor_ + 1u ) & ring_mask;
+        ++tick_count_;
+    }
+
+    Status CpuNeonFp64Backend::step_fused( const FastStepConfig& cfg,
+                                           const SensorySpikeBatch& spikes,
+                                           const int /*retina_y8_dma_fd*/,
+                                           const int /*retina_release_fence_fd*/,
+                                           FastStepMetrics& out ) noexcept
+    {
+        out = FastStepMetrics{};
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore CPU backend not initialized" );
+        }
+        if ( !std::isfinite( cfg.dt_ms ) || cfg.dt_ms <= 0.0 || cfg.fused_k == 0u || cfg.fused_k > min_axonal_delay_ticks_ )
+        {
+            return make_status( Errc::Invalid, "biocore invalid dt_ms or fused_k > min_axonal_delay_ticks" );
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::fill( neuron_ext_current_.begin(), neuron_ext_current_.end(), 0.0 );
+        if ( spikes.neuron_indices != nullptr && spikes.input_currents_na != nullptr )
+        {
+            const size_t count = std::min( spikes.neuron_count, spikes.current_count );
+            for ( size_t i = 0u; i < count; ++i )
+            {
+                const uint16_t idx = spikes.neuron_indices[i];
+                const float current = spikes.input_currents_na[i];
+                if ( idx < active_neurons_ && std::isfinite( current ) )
+                {
+                    neuron_ext_current_[idx] += static_cast<double>( current );
+                }
+            }
+        }
+
+        uint32_t total_spikes = 0u;
+        uint8_t nan_flag = 0u;
+        for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
+        {
+            uint32_t tick_spikes = 0u;
+            step_single_tick( cfg, tick_spikes, nan_flag );
+            total_spikes += tick_spikes;
+            update_neuromodulators( cfg.dt_ms, tick_spikes );
+        }
+
+        if ( cfg.run_slow_stdp != 0u )
+        {
+            apply_da_stdp_pass( cfg.da_delta, cfg.da_stdp_gate );
+        }
+
+        last_dt_ms_ = cfg.dt_ms;
+        last_fused_k_ = cfg.fused_k;
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const double elapsed_ms = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
+        out.ion_drift_max = compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
+        out.wall_time_ms = static_cast<float>( elapsed_ms );
+        out.spike_count = total_spikes;
+        out.w_hot_bytes = w_hot_bytes_;
+        out.nan_inf_detected = nan_flag;
+        return ( nan_flag == 0u ) ? Status{} : make_status( Errc::Failed, "biocore NaN/Inf detected during step_fused" );
+    }
+
+    Status CpuNeonFp64Backend::pull_dirty_for_sleep( double* const canonical_fp64_out, const std::size_t count ) const noexcept
+    {
+        if ( !initialized_ || canonical_fp64_out == nullptr || count < active_compartments_ )
+        {
+            return make_status( Errc::Invalid, "biocore pull_dirty_for_sleep invalid buffer" );
+        }
+        std::memcpy( canonical_fp64_out, v_m_.data(), static_cast<size_t>( active_compartments_ ) * sizeof( double ) );
+        return {};
+    }
+
+    Status CpuNeonFp64Backend::push_consolidated_topology_sync( const double* const canonical_fp64_in,
+                                                                const std::size_t count ) noexcept
+    {
+        if ( !initialized_ || canonical_fp64_in == nullptr || count < active_compartments_ )
+        {
+            return make_status( Errc::Invalid, "biocore push_consolidated_topology_sync invalid buffer" );
+        }
+        std::memcpy( v_m_.data(), canonical_fp64_in, static_cast<size_t>( active_compartments_ ) * sizeof( double ) );
+        sync_prev_soma_v();
+        return {};
+    }
+
+    void CpuNeonFp64Backend::sync_prev_soma_v() noexcept
+    {
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            neuron_prev_v_[n] = v_m_[static_cast<size_t>( n ) * comps_per_neuron_];
+        }
+    }
+
+    void CpuNeonFp64Backend::run_sleep_ion_renormalize( double out_delta_mol[kIonCount] ) noexcept
+    {
+        renormalize_ion_pools_fp64( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data(), out_delta_mol );
+    }
+
+    double CpuNeonFp64Backend::synapse_weight( const size_t idx ) const noexcept
+    {
+        return ( idx < w_curr_.size() ) ? w_curr_[idx] : 0.0;
+    }
+
+    double CpuNeonFp64Backend::firing_rate_ema( const size_t neuron ) const noexcept
+    {
+        return ( neuron < firing_rate_ema_.size() ) ? firing_rate_ema_[neuron] : 0.0;
+    }
+
+    IonLevels CpuNeonFp64Backend::ion_levels( const uint32_t ion_idx ) const noexcept
+    {
+        if ( ion_idx >= kIonCount || ion_pools_.empty() )
+        {
+            return {};
+        }
+        const double intra0 = ion_pools_.front().intra_mol[ion_idx];
+        const double extra0 = ion_pools_.front().extra_mol[ion_idx];
+        IonLevels levels{ intra0, intra0, extra0, extra0 };
+        for ( const IonMolarPool& pool : ion_pools_ )
+        {
+            levels.intra_min = std::min( levels.intra_min, pool.intra_mol[ion_idx] );
+            levels.intra_max = std::max( levels.intra_max, pool.intra_mol[ion_idx] );
+            levels.extra_min = std::min( levels.extra_min, pool.extra_mol[ion_idx] );
+            levels.extra_max = std::max( levels.extra_max, pool.extra_mol[ion_idx] );
+        }
+        return levels;
+    }
+
+    StateDigest CpuNeonFp64Backend::compute_state_digest() const noexcept
+    {
+        uint64_t fnv = kFnvOffsetBasis;
+        uint32_t crc = 0u;
+        // Every field the next tick reads is hashed, so equal digests mean equal trajectories of the neural state. Left out:
+        // per-tick scratch, the CSR index derived from syn_post_comp_, and the config and clock anchor of CuratorVoice (a
+        // restore re-anchors the clock on purpose).
+        hash_vec( v_m_, fnv, crc );
+        hash_vec( gates_, fnv, crc );
+        hash_vec( ion_pools_, fnv, crc );
+        hash_vec( neuron_prev_v_, fnv, crc );
+        hash_vec( w_init_, fnv, crc );
+        hash_vec( w_curr_, fnv, crc );
+        hash_vec( w_late_, fnv, crc );
+        hash_vec( e_ij_, fnv, crc );
+        hash_vec( pre_trace_, fnv, crc );
+        hash_vec( post_trace_, fnv, crc );
+        hash_vec( firing_rate_ema_, fnv, crc );
+        hash_vec( homeo_scale_, fnv, crc );
+
+        // Topology.
+        hash_vec( parent_local_, fnv, crc );
+        hash_vec( cm_, fnv, crc );
+        hash_vec( g_axial_, fnv, crc );
+        hash_vec( syn_pre_neuron_, fnv, crc );
+        hash_vec( syn_post_comp_, fnv, crc );
+        hash_vec( syn_delay_ticks_, fnv, crc );
+        hash_vec( syn_type_, fnv, crc );
+        hash_vec( prune_streak_, fnv, crc );
+        hash_pod( active_mask_, fnv, crc );
+        hash_pod( syn_active_, fnv, crc );
+        hash_pod( syn_structural_lock_, fnv, crc );
+
+        // Delay ring, counters, slow state.
+        hash_vec( d_ring_, fnv, crc );
+        hash_vec( mod_table_256nt_, fnv, crc );
+        hash_vec( grn_matrix_, fnv, crc );
+        hash_pod( delay_ring_depth_, fnv, crc );
+        hash_pod( delay_ring_cursor_, fnv, crc );
+        hash_pod( min_axonal_delay_ticks_, fnv, crc );
+        hash_pod( tick_count_, fnv, crc );
+        hash_pod( m_total_ref_mol_, fnv, crc );
+        hash_pod( mods_, fnv, crc );
+        hash_pod( curator_.state(), fnv, crc );
+        hash_pod( rng_state_, fnv, crc );
+
+        StateDigest digest{};
+        digest.fnv1a_64 = fnv;
+        digest.crc32c = crc;
+        digest.tick_count = tick_count_;
+        digest.ion_drift_max = compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
+        digest.soma_v0_mv = v_m_.empty() ? 0.0 : v_m_[0];
+        return digest;
+    }
+
+    void CpuNeonFp64Backend::write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept
+    {
+        size_t cur = static_cast<size_t>( hdr.sections[bion::kSecTopologyHines].offset_bytes );
+        write_span( out_bytes, cur, active_mask_.data(), active_mask_.size() );
+        write_span( out_bytes, cur, syn_active_.data(), syn_active_.size() );
+        write_span( out_bytes, cur, syn_structural_lock_.data(), syn_structural_lock_.size() );
+        write_span( out_bytes, cur, prune_streak_.data(), prune_streak_.size() );
+        write_span( out_bytes, cur, parent_local_.data(), parent_local_.size() );
+        write_span( out_bytes, cur, cm_.data(), cm_.size() );
+        write_span( out_bytes, cur, g_axial_.data(), g_axial_.size() );
+        write_span( out_bytes, cur, syn_pre_neuron_.data(), syn_pre_neuron_.size() );
+        write_span( out_bytes, cur, syn_post_comp_.data(), syn_post_comp_.size() );
+        write_span( out_bytes, cur, syn_delay_ticks_.data(), syn_delay_ticks_.size() );
+        write_span( out_bytes, cur, syn_type_.data(), syn_type_.size() );
+        write_span( out_bytes, cur, w_init_.data(), w_init_.size() );
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecFastState].offset_bytes );
+        const bion::FastStateHeader fhdr{ tick_count_, last_dt_ms_, last_fused_k_, delay_ring_depth_, delay_ring_cursor_, 0u };
+        write_pod( out_bytes, cur, fhdr );
+        write_span( out_bytes, cur, v_m_.data(), v_m_.size() );
+        write_span( out_bytes, cur, gates_.data(), gates_.size() );
+        write_span( out_bytes, cur, ion_pools_.data(), ion_pools_.size() );
+        write_span( out_bytes, cur, w_curr_.data(), w_curr_.size() );
+        write_span( out_bytes, cur, w_late_.data(), w_late_.size() );
+        write_span( out_bytes, cur, e_ij_.data(), e_ij_.size() );
+        write_span( out_bytes, cur, pre_trace_.data(), pre_trace_.size() );
+        write_span( out_bytes, cur, post_trace_.data(), post_trace_.size() );
+        write_span( out_bytes, cur, d_ring_.data(), d_ring_.size() );
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecModifiers256Nt].offset_bytes );
+        write_span( out_bytes, cur, mod_table_256nt_.data(), mod_table_256nt_.size() );
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecSlowBioCurator].offset_bytes );
+        write_pod( out_bytes, cur, mods_ );
+        write_pod( out_bytes, cur, curator_.state() );
+        write_pod( out_bytes, cur, rng_state_ );
+        write_span( out_bytes, cur, firing_rate_ema_.data(), firing_rate_ema_.size() );
+        write_span( out_bytes, cur, homeo_scale_.data(), homeo_scale_.size() );
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
+        write_span( out_bytes, cur, grn_matrix_.data(), grn_matrix_.size() );
+    }
+
+    Status CpuNeonFp64Backend::export_bion_v15( const uint64_t generation_id,
+                                                const uint64_t timestamp_utc_ns,
+                                                std::vector<uint8_t>& out_bytes ) const
+    {
+        out_bytes.clear();
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore cannot export uninitialized state" );
+        }
+        // Never write what import_bion_v15() would refuse: a damaged state must not become the newest checkpoint.
+        const Status sane = validate_state();
+        if ( !sane.ok() )
+        {
+            return sane;
+        }
+
+        const size_t sec_lens[bion::kSecCount] = {
+            compute_topology_section_len( active_compartments_, active_synapses_ ),
+            compute_fast_section_len( active_neurons_, active_compartments_, active_synapses_, delay_ring_depth_ ),
+            mod_table_256nt_.size() * sizeof( double ),
+            compute_slow_section_len( active_neurons_ ),
+            grn_matrix_.size() * sizeof( double ),
+        };
+
+        bion::HeaderV15 hdr{};
+        std::memcpy( hdr.magic, bion::kMagic, sizeof( bion::kMagic ) );
+        hdr.format_version = bion::kFormatVersion;
+        hdr.endian_marker = bion::kEndianMarker;
+        hdr.header_bytes = bion::kHeaderBytes;
+        hdr.generation_id = generation_id;
+        hdr.timestamp_utc_ns = timestamp_utc_ns;
+        hdr.struct_schema_hash = kBioCoreSchemaHashV15;
+        hdr.active_neurons = active_neurons_;
+        hdr.active_compartments = active_compartments_;
+        hdr.active_synapses = active_synapses_;
+        hdr.min_axonal_delay_ticks = min_axonal_delay_ticks_;
+        std::memcpy( hdr.m_total_ref_mol, m_total_ref_mol_.data(), sizeof( hdr.m_total_ref_mol ) );
+
+        uint64_t offset = bion::kHeaderBytes;
+        for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+        {
+            hdr.sections[i].section_id = i;
+            hdr.sections[i].offset_bytes = offset;
+            hdr.sections[i].length_bytes = sec_lens[i];
+            offset = bion::align_up_64( offset + sec_lens[i] );
+        }
+        hdr.total_file_bytes = offset;
+        out_bytes.assign( static_cast<size_t>( offset ), 0u );
+
+        write_bion_sections( hdr, out_bytes );
+
+        const Status fin = bion::finalize_header_v15( hdr, out_bytes.data(), offset );
+        if ( !fin.ok() )
+        {
+            out_bytes.clear();
+            return fin;
+        }
+        std::memcpy( out_bytes.data(), &hdr, sizeof( hdr ) );
+        return {};
+    }
+
+    bool CpuNeonFp64Backend::read_bion_sections( const bion::HeaderV15& hdr, const uint8_t* const file_bytes )
+    {
+        size_t cur = static_cast<size_t>( hdr.sections[bion::kSecTopologyHines].offset_bytes );
+        size_t end = cur + static_cast<size_t>( hdr.sections[bion::kSecTopologyHines].length_bytes );
+        bool ok = read_span( file_bytes, end, cur, active_mask_.data(), active_mask_.size() ) &&
+                  read_span( file_bytes, end, cur, syn_active_.data(), syn_active_.size() ) &&
+                  read_span( file_bytes, end, cur, syn_structural_lock_.data(), syn_structural_lock_.size() ) &&
+                  read_span( file_bytes, end, cur, prune_streak_.data(), prune_streak_.size() ) &&
+                  read_span( file_bytes, end, cur, parent_local_.data(), parent_local_.size() ) &&
+                  read_span( file_bytes, end, cur, cm_.data(), cm_.size() ) &&
+                  read_span( file_bytes, end, cur, g_axial_.data(), g_axial_.size() ) &&
+                  read_span( file_bytes, end, cur, syn_pre_neuron_.data(), syn_pre_neuron_.size() ) &&
+                  read_span( file_bytes, end, cur, syn_post_comp_.data(), syn_post_comp_.size() ) &&
+                  read_span( file_bytes, end, cur, syn_delay_ticks_.data(), syn_delay_ticks_.size() ) &&
+                  read_span( file_bytes, end, cur, syn_type_.data(), syn_type_.size() ) &&
+                  read_span( file_bytes, end, cur, w_init_.data(), w_init_.size() ) && cur == end;
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecFastState].offset_bytes );
+        end = cur + static_cast<size_t>( hdr.sections[bion::kSecFastState].length_bytes );
+        bion::FastStateHeader fhdr{};
+        ok = ok && read_pod( file_bytes, end, cur, fhdr );
+        // init() derived the ring depth from the header; a file that disagrees would index outside the ring.
+        if ( !ok || fhdr.delay_ring_depth != delay_ring_depth_ || fhdr.delay_ring_cursor >= delay_ring_depth_ )
+        {
+            return false;
+        }
+        tick_count_ = fhdr.tick_count;
+        last_dt_ms_ = fhdr.dt_ms;
+        last_fused_k_ = fhdr.fused_k;
+        delay_ring_cursor_ = fhdr.delay_ring_cursor;
+
+        ok = ok && read_span( file_bytes, end, cur, v_m_.data(), v_m_.size() ) &&
+             read_span( file_bytes, end, cur, gates_.data(), gates_.size() ) &&
+             read_span( file_bytes, end, cur, ion_pools_.data(), ion_pools_.size() ) &&
+             read_span( file_bytes, end, cur, w_curr_.data(), w_curr_.size() ) &&
+             read_span( file_bytes, end, cur, w_late_.data(), w_late_.size() ) &&
+             read_span( file_bytes, end, cur, e_ij_.data(), e_ij_.size() ) &&
+             read_span( file_bytes, end, cur, pre_trace_.data(), pre_trace_.size() ) &&
+             read_span( file_bytes, end, cur, post_trace_.data(), post_trace_.size() ) &&
+             read_span( file_bytes, end, cur, d_ring_.data(), d_ring_.size() ) && cur == end;
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecModifiers256Nt].offset_bytes );
+        end = cur + static_cast<size_t>( hdr.sections[bion::kSecModifiers256Nt].length_bytes );
+        ok = ok && read_span( file_bytes, end, cur, mod_table_256nt_.data(), mod_table_256nt_.size() ) && cur == end;
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecSlowBioCurator].offset_bytes );
+        end = cur + static_cast<size_t>( hdr.sections[bion::kSecSlowBioCurator].length_bytes );
+        CuratorVoiceState curator_state{};
+        ok = ok && read_pod( file_bytes, end, cur, mods_ ) && read_pod( file_bytes, end, cur, curator_state ) &&
+             read_pod( file_bytes, end, cur, rng_state_ ) &&
+             read_span( file_bytes, end, cur, firing_rate_ema_.data(), firing_rate_ema_.size() ) &&
+             read_span( file_bytes, end, cur, homeo_scale_.data(), homeo_scale_.size() ) && cur == end;
+        curator_.load_state( curator_state );
+
+        cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
+        end = cur + static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes );
+        ok = ok && read_span( file_bytes, end, cur, grn_matrix_.data(), grn_matrix_.size() ) && cur == end;
+        return ok;
+    }
+
+    bool CpuNeonFp64Backend::synapses_valid() const noexcept
+    {
+        for ( size_t s = 0u; s < syn_pre_neuron_.size(); ++s )
+        {
+            const bool index_ok = syn_pre_neuron_[s] < active_neurons_ && syn_post_comp_[s] < active_compartments_;
+            const bool delay_ok = syn_delay_ticks_[s] >= min_axonal_delay_ticks_ && syn_delay_ticks_[s] < delay_ring_depth_;
+            if ( !index_ok || !delay_ok || syn_type_[s] > 1u )
+            {
+                return false;
+            }
+        }
+        return all_in_range( w_init_, 0.0, kWeightMax ) && all_in_range( w_curr_, 0.0, kWeightMax ) &&
+               all_in_range( w_late_, 0.0, kWeightMax ) && all_finite( e_ij_ ) && all_finite( pre_trace_ );
+    }
+
+    bool CpuNeonFp64Backend::slow_state_valid() const noexcept
+    {
+        const std::array<double, 6> levels{ mods_.da, mods_.sht, mods_.ne, mods_.ach, mods_.adenosine, mods_.melatonin };
+        return std::all_of( levels.begin(), levels.end(), in_unit_range ) && all_finite( post_trace_ ) &&
+               all_in_range( firing_rate_ema_, 0.0, 1.0 ) && all_finite( homeo_scale_ ) && all_finite( mod_table_256nt_ ) &&
+               all_finite( grn_matrix_ );
+    }
+
+    Status CpuNeonFp64Backend::validate_state() const noexcept
+    {
+        if ( !std::isfinite( last_dt_ms_ ) || last_dt_ms_ <= 0.0 || last_fused_k_ == 0u || last_fused_k_ > min_axonal_delay_ticks_ )
+        {
+            return make_status( Errc::Invalid, "biocore invalid dt_ms or fused_k" );
+        }
+        const auto ref_ok = []( const double ref ) noexcept { return std::isfinite( ref ) && ref > 0.0; };
+        if ( !std::all_of( m_total_ref_mol_.begin(), m_total_ref_mol_.end(), ref_ok ) )
+        {
+            return make_status( Errc::Invalid, "biocore invalid m_total_ref_mol" );
+        }
+        if ( !validate_parents( comps_per_neuron_, parent_local_ ) || !validate_cable_params( cm_, g_axial_ ) )
+        {
+            return make_status( Errc::Invalid, "biocore cable parameter or parent index out of bounds" );
+        }
+        if ( !all_finite( v_m_ ) || !validate_gates( gates_ ) ||
+             !std::all_of( ion_pools_.begin(), ion_pools_.end(), validate_ion_pool ) )
+        {
+            return make_status( Errc::Invalid, "biocore membrane, gate or ion state out of range" );
+        }
+        if ( !synapses_valid() )
+        {
+            return make_status( Errc::Invalid, "biocore synapse index, delay, type or weight out of bounds" );
+        }
+        if ( !slow_state_valid() )
+        {
+            return make_status( Errc::Invalid, "biocore trace or slow state out of range" );
+        }
+        return {};
+    }
+
+    Status CpuNeonFp64Backend::import_bion_v15( const uint8_t* const file_bytes, const uint64_t file_len )
+    {
+        const Status valid = bion::validate_file_v15( file_bytes, file_len );
+        if ( !valid.ok() )
+        {
+            return valid;
+        }
+
+        bion::HeaderV15 hdr{};
+        std::memcpy( &hdr, file_bytes, sizeof( hdr ) );
+        const Status schema = bion::validate_schema_compatibility( hdr, kBioCoreSchemaHashV15 );
+        if ( !schema.ok() )
+        {
+            return schema;
+        }
+        if ( initialized_ )
+        {
+            const Status cont_in = validate_connectome_continuity( hdr.active_neurons, active_neurons_ );
+            const Status cont_live = validate_connectome_continuity( active_neurons_, hdr.active_neurons );
+            if ( !cont_in.ok() )
+            {
+                return cont_in;
+            }
+            if ( !cont_live.ok() )
+            {
+                return cont_live;
+            }
+        }
+
+        // Transactional parse into temporary instance so live state stays undamaged on any error.
+        CpuNeonFp64Backend tmp{};
+        const BioBackendInitConfig init_cfg{
+            hdr.active_neurons, hdr.active_compartments, hdr.active_synapses, hdr.min_axonal_delay_ticks, nullptr
+        };
+        const Status st = tmp.init( init_cfg );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        tmp.curator_ = curator_;  // keeps the CuratorVoice config; load_state() replaces its state
+        std::memcpy( tmp.m_total_ref_mol_.data(), hdr.m_total_ref_mol, sizeof( hdr.m_total_ref_mol ) );
+
+        if ( !tmp.read_bion_sections( hdr, file_bytes ) )
+        {
+            return make_status( Errc::Invalid, "biocore .bion v15 truncated or malformed section payload" );
+        }
+        const Status checked = tmp.validate_state();
+        if ( !checked.ok() )
+        {
+            return checked;
+        }
+        tmp.build_post_synaptic_csr();
+        tmp.sync_prev_soma_v();
+
+        *this = std::move( tmp );
+        return {};
+    }
+}  // namespace biocore

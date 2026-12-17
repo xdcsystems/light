@@ -92,6 +92,11 @@ int main( int argc, char** argv )
         { "bion_format", &test_bion_format },
         { "thermal_policy", &test_thermal_policy },
         { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
+        { "biocore", &test_biocore },
+        { "biocore_ab", &test_biocore_ab },
+        { "biocore_state", &test_biocore_state },
+        { "biocore_soak_16n", &test_biocore_soak_16n },
+        { "biocore_ion_soak_2h", &test_biocore_ion_soak_2h },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

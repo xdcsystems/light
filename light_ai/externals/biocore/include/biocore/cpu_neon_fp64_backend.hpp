@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MIT
+// externals/biocore/include/biocore/cpu_neon_fp64_backend.hpp
+// Deterministic IEEE-754 FP64 CPU reference BioCore engine (0 ULP A55 vs A76, 0 hot-path allocs, 0 RT PRNG calls).
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+#include "biocore/aosoa16_layout.hpp"
+#include "biocore/curator_voice.hpp"
+#include "biocore/hines_cn_sg.hpp"
+#include "core/bion_format.hpp"
+#include "core/status.hpp"
+
+namespace biocore
+{
+    // FNV-1a 64 of the schema text below. Change the text with any change of the layout or of the meaning of a field: an
+    // older snapshot is then rejected with Errc::Unsupported instead of being misread.
+    constexpr uint64_t schema_fnv1a_64( const std::string_view text ) noexcept
+    {
+        uint64_t hash = 14695981039346656037uLL;
+        for ( const char ch : text )
+        {
+            hash = ( hash ^ static_cast<uint8_t>( ch ) ) * 1099511628211uLL;
+        }
+        return hash;
+    }
+    inline constexpr uint64_t kBioCoreSchemaHashV15 =
+        schema_fnv1a_64( "biocore/v15/r2:topology,fast_state,mod256,slow+curator(remaining_ns,elapsed_ns),grn68" );
+    inline constexpr uint32_t kDefaultCompsPerNeuron = 3u;
+    inline constexpr uint32_t kDefaultMaxAxonalDelayTicks = 20u;
+    inline constexpr uint32_t kGrnGeneCount = 68u;
+    inline constexpr uint32_t kModTableEntries = 256u;
+
+    struct alignas( 8 ) FastStepConfig
+    {
+        double dt_ms = 0.05;        // 0.05 ms (ordered first: 0 implicit padding)
+        uint32_t fused_k = 10u;     // K = min(K_target[10..20], min_axonal_delay_ticks)
+        float da_delta = 0.0f;      // RPE for 20-50 Hz DA-STDP pass
+        uint8_t da_stdp_gate = 1u;  // 1 in Awake, 0 in QuietWatch (decouples DA_curiosity from STDP)
+        uint8_t run_slow_stdp = 0u;
+        uint8_t pad[2] = { 0u, 0u };
+    };
+    static_assert( sizeof( FastStepConfig ) == 24 );
+
+    struct alignas( 8 ) FastStepMetrics
+    {
+        double ion_drift_max = 0.0;  // max_ion(|sum(M_ion) - M_total_ref| / M_total_ref)
+        float wall_time_ms = 0.0f;
+        uint32_t spike_count = 0u;
+        uint32_t w_hot_bytes = 0u;  // <= 786432 (768 KiB), AoSoA-16 tile-aligned
+        uint8_t nan_inf_detected = 0u;
+        uint8_t pad[3] = { 0u, 0u, 0u };
+    };
+    static_assert( sizeof( FastStepMetrics ) == 24 );
+
+    struct alignas( 8 ) SensorySpikeBatch
+    {
+        const uint16_t* neuron_indices = nullptr;
+        std::size_t neuron_count = 0u;
+        const float* input_currents_na = nullptr;
+        std::size_t current_count = 0u;
+    };
+
+    struct BioBackendInitConfig
+    {
+        uint16_t active_neurons = 16u;
+        uint16_t active_compartments = 48u;
+        uint16_t active_synapses = 64u;
+        uint16_t min_axonal_delay_ticks = 10u;
+        const char* ocl_cache_dir = nullptr;
+    };
+
+    struct NeuromodulatorState
+    {
+        double da = 0.5;
+        double sht = 0.5;
+        double ne = 0.5;
+        double ach = 0.5;
+        double adenosine = 0.1;
+        double melatonin = 0.05;
+    };
+
+    // Extremes of one ion over all compartments (molar pool units), for telemetry and the soak gates.
+    struct IonLevels
+    {
+        double intra_min = 0.0;
+        double intra_max = 0.0;
+        double extra_min = 0.0;
+        double extra_max = 0.0;
+    };
+
+    struct StateDigest
+    {
+        uint64_t fnv1a_64 = 0uLL;
+        uint32_t crc32c = 0u;
+        uint64_t tick_count = 0uLL;
+        double ion_drift_max = 0.0;
+        double soma_v0_mv = 0.0;
+    };
+
+    class CpuNeonFp64Backend
+    {
+    public:
+        CpuNeonFp64Backend() noexcept = default;
+
+        // Builds a fresh state. Errc::Busy while a live >= 256N connectome is held, whatever the new size is:
+        // only an explicit reset() (after a checkpoint) discards it.
+        Status init( const BioBackendInitConfig& cfg );
+        // Drops the whole state, including CuratorVoice: the engine is as default-constructed.
+        void reset() noexcept;
+        bool holds_production_state() const noexcept
+        {
+            return initialized_ && active_neurons_ >= kMinProductionConnectomeNeurons;
+        }
+        Status run_canary() noexcept;
+
+        Status step_fused( const FastStepConfig& cfg,
+                           const SensorySpikeBatch& spikes,
+                           int retina_y8_dma_fd,
+                           int retina_release_fence_fd,
+                           FastStepMetrics& out ) noexcept;
+
+        // Canonical FP64 pull/push for SLEEP_CONSOLIDATION (0 ULP on CPU backend).
+        Status pull_dirty_for_sleep( double* canonical_fp64_out, std::size_t count ) const noexcept;
+        Status push_consolidated_topology_sync( const double* canonical_fp64_in, std::size_t count ) noexcept;
+
+        // Bit-exact .bion v15 serialization / transactional deserialization (0 ULP round-trip). The import parses and
+        // range-checks into a temporary engine and swaps only on success: on any error the live state is untouched. A live
+        // production connectome takes only a snapshot of its own size, a live smaller one only a snapshot below 256N: for
+        // anything else reset() first. The export refuses a state the import would reject (NaN, out of range).
+        Status export_bion_v15( uint64_t generation_id,
+                                uint64_t timestamp_utc_ns,
+                                std::vector<uint8_t>& out_bytes ) const;
+        Status import_bion_v15( const uint8_t* file_bytes, uint64_t file_len );
+
+        // Sleep consolidation FP64 ion renormalization hook.
+        void run_sleep_ion_renormalize( double out_delta_mol[kIonCount] ) noexcept;
+
+        StateDigest compute_state_digest() const noexcept;
+
+        bool initialized() const noexcept { return initialized_; }
+        uint16_t active_neurons() const noexcept { return active_neurons_; }
+        uint16_t active_compartments() const noexcept { return active_compartments_; }
+        uint16_t active_synapses() const noexcept { return active_synapses_; }
+        uint64_t tick_count() const noexcept { return tick_count_; }
+        uint32_t w_hot_bytes() const noexcept { return w_hot_bytes_; }
+        const bion::BioRngState& rng_state() const noexcept { return rng_state_; }
+        const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
+        CuratorVoice& curator() noexcept { return curator_; }
+        const CuratorVoice& curator() const noexcept { return curator_; }
+        double synapse_weight( size_t idx ) const noexcept;
+        double firing_rate_ema( size_t neuron ) const noexcept;
+        IonLevels ion_levels( uint32_t ion_idx ) const noexcept;
+
+    private:
+        void assign_arenas();
+        void init_topology_and_pools() noexcept;
+        void build_post_synaptic_csr();
+        void step_single_tick( const FastStepConfig& cfg, uint32_t& tick_spikes, uint8_t& nan_flag ) noexcept;
+        void apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept;
+        void apply_post_spike_ltp( uint16_t post_neuron, uint8_t da_stdp_gate ) noexcept;
+        void apply_homeostatic_pumps( size_t comp_idx, double dt_ms ) noexcept;
+        void apply_da_stdp_pass( float da_delta, uint8_t da_stdp_gate ) noexcept;
+        void update_neuromodulators( double dt_ms, uint32_t tick_spikes ) noexcept;
+        void write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept;
+        bool read_bion_sections( const bion::HeaderV15& hdr, const uint8_t* file_bytes );
+        Status validate_state() const noexcept;
+        bool synapses_valid() const noexcept;
+        bool slow_state_valid() const noexcept;
+        void sync_prev_soma_v() noexcept;
+
+    private:
+        bool initialized_ = false;
+        uint16_t active_neurons_ = 0u;
+        uint16_t comps_per_neuron_ = 0u;
+        uint16_t active_compartments_ = 0u;
+        uint16_t active_synapses_ = 0u;
+        uint16_t min_axonal_delay_ticks_ = 0u;
+        uint32_t delay_ring_depth_ = 0u;
+        uint32_t delay_ring_cursor_ = 0u;
+        uint32_t w_hot_bytes_ = 0u;
+        uint64_t tick_count_ = 0uLL;
+        double last_dt_ms_ = 0.05;
+        uint32_t last_fused_k_ = 10u;
+
+        std::array<double, kIonCount> m_total_ref_mol_{};
+        std::array<uint64_t, 6> active_mask_{};
+        std::array<uint64_t, 256> syn_active_{};
+        std::array<uint64_t, 256> syn_structural_lock_{};
+        NeuromodulatorState mods_{};
+        bion::BioRngState rng_state_{ { 0x9E3779B97F4A7C15uLL, 0xBF58476D1CE4E5B9uLL, 0x94D049BB133111EBuLL, 0x2545F4914F6CDD1DuLL },
+                                      0u,
+                                      0u };
+        CuratorVoice curator_{};
+
+        // Preallocated flat FP64 arenas (allocated once in init(); 0 hot-path allocations).
+        std::vector<int32_t> parent_local_;
+        std::vector<double> cm_;
+        std::vector<double> g_axial_;
+        std::vector<double> v_m_;
+        std::vector<HhGates> gates_;
+        std::vector<IonMolarPool> ion_pools_;
+        std::vector<double> comp_i_syn_;
+        std::vector<double> comp_g_tot_;
+        std::vector<double> comp_i_drive_;
+        std::vector<double> hines_diag_;
+        std::vector<double> hines_rhs_;
+        std::vector<double> hines_upper_;
+
+        std::vector<double> neuron_ext_current_;
+        std::vector<double> neuron_prev_v_;
+        std::vector<double> post_trace_;
+        std::vector<double> firing_rate_ema_;
+        std::vector<double> homeo_scale_;
+
+        std::vector<uint16_t> syn_pre_neuron_;
+        std::vector<uint16_t> syn_post_comp_;
+        std::vector<uint16_t> syn_delay_ticks_;
+        std::vector<uint8_t> syn_type_;
+        std::vector<uint8_t> prune_streak_;
+        std::vector<double> w_init_;
+        std::vector<double> w_curr_;
+        std::vector<double> w_late_;
+        std::vector<double> e_ij_;
+        std::vector<double> pre_trace_;
+
+        // Gather-CSR incoming synapses per post-synaptic neuron for O(in-degree) LTP on post spikes.
+        std::vector<uint32_t> post_syn_row_ptr_;
+        std::vector<uint16_t> post_syn_indices_;
+
+        std::vector<uint64_t> d_ring_;
+        std::vector<double> mod_table_256nt_;
+        std::vector<double> grn_matrix_;
+    };
+    static_assert( sizeof( CpuNeonFp64Backend ) < 32768 );
+}  // namespace biocore

@@ -30,6 +30,7 @@ template <std::size_t N>
 struct RunPlan
 {
     int repeat = 1;
+    std::string dump_hash_path;
     std::array<bool, N> selected {};
     std::string error;  // non-empty: a bad argument, exit 2
 };
@@ -84,6 +85,24 @@ namespace suite_runner_detail
             return "invalid count for --repeat: '" + std::string( count ) + "' (expected 1.." + std::to_string( kMaxRepeat ) + ")";
         return {};
     }
+
+    inline std::string take_dump_hash( int argc, const char* const* argv, int& i, std::string& out_path )
+    {
+        const std::string_view arg = argv[i];
+        const char* val = nullptr;
+        if ( arg == "--dump-hash" )
+        {
+            if ( i + 1 >= argc )
+                return "--dump-hash needs a file path";
+            val = argv[++i];
+        }
+        else
+            val = argv[i] + std::string_view( "--dump-hash=" ).size();
+        if ( val == nullptr || *val == '\0' )
+            return "--dump-hash path must not be empty";
+        out_path = val;
+        return {};
+    }
 }  // namespace suite_runner_detail
 
 template <std::size_t N>
@@ -97,6 +116,11 @@ RunPlan<N> plan_runs( const Suite ( &suites )[N], int argc, const char* const* a
         if ( arg == "--repeat" || arg.substr( 0, 9 ) == "--repeat=" )
         {
             plan.error = suite_runner_detail::take_repeat( argc, argv, i, plan.repeat );
+            continue;
+        }
+        if ( arg == "--dump-hash" || arg.substr( 0, 12 ) == "--dump-hash=" )
+        {
+            plan.error = suite_runner_detail::take_dump_hash( argc, argv, i, plan.dump_hash_path );
             continue;
         }
         if ( arg.substr( 0, 1 ) == "-" )
@@ -133,6 +157,7 @@ int run_suites( const char* prog, const Suite ( &suites )[N], int argc, const ch
     for ( int r = 0; r < plan.repeat; ++r )
     {
         TestRun t( err );
+        t.set_dump_hash_path( plan.dump_hash_path );
         for ( std::size_t k = 0; k < N; ++k )
         {
             if ( !plan.selected[k] )
