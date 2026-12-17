@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT
+// Unit tests for externals/biocore/include/biocore/grn68.hpp:
+// Slow-tick bounds, neutral fixed point, dynamic regulation under non-zero neuromodulatory input, publish-to-hot
+// writes only scalar buses, Section 4 FP64 round trip against a real .bion v15 export, backend low-frequency wiring.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "biocore/cpu_neon_fp64_backend.hpp"
+#include "biocore/grn68.hpp"
+#include "check.hpp"
+#include "core/bion_format.hpp"
+#include "suites.hpp"
+
+namespace
+{
+    void check_layout_and_init( TestRun& t )
+    {
+        CHECK_EQ( t, sizeof( biocore::Grn68ColdState ) % 64u, 0u );
+        CHECK_EQ( t, alignof( biocore::Grn68ColdState ), 64u );
+        biocore::Grn68ColdState s {};
+        biocore::grn68_init( s );
+        CHECK_EQ( t, s.slow_tick_s, 0.0 );
+        CHECK_EQ( t, s.homeo_scale_bus, 1.0 );
+        CHECK_EQ( t, s.plasticity_mult_bus, 1.0 );
+        for ( std::size_t i = 0u; i < biocore::kGrnGeneCount; ++i )
+        {
+            CHECK_EQ( t, s.gene_expression[i], 0.5 );
+            CHECK_EQ( t, s.gene_target[i], 0.5 );
+        }
+    }
+
+    void check_slow_tick_bounds( TestRun& t )
+    {
+        biocore::Grn68ColdState s {};
+        biocore::grn68_init( s );
+        for ( std::size_t i = 0u; i < biocore::kGrnGeneCount; ++i )
+        {
+            s.gene_target[i] = ( ( i & 1u ) != 0u ) ? 1.0 : 0.0;
+        }
+        const biocore::NeuromodulatorState mods {};
+        for ( int step = 0; step < 50; ++step )
+        {
+            biocore::grn68_slow_tick( s, 1.0, mods );
+        }
+        for ( std::size_t i = 0u; i < biocore::kGrnGeneCount; ++i )
+        {
+            CHECK( t, s.gene_expression[i] >= 0.0 && s.gene_expression[i] <= 1.0 );
+        }
+        CHECK( t, s.slow_tick_s > 0.0 );
+        const double before = s.slow_tick_s;
+        biocore::grn68_slow_tick( s, 0.0, mods );
+        biocore::grn68_slow_tick( s, -1.0, mods );
+        CHECK_EQ( t, s.slow_tick_s, before );
+    }
+
+    void check_neutral_and_dynamic( TestRun& t )
+    {
+        biocore::Grn68ColdState neutral {};
+        biocore::grn68_init( neutral );
+        const biocore::NeuromodulatorState rest {};
+        for ( int step = 0; step < 20; ++step )
+        {
+            biocore::grn68_slow_tick( neutral, 10.0, rest );
+        }
+        for ( std::size_t i = 0u; i < biocore::kGrnGeneCount; ++i )
+        {
+            CHECK_NEAR( t, neutral.gene_expression[i], 0.5, 1e-12 );
+        }
+        // +DA drives genes [0,34) up; +melatonin drives genes [34,68) down: the two buses move apart.
+        biocore::Grn68ColdState s {};
+        biocore::grn68_init( s );
+        biocore::NeuromodulatorState mods {};
+        mods.da = 0.9;
+        mods.melatonin = 0.6;
+        for ( int step = 0; step < 20; ++step )
+        {
+            biocore::grn68_slow_tick( s, 10.0, mods );
+        }
+        CHECK( t, s.gene_expression[0] > 0.55 );
+        CHECK( t, s.gene_expression[50] < 0.45 );
+        CHECK( t, s.homeo_scale_bus > 1.05 );
+        CHECK( t, s.plasticity_mult_bus < 0.95 );
+        // Matrix form: same model, every row regulated.
+        std::vector<double> m( static_cast<std::size_t>( biocore::kGrnGeneCount ) * 2u, 0.5 );
+        biocore::grn68_slow_tick_matrix( m.data(), 2u, 10.0, mods );
+        CHECK( t, m[0] > 0.5 );
+        CHECK( t, m[biocore::kGrnGeneCount + 50u] < 0.5 );
+    }
+
+    void check_publish_only_buses( TestRun& t )
+    {
+        biocore::Grn68ColdState s {};
+        biocore::grn68_init( s );
+        s.homeo_scale_bus = 1.2;
+        s.plasticity_mult_bus = 0.8;
+        s.gene_expression[5] = 0.123456;
+        std::vector<double> hot_homeo( 16u, -1.0 );
+        std::vector<double> hot_plast( 16u, -1.0 );
+        biocore::grn68_publish_to_hot( s, hot_homeo, hot_plast );
+        for ( std::size_t i = 0u; i < hot_homeo.size(); ++i )
+        {
+            CHECK_EQ( t, hot_homeo[i], 1.2 );
+            CHECK_EQ( t, hot_plast[i], 0.8 );
+        }
+    }
+
+    // Exports a real .bion v15 snapshot and returns the Section 4 slice bounds through off / len.
+    bool export_section4( const biocore::CpuNeonFp64Backend& b, std::vector<uint8_t>& bytes, std::size_t& off, std::size_t& len )
+    {
+        if ( !b.export_bion_v15( 7u, 8u, bytes ).ok() || bytes.size() < sizeof( bion::HeaderV15 ) )
+        {
+            return false;
+        }
+        bion::HeaderV15 hdr {};
+        std::memcpy( &hdr, bytes.data(), sizeof( hdr ) );
+        off = static_cast<std::size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
+        len = static_cast<std::size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes );
+        return off + len <= bytes.size();
+    }
+
+    void check_section4_bion_round_trip( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        CHECK( t, backend.init( { 16u, 48u, 64u, 10u, nullptr } ).ok() );
+        // Step past one GRN slow tick so the matrix is no longer the uniform 0.5 init.
+        const biocore::FastStepConfig cfg {};
+        biocore::FastStepMetrics out {};
+        const uint64_t calls = biocore::kGrnSlowTickPeriodTicks / cfg.fused_k;
+        for ( uint64_t i = 0u; i < calls; ++i )
+        {
+            static_cast<void>( backend.step_fused( cfg, biocore::SensorySpikeBatch {}, -1, -1, out ) );
+        }
+        const std::vector<double>& grn = backend.grn_matrix_view();
+        bool moved = false;
+        for ( const double v : grn )
+        {
+            moved = moved || v != 0.5;
+        }
+        CHECK( t, moved );
+
+        std::vector<uint8_t> bytes;
+        std::size_t off = 0u;
+        std::size_t len = 0u;
+        CHECK( t, export_section4( backend, bytes, off, len ) );
+        CHECK_EQ( t, len, biocore::grn68_section4_bytes( 16u ) );
+        CHECK_EQ( t, len, static_cast<std::size_t>( 68u * 16u * 8u ) );
+        std::vector<double> restored( grn.size(), 0.0 );
+        CHECK( t, biocore::grn68_deserialize_section4( restored.data(), 16u, bytes.data() + off, len ) );
+        CHECK( t, restored == grn );
+        std::vector<uint8_t> again( len, 0u );
+        CHECK_EQ( t, biocore::grn68_serialize_section4( restored.data(), 16u, again.data(), again.size() ), len );
+        CHECK( t, std::memcmp( again.data(), bytes.data() + off, len ) == 0 );
+
+        // The backend import reads Section 4 through the same codec: a full round trip keeps the matrix bit-exact.
+        biocore::CpuNeonFp64Backend twin {};
+        CHECK( t, twin.import_bion_v15( bytes.data(), bytes.size() ).ok() );
+        CHECK( t, twin.grn_matrix_view() == grn );
+    }
+
+    void check_section4_rejects_bad_payload( TestRun& t )
+    {
+        std::vector<double> m( static_cast<std::size_t>( biocore::kGrnGeneCount ) * 4u, 0.25 );
+        std::vector<uint8_t> buf( biocore::grn68_section4_bytes( 4u ), 0u );
+        CHECK_EQ( t, biocore::grn68_serialize_section4( m.data(), 4u, buf.data(), buf.size() ), buf.size() );
+        CHECK_EQ( t, biocore::grn68_serialize_section4( m.data(), 4u, buf.data(), buf.size() - 1u ), 0u );
+        std::vector<double> into( m.size(), 0.75 );
+        // Wrong length, out-of-range and NaN values are refused before any write.
+        CHECK( t, !biocore::grn68_deserialize_section4( into.data(), 4u, buf.data(), buf.size() - 8u ) );
+        const double bad[2] = { 1.5, std::nan( "" ) };
+        for ( const double v : bad )
+        {
+            std::vector<uint8_t> corrupt = buf;
+            std::memcpy( corrupt.data() + 8u, &v, sizeof( v ) );
+            CHECK( t, !biocore::grn68_deserialize_section4( into.data(), 4u, corrupt.data(), corrupt.size() ) );
+        }
+        CHECK_EQ( t, into[0], 0.75 );
+        CHECK( t, biocore::grn68_deserialize_section4( into.data(), 4u, buf.data(), buf.size() ) );
+        CHECK_EQ( t, into[1], 0.25 );
+    }
+}  // namespace
+
+void test_grn68( TestRun& t )
+{
+    check_layout_and_init( t );
+    check_slow_tick_bounds( t );
+    check_neutral_and_dynamic( t );
+    check_publish_only_buses( t );
+    check_section4_bion_round_trip( t );
+    check_section4_rejects_bad_payload( t );
+}

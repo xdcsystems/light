@@ -165,7 +165,10 @@ int run_suites( const char* prog, const Suite ( &suites )[N], int argc, const ch
             const int checks0 = t.checks();
             const int fails0 = t.failures();
             suites[k].run( t );
-            out << ( t.failures() == fails0 ? "ok    " : "FAIL  " ) << suites[k].name << " (" << t.checks() - checks0 << " checks)\n";
+            out << ( t.failures() == fails0 ? "ok    " : "FAIL  " )
+                << suites[k].name << " (" << t.checks() - checks0
+                << " checks)\n"
+                << std::flush;
         }
         out << prog << ": " << t.checks() << " checks, " << t.failures() << " failed\n";
         total_checks += t.checks();

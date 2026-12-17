@@ -132,6 +132,10 @@ add_executable(light_ai_tests
     test_biocore_state.cpp
     test_biocore_soak_16n.cpp
     test_biocore_ion_soak_2h.cpp
+    test_da_stdp_math.cpp
+    test_basal_ganglia.cpp
+    test_grn68.cpp
+    test_bio_engine_sleep.cpp
     test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
@@ -221,7 +225,9 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_tcp_pull_threads.cpp
     test_rtsp_jitter_threads.cpp
     test_ipc_mpmc_tsan.cpp
+    test_bio_engine_threads.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
+    ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
@@ -240,6 +246,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 target_link_options(light_ai_tests_tsan PRIVATE -fsanitize=thread)
 target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads)
+# BioEngine threads suite: the biocore sources are compiled into the TSan binary itself (instrumented), with the
+# CPU flavour (BIOCORE_ENABLE_OPENCL=0) and the project FP flags; never linked against light_ai::biocore_cpu.
+foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend bion_ab_writer bio_backend
+        da_stdp_math basal_ganglia grn68 bio_engine)
+    target_sources(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/src/${_bio_src}.cpp)
+endforeach()
+target_include_directories(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/include)
+target_compile_definitions(light_ai_tests_tsan PRIVATE BIOCORE_ENABLE_OPENCL=0 BIOCORE_HAS_UPSTREAM_HEADERS=0)
+target_compile_options(light_ai_tests_tsan PRIVATE ${LIGHT_AI_FP_FLAGS})
 
 enable_testing()
 add_test(NAME light_ai_tests COMMAND light_ai_tests)

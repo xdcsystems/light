@@ -156,6 +156,38 @@ namespace biocore
         double firing_rate_ema( size_t neuron ) const noexcept;
         IonLevels ion_levels( uint32_t ion_idx ) const noexcept;
 
+        // Sleep-consolidation accessors for BioEngine sync.
+        double get_m_total_ref_mol( std::size_t i ) const noexcept
+        {
+            return ( i < kIonCount ) ? m_total_ref_mol_[i] : 0.0;
+        }
+        // Live max relative ion drift; +Inf (fail closed) before init().
+        double compute_live_ion_drift_max() const noexcept;
+        uint16_t comps_per_neuron() const noexcept { return comps_per_neuron_; }
+        uint32_t delay_ring_depth() const noexcept { return delay_ring_depth_; }
+        const std::vector<double>& w_init_view() const noexcept { return w_init_; }
+        const std::vector<double>& w_late_view() const noexcept { return w_late_; }
+        const std::vector<uint8_t>& prune_streak_view() const noexcept { return prune_streak_; }
+        const std::vector<double>& grn_matrix_view() const noexcept { return grn_matrix_; }
+        const std::array<uint64_t, 256>& syn_active_view() const noexcept { return syn_active_; }
+        const std::array<uint64_t, 256>& syn_structural_lock_view() const noexcept { return syn_structural_lock_; }
+        bool synapse_active( std::size_t s ) const noexcept;
+        // True when every synapse touching the BG motor / gating slice [208, 256) carries FLAG_STRUCTURAL_LOCK (also
+        // true below 256N, where the slice does not exist).
+        bool motor_slice_locked() const noexcept;
+
+        // Sleep Phase C structural flush (caller holds the BioEngine commit lock). syn_active / w_late cover the first
+        // n synapses (n == active_synapses()). Validated before any write (Errc::Invalid, state untouched): a change of
+        // a structurally locked synapse, or a w_late outside [0, kWeightMax] / non-finite. Then a pruned synapse
+        // (active -> inactive) gets its bit cleared and w_curr / w_late / e_ij / prune_streak zeroed; a sprouted one
+        // (inactive -> active) gets its bit set and w_curr = w_late = the given w_late.
+        Status apply_sleep_synapse_commit( const uint64_t* syn_active, const double* w_late, std::size_t n ) noexcept;
+
+        // Test / diagnostic seams (never called by the runtime): break ion conservation of one compartment by
+        // adding delta_mol to its intracellular pool, and force one synapse's late/current weight and prune streak.
+        void debug_perturb_ion( std::size_t comp, uint32_t ion, double delta_mol ) noexcept;
+        void debug_set_synapse( std::size_t s, double w, uint8_t prune_streak ) noexcept;
+
     private:
         void assign_arenas();
         void init_topology_and_pools() noexcept;

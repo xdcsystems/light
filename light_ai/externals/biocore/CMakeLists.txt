@@ -47,6 +47,10 @@ set(BIOCORE_MIT_SOURCES
     src/cpu_neon_fp64_backend.cpp
     src/bion_ab_writer.cpp
     src/bio_backend.cpp
+    src/da_stdp_math.cpp
+    src/basal_ganglia.cpp
+    src/grn68.cpp
+    src/bio_engine.cpp
 )
 
 function(biocore_configure_target tgt ocl_enabled)
