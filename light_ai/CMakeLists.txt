@@ -232,3 +232,42 @@ add_executable(person_jitter
 )
 target_include_directories(person_jitter PRIVATE include)
 target_compile_options(person_jitter PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} -Wall -Wextra -Werror)
+
+# Stage 1 Bio-AI hardware & snapshot inspection tools (PR-1D)
+add_executable(bion_inspect
+    tools/bion_inspect.cpp
+    src/core/bion_format.cpp
+    src/core/crc32c.cpp
+)
+target_include_directories(bion_inspect PRIVATE include)
+target_compile_options(bion_inspect PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+if(OCL_HEADERS_ROOT)
+    set(LIGHT_AI_OCL_INCLUDE_DIR "${OCL_HEADERS_ROOT}")
+else()
+    set(LIGHT_AI_OCL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/externals/opencl_headers")
+endif()
+find_library(OPENCL_ICD_LIBRARY
+    NAMES OpenCL libOpenCL.so.1
+    PATHS /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/lib
+)
+if(NOT OPENCL_ICD_LIBRARY)
+    message(FATAL_ERROR "libOpenCL.so.1 not found for ocl_precompile.")
+endif()
+message(STATUS "OpenCL ICD:   ${OPENCL_ICD_LIBRARY}")
+
+add_executable(ocl_precompile
+    tools/ocl_precompile.cpp
+)
+target_include_directories(ocl_precompile SYSTEM PRIVATE "${LIGHT_AI_OCL_INCLUDE_DIR}")
+target_link_libraries(ocl_precompile PRIVATE "${OPENCL_ICD_LIBRARY}")
+target_compile_options(ocl_precompile PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+add_executable(rga2_smoke
+    tools/rga2_smoke.cpp
+)
+target_include_directories(rga2_smoke PRIVATE include)
+target_include_directories(rga2_smoke SYSTEM PRIVATE ${RGA_INCLUDE_DIRS})
+target_link_directories(rga2_smoke PRIVATE ${RGA_LIBRARY_DIRS})
+target_link_libraries(rga2_smoke PRIVATE ${RGA_LIBRARIES})
+target_compile_options(rga2_smoke PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})

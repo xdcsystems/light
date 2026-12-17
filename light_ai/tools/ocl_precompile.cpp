@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: MIT
+// tools/ocl_precompile.cpp -- verify Mali OpenCL 3.0 extensions, precompile kernels, and run DD canary.
+
+#define CL_TARGET_OPENCL_VERSION 300
+#include <CL/cl.h>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace
+{
+    constexpr int kExitOk = 0;
+    constexpr int kExitError = 1;
+    constexpr int kExitBadCli = 2;
+
+    void print_usage()
+    {
+        std::cerr << "Usage: ocl_precompile [--canary-only] [--kernel-dir <dir>] [--cache-dir <dir>]\n";
+    }
+
+    bool parse_args( const std::vector<std::string>& args,
+                     bool& out_canary_only,
+                     std::string& out_kernel_dir,
+                     std::string& out_cache_dir )
+    {
+        out_canary_only = false;
+        out_kernel_dir = "kernels";
+        out_cache_dir.clear();
+
+        for ( size_t i = 1U; i < args.size(); ++i )
+        {
+            const std::string& arg = args[i];
+            if ( arg == "--canary-only" )
+            {
+                out_canary_only = true;
+                continue;
+            }
+            if ( arg == "--kernel-dir" && i + 1U < args.size() )
+            {
+                ++i;
+                out_kernel_dir = args[i];
+                continue;
+            }
+            if ( arg == "--cache-dir" && i + 1U < args.size() )
+            {
+                ++i;
+                out_cache_dir = args[i];
+                continue;
+            }
+            return false;
+        }
+        return out_canary_only || !out_cache_dir.empty();
+    }
+
+    std::string read_device_string( cl_device_id device, const cl_device_info param )
+    {
+        size_t sz = 0U;
+        if ( clGetDeviceInfo( device, param, 0U, nullptr, &sz ) != CL_SUCCESS || sz == 0U )
+        {
+            return {};
+        }
+        std::string buf( sz, '\0' );
+        if ( clGetDeviceInfo( device, param, sz, buf.data(), nullptr ) != CL_SUCCESS )
+        {
+            return {};
+        }
+        const size_t nul_pos = buf.find( '\0' );
+        if ( nul_pos != std::string::npos )
+        {
+            buf.resize( nul_pos );
+        }
+        return buf;
+    }
+
+    bool has_extension_token( const std::string& extensions, const std::string& required )
+    {
+        std::istringstream iss( extensions );
+        std::string token;
+        while ( iss >> token )
+        {
+            if ( token == required )
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool select_gpu_device( cl_device_id& out_device )
+    {
+        cl_uint num_platforms = 0U;
+        if ( clGetPlatformIDs( 0U, nullptr, &num_platforms ) != CL_SUCCESS || num_platforms == 0U )
+        {
+            std::cerr << "Error: no OpenCL platforms found\n";
+            return false;
+        }
+        std::vector<cl_platform_id> platforms( num_platforms );
+        if ( clGetPlatformIDs( num_platforms, platforms.data(), nullptr ) != CL_SUCCESS )
+        {
+            std::cerr << "Error: clGetPlatformIDs failed\n";
+            return false;
+        }
+        for ( cl_platform_id platform : platforms )
+        {
+            cl_uint num_devices = 0U;
+            const cl_int rc = clGetDeviceIDs( platform, CL_DEVICE_TYPE_GPU, 1U, &out_device, &num_devices );
+            if ( rc == CL_SUCCESS && num_devices > 0U )
+            {
+                return true;
+            }
+        }
+        std::cerr << "Error: no OpenCL GPU device found\n";
+        return false;
+    }
+
+    bool verify_required_extensions( cl_device_id device )
+    {
+        const std::string dev_name = read_device_string( device, CL_DEVICE_NAME );
+        const std::string dev_ver = read_device_string( device, CL_DEVICE_VERSION );
+        const std::string ext_str = read_device_string( device, CL_DEVICE_EXTENSIONS );
+        if ( ext_str.empty() )
+        {
+            std::cerr << "Error: failed to read CL_DEVICE_EXTENSIONS\n";
+            return false;
+        }
+        const bool has_dma_buf = has_extension_token( ext_str, "cl_arm_import_memory_dma_buf" );
+        const bool has_sync_fd = has_extension_token( ext_str, "cl_khr_external_semaphore_sync_fd" );
+        if ( !has_dma_buf )
+        {
+            std::cerr << "Error: missing extension cl_arm_import_memory_dma_buf\n";
+        }
+        if ( !has_sync_fd )
+        {
+            std::cerr << "Error: missing extension cl_khr_external_semaphore_sync_fd\n";
+        }
+        if ( has_dma_buf && has_sync_fd )
+        {
+            std::cout << "OpenCL GPU: " << dev_name << " (" << dev_ver << ")\n";
+        }
+        return has_dma_buf && has_sync_fd;
+    }
+
+    bool read_text_file( const std::string& path, std::string& out_source )
+    {
+        std::ifstream ifs( path );
+        if ( !ifs.is_open() )
+        {
+            std::cerr << "Error: cannot open kernel source: " << path << "\n";
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        out_source = oss.str();
+        return !out_source.empty();
+    }
+
+    void print_build_log( cl_program program, cl_device_id device )
+    {
+        size_t log_size = 0U;
+        if ( clGetProgramBuildInfo( program, device, CL_PROGRAM_BUILD_LOG, 0U, nullptr, &log_size ) != CL_SUCCESS ||
+             log_size == 0U )
+        {
+            return;
+        }
+        std::string log_buf( log_size, '\0' );
+        if ( clGetProgramBuildInfo( program, device, CL_PROGRAM_BUILD_LOG, log_size, log_buf.data(), nullptr ) ==
+             CL_SUCCESS )
+        {
+            std::cerr << "OpenCL build log:\n" << log_buf << "\n";
+        }
+    }
+
+    bool save_program_binary( cl_program program, const std::string& cache_dir )
+    {
+        size_t bin_size = 0U;
+        if ( clGetProgramInfo( program, CL_PROGRAM_BINARY_SIZES, sizeof( size_t ), &bin_size, nullptr ) != CL_SUCCESS ||
+             bin_size == 0U )
+        {
+            std::cerr << "Error: clGetProgramInfo(CL_PROGRAM_BINARY_SIZES) failed\n";
+            return false;
+        }
+        std::vector<uint8_t> bin( bin_size );
+        unsigned char* bin_ptr = bin.data();
+        if ( clGetProgramInfo( program, CL_PROGRAM_BINARIES, sizeof( unsigned char* ), &bin_ptr, nullptr ) != CL_SUCCESS )
+        {
+            std::cerr << "Error: clGetProgramInfo(CL_PROGRAM_BINARIES) failed\n";
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories( cache_dir, ec );
+        if ( ec )
+        {
+            std::cerr << "Error: cannot create cache dir " << cache_dir << ": " << ec.message() << "\n";
+            return false;
+        }
+        const std::string out_path = cache_dir + "/dd_math.cl30.bin";
+        const std::string tmp_path = out_path + ".tmp";
+        {
+            std::ofstream ofs( tmp_path, std::ios::binary | std::ios::trunc );
+            if ( !ofs.is_open() )
+            {
+                std::cerr << "Error: cannot open binary cache output: " << tmp_path << "\n";
+                return false;
+            }
+            ofs.write( reinterpret_cast<const char*>( bin.data() ), static_cast<std::streamsize>( bin.size() ) );
+            ofs.flush();
+            if ( !ofs.good() )
+            {
+                std::cerr << "Error: short write to binary cache: " << tmp_path << "\n";
+                ofs.close();
+                std::filesystem::remove( tmp_path, ec );
+                return false;
+            }
+        }
+        std::filesystem::rename( tmp_path, out_path, ec );
+        if ( ec )
+        {
+            std::cerr << "Error: cannot finalize binary cache " << out_path << ": " << ec.message() << "\n";
+            std::filesystem::remove( tmp_path, ec );
+            return false;
+        }
+        std::cout << "Cached OpenCL binary: " << out_path << " (" << bin_size << " bytes)\n";
+        return true;
+    }
+
+    void release_ocl_resources( cl_mem buf_in,
+                                cl_mem buf_out,
+                                cl_kernel kernel,
+                                cl_program program,
+                                cl_command_queue queue,
+                                cl_context ctx )
+    {
+        if ( buf_out != nullptr )
+        {
+            clReleaseMemObject( buf_out );
+        }
+        if ( buf_in != nullptr )
+        {
+            clReleaseMemObject( buf_in );
+        }
+        if ( kernel != nullptr )
+        {
+            clReleaseKernel( kernel );
+        }
+        if ( program != nullptr )
+        {
+            clReleaseProgram( program );
+        }
+        if ( queue != nullptr )
+        {
+            clReleaseCommandQueue( queue );
+        }
+        if ( ctx != nullptr )
+        {
+            clReleaseContext( ctx );
+        }
+    }
+
+    bool execute_and_verify_canary( cl_context ctx,
+                                    cl_command_queue queue,
+                                    cl_kernel kernel,
+                                    cl_mem& buf_in,
+                                    cl_mem& buf_out )
+    {
+        const std::array<float, 4> host_in = {
+            1.0f,
+            std::ldexp( 1.0f, -24 ),
+            1.0f + std::ldexp( 1.0f, -23 ),
+            1.0f + std::ldexp( 1.0f, -23 )
+        };
+        std::array<float, 4> host_out = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const size_t buf_bytes = host_in.size() * sizeof( float );
+
+        cl_int err = CL_SUCCESS;
+        buf_in = clCreateBuffer( ctx, CL_MEM_READ_ONLY, buf_bytes, nullptr, &err );
+        if ( err != CL_SUCCESS || buf_in == nullptr )
+        {
+            std::cerr << "Error: clCreateBuffer(in) failed: " << err << "\n";
+            return false;
+        }
+        if ( clEnqueueWriteBuffer(
+                 queue, buf_in, CL_TRUE, 0U, buf_bytes, host_in.data(), 0U, nullptr, nullptr ) != CL_SUCCESS )
+        {
+            std::cerr << "Error: clEnqueueWriteBuffer failed\n";
+            return false;
+        }
+        buf_out = clCreateBuffer( ctx, CL_MEM_WRITE_ONLY, buf_bytes, nullptr, &err );
+        if ( err != CL_SUCCESS || buf_out == nullptr )
+        {
+            std::cerr << "Error: clCreateBuffer(out) failed: " << err << "\n";
+            return false;
+        }
+        if ( clSetKernelArg( kernel, 0U, sizeof( cl_mem ), &buf_in ) != CL_SUCCESS ||
+             clSetKernelArg( kernel, 1U, sizeof( cl_mem ), &buf_out ) != CL_SUCCESS )
+        {
+            std::cerr << "Error: clSetKernelArg failed\n";
+            return false;
+        }
+        const size_t global_size = 1U;
+        if ( clEnqueueNDRangeKernel( queue, kernel, 1U, nullptr, &global_size, nullptr, 0U, nullptr, nullptr ) !=
+             CL_SUCCESS )
+        {
+            std::cerr << "Error: clEnqueueNDRangeKernel failed\n";
+            return false;
+        }
+        if ( clEnqueueReadBuffer(
+                 queue, buf_out, CL_TRUE, 0U, buf_bytes, host_out.data(), 0U, nullptr, nullptr ) != CL_SUCCESS )
+        {
+            std::cerr << "Error: clEnqueueReadBuffer failed\n";
+            return false;
+        }
+
+        const float expected_tp_lo = std::fma( host_in[2], host_in[3], -( host_in[2] * host_in[3] ) );
+        const bool ts_ok = ( host_out[1] != 0.0f );
+        const bool tp_ok = ( host_out[3] == expected_tp_lo );
+        if ( !ts_ok || !tp_ok )
+        {
+            std::cerr << "Error: DD canary failed (ts.lo=" << host_out[1] << ", tp.lo=" << host_out[3]
+                      << ", expected=" << expected_tp_lo << ")\n";
+            return false;
+        }
+        std::cout << "DD canary PASS: ts.lo=" << host_out[1] << " tp.lo=" << host_out[3] << "\n";
+        return true;
+    }
+
+    cl_program build_cl30_program( cl_context ctx, cl_device_id device, const std::string& source )
+    {
+        cl_int err = CL_SUCCESS;
+        const char* src_ptr = source.c_str();
+        const size_t src_len = source.size();
+        cl_program program = clCreateProgramWithSource( ctx, 1U, &src_ptr, &src_len, &err );
+        if ( err != CL_SUCCESS || program == nullptr )
+        {
+            return nullptr;
+        }
+        err = clBuildProgram( program, 1U, &device, "-cl-std=CL3.0", nullptr, nullptr );
+        if ( err != CL_SUCCESS )
+        {
+            print_build_log( program, device );
+            clReleaseProgram( program );
+            return nullptr;
+        }
+        return program;
+    }
+
+    int run_ocl( const std::string& kernel_dir, const std::string& cache_dir, const bool canary_only )
+    {
+        cl_device_id device = nullptr;
+        std::string source;
+        if ( !select_gpu_device( device ) || !verify_required_extensions( device ) ||
+             !read_text_file( kernel_dir + "/dd_math.clh", source ) )
+        {
+            return kExitError;
+        }
+
+        cl_int err = CL_SUCCESS;
+        cl_context ctx = clCreateContext( nullptr, 1U, &device, nullptr, nullptr, &err );
+        cl_command_queue queue =
+            ( err == CL_SUCCESS && ctx != nullptr ) ? clCreateCommandQueueWithProperties( ctx, device, nullptr, &err ) : nullptr;
+        cl_program program = ( err == CL_SUCCESS && queue != nullptr ) ? build_cl30_program( ctx, device, source ) : nullptr;
+        cl_kernel kernel = nullptr;
+        cl_mem buf_in = nullptr;
+        cl_mem buf_out = nullptr;
+        bool ok = ( program != nullptr );
+
+        if ( ok )
+        {
+            kernel = clCreateKernel( program, "biocore_dd_canary", &err );
+            ok = ( err == CL_SUCCESS && kernel != nullptr ) &&
+                 execute_and_verify_canary( ctx, queue, kernel, buf_in, buf_out );
+        }
+        if ( ok && !canary_only && !cache_dir.empty() )
+        {
+            ok = save_program_binary( program, cache_dir );
+        }
+
+        release_ocl_resources( buf_in, buf_out, kernel, program, queue, ctx );
+        return ok ? kExitOk : kExitError;
+    }
+}  // namespace
+
+int main( int argc, char** argv )
+{
+    bool canary_only = false;
+    std::string kernel_dir;
+    std::string cache_dir;
+
+    if ( !parse_args( std::vector<std::string>( argv, argv + argc ), canary_only, kernel_dir, cache_dir ) )
+    {
+        print_usage();
+        return kExitBadCli;
+    }
+    return run_ocl( kernel_dir, cache_dir, canary_only );
+}
