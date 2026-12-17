@@ -22,6 +22,32 @@ endif()
 
 set(LIGHT_AI_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+# Standalone CPU-only BioCore target (BIOCORE_ENABLE_OPENCL=0, zero libmali/OpenCL deps)
+set(LIGHT_AI_CORE_INCLUDE_DIR "${LIGHT_AI_ROOT}/include" CACHE PATH "light_ai include/ directory")
+set(BIOCORE_BUILD_OPENCL_TARGET OFF CACHE BOOL "Disable OpenCL target in standalone tests" FORCE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(TARGET_CPU_FLAGS_LIST -march=armv8.2-a+dotprod+fp16+crc)
+endif()
+add_subdirectory(${LIGHT_AI_ROOT}/externals/biocore ${CMAKE_CURRENT_BINARY_DIR}/biocore)
+
+# The ODR guard of externals/biocore must really stop CMake: configure the probe project (configure only, nothing is
+# built) once per way to bring both flavours to one link line, and once with a single flavour as the control.
+foreach(_probe control direct via_public_lib)
+    execute_process(
+        COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/biocore_odr_probe
+                -B ${CMAKE_CURRENT_BINARY_DIR}/biocore_odr_probe/${_probe}
+                -DPROBE=${_probe} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+                -DLIGHT_AI_CORE_INCLUDE_DIR=${LIGHT_AI_ROOT}/include
+        RESULT_VARIABLE _probe_rc OUTPUT_VARIABLE _probe_out ERROR_VARIABLE _probe_out)
+    if(_probe STREQUAL "control" AND NOT _probe_rc EQUAL 0)
+        message(FATAL_ERROR "biocore ODR probe: the single-flavour control does not configure:\n${_probe_out}")
+    endif()
+    if(NOT _probe STREQUAL "control" AND (_probe_rc EQUAL 0 OR NOT _probe_out MATCHES "BIOCORE_OCL_MODE"))
+        message(FATAL_ERROR "biocore ODR guard is dead: '${_probe}' links biocore and biocore_cpu together:\n${_probe_out}")
+    endif()
+endforeach()
+message(STATUS "biocore ODR guard: OK (both flavours in one binary are rejected)")
+
 add_executable(light_ai_tests
     test_main.cpp
     test_check_harness.cpp
@@ -101,6 +127,11 @@ add_executable(light_ai_tests
     test_bion_format.cpp
     test_thermal_policy.cpp
     test_ipc_mpmc_tsan.cpp
+    test_biocore.cpp
+    test_biocore_ab.cpp
+    test_biocore_state.cpp
+    test_biocore_soak_16n.cpp
+    test_biocore_ion_soak_2h.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp
@@ -158,13 +189,13 @@ target_include_directories(light_ai_tests PRIVATE
 
 # -O2 after the -O3 of Release (the last -O wins): the ~100 TUs of the plain test binary build faster. light_ai itself
 # stays at -O3 (the root CMakeLists.txt).
-target_compile_options(light_ai_tests PRIVATE -Wall -Wextra -O2)
+target_compile_options(light_ai_tests PRIVATE -Wall -Wextra -O2 -fno-fast-math -ffp-contract=off -fno-math-errno)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     target_compile_options(light_ai_tests PRIVATE -march=armv8.2-a+dotprod+fp16+crc)
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(light_ai_tests PRIVATE Threads::Threads anl)  # anl: BufferedSocket's getaddrinfo_a
+target_link_libraries(light_ai_tests PRIVATE light_ai::biocore_cpu Threads::Threads anl)  # anl: BufferedSocket's getaddrinfo_a
 
 # Threaded suites under ThreadSanitizer (the SourceChannel hand-over, the
 # SourceProber thread against a detaching frame thread): a data

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT
+// externals/biocore/include/biocore/bio_backend.hpp
+// Static polymorphism BioBackend via std::variant + std::get_if (0 virtual, 0 std::visit, sizeof < 64 KiB).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <variant>
+
+#include "biocore/cpu_neon_fp64_backend.hpp"
+#include "biocore/flavour.hpp"
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+#include "biocore/mali_ocl3_backend.hpp"
+#endif
+#include "core/log.hpp"
+#include "core/non_copyable.hpp"
+#include "core/status.hpp"
+
+namespace biocore
+{
+    enum class BioBackendKind : uint8_t
+    {
+        CpuNeonFp64 = 0,
+        MaliOpenCl3 = 1,
+    };
+
+    inline namespace BIOCORE_FLAVOUR_NS
+    {
+        class BioBackend : private NonMovable<BioBackend>
+        {
+        public:
+            BioBackend( const Log& log, BioBackendKind initial_kind );
+
+            // init() and a switch to another backend return Errc::Busy while a live >= 256N connectome is held:
+            // checkpoint it, then cpu_backend()->reset().
+            Status init( const BioBackendInitConfig& cfg );
+            Status select_backend( BioBackendKind kind );
+            Status run_canary() noexcept;
+
+            Status step_fused( const FastStepConfig& cfg,
+                               const SensorySpikeBatch& spikes,
+                               int retina_y8_dma_fd,
+                               int retina_release_fence_fd,
+                               FastStepMetrics& out ) noexcept;
+
+            Status pull_dirty_for_sleep( double* canonical_fp64_out, std::size_t count ) const noexcept;
+            Status push_consolidated_topology_sync( const double* canonical_fp64_in, std::size_t count ) noexcept;
+
+            BioBackendKind active_kind() const noexcept;
+            const char* name() const noexcept;
+            CpuNeonFp64Backend* cpu_backend() noexcept;
+            const CpuNeonFp64Backend* cpu_backend() const noexcept;
+
+        private:
+            const Log* log_;
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+            std::variant<CpuNeonFp64Backend, MaliOpenCl3Backend> impl_;
+#else
+            std::variant<CpuNeonFp64Backend> impl_;
+#endif
+        };
+    }  // namespace BIOCORE_FLAVOUR_NS
+    static_assert( sizeof( BioBackend ) < 65536 );
+}  // namespace biocore

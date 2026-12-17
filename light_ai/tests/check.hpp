@@ -197,6 +197,8 @@ public:
 
     int checks() const { return checks_; }
     int failures() const { return failures_; }
+    void set_dump_hash_path( std::string_view p ) { dump_hash_path_ = std::string( p ); }
+    std::string_view dump_hash_path() const { return dump_hash_path_; }
 
 private:
     bool count( bool ok )
@@ -211,6 +213,7 @@ private:
     std::ostream& out_;
     int checks_ = 0;
     int failures_ = 0;
+    std::string dump_hash_path_;
 };
 
 #define CHECK( t, cond ) ( t ).check( ( cond ), #cond, __FILE__, __LINE__ )

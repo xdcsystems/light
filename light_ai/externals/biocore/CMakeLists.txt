@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: MIT
+# externals/biocore/CMakeLists.txt
+# Two-contour self-contained BioCore subproject (Master Plan v3.0 s1.4):
+#   - Contour A (first-party MIT): include/biocore/*.hpp + src/*.cpp, strict LIGHT_AI_WARN_FLAGS (-Werror),
+#     deterministic LIGHT_AI_FP_FLAGS (-fno-fast-math -ffp-contract=off -fno-math-errno), non-SYSTEM PUBLIC include.
+#   - Contour B (optional third-party upstream NC/R&D): resolved via BIOCORE_UPSTREAM_DIR or
+#     third_party/bioneuroncore/ if present; headers only as PRIVATE SYSTEM includes (no upstream TU is compiled in
+#     Stage 1), never committed to public MIT git.
+# Exports:
+#   - light_ai::biocore_cpu (PUBLIC BIOCORE_ENABLE_OPENCL=0, zero libmali/OpenCL deps)
+#   - light_ai::biocore     (PUBLIC BIOCORE_ENABLE_OPENCL=1, when BIOCORE_BUILD_OPENCL_TARGET=ON)
+# RULE: Never link both light_ai::biocore and light_ai::biocore_cpu into the same binary (ODR mismatch).
+
+cmake_minimum_required(VERSION 3.16)
+project(light_ai_biocore LANGUAGES CXX)
+
+option(BIOCORE_BUILD_OPENCL_TARGET "Build light_ai::biocore target with BIOCORE_ENABLE_OPENCL=1" ON)
+
+if(NOT DEFINED LIGHT_AI_CORE_INCLUDE_DIR OR LIGHT_AI_CORE_INCLUDE_DIR STREQUAL "")
+    set(LIGHT_AI_CORE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include" CACHE PATH "light_ai include/ directory")
+endif()
+
+if(NOT DEFINED LIGHT_AI_FP_FLAGS)
+    set(LIGHT_AI_FP_FLAGS -fno-fast-math -ffp-contract=off -fno-math-errno)
+endif()
+
+if(NOT DEFINED LIGHT_AI_WARN_FLAGS)
+    set(LIGHT_AI_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# Optional Contour B upstream discovery (zero hardcoded host paths; skipped cleanly when absent)
+set(_biocore_upstream_root "")
+if(DEFINED BIOCORE_UPSTREAM_DIR AND NOT BIOCORE_UPSTREAM_DIR STREQUAL "" AND IS_DIRECTORY "${BIOCORE_UPSTREAM_DIR}/include")
+    set(_biocore_upstream_root "${BIOCORE_UPSTREAM_DIR}")
+elseif(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bioneuroncore/include")
+    set(_biocore_upstream_root "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bioneuroncore")
+endif()
+
+if(NOT _biocore_upstream_root STREQUAL "")
+    message(STATUS "BioCore upstream reference dir detected (PRIVATE SYSTEM): ${_biocore_upstream_root}")
+endif()
+
+set(BIOCORE_MIT_SOURCES
+    src/aosoa16_layout.cpp
+    src/hines_cn_sg.cpp
+    src/curator_voice.cpp
+    src/cpu_neon_fp64_backend.cpp
+    src/bion_ab_writer.cpp
+    src/bio_backend.cpp
+)
+
+function(biocore_configure_target tgt ocl_enabled)
+    add_library(${tgt} STATIC ${BIOCORE_MIT_SOURCES})
+    target_compile_features(${tgt} PUBLIC cxx_std_17)
+    set_target_properties(${tgt} PROPERTIES CXX_EXTENSIONS OFF)
+
+    # First-party MIT headers are exported as regular (non-SYSTEM) PUBLIC includes so clang-tidy/warnings apply.
+    target_include_directories(${tgt} PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${LIGHT_AI_CORE_INCLUDE_DIR}"
+    )
+
+    if(NOT _biocore_upstream_root STREQUAL "")
+        target_include_directories(${tgt} SYSTEM PRIVATE "${_biocore_upstream_root}/include")
+        target_compile_definitions(${tgt} PRIVATE BIOCORE_HAS_UPSTREAM_HEADERS=1)
+    else()
+        target_compile_definitions(${tgt} PRIVATE BIOCORE_HAS_UPSTREAM_HEADERS=0)
+    endif()
+
+    target_compile_definitions(${tgt} PUBLIC BIOCORE_ENABLE_OPENCL=${ocl_enabled})
+    # ODR guard: CMake fails at generate time if one link line gets both biocore and biocore_cpu (tests/biocore_odr_probe).
+    # It does not see a flavour behind a PRIVATE static library: there the link itself fails (biocore/flavour.hpp).
+    set_property(TARGET ${tgt} PROPERTY INTERFACE_BIOCORE_OCL_MODE "${ocl_enabled}")
+    set_property(TARGET ${tgt} APPEND PROPERTY COMPATIBLE_INTERFACE_STRING BIOCORE_OCL_MODE)
+    target_compile_options(${tgt} PRIVATE
+        ${TARGET_CPU_FLAGS_LIST}
+        ${LIGHT_AI_FP_FLAGS}
+        ${LIGHT_AI_WARN_FLAGS}
+    )
+endfunction()
+
+biocore_configure_target(biocore_cpu 0)
+add_library(light_ai::biocore_cpu ALIAS biocore_cpu)
+
+if(BIOCORE_BUILD_OPENCL_TARGET)
+    biocore_configure_target(biocore 1)
+    add_library(light_ai::biocore ALIAS biocore)
+endif()

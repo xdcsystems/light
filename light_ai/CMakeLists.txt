@@ -122,6 +122,9 @@ separate_arguments(TARGET_CPU_FLAGS_LIST UNIX_COMMAND "${TARGET_CPU_FLAGS}")
 set(LIGHT_AI_FP_FLAGS -fno-fast-math -ffp-contract=off -fno-math-errno)
 set(LIGHT_AI_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
 
+# Two-contour self-contained BioCore subproject (light_ai::biocore + light_ai::biocore_cpu)
+add_subdirectory(externals/biocore)
+
 # SDK-free tracker object library shared by light_ai and person_jitter
 add_library(light_ai_tracker OBJECT
     src/core/tracker.cpp
