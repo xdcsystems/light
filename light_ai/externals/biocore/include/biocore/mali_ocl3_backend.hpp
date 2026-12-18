@@ -174,11 +174,22 @@ namespace biocore
         const MaliStepProfile& last_step_profile() const noexcept { return last_profile_; }
         // Blocking device readback into canonical FP64 order (DD hi + lo, AoSoA-16 -> flat); bench-only, allocates.
         Status export_parity_state( BiocoreParityState& out ) const noexcept;
+        // Window invariant telemetry of the last step_fused (device tiles reduced on the host, plus the host GRN check).
+        BioInvariantTelemetry last_invariant_telemetry() const noexcept { return last_telemetry_; }
+        // Test-only fault-injection seams: blocking device writes; call between steps (queue drained). gate_idx 0=m, 1=h, 2=n.
+        // The const seams change device buffers only (no host member), like pull_dirty_for_sleep reads them.
+        Status debug_set_gate( std::size_t neuron, uint32_t gate_idx, double value ) noexcept;
+        Status debug_set_vm( std::size_t comp, double v_mv ) const noexcept;
+        Status debug_set_grn( std::size_t idx, double value ) noexcept;
+        // Offsets the intra DD hi and lo components independently (no renormalization), to reach lo-only states.
+        Status debug_perturb_ion_dd( std::size_t comp, uint32_t ion, double delta_hi, double delta_lo ) const noexcept;
 
     private:
         Status init_impl( const BioBackendInitConfig& cfg );
         Status upload_sensory_currents( const SensorySpikeBatch& spikes, void** prof_event ) noexcept;
         Status readback_step_outputs( uint32_t fused_k, void** prof_event ) noexcept;
+        double ion_conservation_rel_err() const noexcept;
+        BioInvariantTelemetry reduce_invariant_tiles() const noexcept;
         Status finalize_step_metrics( const FastStepConfig& cfg,
                                       uint32_t base_cursor,
                                       double elapsed_ms,
@@ -218,6 +229,8 @@ namespace biocore
         bool ocl_profiling_ { false };
         std::array<void*, kMaliProfCommands> prof_events_ {};
         MaliStepProfile last_profile_ {};
+        BioInvariantTelemetry last_telemetry_ {};
+        uint32_t grn_flags_ { 0u };  // grn_invariant_flags( grn_matrix_ ), refreshed wherever grn_matrix_ changes
 
         std::array<double, kIonCount> m_total_ref_mol_ { 0.0, 0.0, 0.0, 0.0 };
         NeuromodulatorState mods_ {};

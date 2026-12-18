@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
+#include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/flavour.hpp"
 #include "biocore/grn68.hpp"
@@ -127,6 +128,8 @@ namespace biocore
             bool abort_requested() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
             double last_m_delta( std::size_t ion_idx ) const noexcept;
             bool last_run_logged_delta() const noexcept;
+            // Copy of the backend's last step_fused invariant telemetry; zeroed telemetry if the lock fails.
+            BioInvariantTelemetry last_invariant_telemetry() const noexcept;
             BioEngineCounts active_counts() const noexcept;
             double active_m_total_ref( std::size_t ion_idx ) const noexcept;
             uint64_t last_w_hot_bytes() const noexcept;

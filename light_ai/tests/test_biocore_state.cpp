@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -12,6 +15,7 @@
 #include <vector>
 
 #include "biocore/bio_backend.hpp"
+#include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/hines_cn_sg.hpp"
@@ -393,7 +397,7 @@ namespace
         cpu.debug_perturb_ion( 0u, 0u, nan );
         std::vector<uint8_t> bytes( 10u, 1u );
         CHECK_EQ( t, cpu.export_bion_v15( 1uLL, 0uLL, bytes ).code(), Errc::Invalid );
-        CHECK( t, bytes.empty() );
+        CHECK( t, bytes == std::vector<uint8_t>( 10u, 1u ) );  // every gate runs before out_bytes is touched
     }
 
     void check_transactional_init_and_step_guards( TestRun& t )
@@ -498,6 +502,167 @@ namespace
         CHECK_EQ( t, static_cast<uint8_t>( backend.active_kind() ), static_cast<uint8_t>( biocore::BioBackendKind::CpuNeonFp64 ) );
         CHECK( t, sink.str().find( "MaliOpenCl3 requested in CPU-only target" ) != std::string::npos );
     }
+
+    // ---- PR-VERIFY-1: inline invariant telemetry ----
+
+    Status step_ticks( biocore::CpuNeonFp64Backend& cpu, const uint32_t ticks, biocore::FastStepMetrics& m )
+    {
+        const biocore::FastStepConfig cfg{ 0.05, ticks, 0.0f, 1u, 0u, { 0u, 0u } };
+        return cpu.step_fused( cfg, biocore::SensorySpikeBatch{}, -1, -1, m );
+    }
+
+    void check_invariant_helpers( TestRun& t )
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        CHECK_EQ( t, biocore::vm_invariant_flags( 250.0 ), 0u );
+        CHECK_EQ( t, biocore::vm_invariant_flags( -250.0 ), 0u );
+        CHECK_EQ( t, biocore::vm_invariant_flags( 250.000001 ), biocore::kInvVmBound );
+        CHECK_EQ( t, biocore::vm_invariant_flags( nan ), biocore::kInvNonFinite );
+        CHECK_EQ( t, biocore::vm_invariant_flags( -inf ), biocore::kInvNonFinite );
+        CHECK_EQ( t, biocore::gate_invariant_flags( -0.01 ), biocore::kInvGateRange );
+        CHECK_EQ( t, biocore::gate_invariant_flags( 1.05 ), biocore::kInvGateRange );
+        CHECK_EQ( t, biocore::gate_invariant_flags( nan ), biocore::kInvNonFinite );
+        CHECK_EQ( t, biocore::gate_invariant_flags( 1.0 ), 0u );
+        CHECK_EQ( t, biocore::ion_invariant_flags( biocore::kIonCa, -1.0e-300 ), biocore::kInvIonNegCa );
+        CHECK_EQ( t, biocore::ion_invariant_flags( biocore::kIonCl, -0.0 ), 0u );
+        CHECK_EQ( t, biocore::ion_invariant_flags( biocore::kIonK, nan ), biocore::kInvNonFinite );
+        const double grn[3] = { 0.5, -0.1, 1.2 };
+        CHECK_EQ( t, biocore::grn_invariant_flags( grn, 1u ), 0u );
+        CHECK_EQ( t, biocore::grn_invariant_flags( grn, 3u ), biocore::kInvGrnNeg );
+        const double grn_nan[2] = { -0.1, nan };
+        CHECK_EQ( t, biocore::grn_invariant_flags( grn_nan, 2u ), biocore::kInvGrnNeg | biocore::kInvNonFinite );
+        CHECK( t, biocore::invariant_telemetry_clean( biocore::BioInvariantTelemetry{} ) );
+    }
+
+    void check_healthy_window_is_clean( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend cpu{};
+        CHECK( t, make_active_16n( cpu ).ok() );
+        const biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
+        CHECK_EQ( t, tel.flags, 0u );
+        CHECK_EQ( t, tel.fault_count, 0u );
+        CHECK( t, std::isfinite( tel.max_abs_vm ) && tel.max_abs_vm > 1.0f && tel.max_abs_vm <= biocore::kVmAbsMaxMv );
+        std::vector<uint8_t> bytes {};
+        CHECK( t, cpu.export_bion_v15( 1uLL, 0uLL, bytes ).ok() );
+        CHECK( t, !bytes.empty() );
+
+        biocore::CpuNeonFp64Backend fresh{};
+        CHECK( t, fresh.init( { 16u, 48u, 64u, 10u, nullptr } ).ok() );
+        CHECK( t, fresh.export_bion_v15( 1uLL, 0uLL, bytes ).ok() );  // telemetry is clean before tick 0
+        CHECK( t, !bytes.empty() );
+    }
+
+    void check_ion_swap_fires( TestRun& t )
+    {
+        // Opposite-sign move between two compartments: the pool total (and so the drift metric) stays exact,
+        // only the per-pool sign invariant can see it.
+        for ( uint32_t ion = 0u; ion < biocore::kIonCount; ++ion )
+        {
+            biocore::CpuNeonFp64Backend cpu{};
+            CHECK( t, cpu.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
+            const double move = biocore::kRestIntraMol[ion] + 0.5;  // pool 0 lands at -0.5 mol, pool 1 absorbs it
+            cpu.debug_perturb_ion_dd( 0u, ion, -move, 0.0 );
+            cpu.debug_perturb_ion_dd( 1u, ion, move, 0.0 );
+            biocore::FastStepMetrics m{};
+            const Status st = step_ticks( cpu, 1u, m );
+            const biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
+            CHECK( t, ( tel.flags & ( biocore::kInvIonNegFirst << ion ) ) != 0u );
+            CHECK( t, tel.fault_count >= 1u );
+            CHECK( t, !st.ok() || m.ion_drift_max < 1.0e-12 );  // invisible to the conservation metric
+            CHECK( t, st.ok() || ( tel.flags & biocore::kInvNonFinite ) != 0u );
+        }
+    }
+
+    void check_gate_and_grn_faults( TestRun& t )
+    {
+        const double gates[2] = { -0.01, 1.05 };
+        for ( const double g : gates )
+        {
+            biocore::CpuNeonFp64Backend cpu{};
+            CHECK( t, cpu.init( { 4u, 12u, 4u, 10u, nullptr } ).ok() );
+            cpu.debug_set_gate( 0u, 1u, g );
+            cpu.debug_set_gate( 2u, 0u, g );
+            cpu.debug_set_gate( 3u, 2u, g );
+            cpu.debug_set_grn( 0u, g * 2.0 );  // GRN faults raise a flag but never count as a compartment
+            biocore::FastStepMetrics m{};
+            CHECK( t, step_ticks( cpu, 2u, m ).ok() );
+            const biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
+            CHECK_EQ( t, tel.flags, biocore::kInvGateRange | biocore::kInvGrnNeg );
+            CHECK_EQ( t, tel.fault_count, 3u );
+        }
+    }
+
+    void check_vm_bound_and_nan( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend cpu{};
+        CHECK( t, cpu.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
+        cpu.debug_set_vm( 4u, -300.0 );
+        biocore::FastStepMetrics m{};
+        const Status st = step_ticks( cpu, 1u, m );
+        biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
+        CHECK( t, ( tel.flags & biocore::kInvVmBound ) != 0u );
+        CHECK( t, st.ok() || ( tel.flags & biocore::kInvNonFinite ) != 0u );
+        // V_m is scanned after each tick: the injected compartment relaxes towards rest but is still out of bounds.
+        const bool aborted = ( tel.flags & biocore::kInvNonFinite ) != 0u;
+        CHECK( t, aborted ? ( tel.max_abs_vm == 0.0f ) : ( tel.max_abs_vm > biocore::kVmAbsMaxMv && tel.max_abs_vm < 300.5f ) );
+
+        biocore::CpuNeonFp64Backend sick{};
+        CHECK( t, sick.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
+        CHECK( t, step_ticks( sick, 1u, m ).ok() );
+        const uint64_t ticks_before = sick.tick_count();
+        sick.debug_set_vm( 1u, std::numeric_limits<double>::quiet_NaN() );
+        m.spike_count = 55u;
+        CHECK_EQ( t, step_ticks( sick, 3u, m ).code(), Errc::Failed );
+        tel = sick.last_invariant_telemetry();
+        CHECK_EQ( t, tel.flags, biocore::kInvNonFinite );  // a NaN raises only the non-finite bit
+        CHECK( t, tel.fault_count >= 1u );
+        CHECK_EQ( t, tel.max_abs_vm, 0.0f );  // an aborted window reports no V_m maximum
+        CHECK_EQ( t, m.spike_count, 55u );
+        CHECK_EQ( t, sick.tick_count(), ticks_before );
+        CHECK( t, !sick.initialized() );
+    }
+
+    std::vector<uint8_t> read_file_bytes( const std::filesystem::path& path )
+    {
+        std::ifstream ifs( path, std::ios::binary );
+        return std::vector<uint8_t>( std::istreambuf_iterator<char>( ifs ), std::istreambuf_iterator<char>() );
+    }
+
+    void check_flagged_window_is_not_exported( TestRun& t )
+    {
+        const std::filesystem::path root = std::filesystem::path( "build" ) / "test_bion_inv_tmp";
+        std::error_code ec;
+        std::filesystem::remove_all( root, ec );
+        std::filesystem::create_directories( root, ec );
+        biocore::BionAbWriter writer( { root.string(), "", "", biocore::kBioCoreSchemaHashV15, 1024uLL } );
+        CHECK( t, writer.arm_fresh_state().ok() );
+
+        biocore::CpuNeonFp64Backend cpu{};
+        CHECK( t, make_active_16n( cpu ).ok() );
+        std::vector<uint8_t> good {};
+        CHECK( t, cpu.export_bion_v15( 1uLL, 0uLL, good ).ok() );
+        biocore::BionSlotId slot = biocore::BionSlotId::None;
+        CHECK( t, writer.write_next_slot( good.data(), good.size(), slot ).ok() );
+        const std::filesystem::path slot_path = root / ( slot == biocore::BionSlotId::SlotA ? "slot_A.bion" : "slot_B.bion" );
+        const std::vector<uint8_t> on_disk = read_file_bytes( slot_path );
+        CHECK( t, on_disk == good );
+
+        cpu.debug_set_gate( 5u, 0u, 1.05 );
+        biocore::FastStepMetrics m{};
+        CHECK( t, step_ticks( cpu, 1u, m ).ok() );
+        CHECK_EQ( t, cpu.last_invariant_telemetry().flags, biocore::kInvGateRange );
+        std::vector<uint8_t> bytes( 7u, 0xABu );
+        CHECK_EQ( t, cpu.export_bion_v15( 2uLL, 0uLL, bytes ).code(), Errc::Invalid );
+        CHECK( t, bytes == std::vector<uint8_t>( 7u, 0xABu ) );
+        CHECK( t, read_file_bytes( slot_path ) == on_disk );
+
+        // The next window starts from in-range state again: telemetry clears and checkpointing resumes.
+        CHECK( t, step_ticks( cpu, 1u, m ).ok() );
+        CHECK( t, biocore::invariant_telemetry_clean( cpu.last_invariant_telemetry() ) );
+        CHECK( t, cpu.export_bion_v15( 2uLL, 0uLL, bytes ).ok() );
+        std::filesystem::remove_all( root, ec );
+    }
 }  // namespace
 
 void test_biocore_state( TestRun& t )
@@ -516,4 +681,10 @@ void test_biocore_state( TestRun& t )
     check_live_connectome_guard( t );
     check_mali_request_is_logged( t );
     check_flavour_in_symbols( t );
+    check_invariant_helpers( t );
+    check_healthy_window_is_clean( t );
+    check_ion_swap_fires( t );
+    check_gate_and_grn_faults( t );
+    check_vm_bound_and_nan( t );
+    check_flagged_window_is_not_exported( t );
 }

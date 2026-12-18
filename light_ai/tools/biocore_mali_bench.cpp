@@ -32,6 +32,8 @@
 #include <vector>
 
 #include "biocore/bio_backend.hpp"
+#include "biocore/bio_invariant_telemetry.hpp"
+#include "biocore/hines_cn_sg.hpp"
 #include "biocore/retina_y8.hpp"
 #include "core/status.hpp"
 #include "media/dma_heap.hpp"
@@ -966,7 +968,8 @@ namespace
             const auto t0 = Clock::now();
             const bool stepped = gpu.step_fused( run_slow ? slow : fast, s.batch, frame_fd( rig, u ), rig.fence, m ).ok();
             samples[i] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
-            ok = ok && stepped && m.nan_inf_detected == 0U && drain_fence( rig.fence );
+            const bool clean = biocore::invariant_telemetry_clean( gpu.last_invariant_telemetry() );
+            ok = ok && stepped && clean && m.nan_inf_detected == 0U && drain_fence( rig.fence );
             drift_max = max_nan( drift_max, m.ion_drift_max );
             ++i;
         }
@@ -1217,6 +1220,159 @@ namespace
         return failures;
     }
 
+    // ---- PR-VERIFY-1: inline invariant telemetry (CPU fp64 reference vs Mali DD kernel) ----
+
+    constexpr uint32_t kInvSpikeSentinel = 0xC0FFEEU;  // a failed step must leave the caller's metrics untouched
+
+    void print_telemetry( const char* side, const biocore::BioInvariantTelemetry& tel, const Status& st )
+    {
+        std::cout << "    " << side << ": status=" << ( st.ok() ? "ok" : st.what() ) << " flags=0x" << std::hex << tel.flags << std::dec
+                  << " fault_count=" << tel.fault_count << " max_abs_vm=" << std::setprecision( 9 ) << tel.max_abs_vm
+                  << std::defaultfloat << " mV\n";
+    }
+
+    bool max_vm_parity( const biocore::BioInvariantTelemetry& c, const biocore::BioInvariantTelemetry& g ) noexcept
+    {
+        return std::fabs( static_cast<double>( c.max_abs_vm ) - static_cast<double>( g.max_abs_vm ) ) <= kVmParityLimitMv;
+    }
+
+    int check_invariant_healthy( const biocore::CpuNeonFp64Backend& cpu, const biocore::MaliOpenCl3Backend& gpu )
+    {
+        const biocore::BioInvariantTelemetry c = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry g = gpu.last_invariant_telemetry();
+        print_telemetry( "cpu", c, Status {} );
+        print_telemetry( "gpu", g, Status {} );
+        int failures = 0;
+        expect( c.flags == 0U && c.fault_count == 0U && g.flags == 0U && g.fault_count == 0U,
+                "healthy window: flags == 0 and fault_count == 0 (cpu + gpu)", failures );
+        expect( g.max_abs_vm > 1.0F && max_vm_parity( c, g ), "max_abs_vm cpu vs gpu <= 1e-3 mV", failures );
+        return failures;
+    }
+
+    // Expectation for one injected fault: `want` bits must be raised on both sides; `exact` also pins the whole
+    // mask, and a non-zero `count` pins fault_count. CPU and Mali must always agree on flags, fault_count and status.
+    struct InvariantCase
+    {
+        const char* label;
+        uint32_t want;
+        bool exact;
+        uint32_t count;
+    };
+
+    int check_invariant_outcome( const InvariantCase& ic,
+                                 const Status& sc,
+                                 const Status& sg,
+                                 const biocore::BioInvariantTelemetry& c,
+                                 const biocore::BioInvariantTelemetry& g )
+    {
+        int failures = 0;
+        expect( ( c.flags & ic.want ) == ic.want && ( g.flags & ic.want ) == ic.want, "expected bits raised (cpu + gpu)", failures );
+        expect( !ic.exact || c.flags == ic.want, "cpu flags exact", failures );
+        expect( ic.count == 0U || c.fault_count == ic.count, "cpu fault_count exact", failures );
+        expect( c.flags == g.flags && c.fault_count == g.fault_count, "gpu flags/fault_count == cpu", failures );
+        expect( sc.code() == sg.code(), "gpu step status == cpu step status", failures );
+        const bool cpu_nf = ( c.flags & biocore::kInvNonFinite ) != 0U;
+        expect( sc.ok() != cpu_nf, "Errc::Failed exactly when kInvNonFinite is raised", failures );
+        expect( max_vm_parity( c, g ), "max_abs_vm cpu vs gpu <= 1e-3 mV", failures );
+        return failures;
+    }
+
+    template <typename Inject>
+    int run_invariant_case( const std::string& cache_dir, const InvariantCase& ic, const Inject& inject )
+    {
+        std::cout << "  case: " << ic.label << '\n';
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        int failures = 0;
+        const bool ready = cpu.init( icfg ).ok() && gpu.init( icfg ).ok() && inject( cpu, gpu );
+        expect( ready, "init + fault injection (cpu + gpu)", failures );
+        if ( !ready )
+        {
+            return failures;
+        }
+        biocore::FastStepConfig cfg = make_step_config( 0U );
+        cfg.fused_k = 1U;
+        biocore::FastStepMetrics mc {};
+        biocore::FastStepMetrics mg {};
+        mc.spike_count = kInvSpikeSentinel;
+        mg.spike_count = kInvSpikeSentinel;
+        const Status sc = cpu.step_fused( cfg, biocore::SensorySpikeBatch {}, -1, -1, mc );
+        const Status sg = gpu.step_fused( cfg, biocore::SensorySpikeBatch {}, -1, -1, mg );
+        const biocore::BioInvariantTelemetry c = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry g = gpu.last_invariant_telemetry();
+        print_telemetry( "cpu", c, sc );
+        print_telemetry( "gpu", g, sg );
+        failures += check_invariant_outcome( ic, sc, sg, c, g );
+        expect( sg.ok() || ( mg.spike_count == kInvSpikeSentinel && gpu.tick_count() == 0U ),
+                "gpu failed step leaves out + tick_count untouched", failures );
+        expect( sc.ok() || ( mc.spike_count == kInvSpikeSentinel && cpu.tick_count() == 0U ),
+                "cpu failed step leaves out + tick_count untouched", failures );
+        return failures;
+    }
+
+    int run_invariant_ion_cases( const std::string& cache_dir )
+    {
+        int failures = 0;
+        const std::array<const char*, biocore::kIonCount> labels = { { "ion swap Na", "ion swap K", "ion swap Ca", "ion swap Cl" } };
+        for ( uint32_t ion = 0U; ion < biocore::kIonCount; ++ion )
+        {
+            // Opposite-sign move between compartments 0 and 1: the pool total is conserved, so only the sign check sees it.
+            const double move = biocore::kRestIntraMol[ion] + 0.5;
+            const InvariantCase ic { labels[ion], biocore::kInvIonNegFirst << ion, false, 0U };
+            failures += run_invariant_case(
+                cache_dir, ic, [ion, move]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+                    c.debug_perturb_ion_dd( 0U, ion, -move, 0.0 );
+                    c.debug_perturb_ion_dd( 1U, ion, move, 0.0 );
+                    return g.debug_perturb_ion_dd( 0U, ion, -move, 0.0 ).ok() && g.debug_perturb_ion_dd( 1U, ion, move, 0.0 ).ok();
+                } );
+        }
+        // Only the low word negative on the device: hi = float(rest) - float(rest) == 0 exactly, lo < 0. A sign test
+        // on hi alone would miss it; the CPU holds the same canonical value (-1e-9 mol) in fp64.
+        const double rest_ca = biocore::kRestIntraMol[biocore::kIonCa];
+        const double rest_ca_hi = static_cast<double>( static_cast<float>( rest_ca ) );
+        const InvariantCase lo_only { "ion dd lo-only negative (Ca)", biocore::kInvIonNegCa, false, 0U };
+        failures += run_invariant_case(
+            cache_dir, lo_only, [rest_ca, rest_ca_hi]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+                c.debug_perturb_ion_dd( 2U, biocore::kIonCa, -rest_ca, -1.0e-9 );
+                return g.debug_perturb_ion_dd( 2U, biocore::kIonCa, -rest_ca_hi, -1.0e-9 ).ok();
+            } );
+        return failures;
+    }
+
+    int run_invariant_range_cases( const std::string& cache_dir )
+    {
+        int failures = 0;
+        const std::array<double, 2> gates = { { -0.01, 1.05 } };
+        const std::array<const char*, 2> labels = { { "gate -0.01 x3 + grn < 0", "gate 1.05 x3 + grn > 1" } };
+        for ( std::size_t i = 0U; i < gates.size(); ++i )
+        {
+            const double v = gates[i];
+            // Three distinct soma compartments; the GRN fault raises its bit but never adds to fault_count.
+            const InvariantCase ic { labels[i], biocore::kInvGateRange | biocore::kInvGrnNeg, true, 3U };
+            failures += run_invariant_case( cache_dir, ic, [v]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+                c.debug_set_gate( 0U, 1U, v );
+                c.debug_set_gate( 2U, 0U, v );
+                c.debug_set_gate( 3U, 2U, v );
+                c.debug_set_grn( 0U, 2.0 * v );
+                return g.debug_set_gate( 0U, 1U, v ).ok() && g.debug_set_gate( 2U, 0U, v ).ok() && g.debug_set_gate( 3U, 2U, v ).ok() &&
+                       g.debug_set_grn( 0U, 2.0 * v ).ok();
+            } );
+        }
+        const InvariantCase vm_hi { "|V_m| = 300 mV", biocore::kInvVmBound, false, 0U };
+        failures += run_invariant_case( cache_dir, vm_hi, []( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+            c.debug_set_vm( 4U, -300.0 );
+            return g.debug_set_vm( 4U, -300.0 ).ok();
+        } );
+        const InvariantCase vm_nan { "V_m = NaN", biocore::kInvNonFinite, true, 0U };
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        failures += run_invariant_case( cache_dir, vm_nan, [nan]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+            c.debug_set_vm( 1U, nan );
+            return g.debug_set_vm( 1U, nan ).ok();
+        } );
+        return failures;
+    }
+
     int run_bench( const std::string& cache_dir )
     {
         print_environment();
@@ -1237,12 +1393,17 @@ namespace
         std::cout << "[parity] " << kNeurons << "N/" << kCompartments << "C/" << kSynapses << "S, " << kParitySteps
                   << " fused steps, fused_k=" << kFusedK << ", dt_ms=" << kDtMs << '\n';
         int failures = run_parity_steps( cpu, gpu );
+        std::cout << "[invariant parity] last window telemetry\n";
+        failures += check_invariant_healthy( cpu, gpu );
         std::cout << "[full-state parity]\n";
         failures += check_full_state( cpu, gpu, rest );
         std::cout << "[vm parity + round-trip]\n";
         failures += check_vm_parity( cpu, gpu );
         std::cout << "[fail-closed]\n";
         failures += check_fail_closed( cpu, gpu, cache_dir );
+        std::cout << "[invariants] inline telemetry: healthy window, injected faults, cpu vs gpu agreement\n";
+        failures += run_invariant_ion_cases( cache_dir );
+        failures += run_invariant_range_cases( cache_dir );
         std::cout << "[latency] warm-up >= " << kWarmupMinSteps << " steps and >= " << kWarmupMinMs << " ms, " << kLatencySteps
                   << " fused steps\n";
         failures += run_latency( cpu, gpu );

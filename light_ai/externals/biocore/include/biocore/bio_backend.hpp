@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <variant>
 
+#include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/flavour.hpp"
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
@@ -48,6 +49,8 @@ namespace biocore
 
             BioBackendKind active_kind() const noexcept;
             const char* name() const noexcept;
+            // Invariant telemetry of the most recent step_fused window (PR-VERIFY-1); zeroed before the first step.
+            BioInvariantTelemetry last_invariant_telemetry() const noexcept;
             CpuNeonFp64Backend* cpu_backend() noexcept;
             const CpuNeonFp64Backend* cpu_backend() const noexcept;
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )

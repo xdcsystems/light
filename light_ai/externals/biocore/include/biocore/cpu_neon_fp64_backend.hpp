@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
+#include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/curator_voice.hpp"
 #include "biocore/hines_cn_sg.hpp"
 #include "biocore/retina_y8.hpp"
@@ -252,12 +253,27 @@ namespace biocore
         // adding delta_mol to its intracellular pool, and force one synapse's late/current weight and prune streak.
         void debug_perturb_ion( std::size_t comp, uint32_t ion, double delta_mol ) noexcept;
         void debug_set_synapse( std::size_t s, double w, uint8_t prune_streak ) noexcept;
+        // PR-VERIFY-1 invariant-injection seams (tests / bench only): the HH gates of one neuron's soma (gate_idx 0 = m,
+        // 1 = h, 2 = n), one compartment's V_m, one flat grn_matrix_ entry; debug_perturb_ion_dd adds delta_hi then
+        // delta_lo (the Mali dd split) to one intracellular pool.
+        void debug_set_gate( std::size_t neuron, uint32_t gate_idx, double value ) noexcept;
+        void debug_set_vm( std::size_t comp, double v_mv ) noexcept;
+        void debug_set_grn( std::size_t idx, double value ) noexcept;
+        void debug_perturb_ion_dd( std::size_t comp, uint32_t ion, double delta_hi, double delta_lo ) noexcept;
+
+        // Invariant telemetry of the last step_fused() window (all zero before the first step). Populated on Errc::Ok
+        // and on the Errc::Failed non-finite path alike.
+        const BioInvariantTelemetry& last_invariant_telemetry() const noexcept { return last_telemetry_; }
 
     private:
         void assign_arenas();
         void init_topology_and_pools() noexcept;
         void build_post_synaptic_csr();
         void step_single_tick( const FastStepConfig& cfg, uint32_t& tick_spikes, uint8_t& nan_flag ) noexcept;
+        void scan_edge_invariants( BioInvariantTelemetry& tel, bool window_exit ) noexcept;
+        void scan_vm_invariants( BioInvariantTelemetry& tel ) noexcept;
+        Status run_fused_ticks( const FastStepConfig& cfg, BioInvariantTelemetry& tel, uint32_t& total_spikes ) noexcept;
+        double run_window_slow_passes( const FastStepConfig& cfg, uint64_t tick_before, BioInvariantTelemetry& tel ) noexcept;
         void apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept;
         void apply_post_spike_ltp( uint16_t post_neuron, uint8_t da_stdp_gate ) noexcept;
         void apply_homeostatic_pumps( size_t comp_idx, double dt_ms ) noexcept;
@@ -295,6 +311,8 @@ namespace biocore
                                       0u,
                                       0u };
         CuratorVoice curator_{};
+        BioInvariantTelemetry last_telemetry_{};
+        uint32_t grn_flags_ = 0u;  // grn_invariant_flags( grn_matrix_ ), refreshed wherever grn_matrix_ changes
 
         // Preallocated flat FP64 arenas (allocated once in init(); 0 hot-path allocations).
         std::vector<int32_t> parent_local_;
@@ -303,6 +321,7 @@ namespace biocore
         std::vector<double> v_m_;
         std::vector<HhGates> gates_;
         std::vector<IonMolarPool> ion_pools_;
+        std::vector<uint8_t> inv_comp_flags_;  // per-compartment invariant bits OR-ed over one step_fused window
         std::vector<double> comp_i_syn_;
         std::vector<double> comp_g_tot_;
         std::vector<double> comp_i_drive_;

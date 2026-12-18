@@ -170,6 +170,16 @@ namespace biocore
             return ( ion_idx < kIonCount ) ? last_delta_mol_[ion_idx] : 0.0;
         }
 
+        BioInvariantTelemetry BioEngine::last_invariant_telemetry() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() || ( backend_ == nullptr ) )
+            {
+                return BioInvariantTelemetry{};
+            }
+            return backend_->last_invariant_telemetry();
+        }
+
         bool BioEngine::last_run_logged_delta() const noexcept
         {
             const light_ai::platform::PosixLockGuard lk( commit_mutex_ );

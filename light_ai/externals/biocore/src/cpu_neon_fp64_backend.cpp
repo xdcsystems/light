@@ -378,6 +378,7 @@ namespace biocore
         v_m_.assign( active_compartments_, kRestVmMv );
         gates_.assign( active_compartments_, HhGates{} );
         ion_pools_.assign( active_compartments_, IonMolarPool{} );
+        inv_comp_flags_.assign( active_compartments_, uint8_t{ 0u } );
         comp_i_syn_.assign( active_compartments_, 0.0 );
         comp_g_tot_.assign( active_compartments_, 0.0 );
         comp_i_drive_.assign( active_compartments_, 0.0 );
@@ -406,6 +407,7 @@ namespace biocore
         d_ring_.assign( static_cast<size_t>( delay_ring_depth_ ) * 6u, 0uLL );
         mod_table_256nt_.assign( kModTableEntries, 1.0 );
         grn_matrix_.assign( static_cast<size_t>( kGrnGeneCount ) * static_cast<size_t>( active_neurons_ ), 0.5 );
+        grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
     }
 
     void CpuNeonFp64Backend::init_topology_and_pools() noexcept
@@ -641,6 +643,7 @@ namespace biocore
                                                        hines_upper_.data() );
             if ( !hines_ok || !all_compartments_finite( v_m_.data() + base, comps_per_neuron_ ) )
             {
+                inv_comp_flags_[base] = static_cast<uint8_t>( inv_comp_flags_[base] | kInvNonFinite );
                 nan_flag = 1u;
                 return;
             }
@@ -725,6 +728,100 @@ namespace biocore
         return {};
     }
 
+    // Window edges, bits OR-ed into inv_comp_flags_ and tel.flags. Entry: every soma's HH gates (rush_larsen clamps
+    // every later value to [0, 1], so later ticks cannot raise GateRange). Exit: both ion pools of every compartment.
+    void CpuNeonFp64Backend::scan_edge_invariants( BioInvariantTelemetry& tel, const bool window_exit ) noexcept
+    {
+        for ( size_t c = 0u; c < active_compartments_; ++c )
+        {
+            uint32_t local = 0u;
+            const IonMolarPool& pool = ion_pools_[c];
+            for ( uint32_t ion = 0u; window_exit && ion < kIonCount; ++ion )
+            {
+                local |= ion_invariant_flags( ion, pool.intra_mol[ion] ) | ion_invariant_flags( ion, pool.extra_mol[ion] );
+            }
+            if ( !window_exit && c % comps_per_neuron_ == 0u )  // the HH gates live on the soma compartment (lc == 0) only
+            {
+                const HhGates& g = gates_[c];
+                local |= gate_invariant_flags( g.m ) | gate_invariant_flags( g.h ) | gate_invariant_flags( g.n );
+            }
+            inv_comp_flags_[c] = static_cast<uint8_t>( inv_comp_flags_[c] | local );
+            tel.flags |= local;
+        }
+    }
+
+    // After every tick: V_m of every compartment (VmBound / NonFinite) and the running max of the finite |V_m|.
+    void CpuNeonFp64Backend::scan_vm_invariants( BioInvariantTelemetry& tel ) noexcept
+    {
+        float max_abs = tel.max_abs_vm;
+        for ( size_t c = 0u; c < active_compartments_; ++c )
+        {
+            const double v = v_m_[c];
+            const uint32_t local = vm_invariant_flags( v );
+            const float abs_v = static_cast<float>( std::fabs( v ) );
+            max_abs = ( std::isfinite( v ) && abs_v > max_abs ) ? abs_v : max_abs;
+            inv_comp_flags_[c] = static_cast<uint8_t>( inv_comp_flags_[c] | local );
+            tel.flags |= local;
+        }
+        tel.max_abs_vm = max_abs;
+    }
+
+    // Mirrors the Mali kernel's window scan: the soma gates on entry, V_m after every tick and the ion pools after the
+    // last tick only. A tick whose Hines solve fails (or yields NaN/Inf) marks that neuron's soma non-finite (the
+    // kernel's fault rule) and fails closed before the poisoned state is scanned; a non-finite entry gate also fails
+    // closed, after that first tick (so both backends count the same compartments).
+    Status CpuNeonFp64Backend::run_fused_ticks( const FastStepConfig& cfg, BioInvariantTelemetry& tel, uint32_t& total_spikes ) noexcept
+    {
+        std::fill( inv_comp_flags_.begin(), inv_comp_flags_.end(), uint8_t{ 0u } );
+        scan_edge_invariants( tel, false );
+        for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
+        {
+            uint32_t tick_spikes = 0u;
+            uint8_t nan_flag = 0u;
+            step_single_tick( cfg, tick_spikes, nan_flag );
+            if ( nan_flag != 0u )
+            {
+                tel.flags |= kInvNonFinite;
+                return make_status( Errc::Failed, "biocore NaN/Inf or Hines solver fault during step_fused" );
+            }
+            scan_vm_invariants( tel );
+            if ( k + 1u == cfg.fused_k )
+            {
+                scan_edge_invariants( tel, true );
+            }
+            if ( ( tel.flags & kInvNonFinite ) != 0u )
+            {
+                return make_status( Errc::Failed, "biocore non-finite state during step_fused" );
+            }
+            total_spikes += tick_spikes;
+            update_neuromodulators( cfg.dt_ms, tick_spikes );
+        }
+        return {};
+    }
+
+    // After a clean fused window: the optional DA-STDP pass, the low-frequency GRN loop (one regulated slow tick per
+    // kGrnSlowTickPeriodTicks fast ticks crossed) and the ion conservation drift; folds the GRN / drift flags into tel.
+    double CpuNeonFp64Backend::run_window_slow_passes( const FastStepConfig& cfg,
+                                                       const uint64_t tick_before,
+                                                       BioInvariantTelemetry& tel ) noexcept
+    {
+        if ( cfg.run_slow_stdp != 0u )
+        {
+            apply_da_stdp_pass( cfg.da_delta, cfg.da_stdp_gate );
+        }
+        const uint64_t slow_ticks = ( tick_count_ / kGrnSlowTickPeriodTicks ) - ( tick_before / kGrnSlowTickPeriodTicks );
+        if ( slow_ticks != 0uLL )
+        {
+            const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * cfg.dt_ms * 1.0e-3;
+            grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
+            grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
+        }
+        tel.flags |= grn_flags_;
+        const double ion_drift = compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
+        tel.flags |= std::isfinite( ion_drift ) ? 0u : kInvNonFinite;
+        return ion_drift;
+    }
+
     Status CpuNeonFp64Backend::step_fused( const FastStepConfig& cfg,
                                            const SensorySpikeBatch& spikes,
                                            const int retina_y8_dma_fd,
@@ -757,33 +854,31 @@ namespace biocore
             return ext_st;
         }
 
+        // Error path: tick_count_, delay_ring_cursor_, mods_ and `out` stay as they were; last_telemetry_ is populated.
         const uint64_t tick_before = tick_count_;
+        const uint32_t cursor_before = delay_ring_cursor_;
+        const NeuromodulatorState mods_before = mods_;
+        BioInvariantTelemetry tel{};
+        tel.flags = grn_flags_;
         uint32_t total_spikes = 0u;
-        uint8_t nan_flag = 0u;
-        for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
+        const Status run_st = run_fused_ticks( cfg, tel, total_spikes );
+        const double ion_drift = ( run_st.ok() && ( tel.flags & kInvNonFinite ) == 0u )
+                                     ? run_window_slow_passes( cfg, tick_before, tel )
+                                     : std::numeric_limits<double>::quiet_NaN();
+        tel.fault_count = static_cast<uint32_t>(
+            std::count_if( inv_comp_flags_.cbegin(), inv_comp_flags_.cend(), []( const uint8_t f ) { return f != 0u; } ) );
+        // An aborted window has no defined V_m maximum (this backend stops at the faulting neuron, the device does not):
+        // both backends report 0.
+        tel.max_abs_vm = ( tel.flags & kInvNonFinite ) != 0u ? 0.0f : tel.max_abs_vm;
+        last_telemetry_ = tel;
+        if ( !run_st.ok() || ( tel.flags & kInvNonFinite ) != 0u )
         {
-            uint32_t tick_spikes = 0u;
-            step_single_tick( cfg, tick_spikes, nan_flag );
-            if ( nan_flag != 0u )
-            {
-                initialized_ = false;
-                return make_status( Errc::Failed, "biocore NaN/Inf or Hines solver fault during step_fused" );
-            }
-            total_spikes += tick_spikes;
-            update_neuromodulators( cfg.dt_ms, tick_spikes );
-        }
-
-        if ( cfg.run_slow_stdp != 0u )
-        {
-            apply_da_stdp_pass( cfg.da_delta, cfg.da_stdp_gate );
-        }
-
-        // Low-frequency GRN loop: one regulated slow tick per kGrnSlowTickPeriodTicks fast ticks crossed.
-        const uint64_t slow_ticks = ( tick_count_ / kGrnSlowTickPeriodTicks ) - ( tick_before / kGrnSlowTickPeriodTicks );
-        if ( slow_ticks != 0uLL )
-        {
-            const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * cfg.dt_ms * 1.0e-3;
-            grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
+            tick_count_ = tick_before;
+            delay_ring_cursor_ = cursor_before;
+            mods_ = mods_before;
+            initialized_ = false;
+            return run_st.ok() ? make_status( Errc::Failed, "biocore non-finite GRN / ion conservation total during step_fused" )
+                               : run_st;
         }
 
         last_dt_ms_ = cfg.dt_ms;
@@ -791,12 +886,6 @@ namespace biocore
 
         const auto t1 = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
-        const double ion_drift = compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
-        if ( !std::isfinite( ion_drift ) )
-        {
-            initialized_ = false;
-            return make_status( Errc::Failed, "biocore non-finite ion conservation total during step_fused" );
-        }
         FastStepMetrics metrics{};
         metrics.ion_drift_max = ion_drift;
         metrics.wall_time_ms = static_cast<float>( elapsed_ms );
@@ -966,6 +1055,47 @@ namespace biocore
         }
     }
 
+    void CpuNeonFp64Backend::debug_perturb_ion_dd( const std::size_t comp,
+                                                   const uint32_t ion,
+                                                   const double delta_hi,
+                                                   const double delta_lo ) noexcept
+    {
+        if ( comp < ion_pools_.size() && ion < kIonCount )
+        {
+            ion_pools_[comp].intra_mol[ion] += delta_hi;
+            ion_pools_[comp].intra_mol[ion] += delta_lo;
+        }
+    }
+
+    void CpuNeonFp64Backend::debug_set_gate( const std::size_t neuron, const uint32_t gate_idx, const double value ) noexcept
+    {
+        const std::size_t soma = neuron * comps_per_neuron_;
+        if ( neuron < active_neurons_ && soma < gates_.size() && gate_idx < 3u )
+        {
+            HhGates& g = gates_[soma];
+            g.m = ( gate_idx == 0u ) ? value : g.m;
+            g.h = ( gate_idx == 1u ) ? value : g.h;
+            g.n = ( gate_idx == 2u ) ? value : g.n;
+        }
+    }
+
+    void CpuNeonFp64Backend::debug_set_vm( const std::size_t comp, const double v_mv ) noexcept
+    {
+        if ( comp < v_m_.size() )
+        {
+            v_m_[comp] = v_mv;
+        }
+    }
+
+    void CpuNeonFp64Backend::debug_set_grn( const std::size_t idx, const double value ) noexcept
+    {
+        if ( idx < grn_matrix_.size() )
+        {
+            grn_matrix_[idx] = value;
+            grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
+        }
+    }
+
     void CpuNeonFp64Backend::debug_set_synapse( const std::size_t s, const double w, const uint8_t prune_streak ) noexcept
     {
         if ( s < active_synapses_ && s < w_late_.size() )
@@ -1111,10 +1241,15 @@ namespace biocore
                                                 const uint64_t timestamp_utc_ns,
                                                 std::vector<uint8_t>& out_bytes ) const
     {
-        out_bytes.clear();
+        // Fail closed with zero mutation: out_bytes is cleared only once every gate below has passed.
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore cannot export uninitialized state" );
+        }
+        // PR-VERIFY-1: a window that raised any invariant bit (or a non-finite watchdog) is never checkpointed.
+        if ( !invariant_telemetry_clean( last_telemetry_ ) )
+        {
+            return make_status( Errc::Invalid, "biocore export refused: invariant telemetry flags set" );
         }
         // Never write what import_bion_v15() would refuse: a damaged state must not become the newest checkpoint.
         const Status sane = validate_state();
@@ -1122,6 +1257,7 @@ namespace biocore
         {
             return sane;
         }
+        out_bytes.clear();
 
         const std::array<size_t, bion::kSecCount> sec_lens = { {
             compute_topology_section_len( active_compartments_, active_synapses_ ),
@@ -1236,6 +1372,7 @@ namespace biocore
         cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
         end = cur + static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes );
         ok = ok && end >= cur && grn68_deserialize_section4( grn_matrix_.data(), active_neurons_, file_bytes + cur, end - cur );
+        grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         return ok;
     }
 

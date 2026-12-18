@@ -44,9 +44,11 @@ namespace
     constexpr uint32_t kMaxTiles = 24u;
     constexpr uint32_t kRbNanOff = 0u;
     constexpr uint32_t kRbIonOff = 24u;
-    constexpr uint32_t kRbSpkOff = 216u;
+    constexpr uint32_t kRbInvOff = 216u;  // invariant telemetry: flags[24], max |V_m| bits[24], fault count[24]
+    constexpr uint32_t kRbSpkOff = 288u;
     static_assert( kRbIonOff == kRbNanOff + kMaxTiles, "readback layout: ion partials follow NaN flags" );
-    static_assert( kRbSpkOff == kRbIonOff + ( kMaxTiles * 4u * 2u ), "readback layout: spikes follow ion partials" );
+    static_assert( kRbInvOff == kRbIonOff + ( kMaxTiles * 4u * 2u ), "readback layout: invariants follow ion partials" );
+    static_assert( kRbSpkOff == kRbInvOff + ( kMaxTiles * 3u ), "readback layout: spikes follow invariant telemetry" );
     static_assert( kMaxTiles * kTickNeurons == kRingWordsPerSlot * 64u, "ring tiles cover the 384-neuron pool" );
     static_assert( __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ushort ring tiles alias host ulong ring words" );
     constexpr uint32_t kMaxCompsPerNeuron = 8u;
@@ -1015,6 +1017,26 @@ namespace
         dd_ions_to_canonical( scratch, neurons, cpn, c_padded, out );
         return true;
     }
+
+    // Blocking read-modify-write of one DD float2 (hi, lo) at float index `first`; debug seams only (queue drained).
+    bool rmw_device_dd( cl_command_queue q, void* const buf, const std::size_t first, const double add_hi, const double add_lo,
+                        const bool replace )
+    {
+        std::array<float, 2u> dd { 0.0f, 0.0f };
+        const std::size_t off = first * sizeof( float );
+        if ( !replace && clEnqueueReadBuffer( q, as_mem( buf ), CL_TRUE, off, sizeof( dd ), dd.data(), 0u, nullptr, nullptr ) !=
+                             CL_SUCCESS )
+        {
+            return false;
+        }
+        // replace: (hi, lo) = split(add_hi); otherwise each component is offset independently (may denormalize on purpose).
+        const float split_hi = static_cast<float>( add_hi );
+        dd[0] = replace ? split_hi : static_cast<float>( static_cast<double>( dd[0] ) + add_hi );
+        dd[1] = replace ? static_cast<float>( add_hi - static_cast<double>( split_hi ) )
+                        : static_cast<float>( static_cast<double>( dd[1] ) + add_lo );
+        return clEnqueueWriteBuffer( q, as_mem( buf ), CL_TRUE, off, sizeof( dd ), dd.data(), 0u, nullptr, nullptr ) ==
+               CL_SUCCESS;
+    }
 }  // namespace
 
 namespace biocore
@@ -1064,6 +1086,7 @@ namespace biocore
         m_total_ref_mol_.fill( 0.0 );
         mods_ = NeuromodulatorState {};
         decltype( grn_matrix_ ) {}.swap( grn_matrix_ );
+        grn_flags_ = 0u;
         decltype( host_ext_current_ ) {}.swap( host_ext_current_ );
         decltype( host_ext_sum_ ) {}.swap( host_ext_sum_ );
         decltype( host_readback_ ) {}.swap( host_readback_ );
@@ -1146,6 +1169,7 @@ namespace biocore
         m_total_ref_mol_ = staging.m_total_ref_mol;
         mods_ = NeuromodulatorState {};
         grn_matrix_.swap( staging.grn_matrix );
+        grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         host_ext_current_.swap( staging.host_ext_current );
         host_ext_sum_.swap( staging.host_ext_sum );
         host_readback_.swap( staging.host_readback );
@@ -1484,18 +1508,9 @@ namespace biocore
         return finalize_step_metrics( cfg, base_cursor, elapsed_ms, out );
     }
 
-    Status MaliOpenCl3Backend::finalize_step_metrics( const FastStepConfig& cfg,
-                                                      const uint32_t base_cursor,
-                                                      const double elapsed_ms,
-                                                      FastStepMetrics& out ) noexcept
+    double MaliOpenCl3Backend::ion_conservation_rel_err() const noexcept
     {
-        // NaN flags first: on a fault (or rejected launch parameters) the ion and spike entries are stale.
-        const uint32_t* const nan_flags = host_readback_.data() + kRbNanOff;
-        if ( std::any_of( nan_flags, nan_flags + kMaxTiles, []( const uint32_t flag ) noexcept { return flag != 0u; } ) )
-        {
-            initialized_ = false;  // device state is poisoned: fail closed until re-init
-            return make_status( Errc::Failed, "biocore MaliOpenCl3 NaN/Inf detected" );
-        }
+        // Max relative drift of the DD per-tile ion totals against M_total_ref; NaN when any total is non-finite.
         const uint32_t num_wg = ceil_to_tile16( active_neurons_ ) / kTickNeurons;
         double max_rel_err = 0.0;
         for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
@@ -1513,13 +1528,56 @@ namespace biocore
             const double ref = m_total_ref_mol_[ion];
             if ( !std::isfinite( ref ) || !( ref > 0.0 ) || !std::isfinite( total_mol ) )
             {
-                initialized_ = false;  // device state is poisoned: fail closed until re-init
-                return make_status( Errc::Failed, "biocore MaliOpenCl3 non-finite ion conservation total" );
+                return std::numeric_limits<double>::quiet_NaN();
             }
             max_rel_err = std::max( max_rel_err, std::fabs( total_mol - ref ) / ref );
         }
+        return max_rel_err;
+    }
+
+    BioInvariantTelemetry MaliOpenCl3Backend::reduce_invariant_tiles() const noexcept
+    {
+        // Only the num_wg live tiles: the kernel's work-group 0 zeroes slots num_wg..kMaxTiles-1 every dispatch anyway.
+        const uint32_t num_wg = std::min( ceil_to_tile16( active_neurons_ ) / kTickNeurons, kMaxTiles );
+        BioInvariantTelemetry tel {};
+        uint32_t max_bits = 0u;
+        for ( uint32_t w = 0u; w < num_wg; ++w )
+        {
+            tel.flags |= host_readback_[kRbInvOff + w];
+            max_bits = std::max( max_bits, host_readback_[kRbInvOff + kMaxTiles + w] );
+            tel.fault_count += host_readback_[kRbInvOff + ( 2u * kMaxTiles ) + w];
+        }
+        // The kernel stores as_uint(fabs(v.hi)) of finite voltages only, so the bits are a non-negative finite float.
+        std::memcpy( &tel.max_abs_vm, &max_bits, sizeof( float ) );
+        return tel;
+    }
+
+    Status MaliOpenCl3Backend::finalize_step_metrics( const FastStepConfig& cfg,
+                                                      const uint32_t base_cursor,
+                                                      const double elapsed_ms,
+                                                      FastStepMetrics& out ) noexcept
+    {
+        // Invariant telemetry and NaN flags first: on a fault (or rejected launch parameters) the ion and spike entries
+        // are stale, so tick_count_ / delay_ring_cursor_ / mods_ / `out` stay untouched and only last_telemetry_ moves.
+        BioInvariantTelemetry tel = reduce_invariant_tiles();
+        tel.flags |= grn_flags_;
+        const uint32_t* const nan_flags = host_readback_.data() + kRbNanOff;
+        if ( std::any_of( nan_flags, nan_flags + kMaxTiles, []( const uint32_t flag ) noexcept { return flag != 0u; } ) )
+        {
+            tel.flags |= kInvNonFinite;
+        }
+        const double max_rel_err = ( tel.flags & kInvNonFinite ) == 0u ? ion_conservation_rel_err() : 0.0;
+        tel.flags |= std::isfinite( max_rel_err ) ? 0u : kInvNonFinite;
+        if ( ( tel.flags & kInvNonFinite ) != 0u )
+        {
+            tel.max_abs_vm = 0.0f;  // an aborted window has no defined V_m maximum (matches the FP64 reference)
+            last_telemetry_ = tel;
+            initialized_ = false;  // device state is poisoned: fail closed until re-init
+            return make_status( Errc::Failed, "biocore MaliOpenCl3 NaN/Inf detected" );
+        }
 
         const uint64_t tick_before = tick_count_;
+        const NeuromodulatorState mods_before = mods_;
         uint32_t total_spikes = 0u;
         for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
         {
@@ -1537,6 +1595,17 @@ namespace biocore
         {
             const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * cfg.dt_ms * 1.0e-3;
             grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
+            grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
+        }
+        tel.flags |= grn_flags_;
+        last_telemetry_ = tel;
+        if ( ( tel.flags & kInvNonFinite ) != 0u )
+        {
+            tick_count_ = tick_before;
+            delay_ring_cursor_ = base_cursor;
+            mods_ = mods_before;
+            initialized_ = false;
+            return make_status( Errc::Failed, "biocore MaliOpenCl3 non-finite GRN state after the slow tick" );
         }
 
         FastStepMetrics metrics {};
@@ -1573,6 +1642,60 @@ namespace biocore
             }
         }
         return {};
+    }
+
+    Status MaliOpenCl3Backend::debug_set_vm( const std::size_t comp, const double v_mv ) const noexcept
+    {
+        if ( !initialized_ || comps_per_neuron_ == 0u || comp >= active_compartments_ )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 debug_set_vm out of range or before init" );
+        }
+        const std::size_t slot = aosoa16_offset( static_cast<uint32_t>( comp / comps_per_neuron_ ),
+                                                 static_cast<uint32_t>( comp % comps_per_neuron_ ), comps_per_neuron_ );
+        return rmw_device_dd( as_queue( ocl_.queue ), ocl_.buf_v_m, slot * 2u, v_mv, 0.0, true )
+                   ? Status {}
+                   : make_status( Errc::Failed, "biocore MaliOpenCl3 debug_set_vm transfer failed" );
+    }
+
+    Status MaliOpenCl3Backend::debug_perturb_ion_dd( const std::size_t comp,
+                                                     const uint32_t ion,
+                                                     const double delta_hi,
+                                                     const double delta_lo ) const noexcept
+    {
+        if ( !initialized_ || comps_per_neuron_ == 0u || comp >= active_compartments_ || ion >= kIonCount )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 debug_perturb_ion_dd out of range or before init" );
+        }
+        const std::size_t slot = aosoa16_offset( static_cast<uint32_t>( comp / comps_per_neuron_ ),
+                                                 static_cast<uint32_t>( comp % comps_per_neuron_ ), comps_per_neuron_ );
+        const std::size_t io = ( static_cast<std::size_t>( ion ) * c_padded_ ) + slot;
+        return rmw_device_dd( as_queue( ocl_.queue ), ocl_.buf_ion_intra, io * 2u, delta_hi, delta_lo, false )
+                   ? Status {}
+                   : make_status( Errc::Failed, "biocore MaliOpenCl3 debug_perturb_ion_dd transfer failed" );
+    }
+
+    Status MaliOpenCl3Backend::debug_set_gate( const std::size_t neuron, const uint32_t gate_idx, const double value ) noexcept
+    {
+        if ( !initialized_ || neuron >= active_neurons_ || gate_idx >= 3u )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 debug_set_gate out of range or before init" );
+        }
+        const std::array<void*, 3u> bufs { ocl_.buf_gate_m, ocl_.buf_gate_h, ocl_.buf_gate_n };
+        const float g = static_cast<float>( value );
+        const bool ok = clEnqueueWriteBuffer( as_queue( ocl_.queue ), as_mem( bufs[gate_idx] ), CL_TRUE, neuron * sizeof( float ),
+                                              sizeof( float ), &g, 0u, nullptr, nullptr ) == CL_SUCCESS;
+        return ok ? Status {} : make_status( Errc::Failed, "biocore MaliOpenCl3 debug_set_gate transfer failed" );
+    }
+
+    Status MaliOpenCl3Backend::debug_set_grn( const std::size_t idx, const double value ) noexcept
+    {
+        if ( !initialized_ || idx >= grn_matrix_.size() )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 debug_set_grn out of range or before init" );
+        }
+        grn_matrix_[idx] = value;
+        grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
+        return Status {};
     }
 
     Status MaliOpenCl3Backend::export_parity_state( BiocoreParityState& out ) const noexcept
