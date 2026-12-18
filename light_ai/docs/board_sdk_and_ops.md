@@ -15,23 +15,23 @@ Never modify user-owned SDK source checkouts or `/usr/local` without explicit ap
 - **Include/library paths:** `CMakeLists.txt` resolves FFmpeg strictly from `LIGHT_AI_DEPS_PKGCONF_DIR` (`/opt/light_ai/deps/lib/pkgconfig`). `pkg_check_modules` caches in `CMakeCache.txt` (verify path changes in a fresh build dir).
 - **RKNN (`rknpu2`):** V2.5.0; `/usr/lib/librknnrt.so` (2.5.0); override header/library discovery via `-DRKNN_ROOT=/path/to/rknpu2`.
 - **Mali OpenCL 3.0 (`libOpenCL.so.1` / `libmali`):** Khronos ICD loader + ARM Mali G610 driver; clean-room headers vendored in `externals/opencl_headers`.
-- **Loader `DT_RPATH`:** `light_ai` and `light-ai-telemetry` link with strict `DT_RPATH=/opt/light_ai/deps/lib` (`--disable-new-dtags`, zero `RUNPATH`, zero `/usr/local/lib/libav*`) and enforce runtime `dl_iterate_phdr` verification (`rpath_verify`).
+- **Loader `DT_RPATH`:** `light_ai`, `light-ai-telemetry`, and the Bio-AI tools (`bion_inspect`, `ocl_precompile`, `rga2_smoke`, `biocore_mali_bench` when `BIOCORE_BUILD_OPENCL_TARGET=ON`) link with strict `DT_RPATH=/opt/light_ai/deps/lib` (`--disable-new-dtags`, zero `RUNPATH`, zero `/usr/local/lib/libav*`); `light_ai` and `light-ai-telemetry` additionally enforce startup `dl_iterate_phdr` verification (`rpath_verify`).
   Verify: `bash scripts/audit_licenses.sh` and `ldd build/light_ai | grep -E 'av|mpp|rga|rknn'`.
 
 ## `BUILD_ON_A76`, `isolcpus` & Two-Pass Tidy Internals
 - `BUILD_ON_A76` (resolved by `scripts/a76_env.sh` in `build.sh`, `test.sh`, `tidy_run.sh`; invalid value exits 2):
   - `auto` (default): A76 cores `4-7` if `a76_slot.sh --check` passes, else unpinned with 1-line reason.
   - `1`: strict (failed preflight exits 1); `0`: unpinned, no preflight.
-  - Each compile/tidy job takes 1 of 4 `flock` slots on `4-7` (`scripts/a76_slot.sh`, `-j4`); test binaries are never pinned.
+  - Each compile/tidy job takes 1 of 4 `flock` slots on `4-7` (`scripts/a76_slot.sh`, `-j4` for builds/tests; `min(4, MemAvailable/400 MB)` for tidy); in `scripts/test.sh`, only the two single-threaded BioCore soak suites (`biocore_ion_soak_2h`, `biocore_soak_16n`) take A76 slots when `BUILD_ON_A76=1` (all other test and TSan suites stay unpinned).
   - Launcher uses `CMAKE_RULE_LAUNCH_COMPILE` (kept out of `compile_commands.json`; never use `CMAKE_CXX_COMPILER_LAUNCHER`).
   - Preflight fails if `light_ai` / `light_ai*.service` runs or cpuset blocks `4-7` (`isolate_rt.sh on`).
   - Never override `isolcpus=4-7` / cpuset RT isolation (`isolate_rt.sh on`) or pin builds onto isolated RT cores with `taskset -c 0-7 ./scripts/build.sh`.
 - **Two-pass tidy:** self-test + `scripts/rules_lint.sh`, then `main` (`clang-tidy-11`, `.clang-tidy`, `tests/.clang-tidy`) and `rules` (pinned `clang-tidy==23.1.4` in `venv/`, `scripts/tidy_rules.yaml`: cognitive complexity 20, `misc-const-correctness`, `custom-*`).
-  Logs: `build/tidy/{src,tests}/<path>.log`, `build/tidy/rules/{src,tests}/<path>.log`, `build/tidy/selftest/`. Cache: `build/tidy-cache` (`TIDY_NO_CACHE=1`).
+  Logs: `build/tidy/{src,tests,externals,modules,tools}/<path>.log`, `build/tidy/rules/{src,tests,externals,modules,tools}/<path>.log`, `build/tidy/selftest/`. Cache: `build/tidy-cache` (`TIDY_NO_CACHE=1`).
 - **Editor `clangd`:** `venv/bin/clangd` (`22.1.1`) symlinked from `~/.local/bin/clangd`. Single-file check:
   `venv/bin/clangd --check=src/a.cpp 2>&1 | grep -E '^E\[[^]]*\] \['` (hints only; gate is authority).
 - **Unit tests:** `bash scripts/test.sh` (host-side, SDK-free). Single suite / flake hunt:
-  `./build/tests/light_ai_tests [substr...] [--repeat N]` (also `light_ai_tests_tsan`).
+  `./build/tests/light_ai_tests [substr...] [--exclude substr] [--repeat N]` (also `light_ai_tests_tsan`).
 
 ## Live Runs, Hardware Gates & USB Replug
 - **Live run:**
@@ -42,8 +42,8 @@ Never modify user-owned SDK source checkouts or `/usr/local` without explicit ap
 - **License, RPATH & Hardware Gates:**
   1. **License & RPATH audit:** `bash scripts/audit_licenses.sh` (verifies LGPL-3.0 `ffmpeg-rockchip`, strict `DT_RPATH=/opt/light_ai/deps/lib`, zero `orchestrator_evolution` symbols, and `public-hygiene`).
   2. **Mali OpenCL / BioCore gate** (PRs touching `externals/biocore/`, `kernels/`, `tools/ocl_precompile.cpp`, or `tools/biocore_mali_bench.cpp`):
-     - `./build/ocl_precompile` (atomic OpenCL binary cache build)
-     - `taskset -c 4 ./build/biocore_mali_bench --cache-dir /tmp/biocore_ocl_cache` (Mali G610 vs CPU NEON FP64 parity, ion conservation, and latency)
+     - `./build/ocl_precompile --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"` (atomic OpenCL binary cache build)
+     - `BUILD_ON_A76=1 bash scripts/a76_slot.sh ./build/biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"` (Mali G610 vs CPU NEON FP64 parity, ion conservation, and latency)
   3. **RGA2 DMA-BUF & NPU gate** (PRs touching `src/npu/`, `include/npu/`, `src/media/rga*`, or `src/app/pipeline.cpp`):
      - `./build/rga2_smoke` (never concurrent with `light_ai`)
      - Live `--pool 3` run >= 60 s

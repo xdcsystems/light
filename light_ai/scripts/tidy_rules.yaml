@@ -17,11 +17,15 @@
 # check here goes with a change of the probe.
 # Suppression: NOLINT(custom-...) and NOLINT(misc-const-correctness) only with a reason and only at the sites of
 # scripts/rules_allow.txt (scripts/rules_lint.sh fails on any other), never a NOLINTBEGIN / NOLINTEND range.
-# Scopes: every check covers src/, include/, tests/ and the headers under modules/ (the header filter), except:
+# Scopes: every check covers src/, include/, tests/, externals/biocore/, tools/, and modules/ (the header filter), except:
 #   custom-no-printf, custom-no-std-stream  not in the test harness (a file directly in tests/: check.hpp,
 #                                           test_main.cpp, ... print with them); custom-no-std-stream also not in
 #                                           src/main.cpp, the one owner of std::cout / std::cerr.
 #   custom-no-cpp-record                    only src/**/*.cpp (tests/*.cpp and .hpp headers are exempt).
+#   custom-no-c-parse                       strtol/strtoul/strtoll/strtoull/strtoimax/strtoumax in externals/biocore/
+#                                           and modules/{telemetry,curiosity,seed_evolve}/ (atoi and numeric *scanf are
+#                                           already caught tree-wide by cert-err34-c in the main pass).
+#   custom-no-throw-biocore                 only externals/biocore/ and modules/{telemetry,curiosity,seed_evolve}/.
 #   (clang-query takes a regex string as written: "[.]" for a dot, never "\\.")
 Checks: '-*,readability-function-cognitive-complexity,misc-const-correctness,custom-*'
 WarningsAsErrors: '*'
@@ -214,4 +218,25 @@ CustomChecks:
     Diagnostic:
       - BindName: d
         Message: "class/struct/union defined in a .cpp file: move the type to a header (.hpp) (CONTRIBUTING, Coding Rules)"
+        Level: Warning
+  # STL-first integer parsing: ban strtol/strtoul/strtoll/strtoull/strtoimax/strtoumax in externals/biocore/ and
+  # modules/{telemetry,curiosity,seed_evolve}/ (use std::from_chars). Unchecked atoi/atol/atoll/atof and numeric *scanf
+  # conversions are already enforced tree-wide by cert-err34-c in .clang-tidy (main pass). strtof/strtod remain allowed because
+  # Debian 11 GCC 10.2 / libstdc++ lacks floating-point std::from_chars.
+  - Name: no-c-parse
+    Query: |
+      match callExpr(isExpansionInFileMatching("/(externals/biocore|modules/(telemetry|curiosity|seed_evolve))/"), callee(functionDecl(anyOf(isExternC(), isExpansionInSystemHeader()), hasAnyName("::strtol", "::strtoul", "::strtoll", "::strtoull", "::strtoimax", "::strtoumax")))).bind("d")
+    Diagnostic:
+      - BindName: d
+        Message: "C integer parser in BioCore or runtime module: use std::from_chars (CONTRIBUTING, STL-First & Checked Parsing)"
+        Level: Warning
+  # Error model: no throw statements in BioCore or first-party runtime modules (return Status / Errc instead).
+  - Name: no-throw-biocore
+    Query: |
+      match cxxThrowExpr(isExpansionInFileMatching("/(externals/biocore|modules/(telemetry|curiosity|seed_evolve))/")).bind("d")
+      match callExpr(isExpansionInFileMatching("/(externals/biocore|modules/(telemetry|curiosity|seed_evolve))/"), callee(functionDecl(hasAnyName("::throw_on", "::std::rethrow_exception", "::std::throw_with_nested", "::std::rethrow_if_nested", "::std::stoi", "::std::stol", "::std::stoul", "::std::stoll", "::std::stoull", "::std::stof", "::std::stod", "::std::stold"), unless(isInAnonymousNamespace())))).bind("d")
+      match unresolvedLookupExpr(isExpansionInFileMatching("/(externals/biocore|modules/(telemetry|curiosity|seed_evolve))/"), hasAnyDeclaration(namedDecl(hasAnyName("::std::throw_with_nested", "::std::rethrow_if_nested")))).bind("d")
+    Diagnostic:
+      - BindName: d
+        Message: "throw in BioCore or runtime module: return Status (Errc) instead (CONTRIBUTING, Error & Exception Model)"
         Level: Warning
