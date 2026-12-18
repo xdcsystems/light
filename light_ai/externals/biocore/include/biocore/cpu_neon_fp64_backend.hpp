@@ -263,7 +263,7 @@ namespace biocore
         void apply_homeostatic_pumps( size_t comp_idx, double dt_ms ) noexcept;
         void apply_da_stdp_pass( float da_delta, uint8_t da_stdp_gate ) noexcept;
         void update_neuromodulators( double dt_ms, uint32_t tick_spikes ) noexcept;
-        void write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept;
+        bool write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept;
         bool read_bion_sections( const bion::HeaderV15& hdr, const uint8_t* file_bytes );
         Status validate_state() const noexcept;
         bool synapses_valid() const noexcept;

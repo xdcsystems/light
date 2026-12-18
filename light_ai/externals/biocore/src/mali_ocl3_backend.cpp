@@ -428,7 +428,7 @@ namespace
         {
             return true;
         }
-        return clEnqueueWriteBuffer( queue, as_mem( mem ), CL_TRUE, 0u, bytes, data, 0u, nullptr, nullptr ) == CL_SUCCESS;
+        return clEnqueueWriteBuffer( queue, as_mem( mem ), CL_FALSE, 0u, bytes, data, 0u, nullptr, nullptr ) == CL_SUCCESS;
     }
 
     void split_fp64_to_dd( const double val, float& out_hi, float& out_lo ) noexcept
@@ -501,7 +501,7 @@ namespace
             biocore::ring_max_axonal_delay_ticks( cfg.min_axonal_delay_ticks ),
             cfg.min_axonal_delay_ticks );
         const uint32_t max_delay_ticks = biocore::actual_max_axonal_delay_ticks( cfg.min_axonal_delay_ticks );
-        if ( ring_depth < max_delay_ticks + cfg.min_axonal_delay_ticks )
+        if ( ring_depth == 0u || ring_depth < max_delay_ticks + cfg.min_axonal_delay_ticks )
         {
             return make_status( Errc::Invalid, "biocore axonal delay too large for the delay ring" );
         }
@@ -634,7 +634,9 @@ namespace
             upload_buf( q, h.buf_firing_rate_ema, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_d_ring, d_ring_zero.data(), d_ring_zero.size() * sizeof( uint64_t ) ) &&
             upload_buf( q, h.buf_readback, staging.host_readback.data(), staging.host_readback.size() * sizeof( uint32_t ) );
-        return ok ? Status {} : make_status( Errc::Failed, "biocore MaliOpenCl3: compartment state upload failed" );
+        const cl_int fin = clFinish( q );
+        return ( ok && fin == CL_SUCCESS ) ? Status {}
+                                           : make_status( Errc::Failed, "biocore MaliOpenCl3: compartment state upload failed" );
     }
 
     uint32_t synthetic_post_neuron( const uint32_t s, const uint32_t neurons ) noexcept
@@ -753,7 +755,9 @@ namespace
             upload_buf( q, h.buf_w_late, w_init.data(), w_init.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_pre_trace, zeros_syn.data(), zeros_syn.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_e_ij, zeros_syn.data(), zeros_syn.size() * sizeof( float ) );
-        return ok ? Status {} : make_status( Errc::Failed, "biocore MaliOpenCl3: synapse CSR state upload failed" );
+        const cl_int fin = clFinish( q );
+        return ( ok && fin == CL_SUCCESS ) ? Status {}
+                                           : make_status( Errc::Failed, "biocore MaliOpenCl3: synapse CSR state upload failed" );
     }
 
     // Dynamic __local block of biocore_tick_neuron (kernel arg 36), comps = cpn * 16 tile compartments:
@@ -1659,17 +1663,15 @@ namespace biocore
             host_prev_v_[n] = static_cast<float>( canonical_fp64_in[static_cast<std::size_t>( n ) * comps_per_neuron_] );
         }
         cl_command_queue q = as_queue( ocl_.queue );
-        if ( !upload_buf( q, ocl_.buf_v_m, host_vm_dd_.data(), host_vm_dd_.size() * sizeof( float ) ) )
+        const bool vm_ok = upload_buf( q, ocl_.buf_v_m, host_vm_dd_.data(), host_vm_dd_.size() * sizeof( float ) );
+        const bool prev_ok =
+            vm_ok && upload_buf( q, ocl_.buf_neuron_prev_v, host_prev_v_.data(), host_prev_v_.size() * sizeof( float ) );
+        const cl_int fin = clFinish( q );
+        if ( !vm_ok || !prev_ok || fin != CL_SUCCESS )
         {
-            // A failed upload leaves GPU v_m undefined: fault the backend instead of stepping on partial state.
+            // A failed async upload or clFinish leaves GPU v_m/prev_v undefined: fault the backend instead of desyncing.
             initialized_ = false;
-            return make_status( Errc::Failed, "biocore MaliOpenCl3 push_consolidated_topology_sync v_m upload failed" );
-        }
-        if ( !upload_buf( q, ocl_.buf_neuron_prev_v, host_prev_v_.data(), host_prev_v_.size() * sizeof( float ) ) )
-        {
-            // GPU v_m already updated while prev_v failed: mark backend faulted so spike crossing cannot desync.
-            initialized_ = false;
-            return make_status( Errc::Failed, "biocore MaliOpenCl3 push_consolidated_topology_sync prev_v upload failed" );
+            return make_status( Errc::Failed, "biocore MaliOpenCl3 push_consolidated_topology_sync upload/clFinish failed" );
         }
         return {};
     }

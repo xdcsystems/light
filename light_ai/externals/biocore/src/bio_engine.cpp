@@ -65,6 +65,7 @@ namespace biocore
         Status BioEngine::init(
                 CpuNeonFp64Backend& backend, const uint16_t max_neurons, const uint16_t max_comps, const uint16_t max_syn )
         {
+            const std::lock_guard<std::mutex> lk( commit_mutex_ );
             if ( initialized_ )
             {
                 return make_status( Errc::Busy, "BioEngine already initialized" );
@@ -425,13 +426,13 @@ namespace biocore
             {
                 return make_status( Errc::Busy, "BioEngine::run_sleep_consolidation already running" );
             }
-            if ( !initialized_ || backend_ == nullptr )
-            {
-                phase_.store( SleepPhase::kIdle, std::memory_order_release );
-                return make_status( Errc::Failed, "BioEngine::run_sleep_consolidation before init()" );
-            }
             {
                 const std::lock_guard<std::mutex> lk( commit_mutex_ );
+                if ( !initialized_ || backend_ == nullptr )
+                {
+                    phase_.store( SleepPhase::kIdle, std::memory_order_release );
+                    return make_status( Errc::Failed, "BioEngine::run_sleep_consolidation before init()" );
+                }
                 last_run_logged_delta_ = false;
                 last_delta_mol_.fill( 0.0 );
             }

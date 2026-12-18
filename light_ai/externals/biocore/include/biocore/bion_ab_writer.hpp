@@ -88,7 +88,7 @@ namespace biocore
 
         private:
             BionSlotId choose_target_slot() const noexcept;
-            Status write_slot_atomic( BionSlotId slot, const uint8_t* file_bytes, uint64_t file_len ) const;
+            Status write_slot_atomic( BionSlotId slot, const uint8_t* file_bytes, uint64_t file_len );
             Status check_free_space( uint64_t file_len ) const noexcept;
             Status recover_from_emmc_backup( BionRecoveryResult& out );
             Status recover_from_seed_genome( BionRecoveryResult& out );

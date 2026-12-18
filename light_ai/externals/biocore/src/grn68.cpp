@@ -157,6 +157,15 @@ namespace biocore
             {
                 return 0u;
             }
+            const std::size_t count = static_cast<std::size_t>( kGrnGeneCount ) * n_active;
+            for ( std::size_t i = 0u; i < count; ++i )
+            {
+                const double v = grn_matrix[i];
+                if ( !std::isfinite( v ) || v < 0.0 || v > 1.0 )
+                {
+                    return 0u;
+                }
+            }
             std::memcpy( out, grn_matrix, bytes );
             return bytes;
         }
