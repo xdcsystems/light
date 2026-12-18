@@ -81,8 +81,20 @@ function(biocore_configure_target tgt ocl_enabled)
     # It does not see a flavour behind a PRIVATE static library: there the link itself fails (biocore/flavour.hpp).
     set_property(TARGET ${tgt} PROPERTY INTERFACE_BIOCORE_OCL_MODE "${ocl_enabled}")
     set_property(TARGET ${tgt} APPEND PROPERTY COMPATIBLE_INTERFACE_STRING BIOCORE_OCL_MODE)
+    set(_biocore_cpu_flags "")
+    if(DEFINED TARGET_CPU_FLAGS_LIST)
+        set(_biocore_cpu_flags ${TARGET_CPU_FLAGS_LIST})
+        if(_biocore_cpu_flags)
+            list(FILTER _biocore_cpu_flags EXCLUDE REGEX "^-mtune=")
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            list(APPEND _biocore_cpu_flags -mtune=cortex-a76)
+        endif()
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        set(_biocore_cpu_flags -march=armv8.2-a+dotprod+fp16+crc+rcpc+crypto -mtune=cortex-a76)
+    endif()
     target_compile_options(${tgt} PRIVATE
-        ${TARGET_CPU_FLAGS_LIST}
+        ${_biocore_cpu_flags}
         ${LIGHT_AI_FP_FLAGS}
         ${LIGHT_AI_WARN_FLAGS}
     )

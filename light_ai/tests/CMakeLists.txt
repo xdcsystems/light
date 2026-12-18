@@ -26,7 +26,7 @@ set(LIGHT_AI_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(LIGHT_AI_CORE_INCLUDE_DIR "${LIGHT_AI_ROOT}/include" CACHE PATH "light_ai include/ directory")
 set(BIOCORE_BUILD_OPENCL_TARGET OFF CACHE BOOL "Disable OpenCL target in standalone tests" FORCE)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(TARGET_CPU_FLAGS_LIST -march=armv8.2-a+dotprod+fp16+crc)
+    set(TARGET_CPU_FLAGS_LIST -march=armv8.2-a+dotprod+fp16+crc+rcpc+crypto)
 endif()
 add_subdirectory(${LIGHT_AI_ROOT}/externals/biocore ${CMAKE_CURRENT_BINARY_DIR}/biocore)
 
@@ -203,7 +203,7 @@ target_include_directories(light_ai_tests PRIVATE
 # stays at -O3 (the root CMakeLists.txt).
 target_compile_options(light_ai_tests PRIVATE -Wall -Wextra -O2 -fno-fast-math -ffp-contract=off -fno-math-errno)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    target_compile_options(light_ai_tests PRIVATE -march=armv8.2-a+dotprod+fp16+crc)
+    target_compile_options(light_ai_tests PRIVATE -march=armv8.2-a+dotprod+fp16+crc+rcpc+crypto)
 endif()
 
 find_package(Threads REQUIRED)
@@ -244,7 +244,7 @@ target_include_directories(light_ai_tests_tsan PRIVATE
 )
 target_compile_options(light_ai_tests_tsan PRIVATE -Wall -Wextra -fsanitize=thread -O1 -g)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    target_compile_options(light_ai_tests_tsan PRIVATE -march=armv8.2-a+dotprod+fp16+crc)
+    target_compile_options(light_ai_tests_tsan PRIVATE -march=armv8.2-a+dotprod+fp16+crc+rcpc+crypto)
 endif()
 target_link_options(light_ai_tests_tsan PRIVATE -fsanitize=thread)
 target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads)
