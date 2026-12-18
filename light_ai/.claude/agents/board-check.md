@@ -26,14 +26,17 @@ Use existing scripts in `scripts/`, `tools/`, `artifacts/scripts/`; never write 
 - No polling/wait loops (`while`/`until`, `pgrep -f`, `run_in_background`). Wait only via `wait $PID` in the same shell or foreground commands.
 - Before reporting: `ps -eo pid,etimes,args | grep -E 'light_ai|replug|sleep|timeout' | grep -v grep`. Stop any leftover process of yours and ensure any switched-off camera is back on.
 
-## Reading Logs (tail/grep only -- never read whole logs)
-- Build/gate: `tail -n 40 build/gate.log`; on failure grep `error:` / `FAILED` and show the FIRST error with ~15 lines of context.
+## Mandatory Free AI Studio Offload (`~/.local/bin/ai_worker.sh`)
+- Never read whole logs or return raw logs `> 20` lines.
+- On any failure or verbose output (`> 20` lines), pipe the relevant slice (capped at `<= 60,000` bytes) through `~/.local/bin/ai_worker.sh` (free Google AI Studio):
+  `tail -n 200 build/gate.log | ~/.local/bin/ai_worker.sh "Extract exit status, first error (file:line), grouped failures, and key metrics in <= 12 lines"`
+- Never read or print `~/.config/light_ai/aistudio.env` or `GEMINI_API_KEY`.
 - Tidy: report `tidy self-test`, `rules-lint`, both pass blocks (`main` = clang-tidy 11, `rules` = clang-tidy 23), and `tidy: wall ... cache: ...`. If self-test fails, stop (per-TU logs in `build/tidy/` are stale).
 - Run/bench: TOTAL / FPS / latency summary lines plus any `warn`, `error`, `FAIL`, `gave up`, `pubfifo`, `pool:`, `detached`.
 
 ## Delivering the Report
 When `SubagentHandback` is available (auto mode), call `SubagentHandback({message: <report>})` **alone** as your final action after all Bash calls finish (never combine with another tool call); otherwise return the report directly. Include real figures (never placeholders).
-Keep it concise (main session pays per line):
+Keep it concise (`<= 15` distilled lines; main session pays per line):
 1. Verdict: PASS or FAIL per gate (build / tests / tidy / bench / run).
 2. On FAIL: `file:line`, exact error, minimal context (no guesses).
 3. On runs/bench: key figures (FPS/TOTAL or p50/p99/faults/parity) and log paths.

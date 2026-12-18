@@ -51,3 +51,31 @@ and FPS figure). Distro packages stay installed: `librockchip-mpp1` 1.5.0, `libr
       sudo -n /usr/local/sbin/light-usb-replug on <busid>
   Camera may return as `/dev/video21` (check `list`). Root-owned copy of `scripts/usb_replug.sh`.
 - **Models:** `light_ai/misc/` (not in git; default `./misc/yolov5s_relu_int8_mmse_v5.rknn`).
+
+## Free Google AI Studio Worker (`~/.local/bin/ai_worker.sh`)
+
+`~/.local/bin/ai_worker.sh` offloads routine LLM tasks on CoolPi RK3588 (~15 MB RSS,
+stdlib Python 3, zero paid Claude quota) using `~/.config/light_ai/aistudio.env`
+internally via the `x-goog-api-key` HTTPS header.
+
+### Standard Usage Patterns (Compatible with Current Board Worker)
+- Pipe long build, test, or `clang-tidy` logs (`> 20` lines) via stdin:
+      tail -n 200 build/gate.log | ~/.local/bin/ai_worker.sh "Group failures by check/file:line in <= 12 lines"
+- First-pass static checklist on a staged diff before `commit-reviewer`:
+      git diff --staged | head -c 60000 | ~/.local/bin/ai_worker.sh "Check C++17 rules, stubs, NOLINT hacks, ASCII, SPDX, <=90 LOC"
+- Summarize multi-file code or draft Russian/English status reports:
+      git log -n 5 --stat | ~/.local/bin/ai_worker.sh "Draft a concise Russian progress summary (<= 10 lines)"
+
+### Active Free-Tier Model Pool (Verified Dec 2026)
+Quotas (RPM, TPM, RPD resetting at midnight Pacific Time) are enforced per Google Cloud
+project and per model. Failing over across distinct free-tier models on HTTP 429/503
+with exponential backoff multiplies daily capacity:
+- Fast pool: `gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite` -> `gemini-3.6-flash` -> `gemma-4-26b-a4b-it`
+- Deep pool (diffs, static review, reports): `gemini-3.8-flash` -> `gemini-4-hydrogen` -> `gemini-3.6-flash` -> `gemma-4-31b-it`
+- Do NOT use deprecated `gemini-2.5-flash` / `gemini-2.5-pro` (shut down 2026-12-01) or paid-only `gemini-4-carbon` / `gemini-4-neon`.
+- Omit deprecated `temperature`/`top_p`/`top_k` on Gemini 3.5+/4; use `thinking_level: "minimal"` on `gemini-3.5-flash-lite` and `"low"` on `gemini-3.8-flash`/`gemini-4-hydrogen`.
+
+### Secret Hygiene & Free-Tier Data Rules
+- NEVER read, grep, echo, or log `~/.config/light_ai/aistudio.env` or `GEMINI_API_KEY`.
+- NEVER pipe `.env` files, API keys, SSH keys, or private tokens into `ai_worker.sh` (Free Tier prompts may be used to improve Google products).
+- Cap stdin payloads to `<= 60,000` bytes (`head -c 60000` / `tail -c 60000`) to stay well within Free-Tier TPM.

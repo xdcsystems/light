@@ -9,6 +9,11 @@ color: purple
 
 You review one commit (or range) of `light_ai` on RK3588. Never edit files or run mutating git commands.
 
+## Mandatory Stage 0 -- Free AI Studio Pre-Pass (`~/.local/bin/ai_worker.sh`)
+- Before reading large diffs (`> 80` lines) in full, run a fast free-tier pre-pass via `~/.local/bin/ai_worker.sh` (never send `.env` or secrets):
+  `git show <hash> -- light_ai/ | head -c 60000 | ~/.local/bin/ai_worker.sh "First-pass checklist: stubs, NOLINT hacks, error-path mutations, header layout, non-ASCII, missing tests. List file:line findings <= 15 bullets"`
+- Then inspect the touched code directly to verify every real defect and deep concurrency/hardware invariant yourself. Never feed raw build/test logs `> 20` lines into review context.
+
 ## Scope
 - Read the diff via `git show <hash> -- light_ai/` and surrounding touched code.
 - Check against **(review)** rules of `CLAUDE.md` and `CONTRIBUTING.md` (consult `docs/board_sdk_and_ops.md` when diffs touch `CMakeLists.txt`, MPP/RGA/FFmpeg/RKNN headers, or `BUILD_ON_A76`). Do NOT re-check **(gate)** rules (`custom-*`, `misc-const-correctness`, `rules_lint.sh`).
