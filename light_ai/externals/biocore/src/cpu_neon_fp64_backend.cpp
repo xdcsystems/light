@@ -9,8 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <new>
+#include <numeric>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -461,10 +463,7 @@ namespace biocore
             const uint16_t post_n = static_cast<uint16_t>( syn_post_comp_[s] / comps_per_neuron_ );
             ++post_syn_row_ptr_[static_cast<size_t>( post_n ) + 1u];
         }
-        for ( uint16_t n = 0u; n < active_neurons_; ++n )
-        {
-            post_syn_row_ptr_[static_cast<size_t>( n ) + 1u] += post_syn_row_ptr_[n];
-        }
+        std::partial_sum( post_syn_row_ptr_.begin(), post_syn_row_ptr_.end(), post_syn_row_ptr_.begin() );
         post_syn_indices_.assign( active_synapses_, 0u );
         std::vector<uint32_t> write_pos = post_syn_row_ptr_;
         for ( uint16_t s = 0u; s < active_synapses_; ++s )
@@ -598,10 +597,7 @@ namespace biocore
         const uint32_t ring_mask = delay_ring_depth_ - 1u;
         const uint32_t write_slot = delay_ring_cursor_ & ring_mask;
         const size_t ring_base = static_cast<size_t>( write_slot ) * 6u;
-        for ( size_t w = 0u; w < 6u; ++w )
-        {
-            d_ring_[ring_base + w] = 0uLL;
-        }
+        std::fill_n( d_ring_.begin() + static_cast<std::ptrdiff_t>( ring_base ), 6u, 0uLL );
 
         const double scale = -( cfg.dt_ms * kFaradayScale );
         for ( uint16_t n = 0u; n < active_neurons_; ++n )
@@ -817,7 +813,7 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "biocore pull_dirty_for_sleep invalid buffer" );
         }
-        std::memcpy( canonical_fp64_out, v_m_.data(), static_cast<size_t>( active_compartments_ ) * sizeof( double ) );
+        std::copy_n( v_m_.data(), active_compartments_, canonical_fp64_out );
         return {};
     }
 
@@ -884,7 +880,7 @@ namespace biocore
                 return make_status( Errc::Invalid, "biocore push_consolidated_topology_sync non-finite input" );
             }
         }
-        std::memcpy( v_m_.data(), canonical_fp64_in, static_cast<size_t>( active_compartments_ ) * sizeof( double ) );
+        std::copy_n( canonical_fp64_in, active_compartments_, v_m_.data() );
         sync_prev_soma_v();
         return {};
     }
@@ -1127,16 +1123,16 @@ namespace biocore
             return sane;
         }
 
-        const size_t sec_lens[bion::kSecCount] = {
+        const std::array<size_t, bion::kSecCount> sec_lens = { {
             compute_topology_section_len( active_compartments_, active_synapses_ ),
             compute_fast_section_len( active_neurons_, active_compartments_, active_synapses_, delay_ring_depth_ ),
             mod_table_256nt_.size() * sizeof( double ),
             compute_slow_section_len( active_neurons_ ),
             grn_matrix_.size() * sizeof( double ),
-        };
+        } };
 
         bion::HeaderV15 hdr{};
-        std::memcpy( hdr.magic, bion::kMagic, sizeof( bion::kMagic ) );
+        std::memcpy( hdr.magic, bion::kMagic.data(), bion::kMagic.size() );
         hdr.format_version = bion::kFormatVersion;
         hdr.endian_marker = bion::kEndianMarker;
         hdr.header_bytes = bion::kHeaderBytes;
@@ -1147,7 +1143,7 @@ namespace biocore
         hdr.active_compartments = active_compartments_;
         hdr.active_synapses = active_synapses_;
         hdr.min_axonal_delay_ticks = min_axonal_delay_ticks_;
-        std::memcpy( hdr.m_total_ref_mol, m_total_ref_mol_.data(), sizeof( hdr.m_total_ref_mol ) );
+        std::copy_n( m_total_ref_mol_.begin(), std::size( hdr.m_total_ref_mol ), hdr.m_total_ref_mol );
 
         uint64_t offset = bion::kHeaderBytes;
         for ( uint32_t i = 0u; i < bion::kSecCount; ++i )

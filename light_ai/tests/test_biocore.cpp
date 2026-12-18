@@ -112,7 +112,7 @@ namespace
         CHECK( t, vm[1] > -65.0 && vm[0] < -20.0 );
 
         // Conservative ion flux & periodic FP64 renormalization
-        biocore::IonMolarPool pool{ { 0.15, 1.40, 0.001, 0.10 }, { 1.45, 0.04, 0.020, 1.20 } };
+        biocore::IonMolarPool pool{ { { 0.15, 1.40, 0.001, 0.10 } }, { { 1.45, 0.04, 0.020, 1.20 } } };
         const double ref[4] = { 1.60, 1.44, 0.021, 1.30 };
         biocore::apply_conservative_ion_flux( pool, biocore::kIonNa, 0.05 );
         biocore::apply_conservative_ion_flux( pool, biocore::kIonK, -10.0 );  // clamped safely
@@ -457,7 +457,7 @@ namespace
         CHECK( t, std::isfinite( rl_nan ) && rl_nan >= 0.0 && rl_nan <= 1.0 );
         CHECK( t, std::isfinite( rl_ovf ) && rl_ovf >= 0.0 && rl_ovf <= 1.0 );
 
-        biocore::IonMolarPool bad_pool{ { -0.5, nan, 0.001, 0.10 }, { 1.45, 0.04, 0.020, 1.20 } };
+        biocore::IonMolarPool bad_pool{ { { -0.5, nan, 0.001, 0.10 } }, { { 1.45, 0.04, 0.020, 1.20 } } };
         CHECK_EQ( t, biocore::apply_conservative_ion_flux( bad_pool, biocore::kIonNa, 0.05 ), 0.0 );
         CHECK_EQ( t, biocore::apply_conservative_ion_flux( bad_pool, biocore::kIonK, 0.05 ), 0.0 );
         const double bad_ref[4] = { nan, 0.0, 1.0, 1.0 };

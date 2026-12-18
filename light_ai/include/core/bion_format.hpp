@@ -3,6 +3,7 @@
 // Binary schema (.bion v15) and non-cyclic CRC32C / layout validation helpers (Master Plan v3.0 s2.2).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -11,7 +12,7 @@
 
 namespace bion
 {
-    inline constexpr uint8_t kMagic[8] = { 'B', 'I', 'O', 'N', 'V', '1', '5', '\0' };
+    inline constexpr std::array<uint8_t, 8> kMagic = { { 'B', 'I', 'O', 'N', 'V', '1', '5', '\0' } };
     inline constexpr uint16_t kFormatVersion = 15u;
     inline constexpr uint16_t kEndianMarker = 0x1234u;
     inline constexpr uint32_t kHeaderBytes = 256u;

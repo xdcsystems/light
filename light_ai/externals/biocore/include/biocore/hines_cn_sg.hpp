@@ -4,8 +4,10 @@
 // Rush-Larsen exponential gating, and exact molar ion conservation (Master Plan v3.0 s4.2).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace biocore
 {
@@ -26,14 +28,21 @@ namespace biocore
     static_assert( kIonMolQuantum * 2251799813685248.0 == 1.0 );  // 2^51
 
     // Resting pools the homeostatic fluxes restore (Na+, K+, Ca2+, Cl-).
-    inline constexpr double kRestIntraMol[kIonCount] = { 0.15, 1.40, 0.001, 0.10 };
-    inline constexpr double kRestExtraMol[kIonCount] = { 1.45, 0.04, 0.020, 1.20 };
+    inline constexpr std::array<double, kIonCount> kRestIntraMol = { { 0.15, 1.40, 0.001, 0.10 } };
+    inline constexpr std::array<double, kIonCount> kRestExtraMol = { { 1.45, 0.04, 0.020, 1.20 } };
 
     struct IonMolarPool
     {
-        double intra_mol[kIonCount] = { 0.0, 0.0, 0.0, 0.0 };
-        double extra_mol[kIonCount] = { 0.0, 0.0, 0.0, 0.0 };
+        std::array<double, kIonCount> intra_mol = { { 0.0, 0.0, 0.0, 0.0 } };
+        std::array<double, kIonCount> extra_mol = { { 0.0, 0.0, 0.0, 0.0 } };
     };
+    // The .bion v1.5 FAST_STATE section stores IonMolarPool records byte for byte: the std::array members must keep
+    // the exact layout of the former double[kIonCount] pair.
+    static_assert( sizeof( std::array<double, kIonCount> ) == sizeof( double ) * kIonCount );
+    static_assert( sizeof( IonMolarPool ) == 2u * sizeof( double ) * kIonCount );
+    static_assert( alignof( IonMolarPool ) == alignof( double ) );
+    static_assert( std::is_standard_layout_v<IonMolarPool> );
+    static_assert( std::is_trivially_copyable_v<IonMolarPool> );
 
     struct HhGates
     {

@@ -379,10 +379,8 @@ namespace biocore
             std::array<double, kIonCount> delta_mol {};
             backend_->run_sleep_ion_renormalize( delta_mol.data() );
             std::swap( active_, shadow_ );
-            for ( std::size_t i = 0u; i < kIonCount; ++i )
-            {
-                last_delta_mol_[i] = std::isfinite( delta_mol[i] ) ? delta_mol[i] : 0.0;
-            }
+            std::transform( delta_mol.begin(), delta_mol.end(), last_delta_mol_.begin(),
+                            []( const double d ) noexcept { return std::isfinite( d ) ? d : 0.0; } );
             committed_w_hot_bytes_ = last_w_hot_bytes_;
             last_run_logged_delta_ = true;
             return {};

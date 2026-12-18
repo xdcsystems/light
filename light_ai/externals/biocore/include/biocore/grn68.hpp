@@ -46,7 +46,7 @@ namespace biocore
             double slow_tick_s { 0.0 };
             double homeo_scale_bus { 1.0 };
             double plasticity_mult_bus { 1.0 };
-            uint8_t pad[kGrn68PadBytes] {};
+            std::array<uint8_t, kGrn68PadBytes> pad {};
         };
         static_assert( sizeof( Grn68ColdState ) == 1152u, "Grn68ColdState must be a multiple of 64 bytes" );
         static_assert( sizeof( Grn68ColdState ) % 64u == 0u );

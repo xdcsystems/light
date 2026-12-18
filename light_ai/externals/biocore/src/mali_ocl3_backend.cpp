@@ -18,7 +18,9 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <numeric>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,7 +55,7 @@ namespace
     constexpr float kExpectedTpHi = 0x1.000004p+0f;
     constexpr float kExpectedTpLo = 1.4210854715202004e-14f;
 
-    constexpr std::array<const char*, 4> kRequiredExtensions = {
+    constexpr std::array<std::string_view, 4> kRequiredExtensions = {
         "cl_arm_import_memory_dma_buf",
         "cl_khr_external_semaphore_sync_fd",
         "cl_khr_priority_hints",
@@ -91,19 +93,17 @@ namespace
 
     void release_mem_handle( void*& handle ) noexcept
     {
-        if ( handle != nullptr )
+        if ( void* const p = std::exchange( handle, nullptr ); p != nullptr )
         {
-            clReleaseMemObject( as_mem( handle ) );
-            handle = nullptr;
+            clReleaseMemObject( as_mem( p ) );
         }
     }
 
     void release_kernel_handle( void*& handle ) noexcept
     {
-        if ( handle != nullptr )
+        if ( void* const p = std::exchange( handle, nullptr ); p != nullptr )
         {
-            clReleaseKernel( as_kernel( handle ) );
-            handle = nullptr;
+            clReleaseKernel( as_kernel( p ) );
         }
     }
 
@@ -153,38 +153,33 @@ namespace
         release_kernel_handle( h.kernel_retina );
         h.import_memory_fn = nullptr;
 
-        if ( h.program != nullptr )
+        if ( void* const p = std::exchange( h.program, nullptr ); p != nullptr )
         {
-            clReleaseProgram( as_program( h.program ) );
-            h.program = nullptr;
+            clReleaseProgram( as_program( p ) );
         }
-        if ( h.queue != nullptr )
+        if ( void* const p = std::exchange( h.queue, nullptr ); p != nullptr )
         {
-            clReleaseCommandQueue( as_queue( h.queue ) );
-            h.queue = nullptr;
+            clReleaseCommandQueue( as_queue( p ) );
         }
-        if ( h.context != nullptr )
+        if ( void* const p = std::exchange( h.context, nullptr ); p != nullptr )
         {
-            clReleaseContext( as_context( h.context ) );
-            h.context = nullptr;
+            clReleaseContext( as_context( p ) );
         }
         h.device = nullptr;
     }
 
 
-    bool has_extension_token( const std::string& extensions, const char* const token ) noexcept
+    // Exact match against one space-separated token of CL_DEVICE_EXTENSIONS (no prefix matches).
+    bool has_extension_token( std::string_view extensions, const std::string_view token ) noexcept
     {
-        const std::size_t token_len = std::strlen( token );
-        std::size_t pos = 0u;
-        while ( pos < extensions.size() )
+        while ( !extensions.empty() )
         {
-            const std::size_t next = extensions.find( ' ', pos );
-            const std::size_t end = ( next == std::string::npos ) ? extensions.size() : next;
-            if ( ( end - pos ) == token_len && extensions.compare( pos, token_len, token ) == 0 )
+            const std::size_t next = extensions.find( ' ' );
+            if ( extensions.substr( 0u, next ) == token )
             {
                 return true;
             }
-            pos = ( next == std::string::npos ) ? extensions.size() : ( next + 1u );
+            extensions.remove_prefix( ( next == std::string_view::npos ) ? extensions.size() : ( next + 1u ) );
         }
         return false;
     }
@@ -205,12 +200,11 @@ namespace
         {
             ext_str.pop_back();
         }
-        for ( const char* const req : kRequiredExtensions )
+        const std::string_view ext_view( ext_str );
+        const auto present = [ext_view]( const std::string_view req ) noexcept { return has_extension_token( ext_view, req ); };
+        if ( !std::all_of( kRequiredExtensions.begin(), kRequiredExtensions.end(), present ) )
         {
-            if ( !has_extension_token( ext_str, req ) )
-            {
-                return make_status( Errc::Unsupported, "biocore MaliOpenCl3: missing required OpenCL extension" );
-            }
+            return make_status( Errc::Unsupported, "biocore MaliOpenCl3: missing required OpenCL extension" );
         }
         return {};
     }
@@ -1496,13 +1490,11 @@ namespace biocore
                                                       FastStepMetrics& out ) noexcept
     {
         // NaN flags first: on a fault (or rejected launch parameters) the ion and spike entries are stale.
-        for ( uint32_t w = 0u; w < kMaxTiles; ++w )
+        const uint32_t* const nan_flags = host_readback_.data() + kRbNanOff;
+        if ( std::any_of( nan_flags, nan_flags + kMaxTiles, []( const uint32_t flag ) noexcept { return flag != 0u; } ) )
         {
-            if ( host_readback_[kRbNanOff + w] != 0u )
-            {
-                initialized_ = false;  // device state is poisoned: fail closed until re-init
-                return make_status( Errc::Failed, "biocore MaliOpenCl3 NaN/Inf detected" );
-            }
+            initialized_ = false;  // device state is poisoned: fail closed until re-init
+            return make_status( Errc::Failed, "biocore MaliOpenCl3 NaN/Inf detected" );
         }
         const uint32_t num_wg = ceil_to_tile16( active_neurons_ ) / kTickNeurons;
         double max_rel_err = 0.0;
@@ -1531,11 +1523,8 @@ namespace biocore
         uint32_t total_spikes = 0u;
         for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
         {
-            uint32_t tick_spikes = 0u;
-            for ( uint32_t w = 0u; w < kMaxTiles; ++w )
-            {
-                tick_spikes += host_readback_[kRbSpkOff + ( static_cast<std::size_t>( k ) * kMaxTiles ) + w];
-            }
+            const uint32_t* const tick_row = host_readback_.data() + kRbSpkOff + ( static_cast<std::size_t>( k ) * kMaxTiles );
+            const uint32_t tick_spikes = std::accumulate( tick_row, tick_row + kMaxTiles, uint32_t { 0u } );
             total_spikes += tick_spikes;
             update_neuromodulators( cfg.dt_ms, tick_spikes );
         }
@@ -1644,13 +1633,12 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "biocore MaliOpenCl3 push_consolidated_topology_sync invalid buffer" );
         }
-        for ( std::size_t c = 0u; c < active_compartments_; ++c )
+        const auto finite_as_fp32 = []( const double v ) noexcept {
+            return std::isfinite( v ) && std::isfinite( static_cast<float>( v ) );
+        };
+        if ( !std::all_of( canonical_fp64_in, canonical_fp64_in + active_compartments_, finite_as_fp32 ) )
         {
-            const double v = canonical_fp64_in[c];
-            if ( !std::isfinite( v ) || !std::isfinite( static_cast<float>( v ) ) )
-            {
-                return make_status( Errc::Invalid, "biocore MaliOpenCl3 push_consolidated_topology_sync non-finite input" );
-            }
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 push_consolidated_topology_sync non-finite input" );
         }
         for ( uint16_t n = 0u; n < active_neurons_; ++n )
         {

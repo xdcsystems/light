@@ -41,10 +41,9 @@ namespace biocore
             const double n = static_cast<double>( kBgChannelCount );
             st.stn_gpe[kBgStnGlobalSlot] = kBgStnGain * ( sum_no_go / n );
             st.stn_gpe[kBgMeanGoSlot] = sum_go / n;
-            for ( std::size_t i = 0u; i < kBgChannelCount; ++i )
-            {
-                st.gpi[i] = st.go[i] - st.stn_gpe[i] - st.stn_gpe[kBgStnGlobalSlot];
-            }
+            const double stn_global = st.stn_gpe[kBgStnGlobalSlot];
+            std::transform( st.go.begin(), st.go.end(), st.stn_gpe.begin(), st.gpi.begin(),
+                            [stn_global]( const double go, const double gpe ) noexcept { return go - gpe - stn_global; } );
         }
 
         core::BgActionDirective select_action( const BgState& st ) noexcept
@@ -82,30 +81,20 @@ namespace biocore
             // NaN conflict_threshold: fail-safe -- fire the brake unconditionally.
             if ( !std::isfinite( st.conflict_threshold ) )
             {
-                for ( std::size_t i = 0u; i < kBgChannelCount; ++i )
-                {
-                    st.gpi[i] = 0.0;
-                }
+                st.gpi.fill( 0.0 );
                 return;
             }
 
-            std::size_t over = 0u;
-            for ( std::size_t i = 0u; i < kBgChannelCount; ++i )
-            {
-                if ( std::isfinite( st.go[i] ) && st.go[i] > st.conflict_threshold )
-                {
-                    ++over;
-                }
-            }
-            if ( over < 2u )
+            const double threshold = st.conflict_threshold;
+            const auto over = std::count_if( st.go.begin(), st.go.end(), [threshold]( const double go ) noexcept {
+                return std::isfinite( go ) && go > threshold;
+            } );
+            if ( over < 2 )
             {
                 return;
             }
-            // Deterministic in-place brake: zero every GPi disinhibition slot, in ascending order.
-            for ( std::size_t i = 0u; i < kBgChannelCount; ++i )
-            {
-                st.gpi[i] = 0.0;
-            }
+            // Deterministic in-place brake: zero every GPi disinhibition slot.
+            st.gpi.fill( 0.0 );
         }
 
         void mark_structural_lock(

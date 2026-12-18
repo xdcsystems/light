@@ -2,6 +2,8 @@
 
 #include <link.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +13,13 @@
 
 namespace
 {
+    constexpr std::array<std::string_view, 4> kGuardedLibavPrefixes = { {
+            "libavformat.so",
+            "libavcodec.so",
+            "libavutil.so",
+            "libswresample.so",
+    } };
+
     bool starts_with( std::string_view s, std::string_view prefix ) noexcept
     {
         return s.size() >= prefix.size() && s.substr( 0, prefix.size() ) == prefix;
@@ -24,10 +33,10 @@ namespace
         return path.substr( slash + 1 );
     }
 
-    bool is_guarded_libav_name( std::string_view base ) noexcept
+    bool is_guarded_libav_name( const std::string_view base ) noexcept
     {
-        return starts_with( base, "libavformat.so" ) || starts_with( base, "libavcodec.so" ) ||
-               starts_with( base, "libavutil.so" ) || starts_with( base, "libswresample.so" );
+        return std::any_of( kGuardedLibavPrefixes.begin(), kGuardedLibavPrefixes.end(),
+                            [base]( const std::string_view prefix ) noexcept { return starts_with( base, prefix ); } );
     }
 
     void record_mismatch_path( light_ai::sys::RpathScanState& state, const char* const dlpi_name ) noexcept
