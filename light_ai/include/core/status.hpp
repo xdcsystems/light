@@ -48,17 +48,17 @@ public:
         Sdk
     };
 
-    constexpr Status() = default;  // ok
-    constexpr Status( Errc code, const char* what, Sys kind = Sys::None, int sys = 0 )
+    constexpr Status() noexcept = default;  // ok
+    constexpr Status( Errc code, const char* what, Sys kind = Sys::None, int sys = 0 ) noexcept
       : code_( code ), kind_( kind ), sys_( sys ), what_( what )
     {
     }
 
-    constexpr bool ok() const { return code_ == Errc::Ok; }
-    constexpr Errc code() const { return code_; }
-    constexpr const char* what() const { return what_; }
-    constexpr Sys kind() const { return kind_; }
-    constexpr int sys() const { return sys_; }
+    constexpr bool ok() const noexcept { return code_ == Errc::Ok; }
+    constexpr Errc code() const noexcept { return code_; }
+    constexpr const char* what() const noexcept { return what_; }
+    constexpr Sys kind() const noexcept { return kind_; }
+    constexpr int sys() const noexcept { return sys_; }
 
 private:
     Errc code_ = Errc::Ok;
@@ -69,15 +69,15 @@ private:
 
 // Factories (free functions: no static members, README). Named apart from the
 // classes' own fail() helpers, which would hide a free fail() inside members.
-constexpr Status make_status( Errc code, const char* what )
+constexpr Status make_status( Errc code, const char* what ) noexcept
 {
     return { code, what };
 }
-constexpr Status errno_status( Errc code, const char* what, int err )
+constexpr Status errno_status( Errc code, const char* what, int err ) noexcept
 {
     return { code, what, Status::Sys::Errno, err };
 }
-constexpr Status sdk_status( Errc code, const char* what, int rc )
+constexpr Status sdk_status( Errc code, const char* what, int rc ) noexcept
 {
     return { code, what, Status::Sys::Sdk, rc };
 }

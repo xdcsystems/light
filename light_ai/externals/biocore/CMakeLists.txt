@@ -55,6 +55,9 @@ set(BIOCORE_MIT_SOURCES
     src/retina_y8.cpp
 )
 
+# PosixMutex (include/platform/posix_mutex.hpp) in BioEngine uses pthread directly.
+find_package(Threads REQUIRED)
+
 function(biocore_configure_target tgt ocl_enabled)
     add_library(${tgt} STATIC ${BIOCORE_MIT_SOURCES})
     target_compile_features(${tgt} PUBLIC cxx_std_17)
@@ -83,6 +86,7 @@ function(biocore_configure_target tgt ocl_enabled)
         ${LIGHT_AI_FP_FLAGS}
         ${LIGHT_AI_WARN_FLAGS}
     )
+    target_link_libraries(${tgt} PUBLIC Threads::Threads)
 endfunction()
 
 biocore_configure_target(biocore_cpu 0)

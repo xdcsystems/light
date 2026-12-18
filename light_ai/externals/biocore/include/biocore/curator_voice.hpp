@@ -95,4 +95,6 @@ namespace biocore
         uint64_t last_now_ns_ = 0uLL;
         bool has_last_now_ = false;
     };
+    // import_bion_v15() copies the curator into its staging backend: the copy must not allocate or throw.
+    static_assert( std::is_trivially_copyable_v<CuratorVoice> );
 }  // namespace biocore

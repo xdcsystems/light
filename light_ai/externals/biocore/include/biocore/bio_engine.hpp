@@ -18,6 +18,9 @@
 //
 // Thread model: the simulation loop steps the backend ONLY through BioEngine::step_fused(), which takes
 // commit_mutex_, so Phase A and Phase C are serialized with every live step. The metric accessors also lock it.
+// Both mutexes are PosixMutex (no std::system_error): a failed lock returns Errc::Failed from the Status methods
+// (run_sleep_consolidation() also restores kIdle), a safe default (0, false, {}) from the accessors, and skips the
+// hook in fire_hook().
 //
 // Backend selection: PR-2B ships only the CPU backend (backend_ is a CpuNeonFp64Backend*); a GPU backend under
 // BIOCORE_ENABLE_OPENCL is a later stage and will add its own init() overload.
@@ -27,7 +30,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
@@ -36,6 +38,7 @@
 #include "biocore/grn68.hpp"
 #include "core/bion_format.hpp"
 #include "core/status.hpp"
+#include "platform/posix_mutex.hpp"
 
 namespace biocore
 {
@@ -149,8 +152,8 @@ namespace biocore
         private:
             std::atomic<SleepPhase> phase_ { SleepPhase::kIdle };
             std::atomic<bool> abort_flag_ { false };
-            mutable std::mutex commit_mutex_;  // backend steps, Phase A snapshot, Phase C commit, metrics
-            mutable std::mutex hook_mutex_;    // set_phase_hook / fire_hook synchronization
+            light_ai::platform::PosixMutex commit_mutex_;  // backend steps, Phase A snapshot, Phase C commit, metrics
+            light_ai::platform::PosixMutex hook_mutex_;    // set_phase_hook / fire_hook synchronization
             BioEngineShadow active_ {};
             BioEngineShadow shadow_ {};
             Grn68ColdState grn_cold_ {};

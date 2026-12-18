@@ -85,7 +85,7 @@ namespace light_ai::sys
         return path.size() == expected_prefix.size() + base.size() && starts_with( path, expected_prefix );
     }
 
-    Status verify_ffmpeg_rpath( std::string_view expected_prefix, const Log& log ) noexcept
+    Status verify_ffmpeg_rpath( std::string_view expected_prefix, const Log& log )
     {
         RpathScanState state {};
         state.expected_prefix = expected_prefix;

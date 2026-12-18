@@ -1154,7 +1154,15 @@ namespace biocore
             offset = bion::align_up_64( offset + sec_lens[i] );
         }
         hdr.total_file_bytes = offset;
-        std::vector<uint8_t> tmp( static_cast<size_t>( offset ), 0u );
+        std::vector<uint8_t> tmp;
+        try
+        {
+            tmp.assign( static_cast<size_t>( offset ), 0u );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );  // out_bytes stays cleared
+        }
 
         if ( !write_bion_sections( hdr, tmp ) )
         {
@@ -1343,7 +1351,14 @@ namespace biocore
         {
             return checked;
         }
-        tmp.build_post_synaptic_csr();
+        try
+        {
+            tmp.build_post_synaptic_csr();
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore .bion v15 import CSR allocation failed" );  // live state untouched
+        }
         tmp.sync_prev_soma_v();
 
         *this = std::move( tmp );

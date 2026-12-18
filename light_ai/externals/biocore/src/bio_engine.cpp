@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <new>
 #include <utility>
 #include <vector>
@@ -65,7 +64,11 @@ namespace biocore
         Status BioEngine::init(
                 CpuNeonFp64Backend& backend, const uint16_t max_neurons, const uint16_t max_comps, const uint16_t max_syn )
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
             if ( initialized_ )
             {
                 return make_status( Errc::Busy, "BioEngine already initialized" );
@@ -113,7 +116,11 @@ namespace biocore
 
         void BioEngine::set_phase_hook( const PhaseHook h, void* const ctx ) noexcept
         {
-            const std::lock_guard<std::mutex> lk( hook_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( hook_mutex_ );
+            if ( !lk.locked() )
+            {
+                return;
+            }
             phase_hook_ = h;
             phase_hook_ctx_ = ctx;
         }
@@ -124,9 +131,12 @@ namespace biocore
             PhaseHook h = nullptr;
             void* ctx = nullptr;
             {
-                const std::lock_guard<std::mutex> lk( hook_mutex_ );
-                h = phase_hook_;
-                ctx = phase_hook_ctx_;
+                const light_ai::platform::PosixLockGuard lk( hook_mutex_ );
+                if ( lk.locked() )
+                {
+                    h = phase_hook_;
+                    ctx = phase_hook_ctx_;
+                }
             }
             if ( h != nullptr )
             {
@@ -136,7 +146,12 @@ namespace biocore
 
         Status BioEngine::step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                out = FastStepMetrics {};
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
             if ( backend_ == nullptr )
             {
                 out = FastStepMetrics {};
@@ -147,19 +162,31 @@ namespace biocore
 
         double BioEngine::last_m_delta( const std::size_t ion_idx ) const noexcept
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return 0.0;
+            }
             return ( ion_idx < kIonCount ) ? last_delta_mol_[ion_idx] : 0.0;
         }
 
         bool BioEngine::last_run_logged_delta() const noexcept
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return false;
+            }
             return last_run_logged_delta_;
         }
 
         BioEngineCounts BioEngine::active_counts() const noexcept
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return BioEngineCounts {};
+            }
             uint32_t on = 0u;
             for ( std::size_t i = 0u; i < active_.synapse_count; ++i )
             {
@@ -170,13 +197,21 @@ namespace biocore
 
         double BioEngine::active_m_total_ref( const std::size_t ion_idx ) const noexcept
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return 0.0;
+            }
             return ( ion_idx < active_.m_total_ref.size() ) ? active_.m_total_ref[ion_idx] : 0.0;
         }
 
         uint64_t BioEngine::last_w_hot_bytes() const noexcept
         {
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return 0uLL;
+            }
             return committed_w_hot_bytes_;
         }
 
@@ -240,7 +275,11 @@ namespace biocore
                 return make_status( Errc::Timeout, "aborted in Phase A" );
             }
             // Live steps hold commit_mutex_ too: the snapshot is consistent with the backend at one instant.
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
             const double eps = std::fabs( compute_eps_i() );
             // NaN compares false: written as !(eps <= max) so a non-finite drift always fails closed.
             if ( !( eps <= kEpsIonMaxAbs ) )
@@ -359,7 +398,11 @@ namespace biocore
         {
             phase_.store( SleepPhase::kCommitting, std::memory_order_release );
             fire_hook( SleepPhase::kCommitting );
-            const std::lock_guard<std::mutex> lk( commit_mutex_ );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
             if ( check_abort() )
             {
                 return make_status( Errc::Timeout, "aborted in Phase C (pre-commit)" );
@@ -425,7 +468,12 @@ namespace biocore
                 return make_status( Errc::Busy, "BioEngine::run_sleep_consolidation already running" );
             }
             {
-                const std::lock_guard<std::mutex> lk( commit_mutex_ );
+                const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+                if ( !lk.locked() )
+                {
+                    phase_.store( SleepPhase::kIdle, std::memory_order_release );
+                    return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+                }
                 if ( !initialized_ || backend_ == nullptr )
                 {
                     phase_.store( SleepPhase::kIdle, std::memory_order_release );
