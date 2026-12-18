@@ -34,24 +34,28 @@ namespace
 #if defined( __aarch64__ ) && defined( __ARM_FEATURE_CRC32 )
     inline uint32_t crc32c_hw_u64( uint32_t crc, const uint64_t value ) noexcept
     {
+        // NOLINTNEXTLINE(hicpp-no-assembler): ARMv8.2-A CRC32C without <arm_acle.h> in core/
         __asm__( "crc32cx %w0, %w0, %x1" : "+r"( crc ) : "r"( value ) );
         return crc;
     }
 
     inline uint32_t crc32c_hw_u32( uint32_t crc, const uint32_t value ) noexcept
     {
+        // NOLINTNEXTLINE(hicpp-no-assembler): ARMv8.2-A CRC32C without <arm_acle.h> in core/
         __asm__( "crc32cw %w0, %w0, %w1" : "+r"( crc ) : "r"( value ) );
         return crc;
     }
 
     inline uint32_t crc32c_hw_u16( uint32_t crc, const uint16_t value ) noexcept
     {
+        // NOLINTNEXTLINE(hicpp-no-assembler): ARMv8.2-A CRC32C without <arm_acle.h> in core/
         __asm__( "crc32ch %w0, %w0, %w1" : "+r"( crc ) : "r"( value ) );
         return crc;
     }
 
     inline uint32_t crc32c_hw_u8( uint32_t crc, const uint8_t value ) noexcept
     {
+        // NOLINTNEXTLINE(hicpp-no-assembler): ARMv8.2-A CRC32C without <arm_acle.h> in core/
         __asm__( "crc32cb %w0, %w0, %w1" : "+r"( crc ) : "r"( value ) );
         return crc;
     }
@@ -95,21 +99,23 @@ namespace
     static_assert( kShift1024 == 0x170076FAu, "CRC32C x^(8*1024-33) mod P mismatch" );
     static_assert( kShift2048 == 0xA51B6135u, "CRC32C x^(8*2048-33) mod P mismatch" );
 
-    inline uint64_t pmull_u32( const uint32_t a, const uint32_t b ) noexcept
+    inline uint64_t pmull_u64_lo( uint64_t a, const uint64_t b ) noexcept
     {
-        const uint64_t a64 = a;
-        const uint64_t b64 = b;
-        uint64_t out = 0u;
         // NOLINTNEXTLINE(hicpp-no-assembler): ARMv8.2-A PMULL without <arm_neon.h> in core/
         __asm__(
-            "fmov d0, %x1\n\t"
-            "fmov d1, %x2\n\t"
+            "fmov d0, %x0\n\t"
+            "fmov d1, %x1\n\t"
             "pmull v0.1q, v0.1d, v1.1d\n\t"
             "fmov %x0, d0"
-            : "=r"( out )
-            : "r"( a64 ), "r"( b64 )
+            : "+r"( a )
+            : "r"( b )
             : "v0", "v1" );
-        return out;
+        return a;
+    }
+
+    inline uint64_t pmull_u32( const uint32_t a, const uint32_t b ) noexcept
+    {
+        return pmull_u64_lo( a, b );
     }
 
     uint32_t crc32c_fold_3072( const uint32_t crc, const uint8_t* const ptr ) noexcept
