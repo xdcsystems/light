@@ -2,6 +2,7 @@
 // modules/telemetry/telemetry_main.cpp
 // Standalone read-only SHM -> HTTP/SSE telemetry daemon (< 10 MiB RSS, 0 AI/SSL deps).
 
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <string>
@@ -28,13 +29,13 @@ namespace
 
     void print_usage() { std::cerr << "Usage: light-ai-telemetry [--config <path>]\n"; }
 
-    bool parse_cli( const std::vector<std::string>& args, std::string& out_config_path, bool& out_help )
+    bool parse_cli( const std::vector<std::string_view>& args, std::string& out_config_path, bool& out_help )
     {
         out_config_path = "/etc/light_ai/telemetry.conf";
         out_help = false;
         for ( size_t i = 1u; i < args.size(); ++i )
         {
-            const std::string& arg = args[i];
+            const std::string_view arg = args[i];
             if ( arg == "--help" || arg == "-h" )
             {
                 out_help = true;
@@ -43,7 +44,7 @@ namespace
             if ( arg == "--config" && i + 1u < args.size() )
             {
                 ++i;
-                out_config_path = args[i];
+                out_config_path.assign( args[i] );
                 continue;
             }
             return false;
@@ -60,7 +61,7 @@ int main( int argc, char** argv )
     {
         std::string config_path;
         bool help_only = false;
-        if ( !parse_cli( std::vector<std::string>( argv, argv + argc ), config_path, help_only ) )
+        if ( !parse_cli( std::vector<std::string_view>( argv, argv + argc ), config_path, help_only ) )
         {
             print_usage();
             return kExitBadCli;

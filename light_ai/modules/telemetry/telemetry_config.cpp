@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -33,19 +34,13 @@ namespace telemetry
         constexpr size_t kMaxTokenBytes = 4096u;
         constexpr size_t kMaxConfigBytes = 65536u;
 
+        bool is_space_char( const char ch ) noexcept { return std::isspace( static_cast<unsigned char>( ch ) ) != 0; }
+
         std::string_view trim_whitespace_sv( const std::string_view s ) noexcept
         {
-            size_t begin = 0u;
-            while ( begin < s.size() && std::isspace( static_cast<unsigned char>( s[begin] ) ) != 0 )
-            {
-                ++begin;
-            }
-            size_t end = s.size();
-            while ( end > begin && std::isspace( static_cast<unsigned char>( s[end - 1u] ) ) != 0 )
-            {
-                --end;
-            }
-            return s.substr( begin, end - begin );
+            const auto* const first = std::find_if_not( s.begin(), s.end(), is_space_char );
+            const auto* const last = std::find_if_not( s.rbegin(), std::make_reverse_iterator( first ), is_space_char ).base();
+            return s.substr( static_cast<size_t>( first - s.begin() ), static_cast<size_t>( last - first ) );
         }
 
         std::string trim_whitespace( const std::string_view s )
@@ -242,7 +237,7 @@ namespace telemetry
         return false;
     }
 
-    bool constant_time_equals( const std::string& expected, const std::string& candidate ) noexcept
+    bool constant_time_equals( const std::string_view expected, const std::string_view candidate ) noexcept
     {
         if ( expected.empty() )
         {

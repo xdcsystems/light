@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 // tools/bion_inspect.cpp -- inspect and verify .bion v15 snapshots using core/ contracts only.
 
-#include <cctype>
-#include <cerrno>
+#include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "core/bion_format.hpp"
@@ -27,43 +27,29 @@ namespace
         std::cerr << "Usage: bion_inspect <path.bion> [--schema-hash <hex64>] [--verify-only]\n";
     }
 
-    bool parse_hex64( const std::string& text, uint64_t& out_value )
+    bool parse_hex64( std::string_view text, uint64_t& out_value ) noexcept
     {
-        if ( text.empty() )
-        {
-            return false;
-        }
-        size_t offset = 0U;
         if ( text.size() >= 2U && text[0] == '0' && ( text[1] == 'x' || text[1] == 'X' ) )
         {
-            offset = 2U;
+            text.remove_prefix( 2U );
         }
-        const size_t hex_len = text.size() - offset;
-        if ( hex_len == 0U || hex_len > 16U )
+        if ( text.empty() || text.size() > 16U )
         {
             return false;
         }
-        for ( size_t i = offset; i < text.size(); ++i )
-        {
-            const unsigned char ch = static_cast<unsigned char>( text[i] );
-            if ( std::isxdigit( ch ) == 0 )
-            {
-                return false;
-            }
-        }
-        errno = 0;
-        char* end_ptr = nullptr;
-        const char* const start_ptr = text.c_str() + offset;
-        const unsigned long long parsed = std::strtoull( start_ptr, &end_ptr, 16 );
-        if ( errno != 0 || end_ptr != text.c_str() + text.size() )
+        const char* const first = text.data();
+        const char* const last = first + text.size();
+        uint64_t parsed = 0ULL;
+        const std::from_chars_result res = std::from_chars( first, last, parsed, 16 );
+        if ( res.ec != std::errc {} || res.ptr != last )
         {
             return false;
         }
-        out_value = static_cast<uint64_t>( parsed );
+        out_value = parsed;
         return true;
     }
 
-    bool parse_args( const std::vector<std::string>& args,
+    bool parse_args( const std::vector<std::string_view>& args,
                      std::string& out_path,
                      bool& out_has_schema,
                      uint64_t& out_schema_hash,
@@ -81,7 +67,7 @@ namespace
 
         for ( size_t i = 1U; i < args.size(); ++i )
         {
-            const std::string& arg = args[i];
+            const std::string_view arg = args[i];
             if ( arg == "--verify-only" )
             {
                 out_verify_only = true;
@@ -94,8 +80,7 @@ namespace
                     return false;
                 }
                 ++i;
-                const std::string& hex_arg = args[i];
-                if ( !parse_hex64( hex_arg, out_schema_hash ) )
+                if ( !parse_hex64( args[i], out_schema_hash ) )
                 {
                     return false;
                 }
@@ -188,7 +173,7 @@ int main( int argc, char** argv )
     uint64_t expected_schema_hash = 0ULL;
     bool verify_only = false;
 
-    if ( !parse_args( std::vector<std::string>( argv, argv + argc ), file_path, has_schema_hash, expected_schema_hash, verify_only ) )
+    if ( !parse_args( std::vector<std::string_view>( argv, argv + argc ), file_path, has_schema_hash, expected_schema_hash, verify_only ) )
     {
         print_usage();
         return kExitBadCli;
