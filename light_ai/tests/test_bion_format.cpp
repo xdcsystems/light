@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Unit tests for core/bion_format.hpp (non-cyclic CRC32C, 64B alignment, zero padding, corruption & schema checks).
 
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -136,6 +138,42 @@ namespace
         bad_neurons.active_neurons = 385u;
         CHECK( t, !bion::validate_header_v15( bad_neurons, clean.size() ).ok() );
     }
+
+    void check_invalid_ion_ref_rejection( TestRun& t )
+    {
+        bion::HeaderV15 hdr{};
+        std::vector<uint8_t> clean = build_valid_bion_v15( hdr );
+
+        // Zero molar reference is valid metadata
+        bion::HeaderV15 zero_hdr = hdr;
+        zero_hdr.m_total_ref_mol[0] = 0.0;
+        zero_hdr.m_total_ref_mol[1] = 0.0;
+        zero_hdr.m_total_ref_mol[2] = 0.0;
+        zero_hdr.m_total_ref_mol[3] = 0.0;
+        CHECK( t, bion::finalize_header_v15( zero_hdr, clean.data(), clean.size() ).ok() );
+        std::memcpy( clean.data(), &zero_hdr, sizeof( zero_hdr ) );
+        CHECK( t, bion::validate_header_v15( zero_hdr, clean.size() ).ok() );
+        CHECK( t, bion::validate_file_v15( clean.data(), clean.size() ).ok() );
+
+        const std::array<double, 5> bad_vals = {
+            -1.0,
+            -1e-12,
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+        };
+        for ( size_t i = 0u; i < bad_vals.size(); ++i )
+        {
+            bion::HeaderV15 bad_hdr = zero_hdr;
+            bad_hdr.m_total_ref_mol[i % 4u] = bad_vals[i];
+            CHECK_EQ( t, bion::finalize_header_v15( bad_hdr, clean.data(), clean.size() ).code(), Errc::Invalid );
+            CHECK_EQ( t, bion::validate_header_v15( bad_hdr, clean.size() ).code(), Errc::Invalid );
+
+            std::vector<uint8_t> bad_file = clean;
+            std::memcpy( bad_file.data(), &bad_hdr, sizeof( bad_hdr ) );
+            CHECK_EQ( t, bion::validate_file_v15( bad_file.data(), bad_file.size() ).code(), Errc::Invalid );
+        }
+    }
 }  // namespace
 
 void test_bion_format( TestRun& t )
@@ -143,4 +181,5 @@ void test_bion_format( TestRun& t )
     check_valid_file_and_non_cyclic_crc( t );
     check_corruption_detection( t );
     check_bad_metadata_rejection( t );
+    check_invalid_ion_ref_rejection( t );
 }

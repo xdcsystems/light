@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 #include "core/log.hpp"
@@ -13,13 +16,16 @@
 namespace light_ai::sys
 {
     inline constexpr std::string_view kDefaultDepsLibPrefix = "/opt/light_ai/deps/lib/";
+    inline constexpr std::size_t kRpathMaxRecordedMismatches = 8u;
+    inline constexpr std::size_t kRpathMaxPathBytes = 256u;
 
     struct RpathScanState
     {
         std::string_view expected_prefix {};
-        const Log* log = nullptr;
         int checked_count = 0;
-        int mismatch_count = 0;
+        std::array<std::array<char, kRpathMaxPathBytes>, kRpathMaxRecordedMismatches> mismatches {};
+        std::size_t recorded_mismatches = 0u;
+        uint32_t total_mismatches = 0u;
     };
 
     // Pure predicate for unit testing: returns true if path is not a libav{format,codec,util}/libswresample

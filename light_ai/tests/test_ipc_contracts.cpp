@@ -145,6 +145,53 @@ namespace
         CHECK_EQ( t, req.gen_id, resp.gen_id );
         CHECK_EQ( t, piper_ipc::kPiperSampleRateHz, 22050u );
     }
+
+    void check_ring_oversized_payload_recovers( TestRun& t )
+    {
+        ipc::MpmcRing256<4> ring{};
+        ipc::ring_init( ring );
+
+        const ipc::KwsWakeTrigger first{ 100uLL, 10u, 50000u, 1u };
+        const ipc::KwsWakeTrigger second{ 200uLL, 20u, 60000u, 1u };
+        CHECK( t, ipc::ring_try_push( ring, static_cast<uint16_t>( ipc::VoiceToCoreType::KwsWakeTrigger ), first ) );
+        CHECK( t, ipc::ring_try_push( ring, static_cast<uint16_t>( ipc::VoiceToCoreType::KwsWakeTrigger ), second ) );
+
+        // Corrupt slot 0 payload_len beyond kRingPayloadMaxBytes; pop must fail closed without mutating outputs or wedging
+        ring.slots[0].payload_len = static_cast<uint16_t>( ipc::kRingPayloadMaxBytes + 1u );
+
+        uint16_t out_type = 0xBEEFu;
+        uint16_t out_len = 0xCAFEu;
+        uint8_t out_buf[ipc::kRingPayloadMaxBytes] = {};
+        std::memset( out_buf, 0x5A, sizeof( out_buf ) );
+
+        CHECK( t, !ipc::ring_try_pop( ring, out_type, out_len, out_buf ) );
+        CHECK_EQ( t, out_type, static_cast<uint16_t>( 0xBEEFu ) );
+        CHECK_EQ( t, out_len, static_cast<uint16_t>( 0xCAFEu ) );
+        CHECK_EQ( t, out_buf[0], static_cast<uint8_t>( 0x5Au ) );
+        CHECK_EQ( t, out_buf[ipc::kRingPayloadMaxBytes - 1u], static_cast<uint8_t>( 0x5Au ) );
+
+        // Ring must still drain the valid second entry cleanly
+        CHECK( t, ipc::ring_try_pop( ring, out_type, out_len, out_buf ) );
+        CHECK_EQ( t, out_type, static_cast<uint16_t>( ipc::VoiceToCoreType::KwsWakeTrigger ) );
+        CHECK_EQ( t, out_len, static_cast<uint16_t>( sizeof( ipc::KwsWakeTrigger ) ) );
+        ipc::KwsWakeTrigger got{};
+        std::memcpy( &got, out_buf, sizeof( got ) );
+        CHECK_EQ( t, got.wake_seq, 20u );
+
+        // Full capacity wraparound proves corrupted slot 0's seq was properly advanced (+ CapacityPow2)
+        for ( uint32_t i = 0u; i < 4u; ++i )
+        {
+            const ipc::KwsWakeTrigger trig{ 300uLL + i, 30u + i, 61000u, 1u };
+            CHECK( t, ipc::ring_try_push( ring, static_cast<uint16_t>( ipc::VoiceToCoreType::KwsWakeTrigger ), trig ) );
+        }
+        for ( uint32_t i = 0u; i < 4u; ++i )
+        {
+            CHECK( t, ipc::ring_try_pop( ring, out_type, out_len, out_buf ) );
+            std::memcpy( &got, out_buf, sizeof( got ) );
+            CHECK_EQ( t, got.wake_seq, 30u + i );
+        }
+        CHECK_EQ( t, ipc::ring_used_approx( ring ), 0u );
+    }
 }  // namespace
 
 void test_ipc_contracts( TestRun& t )
@@ -152,4 +199,5 @@ void test_ipc_contracts( TestRun& t )
     check_ring_fifo_and_wraparound( t );
     check_prosody_waterline( t );
     check_seqlock_and_curio_crc( t );
+    check_ring_oversized_payload_recovers( t );
 }

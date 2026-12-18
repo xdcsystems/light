@@ -3,6 +3,8 @@
 #include <link.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string_view>
 
 #include "sys/rpath_verify.hpp"
@@ -28,6 +30,19 @@ namespace
                starts_with( base, "libavutil.so" ) || starts_with( base, "libswresample.so" );
     }
 
+    void record_mismatch_path( light_ai::sys::RpathScanState& state, const char* const dlpi_name ) noexcept
+    {
+        ++state.total_mismatches;
+        if ( state.recorded_mismatches >= light_ai::sys::kRpathMaxRecordedMismatches )
+            return;
+        auto& dst = state.mismatches[state.recorded_mismatches];
+        const std::size_t copy_len = ::strnlen( dlpi_name, dst.size() - 1u );
+        if ( copy_len > 0u )
+            std::memcpy( dst.data(), dlpi_name, copy_len );
+        dst[copy_len] = '\0';
+        ++state.recorded_mismatches;
+    }
+
     // NOLINTNEXTLINE(misc-const-correctness): pointee non-const is fixed by glibc dl_iterate_phdr C callback
     extern "C" int rpath_phdr_callback( struct dl_phdr_info* info, std::size_t /*size*/, void* data ) noexcept
     {
@@ -42,12 +57,7 @@ namespace
         auto* const state = static_cast<light_ai::sys::RpathScanState*>( data );
         ++state->checked_count;
         if ( !light_ai::sys::is_allowed_libav_path( path, state->expected_prefix ) )
-        {
-            ++state->mismatch_count;
-            if ( state->log != nullptr )
-                state->log->error() << "rpath_verify: forbidden libav shared object loaded: " << path << " (expected prefix "
-                                    << state->expected_prefix << ")\n";
-        }
+            record_mismatch_path( *state, info->dlpi_name );
         return 0;
     }
 }  // namespace
@@ -68,10 +78,23 @@ namespace light_ai::sys
 
     Status verify_ffmpeg_rpath( std::string_view expected_prefix, const Log& log ) noexcept
     {
-        RpathScanState state { expected_prefix, &log, 0, 0 };
+        RpathScanState state {};
+        state.expected_prefix = expected_prefix;
         dl_iterate_phdr( &rpath_phdr_callback, &state );
-        if ( state.mismatch_count > 0 )
+        if ( state.total_mismatches > 0u )
+        {
+            for ( std::size_t i = 0u; i < state.recorded_mismatches; ++i )
+            {
+                log.error() << "rpath_verify: forbidden libav shared object loaded: " << state.mismatches[i].data()
+                            << " (expected prefix " << expected_prefix << ")\n";
+            }
+            if ( state.total_mismatches > state.recorded_mismatches )
+            {
+                const uint32_t omitted = state.total_mismatches - static_cast<uint32_t>( state.recorded_mismatches );
+                log.error() << "rpath_verify: " << omitted << " additional forbidden libav shared object(s) omitted\n";
+            }
             return make_status( Errc::Failed, "forbidden libav* loaded outside isolated deps prefix" );
+        }
         log.info() << "rpath_verify: verified " << state.checked_count << " libav* objects under " << expected_prefix << '\n';
         return {};
     }
