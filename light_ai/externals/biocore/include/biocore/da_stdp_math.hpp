@@ -8,6 +8,8 @@
 // When da_stdp_gate == 0 (QuietWatch / DA_curiosity decoupled), da_apply() returns w clamped to [w_min, w_max].
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "biocore/flavour.hpp"
@@ -46,8 +48,30 @@ namespace biocore
         // Validates first: w_min and w_max finite and w_min <= w_max (else w is returned unchanged, never clamped
         // against invalid bounds); then lr >= 0 and all other inputs finite (else w clamped to [w_min, w_max], or
         // w_min for a non-finite w).
-        double da_apply( double w, double e_ij, double da_delta, double lr, double w_min, double w_max,
-                         uint8_t da_stdp_gate, SynType syn_type ) noexcept;
+        inline double da_apply( const double w, const double e_ij, const double da_delta, const double lr,
+                                const double w_min, const double w_max, const uint8_t da_stdp_gate,
+                                const SynType syn_type ) noexcept
+        {
+            // Invalid bounds (NaN, +-inf or inverted): std::clamp would be UB, so w is returned unchanged.
+            if ( !std::isfinite( w_min ) || !std::isfinite( w_max ) || !( w_min <= w_max ) )
+            {
+                return w;
+            }
+            if ( !std::isfinite( w ) )
+            {
+                return w_min;
+            }
+            // gate == 0: QuietWatch -- no plasticity, w only kept inside the valid range.
+            const bool inputs_ok = std::isfinite( e_ij ) && std::isfinite( da_delta ) && std::isfinite( lr ) && lr >= 0.0;
+            if ( da_stdp_gate == 0u || !inputs_ok )
+            {
+                return std::clamp( w, w_min, w_max );
+            }
+            // D2 synapses depress on positive DA: flip the sign of the DA signal.
+            const double eff_da = ( syn_type == SynType::kD2 ) ? -da_delta : da_delta;
+            const double next = w + ( lr * eff_da * e_ij );
+            return std::isfinite( next ) ? std::clamp( next, w_min, w_max ) : std::clamp( w, w_min, w_max );
+        }
 
         // Analytic eligibility decay over dt_ms: e' = e * exp(-dt_ms / tau_e_ms). dt_ms < 0 is treated as 0 (no
         // backwards decay). tau_e_ms <= 0 returns 0.0 (fully-decayed by policy). FP64, no FMA, no errno.

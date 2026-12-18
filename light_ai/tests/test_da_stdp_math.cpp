@@ -146,6 +146,61 @@ namespace
         }
         CHECK_NEAR( t, e, std::exp( -10.0 ), 1e-12 );
     }
+
+    void check_da_apply_bit_exact( TestRun& t )
+    {
+        const double w_min = -1.0;
+        const double w_max = 1.0;
+        const double nan = std::nan( "" );
+        const double inf = std::numeric_limits<double>::infinity();
+
+        // Exact -0.0 sign bit preserved through std::clamp when gate == 0 or inputs non-finite.
+        const double neg_zero = -0.0;
+        const double got_neg_zero = biocore::da_apply( neg_zero, 0.5, 0.25, 0.1, w_min, w_max, 0u, biocore::SynType::kD1 );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( got_neg_zero ), core::bit_cast<uint64_t>( neg_zero ) );
+
+        // Non-finite w collapses bit-exact to w_min; non-finite e_ij / da_delta / lr clamp w bit-exact.
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( nan, 0.1, 0.2, 0.1, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( w_min ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( inf, 0.1, 0.2, 0.1, w_min, w_max, 1u, biocore::SynType::kD2 ) ),
+                  core::bit_cast<uint64_t>( w_min ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.25, inf, 0.2, 0.1, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( 0.25 ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.25, 0.2, inf, 0.1, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( 0.25 ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.25, 0.2, 0.2, inf, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( 0.25 ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.25, nan, 0.2, 0.1, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( 0.25 ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.25, 0.2, nan, 0.1, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( 0.25 ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.25, 0.2, 0.2, nan, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( 0.25 ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( 0.9, 1.0, 1.0, 1.0, w_min, w_max, 1u, biocore::SynType::kD1 ) ),
+                  core::bit_cast<uint64_t>( w_max ) );
+        CHECK_EQ( t, core::bit_cast<uint64_t>( biocore::da_apply( -0.9, 1.0, 1.0, 1.0, w_min, w_max, 1u, biocore::SynType::kD2 ) ),
+                  core::bit_cast<uint64_t>( w_min ) );
+
+        // 0-ULP bit-exact arithmetic for D1, D2, and all 256 raw syn_type bytes (byte 1 -> kD2, all others -> kD1).
+        const double w0 = 0.375;
+        const double e0 = 0.625;
+        const double da0 = 0.3;
+        const double lr0 = 0.05;
+        const double exp_d1 = w0 + ( lr0 * da0 * e0 );
+        const double exp_d2 = w0 + ( lr0 * ( -da0 ) * e0 );
+        size_t byte_mismatches = 0u;
+        for ( uint32_t b = 0u; b < 256u; ++b )
+        {
+            const biocore::SynType st = biocore::syn_type_from_byte( static_cast<uint8_t>( b ) );
+            const double got = biocore::da_apply( w0, e0, da0, lr0, w_min, w_max, 1u, st );
+            const double expected = ( b == 1u ) ? exp_d2 : exp_d1;
+            if ( core::bit_cast<uint64_t>( got ) != core::bit_cast<uint64_t>( expected ) )
+            {
+                ++byte_mismatches;
+            }
+        }
+        CHECK_EQ( t, byte_mismatches, 0u );
+    }
 }  // namespace
 
 void test_da_stdp_math( TestRun& t )
@@ -155,4 +210,5 @@ void test_da_stdp_math( TestRun& t )
     check_da_apply_saturation( t );
     check_da_apply_gate_and_syntype( t );
     check_eligibility_decay_convergence( t );
+    check_da_apply_bit_exact( t );
 }

@@ -4,7 +4,6 @@
 // No per-TU pragma is required: GCC and Clang both honour -ffp-contract=off globally.
 // dt_ms == 0 is defined to return 0.0 eligibility update (see dt_zero_policy() in the header).
 
-#include <algorithm>
 #include <cmath>
 
 #include "biocore/da_stdp_math.hpp"
@@ -40,31 +39,6 @@ namespace biocore
             }
             const double decay = std::exp( dt_ms / tau_post_ms );
             return -post_trace * decay;
-        }
-
-        double da_apply( const double w, const double e_ij, const double da_delta, const double lr,
-                         const double w_min, const double w_max, const uint8_t da_stdp_gate,
-                         const SynType syn_type ) noexcept
-        {
-            // Invalid bounds (NaN, +-inf or inverted): std::clamp would be UB, so w is returned unchanged.
-            if ( !std::isfinite( w_min ) || !std::isfinite( w_max ) || !( w_min <= w_max ) )
-            {
-                return w;
-            }
-            if ( !std::isfinite( w ) )
-            {
-                return w_min;
-            }
-            // gate == 0: QuietWatch -- no plasticity, w only kept inside the valid range.
-            const bool inputs_ok = std::isfinite( e_ij ) && std::isfinite( da_delta ) && std::isfinite( lr ) && lr >= 0.0;
-            if ( da_stdp_gate == 0u || !inputs_ok )
-            {
-                return std::clamp( w, w_min, w_max );
-            }
-            // D2 synapses depress on positive DA: flip the sign of the DA signal
-            const double eff_da = ( syn_type == SynType::kD2 ) ? -da_delta : da_delta;
-            const double next = w + ( lr * eff_da * e_ij );
-            return std::isfinite( next ) ? std::clamp( next, w_min, w_max ) : std::clamp( w, w_min, w_max );
         }
 
         double eligibility_decay_analytic( const double e_ij, const double dt_ms, const double tau_e_ms ) noexcept
