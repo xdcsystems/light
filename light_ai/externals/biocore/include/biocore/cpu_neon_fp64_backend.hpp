@@ -12,6 +12,7 @@
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/curator_voice.hpp"
 #include "biocore/hines_cn_sg.hpp"
+#include "biocore/retina_y8.hpp"
 #include "core/bion_format.hpp"
 #include "core/status.hpp"
 
@@ -95,6 +96,14 @@ namespace biocore
         uint16_t active_synapses = 64u;
         uint16_t min_axonal_delay_ticks = 10u;
         const char* ocl_cache_dir = nullptr;
+        // Stage 2 retina Y8 plane (biocore/retina_y8.hpp). All three zero: retina input disabled, step_fused then
+        // rejects any retina fd. Otherwise validated at init by make_retina_geometry (Errc::Invalid on mismatch).
+        uint16_t retina_width = 0u;
+        uint16_t retina_height = 0u;
+        uint32_t retina_stride_bytes = 0u;
+        // Diagnostics only (bench): MaliOpenCl3Backend creates its queue with CL_QUEUE_PROFILING_ENABLE and records a
+        // per-command breakdown of every step_fused (last_step_profile()). Off in production; the CPU backend ignores it.
+        bool ocl_profiling = false;
     };
 
     struct NeuromodulatorState
@@ -169,6 +178,10 @@ namespace biocore
         }
         Status run_canary() noexcept;
 
+        // retina_y8_dma_fd / retina_release_fence_fd are BORROWED (never closed here); -1 = absent. With a frame fd the
+        // fence (if any) is awaited for kRetinaFenceTimeoutMs, the Y8 plane is read through a read-only mmap bracketed by
+        // DMA_BUF_SYNC_START/END | READ, and the retina currents are added to the sensory sums. A fence without a frame,
+        // a frame without an init-time retina geometry, or any fence / dma-buf failure fails closed before any tick.
         Status step_fused( const FastStepConfig& cfg,
                            const SensorySpikeBatch& spikes,
                            int retina_y8_dma_fd,
@@ -256,6 +269,8 @@ namespace biocore
         bool synapses_valid() const noexcept;
         bool slow_state_valid() const noexcept;
         void sync_prev_soma_v() noexcept;
+        Status add_retina_currents( int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
+        Status prepare_ext_currents( const SensorySpikeBatch& spikes, int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
 
     private:
         bool initialized_ = false;
@@ -296,6 +311,8 @@ namespace biocore
         std::vector<double> hines_upper_;
 
         std::vector<double> neuron_ext_current_;
+        std::vector<float> retina_current_;
+        RetinaGeometry retina_geo_{};
         std::vector<double> neuron_prev_v_;
         std::vector<double> post_trace_;
         std::vector<double> firing_rate_ema_;

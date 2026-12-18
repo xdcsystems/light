@@ -28,9 +28,10 @@ namespace
         "cl_khr_subgroups",
     };
 
-    constexpr std::array<const char*, 2> kStepKernels = {
+    constexpr std::array<const char*, 3> kStepKernels = {
         "biocore_tick_neuron",
         "biocore_slow_stdp",
+        "biocore_retina_y8_inject",
     };
 
     void print_usage()

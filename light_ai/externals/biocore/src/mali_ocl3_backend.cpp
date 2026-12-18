@@ -25,6 +25,7 @@
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/grn68.hpp"
 #include "biocore/mali_ocl3_backend.hpp"
+#include "biocore/retina_y8.hpp"
 
 namespace
 {
@@ -65,6 +66,29 @@ namespace
     cl_kernel as_kernel( void* const p ) noexcept { return static_cast<cl_kernel>( p ); }
     cl_mem as_mem( void* const p ) noexcept { return static_cast<cl_mem>( p ); }
 
+    // Profiling-only event plumbing: a null slot enqueues without an event (the production path, unchanged).
+    cl_event* event_arg( void* const* const slot, cl_event& ev ) noexcept { return ( slot != nullptr ) ? &ev : nullptr; }
+
+    void keep_event( void** const slot, cl_event ev ) noexcept
+    {
+        if ( slot != nullptr )
+        {
+            *slot = ev;
+        }
+    }
+
+    bool read_event_times( cl_event ev, const std::size_t cmd, biocore::MaliStepProfile& p ) noexcept
+    {
+        const auto get = [ev]( const cl_profiling_info what, uint64_t& out ) {
+            cl_ulong t = 0u;
+            const bool ok = clGetEventProfilingInfo( ev, what, sizeof( t ), &t, nullptr ) == CL_SUCCESS;
+            out = static_cast<uint64_t>( t );
+            return ok;
+        };
+        return get( CL_PROFILING_COMMAND_QUEUED, p.queued_ns[cmd] ) && get( CL_PROFILING_COMMAND_SUBMIT, p.submit_ns[cmd] ) &&
+               get( CL_PROFILING_COMMAND_START, p.start_ns[cmd] ) && get( CL_PROFILING_COMMAND_END, p.end_ns[cmd] );
+    }
+
     void release_mem_handle( void*& handle ) noexcept
     {
         if ( handle != nullptr )
@@ -83,8 +107,19 @@ namespace
         }
     }
 
+    // Imported retina cl_mem objects pin their dma-buf; they must be released before the context.
+    void release_retina_imports( biocore::MaliOclDeviceHandles& h ) noexcept
+    {
+        for ( biocore::MaliRetinaImportSlot& slot : h.retina_imports )
+        {
+            release_mem_handle( slot.mem );
+            slot = biocore::MaliRetinaImportSlot {};
+        }
+    }
+
     void release_all_handles( biocore::MaliOclDeviceHandles& h ) noexcept
     {
+        release_retina_imports( h );
         release_mem_handle( h.buf_active_mask );
         release_mem_handle( h.buf_syn_active );
         release_mem_handle( h.buf_syn_tile_ptr );
@@ -115,6 +150,8 @@ namespace
         release_kernel_handle( h.kernel_canary );
         release_kernel_handle( h.kernel_tick );
         release_kernel_handle( h.kernel_slow_stdp );
+        release_kernel_handle( h.kernel_retina );
+        h.import_memory_fn = nullptr;
 
         if ( h.program != nullptr )
         {
@@ -286,13 +323,42 @@ namespace
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: missing biocore_slow_stdp kernel" );
         }
+        h.kernel_retina = clCreateKernel( prog, "biocore_retina_y8_inject", &err );
+        if ( err != CL_SUCCESS || h.kernel_retina == nullptr )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: missing biocore_retina_y8_inject kernel" );
+        }
         return {};
     }
 
-    Status init_opencl_runtime( const char* const ocl_cache_dir, biocore::MaliOclDeviceHandles& h )
+    // clImportMemoryARM is an extension entry point: resolved per platform, never linked directly (the tests binary
+    // must not depend on libOpenCL). Fail-closed when the platform does not export it.
+    Status resolve_import_memory_fn( cl_device_id dev, void*& out_fn ) noexcept
+    {
+        cl_platform_id platform = nullptr;
+        if ( clGetDeviceInfo( dev, CL_DEVICE_PLATFORM, sizeof( cl_platform_id ), &platform, nullptr ) != CL_SUCCESS ||
+             platform == nullptr )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: CL_DEVICE_PLATFORM query failed" );
+        }
+        out_fn = clGetExtensionFunctionAddressForPlatform( platform, "clImportMemoryARM" );
+        if ( out_fn == nullptr )
+        {
+            return make_status( Errc::Unsupported, "biocore MaliOpenCl3: clImportMemoryARM entry point missing" );
+        }
+        return {};
+    }
+
+    Status init_opencl_runtime( const char* const ocl_cache_dir, const bool profiling, biocore::MaliOclDeviceHandles& h )
     {
         cl_device_id dev = nullptr;
         Status st = select_mali_gpu_device( dev );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        void* import_fn = nullptr;
+        st = resolve_import_memory_fn( dev, import_fn );
         if ( !st.ok() )
         {
             return st;
@@ -309,11 +375,12 @@ namespace
         }
         h.device = dev;
         h.context = ctx;
+        h.import_memory_fn = import_fn;
 
-        const std::array<cl_queue_properties, 3> queue_props = {
-            CL_QUEUE_PRIORITY_KHR,
-            CL_QUEUE_PRIORITY_LOW_KHR,
-            0u,
+        // CL_QUEUE_PROPERTIES 0 is the default in-order, non-profiling queue; profiling is a bench-only opt-in.
+        const cl_queue_properties queue_flags = profiling ? CL_QUEUE_PROFILING_ENABLE : 0u;
+        const std::array<cl_queue_properties, 5> queue_props = {
+            CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR, CL_QUEUE_PROPERTIES, queue_flags, 0u,
         };
         cl_command_queue q = clCreateCommandQueueWithProperties( ctx, dev, queue_props.data(), &err );
         if ( err != CL_SUCCESS || q == nullptr )
@@ -491,7 +558,7 @@ namespace
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_gate_n ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, c_pad * biocore::kIonCount * 2u * sizeof( float ), h.buf_ion_intra ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, c_pad * biocore::kIonCount * 2u * sizeof( float ), h.buf_ion_extra ) &&
-            alloc_device_buf( ctx, CL_MEM_READ_ONLY, n_pad * sizeof( float ), h.buf_neuron_ext_current ) &&
+            alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * 2u * sizeof( float ), h.buf_neuron_ext_current ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_neuron_prev_v ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_post_trace ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_firing_rate_ema ) &&
@@ -501,7 +568,8 @@ namespace
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: device buffer allocation failed" );
         }
-        staging.host_ext_current.assign( n_pad, 0.0f );
+        staging.host_ext_current.assign( n_pad * 2u, 0.0f );  // float2 hi/lo per neuron
+        staging.host_ext_sum.assign( n_pad, 0.0 );
         staging.host_readback.assign( rb_len, 0u );
         staging.host_vm_dd.assign( c_pad * 2u, 0.0f );
         staging.host_prev_v.assign( n_pad, static_cast<float>( kRestVmMv ) );
@@ -559,7 +627,8 @@ namespace
             upload_buf( q, h.buf_gate_n, gn_init.data(), gn_init.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_ion_intra, ion_intra.data(), ion_intra.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_ion_extra, ion_extra.data(), ion_extra.size() * sizeof( float ) ) &&
-            upload_buf( q, h.buf_neuron_ext_current, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
+            upload_buf( q, h.buf_neuron_ext_current, staging.host_ext_current.data(),
+                        staging.host_ext_current.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_neuron_prev_v, staging.host_prev_v.data(), staging.host_prev_v.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_post_trace, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_firing_rate_ema, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
@@ -749,6 +818,54 @@ namespace
                set_mem_arg( k, 6u, h.buf_w_curr ) && set_mem_arg( k, 7u, h.buf_w_late );
     }
 
+    // Arguments 1..8 of biocore_retina_y8_inject are fixed between init and reset; only the Y8 cl_mem (arg 0) is
+    // bound per step.
+    bool bind_retina_invariant_args( const biocore::MaliOclDeviceHandles& h,
+                                     const biocore::RetinaGeometry& geo,
+                                     const uint32_t active_neurons ) noexcept
+    {
+        cl_kernel k = as_kernel( h.kernel_retina );
+        return set_arg( k, 1u, geo.stride_bytes ) && set_arg( k, 2u, geo.cell_w ) && set_arg( k, 3u, geo.cell_h ) &&
+               set_arg( k, 4u, geo.off_x ) && set_arg( k, 5u, geo.off_y ) && set_arg( k, 6u, active_neurons ) &&
+               set_arg( k, 7u, biocore::kRetinaGainNa ) && set_mem_arg( k, 8u, h.buf_neuron_ext_current );
+    }
+
+    // Zero-copy import of a borrowed dma-buf fd (cl_arm_import_memory_dma_buf). The driver takes its own dma-buf
+    // reference, so the caller keeps ownership of the fd. Host data consistency is requested first; a driver that
+    // rejects that property gets the plain import, and coherence then rests on the producer's
+    // DMA_BUF_IOCTL_SYNC END (CPU cache clean) before it signals the fence.
+    Status import_dma_buf( const biocore::MaliOclDeviceHandles& h, const int fd, const uint64_t size, void*& out_mem ) noexcept
+    {
+        const auto import_fn = reinterpret_cast<clImportMemoryARM_fn>( h.import_memory_fn );
+        int fd_arg = fd;
+        const std::array<cl_import_properties_arm, 5u> coherent { CL_IMPORT_TYPE_ARM, CL_IMPORT_TYPE_DMA_BUF_ARM,
+                                                                   CL_IMPORT_DMA_BUF_DATA_CONSISTENCY_WITH_HOST_ARM,
+                                                                   CL_TRUE, 0 };
+        const std::array<cl_import_properties_arm, 3u> plain { CL_IMPORT_TYPE_ARM, CL_IMPORT_TYPE_DMA_BUF_ARM, 0 };
+        const std::size_t bytes = static_cast<std::size_t>( size );
+        cl_int err = CL_SUCCESS;
+        cl_mem mem = import_fn( as_context( h.context ), CL_MEM_READ_ONLY, coherent.data(), &fd_arg, bytes, &err );
+        if ( err != CL_SUCCESS || mem == nullptr )
+        {
+            if ( mem != nullptr )
+            {
+                clReleaseMemObject( mem );
+            }
+            err = CL_SUCCESS;
+            mem = import_fn( as_context( h.context ), CL_MEM_READ_ONLY, plain.data(), &fd_arg, bytes, &err );
+        }
+        if ( err != CL_SUCCESS || mem == nullptr )
+        {
+            if ( mem != nullptr )
+            {
+                clReleaseMemObject( mem );
+            }
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: clImportMemoryARM(dma-buf) failed" );
+        }
+        out_mem = mem;
+        return {};
+    }
+
     Status run_canary_handles( const biocore::MaliOclDeviceHandles& h ) noexcept
     {
         if ( h.context == nullptr || h.queue == nullptr || h.kernel_canary == nullptr )
@@ -817,6 +934,7 @@ namespace
     // Builds every OpenCL resource and host staging buffer into the caller's RAII-guarded locals, in dependency order;
     // the first failure short-circuits the rest. Binds the invariant kernel arguments last (buffers are final by then).
     Status build_scoped_resources( const char* const ocl_cache_dir,
+                                   const bool profiling,
                                    biocore::MaliOclInitTopology& params,
                                    biocore::MaliOclScopedHandles& scoped,
                                    biocore::MaliOclInitStaging& staging )
@@ -824,7 +942,7 @@ namespace
         Status st = build_synapse_layout( params, staging );
         if ( st.ok() )
         {
-            st = init_opencl_runtime( ocl_cache_dir, scoped.handles );
+            st = init_opencl_runtime( ocl_cache_dir, profiling, scoped.handles );
         }
         if ( st.ok() )
         {
@@ -937,6 +1055,10 @@ namespace biocore
         }
         release_all_handles( ocl_ );
         initialized_ = false;
+        retina_use_counter_ = 0uLL;
+        retina_geo_ = RetinaGeometry {};
+        ocl_profiling_ = false;
+        last_profile_ = MaliStepProfile {};
         active_neurons_ = 0u;
         comps_per_neuron_ = 0u;
         active_compartments_ = 0u;
@@ -954,6 +1076,7 @@ namespace biocore
         mods_ = NeuromodulatorState {};
         decltype( grn_matrix_ ) {}.swap( grn_matrix_ );
         decltype( host_ext_current_ ) {}.swap( host_ext_current_ );
+        decltype( host_ext_sum_ ) {}.swap( host_ext_sum_ );
         decltype( host_readback_ ) {}.swap( host_readback_ );
         decltype( host_vm_dd_ ) {}.swap( host_vm_dd_ );
         decltype( host_prev_v_ ) {}.swap( host_prev_v_ );
@@ -989,15 +1112,26 @@ namespace biocore
         {
             return st;
         }
+        RetinaGeometry retina_geo {};
+        st = make_retina_geometry( cfg.retina_width, cfg.retina_height, cfg.retina_stride_bytes, cfg.active_neurons,
+                                   retina_geo );
+        if ( !st.ok() )
+        {
+            return st;
+        }
 
         // Build all OpenCL resources and host staging buffers into RAII-guarded locals first so any failure
         // (including std::bad_alloc) leaks zero GPU handles and leaves any prior non-production state intact.
         biocore::MaliOclScopedHandles scoped {};
         biocore::MaliOclInitStaging staging {};
-        st = build_scoped_resources( cfg.ocl_cache_dir, params, scoped, staging );
+        st = build_scoped_resources( cfg.ocl_cache_dir, cfg.ocl_profiling, params, scoped, staging );
         if ( !st.ok() )
         {
             return st;
+        }
+        if ( !bind_retina_invariant_args( scoped.handles, retina_geo, params.active_neurons ) )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: clSetKernelArg(biocore_retina_y8_inject) failed" );
         }
 
         // Commit phase is strictly noexcept.
@@ -1017,10 +1151,14 @@ namespace biocore
         max_fused_ticks_ = params.max_fused_ticks;
         w_hot_bytes_ = params.w_hot_bytes;
         tick_count_ = 0uLL;
+        retina_geo_ = retina_geo;
+        ocl_profiling_ = cfg.ocl_profiling;
+        last_profile_ = MaliStepProfile {};
         m_total_ref_mol_ = staging.m_total_ref_mol;
         mods_ = NeuromodulatorState {};
         grn_matrix_.swap( staging.grn_matrix );
         host_ext_current_.swap( staging.host_ext_current );
+        host_ext_sum_.swap( staging.host_ext_sum );
         host_readback_.swap( staging.host_readback );
         host_vm_dd_.swap( staging.host_vm_dd );
         host_prev_v_.swap( staging.host_prev_v );
@@ -1036,7 +1174,8 @@ namespace biocore
 
     Status MaliOpenCl3Backend::enqueue_fused_ticks( const FastStepConfig& cfg,
                                                     const uint32_t base_cursor,
-                                                    const uint32_t tick_count ) const noexcept
+                                                    const uint32_t tick_count,
+                                                    void** const prof_event ) const noexcept
     {
         cl_kernel k = as_kernel( ocl_.kernel_tick );
         const float dt_f = static_cast<float>( cfg.dt_ms );
@@ -1051,15 +1190,17 @@ namespace biocore
         // One work-group per 16-neuron tile, one sub-group per compartment slot (geometry checked at init and in-kernel).
         const std::array<std::size_t, 3u> gsize{ ceil_to_tile16( active_neurons_ ), comps_per_neuron_, 1u };
         const std::array<std::size_t, 3u> lsize{ kTickNeurons, comps_per_neuron_, 1u };
+        cl_event ev = nullptr;
         if ( clEnqueueNDRangeKernel( as_queue( ocl_.queue ), k, 3u, nullptr, gsize.data(), lsize.data(), 0u, nullptr,
-                                     nullptr ) != CL_SUCCESS )
+                                     event_arg( prof_event, ev ) ) != CL_SUCCESS )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: clEnqueueNDRangeKernel(biocore_tick_neuron) failed" );
         }
+        keep_event( prof_event, ev );
         return {};
     }
 
-    Status MaliOpenCl3Backend::enqueue_slow_stdp( const FastStepConfig& cfg ) const noexcept
+    Status MaliOpenCl3Backend::enqueue_slow_stdp( const FastStepConfig& cfg, void** const prof_event ) const noexcept
     {
         if ( active_synapses_ == 0u || cfg.run_slow_stdp == 0u || cfg.da_stdp_gate == 0u || !std::isfinite( cfg.da_delta ) )
         {
@@ -1075,11 +1216,13 @@ namespace biocore
         }
         const std::size_t gsize = ceil_to_wg64( syn_slots_ );
         const std::size_t lsize = kWorkGroupSize;
-        if ( clEnqueueNDRangeKernel( as_queue( ocl_.queue ), k, 1u, nullptr, &gsize, &lsize, 0u, nullptr, nullptr ) !=
-             CL_SUCCESS )
+        cl_event ev = nullptr;
+        if ( clEnqueueNDRangeKernel( as_queue( ocl_.queue ), k, 1u, nullptr, &gsize, &lsize, 0u, nullptr,
+                                     event_arg( prof_event, ev ) ) != CL_SUCCESS )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: clEnqueueNDRangeKernel(biocore_slow_stdp) failed" );
         }
+        keep_event( prof_event, ev );
         return {};
     }
 
@@ -1094,41 +1237,203 @@ namespace biocore
         mods_.adenosine = std::clamp( mods_.adenosine + ( dt_s * ( 1.0e-4 + ( 1.0e-3 * activity ) ) ), 0.0, 1.0 );
     }
 
-    Status MaliOpenCl3Backend::upload_sensory_currents( const SensorySpikeBatch& spikes ) noexcept
+    Status MaliOpenCl3Backend::upload_sensory_currents( const SensorySpikeBatch& spikes, void** const prof_event ) noexcept
     {
         // Inputs were checked by validate_step_inputs(): counts match, indices < active_neurons_, currents finite.
-        std::fill( host_ext_current_.begin(), host_ext_current_.end(), 0.0f );
+        // Summed in double like the CPU reference, then uploaded as a DD float2 (hi, lo) pair per neuron.
+        std::fill( host_ext_sum_.begin(), host_ext_sum_.end(), 0.0 );
         for ( std::size_t i = 0u; i < spikes.neuron_count; ++i )
         {
-            host_ext_current_[spikes.neuron_indices[i]] += spikes.input_currents_na[i];
+            host_ext_sum_[spikes.neuron_indices[i]] += static_cast<double>( spikes.input_currents_na[i] );
         }
-        if ( std::any_of( host_ext_current_.begin(), host_ext_current_.end(), []( const float c ) { return !std::isfinite( c ); } ) )
+        const auto bad_sum = []( const double c ) { return !std::isfinite( static_cast<float>( c ) ); };
+        if ( std::any_of( host_ext_sum_.begin(), host_ext_sum_.end(), bad_sum ) )
         {
-            std::fill( host_ext_current_.begin(), host_ext_current_.end(), 0.0f );
+            std::fill( host_ext_sum_.begin(), host_ext_sum_.end(), 0.0 );
             return make_status( Errc::Invalid, "biocore accumulated sensory current overflows" );
         }
+        for ( std::size_t n = 0u; n < host_ext_sum_.size(); ++n )
+        {
+            const double sum = host_ext_sum_[n];
+            const float hi = static_cast<float>( sum );
+            host_ext_current_[2u * n] = hi;
+            host_ext_current_[( 2u * n ) + 1u] = static_cast<float>( sum - static_cast<double>( hi ) );
+        }
+        cl_event ev = nullptr;
         const cl_int rc = clEnqueueWriteBuffer( as_queue( ocl_.queue ), as_mem( ocl_.buf_neuron_ext_current ), CL_FALSE, 0u,
                                                 host_ext_current_.size() * sizeof( float ), host_ext_current_.data(), 0u,
-                                                nullptr, nullptr );
+                                                nullptr, event_arg( prof_event, ev ) );
         if ( rc != CL_SUCCESS )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: ext current upload failed" );
         }
+        keep_event( prof_event, ev );
         return {};
     }
 
-    Status MaliOpenCl3Backend::readback_step_outputs( const uint32_t fused_k ) noexcept
+    void MaliOpenCl3Backend::invalidate_retina_imports() noexcept
+    {
+        if ( ocl_.queue != nullptr )
+        {
+            clFinish( as_queue( ocl_.queue ) );
+        }
+        release_retina_imports( ocl_ );
+    }
+
+    // Cache lookup by dma-buf identity (st_dev, st_ino, size), never by fd number. A hit is safe against fd reuse:
+    // the cached cl_mem holds a reference on its dma-buf, so that inode cannot be recycled while the slot lives.
+    // A miss re-validates the fd (dma-buf filesystem, size >= stride * height) and imports into the least recently
+    // used slot. step_fused ends with clFinish, so no evicted import is still read by the GPU.
+    Status MaliOpenCl3Backend::acquire_retina_import( const int retina_y8_dma_fd, void*& y8_mem ) noexcept
+    {
+        DmaBufId id {};
+        Status st = stat_dma_buf( retina_y8_dma_fd, id );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        ++retina_use_counter_;
+        for ( MaliRetinaImportSlot& slot : ocl_.retina_imports )
+        {
+            if ( slot.mem != nullptr && slot.dev == id.dev && slot.ino == id.ino && slot.size == id.size )
+            {
+                slot.last_use = retina_use_counter_;
+                y8_mem = slot.mem;
+                return {};
+            }
+        }
+        st = query_dma_buf( retina_y8_dma_fd, id );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        if ( id.size < retina_geo_.min_bytes )
+        {
+            return make_status( Errc::Invalid, "biocore retina dma-buf smaller than stride * height" );
+        }
+        void* fresh = nullptr;
+        st = import_dma_buf( ocl_, retina_y8_dma_fd, id.size, fresh );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        auto* const victim = std::min_element( ocl_.retina_imports.begin(), ocl_.retina_imports.end(),
+                                               []( const MaliRetinaImportSlot& a, const MaliRetinaImportSlot& b ) {
+                                                   const uint64_t ka = ( a.mem == nullptr ) ? 0uLL : a.last_use;
+                                                   const uint64_t kb = ( b.mem == nullptr ) ? 0uLL : b.last_use;
+                                                   return ka < kb;
+                                               } );
+        release_mem_handle( victim->mem );
+        *victim = MaliRetinaImportSlot { fresh, id.dev, id.ino, id.size, retina_use_counter_ };
+        y8_mem = fresh;
+        return {};
+    }
+
+    // Host-side half of the retina input: argument rules, release-fence wait, import. Runs before anything is
+    // enqueued, so a failure leaves the network state and the queue untouched. y8_mem stays nullptr when the step
+    // carries no retina plane.
+    Status MaliOpenCl3Backend::acquire_retina_input( const int retina_y8_dma_fd,
+                                                     const int retina_release_fence_fd,
+                                                     void*& y8_mem ) noexcept
+    {
+        y8_mem = nullptr;
+        if ( retina_y8_dma_fd < 0 )
+        {
+            if ( retina_release_fence_fd >= 0 )
+            {
+                return make_status( Errc::Invalid, "biocore retina fence given without a Y8 dma-buf" );
+            }
+            return {};
+        }
+        if ( !retina_geo_.enabled )
+        {
+            return make_status( Errc::Invalid, "biocore retina Y8 dma-buf given but retina geometry not configured" );
+        }
+        const Status st = wait_sync_fence( retina_release_fence_fd, kRetinaFenceTimeoutMs );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        return acquire_retina_import( retina_y8_dma_fd, y8_mem );
+    }
+
+    Status MaliOpenCl3Backend::enqueue_retina_inject( void* const y8_mem, void** const prof_event ) const noexcept
+    {
+        cl_kernel k = as_kernel( ocl_.kernel_retina );
+        if ( !set_mem_arg( k, 0u, y8_mem ) )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: clSetKernelArg(biocore_retina_y8_inject) failed" );
+        }
+        const std::size_t gsize = ceil_to_wg64( active_neurons_ );
+        const std::size_t lsize = kWorkGroupSize;
+        cl_event ev = nullptr;
+        if ( clEnqueueNDRangeKernel( as_queue( ocl_.queue ), k, 1u, nullptr, &gsize, &lsize, 0u, nullptr,
+                                     event_arg( prof_event, ev ) ) != CL_SUCCESS )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: clEnqueueNDRangeKernel(biocore_retina_y8_inject) failed" );
+        }
+        keep_event( prof_event, ev );
+        return {};
+    }
+
+    Status MaliOpenCl3Backend::readback_step_outputs( const uint32_t fused_k, void** const prof_event ) noexcept
     {
         cl_command_queue q = as_queue( ocl_.queue );
         const std::size_t rb_bytes = readback_words( fused_k ) * sizeof( uint32_t );
+        cl_event ev = nullptr;
         const bool rd_ok = clEnqueueReadBuffer( q, as_mem( ocl_.buf_readback ), CL_FALSE, 0u, rb_bytes, host_readback_.data(), 0u,
-                                                nullptr, nullptr ) == CL_SUCCESS;
+                                                nullptr, event_arg( prof_event, ev ) ) == CL_SUCCESS;
+        if ( rd_ok )
+        {
+            keep_event( prof_event, ev );
+        }
         const bool fin_ok = ( clFinish( q ) == CL_SUCCESS );
         if ( !rd_ok || !fin_ok )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: step_fused readback/clFinish failed" );
         }
         return {};
+    }
+
+    void MaliOpenCl3Backend::collect_step_profile( const bool store ) noexcept
+    {
+        for ( std::size_t cmd = 0u; cmd < kMaliProfCommands; ++cmd )
+        {
+            cl_event ev = static_cast<cl_event>( prof_events_[cmd] );
+            prof_events_[cmd] = nullptr;
+            const bool ok = store && ( ev != nullptr ) && read_event_times( ev, cmd, last_profile_ );
+            last_profile_.valid[cmd] = ok ? 1u : 0u;
+            if ( ev != nullptr )
+            {
+                clReleaseEvent( ev );
+            }
+        }
+    }
+
+    // One in-order chain with no host synchronization between commands: the retina current is added on top of the
+    // uploaded sensory current before the first tick, and only the final readback drains the queue (clFinish).
+    Status MaliOpenCl3Backend::enqueue_step_commands( const FastStepConfig& cfg,
+                                                      const uint32_t base_cursor,
+                                                      void* const y8_mem ) noexcept
+    {
+        Status st {};
+        if ( y8_mem != nullptr )
+        {
+            st = enqueue_retina_inject( y8_mem, prof_slot( kMaliProfRetina ) );
+        }
+        if ( st.ok() )
+        {
+            st = enqueue_fused_ticks( cfg, base_cursor, cfg.fused_k, prof_slot( kMaliProfTick ) );
+        }
+        if ( st.ok() )
+        {
+            st = enqueue_slow_stdp( cfg, prof_slot( kMaliProfSlowStdp ) );
+        }
+        if ( st.ok() )
+        {
+            st = readback_step_outputs( cfg.fused_k, prof_slot( kMaliProfReadback ) );
+        }
+        return st;
     }
 
     Status MaliOpenCl3Backend::step_fused( const FastStepConfig& cfg,
@@ -1140,10 +1445,6 @@ namespace biocore
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore MaliOpenCl3 backend not initialized" );
-        }
-        if ( retina_y8_dma_fd >= 0 || retina_release_fence_fd >= 0 )
-        {
-            return make_status( Errc::Unsupported, "biocore MaliOpenCl3 DMA-BUF/sync_fd wiring lands in PR-3A.4" );
         }
         const float dt_f = static_cast<float>( cfg.dt_ms );
         if ( !std::isfinite( cfg.dt_ms ) || cfg.dt_ms <= 0.0 || !std::isfinite( dt_f ) || dt_f <= 0.0f ||
@@ -1163,32 +1464,30 @@ namespace biocore
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        st = upload_sensory_currents( spikes );
+        void* y8_mem = nullptr;
+        st = acquire_retina_input( retina_y8_dma_fd, retina_release_fence_fd, y8_mem );
+        if ( st.ok() )
+        {
+            st = upload_sensory_currents( spikes, prof_slot( kMaliProfUpload ) );
+        }
         if ( !st.ok() )
         {
             return st;
         }
 
         const uint32_t base_cursor = delay_ring_cursor_;
-        st = enqueue_fused_ticks( cfg, base_cursor, cfg.fused_k );
-        if ( st.ok() )
-        {
-            st = enqueue_slow_stdp( cfg );
-        }
-        if ( st.ok() )
-        {
-            st = readback_step_outputs( cfg.fused_k );
-        }
+        st = enqueue_step_commands( cfg, base_cursor, y8_mem );
         if ( !st.ok() )
         {
             // Drain any in-flight CL_FALSE DMA before returning and mark backend faulted so host/GPU never desync.
             clFinish( as_queue( ocl_.queue ) );
+            collect_step_profile( false );
             initialized_ = false;
             return st;
         }
-
         const auto t1 = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
+        collect_step_profile( true );  // after t1: event queries never count toward the step latency
         return finalize_step_metrics( cfg, base_cursor, elapsed_ms, out );
     }
 

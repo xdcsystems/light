@@ -133,6 +133,7 @@ add_executable(light_ai_tests
     test_biocore_state.cpp
     test_biocore_soak_16n.cpp
     test_biocore_ion_soak_2h.cpp
+    test_biocore_retina.cpp
     test_da_stdp_math.cpp
     test_basal_ganglia.cpp
     test_grn68.cpp
@@ -250,7 +251,7 @@ target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads)
 # BioEngine threads suite: the biocore sources are compiled into the TSan binary itself (instrumented), with the
 # CPU flavour (BIOCORE_ENABLE_OPENCL=0) and the project FP flags; never linked against light_ai::biocore_cpu.
 foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend bion_ab_writer bio_backend
-        da_stdp_math basal_ganglia grn68 bio_engine)
+        da_stdp_math basal_ganglia grn68 bio_engine retina_y8)
     target_sources(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/src/${_bio_src}.cpp)
 endforeach()
 target_include_directories(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/include)

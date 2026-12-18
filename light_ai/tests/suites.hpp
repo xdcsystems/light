@@ -89,6 +89,7 @@ void test_biocore( TestRun& t );
 void test_biocore_ab( TestRun& t );
 void test_biocore_state( TestRun& t );
 void test_biocore_soak_16n( TestRun& t );
+void test_biocore_retina( TestRun& t );
 void test_biocore_ion_soak_2h( TestRun& t );
 void test_rtsp_jitter_pacer( TestRun& t );
 void test_rtsp_jitter_threads( TestRun& t );

@@ -13,7 +13,7 @@
 void test_biocore_soak_16n( TestRun& t )
 {
     biocore::CpuNeonFp64Backend cpu{};
-    const biocore::BioBackendInitConfig cfg{ 16u, 48u, 64u, 20u, nullptr };
+    const biocore::BioBackendInitConfig cfg{ 16u, 48u, 64u, 20u, nullptr, 0u, 0u, 0u };
     CHECK( t, cpu.init( cfg ).ok() );
 
     const auto rng_start = cpu.rng_state();

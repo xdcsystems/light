@@ -52,6 +52,7 @@ set(BIOCORE_MIT_SOURCES
     src/basal_ganglia.cpp
     src/grn68.cpp
     src/bio_engine.cpp
+    src/retina_y8.cpp
 )
 
 function(biocore_configure_target tgt ocl_enabled)

@@ -22,7 +22,7 @@ namespace
     std::vector<uint8_t> make_snapshot( const uint64_t gen_id, const uint64_t schema_override = 0uLL )
     {
         biocore::CpuNeonFp64Backend cpu{};
-        const biocore::BioBackendInitConfig cfg{ 16u, 48u, 64u, 10u, nullptr };
+        const biocore::BioBackendInitConfig cfg{ 16u, 48u, 64u, 10u, nullptr, 0u, 0u, 0u };
         if ( !cpu.init( cfg ).ok() )
         {
             return {};

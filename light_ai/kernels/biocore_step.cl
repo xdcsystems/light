@@ -299,9 +299,9 @@ static inline void gather_lane_synapses(uint n, uint nl, uint lane, uint lid, ui
 
 // Phase C (soma lane): HH Rush-Larsen gates, total conductance and drive, 4 conservative DD ion fluxes.
 // Gates live in lane-0 registers and ion pools in __local for the whole window (loaded/written back once).
-static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_ms, float ext_and_syn, float* gate_m,
-                             float* gate_h, float* gate_n, __local float2* l_ion_in, __local float2* l_ion_ex,
-                             float* g_tot_out, float* i_drive_out) {
+static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_ms, float* gate_m, float* gate_h,
+                             float* gate_n, __local float2* l_ion_in, __local float2* l_ion_ex, float* g_tot_out,
+                             float* i_gates_out) {
     const float v_clamped = clamp(v_old, -150.0f, 150.0f);
     const float alpha_m = 0.1f * vtrap_f32(-(v_clamped + 40.0f), 10.0f);
     const float beta_m = 4.0f * exp(-(v_clamped + 65.0f) / 18.0f);
@@ -323,8 +323,7 @@ static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_m
     const float g_k = HH_G_K_MAX * (n2 * n2);
     const float g_ca = HH_G_CA_LOW * m3;
     *g_tot_out = g_na + g_k + g_ca + HH_G_LEAK;
-    *i_drive_out = (g_na * HH_E_NA_MV) + (g_k * HH_E_K_MV) + (g_ca * HH_E_CA_MV) + (HH_G_LEAK * HH_E_LEAK_MV) +
-                   ext_and_syn;
+    *i_gates_out = (g_na * HH_E_NA_MV) + (g_k * HH_E_K_MV) + (g_ca * HH_E_CA_MV) + (HH_G_LEAK * HH_E_LEAK_MV);
 
     const float scale = -(dt_ms * BIO_FARADAY_SCALE);
     ion_pools_dd_t p = load_ion_pools(li, comps, l_ion_in, l_ion_ex);
@@ -521,7 +520,7 @@ __kernel void biocore_tick_neuron(
     __global float* gate_n,
     __global float2* ion_intra,
     __global float2* ion_extra,
-    __global const float* neuron_ext_current,
+    __global const float2* neuron_ext_current,
     __global float* neuron_prev_v,
     __global float* post_trace,
     __global float* firing_rate_ema,
@@ -618,7 +617,7 @@ __kernel void biocore_tick_neuron(
     float gm = 0.0f;
     float gh = 0.0f;
     float gn = 0.0f;
-    float ext_current = 0.0f;
+    dd_t ext_dd = dd_from_f32(0.0f);
     if (lane == 0u) {
         l_post[nl] = 0.0f;
         l_flags[nl] = 0u;
@@ -630,7 +629,7 @@ __kernel void biocore_tick_neuron(
         gm = gate_m[n];
         gh = gate_h[n];
         gn = gate_n[n];
-        ext_current = neuron_ext_current[n];
+        ext_dd = dd_from_float2(neuron_ext_current[n]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -668,22 +667,25 @@ __kernel void biocore_tick_neuron(
 
         // B + C. Fixed-order lane reduction (deterministic), HH / passive drive, DD ion pools, Crank-Nicolson rhs.
         if (active) {
+            // The per-lane synaptic reduction stays fp32 (a DD reduction cost ~20 us p50 and did not change parity); the
+            // soma drive then combines the DD retina/external current with i_syn and the HH gate currents in DD.
             float i_syn = 0.0f;
             for (uint l = 0u; l < comps_per_neuron; ++l) {
                 i_syn += l_isyn[isyn_index(l, lane, nl, comps_per_neuron)];
             }
             const dd_t v_old = dd_from_float2(l_v[li]);
             float g_tot = HH_G_LEAK;
-            float i_drive = (HH_G_LEAK * HH_E_LEAK_MV) + i_syn;
+            dd_t i_drive = dd_from_f32((HH_G_LEAK * HH_E_LEAK_MV) + i_syn);
             if (lane == 0u) {
-                soma_hh_and_ions(li, comps, v_old.hi, dt_ms, ext_current + i_syn, &gm, &gh, &gn, l_ion_in, l_ion_ex,
-                                 &g_tot, &i_drive);
+                float i_gates = 0.0f;
+                soma_hh_and_ions(li, comps, v_old.hi, dt_ms, &gm, &gh, &gn, l_ion_in, l_ion_ex, &g_tot, &i_gates);
+                i_drive = dd_add(dd_from_f32(i_gates), dd_add(ext_dd, dd_from_f32(i_syn)));
                 soma_half_g = 0.5f * g_tot;
             } else {
                 dendrite_ions(li, comps, v_old.hi, dt_ms, l_ion_in, l_ion_ex);
             }
             const dd_t half_g = dd_from_f32(0.5f * g_tot);
-            dd_t rhs = dd_add(dd_mul(dd_sub(c_over_dt, half_g), v_old), dd_from_f32(i_drive));
+            dd_t rhs = dd_add(dd_mul(dd_sub(c_over_dt, half_g), v_old), i_drive);
             add_axial_rhs(lane, nl, comps_per_neuron, v_old, l_parent, l_half_ga, l_v, &rhs);
             l_rhs[li] = dd_to_float2(rhs);
         }
@@ -824,4 +826,36 @@ __kernel void biocore_slow_stdp(
     }
     w_curr[s] = w;
     w_late[s] = (0.999f * w_late[s]) + (0.001f * w);
+}
+
+// Kernel 3: Stage 2 retina Y8 injection (exact parity with biocore::compute_retina_currents, retina_y8.hpp).
+// Neuron n samples the 4x4 patch centred in cell (n % 16, n / 16) of the borrowed zero-copy Y8 dma-buf; the uint32
+// patch sum (<= 4080) times gain (2^-10) is formed in DD (exact) and DD-ADDED to the sensory current already uploaded
+// into ext_current as a float2 hi/lo pair, matching the CPU backend's double add. Touches no ion pool.
+__kernel void biocore_retina_y8_inject(
+    __global const uchar* restrict y8,
+    const uint stride_bytes,
+    const uint cell_w,
+    const uint cell_h,
+    const uint off_x,
+    const uint off_y,
+    const uint active_neurons,
+    const float gain_na,
+    __global float2* restrict ext_current)
+{
+    const uint n = (uint)get_global_id(0);
+    if (n >= active_neurons) {
+        return;
+    }
+    const uint x0 = ((n % 16u) * cell_w) + off_x;
+    const uint y0 = ((n / 16u) * cell_h) + off_y;
+    uint sum = 0u;
+    for (uint j = 0u; j < 4u; ++j) {
+        const size_t row = ((size_t)(y0 + j) * (size_t)stride_bytes) + (size_t)x0;
+        for (uint i = 0u; i < 4u; ++i) {
+            sum += (uint)y8[row + i];
+        }
+    }
+    const dd_t retina_na = dd_mul_f(dd_from_f32((float)sum), gain_na);
+    ext_current[n] = dd_to_float2(dd_add(dd_from_float2(ext_current[n]), retina_na));
 }

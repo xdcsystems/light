@@ -15,6 +15,38 @@
 
 namespace biocore
 {
+    // Bounded zero-copy import cache of retina Y8 dma-bufs, keyed by the dma-buf identity (st_dev, st_ino, size),
+    // never by the raw fd number: a closed and reused fd naming another buffer misses (no ABA). Each slot holds the
+    // cl_mem from clImportMemoryARM, which pins its dma-buf until invalidate_retina_imports() or reset() releases it.
+    constexpr std::size_t kMaliRetinaImportSlots = 4u;
+
+    struct MaliRetinaImportSlot
+    {
+        void* mem = nullptr;
+        uint64_t dev = 0uLL;
+        uint64_t ino = 0uLL;
+        uint64_t size = 0uLL;
+        uint64_t last_use = 0uLL;
+    };
+
+    // Opt-in CL_QUEUE_PROFILING_ENABLE breakdown of the last step_fused (BioBackendInitConfig::ocl_profiling).
+    // Command slots in enqueue order; a command not issued in that step keeps valid == 0.
+    constexpr std::size_t kMaliProfUpload = 0u;
+    constexpr std::size_t kMaliProfRetina = 1u;
+    constexpr std::size_t kMaliProfTick = 2u;
+    constexpr std::size_t kMaliProfSlowStdp = 3u;
+    constexpr std::size_t kMaliProfReadback = 4u;
+    constexpr std::size_t kMaliProfCommands = 5u;
+
+    struct MaliStepProfile
+    {
+        std::array<uint8_t, kMaliProfCommands> valid {};
+        std::array<uint64_t, kMaliProfCommands> queued_ns {};
+        std::array<uint64_t, kMaliProfCommands> submit_ns {};
+        std::array<uint64_t, kMaliProfCommands> start_ns {};
+        std::array<uint64_t, kMaliProfCommands> end_ns {};
+    };
+
     struct MaliOclDeviceHandles
     {
         void* device = nullptr;
@@ -25,6 +57,10 @@ namespace biocore
         void* kernel_canary = nullptr;
         void* kernel_tick = nullptr;
         void* kernel_slow_stdp = nullptr;
+        void* kernel_retina = nullptr;
+        // clImportMemoryARM from clGetExtensionFunctionAddressForPlatform (cl_arm_import_memory_dma_buf).
+        void* import_memory_fn = nullptr;
+        std::array<MaliRetinaImportSlot, kMaliRetinaImportSlots> retina_imports {};
 
         void* buf_active_mask = nullptr;
         void* buf_syn_active = nullptr;
@@ -84,6 +120,7 @@ namespace biocore
         std::array<double, kIonCount> m_total_ref_mol { 0.0, 0.0, 0.0, 0.0 };
         std::vector<double> grn_matrix {};
         std::vector<float> host_ext_current {};
+        std::vector<double> host_ext_sum {};
         std::vector<uint32_t> host_readback {};
         std::vector<float> host_vm_dd {};
         std::vector<float> host_prev_v {};
@@ -107,11 +144,20 @@ namespace biocore
         bool holds_production_state() const noexcept;
         Status run_canary() noexcept;
 
+        // retina_y8_dma_fd / retina_release_fence_fd are borrowed: never closed or retained by the backend (the
+        // import cache pins the dma-buf, not the fd). fd < 0: no retina input this step (fence must then be < 0).
+        // Otherwise the fence (if >= 0) is waited with poll(POLLIN) up to kRetinaFenceTimeoutMs, the Y8 plane is
+        // imported zero-copy (bounded cache), biocore_retina_y8_inject adds the retina current, and the step returns
+        // only after clFinish: the GPU no longer reads the plane, so no output fence is produced. Fail-closed: any
+        // retina error returns before a tick is enqueued and leaves the network state untouched.
         Status step_fused( const FastStepConfig& cfg,
                            const SensorySpikeBatch& spikes,
                            int retina_y8_dma_fd,
                            int retina_release_fence_fd,
                            FastStepMetrics& out ) noexcept;
+        // Releases every cached retina import (waits for the queue first). Call when the producer frees or recycles
+        // its Y8 buffers; reset() and the destructor also release them.
+        void invalidate_retina_imports() noexcept;
 
         // Not thread-safe despite `const`: it stages through the mutable host_vm_dd_ and the shared in-order queue, so the
         // caller must serialize every call on one instance with each other and with step_fused / push (one owner thread).
@@ -124,19 +170,32 @@ namespace biocore
         uint32_t w_hot_bytes() const noexcept { return w_hot_bytes_; }
         uint64_t tick_count() const noexcept { return tick_count_; }
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
+        // Valid only with BioBackendInitConfig::ocl_profiling; otherwise every slot stays valid == 0.
+        const MaliStepProfile& last_step_profile() const noexcept { return last_profile_; }
         // Blocking device readback into canonical FP64 order (DD hi + lo, AoSoA-16 -> flat); bench-only, allocates.
         Status export_parity_state( BiocoreParityState& out ) const noexcept;
 
     private:
         Status init_impl( const BioBackendInitConfig& cfg );
-        Status upload_sensory_currents( const SensorySpikeBatch& spikes ) noexcept;
-        Status readback_step_outputs( uint32_t fused_k ) noexcept;
+        Status upload_sensory_currents( const SensorySpikeBatch& spikes, void** prof_event ) noexcept;
+        Status readback_step_outputs( uint32_t fused_k, void** prof_event ) noexcept;
         Status finalize_step_metrics( const FastStepConfig& cfg,
                                       uint32_t base_cursor,
                                       double elapsed_ms,
                                       FastStepMetrics& out ) noexcept;
-        Status enqueue_fused_ticks( const FastStepConfig& cfg, uint32_t base_cursor, uint32_t tick_count ) const noexcept;
-        Status enqueue_slow_stdp( const FastStepConfig& cfg ) const noexcept;
+        Status enqueue_fused_ticks( const FastStepConfig& cfg,
+                                    uint32_t base_cursor,
+                                    uint32_t tick_count,
+                                    void** prof_event ) const noexcept;
+        Status enqueue_slow_stdp( const FastStepConfig& cfg, void** prof_event ) const noexcept;
+        Status acquire_retina_input( int retina_y8_dma_fd, int retina_release_fence_fd, void*& y8_mem ) noexcept;
+        Status acquire_retina_import( int retina_y8_dma_fd, void*& y8_mem ) noexcept;
+        Status enqueue_retina_inject( void* y8_mem, void** prof_event ) const noexcept;
+        Status enqueue_step_commands( const FastStepConfig& cfg, uint32_t base_cursor, void* y8_mem ) noexcept;
+        // nullptr unless profiling: then the slot that receives the command's cl_event.
+        void** prof_slot( std::size_t cmd ) noexcept { return ocl_profiling_ ? &prof_events_[cmd] : nullptr; }
+        // Reads (when store) and always releases the recorded events; call only after the queue has drained.
+        void collect_step_profile( bool store ) noexcept;
         void update_neuromodulators( double dt_ms, uint32_t tick_spikes ) noexcept;
 
         MaliOclDeviceHandles ocl_ {};
@@ -154,13 +213,19 @@ namespace biocore
         uint32_t max_fused_ticks_ { 20u };
         uint32_t w_hot_bytes_ { 0u };
         uint64_t tick_count_ { 0uLL };
+        uint64_t retina_use_counter_ { 0uLL };
+        RetinaGeometry retina_geo_ {};
+        bool ocl_profiling_ { false };
+        std::array<void*, kMaliProfCommands> prof_events_ {};
+        MaliStepProfile last_profile_ {};
 
         std::array<double, kIonCount> m_total_ref_mol_ { 0.0, 0.0, 0.0, 0.0 };
         NeuromodulatorState mods_ {};
         std::vector<double> grn_matrix_ {};
 
         // Pre-allocated host staging buffers (zero dynamic allocation inside step_fused).
-        std::vector<float> host_ext_current_ {};
+        std::vector<float> host_ext_current_ {};  // float2 (hi, lo) per padded neuron
+        std::vector<double> host_ext_sum_ {};
         std::vector<uint32_t> host_readback_ {};
         // mutable only so the const pull_dirty_for_sleep() can reuse it as readback staging; requires external
         // single-thread serialization of all calls on this instance (no internal lock on the hot path).
