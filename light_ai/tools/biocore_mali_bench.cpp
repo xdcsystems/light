@@ -729,6 +729,8 @@ namespace
         const biocore::FastStepConfig cfg = make_step_config( 1U );
         int step = 0;
         bool ok = true;
+        bool ring_checked = false;
+        bool ring_ok = false;
         while ( ok && step < kParitySteps )
         {
             const auto u = static_cast<uint32_t>( step );
@@ -745,9 +747,22 @@ namespace
             report_step_error( "gpu retina step", sg );
             report_step_error( "cpu plain step", sp );
             tally_step( t, step, mc, mg );
+            if ( ok && !ring_checked && mc.spike_count > 0U )
+            {
+                biocore::BiocoreParityState rc {};
+                biocore::BiocoreParityState rg {};
+                const bool ex = cpu.export_parity_state( rc ).ok() && gpu.export_parity_state( rg ).ok();
+                const bool nz = std::any_of( rc.d_ring.begin(), rc.d_ring.end(), []( const uint64_t w ) { return w != 0ULL; } );
+                ring_ok = ex && nz && rc.d_ring == rg.d_ring && rc.delay_ring_cursor == rg.delay_ring_cursor;
+                ring_checked = true;
+                std::cout << "  mid-run d_ring check step=" << step << " spikes=" << mc.spike_count << " nonzero=" << nz
+                          << " eq=" << ( rc.d_ring == rg.d_ring ) << " cursor_eq=" << ( rc.delay_ring_cursor == rg.delay_ring_cursor )
+                          << '\n';
+            }
             ++step;
         }
         int failures = ok ? 0 : 1;
+        expect( ring_checked && ring_ok, "stage2 mid-run d_ring non-zero and bitwise equal on a spiking step", failures );
         std::cout << std::setprecision( 3 ) << std::scientific;
         std::cout << "  spikes cpu=" << t.cpu_spikes << " gpu=" << t.gpu_spikes << " first_mismatch_step=" << t.first_mismatch_step
                   << " ion_drift_max cpu=" << t.cpu_drift_max << " gpu=" << t.gpu_drift_max << '\n';
@@ -771,6 +786,36 @@ namespace
             max_abs = max_nan( max_abs, std::fabs( vc[i] - vg[i] ) );
         }
         return max_abs;
+    }
+
+    // Verify non-tautological live delay-ring spike bits and un-decayed traces/weights before quiescent settle.
+    int check_stage2_driven_state( const biocore::CpuNeonFp64Backend& cpu, const biocore::MaliOpenCl3Backend& gpu )
+    {
+        int failures = 0;
+        biocore::BiocoreParityState c {};
+        biocore::BiocoreParityState g {};
+        const Status sc = cpu.export_parity_state( c );
+        const Status sg = gpu.export_parity_state( g );
+        if ( !expect( sc.ok() && sg.ok(), "stage2 pre-settle export_parity_state cpu + gpu", failures ) )
+        {
+            return failures;
+        }
+        const bool ring_nonzero =
+            std::any_of( c.d_ring.begin(), c.d_ring.end(), []( const uint64_t w ) { return w != 0ULL; } );
+        const bool ring_eq = ( c.d_ring == g.d_ring ) && ( c.delay_ring_cursor == g.delay_ring_cursor ) && !c.d_ring.empty();
+        std::cout << "  pre-settle d_ring nonzero=" << ring_nonzero << " eq=" << ( c.d_ring == g.d_ring )
+                  << " cursor_eq=" << ( c.delay_ring_cursor == g.delay_ring_cursor ) << '\n';
+        expect( ring_eq, "stage2 pre-settle d_ring bitwise equal (same cursor)", failures );
+        const std::array<double, 6> diffs { max_mixed_diff( c.w_curr, g.w_curr ),
+                                            max_mixed_diff( c.w_late, g.w_late ),
+                                            max_mixed_diff( c.e_ij, g.e_ij ),
+                                            max_mixed_diff( c.pre_trace, g.pre_trace ),
+                                            max_mixed_diff( c.post_trace, g.post_trace ),
+                                            max_mixed_diff( c.firing_rate_ema, g.firing_rate_ema ) };
+        const bool traces_ok =
+            std::all_of( diffs.begin(), diffs.end(), []( const double d ) { return d <= kStateFieldLimit; } );
+        expect( traces_ok, "stage2 pre-settle weights / traces / firing_rate_ema max diff <= 1e-5", failures );
+        return failures;
     }
 
     // Spike bit-parity stays mandatory through the settle window; the tolerances are unchanged.
@@ -1143,6 +1188,8 @@ namespace
         std::cout << "[stage2 retina parity] " << kRetinaWidth << "x" << kRetinaHeight << " stride " << kRetinaStride << ", "
                   << kRetinaBuffers << " rotating dma-bufs, " << kParitySteps << " fused steps\n";
         int failures = run_retina_parity( cpu, gpu, plain, rig );
+        std::cout << "[stage2 driven pre-settle d_ring + traces parity]\n";
+        failures += check_stage2_driven_state( cpu, gpu );
         std::cout << "[stage2 quiescent settle] " << kStage2SettleSteps << " steps, no sensory spikes, no retina\n";
         failures += run_quiescent_settle( cpu, gpu );
         std::cout << "[stage2 full-state parity]\n";

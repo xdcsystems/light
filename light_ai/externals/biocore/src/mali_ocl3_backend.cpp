@@ -686,10 +686,12 @@ namespace
         const uint32_t slots = tile_ptr[tiles];
         const biocore::BucketSpec bucket { p.active_neurons, p.comps_per_neuron };
         const biocore::LayoutBudgetResult budget = biocore::compute_l2_budget( &bucket, 1u, slots, p.delay_ring_depth );
-        // W_hot also covers the per-tile CSR offsets and the packed per-step readback the tick kernel touches.
+        // W_hot also covers the per-tile CSR offsets, packed per-step readback, and DD lo word of ext_current.
         const std::size_t tile_ptr_bytes = tile_ptr.size() * sizeof( uint32_t );
         const std::size_t readback_bytes = readback_words( p.max_fused_ticks ) * sizeof( uint32_t );
-        const std::size_t w_hot_total = static_cast<std::size_t>( budget.w_hot_bytes ) + tile_ptr_bytes + readback_bytes;
+        const std::size_t ext_dd_extra_bytes = static_cast<std::size_t>( p.n_padded ) * sizeof( float );
+        const std::size_t w_hot_total =
+            static_cast<std::size_t>( budget.w_hot_bytes ) + tile_ptr_bytes + readback_bytes + ext_dd_extra_bytes;
         if ( w_hot_total > biocore::kL2HotBudgetBytes )
         {
             return make_status( Errc::Invalid,
@@ -705,7 +707,7 @@ namespace
                                ( ( k % cpn ) * kTickNeurons ) + ( post_n % kTickNeurons );
         }
         p.syn_slots = slots;
-        p.w_hot_bytes = budget.w_hot_bytes;
+        p.w_hot_bytes = static_cast<uint32_t>( w_hot_total );
         staging.syn_tile_ptr.swap( tile_ptr );
         staging.syn_canonical_to_slot.swap( canon_to_slot );
         return {};
@@ -831,9 +833,8 @@ namespace
     }
 
     // Zero-copy import of a borrowed dma-buf fd (cl_arm_import_memory_dma_buf). The driver takes its own dma-buf
-    // reference, so the caller keeps ownership of the fd. Host data consistency is requested first; a driver that
-    // rejects that property gets the plain import, and coherence then rests on the producer's
-    // DMA_BUF_IOCTL_SYNC END (CPU cache clean) before it signals the fence.
+    // reference, so the caller keeps ownership of the fd. Host data consistency is mandatory (fail-closed): no silent
+    // fallback to non-coherent import.
     Status import_dma_buf( const biocore::MaliOclDeviceHandles& h, const int fd, const uint64_t size, void*& out_mem ) noexcept
     {
         const auto import_fn = reinterpret_cast<clImportMemoryARM_fn>( h.import_memory_fn );
@@ -841,7 +842,6 @@ namespace
         const std::array<cl_import_properties_arm, 5u> coherent { CL_IMPORT_TYPE_ARM, CL_IMPORT_TYPE_DMA_BUF_ARM,
                                                                    CL_IMPORT_DMA_BUF_DATA_CONSISTENCY_WITH_HOST_ARM,
                                                                    CL_TRUE, 0 };
-        const std::array<cl_import_properties_arm, 3u> plain { CL_IMPORT_TYPE_ARM, CL_IMPORT_TYPE_DMA_BUF_ARM, 0 };
         const std::size_t bytes = static_cast<std::size_t>( size );
         cl_int err = CL_SUCCESS;
         cl_mem mem = import_fn( as_context( h.context ), CL_MEM_READ_ONLY, coherent.data(), &fd_arg, bytes, &err );
@@ -851,16 +851,7 @@ namespace
             {
                 clReleaseMemObject( mem );
             }
-            err = CL_SUCCESS;
-            mem = import_fn( as_context( h.context ), CL_MEM_READ_ONLY, plain.data(), &fd_arg, bytes, &err );
-        }
-        if ( err != CL_SUCCESS || mem == nullptr )
-        {
-            if ( mem != nullptr )
-            {
-                clReleaseMemObject( mem );
-            }
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: clImportMemoryARM(dma-buf) failed" );
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: coherent clImportMemoryARM(dma-buf) failed" );
         }
         out_mem = mem;
         return {};
@@ -1276,6 +1267,10 @@ namespace biocore
         if ( ocl_.queue != nullptr )
         {
             clFinish( as_queue( ocl_.queue ) );
+        }
+        if ( ocl_.kernel_retina != nullptr )
+        {
+            set_mem_arg( as_kernel( ocl_.kernel_retina ), 0u, nullptr );
         }
         release_retina_imports( ocl_ );
     }

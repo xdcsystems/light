@@ -4,6 +4,7 @@
 
 #include <linux/dma-buf.h>
 #include <linux/magic.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -51,6 +52,40 @@ namespace
         }
         return make_status( Errc::Failed, "biocore retina fence: hang-up without signal" );
     }
+
+    // Linux sync_file_poll reports POLLIN even when a dma_fence signaled with an error (status < 0).
+    // Query SYNC_IOC_FILE_INFO so faulted hardware fences fail closed; ENOTTY/EINVAL allows non-sync_file pollables
+    // (such as eventfd in unit tests and benchmarks).
+    Status check_sync_file_status( const int fence_fd ) noexcept
+    {
+        for ( uint32_t attempt = 0u; attempt < biocore::kMaxEintrRetries; ++attempt )
+        {
+            sync_file_info info{};
+            const int rc = ::ioctl( fence_fd, SYNC_IOC_FILE_INFO, &info );
+            const int err = errno;
+            if ( rc == 0 )
+            {
+                if ( info.status < 0 )
+                {
+                    return make_status( Errc::Failed, "biocore retina fence: sync_file signaled with error" );
+                }
+                if ( info.status == 0 )
+                {
+                    return make_status( Errc::Failed, "biocore retina fence: sync_file still active after POLLIN" );
+                }
+                return {};
+            }
+            if ( err == ENOTTY || err == EINVAL )
+            {
+                return {};
+            }
+            if ( err != EINTR )
+            {
+                return errno_status( Errc::Failed, "biocore retina fence: SYNC_IOC_FILE_INFO failed", err );
+            }
+        }
+        return make_status( Errc::Timeout, "biocore retina fence: SYNC_IOC_FILE_INFO EINTR retries exhausted" );
+    }
 }  // namespace
 
 namespace biocore
@@ -61,31 +96,33 @@ namespace biocore
                                  const uint32_t active_neurons,
                                  RetinaGeometry& out ) noexcept
     {
-        out = RetinaGeometry{};
         if ( width == 0u && height == 0u && stride_bytes == 0u )
         {
+            out = RetinaGeometry{};
             return {};
         }
         if ( active_neurons == 0u || width == 0u || height == 0u || stride_bytes < width )
         {
             return make_status( Errc::Invalid, "biocore retina: bad width/height/stride" );
         }
-        const uint32_t grid_y = ( active_neurons + kRetinaGridX - 1u ) / kRetinaGridX;
+        const uint32_t grid_y = ( ( active_neurons - 1u ) / kRetinaGridX ) + 1u;
         const uint32_t cell_w = width / kRetinaGridX;
         const uint32_t cell_h = height / grid_y;
         if ( cell_w < kRetinaPatch || cell_h < kRetinaPatch )
         {
             return make_status( Errc::Invalid, "biocore retina: frame too small for one patch per neuron" );
         }
-        out.enabled = true;
-        out.width = width;
-        out.height = height;
-        out.stride_bytes = stride_bytes;
-        out.cell_w = cell_w;
-        out.cell_h = cell_h;
-        out.off_x = ( cell_w - kRetinaPatch ) / 2u;
-        out.off_y = ( cell_h - kRetinaPatch ) / 2u;
-        out.min_bytes = static_cast<size_t>( stride_bytes ) * static_cast<size_t>( height );
+        RetinaGeometry geo{};
+        geo.enabled = true;
+        geo.width = width;
+        geo.height = height;
+        geo.stride_bytes = stride_bytes;
+        geo.cell_w = cell_w;
+        geo.cell_h = cell_h;
+        geo.off_x = ( cell_w - kRetinaPatch ) / 2u;
+        geo.off_y = ( cell_h - kRetinaPatch ) / 2u;
+        geo.min_bytes = static_cast<size_t>( stride_bytes ) * static_cast<size_t>( height );
+        out = geo;
         return {};
     }
 
@@ -109,7 +146,12 @@ namespace biocore
             const int err = errno;
             if ( rc > 0 )
             {
-                return classify_fence_revents( pfd.revents );
+                const Status rev_st = classify_fence_revents( pfd.revents );
+                if ( !rev_st.ok() )
+                {
+                    return rev_st;
+                }
+                return check_sync_file_status( fence_fd );
             }
             if ( rc == 0 )
             {
@@ -125,7 +167,6 @@ namespace biocore
 
     Status stat_dma_buf( const int fd, DmaBufId& out ) noexcept
     {
-        out = DmaBufId{};
         if ( fd < 0 )
         {
             return make_status( Errc::Invalid, "biocore retina: negative dma-buf fd" );
@@ -141,15 +182,15 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "biocore retina: dma-buf reports no size" );
         }
-        out.dev = static_cast<uint64_t>( st.st_dev );
-        out.ino = static_cast<uint64_t>( st.st_ino );
-        out.size = static_cast<uint64_t>( st.st_size );
+        out = DmaBufId{ static_cast<uint64_t>( st.st_dev ), static_cast<uint64_t>( st.st_ino ),
+                        static_cast<uint64_t>( st.st_size ) };
         return {};
     }
 
     Status query_dma_buf( const int fd, DmaBufId& out ) noexcept
     {
-        const Status st = stat_dma_buf( fd, out );
+        DmaBufId tmp{};
+        const Status st = stat_dma_buf( fd, tmp );
         if ( !st.ok() )
         {
             return st;
@@ -159,14 +200,13 @@ namespace biocore
         const int err = errno;
         if ( rc != 0 )
         {
-            out = DmaBufId{};
             return errno_status( Errc::Invalid, "biocore retina: fstatfs on dma-buf fd failed", err );
         }
         if ( static_cast<uint64_t>( fs.f_type ) != static_cast<uint64_t>( DMA_BUF_MAGIC ) )
         {
-            out = DmaBufId{};
             return make_status( Errc::Invalid, "biocore retina: fd is not a dma-buf" );
         }
+        out = tmp;
         return {};
     }
 

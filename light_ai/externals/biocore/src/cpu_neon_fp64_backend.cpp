@@ -669,7 +669,7 @@ namespace biocore
         {
             return read_st;
         }
-        // Double add; the Mali retina_y8_inject kernel performs the same add in DD on the float2 (hi, lo) current.
+        // Double add; the Mali biocore_retina_y8_inject kernel performs the same add in DD on the float2 (hi, lo) current.
         for ( uint32_t n = 0u; n < active_neurons_; ++n )
         {
             neuron_ext_current_[n] += static_cast<double>( retina_current_[n] );
@@ -713,7 +713,6 @@ namespace biocore
                                            const int retina_release_fence_fd,
                                            FastStepMetrics& out ) noexcept
     {
-        out = FastStepMetrics{};
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore CPU backend not initialized" );
@@ -740,6 +739,7 @@ namespace biocore
             return ext_st;
         }
 
+        out = FastStepMetrics{};
         const uint64_t tick_before = tick_count_;
         uint32_t total_spikes = 0u;
         uint8_t nan_flag = 0u;

@@ -3,7 +3,7 @@
 // Stage 2 retina input shared by CpuNeonFp64Backend and MaliOpenCl3Backend: one deterministic Y8 -> sensory current
 // formula, the geometry that both backends validate at init, the sync_file fence wait, and the DMA-BUF identity query.
 //
-// Formula (identical on both backends, kernel retina_y8_inject in kernels/biocore_step.cl mirrors it):
+// Formula (identical on both backends, kernel biocore_retina_y8_inject in kernels/biocore_step.cl mirrors it):
 //   neuron n (n < active_neurons) owns grid cell (cx, cy) = (n % kRetinaGridX, n / kRetinaGridX) of a
 //   kRetinaGridX x ceil(active_neurons / kRetinaGridX) grid laid over the W x H Y8 plane;
 //   cell_w = W / kRetinaGridX, cell_h = H / grid_y; the patch is the centred kRetinaPatch x kRetinaPatch block at
