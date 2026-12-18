@@ -397,3 +397,16 @@ class NonCopyable<T*>
 public:
     int state = 0;
 };
+
+// Near misses outside externals/biocore and modules: strtol, strtof, and throw stay silent here.
+int c_parse_and_throw_near_miss( const char* s, int v )
+{
+    if ( v < 0 )
+    {
+        throw v;
+    }
+    char* end = nullptr;
+    const long ok_l = std::strtol( s, &end, 10 );
+    const float ok_f = std::strtof( s, &end );
+    return static_cast<int>( ok_l ) + static_cast<int>( ok_f ) + v;
+}

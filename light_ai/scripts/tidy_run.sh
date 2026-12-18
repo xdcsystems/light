@@ -70,7 +70,7 @@ for arg in ${TIDY_FILES:-}; do
     *) f="" ;;
   esac
   if [ -z "$f" ] || [ ! -f "$f" ]; then
-    echo "tidy: bad TIDY_FILES entry '$arg' -- a TU is src/**/*.cpp or tests/*.cpp and must exist" \
+    echo "tidy: bad TIDY_FILES entry '$arg' -- a TU is src/**/*.cpp, tests/*.cpp, tools/*.cpp, externals/biocore/src/*.cpp, or modules/{telemetry,curiosity,seed_evolve}/*.cpp and must exist" \
          "(a header: pass a .cpp that includes it)"
     exit 2
   fi
@@ -95,7 +95,7 @@ fi
 a76_resolve tidy "$HERE/a76_slot.sh" || exit $?   # no set -e here: a bad value or a failed preflight must end the run
 SLOT=()    # the command prefix of every clang-tidy job
 if [ -n "$LAUNCH" ]; then SLOT=("$LAUNCH"); fi
-# Two gates at once (board-check and a manual run) would clear and write the same $OUT: the second one waits.
+# Two gates at once (concurrent runs) would clear and write the same $OUT: the second one waits.
 exec 9> "$OUT/.lock"
 if ! flock -n 9; then
   echo "tidy: another tidy_run.sh holds $OUT/.lock -- waiting for it to end"
@@ -173,6 +173,7 @@ rm -f "$OUT"/HANGS.txt   # the hangs of this run only
 MEM_MB=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
 if [ -n "$TIDY_JOBS" ]; then
   JOBS=$TIDY_JOBS
+  [ "$JOBS" -ge 1 ] 2>/dev/null || JOBS=1
   JOBS_WHY="TIDY_JOBS"
 else
   if [ "$BUILD_ON_A76" = 1 ]; then
@@ -199,10 +200,13 @@ echo "tidy: $JOBS jobs ($JOBS_WHY), MemAvailable ${MEM_MB} MB, timeout ${TMO}s,"
 # Then rules_lint.sh on the project (every file, also in a subset run: it takes well under a second).
 SELF=$OUT/selftest
 PROBE=tests/tidy_probe
-PROBE_TUS="$PROBE/violations.cpp $PROBE/lookalike.cpp $PROBE/src/main.cpp $PROBE/src/cpp_record.cpp $PROBE/tests/harness.cpp"
+PROBE_TUS="$PROBE/violations.cpp $PROBE/lookalike.cpp $PROBE/src/main.cpp $PROBE/src/cpp_record.cpp $PROBE/tests/harness.cpp $PROBE/externals/biocore/biocore_rules.cpp"
 rm -rf "$SELF"
 mkdir -p "$SELF"
 for f in $PROBE_TUS; do
+  while [ "$(jobs -pr | wc -l)" -ge "$JOBS" ]; do
+    wait -n || true
+  done
   "${SLOT[@]}" timeout "$TMO" "$RULES_TIDY" --experimental-custom-checks --config-file="$RULES_CFG" -quiet "$f" -- -std=c++17 \
     -I"$PROJ_ROOT/include" \
     > "$SELF/$(echo "$f" | tr / _).log" 2>&1 &

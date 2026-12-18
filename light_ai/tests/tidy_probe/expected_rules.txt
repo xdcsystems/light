@@ -100,3 +100,17 @@ tests/tidy_probe/lookalike.cpp:22 custom-no-inheritance
 tests/tidy_probe/violations.cpp:382 custom-no-inheritance
 tests/tidy_probe/violations.cpp:388 custom-no-inheritance
 tests/tidy_probe/violations.cpp:394 custom-no-inheritance
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:17 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:22 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:27 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:35 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:39 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:41 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:46 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:47 custom-no-throw-biocore
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:54 custom-no-c-parse
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:55 custom-no-c-parse
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:56 custom-no-c-parse
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:57 custom-no-c-parse
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:58 custom-no-c-parse
+tests/tidy_probe/externals/biocore/biocore_rules.cpp:59 custom-no-c-parse
