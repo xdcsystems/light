@@ -35,6 +35,8 @@ namespace biocore
 
     struct BionAbConfig
     {
+        // Must be non-empty, NUL-free and short enough that state_dir + "/slot_X.bion.tmp" fits the writer's 1 KiB path
+        // buffer (<= 1007 bytes without a trailing '/'); otherwise arm_fresh_state() and recover_latest() return Errc::Invalid.
         std::string state_dir;
         std::string emmc_backup_dir;
         std::string seed_genome_path;
@@ -66,12 +68,12 @@ namespace biocore
 
             // Explicit opt-in for a brand-new state_dir: Errc::Busy if slot_A or slot_B exists, even a corrupt or unreadable one
             // (moving such a file away is the operator's decision, never the writer's).
-            Status arm_fresh_state();
+            Status arm_fresh_state() noexcept;
 
             // Atomic A/B write to the inactive slot. Refused with Errc::Failed, slots untouched, until recover_latest() or
             // arm_fresh_state() succeeds (a failed recover_latest() disarms again). Needs a generation_id above the recovered or
             // last written one, an unpinned target slot and the statvfs free-space margin.
-            Status write_next_slot( const uint8_t* file_bytes, uint64_t file_len, BionSlotId& out_written_slot );
+            Status write_next_slot( const uint8_t* file_bytes, uint64_t file_len, BionSlotId& out_written_slot ) noexcept;
 
             // Pin active slot during daily eMMC backup so write_next_slot never overwrites it.
             void pin_backup_slot( BionSlotId slot ) noexcept { pinned_backup_slot_ = slot; }
@@ -83,12 +85,12 @@ namespace biocore
 
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
             // OpenCL GPU shadow-copy hook compiled ONLY in light_ai::biocore (absent in light_ai::biocore_cpu).
-            Status stage_gpu_shadow_snapshot( const uint8_t* mapped_bytes, uint64_t byte_len, BionSlotId& out_slot );
+            Status stage_gpu_shadow_snapshot( const uint8_t* mapped_bytes, uint64_t byte_len, BionSlotId& out_slot ) noexcept;
 #endif
 
         private:
             BionSlotId choose_target_slot() const noexcept;
-            Status write_slot_atomic( BionSlotId slot, const uint8_t* file_bytes, uint64_t file_len );
+            Status write_slot_atomic( BionSlotId slot, const uint8_t* file_bytes, uint64_t file_len ) noexcept;
             Status check_free_space( uint64_t file_len ) const noexcept;
             Status recover_from_emmc_backup( BionRecoveryResult& out );
             Status recover_from_seed_genome( BionRecoveryResult& out );
