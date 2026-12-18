@@ -24,6 +24,7 @@
 #include "check.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/log.hpp"
+#include "fixed_buf.hpp"
 #include "http_server.hpp"
 #include "shm_reader.hpp"
 #include "suites.hpp"
@@ -430,11 +431,23 @@ namespace
         const std::string fifth_resp = send_http_and_pump( srv, port, sse_req );
         CHECK( t, fifth_resp.find( "503 Service Unavailable" ) != std::string::npos );
 
-        char buf[1024] {};
-        const ssize_t sse_bytes = ::recv( sse_fds[0], buf, sizeof( buf ), 0 );
-        const std::string sse_text = ( sse_bytes > 0 ) ? std::string( buf, static_cast<size_t>( sse_bytes ) ) : std::string();
+        std::string sse_text;
+        char sse_buf[4096] {};
+        for ( int round = 0; round < 20 && sse_text.find( "]}\n\n" ) == std::string::npos; ++round )
+        {
+            const ssize_t sse_bytes = ::recv( sse_fds[0], sse_buf, sizeof( sse_buf ), MSG_DONTWAIT );
+            if ( sse_bytes > 0 )
+            {
+                sse_text.append( sse_buf, static_cast<size_t>( sse_bytes ) );
+                continue;
+            }
+            pump_server_ms( srv, 20u );
+        }
         CHECK( t, sse_text.find( "text/event-stream" ) != std::string::npos );
         CHECK( t, sse_text.find( "event: telemetry\n" ) != std::string::npos );
+        // SSE event delimiter: the JSON body ends with "]}\n" and emit_sse_tick() adds exactly one '\n'.
+        CHECK( t, sse_text.find( "]}\n\n" ) != std::string::npos );
+        CHECK( t, sse_text.find( "]}\n\n\n" ) == std::string::npos );
 
         for ( const int fd : sse_fds )
         {
@@ -590,6 +603,93 @@ namespace
             "\n";
         CHECK_STR_EQ( t, out, expected );
     }
+    // FixedBuf: sticky overflow (no partial write), consume_prefix() advancement, clear/scrub reset.
+    void test_fixed_buf( TestRun& t )
+    {
+        telemetry::FixedBuf<8u> b;
+        CHECK( t, b.append( "abcd" ) );
+        CHECK( t, !b.append( "efghi" ) );
+        CHECK( t, b.overflow );
+        CHECK_STR_EQ( t, std::string( b.view() ), std::string( "abcd" ) );
+        CHECK( t, !b.append( "e" ) );  // sticky until clear()
+        b.consume_prefix( 2u );
+        CHECK_STR_EQ( t, std::string( b.view() ), std::string( "cd" ) );
+        b.consume_prefix( 99u );
+        CHECK( t, b.empty() );
+        CHECK( t, !b.overflow );
+        CHECK( t, b.append_uint( 12345678u ) );
+        CHECK( t, !b.append_char( 'x' ) );
+        b.scrub_and_clear();
+        CHECK( t, b.empty() && !b.overflow );
+        CHECK( t, b.append_int( -1234567 ) );
+        CHECK_STR_EQ( t, std::string( b.view() ), std::string( "-1234567" ) );
+        b.clear();
+        CHECK( t, b.append_fixed4( -0.03125f ) );
+        CHECK_STR_EQ( t, std::string( b.view() ), std::string( "-0.0312" ) );
+
+        telemetry::FixedString<4u> s;
+        CHECK( t, s.assign( "abcd" ) );
+        CHECK_STR_EQ( t, std::string( s.c_str() ), std::string( "abcd" ) );
+        CHECK( t, !s.assign( "abcde" ) );
+    }
+
+    // Zero-alloc JSON path must be byte-identical to the std::string wrapper, and must fail closed on a tiny buffer.
+    void test_json_buf_parity( TestRun& t )
+    {
+        ipc::TelemetrySnapshotShm snap {};
+        snap.seq = 42u;
+        snap.da_level = 0.25f;
+        snap.active_neurons = 1024u;
+        for ( size_t i = 0u; i < 16u; ++i )
+        {
+            snap.cluster_spike_hz[i] = static_cast<float>( i ) * 1.5f - 3.0f;
+        }
+        std::string via_string;
+        telemetry::format_telemetry_json( snap, via_string );
+        telemetry::JsonBuf jb;
+        CHECK( t, telemetry::append_telemetry_json_buf( snap, jb ) );
+        CHECK( t, !jb.overflow );
+        CHECK_STR_EQ( t, std::string( jb.view() ), via_string );
+        CHECK( t, via_string.size() >= 3u && via_string.compare( via_string.size() - 3u, 3u, "]}\n" ) == 0 );
+        std::string health;
+        telemetry::format_health_json( true, health );
+        CHECK_STR_EQ( t, std::string( telemetry::format_health_json_sv( true ) ), health );
+        telemetry::format_health_json( false, health );
+        CHECK_STR_EQ( t, std::string( telemetry::format_health_json_sv( false ) ), health );
+    }
+
+    // rx buffer overflow (> kRxBufBytes without CRLFCRLF) -> 431; Bearer token > kMaxTokenBytes -> start() fails closed.
+    void test_rx_overflow_and_token_limit( TestRun& t )
+    {
+        const std::string shm_name = "/light_ai_telem_rxov_" + std::to_string( ::getpid() );
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.write_timeout_ms = 500u;
+
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        {
+            telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+            CHECK( t, srv.start().ok() );
+            std::string big = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+            big.append( 9000u - big.size(), 'a' );
+            const std::string resp = send_http_and_pump( srv, srv.bound_port(), big );
+            CHECK( t, resp.find( "431 Request Header Fields Too Large" ) != std::string::npos );
+            CHECK( t, resp.find( "headers_too_large" ) != std::string::npos );
+        }
+        {
+            telemetry::TelemetryHttpServer srv( cfg, std::string( 4097u, 'k' ), reader, log );
+            CHECK( t, srv.start().code() == Errc::Invalid );
+        }
+        {
+            telemetry::TelemetryHttpServer srv( cfg, std::string( 4096u, 'k' ), reader, log );
+            CHECK( t, srv.start().ok() );
+        }
+    }
 }  // namespace
 
 void test_telemetry( TestRun& t )
@@ -602,4 +702,7 @@ void test_telemetry( TestRun& t )
     test_http_smuggling_and_tx_guard( t );
     test_slowloris_deadline( t );
     test_format_telemetry_json( t );
+    test_fixed_buf( t );
+    test_json_buf_parity( t );
+    test_rx_overflow_and_token_limit( t );
 }

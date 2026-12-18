@@ -29,7 +29,7 @@ namespace telemetry
     };
 
     void scrub_string( std::string& s ) noexcept;
-    bool is_loopback_address( const std::string& host ) noexcept;
+    bool is_loopback_address( std::string_view host ) noexcept;
     bool constant_time_equals( std::string_view expected, std::string_view candidate ) noexcept;
     Status load_bearer_token( const std::string& path, std::string& out_token ) noexcept;
     Status validate_telemetry_config_fields( const TelemetryConfig& cfg ) noexcept;

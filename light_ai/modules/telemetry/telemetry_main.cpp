@@ -2,6 +2,8 @@
 // modules/telemetry/telemetry_main.cpp
 // Standalone read-only SHM -> HTTP/SSE telemetry daemon (< 10 MiB RSS, 0 AI/SSL deps).
 
+#include <unistd.h>
+
 #include <cstddef>
 #include <exception>
 #include <iostream>
@@ -114,8 +116,13 @@ int main( int argc, char** argv )
     }
     catch ( const std::exception& ex )
     {
+        // Log may allocate and throw again here; report through raw write(2) so the handler itself cannot throw.
         telemetry::scrub_string( token );
-        log.error() << "Fatal telemetry error: " << ex.what() << "\n";
+        constexpr std::string_view prefix = "Fatal telemetry error: ";
+        const std::string_view what = ex.what();
+        static_cast<void>( ::write( STDERR_FILENO, prefix.data(), prefix.size() ) );
+        static_cast<void>( ::write( STDERR_FILENO, what.data(), what.size() ) );
+        static_cast<void>( ::write( STDERR_FILENO, "\n", 1u ) );
         return kExitFatal;
     }
 }

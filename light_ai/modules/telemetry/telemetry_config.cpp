@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "ini.h"
+#include "platform/unique_fd.hpp"
 #include "telemetry_config.hpp"
 
 namespace telemetry
@@ -217,20 +218,27 @@ namespace telemetry
         s.clear();
     }
 
-    bool is_loopback_address( const std::string& host ) noexcept
+    bool is_loopback_address( const std::string_view host ) noexcept
     {
         if ( host == "localhost" )
         {
             return true;
         }
+        if ( host.empty() || host.size() >= INET6_ADDRSTRLEN || host.find( '\0' ) != std::string_view::npos )
+        {
+            return false;
+        }
+        std::array<char, INET6_ADDRSTRLEN> buf {};
+        std::memcpy( buf.data(), host.data(), host.size() );
+        buf[host.size()] = '\0';
         in_addr a4 {};
-        if ( ::inet_pton( AF_INET, host.c_str(), &a4 ) == 1 )
+        if ( ::inet_pton( AF_INET, buf.data(), &a4 ) == 1 )
         {
             const uint32_t h_addr = ntohl( a4.s_addr );
             return ( h_addr & 0xFF000000u ) == 0x7F000000u;
         }
         in6_addr a6 {};
-        if ( ::inet_pton( AF_INET6, host.c_str(), &a6 ) == 1 )
+        if ( ::inet_pton( AF_INET6, buf.data(), &a6 ) == 1 )
         {
             return IN6_IS_ADDR_LOOPBACK( &a6 ) != 0;
         }
@@ -360,7 +368,9 @@ namespace telemetry
         {
             return Status( Errc::Invalid, "config path is empty" );
         }
-        const int fd = ::open( path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+        // RAII: the fd is closed on every return, including when the std::string allocation below throws.
+        const light_ai::platform::UniqueFd fd_guard( ::open( path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC ) );
+        const int fd = fd_guard.get();
         if ( fd < 0 )
         {
             return Status( Errc::Absent, "cannot open telemetry config file", Status::Sys::Errno, errno );
@@ -370,12 +380,10 @@ namespace telemetry
         if ( ::fstat( fd, &st ) != 0 )
         {
             const int saved_err = errno;
-            ::close( fd );
             return Status( Errc::Failed, "fstat telemetry config failed", Status::Sys::Errno, saved_err );
         }
         if ( !S_ISREG( st.st_mode ) || st.st_size < 0 || st.st_size > static_cast<off_t>( kMaxConfigBytes ) )
         {
-            ::close( fd );
             return Status( Errc::Invalid, "telemetry config must be a regular file <= 65536 bytes" );
         }
 
@@ -383,7 +391,6 @@ namespace telemetry
         size_t nread = 0u;
         int read_err = 0;
         const bool read_ok = read_fd_bounded( fd, raw.data(), raw.size(), nread, read_err );
-        ::close( fd );
         if ( !read_ok )
         {
             return Status( Errc::Failed, "read telemetry config failed", Status::Sys::Errno, read_err );

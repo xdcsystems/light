@@ -7,20 +7,17 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <exception>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 #include "http_server.hpp"
@@ -30,7 +27,6 @@ namespace telemetry
 {
     namespace
     {
-        constexpr size_t kMaxRxBytes = 8192u;
         constexpr uint64_t kNsPerMs = 1000000ULL;
 
         uint64_t steady_now_ms() noexcept
@@ -73,7 +69,7 @@ namespace telemetry
             return s.substr( b, e - b + 1u );
         }
 
-        bool validate_request_line( const std::string_view line, std::string& out_method, std::string& out_path )
+        bool validate_request_line( const std::string_view line, std::string_view& out_method, std::string_view& out_path ) noexcept
         {
             for ( const char ch : line )
             {
@@ -113,8 +109,8 @@ namespace telemetry
             }
             const size_t q = target.find( '?' );
             const std::string_view path = ( q == std::string_view::npos ) ? target : target.substr( 0u, q );
-            out_method.assign( method.data(), method.size() );
-            out_path.assign( path.data(), path.size() );
+            out_method = method;
+            out_path = path;
             return true;
         }
 
@@ -202,7 +198,8 @@ namespace telemetry
             return true;
         }
 
-        std::string extract_bearer_token( const std::string_view headers )
+        // Returns a view into `headers` (zero-copy); empty when absent or not a Bearer credential.
+        std::string_view extract_bearer_token( const std::string_view headers ) noexcept
         {
             size_t pos = 0u;
             while ( pos < headers.size() )
@@ -224,8 +221,7 @@ namespace telemetry
                 const std::string_view val = trim_ows_sv( line.substr( colon + 1u ) );
                 if ( val.size() > 7u && iequals_ascii_sv( val.substr( 0u, 7u ), "bearer " ) )
                 {
-                    const std::string_view tok = trim_ows_sv( val.substr( 7u ) );
-                    return std::string( tok.data(), tok.size() );
+                    return trim_ows_sv( val.substr( 7u ) );
                 }
                 return {};
             }
@@ -240,7 +236,7 @@ namespace telemetry
                 return false;
             }
             const int on = 1;
-            (void)::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof( on ) );
+            static_cast<void>( ::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof( on ) ) );
             return true;
         }
 
@@ -253,7 +249,7 @@ namespace telemetry
                 return -1;
             }
             const int on = 1;
-            (void)::setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) );
+            static_cast<void>( ::setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) ) );
 
             sockaddr_in sa {};
             sa.sin_family = AF_INET;
@@ -284,7 +280,7 @@ namespace telemetry
                 return -1;
             }
             const int on = 1;
-            (void)::setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) );
+            static_cast<void>( ::setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) ) );
 
             sockaddr_in6 sa {};
             sa.sin6_family = AF_INET6;
@@ -310,16 +306,6 @@ namespace telemetry
                 "HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
 
-        void append_decimal( std::string& out, const int64_t v )
-        {
-            std::array<char, 24> buf {};
-            const std::to_chars_result res = std::to_chars( buf.data(), buf.data() + buf.size(), v );
-            if ( res.ec == std::errc {} )
-            {
-                out.append( buf.data(), static_cast<size_t>( res.ptr - buf.data() ) );
-            }
-        }
-
         int bind_telemetry_socket( const char* const resolved_host, const uint16_t port, uint16_t& out_port, Status& out_err ) noexcept
         {
             in_addr a4 {};
@@ -336,23 +322,20 @@ namespace telemetry
             return -1;
         }
     }  // namespace
-
     TelemetryHttpServer::TelemetryHttpServer(
             TelemetryConfig cfg, std::string expected_token, TelemetryShmReader& shm_reader, const Log& log ) noexcept
       : cfg_( std::move( cfg ) ), shm_reader_( shm_reader ), log_( log )
     {
-        expected_token_.swap( expected_token );
+        // Oversized tokens are not truncated: start() fails closed on expected_token_overflow_.
+        expected_token_overflow_ = !expected_token_buf_.assign( expected_token );
         scrub_string( expected_token );
     }
 
     TelemetryHttpServer::~TelemetryHttpServer()
     {
         close_all();
-        if ( !expected_token_.empty() )
-        {
-            ::explicit_bzero( expected_token_.data(), expected_token_.size() );
-        }
-        scrub_string( expected_token_ );
+        ::explicit_bzero( expected_token_buf_.data.data(), expected_token_buf_.data.size() );
+        expected_token_buf_.len = 0u;
     }
 
     Status TelemetryHttpServer::start() noexcept
@@ -363,8 +346,12 @@ namespace telemetry
         {
             return cfg_st;
         }
+        if ( expected_token_overflow_ )
+        {
+            return Status( Errc::Invalid, "expected Bearer token exceeds 4096 bytes" );
+        }
 
-        if ( !is_loopback_address( cfg_.bind_host ) && expected_token_.empty() )
+        if ( !is_loopback_address( cfg_.bind_host ) && expected_token_buf_.empty() )
         {
             return Status( Errc::Invalid, "non-loopback bind_host requires non-empty Bearer token" );
         }
@@ -399,9 +386,8 @@ namespace telemetry
     void TelemetryHttpServer::close_conn( ClientConn& conn ) noexcept
     {
         conn.fd.reset();
-        conn.rx_buf.clear();
+        conn.rx_buf.scrub_and_clear();
         conn.tx_buf.clear();
-        conn.tx_offset = 0u;
         conn.accepted_ms = 0u;
         conn.last_progress_ms = 0u;
         conn.is_sse = false;
@@ -420,43 +406,56 @@ namespace telemetry
 
     void TelemetryHttpServer::queue_response( ClientConn& conn, const int code, const std::string_view reason,
             const std::string_view content_type, const std::string_view extra_headers, const std::string_view body, const bool keep_open,
-            const uint64_t now_ms )
+            const uint64_t now_ms ) noexcept
     {
+        // Upper bound of the fixed header text (status line, Content-Type, Cache-Control, nosniff, Content-Length, Connection).
         constexpr size_t fixed_overhead = 160u;
-        std::string resp;
-        resp.reserve( fixed_overhead + reason.size() + content_type.size() + extra_headers.size() + body.size() );
-        resp.append( "HTTP/1.1 " );
-        append_decimal( resp, code );
-        resp.append( " " ).append( reason ).append( "\r\nContent-Type: " ).append( content_type );
-        resp.append( "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" );
-        resp.append( extra_headers );
+        const size_t total = fixed_overhead + reason.size() + content_type.size() + extra_headers.size() + body.size();
+        conn.tx_buf.clear();
+        if ( conn.tx_buf.remaining() < total )
+        {
+            close_conn( conn );
+            return;
+        }
+        FixedBuf<kTxBufBytes>& out = conn.tx_buf;
+        out.append( "HTTP/1.1 " );
+        out.append_int( code );
+        out.append_char( ' ' );
+        out.append( reason );
+        out.append( "\r\nContent-Type: " );
+        out.append( content_type );
+        out.append( "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" );
+        out.append( extra_headers );
         if ( keep_open )
         {
-            resp.append( "Connection: keep-alive\r\n\r\n" );
+            out.append( "Connection: keep-alive\r\n\r\n" );
         }
         else
         {
-            resp.append( "Content-Length: " );
-            append_decimal( resp, static_cast<int64_t>( body.size() ) );
-            resp.append( "\r\nConnection: close\r\n\r\n" ).append( body );
+            out.append( "Content-Length: " );
+            out.append_uint( body.size() );
+            out.append( "\r\nConnection: close\r\n\r\n" );
+            out.append( body );
         }
-        conn.tx_buf = std::move( resp );
-        conn.tx_offset = 0u;
+        if ( out.overflow )
+        {
+            close_conn( conn );
+            return;
+        }
         conn.close_after_tx = !keep_open;
         conn.last_progress_ms = now_ms;
-        (void)drain_tx( conn, now_ms );
+        static_cast<void>( drain_tx( conn, now_ms ) );
     }
 
     bool TelemetryHttpServer::drain_tx( ClientConn& conn, const uint64_t now_ms ) noexcept
     {
-        while ( conn.tx_offset < conn.tx_buf.size() )
+        while ( !conn.tx_buf.empty() )
         {
-            const char* const ptr = conn.tx_buf.data() + conn.tx_offset;
-            const size_t rem = conn.tx_buf.size() - conn.tx_offset;
-            const ssize_t sent = ::send( conn.fd.get(), ptr, rem, MSG_NOSIGNAL );
+            const std::string_view pending = conn.tx_buf.view();
+            const ssize_t sent = ::send( conn.fd.get(), pending.data(), pending.size(), MSG_NOSIGNAL );
             if ( sent > 0 )
             {
-                conn.tx_offset += static_cast<size_t>( sent );
+                conn.tx_buf.consume_prefix( static_cast<size_t>( sent ) );
                 conn.last_progress_ms = now_ms;
                 continue;
             }
@@ -472,7 +471,6 @@ namespace telemetry
             return false;
         }
         conn.tx_buf.clear();
-        conn.tx_offset = 0u;
         if ( conn.close_after_tx )
         {
             close_conn( conn );
@@ -505,9 +503,8 @@ namespace telemetry
             {
                 ClientConn& slot = *free_slot;
                 slot.fd.reset( cfd );
-                slot.rx_buf.clear();
+                slot.rx_buf.scrub_and_clear();
                 slot.tx_buf.clear();
-                slot.tx_offset = 0u;
                 slot.accepted_ms = now_ms;
                 slot.last_progress_ms = now_ms;
                 slot.is_sse = false;
@@ -515,13 +512,13 @@ namespace telemetry
             }
             else
             {
-                (void)::send( cfd, kBusyResp.data(), kBusyResp.size(), MSG_NOSIGNAL );
+                static_cast<void>( ::send( cfd, kBusyResp.data(), kBusyResp.size(), MSG_NOSIGNAL ) );
                 ::close( cfd );
             }
         }
     }
 
-    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string_view path, const uint64_t now_ms )
+    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string_view path, const uint64_t now_ms ) noexcept
     {
         if ( path == "/health" )
         {
@@ -529,11 +526,9 @@ namespace telemetry
             if ( !attached )
             {
                 ipc::TelemetrySnapshotShm tmp {};
-                (void)shm_reader_.read_snapshot( now_ms * kNsPerMs, tmp, attached );
+                static_cast<void>( shm_reader_.read_snapshot( now_ms * kNsPerMs, tmp, attached ) );
             }
-            std::string body;
-            format_health_json( attached, body );
-            queue_response( conn, 200, "OK", "application/json", {}, body, false, now_ms );
+            queue_response( conn, 200, "OK", "application/json", {}, format_health_json_sv( attached ), false, now_ms );
             return;
         }
         if ( path == "/api/v1/snapshot" )
@@ -541,7 +536,8 @@ namespace telemetry
             ipc::TelemetrySnapshotShm snap {};
             bool attached = false;
             const Status st = shm_reader_.read_snapshot( now_ms * kNsPerMs, snap, attached );
-            if ( !st.ok() )
+            JsonBuf body;
+            if ( !st.ok() || !append_telemetry_json_buf( snap, body ) )
             {
                 queue_response( conn,
                         503,
@@ -553,9 +549,7 @@ namespace telemetry
                         now_ms );
                 return;
             }
-            std::string body;
-            format_telemetry_json( snap, body );
-            queue_response( conn, 200, "OK", "application/json", {}, body, false, now_ms );
+            queue_response( conn, 200, "OK", "application/json", {}, body.view(), false, now_ms );
             return;
         }
         if ( path == "/api/v1/stream" )
@@ -573,31 +567,21 @@ namespace telemetry
                 return;
             }
             conn.is_sse = true;
-            conn.rx_buf.clear();
             queue_response( conn, 200, "OK", "text/event-stream", {}, {}, true, now_ms );
             return;
         }
         queue_response( conn, 404, "Not Found", "application/json", {}, "{\"error\":\"not_found\"}\n", false, now_ms );
     }
 
-    void TelemetryHttpServer::process_request( ClientConn& conn, const uint64_t now_ms )
+    void TelemetryHttpServer::route_request( ClientConn& conn, const std::string_view request, const uint64_t now_ms ) noexcept
     {
-        const size_t eoh = conn.rx_buf.find( "\r\n\r\n" );
-        if ( eoh == std::string::npos )
-        {
-            return;
-        }
-        // Take ownership of the complete header block only once it is terminated; partial headers stay in rx_buf.
-        const std::string req_hdr = std::move( conn.rx_buf );
-        conn.rx_buf.clear();
-        const std::string_view hdr_view( req_hdr );
-        const size_t line_end = hdr_view.find( "\r\n" );
-        const std::string_view req_line = hdr_view.substr( 0u, line_end );
-        const std::string_view headers
-                = ( line_end + 2u < eoh ) ? hdr_view.substr( line_end + 2u, eoh - ( line_end + 2u ) ) : std::string_view {};
+        // `request` is the header block without the terminating CRLFCRLF; every view below points into conn.rx_buf.
+        const size_t line_end = request.find( "\r\n" );
+        const std::string_view req_line = request.substr( 0u, line_end );
+        const std::string_view headers = ( line_end == std::string_view::npos ) ? std::string_view {} : request.substr( line_end + 2u );
 
-        std::string method;
-        std::string path;
+        std::string_view method;
+        std::string_view path;
         if ( !validate_request_line( req_line, method, path ) || !validate_headers( headers ) )
         {
             queue_response( conn, 400, "Bad Request", "application/json", {}, "{\"error\":\"bad_request\"}\n", false, now_ms );
@@ -615,26 +599,36 @@ namespace telemetry
                     now_ms );
             return;
         }
-        if ( !expected_token_.empty() )
+        if ( !expected_token_buf_.empty() && !constant_time_equals( expected_token_buf_.view(), extract_bearer_token( headers ) ) )
         {
-            const std::string bearer = extract_bearer_token( headers );
-            if ( !constant_time_equals( expected_token_, bearer ) )
-            {
-                queue_response( conn,
-                        401,
-                        "Unauthorized",
-                        "application/json",
-                        "WWW-Authenticate: Bearer\r\n",
-                        "{\"error\":\"unauthorized\"}\n",
-                        false,
-                        now_ms );
-                return;
-            }
+            queue_response( conn,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    "WWW-Authenticate: Bearer\r\n",
+                    "{\"error\":\"unauthorized\"}\n",
+                    false,
+                    now_ms );
+            return;
         }
         dispatch_get( conn, path, now_ms );
     }
 
-    void TelemetryHttpServer::handle_readable( ClientConn& conn, const uint64_t now_ms )
+    void TelemetryHttpServer::process_request( ClientConn& conn, const uint64_t now_ms ) noexcept
+    {
+        const std::string_view rx = conn.rx_buf.view();
+        const size_t eoh = rx.find( "\r\n\r\n" );
+        if ( eoh == std::string_view::npos )
+        {
+            // Incomplete header block: nothing was consumed, keep accumulating in rx_buf.
+            return;
+        }
+        // Views into rx_buf are not used after route_request(); scrub the request (incl. any Bearer token) afterwards.
+        route_request( conn, rx.substr( 0u, eoh ), now_ms );
+        conn.rx_buf.scrub_and_clear();
+    }
+
+    void TelemetryHttpServer::handle_readable( ClientConn& conn, const uint64_t now_ms ) noexcept
     {
         if ( conn.close_after_tx )
         {
@@ -650,8 +644,9 @@ namespace telemetry
                 {
                     continue;
                 }
-                if ( conn.rx_buf.size() + static_cast<size_t>( n ) > kMaxRxBytes )
+                if ( !conn.rx_buf.append( std::string_view( buf.data(), static_cast<size_t>( n ) ) ) )
                 {
+                    conn.rx_buf.scrub_and_clear();
                     queue_response( conn,
                             431,
                             "Request Header Fields Too Large",
@@ -660,36 +655,32 @@ namespace telemetry
                             "{\"error\":\"headers_too_large\"}\n",
                             false,
                             now_ms );
-                    return;
+                    break;
                 }
-                conn.rx_buf.append( buf.data(), static_cast<size_t>( n ) );
                 conn.last_progress_ms = now_ms;
-                if ( conn.rx_buf.find( "\r\n\r\n" ) != std::string::npos )
+                if ( conn.rx_buf.view().find( "\r\n\r\n" ) != std::string_view::npos )
                 {
                     process_request( conn, now_ms );
-                    return;
+                    break;
                 }
                 continue;
             }
-            if ( n == 0 )
-            {
-                close_conn( conn );
-                return;
-            }
-            if ( errno == EINTR )
+            if ( n < 0 && errno == EINTR )
             {
                 continue;
             }
-            if ( errno == EAGAIN || errno == EWOULDBLOCK )
+            if ( n < 0 && ( errno == EAGAIN || errno == EWOULDBLOCK ) )
             {
-                return;
+                break;
             }
             close_conn( conn );
-            return;
+            break;
         }
+        // Single exit after the first recv(): the stack chunk may hold request bytes (incl. a Bearer token).
+        ::explicit_bzero( buf.data(), buf.size() );
     }
 
-    void TelemetryHttpServer::emit_sse_tick( const uint64_t now_ms )
+    void TelemetryHttpServer::emit_sse_tick( const uint64_t now_ms ) noexcept
     {
         if ( active_sse_count() == 0u )
         {
@@ -698,28 +689,32 @@ namespace telemetry
         ipc::TelemetrySnapshotShm snap {};
         bool attached = false;
         const Status st = shm_reader_.read_snapshot( now_ms * kNsPerMs, snap, attached );
-        std::string frame;
+        FixedBuf<kTxBufBytes> frame;
         if ( st.ok() )
         {
-            std::string json;
-            format_telemetry_json( snap, json );
-            frame = "event: telemetry\ndata: " + json + "\n";
+            // append_telemetry_json_buf() ends with "]}\n"; one more '\n' terminates the SSE event ("]}\n\n").
+            frame.append( "event: telemetry\ndata: " );
+            static_cast<void>( append_telemetry_json_buf( snap, frame ) );
+            frame.append_char( '\n' );
         }
         else
         {
-            frame = ": waiting_shm\n\n";
+            frame.append( ": waiting_shm\n\n" );
+        }
+        if ( frame.overflow )
+        {
+            return;
         }
 
         for ( ClientConn& c : conns_ )
         {
-            if ( !c.fd.valid() || !c.is_sse || c.tx_offset < c.tx_buf.size() )
+            if ( !c.fd.valid() || !c.is_sse || !c.tx_buf.empty() || c.tx_buf.remaining() < frame.size() )
             {
                 continue;
             }
-            c.tx_buf = frame;
-            c.tx_offset = 0u;
+            static_cast<void>( c.tx_buf.append( frame.view() ) );
             c.last_progress_ms = now_ms;
-            (void)drain_tx( c, now_ms );
+            static_cast<void>( drain_tx( c, now_ms ) );
         }
     }
 
@@ -730,20 +725,13 @@ namespace telemetry
             close_conn( conn );
             return;
         }
-        if ( ( rev & POLLOUT ) != 0 && conn.tx_offset < conn.tx_buf.size() && !drain_tx( conn, now_ms ) )
+        if ( ( rev & POLLOUT ) != 0 && !conn.tx_buf.empty() && !drain_tx( conn, now_ms ) )
         {
             return;
         }
         if ( ( rev & POLLIN ) != 0 )
         {
-            try
-            {
-                handle_readable( conn, now_ms );
-            }
-            catch ( const std::exception& )
-            {
-                close_conn( conn );
-            }
+            handle_readable( conn, now_ms );
         }
     }
 
@@ -774,7 +762,7 @@ namespace telemetry
             {
                 continue;
             }
-            const bool waiting_tx = ( c.tx_offset < c.tx_buf.size() );
+            const bool waiting_tx = !c.tx_buf.empty();
             const bool waiting_hdr = ( !c.is_sse && c.tx_buf.empty() && !c.close_after_tx );
             const bool idle_expired = ( waiting_tx || waiting_hdr ) && now_ms >= c.last_progress_ms &&
                     ( now_ms - c.last_progress_ms ) >= cfg_.write_timeout_ms;
@@ -782,14 +770,8 @@ namespace telemetry
                     waiting_hdr && now_ms >= c.accepted_ms && ( now_ms - c.accepted_ms ) >= cfg_.write_timeout_ms;
             if ( idle_expired || slowloris_expired )
             {
-                try
-                {
-                    log_.warn() << "Telemetry client timed out after " << cfg_.write_timeout_ms << " ms\n";
-                }
-                catch ( const std::exception& )
-                {
-                    // Ignore logging failure during eviction.
-                }
+                // No logging on the noexcept step() path: run() reports the eviction delta.
+                ++evicted_timeout_count_;
                 close_conn( c );
             }
         }
@@ -824,7 +806,7 @@ namespace telemetry
             {
                 continue;
             }
-            short events = ( c.tx_offset < c.tx_buf.size() ) ? static_cast<short>( POLLIN | POLLOUT ) : POLLIN;
+            short events = !c.tx_buf.empty() ? static_cast<short>( POLLIN | POLLOUT ) : POLLIN;
             if ( c.close_after_tx )
             {
                 events = POLLOUT;
@@ -853,21 +835,15 @@ namespace telemetry
         if ( effective_ms >= next_sse_ms_ )
         {
             next_sse_ms_ = effective_ms + cfg_.sse_interval_ms;
-            try
-            {
-                emit_sse_tick( effective_ms );
-            }
-            catch ( const std::exception& )
-            {
-                // Skip SSE frame on allocation failure.
-            }
+            emit_sse_tick( effective_ms );
         }
         evict_timed_out( effective_ms );
         return Status();
     }
 
-    void TelemetryHttpServer::run( const StopFlag& stop ) noexcept
+    void TelemetryHttpServer::run( const StopFlag& stop )
     {
+        uint64_t logged_evictions = evicted_timeout_count_;
         while ( !stop.requested() )
         {
             const uint64_t now_ms = steady_now_ms();
@@ -877,16 +853,15 @@ namespace telemetry
                 timeout_ms = static_cast<int>( std::min<uint64_t>( next_sse_ms_ - now_ms, 50u ) );
             }
             const Status st = step( now_ms, timeout_ms, stop.wake_fd() );
+            if ( evicted_timeout_count_ != logged_evictions )
+            {
+                log_.warn() << "Telemetry evicted " << ( evicted_timeout_count_ - logged_evictions ) << " timed-out client(s) (timeout "
+                            << cfg_.write_timeout_ms << " ms)\n";
+                logged_evictions = evicted_timeout_count_;
+            }
             if ( !st.ok() )
             {
-                try
-                {
-                    log_.error() << "Telemetry loop error: " << st << "\n";
-                }
-                catch ( const std::exception& )
-                {
-                    // Ignore logging failure during shutdown.
-                }
+                log_.error() << "Telemetry loop error: " << st << "\n";
                 break;
             }
         }
