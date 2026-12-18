@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// kernels/dd_math.clh -- double-double (float2 hi+lo) math and canary kernel for Mali-G610 (OpenCL 3.0).
+// kernels/dd_math.clh -- double-double (float2 hi+lo) math, canary and silicon oracle kernels for Mali-G610 (OpenCL 3.0).
 #pragma OPENCL FP_CONTRACT OFF
 
 typedef struct { float hi; float lo; } dd_t;
@@ -138,4 +138,27 @@ __kernel void biocore_dd_canary(__global const float* in, __global float* out) {
     out[1] = ts.lo;
     out[2] = tp.hi;
     out[3] = tp.lo;
+}
+
+// Silicon DD oracle (bench-only, tools/biocore_mali_bench --verify-dd-oracle). Op codes match dd_oracle::DdOp in
+// tools/dd_math/dd_oracle_vectors.hpp; an unknown op writes NaN so the host fails closed.
+__kernel void biocore_dd_oracle(__global const uint* op, __global const float4* in, __global float2* out) {
+    const size_t i = get_global_id(0);
+    const float4 v = in[i];
+    const dd_t   a = (dd_t){ v.x, v.y };
+    const dd_t   b = (dd_t){ v.z, v.w };
+    dd_t r = (dd_t){ NAN, NAN };
+    switch (op[i]) {
+    case 0u: r = two_sum(a.hi, b.hi); break;
+    case 1u: r = quick_two_sum(a.hi, b.hi); break;
+    case 2u: r = two_prod(a.hi, b.hi); break;
+    case 3u: r = dd_add(a, b); break;
+    case 4u: r = dd_sub(a, b); break;
+    case 5u: r = dd_mul_f(a, b.hi); break;
+    case 6u: r = dd_mul(a, b); break;
+    case 7u: r = dd_div(a, b); break;
+    case 8u: r = bernoulli_dd(a); break;
+    default: break;
+    }
+    out[i] = (float2)(r.hi, r.lo);
 }

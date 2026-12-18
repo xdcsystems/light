@@ -32,8 +32,11 @@
 #include <vector>
 
 #include "biocore/bio_backend.hpp"
+#include "biocore/bio_invariant_telemetry.hpp"
+#include "biocore/hines_cn_sg.hpp"
 #include "biocore/retina_y8.hpp"
 #include "core/status.hpp"
+#include "dd_math/dd_oracle_vectors.hpp"
 #include "media/dma_heap.hpp"
 
 namespace
@@ -966,7 +969,8 @@ namespace
             const auto t0 = Clock::now();
             const bool stepped = gpu.step_fused( run_slow ? slow : fast, s.batch, frame_fd( rig, u ), rig.fence, m ).ok();
             samples[i] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
-            ok = ok && stepped && m.nan_inf_detected == 0U && drain_fence( rig.fence );
+            const bool clean = biocore::invariant_telemetry_clean( gpu.last_invariant_telemetry() );
+            ok = ok && stepped && clean && m.nan_inf_detected == 0U && drain_fence( rig.fence );
             drift_max = max_nan( drift_max, m.ion_drift_max );
             ++i;
         }
@@ -1217,6 +1221,305 @@ namespace
         return failures;
     }
 
+    // ---- PR-VERIFY-1: inline invariant telemetry (CPU fp64 reference vs Mali DD kernel) ----
+
+    constexpr uint32_t kInvSpikeSentinel = 0xC0FFEEU;  // a failed step must leave the caller's metrics untouched
+
+    void print_telemetry( const char* side, const biocore::BioInvariantTelemetry& tel, const Status& st )
+    {
+        std::cout << "    " << side << ": status=" << ( st.ok() ? "ok" : st.what() ) << " flags=0x" << std::hex << tel.flags << std::dec
+                  << " fault_count=" << tel.fault_count << " max_abs_vm=" << std::setprecision( 9 ) << tel.max_abs_vm
+                  << std::defaultfloat << " mV\n";
+    }
+
+    bool max_vm_parity( const biocore::BioInvariantTelemetry& c, const biocore::BioInvariantTelemetry& g ) noexcept
+    {
+        return std::fabs( static_cast<double>( c.max_abs_vm ) - static_cast<double>( g.max_abs_vm ) ) <= kVmParityLimitMv;
+    }
+
+    int check_invariant_healthy( const biocore::CpuNeonFp64Backend& cpu, const biocore::MaliOpenCl3Backend& gpu )
+    {
+        const biocore::BioInvariantTelemetry c = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry g = gpu.last_invariant_telemetry();
+        print_telemetry( "cpu", c, Status {} );
+        print_telemetry( "gpu", g, Status {} );
+        int failures = 0;
+        expect( c.flags == 0U && c.fault_count == 0U && g.flags == 0U && g.fault_count == 0U,
+                "healthy window: flags == 0 and fault_count == 0 (cpu + gpu)", failures );
+        expect( g.max_abs_vm > 1.0F && max_vm_parity( c, g ), "max_abs_vm cpu vs gpu <= 1e-3 mV", failures );
+        return failures;
+    }
+
+    // Expectation for one injected fault: `want` bits must be raised on both sides; `exact` also pins the whole
+    // mask, and a non-zero `count` pins fault_count. CPU and Mali must always agree on flags, fault_count and status.
+    struct InvariantCase
+    {
+        const char* label;
+        uint32_t want;
+        bool exact;
+        uint32_t count;
+    };
+
+    int check_invariant_outcome( const InvariantCase& ic,
+                                 const Status& sc,
+                                 const Status& sg,
+                                 const biocore::BioInvariantTelemetry& c,
+                                 const biocore::BioInvariantTelemetry& g )
+    {
+        int failures = 0;
+        expect( ( c.flags & ic.want ) == ic.want && ( g.flags & ic.want ) == ic.want, "expected bits raised (cpu + gpu)", failures );
+        expect( !ic.exact || c.flags == ic.want, "cpu flags exact", failures );
+        expect( ic.count == 0U || c.fault_count == ic.count, "cpu fault_count exact", failures );
+        expect( c.flags == g.flags && c.fault_count == g.fault_count, "gpu flags/fault_count == cpu", failures );
+        expect( sc.code() == sg.code(), "gpu step status == cpu step status", failures );
+        const bool cpu_nf = ( c.flags & biocore::kInvNonFinite ) != 0U;
+        expect( sc.ok() != cpu_nf, "Errc::Failed exactly when kInvNonFinite is raised", failures );
+        expect( max_vm_parity( c, g ), "max_abs_vm cpu vs gpu <= 1e-3 mV", failures );
+        return failures;
+    }
+
+    template <typename Inject>
+    int run_invariant_case( const std::string& cache_dir, const InvariantCase& ic, const Inject& inject )
+    {
+        std::cout << "  case: " << ic.label << '\n';
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        int failures = 0;
+        const bool ready = cpu.init( icfg ).ok() && gpu.init( icfg ).ok() && inject( cpu, gpu );
+        expect( ready, "init + fault injection (cpu + gpu)", failures );
+        if ( !ready )
+        {
+            return failures;
+        }
+        biocore::FastStepConfig cfg = make_step_config( 0U );
+        cfg.fused_k = 1U;
+        biocore::FastStepMetrics mc {};
+        biocore::FastStepMetrics mg {};
+        mc.spike_count = kInvSpikeSentinel;
+        mg.spike_count = kInvSpikeSentinel;
+        const Status sc = cpu.step_fused( cfg, biocore::SensorySpikeBatch {}, -1, -1, mc );
+        const Status sg = gpu.step_fused( cfg, biocore::SensorySpikeBatch {}, -1, -1, mg );
+        const biocore::BioInvariantTelemetry c = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry g = gpu.last_invariant_telemetry();
+        print_telemetry( "cpu", c, sc );
+        print_telemetry( "gpu", g, sg );
+        failures += check_invariant_outcome( ic, sc, sg, c, g );
+        expect( sg.ok() || ( mg.spike_count == kInvSpikeSentinel && gpu.tick_count() == 0U ),
+                "gpu failed step leaves out + tick_count untouched", failures );
+        expect( sc.ok() || ( mc.spike_count == kInvSpikeSentinel && cpu.tick_count() == 0U ),
+                "cpu failed step leaves out + tick_count untouched", failures );
+        return failures;
+    }
+
+    int run_invariant_ion_cases( const std::string& cache_dir )
+    {
+        int failures = 0;
+        const std::array<const char*, biocore::kIonCount> labels = { { "ion swap Na", "ion swap K", "ion swap Ca", "ion swap Cl" } };
+        for ( uint32_t ion = 0U; ion < biocore::kIonCount; ++ion )
+        {
+            // Opposite-sign move between compartments 0 and 1: the pool total is conserved, so only the sign check sees it.
+            const double move = biocore::kRestIntraMol[ion] + 0.5;
+            const InvariantCase ic { labels[ion], biocore::kInvIonNegFirst << ion, true, 1U };
+            failures += run_invariant_case(
+                cache_dir, ic, [ion, move]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+                    c.debug_perturb_ion_dd( 0U, ion, -move, 0.0 );
+                    c.debug_perturb_ion_dd( 1U, ion, move, 0.0 );
+                    return g.debug_perturb_ion_dd( 0U, ion, -move, 0.0 ).ok() && g.debug_perturb_ion_dd( 1U, ion, move, 0.0 ).ok();
+                } );
+        }
+        // Only the low word negative on the device: hi = float(rest) - float(rest) == 0 exactly, lo < 0. A sign test
+        // on hi alone would miss it; the CPU holds the same canonical value (-1e-9 mol) in fp64.
+        const double rest_ca = biocore::kRestIntraMol[biocore::kIonCa];
+        const double rest_ca_hi = static_cast<double>( static_cast<float>( rest_ca ) );
+        const InvariantCase lo_only { "ion dd lo-only negative (Ca)", biocore::kInvIonNegCa, true, 1U };
+        failures += run_invariant_case(
+            cache_dir, lo_only, [rest_ca, rest_ca_hi]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+                c.debug_perturb_ion_dd( 2U, biocore::kIonCa, -rest_ca, -1.0e-9 );
+                return g.debug_perturb_ion_dd( 2U, biocore::kIonCa, -rest_ca_hi, -1.0e-9 ).ok();
+            } );
+        return failures;
+    }
+
+    int run_invariant_range_cases( const std::string& cache_dir )
+    {
+        int failures = 0;
+        const std::array<double, 2> gates = { { -0.01, 1.05 } };
+        const std::array<const char*, 2> labels = { { "gate -0.01 x3 + grn < 0", "gate 1.05 x3 + grn > 1" } };
+        for ( std::size_t i = 0U; i < gates.size(); ++i )
+        {
+            const double v = gates[i];
+            // Three distinct soma compartments; the GRN fault raises its bit but never adds to fault_count.
+            const InvariantCase ic { labels[i], biocore::kInvGateRange | biocore::kInvGrnNeg, true, 3U };
+            failures += run_invariant_case( cache_dir, ic, [v]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+                c.debug_set_gate( 0U, 1U, v );
+                c.debug_set_gate( 2U, 0U, v );
+                c.debug_set_gate( 3U, 2U, v );
+                c.debug_set_grn( 0U, 2.0 * v );
+                return g.debug_set_gate( 0U, 1U, v ).ok() && g.debug_set_gate( 2U, 0U, v ).ok() && g.debug_set_gate( 3U, 2U, v ).ok() &&
+                       g.debug_set_grn( 0U, 2.0 * v ).ok();
+            } );
+        }
+        const InvariantCase vm_hi { "|V_m| = 300 mV", biocore::kInvVmBound, true, 1U };
+        failures += run_invariant_case( cache_dir, vm_hi, []( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+            c.debug_set_vm( 4U, -300.0 );
+            return g.debug_set_vm( 4U, -300.0 ).ok();
+        } );
+        const InvariantCase vm_nan { "V_m = NaN", biocore::kInvNonFinite, true, 1U };
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        failures += run_invariant_case( cache_dir, vm_nan, [nan]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
+            c.debug_set_vm( 1U, nan );
+            return g.debug_set_vm( 1U, nan ).ok();
+        } );
+        return failures;
+    }
+
+    // ---- silicon DD oracle (--verify-dd-oracle) ----------------------------------------------------------------------
+    // Ground truth: tools/dd_math/dd_oracle_vectors.hpp (mpmath, 256-bit; regenerate/verify with gen_mpfr_vectors.py).
+
+    struct OracleOpStats
+    {
+        std::size_t count = 0u;
+        std::size_t fails = 0u;
+        double max_rel_u2 = 0.0;   // max |err| / |exp| in units of u^2 = 2^-48 (the DD ulp), relative-dominated vectors
+        double max_abs_fu = 0.0;   // max |err| in units of 2^-126, vectors whose tolerance is floor-dominated (or exp == 0)
+        std::size_t floor_n = 0u;  // count of those floor-dominated vectors
+        double max_err_tol = 0.0;  // max |err| / tol over kBound vectors
+    };
+
+    struct OracleTally
+    {
+        std::array<OracleOpStats, dd_oracle::kNumDdOps> ops {};
+        std::size_t ftz_vectors = 0u;  // kExactOrFtz vectors
+        std::size_t ftz_flushes = 0u;  // of those, lo returned as +-0 instead of the subnormal residual
+        std::size_t non_finite = 0u;
+    };
+
+    constexpr double kU2 = 0x1p-48;
+    constexpr double kFloorUnit = 0x1p-126;
+
+    void print_fp_config( const uint64_t cfg )
+    {
+        const auto bit = [cfg]( const uint64_t b ) noexcept {
+            return ( cfg & b ) != 0u ? "yes" : "no";
+        };
+        std::cout << "  CL_DEVICE_SINGLE_FP_CONFIG=0x" << std::hex << cfg << std::dec
+                  << " ROUND_TO_NEAREST=" << bit( biocore::kClFpRoundToNearest ) << " INF_NAN=" << bit( biocore::kClFpInfNan )
+                  << " DENORM=" << bit( biocore::kClFpDenorm ) << " FMA=" << bit( biocore::kClFpFma )
+                  << " CORRECTLY_ROUNDED_DIVIDE_SQRT=" << bit( biocore::kClFpCorrectlyRoundedDivideSqrt ) << '\n';
+    }
+
+    // Checks one device result against the mpmath truth; returns true on pass and updates `t`.
+    bool check_oracle_vector( const dd_oracle::DdOracleVector& v, const float hi, const float lo, const bool denorm, OracleTally& t )
+    {
+        OracleOpStats& s = t.ops[static_cast<std::size_t>( v.op )];
+        ++s.count;
+        if ( !std::isfinite( hi ) || !std::isfinite( lo ) )
+        {
+            ++t.non_finite;
+            return false;
+        }
+        const double err = std::fabs( ( static_cast<double>( hi ) - v.exp_hi ) + ( static_cast<double>( lo ) - v.exp_lo ) );
+        const double mag = std::fabs( v.exp_hi );
+        const double rel_tol = v.tol_u2 * kU2 * mag;
+        const double floor_tol = static_cast<double>( v.floor_units ) * kFloorUnit;
+        const bool floor_dominated = mag == 0.0 || ( v.check == dd_oracle::DdCheck::kBound && floor_tol > rel_tol );
+        s.floor_n += floor_dominated ? 1u : 0u;
+        s.max_abs_fu = floor_dominated ? std::max( s.max_abs_fu, err / kFloorUnit ) : s.max_abs_fu;
+        s.max_rel_u2 = floor_dominated ? s.max_rel_u2 : std::max( s.max_rel_u2, err / ( mag * kU2 ) );
+        const bool hi_exact = hi == static_cast<float>( v.exp_hi );
+        const bool lo_exact = lo == static_cast<float>( v.exp_lo );
+        if ( v.check == dd_oracle::DdCheck::kExact )
+        {
+            return hi_exact && lo_exact;
+        }
+        if ( v.check == dd_oracle::DdCheck::kExactOrFtz )
+        {
+            ++t.ftz_vectors;
+            const bool flushed = hi_exact && !lo_exact && lo == 0.0f && !denorm;
+            t.ftz_flushes += flushed ? 1u : 0u;
+            return hi_exact && ( lo_exact || flushed );
+        }
+        const double tol = rel_tol + floor_tol;
+        s.max_err_tol = std::max( s.max_err_tol, err / tol );
+        return err <= tol;
+    }
+
+    int report_oracle( const OracleTally& t, const bool denorm )
+    {
+        std::size_t fails = 0u;
+        std::cout << std::setprecision( 3 ) << std::scientific;
+        for ( std::size_t i = 0u; i < dd_oracle::kNumDdOps; ++i )
+        {
+            const OracleOpStats& s = t.ops[i];
+            fails += s.fails;
+            std::cout << "  " << std::left << std::setw( 14 ) << dd_oracle::kDdOpNames[i] << std::right << " n=" << std::setw( 3 )
+                      << s.count << " fail=" << s.fails << " max_rel_err=" << s.max_rel_u2 << " u^2 (" << s.max_rel_u2 * kU2
+                      << ") floor_dominated=" << s.floor_n << " max_abs_err=" << s.max_abs_fu << " x2^-126 max_err/tol=" << s.max_err_tol
+                      << '\n';
+        }
+        std::cout << std::defaultfloat;
+        // FTZ must be all-or-nothing across the subnormal-residual vectors, and absent when the device reports DENORM.
+        const bool ftz_consistent = t.ftz_flushes == 0u || ( t.ftz_flushes == t.ftz_vectors && !denorm );
+        std::cout << "  ftz: subnormal-residual vectors=" << t.ftz_vectors << " flushed_to_zero=" << t.ftz_flushes
+                  << " behaviour=" << ( t.ftz_flushes == 0u ? "gradual underflow (subnormal lo preserved)" : "flush-to-zero" ) << '\n';
+        int failures = 0;
+        expect( ftz_consistent, "FTZ behaviour consistent (all-or-none, none when DENORM reported)", failures );
+        expect( t.non_finite == 0u, "no NaN/Inf in oracle outputs", failures );
+        expect( fails == 0u, "all DD oracle vectors within exact/bounded tolerance", failures );
+        return failures;
+    }
+
+    int run_dd_oracle_mode( const std::string& cache_dir )
+    {
+        biocore::MaliOpenCl3Backend gpu;
+        const Status sg = gpu.init( make_init_config( cache_dir ) );
+        print_status( "gpu init (FP config gate: ROUND_TO_NEAREST | INF_NAN)", sg );
+        if ( !sg.ok() )
+        {
+            return kExitFail;
+        }
+        const uint64_t cfg = gpu.single_fp_config();
+        const bool denorm = ( cfg & biocore::kClFpDenorm ) != 0u;
+        std::cout << "[dd oracle] " << dd_oracle::kDdOracleVectors.size() << " vectors, biocore_dd_oracle from the production program\n";
+        print_fp_config( cfg );
+        const std::size_t n = dd_oracle::kDdOracleVectors.size();
+        std::vector<uint32_t> ops( n );
+        std::vector<float> in4( n * 4u );
+        std::vector<float> out2( n * 2u, std::numeric_limits<float>::quiet_NaN() );
+        for ( std::size_t i = 0u; i < n; ++i )
+        {
+            const dd_oracle::DdOracleVector& v = dd_oracle::kDdOracleVectors[i];
+            ops[i] = static_cast<uint32_t>( v.op );
+            in4[4u * i] = v.a_hi;
+            in4[4u * i + 1u] = v.a_lo;
+            in4[4u * i + 2u] = v.b_hi;
+            in4[4u * i + 3u] = v.b_lo;
+        }
+        const Status so = gpu.run_dd_oracle( ops.data(), in4.data(), n, out2.data() );
+        print_status( "oracle kernel run", so );
+        if ( !so.ok() )
+        {
+            return kExitFail;
+        }
+        OracleTally t {};
+        for ( std::size_t i = 0u; i < n; ++i )
+        {
+            const dd_oracle::DdOracleVector& v = dd_oracle::kDdOracleVectors[i];
+            if ( !check_oracle_vector( v, out2[2u * i], out2[2u * i + 1u], denorm, t ) )
+            {
+                ++t.ops[static_cast<std::size_t>( v.op )].fails;
+                std::cout << std::hexfloat << "  MISMATCH #" << i << ' ' << dd_oracle::kDdOpNames[static_cast<std::size_t>( v.op )]
+                          << " a=(" << v.a_hi << ',' << v.a_lo << ") b=(" << v.b_hi << ',' << v.b_lo << ") got=(" << out2[2u * i] << ','
+                          << out2[2u * i + 1u] << ") exp=(" << v.exp_hi << ',' << v.exp_lo << ")\n"
+                          << std::defaultfloat;
+            }
+        }
+        const int failures = report_oracle( t, denorm );
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " dd_oracle\n";
+        return failures == 0 ? kExitOk : kExitFail;
+    }
+
     int run_bench( const std::string& cache_dir )
     {
         print_environment();
@@ -1237,12 +1540,17 @@ namespace
         std::cout << "[parity] " << kNeurons << "N/" << kCompartments << "C/" << kSynapses << "S, " << kParitySteps
                   << " fused steps, fused_k=" << kFusedK << ", dt_ms=" << kDtMs << '\n';
         int failures = run_parity_steps( cpu, gpu );
+        std::cout << "[invariant parity] last window telemetry\n";
+        failures += check_invariant_healthy( cpu, gpu );
         std::cout << "[full-state parity]\n";
         failures += check_full_state( cpu, gpu, rest );
         std::cout << "[vm parity + round-trip]\n";
         failures += check_vm_parity( cpu, gpu );
         std::cout << "[fail-closed]\n";
         failures += check_fail_closed( cpu, gpu, cache_dir );
+        std::cout << "[invariants] inline telemetry: healthy window, injected faults, cpu vs gpu agreement\n";
+        failures += run_invariant_ion_cases( cache_dir );
+        failures += run_invariant_range_cases( cache_dir );
         std::cout << "[latency] warm-up >= " << kWarmupMinSteps << " steps and >= " << kWarmupMinMs << " ms, " << kLatencySteps
                   << " fused steps\n";
         failures += run_latency( cpu, gpu );
@@ -1256,16 +1564,18 @@ int main( int argc, char** argv )
 {
     try
     {
+        // Exactly: --cache-dir <dir> [--verify-dd-oracle]; anything else (unknown or repeated flags) fails closed.
         const std::vector<std::string> args( argv, argv + argc );
-        const bool shape_ok = args.size() == 3U;
+        const bool shape_ok = args.size() == 3U || args.size() == 4U;
         const std::string flag = shape_ok ? args[1] : std::string();
         const std::string cache_dir = shape_ok ? args[2] : std::string();
-        if ( flag != "--cache-dir" || cache_dir.empty() )
+        const bool oracle = args.size() == 4U && args[3] == "--verify-dd-oracle";
+        if ( flag != "--cache-dir" || cache_dir.empty() || ( args.size() == 4U && !oracle ) )
         {
-            std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir>\n";
+            std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> [--verify-dd-oracle]\n";
             return kExitBadCli;
         }
-        return run_bench( cache_dir );
+        return oracle ? run_dd_oracle_mode( cache_dir ) : run_bench( cache_dir );
     }
     catch ( const std::exception& e )
     {

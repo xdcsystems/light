@@ -149,12 +149,10 @@ namespace biocore
             const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
             if ( !lk.locked() )
             {
-                out = FastStepMetrics {};
                 return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
             }
             if ( backend_ == nullptr )
             {
-                out = FastStepMetrics {};
                 return make_status( Errc::Failed, "BioEngine::step_fused before init()" );
             }
             return backend_->step_fused( cfg, spikes, -1, -1, out );
@@ -168,6 +166,16 @@ namespace biocore
                 return 0.0;
             }
             return ( ion_idx < kIonCount ) ? last_delta_mol_[ion_idx] : 0.0;
+        }
+
+        BioInvariantTelemetry BioEngine::last_invariant_telemetry() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() || ( backend_ == nullptr ) )
+            {
+                return BioInvariantTelemetry { kInvNonFinite, 0.0f, 0u, 0u };
+            }
+            return backend_->last_invariant_telemetry();
         }
 
         bool BioEngine::last_run_logged_delta() const noexcept

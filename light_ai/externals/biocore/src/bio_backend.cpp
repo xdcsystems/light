@@ -143,6 +143,21 @@ namespace biocore
         return make_status( Errc::Failed, "biocore invalid backend variant state" );
     }
 
+    BioInvariantTelemetry BioBackend::last_invariant_telemetry() const noexcept
+    {
+        if ( const auto* const cpu = std::get_if<CpuNeonFp64Backend>( &impl_ ) )
+        {
+            return cpu->last_invariant_telemetry();
+        }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        if ( const auto* const gpu = std::get_if<MaliOpenCl3Backend>( &impl_ ) )
+        {
+            return gpu->last_invariant_telemetry();
+        }
+#endif
+        return BioInvariantTelemetry{};
+    }
+
     BioBackendKind BioBackend::active_kind() const noexcept
     {
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
