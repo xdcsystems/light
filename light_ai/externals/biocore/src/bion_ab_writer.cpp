@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -21,23 +22,56 @@
 #include <vector>
 
 #include "biocore/bion_ab_writer.hpp"
+#include "platform/unique_dir.hpp"
+#include "platform/unique_fd.hpp"
 
 namespace
 {
     constexpr uint32_t kMaxEintrRetries = 64u;
     constexpr uint64_t kMaxBionFileBytes = 64uLL * 1024uLL * 1024uLL;  // 64 MiB upper cap for .bion snapshots
 
-    std::string join_path( const std::string& dir, const char* const name )
+    // Stack path buffers: 1 KiB each keeps the deepest recovery chain (recover_latest -> scan_best_backup_file) near
+    // 4 KiB of stack instead of 16-20 KiB with PATH_MAX; longer configured directories are rejected as Invalid.
+    constexpr size_t kBionPathBufBytes = 1024u;
+    using PathBuf = std::array<char, kBionPathBufBytes>;
+
+    // dir + ['/'] + name + NUL into out without heap allocation. False (out = "") when dir or name is empty, either one
+    // holds an embedded NUL, or the joined path with its terminator does not fit in N bytes.
+    template <size_t N>
+    bool join_path_buf( const std::string_view dir, const std::string_view name, std::array<char, N>& out ) noexcept
     {
-        if ( dir.empty() )
+        static_assert( N > 0u, "join_path_buf needs room for the terminator" );
+        out[0] = '\0';
+        if ( dir.empty() || name.empty() || dir.find( '\0' ) != std::string_view::npos ||
+             name.find( '\0' ) != std::string_view::npos )
         {
-            return name;
+            return false;
         }
-        if ( dir.back() == '/' )
+        const size_t sep = ( dir.back() == '/' ) ? 0u : 1u;
+        // Subtraction-based bounds: dir.size() + sep + name.size() + 1 <= N without any size_t overflow.
+        if ( dir.size() >= N )
         {
-            return dir + name;
+            return false;
         }
-        return dir + "/" + name;
+        const size_t room_after_dir = N - dir.size();
+        if ( sep >= room_after_dir )
+        {
+            return false;
+        }
+        const size_t room_for_name = room_after_dir - sep;
+        if ( name.size() >= room_for_name )
+        {
+            return false;
+        }
+        std::memcpy( out.data(), dir.data(), dir.size() );
+        if ( sep != 0u )
+        {
+            out[dir.size()] = '/';
+        }
+        const size_t name_pos = dir.size() + sep;
+        std::memcpy( out.data() + name_pos, name.data(), name.size() );
+        out[name_pos + name.size()] = '\0';
+        return true;
     }
 
     const char* slot_filename( const biocore::BionSlotId slot ) noexcept
@@ -48,6 +82,18 @@ namespace
     const char* slot_tmp_filename( const biocore::BionSlotId slot ) noexcept
     {
         return ( slot == biocore::BionSlotId::SlotB ) ? "slot_B.bion.tmp" : "slot_A.bion.tmp";
+    }
+
+    // Joins both live slot paths and proves the longer *.tmp staging names fit as well, so a state_dir that arms or
+    // recovers can always stage writes. False (callers fail closed with Errc::Invalid) for an empty, NUL-holding or
+    // too-long state_dir.
+    bool join_slot_paths( const std::string_view state_dir, PathBuf& path_a, PathBuf& path_b ) noexcept
+    {
+        PathBuf tmp_probe{};
+        return join_path_buf( state_dir, slot_tmp_filename( biocore::BionSlotId::SlotA ), tmp_probe ) &&
+               join_path_buf( state_dir, slot_tmp_filename( biocore::BionSlotId::SlotB ), tmp_probe ) &&
+               join_path_buf( state_dir, slot_filename( biocore::BionSlotId::SlotA ), path_a ) &&
+               join_path_buf( state_dir, slot_filename( biocore::BionSlotId::SlotB ), path_b );
     }
 
     int open_retry( const char* const path, const int flags, const mode_t mode ) noexcept
@@ -106,10 +152,10 @@ namespace
         }
     }
 
-    bool file_exists_non_enoent( const std::string& path ) noexcept
+    bool file_exists_non_enoent( const char* const path ) noexcept
     {
         struct stat st{};
-        return ( ::stat( path.c_str(), &st ) == 0 ) || ( errno != ENOENT );
+        return ( ::stat( path, &st ) == 0 ) || ( errno != ENOENT );
     }
 
     Status write_all_fd( const int fd, const uint8_t* const data, const uint64_t len ) noexcept
@@ -171,61 +217,52 @@ namespace
         return {};
     }
 
-    Status fsync_dir( const std::string& dir_path ) noexcept
+    Status fsync_dir( const char* const dir_path ) noexcept
     {
-        const int dir_fd = open_retry( dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0 );
-        if ( dir_fd < 0 )
+        const light_ai::platform::UniqueFd dir_fd( open_retry( dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0 ) );
+        if ( !dir_fd.valid() )
         {
             return errno_status( Errc::Failed, "bion_ab_writer open dir for fsync failed", errno );
         }
-        const int rc = fsync_retry( dir_fd );
-        const int saved_err = errno;
-        ::close( dir_fd );
-        if ( rc != 0 )
+        if ( fsync_retry( dir_fd.get() ) != 0 )
         {
-            return errno_status( Errc::Failed, "bion_ab_writer fsync(dir_fd) failed", saved_err );
+            return errno_status( Errc::Failed, "bion_ab_writer fsync(dir_fd) failed", errno );
         }
         return {};
     }
 
-    Status read_whole_file( const std::string& path, std::vector<uint8_t>& out )
+    Status read_whole_file( const char* const path, std::vector<uint8_t>& out ) noexcept
     {
         out.clear();
-        const int fd = open_retry( path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0 );
-        if ( fd < 0 )
+        const light_ai::platform::UniqueFd fd( open_retry( path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0 ) );
+        if ( !fd.valid() )
         {
             const Errc ec = ( errno == ENOENT ) ? Errc::Absent : Errc::Failed;
             return errno_status( ec, "bion_ab_writer open for read failed", errno );
         }
 
         struct stat st{};
-        if ( ::fstat( fd, &st ) != 0 )
+        if ( ::fstat( fd.get(), &st ) != 0 )
         {
-            const int err = errno;
-            ::close( fd );
-            return errno_status( Errc::Failed, "bion_ab_writer fstat failed", err );
+            return errno_status( Errc::Failed, "bion_ab_writer fstat failed", errno );
         }
         if ( !S_ISREG( st.st_mode ) || st.st_size < 0 )
         {
-            ::close( fd );
             return make_status( Errc::Failed, "bion_ab_writer path is not a regular file" );
         }
 
         const auto file_bytes = static_cast<uint64_t>( st.st_size );
         if ( file_bytes > kMaxBionFileBytes )
         {
-            ::close( fd );
             return make_status( Errc::Invalid, "bion_ab_writer file exceeds maximum .bion size" );
         }
         const auto file_len = static_cast<size_t>( file_bytes );
         if ( !alloc_read_buf( file_len, out ) )
         {
-            ::close( fd );
             return make_status( Errc::NoMemory, "bion_ab_writer out of memory reading file" );
         }
 
-        const Status rd = read_exact_fd( fd, out.data(), file_len );
-        ::close( fd );
+        const Status rd = read_exact_fd( fd.get(), out.data(), file_len );
         if ( !rd.ok() )
         {
             out.clear();
@@ -234,22 +271,22 @@ namespace
         return {};
     }
 
-    void cleanup_dangling_tmp_files( const std::string& state_dir )
+    void cleanup_dangling_tmp_files( const char* const state_dir ) noexcept
     {
-        const std::string tmp_a = join_path( state_dir, "slot_A.bion.tmp" );
-        const std::string tmp_b = join_path( state_dir, "slot_B.bion.tmp" );
-        const bool unlinked_a = ( ::unlink( tmp_a.c_str() ) == 0 );
-        const bool unlinked_b = ( ::unlink( tmp_b.c_str() ) == 0 );
+        PathBuf tmp_a{};
+        PathBuf tmp_b{};
+        const bool unlinked_a = join_path_buf( state_dir, "slot_A.bion.tmp", tmp_a ) && ( ::unlink( tmp_a.data() ) == 0 );
+        const bool unlinked_b = join_path_buf( state_dir, "slot_B.bion.tmp", tmp_b ) && ( ::unlink( tmp_b.data() ) == 0 );
         if ( unlinked_a || unlinked_b )
         {
             static_cast<void>( fsync_dir( state_dir ) );
         }
     }
 
-    Status try_load_validated_file( const std::string& path,
+    Status try_load_validated_file( const char* const path,
                                     const uint64_t expected_schema_hash,
                                     std::vector<uint8_t>& out_bytes,
-                                    bion::HeaderV15& out_hdr )
+                                    bion::HeaderV15& out_hdr ) noexcept
     {
         const Status rd = read_whole_file( path, out_bytes );
         if ( !rd.ok() )
@@ -275,6 +312,41 @@ namespace
         return {};
     }
 
+    // Heap copy of a NUL-terminated path for an output member; NoMemory instead of throwing.
+    Status copy_path( const char* const path, std::string& out ) noexcept
+    {
+        try
+        {
+            out.assign( path );
+            return {};
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "bion_ab_writer out of memory copying path" );
+        }
+    }
+
+    // Commits a validated A/B slot into out. The path copy is the only fallible step and runs before out is touched.
+    Status adopt_loaded_slot( const char* const path,
+                              const biocore::BionSlotId slot,
+                              const uint64_t generation_id,
+                              std::vector<uint8_t>& bytes,
+                              biocore::BionRecoveryResult& out ) noexcept
+    {
+        std::string picked_path;
+        const Status cp = copy_path( path, picked_path );
+        if ( !cp.ok() )
+        {
+            return cp;
+        }
+        out.source = ( slot == biocore::BionSlotId::SlotB ) ? biocore::RecoverySource::SlotB : biocore::RecoverySource::SlotA;
+        out.active_slot = slot;
+        out.generation_id = generation_id;
+        out.loaded_path = std::move( picked_path );
+        out.bytes = std::move( bytes );
+        return {};
+    }
+
     bool has_bion_suffix( const char* const name ) noexcept
     {
         constexpr std::string_view suffix = ".bion";
@@ -282,9 +354,10 @@ namespace
         return n.size() > suffix.size() && n.substr( n.size() - suffix.size() ) == suffix;
     }
 
+    // NoMemory is fatal too: a transient OOM while reading a slot must never fall through to the gen-0 seed genome.
     bool is_fatal_slot_error( const Status& st ) noexcept
     {
-        return st.code() == Errc::Unsupported || st.code() == Errc::Failed;
+        return st.code() == Errc::Unsupported || st.code() == Errc::Failed || st.code() == Errc::NoMemory;
     }
 
     // The error to report when no backup is valid: a schema mismatch outranks an I/O error (the order of readdir is random).
@@ -294,63 +367,74 @@ namespace
         return replace ? next : seen;
     }
 
-    // Best valid backup; Absent only when there is none at all or every file is corrupt. Unsupported / Failed when no
-    // file is valid but one has another schema or cannot be read: the seed genome must not replace it silently.
+    // Best valid backup; Absent only when there is none at all or every file is corrupt. Unsupported / Failed / NoMemory
+    // when no file is valid but one has another schema or cannot be read: the seed genome must not replace it silently.
+    // The outputs are written only on success.
     Status scan_best_backup_file( const std::string& backup_dir,
                                   const uint64_t expected_schema_hash,
                                   std::string& best_path,
                                   uint64_t& best_gen,
-                                  std::vector<uint8_t>& best_bytes )
+                                  std::vector<uint8_t>& best_bytes ) noexcept
     {
-        best_path.clear();
-        best_bytes.clear();
-        best_gen = 0uLL;
         if ( backup_dir.empty() )
         {
             return make_status( Errc::Absent, "no emmc_backup_dir configured" );
         }
 
-        DIR* const dir = ::opendir( backup_dir.c_str() );
-        if ( dir == nullptr )
+        const light_ai::platform::UniqueDir dir( ::opendir( backup_dir.c_str() ) );
+        if ( !dir.valid() )
         {
             const Errc ec = ( errno == ENOENT ) ? Errc::Absent : Errc::Failed;
             return errno_status( ec, "cannot open emmc_backup_dir", errno );
         }
 
         bool found = false;
+        uint64_t found_gen = 0uLL;
+        PathBuf found_path{};
+        std::vector<uint8_t> found_bytes;
         Status fatal_seen{};
         errno = 0;  // readdir returns nullptr both at the end and on an error
-        const dirent* ent = ::readdir( dir );
+        const dirent* ent = ::readdir( dir.get() );
         while ( ent != nullptr )
         {
             if ( has_bion_suffix( ent->d_name ) )
             {
-                const std::string candidate = join_path( backup_dir, ent->d_name );
+                PathBuf candidate{};
                 std::vector<uint8_t> buf;
                 bion::HeaderV15 hdr{};
-                const Status st = try_load_validated_file( candidate, expected_schema_hash, buf, hdr );
-                if ( st.ok() && ( !found || hdr.generation_id > best_gen ) )
+                const Status st = join_path_buf( backup_dir, ent->d_name, candidate )
+                                      ? try_load_validated_file( candidate.data(), expected_schema_hash, buf, hdr )
+                                      : make_status( Errc::Failed, "emmc_backup_dir entry path too long" );
+                if ( st.ok() && ( !found || hdr.generation_id > found_gen ) )
                 {
                     found = true;
-                    best_gen = hdr.generation_id;
-                    best_path = candidate;
-                    best_bytes = std::move( buf );
+                    found_gen = hdr.generation_id;
+                    found_path = candidate;
+                    found_bytes = std::move( buf );
                 }
                 fatal_seen = worse_backup_error( fatal_seen, st );
             }
             errno = 0;
-            ent = ::readdir( dir );
+            ent = ::readdir( dir.get() );
         }
         if ( errno != 0 )
         {
             fatal_seen = worse_backup_error( fatal_seen, errno_status( Errc::Failed, "cannot list emmc_backup_dir", errno ) );
         }
-        ::closedir( dir );
-        if ( found )
+        if ( !found )
         {
-            return {};
+            return fatal_seen.ok() ? make_status( Errc::Absent, "no valid .bion v15 backup found" ) : fatal_seen;
         }
-        return fatal_seen.ok() ? make_status( Errc::Absent, "no valid .bion v15 backup found" ) : fatal_seen;
+        std::string path_copy;
+        const Status cp = copy_path( found_path.data(), path_copy );
+        if ( !cp.ok() )
+        {
+            return cp;
+        }
+        best_path = std::move( path_copy );
+        best_gen = found_gen;
+        best_bytes = std::move( found_bytes );
+        return {};
     }
 }  // namespace
 
@@ -363,11 +447,16 @@ namespace biocore
     {
     }
 
-    Status BionAbWriter::arm_fresh_state()
+    Status BionAbWriter::arm_fresh_state() noexcept
     {
-        const std::string path_a = join_path( config_.state_dir, "slot_A.bion" );
-        const std::string path_b = join_path( config_.state_dir, "slot_B.bion" );
-        if ( file_exists_non_enoent( path_a ) || file_exists_non_enoent( path_b ) )
+        PathBuf path_a{};
+        PathBuf path_b{};
+        if ( !join_slot_paths( config_.state_dir, path_a, path_b ) )
+        {
+            ready_for_writes_ = false;
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir empty, holds NUL or too long for slot paths" );
+        }
+        if ( file_exists_non_enoent( path_a.data() ) || file_exists_non_enoent( path_b.data() ) )
         {
             ready_for_writes_ = false;
             return make_status( Errc::Busy, "bion_ab_writer existing slots require recover_latest before writes" );
@@ -421,48 +510,56 @@ namespace biocore
 
     Status BionAbWriter::write_slot_atomic( const BionSlotId slot,
                                             const uint8_t* const file_bytes,
-                                            const uint64_t file_len )
+                                            const uint64_t file_len ) noexcept
     {
-        const std::string tmp_path = join_path( config_.state_dir, slot_tmp_filename( slot ) );
-        const std::string dst_path = join_path( config_.state_dir, slot_filename( slot ) );
+        PathBuf tmp_path{};
+        PathBuf dst_path{};
+        if ( !join_path_buf( config_.state_dir, slot_tmp_filename( slot ), tmp_path ) ||
+             !join_path_buf( config_.state_dir, slot_filename( slot ), dst_path ) )
+        {
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir empty or too long for slot paths" );
+        }
 
-        const int fd = open_retry( tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640 );
-        if ( fd < 0 )
+        light_ai::platform::UniqueFd fd(
+            open_retry( tmp_path.data(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640 ) );
+        if ( !fd.valid() )
         {
             return errno_status( Errc::Failed, "bion_ab_writer open tmp failed", errno );
         }
 
-        const Status wr = write_all_fd( fd, file_bytes, file_len );
+        const Status wr = write_all_fd( fd.get(), file_bytes, file_len );
         if ( !wr.ok() )
         {
-            ::close( fd );
-            ::unlink( tmp_path.c_str() );
+            fd.reset();
+            ::unlink( tmp_path.data() );
             return wr;
         }
 
-        if ( fdatasync_retry( fd ) != 0 )
+        if ( fdatasync_retry( fd.get() ) != 0 )
         {
             const int err = errno;
-            ::close( fd );
-            ::unlink( tmp_path.c_str() );
+            fd.reset();
+            ::unlink( tmp_path.data() );
             return errno_status( Errc::Failed, "bion_ab_writer fdatasync failed", err );
         }
-        const int crc = ::close( fd );
+        // Explicit close: its error is part of the durability contract, so the fd leaves the RAII guard here.
+        const int raw_fd = fd.release();
+        const int crc = ::close( raw_fd );
         if ( crc != 0 && errno != EINTR )
         {
             const int err = errno;
-            ::unlink( tmp_path.c_str() );
+            ::unlink( tmp_path.data() );
             return errno_status( Errc::Failed, "bion_ab_writer close tmp failed", err );
         }
 
-        if ( ::rename( tmp_path.c_str(), dst_path.c_str() ) != 0 )
+        if ( ::rename( tmp_path.data(), dst_path.data() ) != 0 )
         {
             const int err = errno;
-            ::unlink( tmp_path.c_str() );
+            ::unlink( tmp_path.data() );
             return errno_status( Errc::Failed, "bion_ab_writer rename failed", err );
         }
 
-        const Status dir_st = fsync_dir( config_.state_dir );
+        const Status dir_st = fsync_dir( config_.state_dir.c_str() );
         if ( !dir_st.ok() )
         {
             ready_for_writes_ = false;
@@ -473,7 +570,7 @@ namespace biocore
 
     Status BionAbWriter::write_next_slot( const uint8_t* const file_bytes,
                                           const uint64_t file_len,
-                                          BionSlotId& out_written_slot )
+                                          BionSlotId& out_written_slot ) noexcept
     {
         out_written_slot = BionSlotId::None;
         if ( !ready_for_writes_ )
@@ -530,17 +627,22 @@ namespace biocore
     {
         out = BionRecoveryResult{};
         ready_for_writes_ = false;
-        cleanup_dangling_tmp_files( config_.state_dir );
 
-        const std::string path_a = join_path( config_.state_dir, "slot_A.bion" );
-        const std::string path_b = join_path( config_.state_dir, "slot_B.bion" );
+        // Validate state_dir before any unlink: a NUL-truncated or oversized path must never reach the tmp cleanup.
+        PathBuf path_a{};
+        PathBuf path_b{};
+        if ( !join_slot_paths( config_.state_dir, path_a, path_b ) )
+        {
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir empty, holds NUL or too long for slot paths" );
+        }
+        cleanup_dangling_tmp_files( config_.state_dir.c_str() );
         std::vector<uint8_t> bytes_a;
         std::vector<uint8_t> bytes_b;
         bion::HeaderV15 hdr_a{};
         bion::HeaderV15 hdr_b{};
 
-        const Status st_a = try_load_validated_file( path_a, config_.expected_schema_hash, bytes_a, hdr_a );
-        const Status st_b = try_load_validated_file( path_b, config_.expected_schema_hash, bytes_b, hdr_b );
+        const Status st_a = try_load_validated_file( path_a.data(), config_.expected_schema_hash, bytes_a, hdr_a );
+        const Status st_b = try_load_validated_file( path_b.data(), config_.expected_schema_hash, bytes_b, hdr_b );
 
         // Fail-fast on I/O errors (EIO/EACCES) or schema/format mismatch without overwriting any existing slot.
         if ( is_fatal_slot_error( st_a ) || is_fatal_slot_error( st_b ) )
@@ -551,11 +653,12 @@ namespace biocore
         if ( st_a.ok() || st_b.ok() )
         {
             const bool pick_b = st_b.ok() && ( !st_a.ok() || hdr_b.generation_id > hdr_a.generation_id );
-            out.source = pick_b ? RecoverySource::SlotB : RecoverySource::SlotA;
-            out.active_slot = pick_b ? BionSlotId::SlotB : BionSlotId::SlotA;
-            out.generation_id = pick_b ? hdr_b.generation_id : hdr_a.generation_id;
-            out.loaded_path = pick_b ? path_b : path_a;
-            out.bytes = std::move( pick_b ? bytes_b : bytes_a );
+            const Status adopted = pick_b ? adopt_loaded_slot( path_b.data(), BionSlotId::SlotB, hdr_b.generation_id, bytes_b, out )
+                                          : adopt_loaded_slot( path_a.data(), BionSlotId::SlotA, hdr_a.generation_id, bytes_a, out );
+            if ( !adopted.ok() )
+            {
+                return adopted;
+            }
             active_slot_ = out.active_slot;
             active_generation_id_ = out.generation_id;
             has_generation_ = true;
@@ -603,7 +706,7 @@ namespace biocore
         out.source = RecoverySource::EmmcBackup;
         out.active_slot = restored_slot;
         out.generation_id = bk_gen;
-        out.loaded_path = bk_path;
+        out.loaded_path = std::move( bk_path );
         out.bytes = std::move( bk_bytes );
         active_slot_ = restored_slot;
         active_generation_id_ = bk_gen;
@@ -620,15 +723,21 @@ namespace biocore
         std::vector<uint8_t> seed_bytes;
         bion::HeaderV15 seed_hdr{};
         const Status seed_st =
-            try_load_validated_file( config_.seed_genome_path, config_.expected_schema_hash, seed_bytes, seed_hdr );
+            try_load_validated_file( config_.seed_genome_path.c_str(), config_.expected_schema_hash, seed_bytes, seed_hdr );
         if ( !seed_st.ok() )
         {
             return seed_st;
         }
+        std::string seed_path;
+        const Status cp = copy_path( config_.seed_genome_path.c_str(), seed_path );
+        if ( !cp.ok() )
+        {
+            return cp;
+        }
         out.source = RecoverySource::SeedGenome;
         out.active_slot = BionSlotId::None;
         out.generation_id = seed_hdr.generation_id;
-        out.loaded_path = config_.seed_genome_path;
+        out.loaded_path = std::move( seed_path );
         out.bytes = std::move( seed_bytes );
         active_slot_ = BionSlotId::None;
         active_generation_id_ = seed_hdr.generation_id;
@@ -640,7 +749,7 @@ namespace biocore
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
     Status BionAbWriter::stage_gpu_shadow_snapshot( const uint8_t* const mapped_bytes,
                                                     const uint64_t byte_len,
-                                                    BionSlotId& out_slot )
+                                                    BionSlotId& out_slot ) noexcept
     {
         return write_next_slot( mapped_bytes, byte_len, out_slot );
     }

@@ -419,6 +419,59 @@ namespace
         CHECK_EQ( t, ovf_writer.write_next_slot( g6.data(), g6.size(), slot ).code(), Errc::NoMemory );
         CHECK( t, read_raw_file( d.slot_a() ) == g5 );
     }
+    // A state_dir whose slot paths do not fit the 1 KiB stack path buffers fails closed (Errc::Invalid), never truncates.
+    void check_path_too_long_fails_closed( TestRun& t, const std::filesystem::path& root )
+    {
+        biocore::BionAbConfig cfg = Dirs( root / "pathlen" ).config();
+        cfg.state_dir = ( root / "pathlen" / std::string( 1100u, 'd' ) ).string();
+        biocore::BionAbWriter writer( cfg );
+        CHECK_EQ( t, writer.arm_fresh_state().code(), Errc::Invalid );
+        biocore::BionRecoveryResult rec{};
+        CHECK_EQ( t, writer.recover_latest( rec ).code(), Errc::Invalid );
+        const std::vector<uint8_t> g1 = make_snapshot( 1uLL );
+        biocore::BionSlotId slot = biocore::BionSlotId::None;
+        CHECK_EQ( t, writer.write_next_slot( g1.data(), g1.size(), slot ).code(), Errc::Failed );  // never armed
+        CHECK( t, slot == biocore::BionSlotId::None );
+    }
+
+    // base + "/" + 'd' runs split by '/' every 200 chars (each component < NAME_MAX), exactly total bytes, no trailing '/'.
+    std::string padded_dir( const std::string& base, const size_t total )
+    {
+        std::string s = base + "/";
+        size_t run = 0u;
+        while ( s.size() < total )
+        {
+            const bool sep = ( run == 200u ) && ( s.size() + 1u < total );
+            s.push_back( sep ? '/' : 'd' );
+            run = sep ? 0u : run + 1u;
+        }
+        return s;
+    }
+
+    // Boundary of the 1 KiB path buffer: the longest staged name is "/slot_X.bion.tmp" (16 bytes + NUL), so a 1007-byte
+    // state_dir arms while 1008 bytes fail closed, even though "/slot_X.bion" alone would still fit up to 1011 bytes.
+    void check_path_len_boundary( TestRun& t, const std::filesystem::path& root )
+    {
+        const std::string base = ( root / "pathbound" ).string();
+        biocore::BionAbConfig fits_cfg = Dirs( root / "pathbound" ).config();
+        fits_cfg.state_dir = padded_dir( base, 1007u );
+        CHECK_EQ( t, fits_cfg.state_dir.size(), size_t{ 1007u } );
+        biocore::BionAbWriter fits( fits_cfg );
+        CHECK( t, fits.arm_fresh_state().ok() );
+
+        for ( const size_t len : { size_t{ 1008u }, size_t{ 1011u } } )
+        {
+            biocore::BionAbConfig cfg = fits_cfg;
+            cfg.state_dir = padded_dir( base, len );
+            biocore::BionAbWriter writer( cfg );
+            CHECK_EQ( t, writer.arm_fresh_state().code(), Errc::Invalid );
+            biocore::BionRecoveryResult rec{};
+            CHECK_EQ( t, writer.recover_latest( rec ).code(), Errc::Invalid );
+            const std::vector<uint8_t> g1 = make_snapshot( 1uLL );
+            biocore::BionSlotId slot = biocore::BionSlotId::None;
+            CHECK_EQ( t, writer.write_next_slot( g1.data(), g1.size(), slot ).code(), Errc::Failed );
+        }
+    }
 }  // namespace
 
 void test_biocore_ab( TestRun& t )
@@ -436,6 +489,8 @@ void test_biocore_ab( TestRun& t )
     check_incompatible_backups( t, root );
     check_backup_survives_failed_restore( t, root );
     check_nofollow_and_space_overflow( t, root );
+    check_path_too_long_fails_closed( t, root );
+    check_path_len_boundary( t, root );
 
     std::filesystem::remove_all( root, ec );
 }

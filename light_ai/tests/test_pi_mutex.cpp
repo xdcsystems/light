@@ -11,7 +11,49 @@
 #include "core/log.hpp"
 #include "platform/log_sink.hpp"
 #include "platform/pi_mutex.hpp"
+#include "platform/posix_mutex.hpp"
 #include "suites.hpp"
+
+namespace
+{
+    // PosixMutex / PosixLockGuard: noexcept, never terminates, mutual exclusion under contention (TSan-verified).
+    void test_posix_mutex( TestRun& t )
+    {
+        static_assert( noexcept( light_ai::platform::PosixMutex{} ) );
+        const light_ai::platform::PosixMutex mx;
+        CHECK( t, mx.init_ok() );
+        CHECK( t, mx.init_error() == 0 );
+
+        constexpr int k_threads = 4;
+        constexpr int k_iters = 2000;
+        long counter = 0;
+        std::atomic<int> lock_failures { 0 };
+        std::vector<std::thread> pool;
+        pool.reserve( k_threads );
+        for ( int id = 0; id < k_threads; ++id )
+        {
+            pool.emplace_back( [&mx, &counter, &lock_failures]() {
+                for ( int n = 0; n < k_iters; ++n )
+                {
+                    const light_ai::platform::PosixLockGuard lk( mx );
+                    if ( !lk.locked() )
+                    {
+                        lock_failures.fetch_add( 1, std::memory_order_relaxed );
+                        continue;
+                    }
+                    ++counter;
+                }
+            } );
+        }
+        for ( std::thread& th : pool )
+            th.join();
+        CHECK( t, lock_failures.load() == 0 );
+        CHECK( t, counter == static_cast<long>( k_threads ) * k_iters );
+
+        const light_ai::platform::PosixLockGuard lk( mx );
+        CHECK( t, lk.locked() && lk.rc() == 0 );
+    }
+}  // namespace
 
 void test_pi_mutex( TestRun& t )
 {
@@ -95,4 +137,6 @@ void test_pi_mutex( TestRun& t )
         CHECK( t, out.str().find( "fixed=12.3 hex=0xff\n" ) != std::string::npos );
         CHECK( t, err.str().find( "warn_line\n" ) != std::string::npos );
     }
+
+    test_posix_mutex( t );
 }

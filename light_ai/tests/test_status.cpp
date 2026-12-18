@@ -9,6 +9,9 @@
 #include "core/throw_on.hpp"
 #include "suites.hpp"
 
+// Status construction is noexcept: hot-path and thread code may build/return a Status without risking std::terminate().
+static_assert( noexcept( Status{} ) && noexcept( make_status( Errc::Ok, "ok" ) ) && noexcept( errno_status( Errc::Failed, "e", 0 ) ) );
+
 namespace
 {
     std::string text( const Status& s )

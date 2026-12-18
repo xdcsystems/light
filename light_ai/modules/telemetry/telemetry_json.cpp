@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT
 // modules/telemetry/telemetry_json.cpp
 
-#include <array>
-#include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 #include "telemetry_json.hpp"
 
@@ -17,71 +13,29 @@ namespace telemetry
 {
     namespace
     {
-        constexpr uint64_t kFixed4Scale = 10000u;
-        constexpr double kFixed4ScaleF64 = 10000.0;
-        constexpr float kFixed4Limit = 1.0e12f;
-
-        void append_u64( std::string& out, const uint64_t v )
+        // Overflow is sticky in FixedBuf: once one append fails every later one is a no-op, so the callers below check
+        // the flag once at the end instead of after every field.
+        void append_kv_u64( JsonBuf& out, const std::string_view prefix, const uint64_t v ) noexcept
         {
-            std::array<char, 32> buf{};
-            const std::to_chars_result res = std::to_chars( buf.data(), buf.data() + buf.size(), v );
-            if ( res.ec == std::errc{} )
-            {
-                out.append( buf.data(), static_cast<size_t>( res.ptr - buf.data() ) );
-            }
+            static_cast<void>( out.append( prefix ) );
+            static_cast<void>( out.append_uint( v ) );
         }
 
-        // Locale-free "%.4f" for one float. A float has a 24-bit significand and 10000 needs 14 bits, so the FP64 product
-        // below is exact; std::llrint then rounds it with the current (FE_TONEAREST) mode, i.e. round-half-to-even on the
-        // exact binary value -- the same digits glibc printf produces. Non-finite and |v| >= 1e12 print as 0.0000; a value
-        // that rounds to zero never prints a '-' sign.
-        void append_fixed4( std::string& out, const float v )
+        void append_kv_fixed4( JsonBuf& out, const std::string_view prefix, const float v ) noexcept
         {
-            if ( !std::isfinite( v ) || std::fabs( v ) >= kFixed4Limit )
-            {
-                out.append( "0.0000" );
-                return;
-            }
-            const double scaled_d = std::fabs( static_cast<double>( v ) ) * kFixed4ScaleF64;
-            const auto scaled = static_cast<uint64_t>( std::llrint( scaled_d ) );
-            if ( v < 0.0f && scaled > 0u )
-            {
-                out.push_back( '-' );
-            }
-            append_u64( out, scaled / kFixed4Scale );
-            out.push_back( '.' );
-            uint64_t frac = scaled % kFixed4Scale;
-            std::array<char, 4> digits{};
-            for ( auto it = digits.rbegin(); it != digits.rend(); ++it )
-            {
-                *it = static_cast<char>( '0' + static_cast<char>( frac % 10u ) );
-                frac /= 10u;
-            }
-            out.append( digits.data(), digits.size() );
-        }
-
-        void append_kv_u64( std::string& out, const std::string_view prefix, const uint64_t v )
-        {
-            out.append( prefix.data(), prefix.size() );
-            append_u64( out, v );
-        }
-
-        void append_kv_fixed4( std::string& out, const std::string_view prefix, const float v )
-        {
-            out.append( prefix.data(), prefix.size() );
-            append_fixed4( out, v );
+            static_cast<void>( out.append( prefix ) );
+            static_cast<void>( out.append_fixed4( v ) );
         }
     }  // namespace
 
-    void format_health_json( const bool shm_attached, std::string& out )
+    std::string_view format_health_json_sv( const bool shm_attached ) noexcept
     {
-        out.assign( shm_attached ? "{\"status\":\"ok\",\"shm_attached\":true}\n" : "{\"status\":\"ok\",\"shm_attached\":false}\n" );
+        return shm_attached ? std::string_view( "{\"status\":\"ok\",\"shm_attached\":true}\n" )
+                            : std::string_view( "{\"status\":\"ok\",\"shm_attached\":false}\n" );
     }
 
-    void format_telemetry_json( const ipc::TelemetrySnapshotShm& snap, std::string& out )
+    bool append_telemetry_json_buf( const ipc::TelemetrySnapshotShm& snap, JsonBuf& out ) noexcept
     {
-        out.clear();
-        out.reserve( 1024u );
         append_kv_u64( out, R"({"ts_mono_ns":)", snap.ts_mono_ns );
         append_kv_u64( out, R"(,"seq":)", snap.seq );
         append_kv_u64( out, R"(,"abi_version":)", snap.abi_version );
@@ -113,15 +67,27 @@ namespace telemetry
         append_kv_u64( out, R"(},"bion_generation_id":)", snap.bion_generation_id );
         append_kv_u64( out, R"(,"curiosity":{"enabled":)", snap.curiosity_enabled );
         append_kv_u64( out, R"(,"facts_today":)", snap.curiosity_facts_today );
-        out.append( R"(},"cluster_spike_hz":[)" );
+        static_cast<void>( out.append( R"(},"cluster_spike_hz":[)" ) );
         for ( size_t i = 0u; i < std::size( snap.cluster_spike_hz ); ++i )
         {
-            if ( i > 0u )
-            {
-                out.push_back( ',' );
-            }
-            append_fixed4( out, snap.cluster_spike_hz[i] );
+            append_kv_fixed4( out, i > 0u ? std::string_view( "," ) : std::string_view(), snap.cluster_spike_hz[i] );
         }
-        out.append( "]}\n" );
+        static_cast<void>( out.append( "]}\n" ) );
+        return !out.overflow;
+    }
+
+    void format_health_json( const bool shm_attached, std::string& out )
+    {
+        out.assign( format_health_json_sv( shm_attached ) );
+    }
+
+    void format_telemetry_json( const ipc::TelemetrySnapshotShm& snap, std::string& out )
+    {
+        out.clear();
+        JsonBuf buf;
+        if ( append_telemetry_json_buf( snap, buf ) )
+        {
+            out.assign( buf.view() );
+        }
     }
 }  // namespace telemetry
