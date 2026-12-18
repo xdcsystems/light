@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -252,6 +253,27 @@ namespace
 
 namespace biocore
 {
+    Status validate_step_inputs( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, const uint16_t active_neurons ) noexcept
+    {
+        if ( ( spikes.neuron_count > 0u && spikes.neuron_indices == nullptr ) ||
+             ( spikes.current_count > 0u && spikes.input_currents_na == nullptr ) || ( spikes.neuron_count != spikes.current_count ) )
+        {
+            return make_status( Errc::Invalid, "biocore malformed SensorySpikeBatch" );
+        }
+        for ( std::size_t i = 0u; i < spikes.neuron_count; ++i )
+        {
+            if ( spikes.neuron_indices[i] >= active_neurons || !std::isfinite( spikes.input_currents_na[i] ) )
+            {
+                return make_status( Errc::Invalid, "biocore sensory spike index out of range or non-finite current" );
+            }
+        }
+        if ( cfg.run_slow_stdp != 0u && cfg.da_stdp_gate != 0u && !std::isfinite( cfg.da_delta ) )
+        {
+            return make_status( Errc::Invalid, "biocore non-finite da_delta for the DA-STDP pass" );
+        }
+        return {};
+    }
+
     void CpuNeonFp64Backend::reset() noexcept
     {
         *this = CpuNeonFp64Backend{};
@@ -278,13 +300,29 @@ namespace biocore
         }
 
         const uint16_t comps_per_n = static_cast<uint16_t>( cfg.active_compartments / cfg.active_neurons );
+        if ( cfg.min_axonal_delay_ticks > kMaxSynapseDelayTicks - kSynapseDelaySpreadTicks )
+        {
+            return make_status( Errc::Invalid, "biocore min_axonal_delay_ticks exceeds the uint16 synapse delay range" );
+        }
         const uint32_t ring_depth = compute_delay_ring_depth(
-            std::max<uint32_t>( cfg.min_axonal_delay_ticks, kDefaultMaxAxonalDelayTicks ), cfg.min_axonal_delay_ticks );
+            ring_max_axonal_delay_ticks( cfg.min_axonal_delay_ticks ), cfg.min_axonal_delay_ticks );
+        const uint32_t max_delay_ticks = actual_max_axonal_delay_ticks( cfg.min_axonal_delay_ticks );
+        if ( ring_depth < max_delay_ticks + cfg.min_axonal_delay_ticks )
+        {
+            return make_status( Errc::Invalid, "biocore axonal delay too large for the delay ring" );
+        }
         const BucketSpec bucket{ cfg.active_neurons, comps_per_n };
         const LayoutBudgetResult budget = compute_l2_budget( &bucket, 1u, cfg.active_synapses, ring_depth );
         if ( !budget.within_l2_budget )
         {
             return make_status( Errc::Invalid, "biocore topology exceeds 768 KiB L2 hot budget" );
+        }
+        RetinaGeometry retina_geo{};
+        const Status retina_st = make_retina_geometry(
+            cfg.retina_width, cfg.retina_height, cfg.retina_stride_bytes, cfg.active_neurons, retina_geo );
+        if ( !retina_st.ok() )
+        {
+            return retina_st;
         }
 
         initialized_ = false;  // an allocation below may throw: the new counts must not stay live over the old arrays
@@ -296,6 +334,7 @@ namespace biocore
         delay_ring_depth_ = ring_depth;
         delay_ring_cursor_ = 0u;
         w_hot_bytes_ = budget.w_hot_bytes;
+        retina_geo_ = retina_geo;
         tick_count_ = 0uLL;
         last_dt_ms_ = 0.05;
         last_fused_k_ = std::min<uint32_t>( 10u, min_axonal_delay_ticks_ );
@@ -323,6 +362,7 @@ namespace biocore
         hines_upper_.assign( comps_per_neuron_, 0.0 );
 
         neuron_ext_current_.assign( active_neurons_, 0.0 );
+        retina_current_.assign( active_neurons_, 0.0f );
         neuron_prev_v_.assign( active_neurons_, kRestVmMv );
         post_trace_.assign( active_neurons_, 0.0 );
         firing_rate_ema_.assign( active_neurons_, 0.0 );
@@ -380,7 +420,7 @@ namespace biocore
             syn_delay_ticks_[s] = static_cast<uint16_t>( min_axonal_delay_ticks_ + ( s % 4u ) );
             const SynType type = ( ( s % 5u ) == 4u ) ? SynType::kD2 : SynType::kD1;
             syn_type_[s] = syn_type_byte( type );
-            const double weight = ( type == SynType::kD1 ) ? 0.45 : 0.35;
+            const double weight = canonical_synapse_init_weight( s );
             w_init_[s] = weight;
             w_curr_[s] = weight;
             w_late_[s] = weight;
@@ -604,13 +644,75 @@ namespace biocore
         ++tick_count_;
     }
 
+    Status CpuNeonFp64Backend::add_retina_currents( const int retina_y8_dma_fd, const int retina_release_fence_fd ) noexcept
+    {
+        if ( retina_y8_dma_fd < 0 )
+        {
+            if ( retina_release_fence_fd >= 0 )
+            {
+                return make_status( Errc::Invalid, "biocore retina release fence given without a Y8 dma-buf" );
+            }
+            return {};
+        }
+        if ( !retina_geo_.enabled )
+        {
+            return make_status( Errc::Invalid, "biocore retina dma-buf given but retina input is disabled" );
+        }
+        const Status fence_st = wait_sync_fence( retina_release_fence_fd, kRetinaFenceTimeoutMs );
+        if ( !fence_st.ok() )
+        {
+            return fence_st;
+        }
+        const Status read_st =
+            read_retina_currents_mapped( retina_y8_dma_fd, retina_geo_, active_neurons_, retina_current_.data() );
+        if ( !read_st.ok() )
+        {
+            return read_st;
+        }
+        // Double add; the Mali biocore_retina_y8_inject kernel performs the same add in DD on the float2 (hi, lo) current.
+        for ( uint32_t n = 0u; n < active_neurons_; ++n )
+        {
+            neuron_ext_current_[n] += static_cast<double>( retina_current_[n] );
+        }
+        const auto bad = []( const double v ) { return !std::isfinite( v ); };
+        if ( std::any_of( neuron_ext_current_.begin(), neuron_ext_current_.end(), bad ) )
+        {
+            return make_status( Errc::Invalid, "biocore retina current overflows" );
+        }
+        return {};
+    }
+
+    Status CpuNeonFp64Backend::prepare_ext_currents( const SensorySpikeBatch& spikes,
+                                                     const int retina_y8_dma_fd,
+                                                     const int retina_release_fence_fd ) noexcept
+    {
+        std::fill( neuron_ext_current_.begin(), neuron_ext_current_.end(), 0.0 );
+        for ( size_t i = 0u; i < spikes.neuron_count; ++i )
+        {
+            neuron_ext_current_[spikes.neuron_indices[i]] += static_cast<double>( spikes.input_currents_na[i] );
+        }
+        // The Mali kernel reads the sums as float: reject what either side cannot represent.
+        const auto bad_sum = []( const double s ) { return !std::isfinite( s ) || !std::isfinite( static_cast<float>( s ) ); };
+        if ( std::any_of( neuron_ext_current_.begin(), neuron_ext_current_.end(), bad_sum ) )
+        {
+            std::fill( neuron_ext_current_.begin(), neuron_ext_current_.end(), 0.0 );
+            return make_status( Errc::Invalid, "biocore accumulated sensory current overflows" );
+        }
+        const Status retina_st = add_retina_currents( retina_y8_dma_fd, retina_release_fence_fd );
+        if ( !retina_st.ok() )
+        {
+            std::fill( neuron_ext_current_.begin(), neuron_ext_current_.end(), 0.0 );
+            return retina_st;
+        }
+        return {};
+    }
+
     Status CpuNeonFp64Backend::step_fused( const FastStepConfig& cfg,
                                            const SensorySpikeBatch& spikes,
-                                           const int /*retina_y8_dma_fd*/,
-                                           const int /*retina_release_fence_fd*/,
+                                           const int retina_y8_dma_fd,
+                                           const int retina_release_fence_fd,
                                            FastStepMetrics& out ) noexcept
     {
-        out = FastStepMetrics{};
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore CPU backend not initialized" );
@@ -619,23 +721,25 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "biocore invalid dt_ms or fused_k > min_axonal_delay_ticks" );
         }
-
-        const auto t0 = std::chrono::steady_clock::now();
-        std::fill( neuron_ext_current_.begin(), neuron_ext_current_.end(), 0.0 );
-        if ( spikes.neuron_indices != nullptr && spikes.input_currents_na != nullptr )
+        if ( delay_ring_depth_ < actual_max_axonal_delay_ticks( min_axonal_delay_ticks_ ) + cfg.fused_k )
         {
-            const size_t count = std::min( spikes.neuron_count, spikes.current_count );
-            for ( size_t i = 0u; i < count; ++i )
-            {
-                const uint16_t idx = spikes.neuron_indices[i];
-                const float current = spikes.input_currents_na[i];
-                if ( idx < active_neurons_ && std::isfinite( current ) )
-                {
-                    neuron_ext_current_[idx] += static_cast<double>( current );
-                }
-            }
+            return make_status( Errc::Invalid, "biocore delay ring shallower than max delay + fused_k" );
         }
 
+        const Status in_st = validate_step_inputs( cfg, spikes, active_neurons_ );
+        if ( !in_st.ok() )
+        {
+            return in_st;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const Status ext_st = prepare_ext_currents( spikes, retina_y8_dma_fd, retina_release_fence_fd );
+        if ( !ext_st.ok() )
+        {
+            return ext_st;
+        }
+
+        out = FastStepMetrics{};
         const uint64_t tick_before = tick_count_;
         uint32_t total_spikes = 0u;
         uint8_t nan_flag = 0u;
@@ -680,6 +784,54 @@ namespace biocore
             return make_status( Errc::Invalid, "biocore pull_dirty_for_sleep invalid buffer" );
         }
         std::memcpy( canonical_fp64_out, v_m_.data(), static_cast<size_t>( active_compartments_ ) * sizeof( double ) );
+        return {};
+    }
+
+    Status CpuNeonFp64Backend::export_parity_state( BiocoreParityState& out ) const noexcept
+    {
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore export_parity_state before init" );
+        }
+        // Build into a local snapshot and publish with one move: on any failure `out` is left untouched.
+        BiocoreParityState tmp {};
+        try
+        {
+            const size_t ion_slots = static_cast<size_t>( active_compartments_ ) * kIonCount;
+            tmp.ion_intra.assign( ion_slots, 0.0 );
+            tmp.ion_extra.assign( ion_slots, 0.0 );
+            for ( size_t i = 0u; i < ion_slots; ++i )
+            {
+                tmp.ion_intra[i] = ion_pools_[i / kIonCount].intra_mol[i % kIonCount];
+                tmp.ion_extra[i] = ion_pools_[i / kIonCount].extra_mol[i % kIonCount];
+            }
+            tmp.w_curr = w_curr_;
+            tmp.w_late = w_late_;
+            tmp.w_init = w_init_;
+            tmp.e_ij = e_ij_;
+            tmp.pre_trace = pre_trace_;
+            tmp.post_trace = post_trace_;
+            tmp.firing_rate_ema = firing_rate_ema_;
+            tmp.gate_m.assign( active_neurons_, 0.0 );
+            tmp.gate_h.assign( active_neurons_, 0.0 );
+            tmp.gate_n.assign( active_neurons_, 0.0 );
+            for ( uint16_t n = 0u; n < active_neurons_; ++n )
+            {
+                const HhGates& g = gates_[static_cast<size_t>( n ) * comps_per_neuron_];
+                tmp.gate_m[n] = g.m;
+                tmp.gate_h[n] = g.h;
+                tmp.gate_n[n] = g.n;
+            }
+            tmp.d_ring = d_ring_;
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore export_parity_state allocation failed" );
+        }
+        tmp.mods = mods_;
+        tmp.delay_ring_cursor = delay_ring_cursor_;
+        tmp.comps_per_neuron = comps_per_neuron_;
+        out = std::move( tmp );
         return {};
     }
 
@@ -1122,7 +1274,14 @@ namespace biocore
         // Transactional parse into temporary instance so live state stays undamaged on any error.
         CpuNeonFp64Backend tmp{};
         const BioBackendInitConfig init_cfg{
-            hdr.active_neurons, hdr.active_compartments, hdr.active_synapses, hdr.min_axonal_delay_ticks, nullptr
+            hdr.active_neurons,
+            hdr.active_compartments,
+            hdr.active_synapses,
+            hdr.min_axonal_delay_ticks,
+            nullptr,
+            static_cast<uint16_t>( retina_geo_.width ),  // the retina plane is runtime config, not checkpoint state
+            static_cast<uint16_t>( retina_geo_.height ),
+            retina_geo_.stride_bytes
         };
         const Status st = tmp.init( init_cfg );
         if ( !st.ok() )

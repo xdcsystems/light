@@ -1,23 +1,38 @@
 {
   "model": "opus",
-  "effortLevel": "high",
+  "effortLevel": "medium",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "medium"
+    }
+  },
   "permissions": {
     "allow": [
+      "Bash(~/.local/bin/ai_worker.sh *)",
+      "Bash(/home/linaro/.local/bin/ai_worker.sh *)",
+      "Bash(ai_worker.sh *)",
       "Bash(./scripts/build.sh)",
-      "Bash(./build/reid_smoke)",
-      "Bash(./build/reid_smoke *)",
-      "Bash(dmesg *)",
       "Bash(./scripts/build.sh *)",
       "Bash(BUILD_ON_A76=1 ./scripts/build.sh)",
       "Bash(BUILD_ON_A76=1 ./scripts/build.sh *)",
-      "Bash(bash tools/ref_replay.sh misc/* build/*)",
       "Bash(bash scripts/rules_lint.sh)",
+      "Bash(bash scripts/audit_licenses.sh)",
       "Bash(bash scripts/test.sh)",
+      "Bash(bash scripts/test.sh *)",
       "Bash(bash scripts/tidy_run.sh *)",
+      "Bash(bash tools/ref_replay.sh misc/* build/*)",
+      "Bash(cmake *)",
+      "Bash(ctest *)",
+      "Bash(taskset *)",
+      "Bash(./build/reid_smoke)",
+      "Bash(./build/reid_smoke *)",
+      "Bash(dmesg *)",
+      "Bash(rclone copy * gdrive:light_ai_docs/*)",
       "Bash(sudo -n ./build/light_ai *)",
       "Bash(sudo -n timeout -s INT *)",
       "Bash(sudo -n /usr/local/sbin/light-usb-replug *)",
       "Bash(sudo -n chown -R linaro: build dataset)",
+      "Bash(head *)",
       "Bash(tail *)",
       "Bash(grep *)",
       "Bash(git status *)",
@@ -37,16 +52,38 @@
       "Bash(gh issue comment *)"
     ],
     "deny": [
+      "Read(~/Projects/light/light_control/**)",
       "Edit(~/Projects/light/light_control/**)",
+      "Read(~/Projects/light/light_sensor/**)",
       "Edit(~/Projects/light/light_sensor/**)",
+      "Read(//mnt/nvme_data/linaro/Projects/light/light_control/**)",
+      "Edit(//mnt/nvme_data/linaro/Projects/light/light_control/**)",
+      "Read(//mnt/nvme_data/linaro/Projects/light/light_sensor/**)",
+      "Edit(//mnt/nvme_data/linaro/Projects/light/light_sensor/**)",
+      "Read(//home/linaro/.config/light_ai/aistudio.env)",
+      "Edit(//home/linaro/.config/light_ai/aistudio.env)",
+      "Read(~/.config/light_ai/aistudio.env)",
+      "Edit(~/.config/light_ai/aistudio.env)",
+      "Edit(/TASK.md)",
+      "Edit(/task.txt)",
+      "Edit(//mnt/nvme_data/linaro/Projects/light/view_aget.sh)",
+      "Edit(//mnt/nvme_data/linaro/Projects/light/watcher.md)",
+      "Edit(~/Projects/light/view_aget.sh)",
+      "Edit(~/Projects/light/watcher.md)",
+      "Bash(git add -A)",
       "Bash(git add -A *)",
+      "Bash(git add --all)",
       "Bash(git add --all *)",
       "Bash(git add .)",
       "Bash(git commit -a *)",
       "Bash(git commit -am *)",
       "Bash(git push --force *)",
+      "Bash(git push --force-with-lease *)",
       "Bash(git push -f *)",
+      "Bash(git push origin master*)",
+      "Bash(git reset --hard)",
       "Bash(git reset --hard *)",
+      "Bash(git stash)",
       "Bash(git stash *)"
     ]
   },
@@ -58,7 +95,20 @@
           {
             "type": "command",
             "timeout": 10,
-            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/guard_build_writes.py\"; [ -f \"$f\" ] || f=\"$CLAUDE_PROJECT_DIR/light_ai/scripts/guard_build_writes.py\"; [ ! -f \"$f\" ] || python3 -I \"$f\" || true"
+            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/guard_build_writes.py\"; [ -f \"$f\" ] || f=\"$CLAUDE_PROJECT_DIR/light_ai/scripts/guard_build_writes.py\"; [ ! -f \"$f\" ] || python3 -I \"$f\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "onFailure": "continue",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/post_bash_ai_worker_hint.py\"; [ -f \"$f\" ] || f=\"$CLAUDE_PROJECT_DIR/light_ai/.claude/hooks/post_bash_ai_worker_hint.py\"; [ ! -f \"$f\" ] || python3 -I \"$f\""
           }
         ]
       }

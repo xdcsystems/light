@@ -15,6 +15,7 @@ cmake_minimum_required(VERSION 3.16)
 project(light_ai_biocore LANGUAGES CXX)
 
 option(BIOCORE_BUILD_OPENCL_TARGET "Build light_ai::biocore target with BIOCORE_ENABLE_OPENCL=1" ON)
+option(BIOCORE_LINK_OPENCL_ICD "Require and link OpenCL ICD library for light_ai::biocore" ON)
 
 if(NOT DEFINED LIGHT_AI_CORE_INCLUDE_DIR OR LIGHT_AI_CORE_INCLUDE_DIR STREQUAL "")
     set(LIGHT_AI_CORE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include" CACHE PATH "light_ai include/ directory")
@@ -51,6 +52,7 @@ set(BIOCORE_MIT_SOURCES
     src/basal_ganglia.cpp
     src/grn68.cpp
     src/bio_engine.cpp
+    src/retina_y8.cpp
 )
 
 function(biocore_configure_target tgt ocl_enabled)
@@ -87,6 +89,25 @@ biocore_configure_target(biocore_cpu 0)
 add_library(light_ai::biocore_cpu ALIAS biocore_cpu)
 
 if(BIOCORE_BUILD_OPENCL_TARGET)
+    if(NOT DEFINED LIGHT_AI_OCL_INCLUDE_DIR OR LIGHT_AI_OCL_INCLUDE_DIR STREQUAL "")
+        if(DEFINED OCL_HEADERS_ROOT AND NOT OCL_HEADERS_ROOT STREQUAL "")
+            set(LIGHT_AI_OCL_INCLUDE_DIR "${OCL_HEADERS_ROOT}")
+        else()
+            set(LIGHT_AI_OCL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../opencl_headers")
+        endif()
+    endif()
     biocore_configure_target(biocore 1)
+    target_sources(biocore PRIVATE src/mali_ocl3_backend.cpp)
+    target_include_directories(biocore SYSTEM PRIVATE "${LIGHT_AI_OCL_INCLUDE_DIR}")
+    if(BIOCORE_LINK_OPENCL_ICD)
+        find_library(OPENCL_ICD_LIBRARY
+            NAMES OpenCL libOpenCL.so.1
+            PATHS /usr/lib/aarch64-linux-gnu /usr/local/lib /usr/lib
+        )
+        if(NOT OPENCL_ICD_LIBRARY)
+            message(FATAL_ERROR "libOpenCL.so.1 not found for light_ai::biocore (BIOCORE_LINK_OPENCL_ICD=ON).")
+        endif()
+        target_link_libraries(biocore PRIVATE "${OPENCL_ICD_LIBRARY}")
+    endif()
     add_library(light_ai::biocore ALIAS biocore)
 endif()

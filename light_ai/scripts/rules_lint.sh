@@ -245,7 +245,7 @@ for sub in ("externals/biocore/include", "externals/biocore/src"):
                 check_file(rel_dir + "/" + name, os.path.join(dirpath, name))
 
 # Stage 1+ Bio-AI tools/*.cpp (keep legacy tools/person_jitter.cpp exempt)
-for rel in ("tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp"):
+for rel in ("tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "tools/biocore_mali_bench.cpp"):
     full = os.path.join(root, rel)
     if os.path.isfile(full):
         files += 1

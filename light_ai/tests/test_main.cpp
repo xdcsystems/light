@@ -96,6 +96,7 @@ int main( int argc, char** argv )
         { "biocore_ab", &test_biocore_ab },
         { "biocore_state", &test_biocore_state },
         { "biocore_soak_16n", &test_biocore_soak_16n },
+        { "biocore_retina", &test_biocore_retina },
         { "biocore_ion_soak_2h", &test_biocore_ion_soak_2h },
         { "da_stdp_math", &test_da_stdp_math },
         { "basal_ganglia", &test_basal_ganglia },

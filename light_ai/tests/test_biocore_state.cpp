@@ -407,8 +407,8 @@ namespace
 
     void check_live_connectome_guard( TestRun& t )
     {
-        constexpr biocore::BioBackendInitConfig cfg_384{ 384u, 1152u, 2000u, 10u, nullptr };
-        constexpr biocore::BioBackendInitConfig cfg_16{ 16u, 48u, 64u, 10u, nullptr };
+        constexpr biocore::BioBackendInitConfig cfg_384{ 384u, 1152u, 2000u, 10u, nullptr, 0u, 0u, 0u };
+        constexpr biocore::BioBackendInitConfig cfg_16{ 16u, 48u, 64u, 10u, nullptr, 0u, 0u, 0u };
         std::ostringstream sink;
         const Log log( sink, sink, Log::Level::Info );
         biocore::BioBackend backend( log, biocore::BioBackendKind::CpuNeonFp64 );

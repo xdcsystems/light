@@ -1,0 +1,1275 @@
+// SPDX-License-Identifier: MIT
+// tools/biocore_mali_bench.cpp -- PR-3A.4 CPU/Mali parity, fail-closed probes and fused-step latency bench.
+// Usage: BUILD_ON_A76=1 bash scripts/a76_slot.sh ./build/biocore_mali_bench --cache-dir <ocl_cache_dir>
+//   The cache dir holds the offline *.cl30.bin binaries written by ocl_precompile. Exit 0 = every hard assert held.
+//   The latency gates assume one isolated A76 core (isolcpus=4-7): an unpinned run lands on an A55 and the
+//   host-side enqueue cost alone pushes p50 past 0.70 ms.
+//   Stage 2 drives the retina from real dma-bufs of /dev/dma_heap/system (never memfd) with an eventfd as the
+//   producer's release fence, checks CPU/Mali parity on the same buffers, the fail-closed paths and a 10k-step soak.
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <sched.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "biocore/bio_backend.hpp"
+#include "biocore/retina_y8.hpp"
+#include "core/status.hpp"
+#include "media/dma_heap.hpp"
+
+namespace
+{
+    constexpr int kExitOk = 0;
+    constexpr int kExitFail = 1;
+    constexpr int kExitBadCli = 2;
+    constexpr uint16_t kNeurons = 256U;
+    constexpr uint16_t kCompartments = 1280U;
+    constexpr uint16_t kSynapses = 10240U;
+    constexpr uint16_t kMinDelayTicks = 10U;
+    constexpr uint32_t kFusedK = 10U;
+    constexpr double kDtMs = 0.05;
+    constexpr int kParitySteps = 100;
+    constexpr int kWarmupMinSteps = 200;
+    constexpr int kWarmupMaxSteps = 4000;
+    constexpr double kWarmupMinMs = 150.0;
+    constexpr std::size_t kLatencySteps = 200U;
+    constexpr std::size_t kSlowStdpPeriod = 40U;
+    constexpr std::size_t kInputNeurons = 64U;
+    constexpr double kIonDriftLimit = 1.0e-9;
+    constexpr double kIonDriftInvestigate = 1.0e-12;
+    constexpr double kVmParityLimitMv = 1.0e-3;
+    constexpr double kRoundTripLimitMv = 1.0e-9;
+    constexpr double kUnderflowDtMs = 1.0e-60;
+    constexpr double kIonRelDendLimit = 1.0e-7;
+    constexpr double kIonRelSomaLimit = 1.0e-6;
+    constexpr double kIonDeltaFromRestMinMol = 1.0e-6;
+    constexpr double kStateFieldLimit = 1.0e-5;
+    // Stage 2 parity snapshot: quiescent steps (no sensory spikes, no retina) after the driven run. The GPU HH gates are fp32,
+    // so mid-action-potential vm differs by up to ~1.6e-3 mV (Stage 1 too, steps 6-9); the gap contracts once the cells rest.
+    constexpr int kStage2SettleSteps = 60;
+    constexpr double kNeuromodLimit = 1.0e-12;
+    constexpr double kP50LimitMs = 0.70;  // Option (B): k=10 ticks/step on Mali-G610 MC4
+    constexpr double kP99LimitMs = 1.00;
+    // Stage 2 retina path: one extra Mali dispatch (biocore_retina_y8_inject) per step; Alex decision 2026-12-18.
+    constexpr double kRetinaP50LimitMs = 0.80;
+    constexpr uint32_t kRetinaWidth = 640U;
+    constexpr uint32_t kRetinaHeight = 480U;
+    constexpr uint32_t kRetinaStride = 704U;  // padded row pitch, as an ISP/RGA plane would have
+    constexpr std::size_t kRetinaBytes = std::size_t { kRetinaStride } * kRetinaHeight;
+    constexpr std::size_t kRetinaBuffers = 4U;  // rotating producer buffers == kMaliRetinaImportSlots: no re-import
+    constexpr std::size_t kSmallBufBytes = 4096U;
+    constexpr std::size_t kStage2WarmupSteps = 400U;
+    constexpr std::size_t kSoakSteps = 10000U;
+    constexpr double kRetinaEffectMinMv = 1.0e-6;
+    constexpr const char* kDmaHeapPath = "/dev/dma_heap/system";
+
+    using Clock = std::chrono::steady_clock;
+    using Samples = std::array<double, kLatencySteps>;
+
+    struct Stimulus
+    {
+        std::array<uint16_t, kInputNeurons> idx {};
+        std::array<float, kInputNeurons> cur {};
+        biocore::SensorySpikeBatch batch {};
+    };
+
+    struct ParityTally
+    {
+        uint64_t cpu_spikes = 0U;
+        uint64_t gpu_spikes = 0U;
+        int first_mismatch_step = -1;
+        double cpu_drift_max = 0.0;
+        double gpu_drift_max = 0.0;
+        int failures = 0;
+    };
+
+    struct LatencyStats
+    {
+        double p50 = 0.0;
+        double p95 = 0.0;
+        double p99 = 0.0;
+        double max = 0.0;
+        long minflt = 0;
+        long majflt = 0;
+    };
+
+    struct RetinaBuf
+    {
+        int fd = -1;
+        uint8_t* map = nullptr;  // MAP_SHARED view the producer writes, pre-faulted at setup
+    };
+
+    // The bench owns every fd here; the backends only borrow them per step_fused call.
+    struct RetinaRig
+    {
+        std::array<RetinaBuf, kRetinaBuffers> bufs {};
+        int fence = -1;  // eventfd standing in for the producer's release sync_file (sw_sync is root-only)
+        biocore::RetinaGeometry geo {};
+    };
+
+    struct SoakProbe
+    {
+        long rss_kb = 0;
+        long open_fds = 0;
+        rusage ru {};         // whole process, including the Mali driver's own worker threads
+        rusage ru_thread {};  // the calling thread only: producer writes + step_fused (the hot path under test)
+    };
+
+    bool expect( const bool cond, const char* what, int& failures )
+    {
+        std::cout << ( cond ? "  PASS " : "  FAIL " ) << what << '\n';
+        failures += cond ? 0 : 1;
+        return cond;
+    }
+
+    // Deterministic, non-quiescent drive: 64 neurons per step, rotating over the population.
+    void fill_stimulus( Stimulus& s, const uint32_t step ) noexcept
+    {
+        for ( std::size_t i = 0U; i < kInputNeurons; ++i )
+        {
+            s.idx[i] = static_cast<uint16_t>( ( i * 4U + step ) % kNeurons );
+            s.cur[i] = 10.0F + 2.0F * static_cast<float>( ( i + step ) % 4U );
+        }
+        s.batch.neuron_indices = s.idx.data();
+        s.batch.neuron_count = kInputNeurons;
+        s.batch.input_currents_na = s.cur.data();
+        s.batch.current_count = kInputNeurons;
+    }
+
+    biocore::BioBackendInitConfig make_init_config( const std::string& cache_dir ) noexcept
+    {
+        biocore::BioBackendInitConfig cfg {};
+        cfg.active_neurons = kNeurons;
+        cfg.active_compartments = kCompartments;
+        cfg.active_synapses = kSynapses;
+        cfg.min_axonal_delay_ticks = kMinDelayTicks;
+        cfg.ocl_cache_dir = cache_dir.c_str();
+        return cfg;
+    }
+
+    biocore::FastStepConfig make_step_config( const uint8_t run_slow_stdp ) noexcept
+    {
+        biocore::FastStepConfig cfg {};
+        cfg.dt_ms = kDtMs;
+        cfg.fused_k = kFusedK;
+        cfg.da_delta = 0.25F;
+        cfg.da_stdp_gate = 1U;
+        cfg.run_slow_stdp = run_slow_stdp;
+        return cfg;
+    }
+
+    void print_status( const char* what, const Status& st )
+    {
+        std::cout << "  " << what << ": " << ( st.ok() ? "ok" : st.what() ) << '\n';
+    }
+
+    void report_step_error( const char* what, const Status& st )
+    {
+        if ( !st.ok() )
+        {
+            print_status( what, st );
+        }
+    }
+
+    // NaN-propagating max: once either side is NaN the result stays NaN, so every later `<=` gate fails closed.
+    double max_nan( const double a, const double b ) noexcept
+    {
+        return ( std::isnan( a ) || std::isnan( b ) ) ? std::numeric_limits<double>::quiet_NaN() : std::max( a, b );
+    }
+
+    void tally_step( ParityTally& t,
+                     const int step,
+                     const biocore::FastStepMetrics& mc,
+                     const biocore::FastStepMetrics& mg ) noexcept
+    {
+        t.cpu_spikes += mc.spike_count;
+        t.gpu_spikes += mg.spike_count;
+        const bool mismatch = mc.spike_count != mg.spike_count && t.first_mismatch_step < 0;
+        t.first_mismatch_step = mismatch ? step : t.first_mismatch_step;
+        t.cpu_drift_max = max_nan( t.cpu_drift_max, mc.ion_drift_max );
+        t.gpu_drift_max = max_nan( t.gpu_drift_max, mg.ion_drift_max );
+        const bool bad = mc.nan_inf_detected != 0U || mg.nan_inf_detected != 0U || !( mg.ion_drift_max <= kIonDriftLimit ) ||
+                         !( mc.ion_drift_max <= kIonDriftLimit );
+        t.failures += bad ? 1 : 0;
+    }
+
+    int run_parity_steps( biocore::CpuNeonFp64Backend& cpu, biocore::MaliOpenCl3Backend& gpu )
+    {
+        ParityTally t {};
+        Stimulus s {};
+        const biocore::FastStepConfig cfg = make_step_config( 1U );
+        int step = 0;
+        bool ok = true;
+        while ( ok && step < kParitySteps )
+        {
+            fill_stimulus( s, static_cast<uint32_t>( step ) );
+            biocore::FastStepMetrics mc {};
+            biocore::FastStepMetrics mg {};
+            const Status sc = cpu.step_fused( cfg, s.batch, -1, -1, mc );
+            const Status sg = gpu.step_fused( cfg, s.batch, -1, -1, mg );
+            ok = sc.ok() && sg.ok();
+            report_step_error( "cpu step", sc );
+            report_step_error( "gpu step", sg );
+            if ( ok )
+            {
+                tally_step( t, step, mc, mg );
+            }
+            ++step;
+        }
+        int failures = ok ? 0 : 1;
+        std::cout << std::setprecision( 3 ) << std::scientific;
+        std::cout << "  spikes cpu=" << t.cpu_spikes << " gpu=" << t.gpu_spikes << " first_mismatch_step=" << t.first_mismatch_step
+                  << " ion_drift_max cpu=" << t.cpu_drift_max << " gpu=" << t.gpu_drift_max << '\n';
+        std::cout << std::defaultfloat;
+        expect( t.cpu_spikes > 0U, "cpu_spike_count > 0", failures );
+        expect( t.gpu_spikes == t.cpu_spikes && t.first_mismatch_step < 0, "gpu_spike_count == cpu_spike_count (every step)", failures );
+        expect( t.failures == 0, "nan_inf_detected == 0 and ion_drift_max <= 1e-9 on every step", failures );
+        expect( t.gpu_drift_max < kIonDriftInvestigate, "gpu ion_drift_max < 1e-12 (investigate otherwise)", failures );
+        return failures;
+    }
+
+    int check_vm_parity( const biocore::CpuNeonFp64Backend& cpu, biocore::MaliOpenCl3Backend& gpu )
+    {
+        std::vector<double> vc( kCompartments, 0.0 );
+        std::vector<double> vg( kCompartments, 0.0 );
+        int failures = 0;
+        const bool pulled = cpu.pull_dirty_for_sleep( vc.data(), vc.size() ).ok() && gpu.pull_dirty_for_sleep( vg.data(), vg.size() ).ok();
+        expect( pulled, "pull_dirty_for_sleep cpu + gpu", failures );
+        double max_abs = pulled ? 0.0 : HUGE_VAL;
+        double sum_sq = 0.0;
+        std::size_t worst = 0U;
+        for ( std::size_t i = 0U; i < vc.size(); ++i )
+        {
+            const double d = std::fabs( vc[i] - vg[i] );
+            worst = ( d > std::fabs( vc[worst] - vg[worst] ) ) ? i : worst;
+            max_abs = max_nan( max_abs, d );
+            sum_sq += d * d;
+        }
+        const double rms = std::sqrt( sum_sq / static_cast<double>( vc.size() ) );
+        std::cout << std::setprecision( 3 ) << std::scientific << "  vm max_abs_diff=" << max_abs << " mV rms=" << rms << " mV\n"
+                  << std::defaultfloat;
+        // Worst compartment and its membrane potential: a large diff at a depolarized vm points at action-potential phase.
+        std::cout << "  vm worst compartment=" << worst << " cpu=" << vc[worst] << " mV gpu=" << vg[worst] << " mV\n";
+        expect( max_abs <= kVmParityLimitMv, "max_abs_vm_diff <= 1.0e-3 mV", failures );
+
+        // Round trip: the CPU state pushed into the GPU must read back unchanged (DD split of each fp64).
+        const bool pushed = gpu.push_consolidated_topology_sync( vc.data(), vc.size() ).ok() &&
+                            gpu.pull_dirty_for_sleep( vg.data(), vg.size() ).ok();
+        double rt_max = pushed ? 0.0 : HUGE_VAL;
+        for ( std::size_t i = 0U; i < vc.size(); ++i )
+        {
+            rt_max = max_nan( rt_max, std::fabs( vc[i] - vg[i] ) );
+        }
+        std::cout << std::setprecision( 3 ) << std::scientific << "  push/pull round-trip max_abs=" << rt_max << " mV\n"
+                  << std::defaultfloat;
+        expect( pushed && rt_max <= kRoundTripLimitMv, "push_consolidated_topology_sync round-trip <= 1e-9 mV", failures );
+        return failures;
+    }
+
+    int check_fail_closed( biocore::CpuNeonFp64Backend& cpu, biocore::MaliOpenCl3Backend& gpu, const std::string& cache_dir )
+    {
+        int failures = 0;
+        Stimulus s {};
+        fill_stimulus( s, 0U );
+        s.batch.current_count = kInputNeurons - 1U;
+        biocore::FastStepMetrics m {};
+        const Status malformed = gpu.step_fused( make_step_config( 0U ), s.batch, -1, -1, m );
+        expect( malformed.code() == Errc::Invalid, "malformed batch -> Errc::Invalid", failures );
+
+        fill_stimulus( s, 0U );
+        biocore::FastStepConfig under = make_step_config( 0U );
+        under.dt_ms = kUnderflowDtMs;
+        const Status underflow = gpu.step_fused( under, s.batch, -1, -1, m );
+        expect( underflow.code() == Errc::Invalid, "dt_ms float underflow -> Errc::Invalid", failures );
+
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        expect( gpu.holds_production_state() && gpu.init( icfg ).code() == Errc::Busy,
+                "gpu holds_production_state -> init Busy",
+                failures );
+        expect( cpu.holds_production_state() && cpu.init( icfg ).code() == Errc::Busy,
+                "cpu holds_production_state -> init Busy",
+                failures );
+        expect( gpu.initialized() && gpu.step_fused( make_step_config( 0U ), s.batch, -1, -1, m ).ok(),
+                "gpu still steps after the rejected calls",
+                failures );
+        return failures;
+    }
+
+    template <typename Sorted>
+    double nearest_rank( const Sorted& sorted, const double p ) noexcept
+    {
+        const auto rank = static_cast<std::size_t>( std::ceil( p * static_cast<double>( sorted.size() ) ) );
+        return sorted[std::min( sorted.size(), std::max<std::size_t>( rank, 1U ) ) - 1U];
+    }
+
+    // Steps the backend kLatencySteps times with no output in the loop; slow_period 0 = fast path only.
+    template <typename Backend>
+    bool measure_latency( Backend& be, const std::size_t slow_period, LatencyStats& out )
+    {
+        Samples samples {};
+        std::fill( samples.begin(), samples.end(), 0.0 );
+        Stimulus s {};
+        const biocore::FastStepConfig fast = make_step_config( 0U );
+        const biocore::FastStepConfig slow = make_step_config( 1U );
+        rusage ru_before {};
+        rusage ru_after {};
+        ::getrusage( RUSAGE_SELF, &ru_before );
+        bool ok = true;
+        std::size_t i = 0U;
+        while ( ok && i < kLatencySteps )
+        {
+            const bool run_slow = slow_period != 0U && ( i + 1U ) % slow_period == 0U;
+            fill_stimulus( s, static_cast<uint32_t>( i ) );  // varied drive per step, prepared outside the timed region
+            biocore::FastStepMetrics m {};
+            const auto t0 = Clock::now();
+            ok = be.step_fused( run_slow ? slow : fast, s.batch, -1, -1, m ).ok() && m.nan_inf_detected == 0U;
+            samples[i] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+            ok = ok && m.ion_drift_max <= kIonDriftLimit;
+            ++i;
+        }
+        ::getrusage( RUSAGE_SELF, &ru_after );
+        if ( !ok )
+        {
+            return false;
+        }
+        std::sort( samples.begin(), samples.end() );
+        out.p50 = nearest_rank( samples, 0.50 );
+        out.p95 = nearest_rank( samples, 0.95 );
+        out.p99 = nearest_rank( samples, 0.99 );
+        out.max = samples.back();
+        out.minflt = ru_after.ru_minflt - ru_before.ru_minflt;
+        out.majflt = ru_after.ru_majflt - ru_before.ru_majflt;
+        return true;
+    }
+
+    // At least kWarmupMinSteps fused steps and kWarmupMinMs of wall time, slow_stdp every kSlowStdpPeriod steps (as measured).
+    template <typename Backend>
+    bool warm_up( Backend& be, int& steps_out, double& ms_out )
+    {
+        Stimulus s {};
+        const biocore::FastStepConfig fast = make_step_config( 0U );
+        const biocore::FastStepConfig slow = make_step_config( 1U );
+        const auto t0 = Clock::now();
+        double elapsed_ms = 0.0;
+        bool ok = true;
+        int i = 0;
+        while ( ok && i < kWarmupMaxSteps && ( i < kWarmupMinSteps || elapsed_ms < kWarmupMinMs ) )
+        {
+            const bool run_slow = ( static_cast<std::size_t>( i ) + 1U ) % kSlowStdpPeriod == 0U;
+            fill_stimulus( s, static_cast<uint32_t>( i ) );
+            biocore::FastStepMetrics m {};
+            ok = be.step_fused( run_slow ? slow : fast, s.batch, -1, -1, m ).ok() && m.nan_inf_detected == 0U;
+            ++i;
+            elapsed_ms = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+        }
+        steps_out = i;
+        ms_out = elapsed_ms;
+        return ok && i >= kWarmupMinSteps && elapsed_ms >= kWarmupMinMs;
+    }
+
+    std::string read_sysfs_line( const char* path )
+    {
+        std::ifstream in( path );
+        std::string line;
+        return std::getline( in, line ) ? line : std::string( "n/a" );
+    }
+
+    void print_environment()
+    {
+        cpu_set_t set;
+        CPU_ZERO( &set );
+        std::cout << "[env] sched_getaffinity cpus:";
+        if ( ::sched_getaffinity( 0, sizeof( set ), &set ) == 0 )
+        {
+            for ( int c = 0; c < CPU_SETSIZE; ++c )
+            {
+                std::cout << ( CPU_ISSET( c, &set ) ? " " + std::to_string( c ) : std::string() );
+            }
+        }
+        else
+        {
+            std::cout << " n/a";
+        }
+        std::cout << "\n[env] gpu devfreq governor=" << read_sysfs_line( "/sys/class/devfreq/fb000000.gpu/governor" )
+                  << " cur_freq=" << read_sysfs_line( "/sys/class/devfreq/fb000000.gpu/cur_freq" ) << '\n'
+                  << "[env] cpu4 cpufreq governor=" << read_sysfs_line( "/sys/devices/system/cpu/cpu4/cpufreq/scaling_governor" )
+                  << " cur_freq=" << read_sysfs_line( "/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq" ) << '\n';
+    }
+
+    void print_latency_row( const char* label, const LatencyStats& st )
+    {
+        std::cout << std::fixed << std::setprecision( 3 ) << "  | " << std::left << std::setw( 26 ) << label << std::right << " | "
+                  << std::setw( 7 ) << st.p50 << " | " << std::setw( 7 ) << st.p95 << " | " << std::setw( 7 ) << st.p99 << " | "
+                  << std::setw( 7 ) << st.max << " | " << std::setw( 6 ) << st.minflt << " | " << std::setw( 6 ) << st.majflt << " |\n"
+                  << std::defaultfloat;
+    }
+
+    // Mixed error: absolute below magnitude 1, relative above. NaN on an empty vector, a size mismatch or a non-finite value.
+    double max_mixed_diff( const std::vector<double>& a, const std::vector<double>& b ) noexcept
+    {
+        double m = ( !a.empty() && a.size() == b.size() ) ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+        for ( std::size_t i = 0U; i < std::min( a.size(), b.size() ); ++i )
+        {
+            m = max_nan( m, std::fabs( a[i] - b[i] ) / std::max( 1.0, std::fabs( a[i] ) ) );
+        }
+        return m;
+    }
+
+    // NaN on an empty vector or a size mismatch, so an absent field can never pass as "moved".
+    double max_abs_delta( const std::vector<double>& a, const std::vector<double>& b ) noexcept
+    {
+        double m = ( !a.empty() && a.size() == b.size() ) ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+        for ( std::size_t i = 0U; i < std::min( a.size(), b.size() ); ++i )
+        {
+            m = max_nan( m, std::fabs( a[i] - b[i] ) );
+        }
+        return m;
+    }
+
+    struct IonDiff
+    {
+        double rel_dend = 0.0;
+        double rel_soma = 0.0;
+        double dend_delta_from_rest = 0.0;
+    };
+
+    // Per-compartment relative ion error (soma = local compartment 0) and the CPU dendrite excursion from the rest state.
+    void diff_ions( const std::vector<double>& cpu,
+                    const std::vector<double>& gpu,
+                    const std::vector<double>& rest,
+                    const uint16_t cpn,
+                    IonDiff& out ) noexcept
+    {
+        const bool sized = cpn != 0U && cpu.size() == gpu.size() && cpu.size() == rest.size() &&
+                           cpu.size() == static_cast<std::size_t>( kCompartments ) * biocore::kIonCount;
+        const double init = sized ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+        out.rel_dend = init;
+        out.rel_soma = init;
+        out.dend_delta_from_rest = init;
+        for ( std::size_t i = 0U; sized && i < cpu.size(); ++i )
+        {
+            const bool soma = ( i / biocore::kIonCount ) % cpn == 0U;
+            const double denom = std::max( std::fabs( cpu[i] ), std::numeric_limits<double>::min() );
+            const double rel = std::fabs( cpu[i] - gpu[i] ) / denom;
+            out.rel_soma = soma ? max_nan( out.rel_soma, rel ) : out.rel_soma;
+            out.rel_dend = soma ? out.rel_dend : max_nan( out.rel_dend, rel );
+            const double moved = std::fabs( cpu[i] - rest[i] );
+            out.dend_delta_from_rest = soma ? out.dend_delta_from_rest : max_nan( out.dend_delta_from_rest, moved );
+        }
+    }
+
+    double neuromod_diff( const biocore::NeuromodulatorState& a, const biocore::NeuromodulatorState& b ) noexcept
+    {
+        const std::array<double, 6> d { a.da - b.da, a.sht - b.sht, a.ne - b.ne,
+                                        a.ach - b.ach, a.adenosine - b.adenosine, a.melatonin - b.melatonin };
+        double m = 0.0;
+        for ( const double x : d )
+        {
+            m = max_nan( m, std::fabs( x ) );
+        }
+        return m;
+    }
+
+    void print_field( const char* name, const double v )
+    {
+        std::cout << std::setprecision( 3 ) << std::scientific << "  " << name << '=' << v << '\n' << std::defaultfloat;
+    }
+
+    int check_state_fields( const biocore::BiocoreParityState& c, const biocore::BiocoreParityState& g )
+    {
+        int failures = 0;
+        const std::array<const char*, 9> names { "w_curr", "w_late",   "e_ij",   "pre_trace", "post_trace",
+                                                 "firing_rate_ema", "gate_m", "gate_h", "gate_n" };
+        const std::array<double, 9> diffs { max_mixed_diff( c.w_curr, g.w_curr ),
+                                            max_mixed_diff( c.w_late, g.w_late ),
+                                            max_mixed_diff( c.e_ij, g.e_ij ),
+                                            max_mixed_diff( c.pre_trace, g.pre_trace ),
+                                            max_mixed_diff( c.post_trace, g.post_trace ),
+                                            max_mixed_diff( c.firing_rate_ema, g.firing_rate_ema ),
+                                            max_mixed_diff( c.gate_m, g.gate_m ),
+                                            max_mixed_diff( c.gate_h, g.gate_h ),
+                                            max_mixed_diff( c.gate_n, g.gate_n ) };
+        bool fields_ok = true;
+        for ( std::size_t i = 0U; i < names.size(); ++i )
+        {
+            print_field( names[i], diffs[i] );
+            fields_ok = fields_ok && diffs[i] <= kStateFieldLimit;
+        }
+        expect( fields_ok, "synapse / neuron / gate state max diff <= 1e-5 (abs below 1, rel above)", failures );
+        const double mods = neuromod_diff( c.mods, g.mods );
+        print_field( "neuromodulators", mods );
+        expect( mods <= kNeuromodLimit, "neuromodulators max_abs_diff <= 1e-12", failures );
+        const double c_curr_moved = max_abs_delta( c.w_curr, c.w_init );
+        const double c_late_moved = max_abs_delta( c.w_late, c.w_init );
+        const double g_curr_moved = max_abs_delta( g.w_curr, g.w_init );
+        const double g_late_moved = max_abs_delta( g.w_late, g.w_init );
+        print_field( "cpu max|w_curr-w_init|", c_curr_moved );
+        print_field( "cpu max|w_late-w_init|", c_late_moved );
+        print_field( "gpu max|w_curr-w_init|", g_curr_moved );
+        print_field( "gpu max|w_late-w_init|", g_late_moved );
+        expect( c_curr_moved > 0.0 && c_late_moved > 0.0 && g_curr_moved > 0.0 && g_late_moved > 0.0,
+                "plasticity non-trivial: w_curr and w_late moved off w_init on cpu and gpu",
+                failures );
+        expect( c.d_ring == g.d_ring && c.delay_ring_cursor == g.delay_ring_cursor && !c.d_ring.empty(),
+                "d_ring bitwise equal (and same cursor)",
+                failures );
+        return failures;
+    }
+
+    // Full-state parity after the parity steps: per-compartment ions, plasticity, traces, gates, neuromodulators, delay ring.
+    int check_full_state( const biocore::CpuNeonFp64Backend& cpu,
+                          const biocore::MaliOpenCl3Backend& gpu,
+                          const biocore::BiocoreParityState& rest )
+    {
+        int failures = 0;
+        biocore::BiocoreParityState c {};
+        biocore::BiocoreParityState g {};
+        const Status sc = cpu.export_parity_state( c );
+        const Status sg = gpu.export_parity_state( g );
+        print_status( "cpu export_parity_state", sc );
+        print_status( "gpu export_parity_state", sg );
+        if ( !expect( sc.ok() && sg.ok() && c.comps_per_neuron == g.comps_per_neuron, "export_parity_state cpu + gpu", failures ) )
+        {
+            return failures;
+        }
+        IonDiff intra {};
+        IonDiff extra {};
+        diff_ions( c.ion_intra, g.ion_intra, rest.ion_intra, c.comps_per_neuron, intra );
+        diff_ions( c.ion_extra, g.ion_extra, rest.ion_extra, c.comps_per_neuron, extra );
+        print_field( "ion_intra rel dend", intra.rel_dend );
+        print_field( "ion_intra rel soma", intra.rel_soma );
+        print_field( "ion_extra rel dend", extra.rel_dend );
+        print_field( "ion_extra rel soma", extra.rel_soma );
+        print_field( "max dend ion delta from rest (intra)", intra.dend_delta_from_rest );
+        print_field( "max dend ion delta from rest (extra)", extra.dend_delta_from_rest );
+        expect( intra.rel_dend <= kIonRelDendLimit && extra.rel_dend <= kIonRelDendLimit, "dendrite ion rel err <= 1e-7", failures );
+        expect( intra.rel_soma <= kIonRelSomaLimit && extra.rel_soma <= kIonRelSomaLimit, "soma ion rel err <= 1e-6", failures );
+        expect( max_nan( intra.dend_delta_from_rest, extra.dend_delta_from_rest ) > kIonDeltaFromRestMinMol,
+                "dendrite ions non-trivial: max delta from rest > 1e-6 mol",
+                failures );
+        return failures + check_state_fields( c, g );
+    }
+
+    int check_latency_gate( const LatencyStats& fast, const LatencyStats& slow )
+    {
+        int failures = 0;
+        expect( fast.p50 <= kP50LimitMs, "mali run_slow_stdp=0 p50 <= 0.70 ms (Option B, k=10)", failures );
+        expect( fast.p99 <= kP99LimitMs, "mali run_slow_stdp=0 p99 <= 1.00 ms", failures );
+        expect( slow.p99 <= kP99LimitMs, "mali run_slow_stdp=1 /40 p99 <= 1.00 ms", failures );
+        expect( fast.minflt == 0 && fast.majflt == 0 && slow.minflt == 0 && slow.majflt == 0,
+                "mali page faults 0/0 in the measured loops",
+                failures );
+        return failures;
+    }
+
+    int run_latency( biocore::CpuNeonFp64Backend& cpu, biocore::MaliOpenCl3Backend& gpu )
+    {
+        int failures = 0;
+        LatencyStats g_fast {};
+        LatencyStats g_slow {};
+        LatencyStats c_fast {};
+        int g_warm_steps = 0;
+        int c_warm_steps = 0;
+        double g_warm_ms = 0.0;
+        double c_warm_ms = 0.0;
+        const bool ok = warm_up( gpu, g_warm_steps, g_warm_ms ) && measure_latency( gpu, 0U, g_fast ) &&
+                        measure_latency( gpu, kSlowStdpPeriod, g_slow ) && warm_up( cpu, c_warm_steps, c_warm_ms ) &&
+                        measure_latency( cpu, 0U, c_fast );
+        std::cout << std::fixed << std::setprecision( 1 ) << "  warm-up mali " << g_warm_steps << " steps / " << g_warm_ms << " ms, cpu "
+                  << c_warm_steps << " steps / " << c_warm_ms << " ms\n"
+                  << std::defaultfloat;
+        expect( ok, "warm-up + latency runs completed without error, NaN or ion drift > 1e-9", failures );
+        std::cout << "  | backend / mode (ms per fused step k=10) |  p50  |  p95  |  p99  |  max  | minflt | majflt |\n";
+        print_latency_row( "mali run_slow_stdp=0", g_fast );
+        print_latency_row( "mali run_slow_stdp=1 /40", g_slow );
+        print_latency_row( "cpu  run_slow_stdp=0", c_fast );
+        return failures + ( ok ? check_latency_gate( g_fast, g_slow ) : 1 );
+    }
+
+    // ---- Stage 2: retina Y8 dma-buf + release fence ----
+
+    biocore::BioBackendInitConfig make_retina_init_config( const std::string& cache_dir ) noexcept
+    {
+        biocore::BioBackendInitConfig cfg = make_init_config( cache_dir );
+        cfg.retina_width = static_cast<uint16_t>( kRetinaWidth );
+        cfg.retina_height = static_cast<uint16_t>( kRetinaHeight );
+        cfg.retina_stride_bytes = kRetinaStride;
+        return cfg;
+    }
+
+    bool signal_fence( const int fd ) noexcept
+    {
+        const uint64_t one = 1U;
+        return ::write( fd, &one, sizeof one ) == static_cast<ssize_t>( sizeof one );
+    }
+
+    bool drain_fence( const int fd ) noexcept
+    {
+        uint64_t value = 0U;
+        return ::read( fd, &value, sizeof value ) == static_cast<ssize_t>( sizeof value );
+    }
+
+    bool cpu_write_bracket( const int fd, const uint64_t phase ) noexcept
+    {
+        return biocore::dma_buf_cpu_sync( fd, phase | DMA_BUF_SYNC_WRITE ).ok();
+    }
+
+    // Allocates and pre-faults the rotating Y8 planes; any failure leaves partial handles for release_rig.
+    bool open_rig( RetinaRig& rig ) noexcept
+    {
+        bool ok = biocore::make_retina_geometry( kRetinaWidth, kRetinaHeight, kRetinaStride, kNeurons, rig.geo ).ok();
+        for ( RetinaBuf& b : rig.bufs )
+        {
+            b.fd = ok ? dma::alloc_dma_heap_fd( kDmaHeapPath, kRetinaBytes ) : -1;
+            // MAP_FAILED is ((void *) -1); spelled out because the macro's C-style cast trips the cstyle-cast check.
+            void* const p = b.fd >= 0 ? ::mmap( nullptr, kRetinaBytes, PROT_READ | PROT_WRITE, MAP_SHARED, b.fd, 0 ) : nullptr;
+            b.map = ( p == nullptr || p == reinterpret_cast<void*>( -1 ) ) ? nullptr : static_cast<uint8_t*>( p );
+            ok = ok && b.map != nullptr && cpu_write_bracket( b.fd, DMA_BUF_SYNC_START );
+            if ( ok )
+            {
+                std::memset( b.map, 0, kRetinaBytes );
+                ok = cpu_write_bracket( b.fd, DMA_BUF_SYNC_END );
+            }
+        }
+        rig.fence = ok ? ::eventfd( 0U, EFD_CLOEXEC | EFD_NONBLOCK ) : -1;
+        return ok && rig.fence >= 0;
+    }
+
+    void release_rig( RetinaRig& rig ) noexcept
+    {
+        for ( RetinaBuf& b : rig.bufs )
+        {
+            if ( b.map != nullptr )
+            {
+                ::munmap( b.map, kRetinaBytes );
+            }
+            if ( b.fd >= 0 )
+            {
+                ::close( b.fd );
+            }
+            b = RetinaBuf {};
+        }
+        if ( rig.fence >= 0 )
+        {
+            ::close( rig.fence );
+        }
+        rig.fence = -1;
+    }
+
+    int frame_fd( const RetinaRig& rig, const uint32_t step ) noexcept
+    {
+        return rig.bufs[step % kRetinaBuffers].fd;
+    }
+
+    // Producer side of one frame: rewrites every sampled patch row of buffer step % 4 inside a
+    // DMA_BUF_IOCTL_SYNC START/END|WRITE bracket, then signals the release fence.
+    bool produce_frame( const RetinaRig& rig, const uint32_t step ) noexcept
+    {
+        const RetinaBuf& b = rig.bufs[step % kRetinaBuffers];
+        const uint32_t grid_y = ( kNeurons + biocore::kRetinaGridX - 1U ) / biocore::kRetinaGridX;
+        bool ok = cpu_write_bracket( b.fd, DMA_BUF_SYNC_START );
+        for ( uint32_t row = 0U; ok && row < grid_y * biocore::kRetinaPatch; ++row )
+        {
+            const uint32_t y = ( row / biocore::kRetinaPatch ) * rig.geo.cell_h + rig.geo.off_y + row % biocore::kRetinaPatch;
+            uint8_t* const line = b.map + std::size_t { y } * kRetinaStride;
+            for ( uint32_t x = 0U; x < kRetinaWidth; ++x )
+            {
+                line[x] = static_cast<uint8_t>( ( x * 7U + y * 13U + step * 29U ) & 0xFFU );
+            }
+        }
+        ok = cpu_write_bracket( b.fd, DMA_BUF_SYNC_END ) && ok;
+        return ok && signal_fence( rig.fence );
+    }
+
+    int check_retina_effect( const biocore::CpuNeonFp64Backend& with, const biocore::CpuNeonFp64Backend& without )
+    {
+        std::vector<double> va( kCompartments, 0.0 );
+        std::vector<double> vb( kCompartments, 0.0 );
+        int failures = 0;
+        const bool pulled = with.pull_dirty_for_sleep( va.data(), va.size() ).ok() &&
+                            without.pull_dirty_for_sleep( vb.data(), vb.size() ).ok();
+        double max_abs = 0.0;
+        for ( std::size_t i = 0U; i < va.size(); ++i )
+        {
+            max_abs = max_nan( max_abs, std::fabs( va[i] - vb[i] ) );
+        }
+        std::cout << std::setprecision( 3 ) << std::scientific << "  retina on vs off: vm max_abs_diff=" << max_abs << " mV\n"
+                  << std::defaultfloat;
+        expect( pulled && max_abs > kRetinaEffectMinMv, "retina input changes the cpu trajectory (vm diff > 1e-6 mV)", failures );
+        return failures;
+    }
+
+    // CPU reads each plane through its own mmap, Mali imports the same dma-buf; the retina-off CPU twin shows the input mattered.
+    int run_retina_parity( biocore::CpuNeonFp64Backend& cpu,
+                           biocore::MaliOpenCl3Backend& gpu,
+                           biocore::CpuNeonFp64Backend& plain,
+                           const RetinaRig& rig )
+    {
+        ParityTally t {};
+        Stimulus s {};
+        const biocore::FastStepConfig cfg = make_step_config( 1U );
+        int step = 0;
+        bool ok = true;
+        bool ring_checked = false;
+        bool ring_ok = false;
+        while ( ok && step < kParitySteps )
+        {
+            const auto u = static_cast<uint32_t>( step );
+            fill_stimulus( s, u );
+            biocore::FastStepMetrics mc {};
+            biocore::FastStepMetrics mg {};
+            biocore::FastStepMetrics mp {};
+            ok = produce_frame( rig, u );
+            const Status sc = cpu.step_fused( cfg, s.batch, frame_fd( rig, u ), rig.fence, mc );
+            const Status sg = gpu.step_fused( cfg, s.batch, frame_fd( rig, u ), rig.fence, mg );
+            const Status sp = plain.step_fused( cfg, s.batch, -1, -1, mp );
+            ok = ok && sc.ok() && sg.ok() && sp.ok() && drain_fence( rig.fence );
+            report_step_error( "cpu retina step", sc );
+            report_step_error( "gpu retina step", sg );
+            report_step_error( "cpu plain step", sp );
+            tally_step( t, step, mc, mg );
+            if ( ok && !ring_checked && mc.spike_count > 0U )
+            {
+                biocore::BiocoreParityState rc {};
+                biocore::BiocoreParityState rg {};
+                const bool ex = cpu.export_parity_state( rc ).ok() && gpu.export_parity_state( rg ).ok();
+                const bool nz = std::any_of( rc.d_ring.begin(), rc.d_ring.end(), []( const uint64_t w ) { return w != 0ULL; } );
+                ring_ok = ex && nz && rc.d_ring == rg.d_ring && rc.delay_ring_cursor == rg.delay_ring_cursor;
+                ring_checked = true;
+                std::cout << "  mid-run d_ring check step=" << step << " spikes=" << mc.spike_count << " nonzero=" << nz
+                          << " eq=" << ( rc.d_ring == rg.d_ring ) << " cursor_eq=" << ( rc.delay_ring_cursor == rg.delay_ring_cursor )
+                          << '\n';
+            }
+            ++step;
+        }
+        int failures = ok ? 0 : 1;
+        expect( ring_checked && ring_ok, "stage2 mid-run d_ring non-zero and bitwise equal on a spiking step", failures );
+        std::cout << std::setprecision( 3 ) << std::scientific;
+        std::cout << "  spikes cpu=" << t.cpu_spikes << " gpu=" << t.gpu_spikes << " first_mismatch_step=" << t.first_mismatch_step
+                  << " ion_drift_max cpu=" << t.cpu_drift_max << " gpu=" << t.gpu_drift_max << '\n';
+        std::cout << std::defaultfloat;
+        expect( ok, "producer + cpu/gpu/plain retina steps all ok", failures );
+        expect( t.gpu_spikes == t.cpu_spikes && t.first_mismatch_step < 0,
+                "retina gpu_spike_count == cpu_spike_count (every step)",
+                failures );
+        expect( t.failures == 0 && t.gpu_drift_max < kIonDriftInvestigate, "retina nan_inf == 0 and gpu ion_drift_max < 1e-12", failures );
+        return failures + check_retina_effect( cpu, plain );
+    }
+
+    double vm_max_abs_diff( const biocore::CpuNeonFp64Backend& cpu, const biocore::MaliOpenCl3Backend& gpu )
+    {
+        std::vector<double> vc( kCompartments, 0.0 );
+        std::vector<double> vg( kCompartments, 0.0 );
+        const bool pulled = cpu.pull_dirty_for_sleep( vc.data(), vc.size() ).ok() && gpu.pull_dirty_for_sleep( vg.data(), vg.size() ).ok();
+        double max_abs = pulled ? 0.0 : HUGE_VAL;
+        for ( std::size_t i = 0U; i < vc.size(); ++i )
+        {
+            max_abs = max_nan( max_abs, std::fabs( vc[i] - vg[i] ) );
+        }
+        return max_abs;
+    }
+
+    // Verify non-tautological live delay-ring spike bits and un-decayed traces/weights before quiescent settle.
+    int check_stage2_driven_state( const biocore::CpuNeonFp64Backend& cpu, const biocore::MaliOpenCl3Backend& gpu )
+    {
+        int failures = 0;
+        biocore::BiocoreParityState c {};
+        biocore::BiocoreParityState g {};
+        const Status sc = cpu.export_parity_state( c );
+        const Status sg = gpu.export_parity_state( g );
+        if ( !expect( sc.ok() && sg.ok(), "stage2 pre-settle export_parity_state cpu + gpu", failures ) )
+        {
+            return failures;
+        }
+        const bool ring_nonzero =
+            std::any_of( c.d_ring.begin(), c.d_ring.end(), []( const uint64_t w ) { return w != 0ULL; } );
+        const bool ring_eq = ( c.d_ring == g.d_ring ) && ( c.delay_ring_cursor == g.delay_ring_cursor ) && !c.d_ring.empty();
+        std::cout << "  pre-settle d_ring nonzero=" << ring_nonzero << " eq=" << ( c.d_ring == g.d_ring )
+                  << " cursor_eq=" << ( c.delay_ring_cursor == g.delay_ring_cursor ) << '\n';
+        expect( ring_eq, "stage2 pre-settle d_ring bitwise equal (same cursor)", failures );
+        const std::array<double, 6> diffs { max_mixed_diff( c.w_curr, g.w_curr ),
+                                            max_mixed_diff( c.w_late, g.w_late ),
+                                            max_mixed_diff( c.e_ij, g.e_ij ),
+                                            max_mixed_diff( c.pre_trace, g.pre_trace ),
+                                            max_mixed_diff( c.post_trace, g.post_trace ),
+                                            max_mixed_diff( c.firing_rate_ema, g.firing_rate_ema ) };
+        const bool traces_ok =
+            std::all_of( diffs.begin(), diffs.end(), []( const double d ) { return d <= kStateFieldLimit; } );
+        expect( traces_ok, "stage2 pre-settle weights / traces / firing_rate_ema max diff <= 1e-5", failures );
+        return failures;
+    }
+
+    // Spike bit-parity stays mandatory through the settle window; the tolerances are unchanged.
+    int run_quiescent_settle( biocore::CpuNeonFp64Backend& cpu, biocore::MaliOpenCl3Backend& gpu )
+    {
+        const double driven = vm_max_abs_diff( cpu, gpu );
+        ParityTally t {};
+        const biocore::SensorySpikeBatch empty {};
+        const biocore::FastStepConfig cfg = make_step_config( 0U );
+        int step = 0;
+        bool ok = true;
+        while ( ok && step < kStage2SettleSteps )
+        {
+            biocore::FastStepMetrics mc {};
+            biocore::FastStepMetrics mg {};
+            const Status sc = cpu.step_fused( cfg, empty, -1, -1, mc );
+            const Status sg = gpu.step_fused( cfg, empty, -1, -1, mg );
+            ok = sc.ok() && sg.ok();
+            report_step_error( "cpu settle step", sc );
+            report_step_error( "gpu settle step", sg );
+            tally_step( t, step, mc, mg );
+            ++step;
+        }
+        int failures = 0;
+        std::cout << std::setprecision( 3 ) << std::scientific << "  vm max_abs_diff at end of driven run (informational)=" << driven
+                  << " mV\n  settle spikes cpu=" << t.cpu_spikes << " gpu=" << t.gpu_spikes << '\n' << std::defaultfloat;
+        expect( ok && t.failures == 0, "quiescent settle steps all ok, no NaN/Inf", failures );
+        expect( t.gpu_spikes == t.cpu_spikes && t.first_mismatch_step < 0,
+                "settle gpu_spike_count == cpu_spike_count (every step)",
+                failures );
+        return failures;
+    }
+
+    bool fd_open( const int fd ) noexcept
+    {
+        return ::fcntl( fd, F_GETFD ) >= 0;
+    }
+
+    int check_small_buffer( biocore::MaliOpenCl3Backend& gpu, const Stimulus& s )
+    {
+        int failures = 0;
+        biocore::FastStepMetrics m {};
+        const int small = dma::alloc_dma_heap_fd( kDmaHeapPath, kSmallBufBytes );
+        const Status st = small >= 0 ? gpu.step_fused( make_step_config( 0U ), s.batch, small, -1, m ) : Status {};
+        expect( small >= 0 && st.code() == Errc::Invalid, "dma-buf smaller than stride * height -> Errc::Invalid", failures );
+        expect( small >= 0 && fd_open( small ), "rejected dma-buf fd left open (borrowed)", failures );
+        if ( small >= 0 )
+        {
+            ::close( small );
+        }
+        return failures;
+    }
+
+    int check_retina_fail_closed( biocore::MaliOpenCl3Backend& gpu_off, biocore::MaliOpenCl3Backend& gpu, const RetinaRig& rig )
+    {
+        int failures = 0;
+        Stimulus s {};
+        fill_stimulus( s, 0U );
+        const biocore::FastStepConfig cfg = make_step_config( 0U );
+        biocore::FastStepMetrics m {};
+        const int fd = frame_fd( rig, 0U );
+        expect( gpu.step_fused( cfg, s.batch, -1, rig.fence, m ).code() == Errc::Invalid,
+                "fence without a Y8 dma-buf -> Errc::Invalid",
+                failures );
+        expect( gpu_off.step_fused( cfg, s.batch, fd, -1, m ).code() == Errc::Invalid,
+                "Y8 dma-buf on a retina-disabled backend -> Errc::Invalid",
+                failures );
+        expect( gpu.step_fused( cfg, s.batch, rig.fence, -1, m ).code() == Errc::Invalid,
+                "non-dma-buf fd (eventfd) as Y8 plane -> Errc::Invalid",
+                failures );
+        failures += check_small_buffer( gpu, s );
+        const auto t0 = Clock::now();
+        const Status unsignalled = gpu.step_fused( cfg, s.batch, fd, rig.fence, m );
+        const double waited_ms = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+        std::cout << std::fixed << std::setprecision( 2 ) << "  unsignalled fence waited " << waited_ms << " ms\n" << std::defaultfloat;
+        expect( unsignalled.code() == Errc::Timeout && waited_ms >= biocore::kRetinaFenceTimeoutMs - 1,
+                "unsignalled release fence -> Errc::Timeout after the 20 ms deadline",
+                failures );
+        expect( fd_open( fd ) && fd_open( rig.fence ), "borrowed Y8 + fence fds left open by the backend", failures );
+        const bool off_steps = gpu_off.initialized() && gpu_off.step_fused( cfg, s.batch, -1, -1, m ).ok();
+        const bool on_steps = gpu.initialized() && produce_frame( rig, 0U ) && gpu.step_fused( cfg, s.batch, fd, rig.fence, m ).ok() &&
+                              drain_fence( rig.fence );
+        expect( off_steps && on_steps, "both mali backends still step after the rejected calls", failures );
+        return failures;
+    }
+
+    long read_rss_kb()
+    {
+        std::ifstream in( "/proc/self/statm" );
+        long size_pages = 0;
+        long rss_pages = -1;
+        in >> size_pages >> rss_pages;
+        return rss_pages < 0 ? -1 : rss_pages * ( ::sysconf( _SC_PAGESIZE ) / 1024L );
+    }
+
+    long count_open_fds() noexcept
+    {
+        DIR* const dir = ::opendir( "/proc/self/fd" );
+        long n = 0;
+        const dirent* e = dir != nullptr ? ::readdir( dir ) : nullptr;
+        while ( e != nullptr )
+        {
+            n += e->d_name[0] == '.' ? 0 : 1;
+            e = ::readdir( dir );
+        }
+        if ( dir != nullptr )
+        {
+            ::closedir( dir );
+        }
+        return dir != nullptr ? n : -1;
+    }
+
+    // The /proc reads allocate (ifstream, opendir) and may fault, so the rusage snapshot brackets only the loop:
+    // taken last before it (before_loop) and first after it, or the probe's own faults would count as soak faults.
+    SoakProbe take_probe( const bool before_loop )
+    {
+        SoakProbe p {};
+        if ( !before_loop )
+        {
+            ::getrusage( RUSAGE_THREAD, &p.ru_thread );
+            ::getrusage( RUSAGE_SELF, &p.ru );
+        }
+        p.rss_kb = read_rss_kb();
+        p.open_fds = count_open_fds();
+        if ( before_loop )
+        {
+            ::getrusage( RUSAGE_SELF, &p.ru );
+            ::getrusage( RUSAGE_THREAD, &p.ru_thread );
+        }
+        return p;
+    }
+
+    // One producer frame + one timed Mali step per sample; slow_stdp every kSlowStdpPeriod; no output, no allocation.
+    bool run_retina_loop( biocore::MaliOpenCl3Backend& gpu, const RetinaRig& rig, std::vector<double>& samples, double& drift_max ) noexcept
+    {
+        Stimulus s {};
+        const biocore::FastStepConfig fast = make_step_config( 0U );
+        const biocore::FastStepConfig slow = make_step_config( 1U );
+        bool ok = true;
+        std::size_t i = 0U;
+        while ( ok && i < samples.size() )
+        {
+            const auto u = static_cast<uint32_t>( i );
+            const bool run_slow = ( i + 1U ) % kSlowStdpPeriod == 0U;
+            fill_stimulus( s, u );
+            ok = produce_frame( rig, u );
+            biocore::FastStepMetrics m {};
+            const auto t0 = Clock::now();
+            const bool stepped = gpu.step_fused( run_slow ? slow : fast, s.batch, frame_fd( rig, u ), rig.fence, m ).ok();
+            samples[i] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+            ok = ok && stepped && m.nan_inf_detected == 0U && drain_fence( rig.fence );
+            drift_max = max_nan( drift_max, m.ion_drift_max );
+            ++i;
+        }
+        return ok;
+    }
+
+    int check_soak_gate( const LatencyStats& st, const SoakProbe& a, const SoakProbe& b, const double drift_max )
+    {
+        int failures = 0;
+        std::cout << "  rss_kb " << a.rss_kb << " -> " << b.rss_kb << ", open fds " << a.open_fds << " -> " << b.open_fds << '\n';
+        std::cout << std::setprecision( 3 ) << std::scientific << "  soak ion_drift_max=" << drift_max << '\n' << std::defaultfloat;
+        expect( a.rss_kb > 0 && b.rss_kb == a.rss_kb, "soak RSS growth == 0", failures );
+        expect( a.open_fds > 0 && b.open_fds == a.open_fds, "soak /proc/self/fd growth == 0", failures );
+        expect( st.minflt == 0 && st.majflt == 0, "soak page faults 0/0 on the stepping thread (producer + mali step)", failures );
+        expect( drift_max < kIonDriftInvestigate, "soak ion_drift_max < 1e-12 and no NaN/Inf", failures );
+        expect( st.p50 <= kRetinaP50LimitMs, "mali retina p50 <= 0.80 ms (separate inject kernel, k=10)", failures );
+        expect( st.p99 <= kP99LimitMs, "mali retina p99 <= 1.00 ms", failures );
+        return failures;
+    }
+
+    int run_soak( biocore::MaliOpenCl3Backend& gpu, const RetinaRig& rig )
+    {
+        std::vector<double> warm( kStage2WarmupSteps, 0.0 );
+        std::vector<double> samples( kSoakSteps, 0.0 );
+        double warm_drift = 0.0;
+        double drift_max = 0.0;
+        const bool warm_ok = run_retina_loop( gpu, rig, warm, warm_drift );
+        const SoakProbe before = take_probe( true );
+        const bool ok = warm_ok && run_retina_loop( gpu, rig, samples, drift_max );
+        const SoakProbe after = take_probe( false );
+        int failures = 0;
+        expect( warm_ok && ok, "retina warm-up + soak completed without error or NaN/Inf", failures );
+        std::sort( samples.begin(), samples.end() );
+        LatencyStats st {};
+        st.p50 = nearest_rank( samples, 0.50 );
+        st.p95 = nearest_rank( samples, 0.95 );
+        st.p99 = nearest_rank( samples, 0.99 );
+        st.max = samples.back();
+        st.minflt = after.ru_thread.ru_minflt - before.ru_thread.ru_minflt;
+        st.majflt = after.ru_thread.ru_majflt - before.ru_thread.ru_majflt;
+        std::cout << "  | backend / mode (ms per fused step k=10) |  p50  |  p95  |  p99  |  max  | minflt | majflt |\n";
+        print_latency_row( "mali retina soak 10k slow /40", st );
+        std::cout << "  page faults: calling thread minflt=" << st.minflt << " majflt=" << st.majflt
+                  << "; whole process (incl. driver threads, informational) minflt=" << ( after.ru.ru_minflt - before.ru.ru_minflt )
+                  << " majflt=" << ( after.ru.ru_majflt - before.ru.ru_majflt ) << '\n';
+        return failures + check_soak_gate( st, before, after, max_nan( drift_max, warm_drift ) );
+    }
+
+    // ---- CL_QUEUE_PROFILING_ENABLE breakdown (diagnostics only, not part of the latency gates) ----
+    constexpr std::size_t kProfileSteps = 300U;
+    constexpr std::size_t kProfileWarmupSteps = 50U;
+
+    // Device-time samples (us) of one retina mode; fast steps only, so the slow STDP slot stays empty.
+    struct ProfileSamples
+    {
+        std::array<std::vector<double>, biocore::kMaliProfCommands> exec_us;
+        std::vector<double> upload_end_to_tick_start_us;
+        std::vector<double> tick_end_to_readback_start_us;
+        std::vector<double> span_us;
+        std::vector<double> host_us;
+    };
+
+    struct ProfileMedians
+    {
+        std::array<double, biocore::kMaliProfCommands> exec_us {};
+        double upload_end_to_tick_start_us = 0.0;
+        double tick_end_to_readback_start_us = 0.0;
+        double span_us = 0.0;
+        double host_us = 0.0;
+    };
+
+    double ns_to_us( const uint64_t from, const uint64_t to ) noexcept
+    {
+        return to >= from ? static_cast<double>( to - from ) / 1000.0 : std::numeric_limits<double>::quiet_NaN();
+    }
+
+    double median_us( std::vector<double>& v )
+    {
+        if ( v.empty() )
+        {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        std::sort( v.begin(), v.end() );
+        return nearest_rank( v, 0.50 );
+    }
+
+    void record_profile( const biocore::MaliStepProfile& p, ProfileSamples& out )
+    {
+        for ( std::size_t c = 0U; c < biocore::kMaliProfCommands; ++c )
+        {
+            if ( p.valid[c] != 0U )
+            {
+                out.exec_us[c].push_back( ns_to_us( p.start_ns[c], p.end_ns[c] ) );
+            }
+        }
+        const bool have_up = p.valid[biocore::kMaliProfUpload] != 0U;
+        if ( have_up && p.valid[biocore::kMaliProfTick] != 0U )
+        {
+            out.upload_end_to_tick_start_us.push_back(
+                ns_to_us( p.end_ns[biocore::kMaliProfUpload], p.start_ns[biocore::kMaliProfTick] ) );
+        }
+        if ( p.valid[biocore::kMaliProfTick] != 0U && p.valid[biocore::kMaliProfReadback] != 0U )
+        {
+            out.tick_end_to_readback_start_us.push_back(
+                ns_to_us( p.end_ns[biocore::kMaliProfTick], p.start_ns[biocore::kMaliProfReadback] ) );
+        }
+        if ( have_up && p.valid[biocore::kMaliProfReadback] != 0U )
+        {
+            out.span_us.push_back( ns_to_us( p.start_ns[biocore::kMaliProfUpload], p.end_ns[biocore::kMaliProfReadback] ) );
+        }
+    }
+
+    // Steps the profiling backend with (retina) or without (fds -1) the Y8 inject; records only after the warm-up.
+    bool profile_mode( biocore::MaliOpenCl3Backend& gpu, const RetinaRig& rig, const bool retina, ProfileSamples& out )
+    {
+        Stimulus s {};
+        const biocore::FastStepConfig fast = make_step_config( 0U );
+        bool ok = true;
+        for ( std::size_t i = 0U; ok && i < kProfileWarmupSteps + kProfileSteps; ++i )
+        {
+            const auto u = static_cast<uint32_t>( i );
+            fill_stimulus( s, u );
+            ok = !retina || produce_frame( rig, u );
+            biocore::FastStepMetrics m {};
+            const auto t0 = Clock::now();
+            const bool stepped = gpu.step_fused( fast, s.batch, retina ? frame_fd( rig, u ) : -1, retina ? rig.fence : -1, m ).ok();
+            const double host = std::chrono::duration<double, std::micro>( Clock::now() - t0 ).count();
+            ok = ok && stepped && m.nan_inf_detected == 0U && ( !retina || drain_fence( rig.fence ) );
+            if ( ok && i >= kProfileWarmupSteps )
+            {
+                out.host_us.push_back( host );
+                record_profile( gpu.last_step_profile(), out );
+            }
+        }
+        return ok;
+    }
+
+    ProfileMedians reduce_profile( ProfileSamples& s )
+    {
+        ProfileMedians m {};
+        for ( std::size_t c = 0U; c < biocore::kMaliProfCommands; ++c )
+        {
+            m.exec_us[c] = median_us( s.exec_us[c] );
+        }
+        m.upload_end_to_tick_start_us = median_us( s.upload_end_to_tick_start_us );
+        m.tick_end_to_readback_start_us = median_us( s.tick_end_to_readback_start_us );
+        m.span_us = median_us( s.span_us );
+        m.host_us = median_us( s.host_us );
+        return m;
+    }
+
+    void print_profile_row( const char* label, const double off, const double on )
+    {
+        std::cout << "  | " << std::left << std::setw( 44 ) << label << std::right << " | " << std::setw( 8 ) << off << " | "
+                  << std::setw( 8 ) << on << " | " << std::setw( 8 ) << ( on - off ) << " |\n";
+    }
+
+    void print_profile( const ProfileMedians& off, const ProfileMedians& on )
+    {
+        std::cout << std::fixed << std::setprecision( 1 );
+        std::cout << "  | median, us (fast steps, k=10, " << kProfileSteps << " samples)   |  no retina |   retina |    delta |\n";
+        print_profile_row( "upload exec (sensory write, CL_FALSE)", off.exec_us[biocore::kMaliProfUpload],
+                           on.exec_us[biocore::kMaliProfUpload] );
+        print_profile_row( "retina_y8_inject exec (START..END)", 0.0, on.exec_us[biocore::kMaliProfRetina] );
+        print_profile_row( "tick_neuron exec (START..END)", off.exec_us[biocore::kMaliProfTick], on.exec_us[biocore::kMaliProfTick] );
+        print_profile_row( "readback exec (CL_FALSE)", off.exec_us[biocore::kMaliProfReadback], on.exec_us[biocore::kMaliProfReadback] );
+        print_profile_row(
+            "upload END -> tick START (inject + dispatch)", off.upload_end_to_tick_start_us, on.upload_end_to_tick_start_us );
+        print_profile_row( "tick END -> readback START (completion wake)",
+                           off.tick_end_to_readback_start_us,
+                           on.tick_end_to_readback_start_us );
+        print_profile_row( "device span upload START -> readback END", off.span_us, on.span_us );
+        print_profile_row( "host step_fused wall (profiling on)", off.host_us, on.host_us );
+        print_profile_row( "host - device span (import, fence, enqueue)", off.host_us - off.span_us, on.host_us - on.span_us );
+        std::cout << std::defaultfloat;
+    }
+
+    // Informational: attributes the retina step-time delta to Mali commands. Event profiling adds its own small overhead,
+    // so the absolute numbers are not comparable with the gated latency rows; only the on/off deltas matter.
+    int run_profile_breakdown( const std::string& cache_dir, const RetinaRig& rig )
+    {
+        biocore::MaliOpenCl3Backend gpu;
+        biocore::BioBackendInitConfig pcfg = make_retina_init_config( cache_dir );
+        pcfg.ocl_profiling = true;
+        const Status si = gpu.init( pcfg );
+        print_status( "gpu profiling init", si );
+        int failures = 0;
+        ProfileSamples off {};
+        ProfileSamples on {};
+        const bool ok = si.ok() && profile_mode( gpu, rig, false, off ) && profile_mode( gpu, rig, true, on );
+        expect( ok, "profiling run completed (retina off then on) without error or NaN/Inf", failures );
+        expect( ok && on.exec_us[biocore::kMaliProfRetina].size() == kProfileSteps && off.exec_us[biocore::kMaliProfRetina].empty(),
+                "profiling events: inject recorded only when a Y8 dma-buf is given", failures );
+        if ( ok )
+        {
+            print_profile( reduce_profile( off ), reduce_profile( on ) );
+        }
+        return failures;
+    }
+
+    int run_stage2_body( const std::string& cache_dir, biocore::MaliOpenCl3Backend& gpu_off, const RetinaRig& rig )
+    {
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        biocore::CpuNeonFp64Backend plain;
+        const biocore::BioBackendInitConfig rcfg = make_retina_init_config( cache_dir );
+        const Status sc = cpu.init( rcfg );
+        const Status sg = gpu.init( rcfg );
+        const Status sp = plain.init( make_init_config( cache_dir ) );
+        print_status( "cpu retina init", sc );
+        print_status( "gpu retina init", sg );
+        print_status( "cpu plain init", sp );
+        biocore::BiocoreParityState rest {};
+        const Status sr = sc.ok() ? cpu.export_parity_state( rest ) : sc;
+        if ( !sc.ok() || !sg.ok() || !sp.ok() || !sr.ok() )
+        {
+            return 1;
+        }
+        std::cout << "[stage2 retina parity] " << kRetinaWidth << "x" << kRetinaHeight << " stride " << kRetinaStride << ", "
+                  << kRetinaBuffers << " rotating dma-bufs, " << kParitySteps << " fused steps\n";
+        int failures = run_retina_parity( cpu, gpu, plain, rig );
+        std::cout << "[stage2 driven pre-settle d_ring + traces parity]\n";
+        failures += check_stage2_driven_state( cpu, gpu );
+        std::cout << "[stage2 quiescent settle] " << kStage2SettleSteps << " steps, no sensory spikes, no retina\n";
+        failures += run_quiescent_settle( cpu, gpu );
+        std::cout << "[stage2 full-state parity]\n";
+        failures += check_full_state( cpu, gpu, rest );
+        std::cout << "[stage2 vm parity + round-trip]\n";
+        failures += check_vm_parity( cpu, gpu );
+        std::cout << "[stage2 fail-closed]\n";
+        failures += check_retina_fail_closed( gpu_off, gpu, rig );
+        std::cout << "[stage2 soak] warm-up " << kStage2WarmupSteps << " steps, then " << kSoakSteps << " timed retina steps\n";
+        failures += run_soak( gpu, rig );
+        std::cout << "[stage2 profiling breakdown] CL_QUEUE_PROFILING_ENABLE, " << kProfileWarmupSteps << " warm-up + "
+                  << kProfileSteps << " steps per mode (informational)\n";
+        failures += run_profile_breakdown( cache_dir, rig );
+        return failures;
+    }
+
+    int run_stage2( const std::string& cache_dir, biocore::MaliOpenCl3Backend& gpu_off )
+    {
+        RetinaRig rig {};
+        int failures = 0;
+        const bool rig_ok = open_rig( rig );
+        expect( rig_ok, "4 Y8 dma-bufs from /dev/dma_heap/system mapped + eventfd fence (no memfd fallback)", failures );
+        failures += rig_ok ? run_stage2_body( cache_dir, gpu_off, rig ) : 0;
+        release_rig( rig );
+        return failures;
+    }
+
+    int run_bench( const std::string& cache_dir )
+    {
+        print_environment();
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        const Status sc = cpu.init( icfg );
+        const Status sg = gpu.init( icfg );
+        print_status( "cpu init", sc );
+        print_status( "gpu init", sg );
+        biocore::BiocoreParityState rest {};
+        const Status sr = sc.ok() ? cpu.export_parity_state( rest ) : sc;
+        print_status( "cpu rest-state export", sr );
+        if ( !sc.ok() || !sg.ok() || !sr.ok() )
+        {
+            return kExitFail;
+        }
+        std::cout << "[parity] " << kNeurons << "N/" << kCompartments << "C/" << kSynapses << "S, " << kParitySteps
+                  << " fused steps, fused_k=" << kFusedK << ", dt_ms=" << kDtMs << '\n';
+        int failures = run_parity_steps( cpu, gpu );
+        std::cout << "[full-state parity]\n";
+        failures += check_full_state( cpu, gpu, rest );
+        std::cout << "[vm parity + round-trip]\n";
+        failures += check_vm_parity( cpu, gpu );
+        std::cout << "[fail-closed]\n";
+        failures += check_fail_closed( cpu, gpu, cache_dir );
+        std::cout << "[latency] warm-up >= " << kWarmupMinSteps << " steps and >= " << kWarmupMinMs << " ms, " << kLatencySteps
+                  << " fused steps\n";
+        failures += run_latency( cpu, gpu );
+        failures += run_stage2( cache_dir, gpu );
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " failures=" << failures << '\n';
+        return failures == 0 ? kExitOk : kExitFail;
+    }
+}  // namespace
+
+int main( int argc, char** argv )
+{
+    try
+    {
+        const std::vector<std::string> args( argv, argv + argc );
+        const bool shape_ok = args.size() == 3U;
+        const std::string flag = shape_ok ? args[1] : std::string();
+        const std::string cache_dir = shape_ok ? args[2] : std::string();
+        if ( flag != "--cache-dir" || cache_dir.empty() )
+        {
+            std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir>\n";
+            return kExitBadCli;
+        }
+        return run_bench( cache_dir );
+    }
+    catch ( const std::exception& e )
+    {
+        std::cerr << "biocore_mali_bench: " << e.what() << '\n';
+        return kExitFail;
+    }
+}

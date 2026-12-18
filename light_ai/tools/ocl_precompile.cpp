@@ -3,6 +3,7 @@
 
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
+#include <CL/cl_ext.h>
 
 #include <array>
 #include <cmath>
@@ -19,6 +20,19 @@ namespace
     constexpr int kExitOk = 0;
     constexpr int kExitError = 1;
     constexpr int kExitBadCli = 2;
+
+    constexpr std::array<const char*, 4> kRequiredExtensions = {
+        "cl_arm_import_memory_dma_buf",
+        "cl_khr_external_semaphore_sync_fd",
+        "cl_khr_priority_hints",
+        "cl_khr_subgroups",
+    };
+
+    constexpr std::array<const char*, 3> kStepKernels = {
+        "biocore_tick_neuron",
+        "biocore_slow_stdp",
+        "biocore_retina_y8_inject",
+    };
 
     void print_usage()
     {
@@ -130,21 +144,20 @@ namespace
             std::cerr << "Error: failed to read CL_DEVICE_EXTENSIONS\n";
             return false;
         }
-        const bool has_dma_buf = has_extension_token( ext_str, "cl_arm_import_memory_dma_buf" );
-        const bool has_sync_fd = has_extension_token( ext_str, "cl_khr_external_semaphore_sync_fd" );
-        if ( !has_dma_buf )
+        bool all_present = true;
+        for ( const char* const ext_name : kRequiredExtensions )
         {
-            std::cerr << "Error: missing extension cl_arm_import_memory_dma_buf\n";
+            if ( !has_extension_token( ext_str, ext_name ) )
+            {
+                std::cerr << "Error: missing extension " << ext_name << "\n";
+                all_present = false;
+            }
         }
-        if ( !has_sync_fd )
+        if ( all_present )
         {
-            std::cerr << "Error: missing extension cl_khr_external_semaphore_sync_fd\n";
+            std::cout << "OpenCL GPU: " << dev_name << " (" << dev_ver << ") [4/4 PR-3A extensions OK]\n";
         }
-        if ( has_dma_buf && has_sync_fd )
-        {
-            std::cout << "OpenCL GPU: " << dev_name << " (" << dev_ver << ")\n";
-        }
-        return has_dma_buf && has_sync_fd;
+        return all_present;
     }
 
     bool read_text_file( const std::string& path, std::string& out_source )
@@ -158,7 +171,12 @@ namespace
         std::ostringstream oss;
         oss << ifs.rdbuf();
         out_source = oss.str();
-        return !out_source.empty();
+        if ( out_source.empty() )
+        {
+            std::cerr << "Error: empty kernel source: " << path << "\n";
+            return false;
+        }
+        return true;
     }
 
     void print_build_log( cl_program program, cl_device_id device )
@@ -177,7 +195,7 @@ namespace
         }
     }
 
-    bool save_program_binary( cl_program program, const std::string& cache_dir )
+    bool save_program_binary( cl_program program, const std::string& cache_dir, const std::string& binary_name )
     {
         size_t bin_size = 0U;
         if ( clGetProgramInfo( program, CL_PROGRAM_BINARY_SIZES, sizeof( size_t ), &bin_size, nullptr ) != CL_SUCCESS ||
@@ -200,7 +218,7 @@ namespace
             std::cerr << "Error: cannot create cache dir " << cache_dir << ": " << ec.message() << "\n";
             return false;
         }
-        const std::string out_path = cache_dir + "/dd_math.cl30.bin";
+        const std::string out_path = cache_dir + "/" + binary_name;
         const std::string tmp_path = out_path + ".tmp";
         {
             std::ofstream ofs( tmp_path, std::ios::binary | std::ios::trunc );
@@ -330,17 +348,27 @@ namespace
         return true;
     }
 
-    cl_program build_cl30_program( cl_context ctx, cl_device_id device, const std::string& source )
+    cl_program build_cl30_program( cl_context ctx,
+                                   cl_device_id device,
+                                   const std::string& source,
+                                   const std::string& kernel_dir )
     {
+        if ( kernel_dir.empty() || kernel_dir.find_first_of( " \t\r\n\"'" ) != std::string::npos )
+        {
+            std::cerr << "Error: --kernel-dir must not contain spaces or quotes: " << kernel_dir << "\n";
+            return nullptr;
+        }
         cl_int err = CL_SUCCESS;
         const char* src_ptr = source.c_str();
         const size_t src_len = source.size();
         cl_program program = clCreateProgramWithSource( ctx, 1U, &src_ptr, &src_len, &err );
         if ( err != CL_SUCCESS || program == nullptr )
         {
+            std::cerr << "Error: clCreateProgramWithSource failed (cl_int=" << err << ")\n";
             return nullptr;
         }
-        err = clBuildProgram( program, 1U, &device, "-cl-std=CL3.0", nullptr, nullptr );
+        const std::string opts = "-cl-std=CL3.0 -I " + kernel_dir;
+        err = clBuildProgram( program, 1U, &device, opts.c_str(), nullptr, nullptr );
         if ( err != CL_SUCCESS )
         {
             print_build_log( program, device );
@@ -348,6 +376,45 @@ namespace
             return nullptr;
         }
         return program;
+    }
+
+    bool verify_step_kernels( cl_program prog )
+    {
+        for ( const char* const name : kStepKernels )
+        {
+            cl_int err = CL_SUCCESS;
+            cl_kernel k = clCreateKernel( prog, name, &err );
+            if ( err != CL_SUCCESS || k == nullptr )
+            {
+                std::cerr << "Error: missing required kernel '" << name << "' (cl_int=" << err << ")\n";
+                return false;
+            }
+            clReleaseKernel( k );
+        }
+        return true;
+    }
+
+    bool save_all_program_binaries( cl_context ctx,
+                                    cl_device_id device,
+                                    cl_program dd_prog,
+                                    const std::string& kernel_dir,
+                                    const std::string& cache_dir )
+    {
+        std::string step_src;
+        if ( !read_text_file( kernel_dir + "/biocore_step.cl", step_src ) )
+        {
+            return false;
+        }
+        cl_program step_prog = build_cl30_program( ctx, device, step_src, kernel_dir );
+        if ( step_prog == nullptr )
+        {
+            return false;
+        }
+        const bool ok = verify_step_kernels( step_prog ) &&
+                        save_program_binary( dd_prog, cache_dir, "dd_math.cl30.bin" ) &&
+                        save_program_binary( step_prog, cache_dir, "biocore_step.cl30.bin" );
+        clReleaseProgram( step_prog );
+        return ok;
     }
 
     int run_ocl( const std::string& kernel_dir, const std::string& cache_dir, const bool canary_only )
@@ -362,9 +429,24 @@ namespace
 
         cl_int err = CL_SUCCESS;
         cl_context ctx = clCreateContext( nullptr, 1U, &device, nullptr, nullptr, &err );
-        cl_command_queue queue =
-            ( err == CL_SUCCESS && ctx != nullptr ) ? clCreateCommandQueueWithProperties( ctx, device, nullptr, &err ) : nullptr;
-        cl_program program = ( err == CL_SUCCESS && queue != nullptr ) ? build_cl30_program( ctx, device, source ) : nullptr;
+        if ( err != CL_SUCCESS || ctx == nullptr )
+        {
+            std::cerr << "Error: clCreateContext failed (cl_int=" << err << ")\n";
+            return kExitError;
+        }
+        const std::array<cl_queue_properties, 3> queue_props = {
+            CL_QUEUE_PRIORITY_KHR,
+            CL_QUEUE_PRIORITY_LOW_KHR,
+            0U,
+        };
+        cl_command_queue queue = clCreateCommandQueueWithProperties( ctx, device, queue_props.data(), &err );
+        if ( err != CL_SUCCESS || queue == nullptr )
+        {
+            std::cerr << "Error: clCreateCommandQueueWithProperties(LOW) failed (cl_int=" << err << ")\n";
+            clReleaseContext( ctx );
+            return kExitError;
+        }
+        cl_program program = build_cl30_program( ctx, device, source, kernel_dir );
         cl_kernel kernel = nullptr;
         cl_mem buf_in = nullptr;
         cl_mem buf_out = nullptr;
@@ -373,12 +455,19 @@ namespace
         if ( ok )
         {
             kernel = clCreateKernel( program, "biocore_dd_canary", &err );
-            ok = ( err == CL_SUCCESS && kernel != nullptr ) &&
-                 execute_and_verify_canary( ctx, queue, kernel, buf_in, buf_out );
+            if ( err != CL_SUCCESS || kernel == nullptr )
+            {
+                std::cerr << "Error: clCreateKernel(biocore_dd_canary) failed (cl_int=" << err << ")\n";
+                ok = false;
+            }
+            if ( ok )
+            {
+                ok = execute_and_verify_canary( ctx, queue, kernel, buf_in, buf_out );
+            }
         }
         if ( ok && !canary_only && !cache_dir.empty() )
         {
-            ok = save_program_binary( program, cache_dir );
+            ok = save_all_program_binaries( ctx, device, program, kernel_dir, cache_dir );
         }
 
         release_ocl_resources( buf_in, buf_out, kernel, program, queue, ctx );

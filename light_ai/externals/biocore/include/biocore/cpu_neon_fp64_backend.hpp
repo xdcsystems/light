@@ -12,6 +12,7 @@
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/curator_voice.hpp"
 #include "biocore/hines_cn_sg.hpp"
+#include "biocore/retina_y8.hpp"
 #include "core/bion_format.hpp"
 #include "core/status.hpp"
 
@@ -32,6 +33,24 @@ namespace biocore
         schema_fnv1a_64( "biocore/v15/r2:topology,fast_state,mod256,slow+curator(remaining_ns,elapsed_ns),grn68" );
     inline constexpr uint32_t kDefaultCompsPerNeuron = 3u;
     inline constexpr uint32_t kDefaultMaxAxonalDelayTicks = 20u;
+    // Synthetic synapse delays are min_axonal_delay_ticks + (s % 4): the largest is min + 3 (both backends).
+    inline constexpr uint32_t kSynapseDelaySpreadTicks = 3u;
+    inline constexpr uint32_t kMaxSynapseDelayTicks = 0xFFFFu;  // syn_delay_ticks is uint16_t
+
+    // Largest axonal delay any synapse of the topology can carry.
+    constexpr uint32_t actual_max_axonal_delay_ticks( const uint32_t min_axonal_delay_ticks ) noexcept
+    {
+        return min_axonal_delay_ticks + kSynapseDelaySpreadTicks;
+    }
+
+    // Delay the ring is sized for: compute_delay_ring_depth( ring_max_axonal_delay_ticks( min ), min ) is a power of two
+    // >= actual_max_axonal_delay_ticks + fused_k for every fused_k <= min, so a fused window never overwrites a slot it
+    // still has to read (no write-after-read reuse inside one step_fused).
+    constexpr uint32_t ring_max_axonal_delay_ticks( const uint32_t min_axonal_delay_ticks ) noexcept
+    {
+        const uint32_t max_delay = actual_max_axonal_delay_ticks( min_axonal_delay_ticks );
+        return ( max_delay > kDefaultMaxAxonalDelayTicks ) ? max_delay : kDefaultMaxAxonalDelayTicks;
+    }
     inline constexpr uint32_t kGrnGeneCount = 68u;
     inline constexpr uint32_t kModTableEntries = 256u;
 
@@ -65,6 +84,11 @@ namespace biocore
         std::size_t current_count = 0u;
     };
 
+    // Shared step-input check of both backends (no state touched): Invalid on a null pointer with a nonzero count, a count
+    // mismatch, an index >= active_neurons, a non-finite current, or a non-finite da_delta when the DA-STDP pass runs.
+    // The caller still checks its accumulated per-neuron sums for overflow.
+    Status validate_step_inputs( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, uint16_t active_neurons ) noexcept;
+
     struct BioBackendInitConfig
     {
         uint16_t active_neurons = 16u;
@@ -72,6 +96,14 @@ namespace biocore
         uint16_t active_synapses = 64u;
         uint16_t min_axonal_delay_ticks = 10u;
         const char* ocl_cache_dir = nullptr;
+        // Stage 2 retina Y8 plane (biocore/retina_y8.hpp). All three zero: retina input disabled, step_fused then
+        // rejects any retina fd. Otherwise validated at init by make_retina_geometry (Errc::Invalid on mismatch).
+        uint16_t retina_width = 0u;
+        uint16_t retina_height = 0u;
+        uint32_t retina_stride_bytes = 0u;
+        // Diagnostics only (bench): MaliOpenCl3Backend creates its queue with CL_QUEUE_PROFILING_ENABLE and records a
+        // per-command breakdown of every step_fused (last_step_profile()). Off in production; the CPU backend ignores it.
+        bool ocl_profiling = false;
     };
 
     struct NeuromodulatorState
@@ -102,6 +134,34 @@ namespace biocore
         double soma_v0_mv = 0.0;
     };
 
+    // Canonical full-state snapshot for the CPU/GPU parity check (tools/biocore_mali_bench.cpp). Off the frame path:
+    // the export functions allocate. Flat canonical order, independent of any device layout.
+    struct BiocoreParityState
+    {
+        std::vector<double> ion_intra {};        // [comp * kIonCount + ion], mol
+        std::vector<double> ion_extra {};        // [comp * kIonCount + ion], mol
+        std::vector<double> w_curr {};           // [synapse]
+        std::vector<double> w_late {};           // [synapse]
+        std::vector<double> w_init {};           // [synapse]
+        std::vector<double> e_ij {};             // [synapse]
+        std::vector<double> pre_trace {};        // [synapse]
+        std::vector<double> post_trace {};       // [neuron]
+        std::vector<double> firing_rate_ema {};  // [neuron]
+        std::vector<double> gate_m {};           // [neuron], soma HH gates
+        std::vector<double> gate_h {};           // [neuron]
+        std::vector<double> gate_n {};           // [neuron]
+        std::vector<uint64_t> d_ring {};         // [slot * 6 + word]
+        NeuromodulatorState mods {};
+        uint32_t delay_ring_cursor = 0u;
+        uint16_t comps_per_neuron = 0u;
+    };
+
+    // Deterministic initial weight of canonical synapse s (D2 every fifth synapse), shared by both backends.
+    constexpr double canonical_synapse_init_weight( uint32_t s ) noexcept
+    {
+        return ( ( s % 5u ) == 4u ) ? 0.35 : 0.45;
+    }
+
     class CpuNeonFp64Backend
     {
     public:
@@ -118,6 +178,10 @@ namespace biocore
         }
         Status run_canary() noexcept;
 
+        // retina_y8_dma_fd / retina_release_fence_fd are BORROWED (never closed here); -1 = absent. With a frame fd the
+        // fence (if any) is awaited for kRetinaFenceTimeoutMs, the Y8 plane is read through a read-only mmap bracketed by
+        // DMA_BUF_SYNC_START/END | READ, and the retina currents are added to the sensory sums. A fence without a frame,
+        // a frame without an init-time retina geometry, or any fence / dma-buf failure fails closed before any tick.
         Status step_fused( const FastStepConfig& cfg,
                            const SensorySpikeBatch& spikes,
                            int retina_y8_dma_fd,
@@ -150,6 +214,7 @@ namespace biocore
         uint32_t w_hot_bytes() const noexcept { return w_hot_bytes_; }
         const bion::BioRngState& rng_state() const noexcept { return rng_state_; }
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
+        Status export_parity_state( BiocoreParityState& out ) const noexcept;
         CuratorVoice& curator() noexcept { return curator_; }
         const CuratorVoice& curator() const noexcept { return curator_; }
         double synapse_weight( size_t idx ) const noexcept;
@@ -204,6 +269,8 @@ namespace biocore
         bool synapses_valid() const noexcept;
         bool slow_state_valid() const noexcept;
         void sync_prev_soma_v() noexcept;
+        Status add_retina_currents( int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
+        Status prepare_ext_currents( const SensorySpikeBatch& spikes, int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
 
     private:
         bool initialized_ = false;
@@ -244,6 +311,8 @@ namespace biocore
         std::vector<double> hines_upper_;
 
         std::vector<double> neuron_ext_current_;
+        std::vector<float> retina_current_;
+        RetinaGeometry retina_geo_{};
         std::vector<double> neuron_prev_v_;
         std::vector<double> post_trace_;
         std::vector<double> firing_rate_ema_;

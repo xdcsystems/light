@@ -3,6 +3,7 @@
 // Static-dispatch BioBackend implementation (strictly std::get_if, zero std::visit, zero virtual).
 
 #include <cstddef>
+#include <utility>
 #include <variant>
 
 #include "biocore/bio_backend.hpp"
@@ -13,7 +14,7 @@ namespace biocore
 
     BioBackend::BioBackend( const Log& log, const BioBackendKind initial_kind )
       : log_( &log )
-      , impl_( CpuNeonFp64Backend{} )
+      , impl_( std::in_place_type<CpuNeonFp64Backend> )
     {
         if ( initial_kind == BioBackendKind::MaliOpenCl3 )
         {
@@ -36,6 +37,13 @@ namespace biocore
         {
             return make_status( Errc::Busy, "biocore refusing to discard live production connectome; checkpoint first" );
         }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        const MaliOpenCl3Backend* const live_gpu = mali_backend();
+        if ( live_gpu != nullptr && live_gpu->holds_production_state() )
+        {
+            return make_status( Errc::Busy, "biocore refusing to discard live GPU production connectome; checkpoint first" );
+        }
+#endif
         if ( kind == BioBackendKind::CpuNeonFp64 )
         {
             impl_.emplace<CpuNeonFp64Backend>();
@@ -137,12 +145,20 @@ namespace biocore
 
     BioBackendKind BioBackend::active_kind() const noexcept
     {
-        return ( impl_.index() == 0u ) ? BioBackendKind::CpuNeonFp64 : BioBackendKind::MaliOpenCl3;
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        return std::holds_alternative<MaliOpenCl3Backend>( impl_ ) ? BioBackendKind::MaliOpenCl3 : BioBackendKind::CpuNeonFp64;
+#else
+        return BioBackendKind::CpuNeonFp64;
+#endif
     }
 
     const char* BioBackend::name() const noexcept
     {
-        return ( impl_.index() == 0u ) ? "CpuNeonFp64" : "MaliOpenCl3";
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        return std::holds_alternative<MaliOpenCl3Backend>( impl_ ) ? "MaliOpenCl3" : "CpuNeonFp64";
+#else
+        return "CpuNeonFp64";
+#endif
     }
 
     CpuNeonFp64Backend* BioBackend::cpu_backend() noexcept
@@ -154,4 +170,16 @@ namespace biocore
     {
         return std::get_if<CpuNeonFp64Backend>( &impl_ );
     }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+
+    MaliOpenCl3Backend* BioBackend::mali_backend() noexcept
+    {
+        return std::get_if<MaliOpenCl3Backend>( &impl_ );
+    }
+
+    const MaliOpenCl3Backend* BioBackend::mali_backend() const noexcept
+    {
+        return std::get_if<MaliOpenCl3Backend>( &impl_ );
+    }
+#endif
 }  // namespace biocore

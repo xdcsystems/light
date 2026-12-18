@@ -347,7 +347,7 @@ namespace
         CHECK( t, backend.run_canary().ok() );
         CHECK_EQ( t, backend.select_backend( biocore::BioBackendKind::MaliOpenCl3 ).code(), Errc::Unsupported );
 
-        const biocore::BioBackendInitConfig cfg{ 16u, 48u, 64u, 10u, nullptr };
+        const biocore::BioBackendInitConfig cfg{ 16u, 48u, 64u, 10u, nullptr, 0u, 0u, 0u };
         CHECK( t, backend.init( cfg ).ok() );
 
         // fused_k > min_axonal_delay_ticks must fail
