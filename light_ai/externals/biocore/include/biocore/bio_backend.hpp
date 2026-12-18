@@ -32,7 +32,7 @@ namespace biocore
             BioBackend( const Log& log, BioBackendKind initial_kind );
 
             // init() and a switch to another backend return Errc::Busy while a live >= 256N connectome is held:
-            // checkpoint it, then cpu_backend()->reset().
+            // checkpoint it, then reset the active backend (cpu_backend()->reset() or mali_backend()->reset()).
             Status init( const BioBackendInitConfig& cfg );
             Status select_backend( BioBackendKind kind );
             Status run_canary() noexcept;
@@ -50,6 +50,10 @@ namespace biocore
             const char* name() const noexcept;
             CpuNeonFp64Backend* cpu_backend() noexcept;
             const CpuNeonFp64Backend* cpu_backend() const noexcept;
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+            MaliOpenCl3Backend* mali_backend() noexcept;
+            const MaliOpenCl3Backend* mali_backend() const noexcept;
+#endif
 
         private:
             const Log* log_;

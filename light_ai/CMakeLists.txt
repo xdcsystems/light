@@ -263,6 +263,18 @@ target_include_directories(ocl_precompile SYSTEM PRIVATE "${LIGHT_AI_OCL_INCLUDE
 target_link_libraries(ocl_precompile PRIVATE "${OPENCL_ICD_LIBRARY}")
 target_compile_options(ocl_precompile PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+# PR-3A.4 CPU/Mali parity + fused-step latency bench (links the OpenCL contour; never light_ai_tests)
+if(BIOCORE_BUILD_OPENCL_TARGET)
+    add_executable(biocore_mali_bench
+        tools/biocore_mali_bench.cpp
+        src/core/bion_format.cpp
+        src/core/crc32c.cpp
+    )
+    target_include_directories(biocore_mali_bench PRIVATE include)
+    target_link_libraries(biocore_mali_bench PRIVATE light_ai::biocore)
+    target_compile_options(biocore_mali_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+endif()
+
 add_executable(rga2_smoke
     tools/rga2_smoke.cpp
 )

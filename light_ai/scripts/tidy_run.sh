@@ -66,7 +66,7 @@ for arg in ${TIDY_FILES:-}; do
     tests/*/*) f="" ;;
     tests/*.cpp) ;;
     tools/*.cpp) ;;
-    modules/telemetry/*.cpp|modules/curiosity/*.cpp|modules/seed_evolve/*.cpp) ;;
+    modules/telemetry/*.cpp|modules/curiosity/*.cpp|modules/seed_evolve/*.cpp|externals/biocore/src/*.cpp) ;;
     *) f="" ;;
   esac
   if [ -z "$f" ] || [ ! -f "$f" ]; then
@@ -114,16 +114,25 @@ mkdir -p "$TDB" "$TDB_TESTS" "$OUT/st" "$OUT/rules/st" "$CACHE/times" "$CACHE/ti
 # '-mtune=cortex-a76.cortex-a55'"; LLVM 23 too: "unknown target CPU") -- strip them into a per-run copy
 # of the compile DB. If clang chokes on more flags, add them to BAD.
 python3 - "$DB/compile_commands.json" "$TDB/compile_commands.json" <<'PYEOF'
-import json, sys
+import json, os, sys
 src, dst = sys.argv[1], sys.argv[2]
 db = json.load(open(src))
 BAD = ( " -mtune=cortex-a76.cortex-a55", )
+keep = {}
+order = []
 for e in db:
     c = e["command"]
     for b in BAD:
         c = c.replace(b, "")
     e["command"] = c
-json.dump(db, open(dst, "w"))
+    f = os.path.realpath(os.path.join(e["directory"], e["file"]))
+    is_cpu_only = "biocore_cpu.dir/" in c or "biocore_cpu.dir/" in e.get("output", "")
+    if f not in keep:
+        keep[f] = (e, is_cpu_only)
+        order.append(f)
+    elif keep[f][1] and not is_cpu_only:
+        keep[f] = (e, False)
+json.dump([keep[f][0] for f in order], open(dst, "w"))
 PYEOF
 # The tests' DB: configure only (the same arguments as scripts/test.sh, so the two never fight over the cache; the
 # launcher too, and it never enters the DB).
@@ -148,7 +157,8 @@ for e in json.load(open(src)):
 json.dump([v[0] for v in keep.values()], open(dst, "w"))
 PYEOF
 if [ -z "$SEL" ]; then
-  rm -rf "$OUT"/src "$OUT"/tests "$OUT"/st/* "$OUT"/rules/src "$OUT"/rules/tests "$OUT"/rules/st/*
+  rm -rf "$OUT"/src "$OUT"/tests "$OUT"/externals "$OUT"/modules "$OUT"/tools "$OUT"/st/* \
+         "$OUT"/rules/src "$OUT"/rules/tests "$OUT"/rules/externals "$OUT"/rules/modules "$OUT"/rules/tools "$OUT"/rules/st/*
   rm -rf "$OUT"/cognitive "$CACHE"/times-cognitive   # the second pass before its rename to rules (#93)
   rm -f "$OUT"/*.log   # flat logs of the script before #46
 else
@@ -320,11 +330,40 @@ export CLANGXX TMO TDB TDB_TESTS CACHE HERE TIDY_NO_CACHE BUILD_ON_A76 TIDY_PP_C
 # short: a TU never timed yet first (it may be slow), then by the last measured time, descending; the line count
 # breaks ties and orders the TUs of a cold cache.
 # A subset run takes SEL instead (checked above).
+# The OpenCL TUs are gated on the CMake option, not on their presence in the compile DB: with the option ON a TU missing
+# from the DB would otherwise drop out of the gate silently.
+BIOCORE_OCL=0
+if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$DB/CMakeCache.txt" 2>/dev/null; then
+  BIOCORE_OCL=1
+  for ocl_tu in externals/biocore/src/mali_ocl3_backend.cpp tools/biocore_mali_bench.cpp; do
+    if [ -f "$ocl_tu" ] && ! grep -qF "$ocl_tu" "$TDB/compile_commands.json"; then
+      echo "tidy: FAIL -- BIOCORE_BUILD_OPENCL_TARGET=ON but $ocl_tu is missing from $TDB/compile_commands.json"
+      exit 1
+    fi
+  done
+fi
 if [ -n "$SEL" ]; then
   # shellcheck disable=SC2086  # SEL: paths without blanks
   TUS=$(printf '%s\n' $SEL | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
 else
-  TUS=$( { find src -name '*.cpp'; find tests -maxdepth 1 -name '*.cpp'; [ -d externals/biocore/src ] && find externals/biocore/src -name '*.cpp'; for t in tools/bion_inspect.cpp tools/ocl_precompile.cpp tools/rga2_smoke.cpp; do [ -f "$t" ] && echo "$t"; done; for m in telemetry curiosity seed_evolve; do [ -d "modules/$m" ] && find "modules/$m" -name '*.cpp'; done; } | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
+  TUS=$( {
+    find src -name '*.cpp'
+    find tests -maxdepth 1 -name '*.cpp'
+    if [ -d externals/biocore/src ]; then
+      for bf in externals/biocore/src/*.cpp; do
+        [ -f "$bf" ] || continue
+        if [ "$bf" = "externals/biocore/src/mali_ocl3_backend.cpp" ] && [ "$BIOCORE_OCL" != 1 ]; then
+          continue
+        fi
+        echo "$bf"
+      done
+    fi
+    for t in tools/bion_inspect.cpp tools/ocl_precompile.cpp tools/rga2_smoke.cpp; do [ -f "$t" ] && echo "$t"; done
+    if [ -f tools/biocore_mali_bench.cpp ] && [ "$BIOCORE_OCL" = 1 ]; then
+      echo tools/biocore_mali_bench.cpp
+    fi
+    for m in telemetry curiosity seed_evolve; do [ -d "modules/$m" ] && find "modules/$m" -name '*.cpp'; done
+  } | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
   if ! echo "$TUS" | grep -q '^src/' || ! echo "$TUS" | grep -q '^tests/'; then
     echo "tidy: FAIL -- no TU found under src/ or tests/"
     exit 1

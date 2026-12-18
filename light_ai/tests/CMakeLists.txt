@@ -38,6 +38,7 @@ foreach(_probe control direct via_public_lib)
                 -B ${CMAKE_CURRENT_BINARY_DIR}/biocore_odr_probe/${_probe}
                 -DPROBE=${_probe} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
                 -DLIGHT_AI_CORE_INCLUDE_DIR=${LIGHT_AI_ROOT}/include
+                -DBIOCORE_LINK_OPENCL_ICD=OFF
         RESULT_VARIABLE _probe_rc OUTPUT_VARIABLE _probe_out ERROR_VARIABLE _probe_out)
     if(_probe STREQUAL "control" AND NOT _probe_rc EQUAL 0)
         message(FATAL_ERROR "biocore ODR probe: the single-flavour control does not configure:\n${_probe_out}")
