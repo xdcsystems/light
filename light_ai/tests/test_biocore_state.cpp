@@ -565,12 +565,11 @@ namespace
             cpu.debug_perturb_ion_dd( 0u, ion, -move, 0.0 );
             cpu.debug_perturb_ion_dd( 1u, ion, move, 0.0 );
             biocore::FastStepMetrics m{};
-            const Status st = step_ticks( cpu, 1u, m );
+            CHECK( t, step_ticks( cpu, 1u, m ).ok() );
             const biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
-            CHECK( t, ( tel.flags & ( biocore::kInvIonNegFirst << ion ) ) != 0u );
-            CHECK( t, tel.fault_count >= 1u );
-            CHECK( t, !st.ok() || m.ion_drift_max < 1.0e-12 );  // invisible to the conservation metric
-            CHECK( t, st.ok() || ( tel.flags & biocore::kInvNonFinite ) != 0u );
+            CHECK_EQ( t, tel.flags, biocore::kInvIonNegFirst << ion );
+            CHECK_EQ( t, tel.fault_count, 1u );
+            CHECK( t, m.ion_drift_max < 1.0e-12 );  // invisible to the conservation metric
         }
     }
 
@@ -599,13 +598,12 @@ namespace
         CHECK( t, cpu.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
         cpu.debug_set_vm( 4u, -300.0 );
         biocore::FastStepMetrics m{};
-        const Status st = step_ticks( cpu, 1u, m );
+        CHECK( t, step_ticks( cpu, 1u, m ).ok() );
         biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
-        CHECK( t, ( tel.flags & biocore::kInvVmBound ) != 0u );
-        CHECK( t, st.ok() || ( tel.flags & biocore::kInvNonFinite ) != 0u );
+        CHECK_EQ( t, tel.flags, biocore::kInvVmBound );
+        CHECK_EQ( t, tel.fault_count, 1u );
         // V_m is scanned after each tick: the injected compartment relaxes towards rest but is still out of bounds.
-        const bool aborted = ( tel.flags & biocore::kInvNonFinite ) != 0u;
-        CHECK( t, aborted ? ( tel.max_abs_vm == 0.0f ) : ( tel.max_abs_vm > biocore::kVmAbsMaxMv && tel.max_abs_vm < 300.5f ) );
+        CHECK( t, tel.max_abs_vm > biocore::kVmAbsMaxMv && tel.max_abs_vm < 300.5f );
 
         biocore::CpuNeonFp64Backend sick{};
         CHECK( t, sick.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
@@ -616,7 +614,7 @@ namespace
         CHECK_EQ( t, step_ticks( sick, 3u, m ).code(), Errc::Failed );
         tel = sick.last_invariant_telemetry();
         CHECK_EQ( t, tel.flags, biocore::kInvNonFinite );  // a NaN raises only the non-finite bit
-        CHECK( t, tel.fault_count >= 1u );
+        CHECK_EQ( t, tel.fault_count, 1u );
         CHECK_EQ( t, tel.max_abs_vm, 0.0f );  // an aborted window reports no V_m maximum
         CHECK_EQ( t, m.spike_count, 55u );
         CHECK_EQ( t, sick.tick_count(), ticks_before );
@@ -656,6 +654,14 @@ namespace
         CHECK_EQ( t, cpu.export_bion_v15( 2uLL, 0uLL, bytes ).code(), Errc::Invalid );
         CHECK( t, bytes == std::vector<uint8_t>( 7u, 0xABu ) );
         CHECK( t, read_file_bytes( slot_path ) == on_disk );
+
+        // Even before any step_fused(), validate_state() must reject |V_m| > kVmAbsMaxMv without mutating bytes.
+        biocore::CpuNeonFp64Backend pre_step{};
+        CHECK( t, pre_step.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
+        pre_step.debug_set_vm( 0u, 300.0 );
+        std::vector<uint8_t> pre_bytes( 5u, 0xCDu );
+        CHECK_EQ( t, pre_step.export_bion_v15( 1uLL, 0uLL, pre_bytes ).code(), Errc::Invalid );
+        CHECK( t, pre_bytes == std::vector<uint8_t>( 5u, 0xCDu ) );
 
         // The next window starts from in-range state again: telemetry clears and checkpointing resumes.
         CHECK( t, step_ticks( cpu, 1u, m ).ok() );

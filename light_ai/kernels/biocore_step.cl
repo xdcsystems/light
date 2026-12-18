@@ -145,12 +145,12 @@ static inline int dd_negative(const dd_t v) {
 // Conservative intra <-> extra molar transfer in float2 Double-Double.
 // Quantizes transfers onto the exact 2^-44 power-of-two grid (2+ guard bits inside dd_t's 48-bit significand
 // for all pools < kIonMaxPoolMol = 4.0) so asymmetric pool magnitudes cannot accumulate rounding drift.
-static inline void apply_conservative_ion_flux_dd(dd_t* intra, dd_t* extra, const float delta_intra_mol) {
+static inline void apply_conservative_ion_flux_dd(dd_t* intra, dd_t* extra, const float delta_intra_mol,
+                                                  const int ion_finite) {
     // Mirrors the FP64 reference, which freezes the transfer of a non-finite or negative pool (an invariant fault).
-    // dd_finite rejects +-Inf and a non-finite lo word; the ordered "head > 0" test rejects a negative or NaN head.
-    // Reachable pools never get near 0 (keep factor + 2^-44 quantum), so a zero head means a fault.
-    if (!isfinite(delta_intra_mol) || !dd_finite(*intra) || !dd_finite(*extra) || !(intra->hi > 0.0f)
-        || !(extra->hi > 0.0f)) {
+    // ion_finite is computed once per ion in the window prologue (dd_finite on both pools and hi < 1e30f): conservative
+    // transfers with finite delta_intra_mol stay bounded below 2e30f and cannot produce Inf/NaN inside the window.
+    if (!ion_finite || !isfinite(delta_intra_mol) || !(intra->hi > 0.0f) || !(extra->hi > 0.0f)) {
         return;
     }
     const float max_out = -(intra->hi * BIO_MIN_POOL_KEEP_FACTOR);
@@ -204,10 +204,15 @@ static inline void store_ion_pools(const ion_pools_dd_t* p, uint li, uint comps,
     l_ion_ex[(BIOCORE_ION_CL * comps) + li] = dd_to_float2(p->cl_ex);
 }
 
-static inline void apply_homeostatic_pumps_dd(ion_pools_dd_t* p, const float v_mv, const float dt_ms) {
+static inline void apply_homeostatic_pumps_dd(ion_pools_dd_t* p, const float v_mv, const float dt_ms,
+                                              const uint ion_finite_mask) {
+    const int na_ok = (int)((ion_finite_mask >> BIOCORE_ION_NA) & 1u);
+    const int k_ok = (int)((ion_finite_mask >> BIOCORE_ION_K) & 1u);
+    const int ca_ok = (int)((ion_finite_mask >> BIOCORE_ION_CA) & 1u);
+    const int cl_ok = (int)((ion_finite_mask >> BIOCORE_ION_CL) & 1u);
     const float v_dimless = v_mv / BIO_THERMAL_VOLTAGE_MV;
     const float na_leak = sg_flux_f32(v_dimless, p->na_in.hi, p->na_ex.hi, BIO_SG_PASSIVE_NA_PERM);
-    apply_conservative_ion_flux_dd(&p->na_in, &p->na_ex, dt_ms * na_leak);
+    apply_conservative_ion_flux_dd(&p->na_in, &p->na_ex, dt_ms * na_leak, na_ok);
 
     // Full DD deviation from exact FP64 resting pools avoids FP32 +/-0.5 ULP dead-zone stall.
     const dd_t rest_na = dd_from_float2(BIO_REST_INTRA_DD[BIOCORE_ION_NA]);
@@ -221,10 +226,10 @@ static inline void apply_homeostatic_pumps_dd(ion_pools_dd_t* p, const float v_m
     const float ca_restore = dt_ms * BIO_CA_EXTRUSION_RATE_PER_MS * dd_sub(rest_ca, p->ca_in).hi;
     const float cl_restore = dt_ms * BIO_CL_RESTORE_RATE_PER_MS * dd_sub(rest_cl, p->cl_in).hi;
 
-    apply_conservative_ion_flux_dd(&p->na_in, &p->na_ex, -(BIO_NA_PER_PUMP_CYCLE * pump_cycles));
-    apply_conservative_ion_flux_dd(&p->k_in, &p->k_ex, (BIO_K_PER_PUMP_CYCLE * pump_cycles) + k_buffer);
-    apply_conservative_ion_flux_dd(&p->ca_in, &p->ca_ex, ca_restore);
-    apply_conservative_ion_flux_dd(&p->cl_in, &p->cl_ex, cl_restore);
+    apply_conservative_ion_flux_dd(&p->na_in, &p->na_ex, -(BIO_NA_PER_PUMP_CYCLE * pump_cycles), na_ok);
+    apply_conservative_ion_flux_dd(&p->k_in, &p->k_ex, (BIO_K_PER_PUMP_CYCLE * pump_cycles) + k_buffer, k_ok);
+    apply_conservative_ion_flux_dd(&p->ca_in, &p->ca_ex, ca_restore, ca_ok);
+    apply_conservative_ion_flux_dd(&p->cl_in, &p->cl_ex, cl_restore, cl_ok);
 }
 
 // Kernel 1: Fused multi-tick neuron step: zero-atomic post-synaptic CSR gather + DD Hines CN-SG + subgroup spike
@@ -322,9 +327,9 @@ static inline void gather_lane_synapses(uint n, uint nl, uint lane, uint lid, ui
 
 // Phase C (soma lane): HH Rush-Larsen gates, total conductance and drive, 4 conservative DD ion fluxes.
 // Gates live in lane-0 registers and ion pools in __local for the whole window (loaded/written back once).
-static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_ms, float* gate_m, float* gate_h,
-                             float* gate_n, __local float2* l_ion_in, __local float2* l_ion_ex, float* g_tot_out,
-                             float* i_gates_out) {
+static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_ms, uint ion_finite_mask, float* gate_m,
+                             float* gate_h, float* gate_n, __local float2* l_ion_in, __local float2* l_ion_ex,
+                             float* g_tot_out, float* i_gates_out) {
     const float v_clamped = clamp(v_old, -150.0f, 150.0f);
     const float alpha_m = 0.1f * vtrap_f32(-(v_clamped + 40.0f), 10.0f);
     const float beta_m = 4.0f * exp(-(v_clamped + 65.0f) / 18.0f);
@@ -350,21 +355,26 @@ static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_m
 
     const float scale = -(dt_ms * BIO_FARADAY_SCALE);
     ion_pools_dd_t p = load_ion_pools(li, comps, l_ion_in, l_ion_ex);
-    apply_conservative_ion_flux_dd(&p.na_in, &p.na_ex, scale * (g_na * (v_clamped - HH_E_NA_MV)));
-    apply_conservative_ion_flux_dd(&p.k_in, &p.k_ex, scale * (g_k * (v_clamped - HH_E_K_MV)));
-    apply_conservative_ion_flux_dd(&p.ca_in, &p.ca_ex, 0.5f * scale * (g_ca * (v_clamped - HH_E_CA_MV)));
-    apply_conservative_ion_flux_dd(&p.cl_in, &p.cl_ex, -scale * (HH_G_LEAK * (v_clamped - HH_E_LEAK_MV)));
-    apply_homeostatic_pumps_dd(&p, v_old, dt_ms);
+    apply_conservative_ion_flux_dd(&p.na_in, &p.na_ex, scale * (g_na * (v_clamped - HH_E_NA_MV)),
+                                   (int)((ion_finite_mask >> BIOCORE_ION_NA) & 1u));
+    apply_conservative_ion_flux_dd(&p.k_in, &p.k_ex, scale * (g_k * (v_clamped - HH_E_K_MV)),
+                                   (int)((ion_finite_mask >> BIOCORE_ION_K) & 1u));
+    apply_conservative_ion_flux_dd(&p.ca_in, &p.ca_ex, 0.5f * scale * (g_ca * (v_clamped - HH_E_CA_MV)),
+                                   (int)((ion_finite_mask >> BIOCORE_ION_CA) & 1u));
+    apply_conservative_ion_flux_dd(&p.cl_in, &p.cl_ex, -scale * (HH_G_LEAK * (v_clamped - HH_E_LEAK_MV)),
+                                   (int)((ion_finite_mask >> BIOCORE_ION_CL) & 1u));
+    apply_homeostatic_pumps_dd(&p, v_old, dt_ms, ion_finite_mask);
     store_ion_pools(&p, li, comps, l_ion_in, l_ion_ex);
 }
 
 // Phase C (dendrite lanes): passive leak Cl flux + homeostatic pumps on the compartment's DD ion pools.
-static inline void dendrite_ions(uint li, uint comps, float v_old, float dt_ms, __local float2* l_ion_in,
-                          __local float2* l_ion_ex) {
+static inline void dendrite_ions(uint li, uint comps, float v_old, float dt_ms, uint ion_finite_mask,
+                          __local float2* l_ion_in, __local float2* l_ion_ex) {
     const float scale = -(dt_ms * BIO_FARADAY_SCALE);
     ion_pools_dd_t p = load_ion_pools(li, comps, l_ion_in, l_ion_ex);
-    apply_conservative_ion_flux_dd(&p.cl_in, &p.cl_ex, -scale * HH_G_LEAK * (v_old - HH_E_LEAK_MV));
-    apply_homeostatic_pumps_dd(&p, v_old, dt_ms);
+    apply_conservative_ion_flux_dd(&p.cl_in, &p.cl_ex, -scale * HH_G_LEAK * (v_old - HH_E_LEAK_MV),
+                                   (int)((ion_finite_mask >> BIOCORE_ION_CL) & 1u));
+    apply_homeostatic_pumps_dd(&p, v_old, dt_ms, ion_finite_mask);
     store_ion_pools(&p, li, comps, l_ion_in, l_ion_ex);
 }
 
@@ -634,10 +644,18 @@ __kernel void biocore_tick_neuron(
     const uint li = scratch_index(lane, nl);
 
     // DD ion pools of every in-range compartment (active or not: all of them enter the ion totals) stay in __local.
+    uint ion_finite_mask = 0u;
     for (uint ion = 0u; ion < BIOCORE_ION_COUNT; ++ion) {
         const uint io = aosoa16_ion_offset(slot, ion, c_padded);
-        l_ion_in[(ion * comps) + li] = (n < active_neurons) ? ion_intra[io] : (float2)(0.0f, 0.0f);
-        l_ion_ex[(ion * comps) + li] = (n < active_neurons) ? ion_extra[io] : (float2)(0.0f, 0.0f);
+        const float2 in_v = in_range ? ion_intra[io] : (float2)(0.0f, 0.0f);
+        const float2 ex_v = in_range ? ion_extra[io] : (float2)(0.0f, 0.0f);
+        l_ion_in[(ion * comps) + li] = in_v;
+        l_ion_ex[(ion * comps) + li] = ex_v;
+        const dd_t in_dd = dd_from_float2(in_v);
+        const dd_t ex_dd = dd_from_float2(ex_v);
+        if (dd_finite(in_dd) && dd_finite(ex_dd) && (in_dd.hi < 1.0e30f) && (ex_dd.hi < 1.0e30f)) {
+            ion_finite_mask |= (1u << ion);
+        }
     }
 
     // Window prologue: tree topology, axial conductances and voltages move into local memory once per window.
@@ -683,6 +701,11 @@ __kernel void biocore_tick_neuron(
     uint inv_max_bits = 0u;
     uint inv_bits = (in_range && lane == 0u) ? (gate_invariant_bits(gm) | gate_invariant_bits(gh) | gate_invariant_bits(gn))
                                              : 0u;
+    if (in_range && !active) {
+        const dd_t v_ro = dd_from_float2(l_v[li]);
+        inv_bits |= vm_invariant_bits(v_ro);
+        inv_max_bits = dd_finite(v_ro) ? as_uint(fabs(v_ro.hi)) : 0u;
+    }
 
     // Constant diagonal: c / dt (+ 0.5 g_leak on dendrites; the soma's 0.5 g_tot is added per tick) + axial edges.
     // l_rhs holds it until the per-tick assembly; the first write of phase C comes after the tick-0 phase-A barrier.
@@ -729,11 +752,12 @@ __kernel void biocore_tick_neuron(
             dd_t i_drive = dd_from_f32((HH_G_LEAK * HH_E_LEAK_MV) + i_syn);
             if (lane == 0u) {
                 float i_gates = 0.0f;
-                soma_hh_and_ions(li, comps, v_old.hi, dt_ms, &gm, &gh, &gn, l_ion_in, l_ion_ex, &g_tot, &i_gates);
+                soma_hh_and_ions(li, comps, v_old.hi, dt_ms, ion_finite_mask, &gm, &gh, &gn, l_ion_in, l_ion_ex, &g_tot,
+                                 &i_gates);
                 i_drive = dd_add(dd_from_f32(i_gates), dd_add(ext_dd, dd_from_f32(i_syn)));
                 soma_half_g = 0.5f * g_tot;
             } else {
-                dendrite_ions(li, comps, v_old.hi, dt_ms, l_ion_in, l_ion_ex);
+                dendrite_ions(li, comps, v_old.hi, dt_ms, ion_finite_mask, l_ion_in, l_ion_ex);
             }
             const dd_t half_g = dd_from_f32(0.5f * g_tot);
             dd_t rhs = dd_add(dd_mul(dd_sub(c_over_dt, half_g), v_old), i_drive);
@@ -789,15 +813,19 @@ __kernel void biocore_tick_neuron(
         emit_ring_tile(wg_id, num_wg, num_sg, (base_cursor + last) & ring_mask, last, l_mask, d_ring, readback);
     }
 
-    // Window epilogue: per-neuron state leaves local / private memory once.
-    if (active) {
-        v_m[slot] = l_v[li];
+    // Window epilogue: per-neuron state leaves local / private memory once; ion invariants scan every in-range neuron.
+    if (in_range) {
+        if (active) {
+            v_m[slot] = l_v[li];
+        }
         for (uint ion = 0u; ion < BIOCORE_ION_COUNT; ++ion) {
-            const uint io = aosoa16_ion_offset(slot, ion, c_padded);
             const float2 in_v = l_ion_in[(ion * comps) + li];
             const float2 ex_v = l_ion_ex[(ion * comps) + li];
-            ion_intra[io] = in_v;
-            ion_extra[io] = ex_v;
+            if (active) {
+                const uint io = aosoa16_ion_offset(slot, ion, c_padded);
+                ion_intra[io] = in_v;
+                ion_extra[io] = ex_v;
+            }
             inv_bits |= ion_invariant_bits(in_v, ion) | ion_invariant_bits(ex_v, ion);
         }
     }
@@ -828,14 +856,11 @@ __kernel void biocore_tick_neuron(
     }
     // Invariant partials per subgroup reuse l_rhs (flags, max bits) and l_inv_d (fault count): neither is read after
     // the tick loop, whose last access precedes the barrier ahead of the final emit. A Hines / NaN fault marks the soma.
-    __local uint* l_inv = (__local uint*)l_rhs;
-    __local uint* l_inv_cnt = (__local uint*)l_inv_d;
     const uint sg_max = sub_group_reduce_max(inv_max_bits);
     const uint sg_cnt = sub_group_reduce_add((inv_bits != 0u) ? 1u : 0u);
     if (get_sub_group_local_id() == 0u && sg_id < BIOCORE_MAX_SUB_GROUPS) {
-        l_inv[sg_id] = sg_bits;
-        l_inv[BIOCORE_MAX_SUB_GROUPS + sg_id] = sg_max;
-        l_inv_cnt[sg_id] = sg_cnt;
+        l_rhs[sg_id] = (float2)(as_float(sg_bits), as_float(sg_max));
+        l_inv_d[sg_id].x = as_float(sg_cnt);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint stride = BIOCORE_TICK_COMPS / 2u; stride > 0u; stride >>= 1u) {
@@ -854,9 +879,9 @@ __kernel void biocore_tick_neuron(
         uint wg_cnt = 0u;
         for (uint i = 0u; i < min(num_sg, BIOCORE_MAX_SUB_GROUPS); ++i) {
             wg_nan |= l_sg_nan[i];
-            wg_bits |= l_inv[i];
-            wg_max = max(wg_max, l_inv[BIOCORE_MAX_SUB_GROUPS + i]);
-            wg_cnt += l_inv_cnt[i];
+            wg_bits |= as_uint(l_rhs[i].x);
+            wg_max = max(wg_max, as_uint(l_rhs[i].y));
+            wg_cnt += as_uint(l_inv_d[i].x);
         }
         readback[BIOCORE_RB_NAN_OFF + wg_id] = wg_nan;
         for (uint ion = 0u; ion < BIOCORE_ION_COUNT; ++ion) {

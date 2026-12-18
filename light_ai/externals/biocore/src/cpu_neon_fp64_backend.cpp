@@ -1241,7 +1241,7 @@ namespace biocore
                                                 const uint64_t timestamp_utc_ns,
                                                 std::vector<uint8_t>& out_bytes ) const
     {
-        // Fail closed with zero mutation: out_bytes is cleared only once every gate below has passed.
+        // Fail closed with zero mutation: out_bytes is replaced via std::move( tmp ) only on full success.
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore cannot export uninitialized state" );
@@ -1257,7 +1257,6 @@ namespace biocore
         {
             return sane;
         }
-        out_bytes.clear();
 
         const std::array<size_t, bion::kSecCount> sec_lens = { {
             compute_topology_section_len( active_compartments_, active_synapses_ ),
@@ -1297,7 +1296,7 @@ namespace biocore
         }
         catch ( const std::bad_alloc& )
         {
-            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );  // out_bytes stays cleared
+            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );  // out_bytes stays untouched
         }
 
         if ( !write_bion_sections( hdr, tmp ) )
@@ -1414,7 +1413,8 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "biocore cable parameter or parent index out of bounds" );
         }
-        if ( !all_finite( v_m_ ) || !validate_gates( gates_ ) ||
+        if ( !all_in_range( v_m_, -static_cast<double>( kVmAbsMaxMv ), static_cast<double>( kVmAbsMaxMv ) ) ||
+             !validate_gates( gates_ ) ||
              !std::all_of( ion_pools_.begin(), ion_pools_.end(), validate_ion_pool ) )
         {
             return make_status( Errc::Invalid, "biocore membrane, gate or ion state out of range" );

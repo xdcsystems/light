@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"

@@ -1320,7 +1320,7 @@ namespace
         {
             // Opposite-sign move between compartments 0 and 1: the pool total is conserved, so only the sign check sees it.
             const double move = biocore::kRestIntraMol[ion] + 0.5;
-            const InvariantCase ic { labels[ion], biocore::kInvIonNegFirst << ion, false, 0U };
+            const InvariantCase ic { labels[ion], biocore::kInvIonNegFirst << ion, true, 1U };
             failures += run_invariant_case(
                 cache_dir, ic, [ion, move]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
                     c.debug_perturb_ion_dd( 0U, ion, -move, 0.0 );
@@ -1332,7 +1332,7 @@ namespace
         // on hi alone would miss it; the CPU holds the same canonical value (-1e-9 mol) in fp64.
         const double rest_ca = biocore::kRestIntraMol[biocore::kIonCa];
         const double rest_ca_hi = static_cast<double>( static_cast<float>( rest_ca ) );
-        const InvariantCase lo_only { "ion dd lo-only negative (Ca)", biocore::kInvIonNegCa, false, 0U };
+        const InvariantCase lo_only { "ion dd lo-only negative (Ca)", biocore::kInvIonNegCa, true, 1U };
         failures += run_invariant_case(
             cache_dir, lo_only, [rest_ca, rest_ca_hi]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
                 c.debug_perturb_ion_dd( 2U, biocore::kIonCa, -rest_ca, -1.0e-9 );
@@ -1360,12 +1360,12 @@ namespace
                        g.debug_set_grn( 0U, 2.0 * v ).ok();
             } );
         }
-        const InvariantCase vm_hi { "|V_m| = 300 mV", biocore::kInvVmBound, false, 0U };
+        const InvariantCase vm_hi { "|V_m| = 300 mV", biocore::kInvVmBound, true, 1U };
         failures += run_invariant_case( cache_dir, vm_hi, []( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
             c.debug_set_vm( 4U, -300.0 );
             return g.debug_set_vm( 4U, -300.0 ).ok();
         } );
-        const InvariantCase vm_nan { "V_m = NaN", biocore::kInvNonFinite, true, 0U };
+        const InvariantCase vm_nan { "V_m = NaN", biocore::kInvNonFinite, true, 1U };
         const double nan = std::numeric_limits<double>::quiet_NaN();
         failures += run_invariant_case( cache_dir, vm_nan, [nan]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
             c.debug_set_vm( 1U, nan );

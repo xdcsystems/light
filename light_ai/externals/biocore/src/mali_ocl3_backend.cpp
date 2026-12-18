@@ -168,6 +168,7 @@ namespace
             clReleaseContext( as_context( p ) );
         }
         h.device = nullptr;
+        h.single_fp_config = 0uLL;
     }
 
 
@@ -953,9 +954,9 @@ namespace
                                   float* out2 ) noexcept
     {
         if ( h.context == nullptr || h.queue == nullptr || h.program == nullptr || ops == nullptr || in4 == nullptr ||
-             out2 == nullptr || count == 0u )
+             out2 == nullptr || count == 0u || count > ( std::numeric_limits<std::size_t>::max() / ( 4u * sizeof( float ) ) ) )
         {
-            return make_status( Errc::Invalid, "biocore MaliOpenCl3 dd oracle requires init and non-empty buffers" );
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 dd oracle requires init and valid non-empty buffers" );
         }
         cl_context ctx = as_context( h.context );
         cl_command_queue q = as_queue( h.queue );
@@ -1157,6 +1158,7 @@ namespace biocore
         retina_geo_ = RetinaGeometry {};
         ocl_profiling_ = false;
         last_profile_ = MaliStepProfile {};
+        last_telemetry_ = BioInvariantTelemetry {};
         active_neurons_ = 0u;
         comps_per_neuron_ = 0u;
         active_compartments_ = 0u;
@@ -1253,6 +1255,7 @@ namespace biocore
         retina_geo_ = retina_geo;
         ocl_profiling_ = cfg.ocl_profiling;
         last_profile_ = MaliStepProfile {};
+        last_telemetry_ = BioInvariantTelemetry {};
         m_total_ref_mol_ = staging.m_total_ref_mol;
         mods_ = NeuromodulatorState {};
         grn_matrix_.swap( staging.grn_matrix );
@@ -1693,6 +1696,10 @@ namespace biocore
             grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         }
         tel.flags |= grn_flags_;
+        if ( ( tel.flags & kInvNonFinite ) != 0u )
+        {
+            tel.max_abs_vm = 0.0f;
+        }
         last_telemetry_ = tel;
         if ( ( tel.flags & kInvNonFinite ) != 0u )
         {

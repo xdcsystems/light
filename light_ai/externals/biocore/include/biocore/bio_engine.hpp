@@ -128,7 +128,7 @@ namespace biocore
             bool abort_requested() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
             double last_m_delta( std::size_t ion_idx ) const noexcept;
             bool last_run_logged_delta() const noexcept;
-            // Copy of the backend's last step_fused invariant telemetry; zeroed telemetry if the lock fails.
+            // Copy of the backend's last step_fused invariant telemetry; kInvNonFinite if uninitialized or lock fails.
             BioInvariantTelemetry last_invariant_telemetry() const noexcept;
             BioEngineCounts active_counts() const noexcept;
             double active_m_total_ref( std::size_t ion_idx ) const noexcept;
