@@ -211,6 +211,32 @@ namespace
         return {};
     }
 
+    static_assert( biocore::kClFpDenorm == CL_FP_DENORM, "kClFpDenorm must mirror CL_FP_DENORM" );
+    static_assert( biocore::kClFpInfNan == CL_FP_INF_NAN, "kClFpInfNan must mirror CL_FP_INF_NAN" );
+    static_assert( biocore::kClFpRoundToNearest == CL_FP_ROUND_TO_NEAREST, "kClFpRoundToNearest must mirror CL_FP_ROUND_TO_NEAREST" );
+    static_assert( biocore::kClFpFma == CL_FP_FMA, "kClFpFma must mirror CL_FP_FMA" );
+    static_assert( biocore::kClFpCorrectlyRoundedDivideSqrt == CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT,
+                   "kClFpCorrectlyRoundedDivideSqrt must mirror CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT" );
+
+    // The DD error-free transforms (two_sum / two_prod) are exact only under round-to-nearest, and the NaN/Inf guards in
+    // biocore_step.cl need IEEE Inf/NaN: fail closed when CL_DEVICE_SINGLE_FP_CONFIG lacks either. Denormal (FTZ) behaviour
+    // is not gated here; it is measured on silicon by biocore_mali_bench --verify-dd-oracle.
+    Status verify_single_fp_config( cl_device_id device, uint64_t& out_cfg )
+    {
+        cl_device_fp_config cfg = 0u;
+        if ( clGetDeviceInfo( device, CL_DEVICE_SINGLE_FP_CONFIG, sizeof( cfg ), &cfg, nullptr ) != CL_SUCCESS )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: failed to query CL_DEVICE_SINGLE_FP_CONFIG" );
+        }
+        constexpr uint64_t required_bits = biocore::kClFpRoundToNearest | biocore::kClFpInfNan;
+        out_cfg = static_cast<uint64_t>( cfg );
+        if ( ( out_cfg & required_bits ) != required_bits )
+        {
+            return make_status( Errc::Unsupported, "biocore MaliOpenCl3: device lacks CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN" );
+        }
+        return {};
+    }
+
     Status select_mali_gpu_device( cl_device_id& out_device )
     {
         cl_uint num_platforms = 0u;
@@ -349,6 +375,11 @@ namespace
     {
         cl_device_id dev = nullptr;
         Status st = select_mali_gpu_device( dev );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        st = verify_single_fp_config( dev, h.single_fp_config );
         if ( !st.ok() )
         {
             return st;
@@ -913,6 +944,62 @@ namespace
         }
         return {};
     }
+    // Bench-only silicon DD oracle (see MaliOpenCl3Backend::run_dd_oracle): biocore_dd_oracle is compiled into the
+    // production program from kernels/dd_math.clh, so the same binary and build options are measured.
+    Status run_dd_oracle_handles( const biocore::MaliOclDeviceHandles& h,
+                                  const uint32_t* ops,
+                                  const float* in4,
+                                  const std::size_t count,
+                                  float* out2 ) noexcept
+    {
+        if ( h.context == nullptr || h.queue == nullptr || h.program == nullptr || ops == nullptr || in4 == nullptr ||
+             out2 == nullptr || count == 0u )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 dd oracle requires init and non-empty buffers" );
+        }
+        cl_context ctx = as_context( h.context );
+        cl_command_queue q = as_queue( h.queue );
+        cl_int err = CL_SUCCESS;
+        cl_kernel k = clCreateKernel( as_program( h.program ), "biocore_dd_oracle", &err );
+        const std::size_t ops_bytes = count * sizeof( uint32_t );
+        const std::size_t in_bytes = count * 4u * sizeof( float );
+        const std::size_t out_bytes = count * 2u * sizeof( float );
+        cl_mem b_ops = ( err == CL_SUCCESS ) ? clCreateBuffer( ctx, CL_MEM_READ_ONLY, ops_bytes, nullptr, &err ) : nullptr;
+        cl_mem b_in = ( err == CL_SUCCESS ) ? clCreateBuffer( ctx, CL_MEM_READ_ONLY, in_bytes, nullptr, &err ) : nullptr;
+        cl_mem b_out = ( err == CL_SUCCESS ) ? clCreateBuffer( ctx, CL_MEM_WRITE_ONLY, out_bytes, nullptr, &err ) : nullptr;
+        bool ok = ( err == CL_SUCCESS && k != nullptr && b_ops != nullptr && b_in != nullptr && b_out != nullptr );
+        if ( ok )
+        {
+            ok = ( clEnqueueWriteBuffer( q, b_ops, CL_TRUE, 0u, ops_bytes, ops, 0u, nullptr, nullptr ) == CL_SUCCESS ) &&
+                 ( clEnqueueWriteBuffer( q, b_in, CL_TRUE, 0u, in_bytes, in4, 0u, nullptr, nullptr ) == CL_SUCCESS ) &&
+                 ( clSetKernelArg( k, 0u, sizeof( cl_mem ), &b_ops ) == CL_SUCCESS ) &&
+                 ( clSetKernelArg( k, 1u, sizeof( cl_mem ), &b_in ) == CL_SUCCESS ) &&
+                 ( clSetKernelArg( k, 2u, sizeof( cl_mem ), &b_out ) == CL_SUCCESS );
+        }
+        if ( ok )
+        {
+            ok = ( clEnqueueNDRangeKernel( q, k, 1u, nullptr, &count, nullptr, 0u, nullptr, nullptr ) == CL_SUCCESS ) &&
+                 ( clEnqueueReadBuffer( q, b_out, CL_TRUE, 0u, out_bytes, out2, 0u, nullptr, nullptr ) == CL_SUCCESS );
+        }
+        const std::array<cl_mem, 3> bufs { b_ops, b_in, b_out };
+        for ( cl_mem b : bufs )
+        {
+            if ( b != nullptr )
+            {
+                clReleaseMemObject( b );
+            }
+        }
+        if ( k != nullptr )
+        {
+            clReleaseKernel( k );
+        }
+        if ( !ok )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: DD oracle execution failed" );
+        }
+        return {};
+    }
+
     // Blocking readback of `count` floats of `buf` into `scratch` (bench-only parity export; allocates).
     bool read_floats( cl_command_queue q, void* const buf, const std::size_t count, std::vector<float>& scratch )
     {
@@ -1183,6 +1270,14 @@ namespace biocore
     Status MaliOpenCl3Backend::run_canary() noexcept
     {
         return run_canary_handles( ocl_ );
+    }
+
+    Status MaliOpenCl3Backend::run_dd_oracle( const uint32_t* const ops,
+                                              const float* const in4,
+                                              const std::size_t count,
+                                              float* const out2 ) const noexcept
+    {
+        return run_dd_oracle_handles( ocl_, ops, in4, count, out2 );
     }
 
     Status MaliOpenCl3Backend::enqueue_fused_ticks( const FastStepConfig& cfg,

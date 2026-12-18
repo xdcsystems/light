@@ -38,6 +38,14 @@ namespace biocore
     constexpr std::size_t kMaliProfReadback = 4u;
     constexpr std::size_t kMaliProfCommands = 5u;
 
+    // CL_DEVICE_SINGLE_FP_CONFIG bits (cl_device_fp_config, OpenCL 3.0 s4.2), mirrored here so bench code needs no
+    // <CL/cl.h>; static_assert-ed against CL_FP_* in mali_ocl3_backend.cpp. init fails closed without RTN + INF_NAN.
+    constexpr uint64_t kClFpDenorm = 1uLL << 0u;
+    constexpr uint64_t kClFpInfNan = 1uLL << 1u;
+    constexpr uint64_t kClFpRoundToNearest = 1uLL << 2u;
+    constexpr uint64_t kClFpFma = 1uLL << 5u;
+    constexpr uint64_t kClFpCorrectlyRoundedDivideSqrt = 1uLL << 7u;
+
     struct MaliStepProfile
     {
         std::array<uint8_t, kMaliProfCommands> valid {};
@@ -89,6 +97,8 @@ namespace biocore
         void* buf_d_ring = nullptr;
         // Packed per-launch outputs of biocore_tick_neuron (NaN flags, DD ion partials, tile spike counts).
         void* buf_readback = nullptr;
+        // CL_DEVICE_SINGLE_FP_CONFIG of `device`, verified at init (RTN and INF_NAN present).
+        uint64_t single_fp_config = 0uLL;
     };
 
     struct MaliOclScopedHandles : private NonMovable<MaliOclScopedHandles>
@@ -176,6 +186,12 @@ namespace biocore
         Status export_parity_state( BiocoreParityState& out ) const noexcept;
         // Window invariant telemetry of the last step_fused (device tiles reduced on the host, plus the host GRN check).
         BioInvariantTelemetry last_invariant_telemetry() const noexcept { return last_telemetry_; }
+        // CL_DEVICE_SINGLE_FP_CONFIG of the selected device (kClFp* bits); 0 before init.
+        uint64_t single_fp_config() const noexcept { return ocl_.single_fp_config; }
+        // Bench-only silicon DD oracle: runs biocore_dd_oracle (kernels/dd_math.clh, from the production program
+        // binary) on `count` items: ops[i] = dd_oracle::DdOp code, in4[4i..4i+3] = (a.hi, a.lo, b.hi, b.lo),
+        // out2[2i..2i+1] = (r.hi, r.lo). Blocking; creates and releases its kernel and buffers (allocates).
+        Status run_dd_oracle( const uint32_t* ops, const float* in4, std::size_t count, float* out2 ) const noexcept;
         // Test-only fault-injection seams: blocking device writes; call between steps (queue drained). gate_idx 0=m, 1=h, 2=n.
         // The const seams change device buffers only (no host member), like pull_dirty_for_sleep reads them.
         Status debug_set_gate( std::size_t neuron, uint32_t gate_idx, double value ) noexcept;
