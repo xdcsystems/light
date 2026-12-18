@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -249,6 +250,18 @@ namespace
             return in_unit_range( g.m ) && in_unit_range( g.h ) && in_unit_range( g.n );
         } );
     }
+
+    bool all_compartments_finite( const double* const v_m, const uint16_t count ) noexcept
+    {
+        for ( uint16_t lc = 0u; lc < count; ++lc )
+        {
+            if ( !std::isfinite( v_m[lc] ) )
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 }  // namespace
 
 namespace biocore
@@ -307,7 +320,7 @@ namespace biocore
         const uint32_t ring_depth = compute_delay_ring_depth(
             ring_max_axonal_delay_ticks( cfg.min_axonal_delay_ticks ), cfg.min_axonal_delay_ticks );
         const uint32_t max_delay_ticks = actual_max_axonal_delay_ticks( cfg.min_axonal_delay_ticks );
-        if ( ring_depth < max_delay_ticks + cfg.min_axonal_delay_ticks )
+        if ( ring_depth == 0u || ring_depth < max_delay_ticks + cfg.min_axonal_delay_ticks )
         {
             return make_status( Errc::Invalid, "biocore axonal delay too large for the delay ring" );
         }
@@ -325,24 +338,33 @@ namespace biocore
             return retina_st;
         }
 
-        initialized_ = false;  // an allocation below may throw: the new counts must not stay live over the old arrays
-        active_neurons_ = cfg.active_neurons;
-        comps_per_neuron_ = comps_per_n;
-        active_compartments_ = cfg.active_compartments;
-        active_synapses_ = cfg.active_synapses;
-        min_axonal_delay_ticks_ = cfg.min_axonal_delay_ticks;
-        delay_ring_depth_ = ring_depth;
-        delay_ring_cursor_ = 0u;
-        w_hot_bytes_ = budget.w_hot_bytes;
-        retina_geo_ = retina_geo;
-        tick_count_ = 0uLL;
-        last_dt_ms_ = 0.05;
-        last_fused_k_ = std::min<uint32_t>( 10u, min_axonal_delay_ticks_ );
+        static_assert( std::is_move_assignable_v<CpuNeonFp64Backend> );
+        CpuNeonFp64Backend tmp{};
+        tmp.active_neurons_ = cfg.active_neurons;
+        tmp.comps_per_neuron_ = comps_per_n;
+        tmp.active_compartments_ = cfg.active_compartments;
+        tmp.active_synapses_ = cfg.active_synapses;
+        tmp.min_axonal_delay_ticks_ = cfg.min_axonal_delay_ticks;
+        tmp.delay_ring_depth_ = ring_depth;
+        tmp.delay_ring_cursor_ = 0u;
+        tmp.w_hot_bytes_ = budget.w_hot_bytes;
+        tmp.retina_geo_ = retina_geo;
+        tmp.tick_count_ = 0uLL;
+        tmp.last_dt_ms_ = 0.05;
+        tmp.last_fused_k_ = std::min<uint32_t>( 10u, tmp.min_axonal_delay_ticks_ );
 
-        assign_arenas();
-        init_topology_and_pools();
-        build_post_synaptic_csr();
-        initialized_ = true;
+        try
+        {
+            tmp.assign_arenas();
+            tmp.init_topology_and_pools();
+            tmp.build_post_synaptic_csr();
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore CPU init: arena allocation failed" );
+        }
+        tmp.initialized_ = true;
+        *this = std::move( tmp );
         return {};
     }
 
@@ -610,23 +632,23 @@ namespace biocore
                 apply_homeostatic_pumps( c, cfg.dt_ms );
             }
 
-            solve_hines_cn_tree( comps_per_neuron_,
-                                 parent_local_.data() + base,
-                                 cm_.data() + base,
-                                 g_axial_.data() + base,
-                                 comp_g_tot_.data() + base,
-                                 comp_i_drive_.data() + base,
-                                 cfg.dt_ms,
-                                 v_m_.data() + base,
-                                 hines_diag_.data(),
-                                 hines_rhs_.data(),
-                                 hines_upper_.data() );
-
-            const double v_soma = v_m_[base];
-            if ( !std::isfinite( v_soma ) )
+            const bool hines_ok = solve_hines_cn_tree( comps_per_neuron_,
+                                                       parent_local_.data() + base,
+                                                       cm_.data() + base,
+                                                       g_axial_.data() + base,
+                                                       comp_g_tot_.data() + base,
+                                                       comp_i_drive_.data() + base,
+                                                       cfg.dt_ms,
+                                                       v_m_.data() + base,
+                                                       hines_diag_.data(),
+                                                       hines_rhs_.data(),
+                                                       hines_upper_.data() );
+            if ( !hines_ok || !all_compartments_finite( v_m_.data() + base, comps_per_neuron_ ) )
             {
                 nan_flag = 1u;
+                return;
             }
+            const double v_soma = v_m_[base];
             post_trace_[n] *= kStdpDecayPost;
             firing_rate_ema_[n] *= kFiringRateDecay;
             if ( neuron_prev_v_[n] < kSpikeThresholdMv && v_soma >= kSpikeThresholdMv )
@@ -739,7 +761,6 @@ namespace biocore
             return ext_st;
         }
 
-        out = FastStepMetrics{};
         const uint64_t tick_before = tick_count_;
         uint32_t total_spikes = 0u;
         uint8_t nan_flag = 0u;
@@ -747,6 +768,11 @@ namespace biocore
         {
             uint32_t tick_spikes = 0u;
             step_single_tick( cfg, tick_spikes, nan_flag );
+            if ( nan_flag != 0u )
+            {
+                initialized_ = false;
+                return make_status( Errc::Failed, "biocore NaN/Inf or Hines solver fault during step_fused" );
+            }
             total_spikes += tick_spikes;
             update_neuromodulators( cfg.dt_ms, tick_spikes );
         }
@@ -769,12 +795,20 @@ namespace biocore
 
         const auto t1 = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
-        out.ion_drift_max = compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
-        out.wall_time_ms = static_cast<float>( elapsed_ms );
-        out.spike_count = total_spikes;
-        out.w_hot_bytes = w_hot_bytes_;
-        out.nan_inf_detected = nan_flag;
-        return ( nan_flag == 0u ) ? Status{} : make_status( Errc::Failed, "biocore NaN/Inf detected during step_fused" );
+        const double ion_drift = compute_ion_drift_max( ion_pools_.data(), active_compartments_, m_total_ref_mol_.data() );
+        if ( !std::isfinite( ion_drift ) )
+        {
+            initialized_ = false;
+            return make_status( Errc::Failed, "biocore non-finite ion conservation total during step_fused" );
+        }
+        FastStepMetrics metrics{};
+        metrics.ion_drift_max = ion_drift;
+        metrics.wall_time_ms = static_cast<float>( elapsed_ms );
+        metrics.spike_count = total_spikes;
+        metrics.w_hot_bytes = w_hot_bytes_;
+        metrics.nan_inf_detected = 0u;
+        out = metrics;
+        return {};
     }
 
     Status CpuNeonFp64Backend::pull_dirty_for_sleep( double* const canonical_fp64_out, const std::size_t count ) const noexcept
@@ -841,6 +875,14 @@ namespace biocore
         if ( !initialized_ || canonical_fp64_in == nullptr || count < active_compartments_ )
         {
             return make_status( Errc::Invalid, "biocore push_consolidated_topology_sync invalid buffer" );
+        }
+        for ( std::size_t c = 0u; c < active_compartments_; ++c )
+        {
+            const double v = canonical_fp64_in[c];
+            if ( !std::isfinite( v ) || !std::isfinite( static_cast<float>( v ) ) )
+            {
+                return make_status( Errc::Invalid, "biocore push_consolidated_topology_sync non-finite input" );
+            }
         }
         std::memcpy( v_m_.data(), canonical_fp64_in, static_cast<size_t>( active_compartments_ ) * sizeof( double ) );
         sync_prev_soma_v();
@@ -1022,7 +1064,7 @@ namespace biocore
         return digest;
     }
 
-    void CpuNeonFp64Backend::write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept
+    bool CpuNeonFp64Backend::write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept
     {
         size_t cur = static_cast<size_t>( hdr.sections[bion::kSecTopologyHines].offset_bytes );
         write_span( out_bytes, cur, active_mask_.data(), active_mask_.size() );
@@ -1063,8 +1105,10 @@ namespace biocore
 
         // Section 4 shares one FP64 wire format with grn68 (grn68_serialize_section4).
         cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
+        const size_t expected_grn = grn68_section4_bytes( active_neurons_ );
         const size_t grn_cap = ( cur <= out_bytes.size() ) ? ( out_bytes.size() - cur ) : 0u;
-        static_cast<void>( grn68_serialize_section4( grn_matrix_.data(), active_neurons_, out_bytes.data() + cur, grn_cap ) );
+        const size_t written = grn68_serialize_section4( grn_matrix_.data(), active_neurons_, out_bytes.data() + cur, grn_cap );
+        return written > 0u && written == expected_grn && written == hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes;
     }
 
     Status CpuNeonFp64Backend::export_bion_v15( const uint64_t generation_id,
@@ -1114,17 +1158,20 @@ namespace biocore
             offset = bion::align_up_64( offset + sec_lens[i] );
         }
         hdr.total_file_bytes = offset;
-        out_bytes.assign( static_cast<size_t>( offset ), 0u );
+        std::vector<uint8_t> tmp( static_cast<size_t>( offset ), 0u );
 
-        write_bion_sections( hdr, out_bytes );
+        if ( !write_bion_sections( hdr, tmp ) )
+        {
+            return make_status( Errc::Invalid, "biocore .bion v15 section serialization failed" );
+        }
 
-        const Status fin = bion::finalize_header_v15( hdr, out_bytes.data(), offset );
+        const Status fin = bion::finalize_header_v15( hdr, tmp.data(), offset );
         if ( !fin.ok() )
         {
-            out_bytes.clear();
             return fin;
         }
-        std::memcpy( out_bytes.data(), &hdr, sizeof( hdr ) );
+        std::memcpy( tmp.data(), &hdr, sizeof( hdr ) );
+        out_bytes = std::move( tmp );
         return {};
     }
 

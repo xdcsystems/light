@@ -5,9 +5,15 @@
 #include <CL/cl.h>
 #include <CL/cl_ext.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -20,6 +26,7 @@ namespace
     constexpr int kExitOk = 0;
     constexpr int kExitError = 1;
     constexpr int kExitBadCli = 2;
+    constexpr uint32_t kMaxEintrRetries = 64U;
 
     constexpr std::array<const char*, 4> kRequiredExtensions = {
         "cl_arm_import_memory_dma_buf",
@@ -195,6 +202,91 @@ namespace
         }
     }
 
+    bool fsync_fd_retry( const int fd )
+    {
+        for ( uint32_t attempt = 0U; attempt < kMaxEintrRetries; ++attempt )
+        {
+            if ( ::fsync( fd ) == 0 )
+            {
+                return true;
+            }
+            if ( errno != EINTR )
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool fsync_directory( const std::string& dir_path )
+    {
+        int dir_fd = -1;
+        for ( uint32_t attempt = 0U; attempt < kMaxEintrRetries; ++attempt )
+        {
+            dir_fd = ::open( dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+            if ( dir_fd >= 0 || errno != EINTR )
+            {
+                break;
+            }
+        }
+        if ( dir_fd < 0 )
+        {
+            const int open_err = errno;
+            std::cerr << "Error: cannot open cache dir for fsync " << dir_path << " (errno=" << open_err << ")\n";
+            return false;
+        }
+        const bool synced = fsync_fd_retry( dir_fd );
+        const int sync_err = synced ? 0 : errno;
+        const int close_rc = ::close( dir_fd );
+        const int close_err = ( close_rc != 0 ) ? errno : 0;
+        if ( !synced )
+        {
+            std::cerr << "Error: fsync cache dir failed " << dir_path << " (errno=" << sync_err << ")\n";
+            return false;
+        }
+        if ( close_rc != 0 && close_err != EINTR )
+        {
+            std::cerr << "Error: close cache dir failed " << dir_path << " (errno=" << close_err << ")\n";
+            return false;
+        }
+        return true;
+    }
+
+    bool write_and_fsync_fd( const int fd, const std::vector<uint8_t>& data, const std::string& tmp_path )
+    {
+        size_t offset = 0U;
+        uint32_t eintr_retries = 0U;
+        while ( offset < data.size() && eintr_retries < kMaxEintrRetries )
+        {
+            const ssize_t n = ::write( fd, data.data() + offset, data.size() - offset );
+            if ( n > 0 )
+            {
+                offset += static_cast<size_t>( n );
+                continue;
+            }
+            if ( n < 0 && errno == EINTR )
+            {
+                ++eintr_retries;
+                continue;
+            }
+            const int err = ( n == 0 ) ? EIO : errno;
+            std::cerr << "Error: write failed for " << tmp_path << " (errno=" << err << ")\n";
+            return false;
+        }
+        if ( offset != data.size() )
+        {
+            std::cerr << "Error: short write to binary cache: " << tmp_path << "\n";
+            return false;
+        }
+        if ( !fsync_fd_retry( fd ) )
+        {
+            const int err = errno;
+            std::cerr << "Error: fsync failed for " << tmp_path << " (errno=" << err << ")\n";
+            return false;
+        }
+        return true;
+    }
+
     bool save_program_binary( cl_program program, const std::string& cache_dir, const std::string& binary_name )
     {
         size_t bin_size = 0U;
@@ -219,29 +311,39 @@ namespace
             return false;
         }
         const std::string out_path = cache_dir + "/" + binary_name;
-        const std::string tmp_path = out_path + ".tmp";
+        const std::string tmpl_str = out_path + ".tmp.XXXXXX";
+        std::vector<char> tmpl_buf( tmpl_str.begin(), tmpl_str.end() );
+        tmpl_buf.push_back( '\0' );
+
+        const int fd = ::mkostemp( tmpl_buf.data(), O_CLOEXEC );
+        if ( fd < 0 )
         {
-            std::ofstream ofs( tmp_path, std::ios::binary | std::ios::trunc );
-            if ( !ofs.is_open() )
-            {
-                std::cerr << "Error: cannot open binary cache output: " << tmp_path << "\n";
-                return false;
-            }
-            ofs.write( reinterpret_cast<const char*>( bin.data() ), static_cast<std::streamsize>( bin.size() ) );
-            ofs.flush();
-            if ( !ofs.good() )
-            {
-                std::cerr << "Error: short write to binary cache: " << tmp_path << "\n";
-                ofs.close();
-                std::filesystem::remove( tmp_path, ec );
-                return false;
-            }
+            const int err = errno;
+            std::cerr << "Error: mkostemp failed for " << tmpl_str << " (errno=" << err << ")\n";
+            return false;
         }
-        std::filesystem::rename( tmp_path, out_path, ec );
-        if ( ec )
+        const std::string tmp_path( tmpl_buf.data() );
+        const bool wrote = write_and_fsync_fd( fd, bin, tmp_path );
+        const int close_rc = ::close( fd );
+        const int close_err = ( close_rc != 0 ) ? errno : 0;
+        if ( !wrote || ( close_rc != 0 && close_err != EINTR ) )
         {
-            std::cerr << "Error: cannot finalize binary cache " << out_path << ": " << ec.message() << "\n";
-            std::filesystem::remove( tmp_path, ec );
+            if ( wrote )
+            {
+                std::cerr << "Error: close failed for " << tmp_path << " (errno=" << close_err << ")\n";
+            }
+            ::unlink( tmp_path.c_str() );
+            return false;
+        }
+        if ( ::rename( tmp_path.c_str(), out_path.c_str() ) != 0 )
+        {
+            const int err = errno;
+            std::cerr << "Error: cannot finalize binary cache " << out_path << " (errno=" << err << ")\n";
+            ::unlink( tmp_path.c_str() );
+            return false;
+        }
+        if ( !fsync_directory( cache_dir ) )
+        {
             return false;
         }
         std::cout << "Cached OpenCL binary: " << out_path << " (" << bin_size << " bytes)\n";
@@ -279,6 +381,30 @@ namespace
         {
             clReleaseContext( ctx );
         }
+    }
+
+    bool verify_canary_outputs( const std::array<float, 4>& host_in, const std::array<float, 4>& host_out )
+    {
+        for ( const float val : host_out )
+        {
+            if ( !std::isfinite( val ) )
+            {
+                std::cerr << "Error: DD canary produced non-finite output\n";
+                return false;
+            }
+        }
+        const float expected_tp_lo = std::fma( host_in[2], host_in[3], -( host_in[2] * host_in[3] ) );
+        const bool ts_ok = ( host_out[0] == 1.0f ) && ( host_out[1] == host_in[1] );
+        const bool tp_ok = ( host_out[2] == 0x1.000004p+0f ) && ( host_out[3] == expected_tp_lo );
+        if ( !ts_ok || !tp_ok )
+        {
+            std::cerr << "Error: DD canary failed (ts.hi=" << host_out[0] << ", ts.lo=" << host_out[1]
+                      << ", tp.hi=" << host_out[2] << ", tp.lo=" << host_out[3]
+                      << ", expected_tp_lo=" << expected_tp_lo << ")\n";
+            return false;
+        }
+        std::cout << "DD canary PASS: ts.lo=" << host_out[1] << " tp.lo=" << host_out[3] << "\n";
+        return true;
     }
 
     bool execute_and_verify_canary( cl_context ctx,
@@ -335,17 +461,7 @@ namespace
             return false;
         }
 
-        const float expected_tp_lo = std::fma( host_in[2], host_in[3], -( host_in[2] * host_in[3] ) );
-        const bool ts_ok = ( host_out[1] != 0.0f );
-        const bool tp_ok = ( host_out[3] == expected_tp_lo );
-        if ( !ts_ok || !tp_ok )
-        {
-            std::cerr << "Error: DD canary failed (ts.lo=" << host_out[1] << ", tp.lo=" << host_out[3]
-                      << ", expected=" << expected_tp_lo << ")\n";
-            return false;
-        }
-        std::cout << "DD canary PASS: ts.lo=" << host_out[1] << " tp.lo=" << host_out[3] << "\n";
-        return true;
+        return verify_canary_outputs( host_in, host_out );
     }
 
     cl_program build_cl30_program( cl_context ctx,

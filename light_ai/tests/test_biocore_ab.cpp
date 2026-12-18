@@ -392,6 +392,33 @@ namespace
         CHECK( t, writer.write_next_slot( g5.data(), g5.size(), slot ).ok() );
         CHECK( t, read_raw_file( d.slot_a() ) == g5 );
     }
+
+    void check_nofollow_and_space_overflow( TestRun& t, const std::filesystem::path& root )
+    {
+        const Dirs d( root / "nofollow" );
+        const std::vector<uint8_t> g5 = make_snapshot( 5uLL );
+        const std::filesystem::path real_target = root / "nofollow" / "real_target.bion";
+        write_raw_file( real_target, g5 );
+        std::filesystem::create_symlink( real_target, d.slot_a() );
+
+        biocore::BionAbWriter writer( d.config() );
+        biocore::BionRecoveryResult rec{};
+        CHECK_EQ( t, writer.recover_latest( rec ).code(), Errc::Failed );
+        std::filesystem::remove( d.slot_a() );
+
+        // Overflowing min_free_margin_bytes must not wrap uint64_t addition in check_free_space().
+        write_raw_file( d.slot_a(), g5 );
+        write_raw_file( d.state / "slot_B.bion.tmp", g5 );
+        biocore::BionAbConfig ovf_cfg = d.config();
+        ovf_cfg.min_free_margin_bytes = std::numeric_limits<uint64_t>::max() - 1uLL;
+        biocore::BionAbWriter ovf_writer( ovf_cfg );
+        CHECK( t, ovf_writer.recover_latest( rec ).ok() );
+        CHECK( t, !std::filesystem::exists( d.state / "slot_B.bion.tmp" ) );
+        const std::vector<uint8_t> g6 = make_snapshot( 6uLL );
+        biocore::BionSlotId slot = biocore::BionSlotId::None;
+        CHECK_EQ( t, ovf_writer.write_next_slot( g6.data(), g6.size(), slot ).code(), Errc::NoMemory );
+        CHECK( t, read_raw_file( d.slot_a() ) == g5 );
+    }
 }  // namespace
 
 void test_biocore_ab( TestRun& t )
@@ -408,6 +435,7 @@ void test_biocore_ab( TestRun& t )
     check_generation_order( t, root );
     check_incompatible_backups( t, root );
     check_backup_survives_failed_restore( t, root );
+    check_nofollow_and_space_overflow( t, root );
 
     std::filesystem::remove_all( root, ec );
 }

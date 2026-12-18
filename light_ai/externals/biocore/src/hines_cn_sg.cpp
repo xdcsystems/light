@@ -27,6 +27,66 @@ namespace
     {
         return y * biocore::bernoulli_fp64( x / y );
     }
+
+    bool is_valid_pivot( const double d ) noexcept
+    {
+        return std::isfinite( d ) && std::fabs( d ) > 0.0;
+    }
+
+    bool has_null_hines_arg( const int32_t* const parent,
+                             const double* const cm,
+                             const double* const g_axial,
+                             const double* const g_total,
+                             const double* const i_drive,
+                             const double* const v_m,
+                             const double* const scratch_diag,
+                             const double* const scratch_rhs,
+                             const double* const scratch_upper ) noexcept
+    {
+        return parent == nullptr || cm == nullptr || g_axial == nullptr || g_total == nullptr || i_drive == nullptr ||
+               v_m == nullptr || scratch_diag == nullptr || scratch_rhs == nullptr || scratch_upper == nullptr;
+    }
+
+    void hines_assemble_tree( const size_t comp_count,
+                              const int32_t* const parent,
+                              const double* const cm,
+                              const double* const g_axial,
+                              const double* const g_total,
+                              const double* const i_drive,
+                              const double dt_ms,
+                              const double* const v_m,
+                              double* const scratch_diag,
+                              double* const scratch_rhs,
+                              double* const scratch_upper ) noexcept
+    {
+        const double inv_dt = 1.0 / dt_ms;
+        for ( size_t i = 0u; i < comp_count; ++i )
+        {
+            const double c_over_dt = cm[i] * inv_dt;
+            const double half_g = 0.5 * g_total[i];
+            scratch_diag[i] = c_over_dt + half_g;
+            scratch_rhs[i] = ( ( c_over_dt - half_g ) * v_m[i] ) + i_drive[i];
+            scratch_upper[i] = 0.0;
+        }
+
+        // Assemble Crank-Nicolson symmetric axial coupling into diagonal & RHS (zero fill-in on trees).
+        for ( size_t i = 1u; i < comp_count; ++i )
+        {
+            const int32_t p_idx = parent[i];
+            if ( p_idx < 0 || static_cast<size_t>( p_idx ) >= i )
+            {
+                continue;
+            }
+            const auto p = static_cast<size_t>( p_idx );
+            const double half_ga = 0.5 * g_axial[i];
+            const double dv = v_m[p] - v_m[i];
+            scratch_diag[i] += half_ga;
+            scratch_diag[p] += half_ga;
+            scratch_upper[i] = -half_ga;
+            scratch_rhs[i] += half_ga * dv;
+            scratch_rhs[p] -= half_ga * dv;
+        }
+    }
 }  // namespace
 
 namespace biocore
@@ -66,17 +126,22 @@ namespace biocore
 
     double rush_larsen_step( const double gate, const double alpha, const double beta, const double dt_ms ) noexcept
     {
+        const double safe_gate = std::isfinite( gate ) ? std::clamp( gate, 0.0, 1.0 ) : 0.0;
+        if ( !std::isfinite( gate ) || !std::isfinite( alpha ) || !std::isfinite( beta ) || !std::isfinite( dt_ms ) )
+        {
+            return safe_gate;
+        }
         const double a = std::max( alpha, 0.0 );
         const double b = std::max( beta, 0.0 );
         const double rate = a + b;
-        if ( rate <= 1.0e-15 || dt_ms <= 0.0 )
+        if ( !std::isfinite( rate ) || !( rate > 1.0e-15 ) || !( dt_ms > 0.0 ) )
         {
-            return std::clamp( gate, 0.0, 1.0 );
+            return safe_gate;
         }
         const double g_inf = a / rate;
         const double decay = std::exp( -( dt_ms * rate ) );
-        const double next = g_inf + ( ( gate - g_inf ) * decay );
-        return std::clamp( next, 0.0, 1.0 );
+        const double next = g_inf + ( ( safe_gate - g_inf ) * decay );
+        return std::isfinite( next ) ? std::clamp( next, 0.0, 1.0 ) : safe_gate;
     }
 
     HhCurrentResult step_hh_gates_and_currents( HhGates& gates,
@@ -116,7 +181,7 @@ namespace biocore
         return out;
     }
 
-    void solve_hines_cn_tree( const size_t comp_count,
+    bool solve_hines_cn_tree( const size_t comp_count,
                               const int32_t* const parent,
                               const double* const cm,
                               const double* const g_axial,
@@ -128,38 +193,14 @@ namespace biocore
                               double* const scratch_rhs,
                               double* const scratch_upper ) noexcept
     {
-        if ( comp_count == 0u || dt_ms <= 0.0 )
+        if ( comp_count == 0u || !std::isfinite( dt_ms ) || !( dt_ms > 0.0 ) ||
+             has_null_hines_arg( parent, cm, g_axial, g_total, i_drive, v_m, scratch_diag, scratch_rhs, scratch_upper ) )
         {
-            return;
+            return false;
         }
 
-        const double inv_dt = 1.0 / dt_ms;
-        for ( size_t i = 0u; i < comp_count; ++i )
-        {
-            const double c_over_dt = cm[i] * inv_dt;
-            const double half_g = 0.5 * g_total[i];
-            scratch_diag[i] = c_over_dt + half_g;
-            scratch_rhs[i] = ( ( c_over_dt - half_g ) * v_m[i] ) + i_drive[i];
-            scratch_upper[i] = 0.0;
-        }
-
-        // Assemble Crank-Nicolson symmetric axial coupling into diagonal & RHS (zero fill-in on trees).
-        for ( size_t i = 1u; i < comp_count; ++i )
-        {
-            const int32_t p_idx = parent[i];
-            if ( p_idx < 0 || static_cast<size_t>( p_idx ) >= i )
-            {
-                continue;
-            }
-            const auto p = static_cast<size_t>( p_idx );
-            const double half_ga = 0.5 * g_axial[i];
-            const double dv = v_m[p] - v_m[i];
-            scratch_diag[i] += half_ga;
-            scratch_diag[p] += half_ga;
-            scratch_upper[i] = -half_ga;
-            scratch_rhs[i] += half_ga * dv;
-            scratch_rhs[p] -= half_ga * dv;
-        }
+        hines_assemble_tree( comp_count, parent, cm, g_axial, g_total, i_drive, dt_ms, v_m, scratch_diag, scratch_rhs,
+                             scratch_upper );
 
         // Backward Gaussian elimination from leaves to root (Hines 1984).
         for ( size_t rev = comp_count; rev > 1u; --rev )
@@ -170,6 +211,10 @@ namespace biocore
             {
                 continue;
             }
+            if ( !is_valid_pivot( scratch_diag[i] ) )
+            {
+                return false;
+            }
             const auto p = static_cast<size_t>( p_idx );
             const double factor = scratch_upper[i] / scratch_diag[i];
             scratch_diag[p] -= factor * scratch_upper[i];
@@ -177,9 +222,17 @@ namespace biocore
         }
 
         // Forward substitution from root to leaves.
+        if ( !is_valid_pivot( scratch_diag[0] ) )
+        {
+            return false;
+        }
         v_m[0] = scratch_rhs[0] / scratch_diag[0];
         for ( size_t i = 1u; i < comp_count; ++i )
         {
+            if ( !is_valid_pivot( scratch_diag[i] ) )
+            {
+                return false;
+            }
             const int32_t p_idx = parent[i];
             if ( p_idx >= 0 && static_cast<size_t>( p_idx ) < i )
             {
@@ -189,6 +242,7 @@ namespace biocore
             }
             v_m[i] = scratch_rhs[i] / scratch_diag[i];
         }
+        return true;
     }
 
     double apply_conservative_ion_flux( IonMolarPool& pool, const uint32_t ion_idx, const double delta_intra_mol ) noexcept
@@ -197,8 +251,14 @@ namespace biocore
         {
             return 0.0;
         }
-        const double max_out = -( pool.intra_mol[ion_idx] * kMinPoolKeepFactor );
-        const double max_in = pool.extra_mol[ion_idx] * kMinPoolKeepFactor;
+        const double intra = pool.intra_mol[ion_idx];
+        const double extra = pool.extra_mol[ion_idx];
+        if ( !std::isfinite( intra ) || !std::isfinite( extra ) || intra < 0.0 || extra < 0.0 )
+        {
+            return 0.0;
+        }
+        const double max_out = -( intra * kMinPoolKeepFactor );
+        const double max_in = extra * kMinPoolKeepFactor;
         // Truncation (never rounding up) keeps the clamp above, so a pool stays positive.
         const double clamped = std::clamp( delta_intra_mol, max_out, max_in );
         const double applied = std::trunc( clamped / kIonMolQuantum ) * kIonMolQuantum;
@@ -241,11 +301,14 @@ namespace biocore
                                      const double m_total_ref[kIonCount],
                                      double out_delta_mol[kIonCount] ) noexcept
     {
-        for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
+        if ( out_delta_mol != nullptr )
         {
-            out_delta_mol[ion] = 0.0;
+            for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
+            {
+                out_delta_mol[ion] = 0.0;
+            }
         }
-        if ( pools == nullptr || comp_count == 0u )
+        if ( pools == nullptr || comp_count == 0u || m_total_ref == nullptr || out_delta_mol == nullptr )
         {
             return;
         }
@@ -258,7 +321,7 @@ namespace biocore
                 total_mol += pools[c].intra_mol[ion] + pools[c].extra_mol[ion];
             }
             const double ref = m_total_ref[ion];
-            if ( total_mol <= 0.0 || ref <= 0.0 || !std::isfinite( total_mol ) )
+            if ( !std::isfinite( total_mol ) || !( total_mol > 0.0 ) || !std::isfinite( ref ) || !( ref > 0.0 ) )
             {
                 continue;
             }

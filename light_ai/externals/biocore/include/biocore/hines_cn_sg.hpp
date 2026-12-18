@@ -66,7 +66,8 @@ namespace biocore
 
     // Solves one Crank-Nicolson Hines tridiagonal cable step on a tree with parent[0] == -1 and parent[i] < i.
     // All scratch arrays (diag, rhs, upper) must have length >= comp_count; zero heap allocations.
-    void solve_hines_cn_tree( size_t comp_count,
+    // Returns false on invalid arguments or singular/non-finite diagonal pivot (fail-closed).
+    bool solve_hines_cn_tree( size_t comp_count,
                               const int32_t* parent,
                               const double* cm,
                               const double* g_axial,

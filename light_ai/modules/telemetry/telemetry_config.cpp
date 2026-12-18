@@ -11,11 +11,16 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
 
 #include "ini.h"
 #include "telemetry_config.hpp"
@@ -24,7 +29,11 @@ namespace telemetry
 {
     namespace
     {
-        std::string trim_whitespace( const std::string& s )
+        constexpr uint32_t kMaxEintrRetries = 64u;
+        constexpr size_t kMaxTokenBytes = 4096u;
+        constexpr size_t kMaxConfigBytes = 65536u;
+
+        std::string_view trim_whitespace_sv( const std::string_view s ) noexcept
         {
             size_t begin = 0u;
             while ( begin < s.size() && std::isspace( static_cast<unsigned char>( s[begin] ) ) != 0 )
@@ -39,13 +48,79 @@ namespace telemetry
             return s.substr( begin, end - begin );
         }
 
+        std::string trim_whitespace( const std::string_view s )
+        {
+            const std::string_view trimmed = trim_whitespace_sv( s );
+            return std::string( trimmed.data(), trimmed.size() );
+        }
+
+        bool read_fd_bounded( const int fd, char* const dst, const size_t cap, size_t& out_read, int& out_err ) noexcept
+        {
+            out_read = 0u;
+            out_err = 0;
+            uint32_t eintr_retries = 0u;
+            while ( out_read < cap && eintr_retries < kMaxEintrRetries )
+            {
+                const ssize_t n = ::read( fd, dst + out_read, cap - out_read );
+                if ( n > 0 )
+                {
+                    out_read += static_cast<size_t>( n );
+                    continue;
+                }
+                if ( n == 0 )
+                {
+                    return true;
+                }
+                if ( errno == EINTR )
+                {
+                    ++eintr_retries;
+                    continue;
+                }
+                out_err = errno;
+                return false;
+            }
+            if ( eintr_retries >= kMaxEintrRetries )
+            {
+                out_err = EINTR;
+                return false;
+            }
+            return true;
+        }
+
+        Status parse_bearer_token_bytes( const std::string_view raw, std::string& out_token ) noexcept
+        {
+            if ( raw.find( '\0' ) != std::string_view::npos )
+            {
+                return Status( Errc::Invalid, "token_file contains NUL byte" );
+            }
+            const std::string_view trimmed = trim_whitespace_sv( raw );
+            if ( trimmed.empty() )
+            {
+                return Status( Errc::Invalid, "token_file is empty after trimming whitespace" );
+            }
+            if ( trimmed.find( '\r' ) != std::string_view::npos || trimmed.find( '\n' ) != std::string_view::npos )
+            {
+                return Status( Errc::Invalid, "token_file contains embedded newline" );
+            }
+            try
+            {
+                out_token.assign( trimmed.data(), trimmed.size() );
+            }
+            catch ( const std::exception& )
+            {
+                scrub_string( out_token );
+                return Status( Errc::NoMemory, "out of memory storing token" );
+            }
+            return Status();
+        }
+
         bool parse_u32_range( const char* const text, const uint32_t min_val, const uint32_t max_val, uint32_t& out_val ) noexcept
         {
             if ( text == nullptr || text[0] == '\0' )
             {
                 return false;
             }
-            const std::string trimmed = trim_whitespace( text );
+            const std::string_view trimmed = trim_whitespace_sv( text );
             if ( trimmed.empty() )
             {
                 return false;
@@ -62,7 +137,7 @@ namespace telemetry
             return true;
         }
 
-        bool apply_string_field( TelemetryConfig& cfg, const std::string& key, const char* const value )
+        bool apply_string_field( TelemetryConfig& cfg, const std::string_view key, const char* const value )
         {
             if ( key == "bind_host" )
             {
@@ -82,7 +157,7 @@ namespace telemetry
             return false;
         }
 
-        int apply_numeric_field( TelemetryConfig& cfg, const std::string& key, const char* const value )
+        int apply_numeric_field( TelemetryConfig& cfg, const std::string_view key, const char* const value ) noexcept
         {
             if ( key == "port" )
             {
@@ -106,29 +181,46 @@ namespace telemetry
             return 0;
         }
 
-        int ini_entry_handler( void* const user, const char* const section, const char* const name, const char* const value )
+        int ini_entry_handler( void* const user, const char* const section, const char* const name, const char* const value ) noexcept
         {
-            if ( user == nullptr )
+            try
+            {
+                if ( user == nullptr )
+                {
+                    return 0;
+                }
+                if ( name == nullptr || value == nullptr )
+                {
+                    return 1;
+                }
+                if ( section != nullptr && section[0] != '\0' && std::string_view( section ) != "telemetry" )
+                {
+                    return 0;
+                }
+                TelemetryConfig* const cfg = static_cast<TelemetryConfig*>( user );
+                const std::string_view key( name );
+                if ( apply_string_field( *cfg, key, value ) )
+                {
+                    return 1;
+                }
+                return apply_numeric_field( *cfg, key, value );
+            }
+            catch ( const std::exception& )
             {
                 return 0;
             }
-            if ( name == nullptr || value == nullptr )
-            {
-                return 1;
-            }
-            if ( section != nullptr && section[0] != '\0' && std::string( section ) != "telemetry" )
-            {
-                return 0;
-            }
-            TelemetryConfig* const cfg = static_cast<TelemetryConfig*>( user );
-            const std::string key( name );
-            if ( apply_string_field( *cfg, key, value ) )
-            {
-                return 1;
-            }
-            return apply_numeric_field( *cfg, key, value );
         }
     }  // namespace
+
+    void scrub_string( std::string& s ) noexcept
+    {
+        s.resize( s.capacity() );
+        if ( !s.empty() )
+        {
+            ::explicit_bzero( s.data(), s.size() );
+        }
+        s.clear();
+    }
 
     bool is_loopback_address( const std::string& host ) noexcept
     {
@@ -170,7 +262,6 @@ namespace telemetry
 
     Status load_bearer_token( const std::string& path, std::string& out_token ) noexcept
     {
-        out_token.clear();
         if ( path.empty() )
         {
             return Status( Errc::Invalid, "token_file path is empty" );
@@ -193,31 +284,34 @@ namespace telemetry
             ::close( fd );
             return Status( Errc::Invalid, "token_file must be a regular file owned by service user with mode <= 0600" );
         }
-        if ( st.st_size <= 0 || st.st_size > 4096 )
+        if ( st.st_size < 0 || st.st_size > static_cast<off_t>( kMaxTokenBytes ) )
         {
             ::close( fd );
-            return Status( Errc::Invalid, "token_file size out of range (1..4096)" );
+            return Status( Errc::Invalid, "token_file size out of range (0..4096)" );
         }
 
-        std::array<char, 4096> buf {};
-        const ssize_t nread = ::read( fd, buf.data(), static_cast<size_t>( st.st_size ) );
-        const int read_err = errno;
+        std::array<char, kMaxTokenBytes + 1u> buf {};
+        size_t nread = 0u;
+        int read_err = 0;
+        const bool read_ok = read_fd_bounded( fd, buf.data(), buf.size(), nread, read_err );
         ::close( fd );
-        if ( nread <= 0 )
+        if ( !read_ok )
         {
+            ::explicit_bzero( buf.data(), buf.size() );
             return Status( Errc::Failed, "read token_file failed", Status::Sys::Errno, read_err );
         }
-        out_token = trim_whitespace( std::string( buf.data(), static_cast<size_t>( nread ) ) );
-        if ( out_token.empty() )
+        if ( nread > kMaxTokenBytes )
         {
-            return Status( Errc::Invalid, "token_file is empty after trimming whitespace" );
+            ::explicit_bzero( buf.data(), buf.size() );
+            return Status( Errc::Invalid, "token_file exceeds 4096 bytes" );
         }
-        return Status();
+        const Status parse_st = parse_bearer_token_bytes( std::string_view( buf.data(), nread ), out_token );
+        ::explicit_bzero( buf.data(), buf.size() );
+        return parse_st;
     }
 
-    Status validate_telemetry_config( const TelemetryConfig& cfg, std::string& out_token ) noexcept
+    Status validate_telemetry_config_fields( const TelemetryConfig& cfg ) noexcept
     {
-        out_token.clear();
         if ( cfg.bind_host.empty() )
         {
             return Status( Errc::Invalid, "bind_host must not be empty" );
@@ -242,7 +336,16 @@ namespace telemetry
         {
             return Status( Errc::Invalid, "sse_interval_ms out of range" );
         }
+        return Status();
+    }
 
+    Status validate_telemetry_config( const TelemetryConfig& cfg, std::string& out_token ) noexcept
+    {
+        const Status field_st = validate_telemetry_config_fields( cfg );
+        if ( !field_st.ok() )
+        {
+            return field_st;
+        }
         const bool loopback = is_loopback_address( cfg.bind_host );
         if ( !loopback && cfg.token_file.empty() )
         {
@@ -252,26 +355,65 @@ namespace telemetry
         {
             return load_bearer_token( cfg.token_file, out_token );
         }
+        scrub_string( out_token );
         return Status();
     }
 
     Status load_telemetry_config( const std::string& path, TelemetryConfig& out_cfg, std::string& out_token )
     {
-        out_cfg = TelemetryConfig {};
-        out_token.clear();
         if ( path.empty() )
         {
             return Status( Errc::Invalid, "config path is empty" );
         }
-        const int rc = ::ini_parse( path.c_str(), &ini_entry_handler, &out_cfg );
-        if ( rc < 0 )
+        const int fd = ::open( path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+        if ( fd < 0 )
         {
-            return Status( Errc::Absent, "cannot open telemetry config file" );
+            return Status( Errc::Absent, "cannot open telemetry config file", Status::Sys::Errno, errno );
         }
-        if ( rc > 0 )
+        struct stat st
+        {};
+        if ( ::fstat( fd, &st ) != 0 )
+        {
+            const int saved_err = errno;
+            ::close( fd );
+            return Status( Errc::Failed, "fstat telemetry config failed", Status::Sys::Errno, saved_err );
+        }
+        if ( !S_ISREG( st.st_mode ) || st.st_size < 0 || st.st_size > static_cast<off_t>( kMaxConfigBytes ) )
+        {
+            ::close( fd );
+            return Status( Errc::Invalid, "telemetry config must be a regular file <= 65536 bytes" );
+        }
+
+        std::string raw( kMaxConfigBytes + 1u, '\0' );
+        size_t nread = 0u;
+        int read_err = 0;
+        const bool read_ok = read_fd_bounded( fd, raw.data(), raw.size(), nread, read_err );
+        ::close( fd );
+        if ( !read_ok )
+        {
+            return Status( Errc::Failed, "read telemetry config failed", Status::Sys::Errno, read_err );
+        }
+        if ( nread > kMaxConfigBytes )
+        {
+            return Status( Errc::Invalid, "telemetry config exceeds 65536 bytes" );
+        }
+
+        TelemetryConfig tmp_cfg {};
+        const int rc = ::ini_parse_string_length( raw.data(), nread, &ini_entry_handler, &tmp_cfg );
+        if ( rc != 0 )
         {
             return Status( Errc::Invalid, "invalid telemetry config key or value" );
         }
-        return validate_telemetry_config( out_cfg, out_token );
+        std::string tmp_token;
+        const Status val_st = validate_telemetry_config( tmp_cfg, tmp_token );
+        if ( !val_st.ok() )
+        {
+            scrub_string( tmp_token );
+            return val_st;
+        }
+        out_cfg = std::move( tmp_cfg );
+        out_token.swap( tmp_token );
+        scrub_string( tmp_token );
+        return Status();
     }
 }  // namespace telemetry

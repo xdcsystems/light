@@ -448,6 +448,22 @@ namespace ipc
         return ring_try_push( ring, msg_type, msg );
     }
 
+    inline bool ring_extract_slot( const RingSlot256& slot,
+                                   uint16_t& out_type,
+                                   uint16_t& out_len,
+                                   uint8_t ( &out_buf )[kRingPayloadMaxBytes] ) noexcept
+    {
+        const uint16_t payload_len = slot.payload_len;
+        if ( payload_len > kRingPayloadMaxBytes )
+        {
+            return false;
+        }
+        out_type = slot.type;
+        out_len = payload_len;
+        std::memcpy( out_buf, slot.payload, payload_len );
+        return true;
+    }
+
     template <uint32_t CapacityPow2>
     inline bool ring_try_pop( MpmcRing256<CapacityPow2>& ring,
                               uint16_t& out_type,
@@ -466,13 +482,9 @@ namespace ipc
             {
                 if ( atomic_cas_acq_rel( ring.tail, pos, pos + 1u ) )
                 {
-                    out_type = slot.type;
-                    out_len = slot.payload_len;
-                    const uint16_t copy_len =
-                        ( out_len <= kRingPayloadMaxBytes ) ? out_len : static_cast<uint16_t>( kRingPayloadMaxBytes );
-                    std::memcpy( out_buf, slot.payload, copy_len );
+                    const bool ok = ring_extract_slot( slot, out_type, out_len, out_buf );
                     atomic_store_release( slot.seq, pos + CapacityPow2 );
-                    return true;
+                    return ok;
                 }
                 continue;
             }

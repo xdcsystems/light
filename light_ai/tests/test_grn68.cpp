@@ -167,6 +167,15 @@ namespace
         std::vector<uint8_t> buf( biocore::grn68_section4_bytes( 4u ), 0u );
         CHECK_EQ( t, biocore::grn68_serialize_section4( m.data(), 4u, buf.data(), buf.size() ), buf.size() );
         CHECK_EQ( t, biocore::grn68_serialize_section4( m.data(), 4u, buf.data(), buf.size() - 1u ), 0u );
+        const double bad_ser[3] = { std::nan( "" ), -0.1, 1.5 };
+        for ( const double v : bad_ser )
+        {
+            std::vector<double> bad_m = m;
+            bad_m[3u] = v;
+            std::vector<uint8_t> sentinel( buf.size(), 0xA5u );
+            CHECK_EQ( t, biocore::grn68_serialize_section4( bad_m.data(), 4u, sentinel.data(), sentinel.size() ), 0u );
+            CHECK_EQ( t, sentinel[0u], 0xA5u );
+        }
         std::vector<double> into( m.size(), 0.75 );
         // Wrong length, out-of-range and NaN values are refused before any write.
         CHECK( t, !biocore::grn68_deserialize_section4( into.data(), 4u, buf.data(), buf.size() - 8u ) );

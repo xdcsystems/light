@@ -105,7 +105,7 @@ namespace
         double upper[4] = {};
         for ( int step = 0; step < 50; ++step )
         {
-            biocore::solve_hines_cn_tree( 4u, parent, cm, ga, g_zero, i_zero, 0.05, vm, diag, rhs, upper );
+            CHECK( t, biocore::solve_hines_cn_tree( 4u, parent, cm, ga, g_zero, i_zero, 0.05, vm, diag, rhs, upper ) );
         }
         const double q_after = vm[0] + vm[1] + vm[2] + vm[3];
         CHECK_NEAR( t, q_after, q_before, 1e-11 );
@@ -422,6 +422,76 @@ namespace
             CHECK( t, ofs.good() );
         }
     }
+    void check_layout_and_hines_guards( TestRun& t )
+    {
+        const uint32_t u32_max = std::numeric_limits<uint32_t>::max();
+        CHECK_EQ( t, biocore::pad_to_warp16( u32_max - 14u ), 0u );
+        CHECK_EQ( t, biocore::pad_to_warp16( u32_max - 15u ), u32_max - 15u );
+        CHECK_EQ( t, biocore::compute_delay_ring_depth( 0x80000001u, 0u ), 0u );
+        CHECK_EQ( t, biocore::compute_delay_ring_depth( 0x40000000u, 0x40000001u ), 0u );
+
+        const biocore::BucketSpec b16{ 16u, 3u };
+        CHECK( t, !biocore::compute_l2_budget( nullptr, 1u, 64u, 32u ).within_l2_budget );
+        CHECK( t, !biocore::compute_l2_budget( &b16, 1u, 64u, 0u ).within_l2_budget );
+        const biocore::LayoutBudgetResult sat = biocore::compute_l2_budget( &b16, 1u, u32_max, 32u );
+        CHECK( t, !sat.within_l2_budget );
+        CHECK_EQ( t, sat.w_hot_bytes, u32_max );
+
+        const int32_t p1[1] = { -1 };
+        const double cm_zero[1] = { 0.0 };
+        const double cm_one[1] = { 1.0 };
+        const double z1[1] = { 0.0 };
+        double vm1[1] = { -65.0 };
+        double d1[1] = {};
+        double r1[1] = {};
+        double u1[1] = {};
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        CHECK( t, !biocore::solve_hines_cn_tree( 0u, p1, cm_one, z1, z1, z1, 0.05, vm1, d1, r1, u1 ) );
+        CHECK( t, !biocore::solve_hines_cn_tree( 1u, nullptr, cm_one, z1, z1, z1, 0.05, vm1, d1, r1, u1 ) );
+        CHECK( t, !biocore::solve_hines_cn_tree( 1u, p1, cm_one, z1, z1, z1, 0.0, vm1, d1, r1, u1 ) );
+        CHECK( t, !biocore::solve_hines_cn_tree( 1u, p1, cm_one, z1, z1, z1, nan, vm1, d1, r1, u1 ) );
+        CHECK( t, !biocore::solve_hines_cn_tree( 1u, p1, cm_zero, z1, z1, z1, 0.05, vm1, d1, r1, u1 ) );
+
+        const double rl_nan = biocore::rush_larsen_step( nan, 1.0, 1.0, 0.05 );
+        const double rl_ovf = biocore::rush_larsen_step( 0.5, 1.0e308, 1.0e308, 0.05 );
+        CHECK( t, std::isfinite( rl_nan ) && rl_nan >= 0.0 && rl_nan <= 1.0 );
+        CHECK( t, std::isfinite( rl_ovf ) && rl_ovf >= 0.0 && rl_ovf <= 1.0 );
+
+        biocore::IonMolarPool bad_pool{ { -0.5, nan, 0.001, 0.10 }, { 1.45, 0.04, 0.020, 1.20 } };
+        CHECK_EQ( t, biocore::apply_conservative_ion_flux( bad_pool, biocore::kIonNa, 0.05 ), 0.0 );
+        CHECK_EQ( t, biocore::apply_conservative_ion_flux( bad_pool, biocore::kIonK, 0.05 ), 0.0 );
+        const double bad_ref[4] = { nan, 0.0, 1.0, 1.0 };
+        double out_delta[4] = { 1.0, 1.0, 1.0, 1.0 };
+        biocore::renormalize_ion_pools_fp64( &bad_pool, 1u, nullptr, out_delta );
+        biocore::renormalize_ion_pools_fp64( &bad_pool, 1u, bad_ref, nullptr );
+        biocore::renormalize_ion_pools_fp64( &bad_pool, 1u, bad_ref, out_delta );
+        CHECK_EQ( t, out_delta[0], 0.0 );
+        CHECK_EQ( t, out_delta[1], 0.0 );
+    }
+
+    void check_curator_config_and_clock_guards( TestRun& t )
+    {
+        biocore::CuratorVoiceConfig bad_cfg{};
+        bad_cfg.min_voice_energy = -1.0;
+        bad_cfg.initiation_energy_cost = std::numeric_limits<double>::quiet_NaN();
+        bad_cfg.energy_recovery_per_sec = -5.0;
+        const biocore::CuratorVoice cv( bad_cfg );
+        CHECK( t, std::isfinite( cv.config().min_voice_energy ) && cv.config().min_voice_energy >= 0.0 );
+        CHECK( t, std::isfinite( cv.config().initiation_energy_cost ) && cv.config().initiation_energy_cost >= 0.0 );
+        CHECK( t, std::isfinite( cv.config().energy_recovery_per_sec ) && cv.config().energy_recovery_per_sec >= 0.0 );
+
+        biocore::CuratorVoice clock_cv{};
+        biocore::CuratorInputs in = proactive_inputs( 100uLL * biocore::kNsPerMin );
+        CHECK_EQ( t, clock_cv.evaluate( in, 1.0 ).proactive_allowed, 1u );
+        const uint64_t cd_start = clock_cv.state().cooldown_remaining_ns;
+        in.now_ns = ( 100uLL * biocore::kNsPerMin ) - ( 10uLL * biocore::kNsPerSec );
+        CHECK_EQ( t, clock_cv.evaluate( in, 1.0 ).proactive_allowed, 0u );
+        const uint64_t cd_after_back = clock_cv.state().cooldown_remaining_ns;
+        CHECK_EQ( t, cd_after_back, cd_start - biocore::kNsPerSec );
+        in.now_ns = ( 100uLL * biocore::kNsPerMin ) + biocore::kNsPerSec;
+        CHECK_EQ( t, clock_cv.evaluate( in, 1.0 ).proactive_allowed, 0u );
+        CHECK_EQ( t, clock_cv.state().cooldown_remaining_ns, cd_after_back - biocore::kNsPerSec );
+    }
 }  // namespace
 
 void test_biocore( TestRun& t )
@@ -431,5 +501,7 @@ void test_biocore( TestRun& t )
     check_curator_voice_anti_spam( t );
     check_curator_voice_reboot( t );
     check_curator_caps_survive_reboot( t );
+    check_layout_and_hines_guards( t );
+    check_curator_config_and_clock_guards( t );
     check_backend_and_roundtrip( t );
 }

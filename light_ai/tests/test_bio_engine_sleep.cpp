@@ -241,6 +241,7 @@ namespace
         biocore::BioEngine e2 {};
         CHECK_EQ( t, static_cast<uint8_t>( e2.init( cold, 16u, 48u, 64u ).code() ), invalid );
         CHECK_EQ( t, static_cast<uint8_t>( e2.run_sleep_consolidation().code() ), static_cast<uint8_t>( Errc::Failed ) );
+        CHECK( t, e2.phase() == biocore::SleepPhase::kIdle );
     }
 }  // namespace
 

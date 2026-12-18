@@ -6,6 +6,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/log.hpp"
@@ -53,31 +54,32 @@ namespace
 
 int main( int argc, char** argv )
 {
-    std::string config_path;
-    bool help_only = false;
-    if ( !parse_cli( std::vector<std::string>( argv, argv + argc ), config_path, help_only ) )
-    {
-        print_usage();
-        return kExitBadCli;
-    }
-    if ( help_only )
-    {
-        print_usage();
-        return kExitOk;
-    }
-
     const Log log( std::cout, std::cerr, Log::Level::Info );
-    telemetry::TelemetryConfig cfg;
     std::string token;
-    const Status cfg_st = telemetry::load_telemetry_config( config_path, cfg, token );
-    if ( !cfg_st.ok() )
-    {
-        log.error() << "Telemetry config error (" << config_path << "): " << cfg_st << "\n";
-        return kExitStartup;
-    }
-
     try
     {
+        std::string config_path;
+        bool help_only = false;
+        if ( !parse_cli( std::vector<std::string>( argv, argv + argc ), config_path, help_only ) )
+        {
+            print_usage();
+            return kExitBadCli;
+        }
+        if ( help_only )
+        {
+            print_usage();
+            return kExitOk;
+        }
+
+        telemetry::TelemetryConfig cfg;
+        const Status cfg_st = telemetry::load_telemetry_config( config_path, cfg, token );
+        if ( !cfg_st.ok() )
+        {
+            telemetry::scrub_string( token );
+            log.error() << "Telemetry config error (" << config_path << "): " << cfg_st << "\n";
+            return kExitStartup;
+        }
+
         const ProcessEnv env;
 #ifdef LIGHT_AI_DEPS_LIB_PREFIX
         constexpr std::string_view deps_prefix = LIGHT_AI_DEPS_LIB_PREFIX;
@@ -87,13 +89,15 @@ int main( int argc, char** argv )
         const Status rpath_st = light_ai::sys::verify_ffmpeg_rpath( deps_prefix, log );
         if ( !rpath_st.ok() )
         {
+            telemetry::scrub_string( token );
             log.error() << "RPATH verification failed: " << rpath_st << "\n";
             return kExitStartup;
         }
         StopFlag stop;
         SignalWaiter waiter( env, stop );
         telemetry::TelemetryShmReader shm_reader( cfg.shm_name );
-        telemetry::TelemetryHttpServer server( cfg, token, shm_reader, log );
+        telemetry::TelemetryHttpServer server( cfg, std::move( token ), shm_reader, log );
+        telemetry::scrub_string( token );
         const Status st = server.start();
         if ( !st.ok() )
         {
@@ -109,6 +113,7 @@ int main( int argc, char** argv )
     }
     catch ( const std::exception& ex )
     {
+        telemetry::scrub_string( token );
         log.error() << "Fatal telemetry error: " << ex.what() << "\n";
         return kExitFatal;
     }

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +23,9 @@
 
 namespace
 {
+    constexpr uint32_t kMaxEintrRetries = 64u;
+    constexpr uint64_t kMaxBionFileBytes = 64uLL * 1024uLL * 1024uLL;  // 64 MiB upper cap for .bion snapshots
+
     std::string join_path( const std::string& dir, const char* const name )
     {
         if ( dir.empty() )
@@ -44,6 +49,62 @@ namespace
         return ( slot == biocore::BionSlotId::SlotB ) ? "slot_B.bion.tmp" : "slot_A.bion.tmp";
     }
 
+    int open_retry( const char* const path, const int flags, const mode_t mode ) noexcept
+    {
+        for ( uint32_t i = 0u; i < kMaxEintrRetries; ++i )
+        {
+            const int fd = ::open( path, flags, mode );
+            if ( fd >= 0 || errno != EINTR )
+            {
+                return fd;
+            }
+        }
+        errno = EINTR;
+        return -1;
+    }
+
+    int fsync_retry( const int fd ) noexcept
+    {
+        for ( uint32_t i = 0u; i < kMaxEintrRetries; ++i )
+        {
+            const int rc = ::fsync( fd );
+            if ( rc == 0 || errno != EINTR )
+            {
+                return rc;
+            }
+        }
+        errno = EINTR;
+        return -1;
+    }
+
+    int fdatasync_retry( const int fd ) noexcept
+    {
+        for ( uint32_t i = 0u; i < kMaxEintrRetries; ++i )
+        {
+            const int rc = ::fdatasync( fd );
+            if ( rc == 0 || errno != EINTR )
+            {
+                return rc;
+            }
+        }
+        errno = EINTR;
+        return -1;
+    }
+
+    bool alloc_read_buf( const size_t file_len, std::vector<uint8_t>& out ) noexcept
+    {
+        try
+        {
+            out.resize( file_len );
+            return true;
+        }
+        catch ( const std::bad_alloc& )
+        {
+            out.clear();
+            return false;
+        }
+    }
+
     bool file_exists_non_enoent( const std::string& path ) noexcept
     {
         struct stat st{};
@@ -53,30 +114,70 @@ namespace
     Status write_all_fd( const int fd, const uint8_t* const data, const uint64_t len ) noexcept
     {
         uint64_t written = 0uLL;
-        while ( written < len )
+        uint32_t eintr_retries = 0u;
+        while ( written < len && eintr_retries < kMaxEintrRetries )
         {
             const ssize_t n = ::write( fd, data + written, static_cast<size_t>( len - written ) );
             if ( n < 0 )
             {
                 if ( errno == EINTR )
                 {
+                    ++eintr_retries;
                     continue;
                 }
                 return errno_status( Errc::Failed, "bion_ab_writer write failed", errno );
             }
+            if ( n == 0 )
+            {
+                return errno_status( Errc::Failed, "bion_ab_writer write returned 0 bytes", EIO );
+            }
             written += static_cast<uint64_t>( n );
+        }
+        if ( written < len )
+        {
+            return errno_status( Errc::Failed, "bion_ab_writer write exceeded EINTR retries", EINTR );
+        }
+        return {};
+    }
+
+    Status read_exact_fd( const int fd, uint8_t* const dst, const size_t file_len ) noexcept
+    {
+        size_t pos = 0u;
+        uint32_t eintr_retries = 0u;
+        while ( pos < file_len && eintr_retries < kMaxEintrRetries )
+        {
+            const ssize_t n = ::read( fd, dst + pos, file_len - pos );
+            if ( n < 0 )
+            {
+                if ( errno == EINTR )
+                {
+                    ++eintr_retries;
+                    continue;
+                }
+                return errno_status( Errc::Failed, "bion_ab_writer read failed", errno );
+            }
+            if ( n == 0 )
+            {
+                break;
+            }
+            pos += static_cast<size_t>( n );
+        }
+        if ( pos != file_len )
+        {
+            const int err = ( eintr_retries >= kMaxEintrRetries ) ? EINTR : EIO;
+            return errno_status( Errc::Failed, "bion_ab_writer short read or EINTR limit exceeded", err );
         }
         return {};
     }
 
     Status fsync_dir( const std::string& dir_path ) noexcept
     {
-        const int dir_fd = ::open( dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+        const int dir_fd = open_retry( dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0 );
         if ( dir_fd < 0 )
         {
             return errno_status( Errc::Failed, "bion_ab_writer open dir for fsync failed", errno );
         }
-        const int rc = ::fsync( dir_fd );
+        const int rc = fsync_retry( dir_fd );
         const int saved_err = errno;
         ::close( dir_fd );
         if ( rc != 0 )
@@ -89,7 +190,7 @@ namespace
     Status read_whole_file( const std::string& path, std::vector<uint8_t>& out )
     {
         out.clear();
-        const int fd = ::open( path.c_str(), O_RDONLY | O_CLOEXEC );
+        const int fd = open_retry( path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0 );
         if ( fd < 0 )
         {
             const Errc ec = ( errno == ENOENT ) ? Errc::Absent : Errc::Failed;
@@ -97,43 +198,38 @@ namespace
         }
 
         struct stat st{};
-        if ( ::fstat( fd, &st ) != 0 || st.st_size < 0 )
+        if ( ::fstat( fd, &st ) != 0 )
         {
             const int err = errno;
             ::close( fd );
             return errno_status( Errc::Failed, "bion_ab_writer fstat failed", err );
         }
-        if ( !S_ISREG( st.st_mode ) )
+        if ( !S_ISREG( st.st_mode ) || st.st_size < 0 )
         {
             ::close( fd );
             return make_status( Errc::Failed, "bion_ab_writer path is not a regular file" );
         }
 
-        const auto file_len = static_cast<size_t>( st.st_size );
-        out.resize( file_len );
-        size_t pos = 0u;
-        while ( pos < file_len )
+        const auto file_bytes = static_cast<uint64_t>( st.st_size );
+        if ( file_bytes > kMaxBionFileBytes )
         {
-            const ssize_t n = ::read( fd, out.data() + pos, file_len - pos );
-            if ( n < 0 )
-            {
-                if ( errno == EINTR )
-                {
-                    continue;
-                }
-                const int err = errno;
-                ::close( fd );
-                out.clear();
-                return errno_status( Errc::Failed, "bion_ab_writer read failed", err );
-            }
-            if ( n == 0 )
-            {
-                break;
-            }
-            pos += static_cast<size_t>( n );
+            ::close( fd );
+            return make_status( Errc::Invalid, "bion_ab_writer file exceeds maximum .bion size" );
         }
+        const auto file_len = static_cast<size_t>( file_bytes );
+        if ( !alloc_read_buf( file_len, out ) )
+        {
+            ::close( fd );
+            return make_status( Errc::NoMemory, "bion_ab_writer out of memory reading file" );
+        }
+
+        const Status rd = read_exact_fd( fd, out.data(), file_len );
         ::close( fd );
-        out.resize( pos );
+        if ( !rd.ok() )
+        {
+            out.clear();
+            return rd;
+        }
         return {};
     }
 
@@ -141,8 +237,12 @@ namespace
     {
         const std::string tmp_a = join_path( state_dir, "slot_A.bion.tmp" );
         const std::string tmp_b = join_path( state_dir, "slot_B.bion.tmp" );
-        ::unlink( tmp_a.c_str() );
-        ::unlink( tmp_b.c_str() );
+        const bool unlinked_a = ( ::unlink( tmp_a.c_str() ) == 0 );
+        const bool unlinked_b = ( ::unlink( tmp_b.c_str() ) == 0 );
+        if ( unlinked_a || unlinked_b )
+        {
+            static_cast<void>( fsync_dir( state_dir ) );
+        }
     }
 
     Status try_load_validated_file( const std::string& path,
@@ -294,8 +394,22 @@ namespace biocore
         {
             return errno_status( Errc::Failed, "bion_ab_writer statvfs failed", errno );
         }
-        const uint64_t avail_bytes = static_cast<uint64_t>( vfs.f_bavail ) * static_cast<uint64_t>( vfs.f_frsize );
-        const uint64_t required = ( 2uLL * file_len ) + config_.min_free_margin_bytes;
+        const uint64_t block_size =
+            ( vfs.f_frsize != 0u ) ? static_cast<uint64_t>( vfs.f_frsize ) : static_cast<uint64_t>( vfs.f_bsize );
+        const uint64_t avail_blocks = static_cast<uint64_t>( vfs.f_bavail );
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        const bool avail_overflow = ( block_size != 0uLL ) && ( avail_blocks > ( max_u64 / block_size ) );
+        const uint64_t avail_bytes = avail_overflow ? max_u64 : ( avail_blocks * block_size );
+        if ( file_len > ( max_u64 / 2uLL ) )
+        {
+            return errno_status( Errc::NoMemory, "bion_ab_writer file_len overflows space check", ENOSPC );
+        }
+        const uint64_t two_files = 2uLL * file_len;
+        if ( config_.min_free_margin_bytes > ( max_u64 - two_files ) )
+        {
+            return errno_status( Errc::NoMemory, "bion_ab_writer required space overflows uint64", ENOSPC );
+        }
+        const uint64_t required = two_files + config_.min_free_margin_bytes;
         if ( avail_bytes < required )
         {
             return errno_status( Errc::NoMemory, "bion_ab_writer insufficient free space for atomic A/B", ENOSPC );
@@ -305,12 +419,12 @@ namespace biocore
 
     Status BionAbWriter::write_slot_atomic( const BionSlotId slot,
                                             const uint8_t* const file_bytes,
-                                            const uint64_t file_len ) const
+                                            const uint64_t file_len )
     {
         const std::string tmp_path = join_path( config_.state_dir, slot_tmp_filename( slot ) );
         const std::string dst_path = join_path( config_.state_dir, slot_filename( slot ) );
 
-        const int fd = ::open( tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640 );
+        const int fd = open_retry( tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640 );
         if ( fd < 0 )
         {
             return errno_status( Errc::Failed, "bion_ab_writer open tmp failed", errno );
@@ -324,14 +438,20 @@ namespace biocore
             return wr;
         }
 
-        if ( ::fdatasync( fd ) != 0 )
+        if ( fdatasync_retry( fd ) != 0 )
         {
             const int err = errno;
             ::close( fd );
             ::unlink( tmp_path.c_str() );
             return errno_status( Errc::Failed, "bion_ab_writer fdatasync failed", err );
         }
-        ::close( fd );
+        const int crc = ::close( fd );
+        if ( crc != 0 && errno != EINTR )
+        {
+            const int err = errno;
+            ::unlink( tmp_path.c_str() );
+            return errno_status( Errc::Failed, "bion_ab_writer close tmp failed", err );
+        }
 
         if ( ::rename( tmp_path.c_str(), dst_path.c_str() ) != 0 )
         {
@@ -340,7 +460,13 @@ namespace biocore
             return errno_status( Errc::Failed, "bion_ab_writer rename failed", err );
         }
 
-        return fsync_dir( config_.state_dir );
+        const Status dir_st = fsync_dir( config_.state_dir );
+        if ( !dir_st.ok() )
+        {
+            ready_for_writes_ = false;
+            return dir_st;
+        }
+        return {};
     }
 
     Status BionAbWriter::write_next_slot( const uint8_t* const file_bytes,
@@ -455,9 +581,16 @@ namespace biocore
             return bk_st;
         }
 
-        // Restore slot_A.bion atomically when NVMe space permits; still return valid backup bytes if NVMe is full.
+        // Restore slot_A.bion atomically when NVMe space permits; still return valid backup bytes if restore fails.
+        // Arm before write_slot_atomic so a post-rename fsync_dir() failure keeps ready_for_writes_ == false, while
+        // a non-NoMemory statvfs I/O failure also leaves ready_for_writes_ == false.
         BionSlotId restored_slot = BionSlotId::None;
-        if ( check_free_space( bk_bytes.size() ).ok() )
+        const Status space_st = check_free_space( bk_bytes.size() );
+        if ( space_st.ok() || space_st.code() == Errc::NoMemory )
+        {
+            ready_for_writes_ = true;
+        }
+        if ( space_st.ok() )
         {
             const Status restored = write_slot_atomic( BionSlotId::SlotA, bk_bytes.data(), bk_bytes.size() );
             if ( restored.ok() )
@@ -473,7 +606,6 @@ namespace biocore
         active_slot_ = restored_slot;
         active_generation_id_ = bk_gen;
         has_generation_ = true;
-        ready_for_writes_ = true;
         return {};
     }
 

@@ -387,10 +387,42 @@ namespace
         biocore::CpuNeonFp64Backend cpu{};
         CHECK( t, cpu.init( { 1u, 1u, 0u, 10u, nullptr } ).ok() );
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        CHECK( t, cpu.push_consolidated_topology_sync( &nan, 1u ).ok() );
+        const double huge = 1.0e40;
+        CHECK_EQ( t, cpu.push_consolidated_topology_sync( &nan, 1u ).code(), Errc::Invalid );
+        CHECK_EQ( t, cpu.push_consolidated_topology_sync( &huge, 1u ).code(), Errc::Invalid );
+        cpu.debug_perturb_ion( 0u, 0u, nan );
         std::vector<uint8_t> bytes( 10u, 1u );
         CHECK_EQ( t, cpu.export_bion_v15( 1uLL, 0uLL, bytes ).code(), Errc::Invalid );
         CHECK( t, bytes.empty() );
+    }
+
+    void check_transactional_init_and_step_guards( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend cpu{};
+        CHECK( t, cpu.init( { 2u, 6u, 2u, 10u, nullptr } ).ok() );
+        uint32_t spikes = 0u;
+        CHECK( t, run_block( cpu, 0, 0.5f, true, spikes ).ok() );
+        const uint64_t ref = cpu.compute_state_digest().fnv1a_64;
+
+        // Failed init() must leave prior initialized state untouched.
+        CHECK_EQ( t, cpu.init( { 0u, 0u, 0u, 0u, nullptr } ).code(), Errc::Invalid );
+        CHECK( t, cpu.initialized() );
+        CHECK_EQ( t, cpu.compute_state_digest().fnv1a_64, ref );
+
+        // Invalid step_fused() preconditions must leave out metrics untouched.
+        biocore::FastStepMetrics m{};
+        m.spike_count = 77u;
+        const biocore::FastStepConfig bad_cfg{ 0.0, 0u, 0.0f, 1u, 0u, { 0u, 0u } };
+        CHECK_EQ( t, cpu.step_fused( bad_cfg, biocore::SensorySpikeBatch{}, -1, -1, m ).code(), Errc::Invalid );
+        CHECK_EQ( t, m.spike_count, 77u );
+
+        // Non-finite ion fault fails closed, clears initialized_, and leaves out metrics untouched.
+        cpu.debug_perturb_ion( 0u, 0u, std::numeric_limits<double>::quiet_NaN() );
+        const biocore::FastStepConfig ok_cfg{ 0.05, 1u, 0.0f, 1u, 0u, { 0u, 0u } };
+        CHECK_EQ( t, cpu.step_fused( ok_cfg, biocore::SensorySpikeBatch{}, -1, -1, m ).code(), Errc::Failed );
+        CHECK( t, !cpu.initialized() );
+        CHECK_EQ( t, m.spike_count, 77u );
+        CHECK_EQ( t, cpu.step_fused( ok_cfg, biocore::SensorySpikeBatch{}, -1, -1, m ).code(), Errc::Invalid );
     }
 
     void check_import_keeps_voice_config( TestRun& t )
@@ -479,6 +511,7 @@ void test_biocore_state( TestRun& t )
     check_digest_coverage( t );
     check_failed_import_is_atomic( t );
     check_damaged_state_is_not_exported( t );
+    check_transactional_init_and_step_guards( t );
     check_import_keeps_voice_config( t );
     check_live_connectome_guard( t );
     check_mali_request_is_logged( t );

@@ -3,6 +3,7 @@
 // Non-cyclic CRC32C calculation and strict structural validation for .bion v15 snapshots.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -78,6 +79,13 @@ namespace
              header.active_compartments > bion::kMaxCompsPool || header.active_synapses > bion::kMaxSynapsesPool )
         {
             return make_status( Errc::Invalid, "bion v15 active topology counts out of pool bounds" );
+        }
+        for ( const double v : header.m_total_ref_mol )
+        {
+            if ( !std::isfinite( v ) || v < 0.0 )
+            {
+                return make_status( Errc::Invalid, "bion v15 m_total_ref_mol must be finite and non-negative" );
+            }
         }
         return {};
     }

@@ -17,9 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <locale>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "http_server.hpp"
@@ -38,7 +40,17 @@ namespace telemetry
             return static_cast<uint64_t>( std::chrono::duration_cast<std::chrono::milliseconds>( now ).count() );
         }
 
-        bool iequals_ascii( const std::string& a, const char* const b ) noexcept
+        bool is_tchar( const unsigned char c ) noexcept
+        {
+            if ( ( c >= '0' && c <= '9' ) || ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) )
+            {
+                return true;
+            }
+            constexpr std::string_view extra_tchars = "!#$%&'*+-.^_`|~";
+            return extra_tchars.find( static_cast<char>( c ) ) != std::string_view::npos;
+        }
+
+        bool iequals_ascii_sv( const std::string_view a, const char* const b ) noexcept
         {
             const size_t len = std::strlen( b );
             if ( a.size() != len )
@@ -57,38 +69,148 @@ namespace telemetry
             return true;
         }
 
-        std::string trim_ows( const std::string& s )
+        std::string_view trim_ows_sv( const std::string_view s ) noexcept
         {
             size_t b = 0u;
-            while ( b < s.size() && ( s[b] == ' ' || s[b] == '\t' || s[b] == '\r' ) )
+            while ( b < s.size() && ( s[b] == ' ' || s[b] == '\t' ) )
             {
                 ++b;
             }
             size_t e = s.size();
-            while ( e > b && ( s[e - 1u] == ' ' || s[e - 1u] == '\t' || s[e - 1u] == '\r' ) )
+            while ( e > b && ( s[e - 1u] == ' ' || s[e - 1u] == '\t' ) )
             {
                 --e;
             }
             return s.substr( b, e - b );
         }
 
-        bool parse_request_line( const std::string& line, std::string& out_method, std::string& out_path )
+        bool validate_request_line( const std::string& line, std::string& out_method, std::string& out_path )
         {
+            for ( const char ch : line )
+            {
+                const unsigned char uc = static_cast<unsigned char>( ch );
+                if ( uc < 0x20u || uc == 0x7fu )
+                {
+                    return false;
+                }
+            }
             const size_t sp1 = line.find( ' ' );
-            if ( sp1 == std::string::npos )
+            if ( sp1 == std::string::npos || sp1 == 0u )
             {
                 return false;
             }
             const size_t sp2 = line.find( ' ', sp1 + 1u );
-            if ( sp2 == std::string::npos )
+            if ( sp2 == std::string::npos || line.find( ' ', sp2 + 1u ) != std::string::npos )
             {
                 return false;
             }
-            out_method = line.substr( 0u, sp1 );
-            const std::string target = line.substr( sp1 + 1u, sp2 - ( sp1 + 1u ) );
+            const std::string_view method( line.data(), sp1 );
+            for ( const char ch : method )
+            {
+                if ( !is_tchar( static_cast<unsigned char>( ch ) ) )
+                {
+                    return false;
+                }
+            }
+            const std::string_view target( line.data() + sp1 + 1u, sp2 - ( sp1 + 1u ) );
+            if ( target.empty() || target[0] != '/' )
+            {
+                return false;
+            }
+            const std::string_view version( line.data() + sp2 + 1u, line.size() - ( sp2 + 1u ) );
+            if ( version != "HTTP/1.1" && version != "HTTP/1.0" )
+            {
+                return false;
+            }
             const size_t q = target.find( '?' );
-            out_path = ( q == std::string::npos ) ? target : target.substr( 0u, q );
-            return !out_method.empty() && !out_path.empty();
+            const std::string_view path = ( q == std::string_view::npos ) ? target : target.substr( 0u, q );
+            out_method.assign( method.data(), method.size() );
+            out_path.assign( path.data(), path.size() );
+            return true;
+        }
+
+        bool validate_header_chars( const std::string_view name, const std::string_view val ) noexcept
+        {
+            for ( const char ch : name )
+            {
+                if ( !is_tchar( static_cast<unsigned char>( ch ) ) )
+                {
+                    return false;
+                }
+            }
+            for ( const char ch : val )
+            {
+                const unsigned char uc = static_cast<unsigned char>( ch );
+                if ( ( uc < 0x20u && uc != '\t' ) || uc == 0x7fu )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool validate_single_header( const std::string_view line, bool& saw_content_length, bool& saw_authorization ) noexcept
+        {
+            if ( line.empty() || line[0] == ' ' || line[0] == '\t' )
+            {
+                return false;
+            }
+            if ( line.find( '\r' ) != std::string_view::npos || line.find( '\n' ) != std::string_view::npos ||
+                    line.find( '\0' ) != std::string_view::npos )
+            {
+                return false;
+            }
+            const size_t colon = line.find( ':' );
+            if ( colon == std::string_view::npos || colon == 0u )
+            {
+                return false;
+            }
+            const std::string_view name = line.substr( 0u, colon );
+            const std::string_view val = line.substr( colon + 1u );
+            if ( !validate_header_chars( name, val ) )
+            {
+                return false;
+            }
+            if ( iequals_ascii_sv( name, "transfer-encoding" ) )
+            {
+                return false;
+            }
+            if ( iequals_ascii_sv( name, "content-length" ) )
+            {
+                if ( saw_content_length || trim_ows_sv( val ) != "0" )
+                {
+                    return false;
+                }
+                saw_content_length = true;
+            }
+            if ( iequals_ascii_sv( name, "authorization" ) )
+            {
+                if ( saw_authorization )
+                {
+                    return false;
+                }
+                saw_authorization = true;
+            }
+            return true;
+        }
+
+        bool validate_headers( const std::string& headers ) noexcept
+        {
+            bool saw_content_length = false;
+            bool saw_authorization = false;
+            size_t pos = 0u;
+            while ( pos < headers.size() )
+            {
+                const size_t crlf = headers.find( "\r\n", pos );
+                const size_t end = ( crlf == std::string::npos ) ? headers.size() : crlf;
+                const std::string_view line( headers.data() + pos, end - pos );
+                pos = ( crlf == std::string::npos ) ? headers.size() : ( crlf + 2u );
+                if ( !validate_single_header( line, saw_content_length, saw_authorization ) )
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         std::string extract_bearer_token( const std::string& headers )
@@ -98,22 +220,23 @@ namespace telemetry
             {
                 const size_t crlf = headers.find( "\r\n", pos );
                 const size_t end = ( crlf == std::string::npos ) ? headers.size() : crlf;
-                const std::string line = headers.substr( pos, end - pos );
+                const std::string_view line( headers.data() + pos, end - pos );
                 pos = ( crlf == std::string::npos ) ? headers.size() : ( crlf + 2u );
 
                 const size_t colon = line.find( ':' );
-                if ( colon == std::string::npos )
+                if ( colon == std::string_view::npos )
                 {
                     continue;
                 }
-                if ( !iequals_ascii( line.substr( 0u, colon ), "authorization" ) )
+                if ( !iequals_ascii_sv( line.substr( 0u, colon ), "authorization" ) )
                 {
                     continue;
                 }
-                const std::string val = trim_ows( line.substr( colon + 1u ) );
-                if ( val.size() > 7u && iequals_ascii( val.substr( 0u, 7u ), "bearer " ) )
+                const std::string_view val = trim_ows_sv( line.substr( colon + 1u ) );
+                if ( val.size() > 7u && iequals_ascii_sv( val.substr( 0u, 7u ), "bearer " ) )
                 {
-                    return trim_ows( val.substr( 7u ) );
+                    const std::string_view tok = trim_ows_sv( val.substr( 7u ) );
+                    return std::string( tok.data(), tok.size() );
                 }
                 return {};
             }
@@ -198,15 +321,15 @@ namespace telemetry
                 "HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
 
-        int bind_telemetry_socket( const std::string& resolved_host, const uint16_t port, uint16_t& out_port, Status& out_err ) noexcept
+        int bind_telemetry_socket( const char* const resolved_host, const uint16_t port, uint16_t& out_port, Status& out_err ) noexcept
         {
             in_addr a4 {};
-            if ( ::inet_pton( AF_INET, resolved_host.c_str(), &a4 ) == 1 )
+            if ( ::inet_pton( AF_INET, resolved_host, &a4 ) == 1 )
             {
                 return create_and_bind_v4( a4, port, out_port, out_err );
             }
             in6_addr a6 {};
-            if ( ::inet_pton( AF_INET6, resolved_host.c_str(), &a6 ) == 1 )
+            if ( ::inet_pton( AF_INET6, resolved_host, &a6 ) == 1 )
             {
                 return create_and_bind_v6( a6, port, out_port, out_err );
             }
@@ -217,16 +340,26 @@ namespace telemetry
 
     TelemetryHttpServer::TelemetryHttpServer(
             TelemetryConfig cfg, std::string expected_token, TelemetryShmReader& shm_reader, const Log& log ) noexcept
-      : cfg_( std::move( cfg ) ), expected_token_( std::move( expected_token ) ), shm_reader_( shm_reader ), log_( log )
-    {}
+      : cfg_( std::move( cfg ) ), shm_reader_( shm_reader ), log_( log )
+    {
+        expected_token_.swap( expected_token );
+        scrub_string( expected_token );
+    }
 
-    TelemetryHttpServer::~TelemetryHttpServer() { close_all(); }
+    TelemetryHttpServer::~TelemetryHttpServer()
+    {
+        close_all();
+        if ( !expected_token_.empty() )
+        {
+            ::explicit_bzero( expected_token_.data(), expected_token_.size() );
+        }
+        scrub_string( expected_token_ );
+    }
 
     Status TelemetryHttpServer::start() noexcept
     {
         close_all();
-        std::string token_unused;
-        const Status cfg_st = validate_telemetry_config( cfg_, token_unused );
+        const Status cfg_st = validate_telemetry_config_fields( cfg_ );
         if ( !cfg_st.ok() )
         {
             return cfg_st;
@@ -237,7 +370,7 @@ namespace telemetry
             return Status( Errc::Invalid, "non-loopback bind_host requires non-empty Bearer token" );
         }
 
-        const std::string resolved_host = ( cfg_.bind_host == "localhost" ) ? std::string( "127.0.0.1" ) : cfg_.bind_host;
+        const char* const resolved_host = ( cfg_.bind_host == "localhost" ) ? "127.0.0.1" : cfg_.bind_host.c_str();
         Status bind_err;
         const int raw_fd = bind_telemetry_socket( resolved_host, cfg_.port, bound_port_, bind_err );
         if ( raw_fd < 0 )
@@ -276,6 +409,7 @@ namespace telemetry
         conn.rx_buf.clear();
         conn.tx_buf.clear();
         conn.tx_offset = 0u;
+        conn.accepted_ms = 0u;
         conn.last_progress_ms = 0u;
         conn.is_sse = false;
         conn.close_after_tx = false;
@@ -292,7 +426,7 @@ namespace telemetry
     }
 
     void TelemetryHttpServer::queue_response( ClientConn& conn, const int code, const char* const reason, const char* const content_type,
-            const char* const extra_headers, const std::string& body, const bool keep_open, const uint64_t now_ms ) noexcept
+            const char* const extra_headers, const std::string& body, const bool keep_open, const uint64_t now_ms )
     {
         std::ostringstream oss;
         oss.imbue( std::locale::classic() );
@@ -380,6 +514,7 @@ namespace telemetry
                     slot.rx_buf.clear();
                     slot.tx_buf.clear();
                     slot.tx_offset = 0u;
+                    slot.accepted_ms = now_ms;
                     slot.last_progress_ms = now_ms;
                     slot.is_sse = false;
                     slot.close_after_tx = false;
@@ -395,7 +530,7 @@ namespace telemetry
         }
     }
 
-    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string& path, const uint64_t now_ms ) noexcept
+    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string& path, const uint64_t now_ms )
     {
         if ( path == "/health" )
         {
@@ -454,7 +589,7 @@ namespace telemetry
         queue_response( conn, 404, "Not Found", "application/json", nullptr, "{\"error\":\"not_found\"}\n", false, now_ms );
     }
 
-    void TelemetryHttpServer::process_request( ClientConn& conn, const uint64_t now_ms ) noexcept
+    void TelemetryHttpServer::process_request( ClientConn& conn, const uint64_t now_ms )
     {
         const size_t eoh = conn.rx_buf.find( "\r\n\r\n" );
         if ( eoh == std::string::npos )
@@ -464,10 +599,11 @@ namespace telemetry
         const size_t line_end = conn.rx_buf.find( "\r\n" );
         const std::string req_line = conn.rx_buf.substr( 0u, line_end );
         const std::string headers = ( line_end + 2u < eoh ) ? conn.rx_buf.substr( line_end + 2u, eoh - ( line_end + 2u ) ) : std::string();
+        conn.rx_buf.clear();
 
         std::string method;
         std::string path;
-        if ( !parse_request_line( req_line, method, path ) )
+        if ( !validate_request_line( req_line, method, path ) || !validate_headers( headers ) )
         {
             queue_response( conn, 400, "Bad Request", "application/json", nullptr, "{\"error\":\"bad_request\"}\n", false, now_ms );
             return;
@@ -503,8 +639,12 @@ namespace telemetry
         dispatch_get( conn, path, now_ms );
     }
 
-    void TelemetryHttpServer::handle_readable( ClientConn& conn, const uint64_t now_ms ) noexcept
+    void TelemetryHttpServer::handle_readable( ClientConn& conn, const uint64_t now_ms )
     {
+        if ( conn.close_after_tx )
+        {
+            return;
+        }
         std::array<char, 1024> buf {};
         for ( size_t iter = 0u; iter < 8u; ++iter )
         {
@@ -554,7 +694,7 @@ namespace telemetry
         }
     }
 
-    void TelemetryHttpServer::emit_sse_tick( const uint64_t now_ms ) noexcept
+    void TelemetryHttpServer::emit_sse_tick( const uint64_t now_ms )
     {
         if ( active_sse_count() == 0u )
         {
@@ -588,6 +728,30 @@ namespace telemetry
         }
     }
 
+    void TelemetryHttpServer::handle_client_event( ClientConn& conn, const short rev, const uint64_t now_ms ) noexcept
+    {
+        if ( ( rev & ( POLLERR | POLLHUP | POLLNVAL ) ) != 0 )
+        {
+            close_conn( conn );
+            return;
+        }
+        if ( ( rev & POLLOUT ) != 0 && conn.tx_offset < conn.tx_buf.size() && !drain_tx( conn, now_ms ) )
+        {
+            return;
+        }
+        if ( ( rev & POLLIN ) != 0 )
+        {
+            try
+            {
+                handle_readable( conn, now_ms );
+            }
+            catch ( const std::exception& )
+            {
+                close_conn( conn );
+            }
+        }
+    }
+
     void TelemetryHttpServer::handle_poll_events( const std::array<pollfd, kMaxConns + 2u>& pfds,
             const std::array<size_t, kMaxConns + 2u>& slot_map, const nfds_t nfds, const uint64_t now_ms ) noexcept
     {
@@ -603,20 +767,7 @@ namespace telemetry
             {
                 continue;
             }
-            const short rev = pfds[p].revents;
-            if ( ( rev & ( POLLERR | POLLHUP | POLLNVAL ) ) != 0 )
-            {
-                close_conn( conn );
-                continue;
-            }
-            if ( ( rev & POLLOUT ) != 0 && conn.tx_offset < conn.tx_buf.size() && !drain_tx( conn, now_ms ) )
-            {
-                continue;
-            }
-            if ( ( rev & POLLIN ) != 0 )
-            {
-                handle_readable( conn, now_ms );
-            }
+            handle_client_event( conn, pfds[p].revents, now_ms );
         }
     }
 
@@ -629,10 +780,21 @@ namespace telemetry
                 continue;
             }
             const bool waiting_tx = ( c.tx_offset < c.tx_buf.size() );
-            const bool waiting_hdr = ( !c.is_sse && c.tx_buf.empty() );
-            if ( ( waiting_tx || waiting_hdr ) && ( now_ms - c.last_progress_ms ) >= cfg_.write_timeout_ms )
+            const bool waiting_hdr = ( !c.is_sse && c.tx_buf.empty() && !c.close_after_tx );
+            const bool idle_expired = ( waiting_tx || waiting_hdr ) && now_ms >= c.last_progress_ms &&
+                    ( now_ms - c.last_progress_ms ) >= cfg_.write_timeout_ms;
+            const bool slowloris_expired =
+                    waiting_hdr && now_ms >= c.accepted_ms && ( now_ms - c.accepted_ms ) >= cfg_.write_timeout_ms;
+            if ( idle_expired || slowloris_expired )
             {
-                log_.warn() << "Telemetry client timed out after " << cfg_.write_timeout_ms << " ms\n";
+                try
+                {
+                    log_.warn() << "Telemetry client timed out after " << cfg_.write_timeout_ms << " ms\n";
+                }
+                catch ( const std::exception& )
+                {
+                    // Ignore logging failure during eviction.
+                }
                 close_conn( c );
             }
         }
@@ -667,7 +829,11 @@ namespace telemetry
             {
                 continue;
             }
-            const short events = ( c.tx_offset < c.tx_buf.size() ) ? static_cast<short>( POLLIN | POLLOUT ) : POLLIN;
+            short events = ( c.tx_offset < c.tx_buf.size() ) ? static_cast<short>( POLLIN | POLLOUT ) : POLLIN;
+            if ( c.close_after_tx )
+            {
+                events = POLLOUT;
+            }
             pfds[nfds] = pollfd { c.fd.get(), events, 0 };
             slot_map[nfds] = i;
             ++nfds;
@@ -692,7 +858,14 @@ namespace telemetry
         if ( effective_ms >= next_sse_ms_ )
         {
             next_sse_ms_ = effective_ms + cfg_.sse_interval_ms;
-            emit_sse_tick( effective_ms );
+            try
+            {
+                emit_sse_tick( effective_ms );
+            }
+            catch ( const std::exception& )
+            {
+                // Skip SSE frame on allocation failure.
+            }
         }
         evict_timed_out( effective_ms );
         return Status();
@@ -711,7 +884,14 @@ namespace telemetry
             const Status st = step( now_ms, timeout_ms, stop.wake_fd() );
             if ( !st.ok() )
             {
-                log_.error() << "Telemetry loop error: " << st << "\n";
+                try
+                {
+                    log_.error() << "Telemetry loop error: " << st << "\n";
+                }
+                catch ( const std::exception& )
+                {
+                    // Ignore logging failure during shutdown.
+                }
                 break;
             }
         }
