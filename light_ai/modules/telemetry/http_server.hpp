@@ -28,6 +28,7 @@ namespace telemetry
         std::string rx_buf;
         std::string tx_buf;
         size_t tx_offset = 0u;
+        uint64_t accepted_ms = 0u;
         uint64_t last_progress_ms = 0u;
         bool is_sse = false;
         bool close_after_tx = false;
@@ -48,21 +49,23 @@ namespace telemetry
 
     private:
         void accept_pending( uint64_t now_ms ) noexcept;
-        void handle_readable( ClientConn& conn, uint64_t now_ms ) noexcept;
-        void process_request( ClientConn& conn, uint64_t now_ms ) noexcept;
-        void dispatch_get( ClientConn& conn, const std::string& path, uint64_t now_ms ) noexcept;
+        // Intentionally non-noexcept until PR-NOEXCEPT-1 eliminates heap allocations in request/SSE formatting.
+        void handle_readable( ClientConn& conn, uint64_t now_ms );
+        void process_request( ClientConn& conn, uint64_t now_ms );
+        void dispatch_get( ClientConn& conn, const std::string& path, uint64_t now_ms );
         void queue_response( ClientConn& conn, int code, const char* reason, const char* content_type, const char* extra_headers,
-                const std::string& body, bool keep_open, uint64_t now_ms ) noexcept;
+                const std::string& body, bool keep_open, uint64_t now_ms );
+        void emit_sse_tick( uint64_t now_ms );
         bool drain_tx( ClientConn& conn, uint64_t now_ms ) noexcept;
+        void handle_client_event( ClientConn& conn, short rev, uint64_t now_ms ) noexcept;
         void handle_poll_events( const std::array<pollfd, kMaxConns + 2u>& pfds, const std::array<size_t, kMaxConns + 2u>& slot_map,
                 nfds_t nfds, uint64_t now_ms ) noexcept;
-        void emit_sse_tick( uint64_t now_ms ) noexcept;
         void evict_timed_out( uint64_t now_ms ) noexcept;
         void close_conn( ClientConn& conn ) noexcept;
 
     private:
         const TelemetryConfig cfg_;
-        const std::string expected_token_;
+        std::string expected_token_;
         TelemetryShmReader& shm_reader_;
         const Log& log_;
         light_ai::platform::UniqueFd listen_fd_;

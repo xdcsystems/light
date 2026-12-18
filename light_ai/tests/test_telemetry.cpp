@@ -210,6 +210,36 @@ namespace
         CHECK_EQ( t, cfg.write_timeout_ms, 5000u );
     }
 
+    void test_token_and_config_hardening( TestRun& t )
+    {
+        ScopedTempDir tmp;
+        tmp.dir = std::filesystem::current_path() / ( "telemetry_tok_harden_" + std::to_string( ::getpid() ) );
+        std::filesystem::create_directories( tmp.dir );
+
+        const std::filesystem::path crlf_tok = tmp.dir / "crlf.tok";
+        const std::filesystem::path huge_tok = tmp.dir / "huge.tok";
+        const std::filesystem::path lf_tok = tmp.dir / "embedded_lf.tok";
+        const std::filesystem::path nul_tok = tmp.dir / "embedded_nul.tok";
+        CHECK( t, write_file_mode( crlf_tok, "  tok_trailing_crlf\r\n", 0600 ) );
+        CHECK( t, write_file_mode( huge_tok, std::string( 4097u, 'x' ), 0600 ) );
+        CHECK( t, write_file_mode( lf_tok, "tok_line1\ntok_line2\n", 0600 ) );
+        CHECK( t, write_file_mode( nul_tok, std::string( "tok_a\0tok_b\n", 12u ), 0600 ) );
+
+        std::string loaded;
+        CHECK( t, telemetry::load_bearer_token( crlf_tok.string(), loaded ).ok() );
+        CHECK_EQ( t, loaded, std::string( "tok_trailing_crlf" ) );
+        CHECK( t, telemetry::load_bearer_token( huge_tok.string(), loaded ).code() == Errc::Invalid );
+        CHECK( t, telemetry::load_bearer_token( lf_tok.string(), loaded ).code() == Errc::Invalid );
+        CHECK( t, telemetry::load_bearer_token( nul_tok.string(), loaded ).code() == Errc::Invalid );
+
+        const std::filesystem::path huge_cfg = tmp.dir / "huge.conf";
+        CHECK( t, write_file_mode( huge_cfg, std::string( 65537u, ' ' ), 0600 ) );
+        telemetry::TelemetryConfig cfg;
+        cfg.port = 9191u;
+        CHECK( t, telemetry::load_telemetry_config( huge_cfg.string(), cfg, loaded ).code() == Errc::Invalid );
+        CHECK_EQ( t, cfg.port, static_cast<uint16_t>( 9191u ) );
+    }
+
     void init_test_shm( ScopedShm& shm, const std::string& name )
     {
         shm.name = name;
@@ -260,6 +290,59 @@ namespace
         CHECK_EQ( t, out.ts_mono_ns, 987654321ULL );
         CHECK_EQ( t, out.active_neurons, 256u );
         CHECK( t, out.da_level > 0.41f && out.da_level < 0.43f );
+    }
+
+    void test_shm_enoent_detach_and_size( TestRun& t )
+    {
+        const std::string bad_size_name = "/light_ai_telem_sz_" + std::to_string( ::getpid() );
+        ::shm_unlink( bad_size_name.c_str() );
+        const int bad_fd = ::shm_open( bad_size_name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 );
+        CHECK( t, bad_fd >= 0 );
+        if ( bad_fd >= 0 )
+        {
+            CHECK_EQ( t, ::ftruncate( bad_fd, sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ) * 2u ), 0 );
+            ::close( bad_fd );
+            telemetry::TelemetryShmReader sz_reader( bad_size_name );
+            ipc::TelemetrySnapshotShm out {};
+            bool attached = true;
+            CHECK( t, sz_reader.read_snapshot( 1000000ULL, out, attached ).code() == Errc::Absent );
+            CHECK( t, !attached );
+            ::shm_unlink( bad_size_name.c_str() );
+        }
+
+        const std::string shm_name = "/light_ai_telem_enoent_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+        {
+            return;
+        }
+        auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+        ipc::TelemetrySnapshotShm src {};
+        src.abi_magic = ipc::kTelemetryMagic;
+        src.abi_version = ipc::kTelemetryAbiVersion;
+        src.ts_mono_ns = 111222333ULL;
+        ipc::seqlock_write( *box, src );
+
+        telemetry::TelemetryShmReader reader( shm_name );
+        ipc::TelemetrySnapshotShm out {};
+        bool attached = false;
+        CHECK( t, reader.read_snapshot( 100000000ULL, out, attached ).ok() );
+        CHECK( t, attached );
+        CHECK_EQ( t, out.ts_mono_ns, 111222333ULL );
+
+        src.abi_magic = 0xDEADBEEFu;
+        src.ts_mono_ns = 999999999ULL;
+        ipc::seqlock_write( *box, src );
+        CHECK( t, reader.read_snapshot( 200000000ULL, out, attached ).code() == Errc::Invalid );
+        CHECK_EQ( t, out.ts_mono_ns, 111222333ULL );
+
+        ::shm_unlink( shm_name.c_str() );
+        CHECK( t, reader.read_snapshot( 2500000000ULL, out, attached ).code() == Errc::Absent );
+        CHECK( t, !attached );
+        CHECK( t, !reader.is_attached() );
+        CHECK_EQ( t, out.ts_mono_ns, 111222333ULL );
     }
 
     void test_http_security_and_sse( TestRun& t )
@@ -368,11 +451,117 @@ namespace
         CHECK_EQ( t, pr, static_cast<ssize_t>( 0 ) );
         ::close( slow_fd );
     }
+
+    void test_http_smuggling_and_tx_guard( TestRun& t )
+    {
+        const std::string shm_name = "/light_ai_telem_smug_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+        {
+            return;
+        }
+        ipc::TelemetrySnapshotShm src {};
+        src.abi_magic = ipc::kTelemetryMagic;
+        src.abi_version = ipc::kTelemetryAbiVersion;
+        src.active_neurons = 256u;
+        src.biocore_time_scale = 1.0f;
+        ipc::seqlock_write( *static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map ), src );
+
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.write_timeout_ms = 180u;
+
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+        CHECK( t, srv.start().ok() );
+        const uint16_t port = srv.bound_port();
+
+        const std::vector<std::string> bad_reqs = {
+                "GET /health HTTP/1.1\r\n: value\r\n\r\n",
+                "GET /health HTTP/1.1\r\nMissingColon\r\n\r\n",
+                "GET /health HTTP/1.1\r\nBad Header: x\r\n\r\n",
+                "GET /health HTTP/1.1\r\nHost: localhost\r\n obs-fold\r\n\r\n",
+                "GET /health HTTP/1.1\r\nHost: localhost\r\n\tobs-fold\r\n\r\n",
+                "GET /health HTTP/1.1\r\nHost: localhost\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n",
+                "GET /health HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                "GET /health HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+                "GET /health HTTP/1.1\r\nAuthorization: Bearer tok_secret_123\r\nAuthorization: Bearer tok_secret_123\r\n\r\n",
+                "GET /health HTTP/2.0\r\nHost: localhost\r\n\r\n",
+                "GET http://localhost/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /health HTTP/1.1\r\nHost: localhost\nX-Bare-LF: 1\r\n\r\n",
+        };
+        for ( const std::string& req : bad_reqs )
+        {
+            const std::string resp = send_http_and_pump( srv, port, req );
+            CHECK( t, resp.find( "400 Bad Request" ) != std::string::npos );
+        }
+
+        const std::string cl0_resp = send_http_and_pump( srv,
+                port,
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nAuthorization: Bearer tok_secret_123\r\n\r\n" );
+        CHECK( t, cl0_resp.find( "200 OK" ) != std::string::npos );
+
+        // Pipelined follow-up must not clobber the first response.
+        const std::string pipe_req =
+                "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n"
+                "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string pipe_resp = send_http_and_pump( srv, port, pipe_req );
+        CHECK( t, pipe_resp.find( "HTTP/1.1 200 OK" ) == 0u );
+        CHECK( t, pipe_resp.find( "\"active_neurons\":256" ) != std::string::npos );
+        CHECK( t, pipe_resp.find( "404 Not Found" ) == std::string::npos );
+    }
+
+    void test_slowloris_deadline( TestRun& t )
+    {
+        const std::string shm_name = "/light_ai_telem_loris_" + std::to_string( ::getpid() );
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.write_timeout_ms = 180u;
+
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+        CHECK( t, srv.start().ok() );
+        const uint16_t port = srv.bound_port();
+
+        const int fd = connect_loopback( port );
+        CHECK( t, fd >= 0 );
+        if ( fd < 0 )
+        {
+            return;
+        }
+        const std::string drip = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Drip: aaaaaaaaaa";
+        for ( size_t i = 0u; i < 10u; ++i )
+        {
+            const char ch = drip[i];
+            (void)::send( fd, &ch, 1u, MSG_NOSIGNAL );
+            pump_server_ms( srv, 30u );
+        }
+        char peek_buf = 0;
+        const ssize_t pr = ::recv( fd, &peek_buf, 1u, MSG_DONTWAIT );
+        CHECK( t, pr == 0 || ( pr < 0 && errno == ECONNRESET ) );
+        ::close( fd );
+    }
 }  // namespace
 
 void test_telemetry( TestRun& t )
 {
     test_config_and_auth( t );
+    test_token_and_config_hardening( t );
     test_shm_reader_prot_read( t );
+    test_shm_enoent_detach_and_size( t );
     test_http_security_and_sse( t );
+    test_http_smuggling_and_tx_guard( t );
+    test_slowloris_deadline( t );
 }

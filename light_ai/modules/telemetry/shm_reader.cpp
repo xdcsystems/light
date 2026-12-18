@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -68,8 +69,8 @@ namespace telemetry
 
         struct stat st
         {};
-        const off_t min_bytes = static_cast<off_t>( sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ) );
-        if ( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) || st.st_size < min_bytes )
+        constexpr size_t min_bytes = sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> );
+        if ( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) || st.st_size < 0 || static_cast<size_t>( st.st_size ) != min_bytes )
         {
             ::close( fd );
             next_retry_mono_ns_ = now_mono_ns + ( static_cast<uint64_t>( backoff_ms_ ) * kNsPerMs );
@@ -77,7 +78,7 @@ namespace telemetry
             return false;
         }
 
-        void* const ptr = ::mmap( nullptr, sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ), PROT_READ, MAP_SHARED, fd, 0 );
+        void* const ptr = ::mmap( nullptr, min_bytes, PROT_READ, MAP_SHARED, fd, 0 );
         ::close( fd );
         if ( ptr == reinterpret_cast<void*>( -1 ) )  // MAP_FAILED: ((void *) -1) is a C-style cast
         {
@@ -98,7 +99,7 @@ namespace telemetry
 
     void TelemetryShmReader::check_recreate( const uint64_t now_mono_ns ) noexcept
     {
-        if ( map_ptr_ == nullptr || ( now_mono_ns - last_inode_check_ns_ ) < kInodeRecheckIntervalNs )
+        if ( map_ptr_ == nullptr || now_mono_ns < last_inode_check_ns_ || ( now_mono_ns - last_inode_check_ns_ ) < kInodeRecheckIntervalNs )
         {
             return;
         }
@@ -106,6 +107,10 @@ namespace telemetry
         const int fd = open_shm_ro( shm_name_ );
         if ( fd < 0 )
         {
+            if ( errno == ENOENT )
+            {
+                detach();
+            }
             return;
         }
         struct stat st
@@ -114,7 +119,10 @@ namespace telemetry
         ::close( fd );
         if ( ok_stat && ( st.st_dev != attached_dev_ || st.st_ino != attached_ino_ ) )
         {
-            (void)try_attach( now_mono_ns );
+            if ( !try_attach( now_mono_ns ) )
+            {
+                detach();
+            }
         }
     }
 
@@ -138,15 +146,17 @@ namespace telemetry
             return Status( Errc::Absent, "telemetry shm segment unavailable" );
         }
 
+        ipc::TelemetrySnapshotShm tmp {};
         const auto* const box = static_cast<const ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( map_ptr_ );
-        if ( !ipc::seqlock_read( *box, out, kSeqlockMaxRetries ) )
+        if ( !ipc::seqlock_read( *box, tmp, kSeqlockMaxRetries ) )
         {
             return Status( Errc::Busy, "telemetry seqlock busy after 5 retries" );
         }
-        if ( out.abi_magic != ipc::kTelemetryMagic || out.abi_version != ipc::kTelemetryAbiVersion )
+        if ( tmp.abi_magic != ipc::kTelemetryMagic || tmp.abi_version != ipc::kTelemetryAbiVersion )
         {
             return Status( Errc::Invalid, "telemetry shm abi magic/version mismatch" );
         }
+        out = tmp;
         return Status();
     }
 }  // namespace telemetry
