@@ -216,6 +216,37 @@ namespace
         CHECK_STR_EQ( t, plan( fakes, too_many ).error, "invalid count for --repeat: '1000001' (expected 1..1000000)" );
         const char* const option[] = { "prog", "--list" };
         CHECK_STR_EQ( t, plan( fakes, option ).error, "unknown option '--list'" );
+
+        const char* const excl_space[] = { "prog", "--exclude", "threads" };
+        p = plan( fakes, excl_space );
+        CHECK( t, p.error.empty() && selected( p, true, true, false ) );
+
+        const char* const excl_multi[] = { "prog", "--exclude=log", "--exclude=threads" };
+        p = plan( fakes, excl_multi );
+        CHECK( t, p.error.empty() && selected( p, false, true, false ) );
+
+        const char* const excl_after[] = { "prog", "beta", "--exclude=threads" };
+        p = plan( fakes, excl_after );
+        CHECK( t, p.error.empty() && selected( p, false, true, false ) );
+
+        const char* const excl_before[] = { "prog", "--exclude=threads", "beta" };
+        p = plan( fakes, excl_before );
+        CHECK( t, p.error.empty() && selected( p, false, true, false ) );
+
+        const char* const excl_repeat[] = { "prog", "--repeat=2", "--exclude=threads" };
+        p = plan( fakes, excl_repeat );
+        CHECK( t, p.error.empty() && p.repeat == 2 && selected( p, true, true, false ) );
+
+        const char* const excl_missing[] = { "prog", "--exclude" };
+        CHECK_STR_EQ( t, plan( fakes, excl_missing ).error, "--exclude needs a pattern" );
+        const char* const excl_empty_eq[] = { "prog", "--exclude=" };
+        CHECK_STR_EQ( t, plan( fakes, excl_empty_eq ).error, "--exclude pattern must not be empty" );
+        const char* const excl_empty_arg[] = { "prog", "--exclude", "" };
+        CHECK_STR_EQ( t, plan( fakes, excl_empty_arg ).error, "--exclude pattern must not be empty" );
+        const char* const excl_nomatch[] = { "prog", "--exclude=xyz" };
+        CHECK_STR_EQ( t, plan( fakes, excl_nomatch ).error, "no suite matches --exclude 'xyz'" );
+        const char* const excl_all[] = { "prog", "beta", "--exclude=beta" };
+        CHECK_STR_EQ( t, plan( fakes, excl_all ).error, "all suites excluded" );
     }
 
     template <std::size_t M>
@@ -250,11 +281,18 @@ namespace
         const std::string bad = "FAIL  beta_threads (1 checks)\nprog: 1 checks, 1 failed\n";
         CHECK_STR_EQ( t, out.str(), bad + bad + "prog: total over 2 runs: 2 checks, 2 failed, 2 runs failed\n" );
 
+        // --exclude drops the failing suite: remaining suites pass with exit 0.
+        const char* const excl_run[] = { "prog", "--exclude=threads" };
+        CHECK_EQ( t, run( fakes, excl_run, out, err ), 0 );
+        CHECK_STR_EQ( t, out.str(), "ok    alpha_log (1 checks)\nok    beta (1 checks)\nprog: 2 checks, 0 failed\n" );
+        CHECK( t, err.str().empty() );
+
         // A bad argument: the error and the usage line, nothing runs, exit 2.
         const char* const no_match[] = { "prog", "xyz" };
         CHECK_EQ( t, run( fakes, no_match, out, err ), 2 );
         CHECK( t, out.str().empty() );
-        CHECK_STR_EQ( t, err.str(), "prog: no suite matches 'xyz'\nusage: prog [substr...] [--repeat N]\n" );
+        CHECK_STR_EQ( t, err.str(),
+                "prog: no suite matches 'xyz'\nusage: prog [substr...] [--exclude substr] [--repeat N]\n" );
     }
 }  // namespace
 

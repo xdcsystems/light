@@ -230,9 +230,9 @@ fi
 # exist only at run time), so that one line is expected and dropped; any other line fails. The step proves itself
 # on $PROBE/verify_typo.yaml (one mistyped key): no "unknown check option" there means it no longer reports one.
 VERIFY_NOISE="check glob 'custom-\*' doesn't match any known check"
-timeout "$TMO" "$RULES_TIDY" --experimental-custom-checks --config-file="$PROJ_ROOT/$PROBE/verify_typo.yaml" \
+"${SLOT[@]}" timeout "$TMO" "$RULES_TIDY" --experimental-custom-checks --config-file="$PROJ_ROOT/$PROBE/verify_typo.yaml" \
   --verify-config > "$SELF/verify-typo.log" 2>&1
-timeout "$TMO" "$RULES_TIDY" --experimental-custom-checks --config-file="$RULES_CFG" --verify-config \
+"${SLOT[@]}" timeout "$TMO" "$RULES_TIDY" --experimental-custom-checks --config-file="$RULES_CFG" --verify-config \
   > "$SELF/verify.log" 2>&1
 VERIFY_RC=$?   # 124: killed by the timeout -- an empty log then proves nothing
 grep -v "$VERIFY_NOISE" "$SELF/verify.log" > "$SELF/verify.txt"

@@ -1,7 +1,9 @@
 // Suite table runner shared by light_ai_tests (test_main.cpp) and light_ai_tests_tsan (tsan_main.cpp).
-//   <prog> [substr...] [--repeat N]
+//   <prog> [substr...] [--exclude substr] [--repeat N]
 // - substr: run only the suites whose name contains one of the substrings (no substring: every suite);
 //   a substring that matches no suite is an error;
+// - --exclude substr (or --exclude=substr): drop matching suites from the selection;
+//   a pattern that matches no suite or leaves no suite selected is an error;
 // - --repeat N (or --repeat=N), N >= 1: run the selection N times, each run on a fresh TestRun.
 // Per run: one "ok    <suite> (N checks)" / "FAIL  <suite> ..." line per suite and the summary
 // "<prog>: N checks, F failed"; with N > 1 a final "<prog>: total over R runs: ..." sums the runs.
@@ -53,19 +55,59 @@ namespace suite_runner_detail
         return true;
     }
 
-    // Marks every suite whose name contains `sub`; false when none does.
+    // Marks every suite whose name contains `sub` in `flags`; false when none does.
     template <std::size_t N>
-    bool select( const Suite ( &suites )[N], std::string_view sub, RunPlan<N>& plan )
+    bool mark_matches( const Suite ( &suites )[N], std::string_view sub, std::array<bool, N>& flags )
     {
         bool hit = false;
         for ( std::size_t k = 0; k < N; ++k )
         {
             if ( std::string_view( suites[k].name ).find( sub ) == std::string_view::npos )
                 continue;
-            plan.selected[k] = true;
+            flags[k] = true;
             hit = true;
         }
         return hit;
+    }
+
+    template <std::size_t N>
+    std::string take_exclude(
+            const Suite ( &suites )[N], int argc, const char* const* argv, int& i, std::array<bool, N>& excluded )
+    {
+        const std::string_view arg = argv[i];
+        const char* pat = nullptr;
+        if ( arg == "--exclude" )
+        {
+            if ( i + 1 >= argc )
+                return "--exclude needs a pattern";
+            pat = argv[++i];
+        }
+        else
+            pat = argv[i] + std::string_view( "--exclude=" ).size();
+        if ( pat == nullptr || *pat == '\0' )
+            return "--exclude pattern must not be empty";
+        if ( !mark_matches( suites, pat, excluded ) )
+            return "no suite matches --exclude '" + std::string( pat ) + "'";
+        return {};
+    }
+
+    template <std::size_t N>
+    void apply_exclusions( const std::array<bool, N>& excluded, bool filtered, RunPlan<N>& plan )
+    {
+        if ( !plan.error.empty() )
+            return;
+        if ( !filtered )
+            plan.selected.fill( true );
+        bool any = false;
+        for ( std::size_t k = 0; k < N; ++k )
+        {
+            if ( excluded[k] )
+                plan.selected[k] = false;
+            if ( plan.selected[k] )
+                any = true;
+        }
+        if ( !any )
+            plan.error = "all suites excluded";
     }
 
     // --repeat at argv[i] (its count in argv[i + 1], consumed) or --repeat=N; returns the error text, empty if fine.
@@ -109,6 +151,7 @@ template <std::size_t N>
 RunPlan<N> plan_runs( const Suite ( &suites )[N], int argc, const char* const* argv )
 {
     RunPlan<N> plan;
+    std::array<bool, N> excluded {};
     bool filtered = false;
     for ( int i = 1; i < argc && plan.error.empty(); ++i )
     {
@@ -116,6 +159,11 @@ RunPlan<N> plan_runs( const Suite ( &suites )[N], int argc, const char* const* a
         if ( arg == "--repeat" || arg.substr( 0, 9 ) == "--repeat=" )
         {
             plan.error = suite_runner_detail::take_repeat( argc, argv, i, plan.repeat );
+            continue;
+        }
+        if ( arg == "--exclude" || arg.substr( 0, 10 ) == "--exclude=" )
+        {
+            plan.error = suite_runner_detail::take_exclude( suites, argc, argv, i, excluded );
             continue;
         }
         if ( arg == "--dump-hash" || arg.substr( 0, 12 ) == "--dump-hash=" )
@@ -128,15 +176,14 @@ RunPlan<N> plan_runs( const Suite ( &suites )[N], int argc, const char* const* a
             plan.error = "unknown option '" + std::string( arg ) + "'";
             continue;
         }
-        if ( !suite_runner_detail::select( suites, arg, plan ) )
+        if ( !suite_runner_detail::mark_matches( suites, arg, plan.selected ) )
         {
             plan.error = "no suite matches '" + std::string( arg ) + "'";
             continue;
         }
         filtered = true;
     }
-    if ( !filtered )
-        plan.selected.fill( true );
+    suite_runner_detail::apply_exclusions( excluded, filtered, plan );
     return plan;
 }
 
@@ -148,7 +195,7 @@ int run_suites( const char* prog, const Suite ( &suites )[N], int argc, const ch
     const RunPlan<N> plan = plan_runs( suites, argc, argv );
     if ( !plan.error.empty() )
     {
-        err << prog << ": " << plan.error << '\n' << "usage: " << prog << " [substr...] [--repeat N]\n";
+        err << prog << ": " << plan.error << '\n' << "usage: " << prog << " [substr...] [--exclude substr] [--repeat N]\n";
         return 2;
     }
     long total_checks = 0;
