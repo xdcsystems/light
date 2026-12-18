@@ -16,6 +16,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -276,8 +277,9 @@ namespace
 
     bool has_bion_suffix( const char* const name ) noexcept
     {
-        const size_t len = std::strlen( name );
-        return len > 5u && std::strcmp( name + len - 5u, ".bion" ) == 0;
+        constexpr std::string_view suffix = ".bion";
+        const std::string_view n( name );
+        return n.size() > suffix.size() && n.substr( n.size() - suffix.size() ) == suffix;
     }
 
     bool is_fatal_slot_error( const Status& st ) noexcept

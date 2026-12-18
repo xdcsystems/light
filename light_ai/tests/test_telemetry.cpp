@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "shm_reader.hpp"
 #include "suites.hpp"
 #include "telemetry_config.hpp"
+#include "telemetry_json.hpp"
 
 namespace
 {
@@ -553,6 +555,41 @@ namespace
         CHECK( t, pr == 0 || ( pr < 0 && errno == ECONNRESET ) );
         ::close( fd );
     }
+    // Byte-exact JSON layout + fixed-4 rounding (round-half-even on the exact float*1e4 product, as glibc "%.4f").
+    // Intentional deltas vs the old ostringstream path: -0.0f / tiny negatives print "0.0000"; |v| >= 1e12 prints "0.0000".
+    void test_format_telemetry_json( TestRun& t )
+    {
+        ipc::TelemetrySnapshotShm snap {};
+        snap.ts_mono_ns = std::numeric_limits<uint64_t>::max();
+        snap.seq = 7u;
+        snap.da_level = 0.5f;
+        snap.temp_soc_c = -12.25f;
+        snap.rss_core_kib = 4096u;
+        snap.curiosity_enabled = 1u;
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+        const float cases[16] = { 0.0f,      -0.0f,    -0.00001f, 1.23456f, -42.5f, 0.99996f, 0.03125f, 0.09375f,
+                                  -0.03125f, -0.09375f, nan_v,    inf_v,    -inf_v, 1.0e12f,  -1.0e12f, 1234.5678f };
+        for ( size_t i = 0u; i < 16u; ++i )
+        {
+            snap.cluster_spike_hz[i] = cases[i];
+        }
+        std::string out( 64u, '#' );  // stale garbage must be cleared by the callee
+        telemetry::format_telemetry_json( snap, out );
+        const std::string expected =
+            R"({"ts_mono_ns":18446744073709551615,"seq":7,"abi_version":0,)"
+            R"("neuromodulators":{"da":0.5000,"sht":0.0000,"ne":0.0000,"ach":0.0000,"adenosine":0.0000,"melatonin":0.0000},)"
+            R"("phases":{"bio_phase":0,"circadian_phase":0,"dialog_fsm":0,"thermal_level":0},)"
+            R"("topology":{"active_neurons":0,"active_compartments":0,"active_synapses":0,"w_hot_bytes":0},)"
+            R"("perf":{"vision_fps":0.0000,"gpu_wall_ms":0.0000,"rt_p99_jitter_ms":0.0000,"biocore_time_scale":0.0000},)"
+            R"("temps_c":{"soc":-12.2500,"gpu":0.0000,"nvme":0.0000},)"
+            R"("rss_kib":{"core":4096,"voice":0,"telemetry":0,"curiosity":0},"bion_generation_id":0,)"
+            R"("curiosity":{"enabled":1,"facts_today":0},)"
+            R"("cluster_spike_hz":[0.0000,0.0000,0.0000,1.2346,-42.5000,1.0000,0.0312,0.0938,)"
+            R"(-0.0312,-0.0938,0.0000,0.0000,0.0000,0.0000,0.0000,1234.5677]})"
+            "\n";
+        CHECK_STR_EQ( t, out, expected );
+    }
 }  // namespace
 
 void test_telemetry( TestRun& t )
@@ -564,4 +601,5 @@ void test_telemetry( TestRun& t )
     test_http_security_and_sse( t );
     test_http_smuggling_and_tx_guard( t );
     test_slowloris_deadline( t );
+    test_format_telemetry_json( t );
 }

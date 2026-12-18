@@ -19,7 +19,7 @@ namespace
         uint64_t offset = bion::kHeaderBytes;
 
         out_header = bion::HeaderV15{};
-        std::memcpy( out_header.magic, bion::kMagic, sizeof( bion::kMagic ) );
+        std::memcpy( out_header.magic, bion::kMagic.data(), bion::kMagic.size() );
         out_header.format_version = bion::kFormatVersion;
         out_header.endian_marker = bion::kEndianMarker;
         out_header.header_bytes = bion::kHeaderBytes;

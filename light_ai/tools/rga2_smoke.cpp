@@ -8,12 +8,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "media/dma_heap.hpp"
@@ -41,38 +43,38 @@ namespace
         return ( ( value + alignment - 1 ) / alignment ) * alignment;
     }
 
-    bool parse_nonneg_int( const std::string& text, int& out_value )
+    bool parse_nonneg_int( const std::string_view text, int& out_value ) noexcept
     {
         if ( text.empty() )
         {
             return false;
         }
-        errno = 0;
-        char* end_ptr = nullptr;
-        const long parsed = std::strtol( text.c_str(), &end_ptr, 10 );
-        if ( errno != 0 || end_ptr != text.c_str() + text.size() || parsed < 0L || parsed > 65536L )
+        const char* const first = text.data();
+        const char* const last = first + text.size();
+        int parsed = 0;
+        const std::from_chars_result res = std::from_chars( first, last, parsed, 10 );
+        if ( res.ec != std::errc {} || res.ptr != last || parsed < 0 || parsed > 65536 )
         {
             return false;
         }
-        out_value = static_cast<int>( parsed );
+        out_value = parsed;
         return true;
     }
 
-    bool parse_pair( const std::string& text, int& out_a, int& out_b )
+    bool parse_pair( const std::string_view text, int& out_a, int& out_b ) noexcept
     {
         const size_t x_pos = text.find( 'x' );
-        if ( x_pos == std::string::npos || x_pos == 0U || x_pos + 1U >= text.size() )
+        if ( x_pos == std::string_view::npos || x_pos == 0U || x_pos + 1U >= text.size() )
         {
             return false;
         }
-        return parse_nonneg_int( text.substr( 0U, x_pos ), out_a ) &&
-               parse_nonneg_int( text.substr( x_pos + 1U ), out_b );
+        return parse_nonneg_int( text.substr( 0U, x_pos ), out_a ) && parse_nonneg_int( text.substr( x_pos + 1U ), out_b );
     }
 
-    bool parse_crop( const std::string& text, int& out_x, int& out_y, int& out_w, int& out_h )
+    bool parse_crop( const std::string_view text, int& out_x, int& out_y, int& out_w, int& out_h ) noexcept
     {
         const size_t colon_pos = text.find( ':' );
-        if ( colon_pos == std::string::npos || colon_pos == 0U || colon_pos + 1U >= text.size() )
+        if ( colon_pos == std::string_view::npos || colon_pos == 0U || colon_pos + 1U >= text.size() )
         {
             return false;
         }
@@ -80,7 +82,7 @@ namespace
                parse_pair( text.substr( colon_pos + 1U ), out_w, out_h );
     }
 
-    bool parse_args( const std::vector<std::string>& args,
+    bool parse_args( const std::vector<std::string_view>& args,
                      int& out_src_w,
                      int& out_src_h,
                      int& out_dst_w,
@@ -98,7 +100,7 @@ namespace
 
         for ( size_t i = 1U; i < args.size(); ++i )
         {
-            const std::string& arg = args[i];
+            const std::string_view arg = args[i];
             if ( arg == "--stress-dma32" )
             {
                 out_stress = true;
@@ -136,7 +138,7 @@ namespace
                              const size_t bytes,
                              const char* const label )
     {
-        const char* const paths[3] = { p0, p1, p2 };
+        const std::array<const char*, 3> paths = { p0, p1, p2 };
         for ( const char* const path : paths )
         {
             if ( path == nullptr )
@@ -190,7 +192,7 @@ namespace
                                 const int fd2,
                                 std::vector<int>& pressure_fds )
     {
-        const rga_buffer_handle_t handles[3] = { h2, h1, h0 };
+        const std::array<rga_buffer_handle_t, 3> handles = { h2, h1, h0 };
         for ( const rga_buffer_handle_t h : handles )
         {
             if ( h != 0U )
@@ -198,7 +200,7 @@ namespace
                 releasebuffer_handle( h );
             }
         }
-        const int fds[3] = { fd2, fd1, fd0 };
+        const std::array<int, 3> fds = { fd2, fd1, fd0 };
         for ( const int fd : fds )
         {
             if ( fd >= 0 )
@@ -396,7 +398,8 @@ int main( int argc, char** argv )
     int crop_h = 0;
     bool stress = false;
 
-    if ( !parse_args( std::vector<std::string>( argv, argv + argc ), src_w, src_h, dst_w, dst_h, crop_x, crop_y, crop_w, crop_h, stress ) )
+    const std::vector<std::string_view> args( argv, argv + argc );
+    if ( !parse_args( args, src_w, src_h, dst_w, dst_h, crop_x, crop_y, crop_w, crop_h, stress ) )
     {
         print_usage();
         return kExitBadCli;

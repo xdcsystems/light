@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
@@ -52,9 +53,9 @@ namespace telemetry
         // Intentionally non-noexcept until PR-NOEXCEPT-1 eliminates heap allocations in request/SSE formatting.
         void handle_readable( ClientConn& conn, uint64_t now_ms );
         void process_request( ClientConn& conn, uint64_t now_ms );
-        void dispatch_get( ClientConn& conn, const std::string& path, uint64_t now_ms );
-        void queue_response( ClientConn& conn, int code, const char* reason, const char* content_type, const char* extra_headers,
-                const std::string& body, bool keep_open, uint64_t now_ms );
+        void dispatch_get( ClientConn& conn, std::string_view path, uint64_t now_ms );
+        void queue_response( ClientConn& conn, int code, std::string_view reason, std::string_view content_type,
+                std::string_view extra_headers, std::string_view body, bool keep_open, uint64_t now_ms );
         void emit_sse_tick( uint64_t now_ms );
         bool drain_tx( ClientConn& conn, uint64_t now_ms ) noexcept;
         void handle_client_event( ClientConn& conn, short rev, uint64_t now_ms ) noexcept;

@@ -54,7 +54,7 @@ namespace
 
     Status validate_header_metadata( const bion::HeaderV15& header, const uint64_t actual_file_bytes ) noexcept
     {
-        if ( std::memcmp( header.magic, bion::kMagic, sizeof( bion::kMagic ) ) != 0 )
+        if ( std::memcmp( header.magic, bion::kMagic.data(), bion::kMagic.size() ) != 0 )
         {
             return make_status( Errc::Invalid, "bion v15 magic mismatch" );
         }

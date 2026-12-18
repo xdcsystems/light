@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 #include "biocore/grn68.hpp"
@@ -60,10 +61,7 @@ namespace
     {
         constexpr std::size_t n = biocore::kGrnGeneCount;
         std::array<double, biocore::kGrnGeneCount> prev {};
-        for ( std::size_t g = 0u; g < n; ++g )
-        {
-            prev[g] = unit_or( row[g], kGrnNeutral );
-        }
+        std::transform( row, row + n, prev.begin(), []( const double x ) noexcept { return unit_or( x, kGrnNeutral ); } );
         for ( std::size_t g = 0u; g < n; ++g )
         {
             const double up = prev[( g + n - 1u ) % n];
@@ -90,10 +88,7 @@ namespace biocore
             s.slow_tick_s = 0.0;
             s.homeo_scale_bus = 1.0;
             s.plasticity_mult_bus = 1.0;
-            for ( uint8_t& byte : s.pad )
-            {
-                byte = 0u;
-            }
+            s.pad.fill( 0u );
         }
 
         void grn68_slow_tick( Grn68ColdState& s, const double dt_s, const NeuromodulatorState& mods ) noexcept
@@ -104,16 +99,12 @@ namespace biocore
             }
             const double decay = std::exp( -dt_s / tau_s_from_mods( mods ) );
             regulate_row( s.gene_expression.data(), s.gene_target.data(), decay, mods );
-            double mean_homeo = 0.0;
-            double mean_plast = 0.0;
-            for ( std::size_t i = 0u; i < kGrnGeneCount; ++i )
-            {
-                const bool homeo = i < kGrnHomeoSplit;
-                mean_homeo += homeo ? s.gene_expression[i] : 0.0;
-                mean_plast += homeo ? 0.0 : s.gene_expression[i];
-            }
-            mean_homeo /= static_cast<double>( kGrnHomeoSplit );
-            mean_plast /= static_cast<double>( kGrnGeneCount - kGrnHomeoSplit );
+            // Left-to-right sum per half; the former loop only added +0.0 to the other half, so the result is bit-identical.
+            const double* const genes = s.gene_expression.data();
+            const double* const split = genes + kGrnHomeoSplit;
+            const double mean_homeo = std::accumulate( genes, split, 0.0 ) / static_cast<double>( kGrnHomeoSplit );
+            const double mean_plast = std::accumulate( split, genes + kGrnGeneCount, 0.0 ) /
+                                      static_cast<double>( kGrnGeneCount - kGrnHomeoSplit );
             s.slow_tick_s += dt_s;
             // Map mean expression [0,1] to bus scale [0.5, 1.5]: 1.0 at neutral (mean = 0.5).
             s.homeo_scale_bus = std::clamp( 1.0 + ( mean_homeo - 0.5 ), 0.5, 1.5 );

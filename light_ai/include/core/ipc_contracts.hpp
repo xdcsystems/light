@@ -4,6 +4,8 @@
 // 4 KiB TelemetrySnapshotShm, and AF_UNIX SOCK_SEQPACKET curiosity protocol (Master Plan v3.0 s2.1).
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -315,8 +317,8 @@ namespace ipc
     inline void seqlock_write( SeqlockBox<T>& box, const T& local_src ) noexcept
     {
         constexpr size_t word_count = sizeof( T ) / sizeof( uint32_t );
-        uint32_t tmp[word_count] = {};
-        std::memcpy( tmp, &local_src, sizeof( T ) );
+        std::array<uint32_t, word_count> tmp {};
+        std::memcpy( tmp.data(), &local_src, sizeof( T ) );
 
         // Self-heal even if a prior writer crashed mid-write leaving words[0] odd in persistent SHM.
         const uint32_t odd_seq = ( atomic_load_relaxed( box.words[0] ) + 1u ) | 1u;
@@ -335,7 +337,7 @@ namespace ipc
     inline bool seqlock_read( const SeqlockBox<T>& box_mmap_ro, T& local_dst, const uint32_t max_retries = 5u ) noexcept
     {
         constexpr size_t word_count = sizeof( T ) / sizeof( uint32_t );
-        uint32_t tmp[word_count] = {};
+        std::array<uint32_t, word_count> tmp {};
 
         for ( uint32_t attempt = 0u; attempt < max_retries; ++attempt )
         {
@@ -353,7 +355,7 @@ namespace ipc
             const uint32_t s2 = atomic_load_relaxed( box_mmap_ro.words[0] );
             if ( s1 == s2 )
             {
-                std::memcpy( &local_dst, tmp, sizeof( T ) );
+                std::memcpy( &local_dst, tmp.data(), sizeof( T ) );
                 return true;
             }
         }
@@ -398,7 +400,7 @@ namespace ipc
         const uint32_t tail = atomic_load_acquire( ring.tail );
         const uint32_t head = atomic_load_acquire( ring.head );
         const uint32_t used = head - tail;
-        return ( used <= CapacityPow2 ) ? used : CapacityPow2;
+        return std::min( used, CapacityPow2 );
     }
 
     template <uint32_t CapacityPow2, typename PayloadT>

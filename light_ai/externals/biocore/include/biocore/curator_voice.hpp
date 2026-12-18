@@ -3,6 +3,7 @@
 // CuratorVoice directive engine and SPEAK_INITIATE anti-spam gate (Master Plan v3.0 s2.2, s4.4.3).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <type_traits>
 
@@ -16,11 +17,11 @@ namespace biocore
     inline constexpr uint64_t kNsPerDay = 24uLL * kNsPerHour;
 
     // Backoff ladder on ignored proactive speech: 5 -> 15 -> 45 min (Master Plan v3.0 s4.4.3).
-    inline constexpr uint64_t kCuratorBackoffStageNs[3] = {
-        5uLL * kNsPerMin,
-        15uLL * kNsPerMin,
-        45uLL * kNsPerMin,
-    };
+    inline constexpr std::array<uint64_t, 3> kCuratorBackoffStageNs = { {
+            5uLL * kNsPerMin,
+            15uLL * kNsPerMin,
+            45uLL * kNsPerMin,
+    } };
 
     struct CuratorVoiceConfig
     {

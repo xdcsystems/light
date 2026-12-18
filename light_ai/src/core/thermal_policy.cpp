@@ -3,8 +3,10 @@
 // Pure hysteresis thermal policy state machine (zero POSIX I/O; hardware sysfs writes belong to sys/).
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 #include "core/thermal_policy.hpp"
 
@@ -137,12 +139,13 @@ namespace core
 {
     float compute_policy_temp_c( const ThermalSample& sample ) noexcept
     {
-        if ( !std::isfinite( sample.soc_c ) || !std::isfinite( sample.bigcore0_c ) ||
-             !std::isfinite( sample.bigcore1_c ) || !std::isfinite( sample.gpu_c ) || !std::isfinite( sample.npu_c ) )
+        const std::array<float, 5> temps = { { sample.soc_c, sample.bigcore0_c, sample.bigcore1_c, sample.gpu_c, sample.npu_c } };
+        // Fail-closed: any non-finite sensor makes the policy temperature NaN (sensor fault), never a partial max.
+        if ( !std::all_of( temps.begin(), temps.end(), []( const float t ) noexcept { return std::isfinite( t ); } ) )
         {
             return std::numeric_limits<float>::quiet_NaN();
         }
-        return std::max( { sample.soc_c, sample.bigcore0_c, sample.bigcore1_c, sample.gpu_c, sample.npu_c } );
+        return *std::max_element( temps.begin(), temps.end() );
     }
 
     ThermalPolicy::ThermalPolicy( const ThermalPolicyConfig& config ) noexcept
@@ -154,8 +157,7 @@ namespace core
     {
         const float t_policy = compute_policy_temp_c( sample );
         const bool fault = !std::isfinite( t_policy );
-        const ThermalLevel prev = level_;
-        level_ = next_level( prev, t_policy );
+        const ThermalLevel prev = std::exchange( level_, next_level( level_, t_policy ) );
 
         ThermalAction action{};
         action.level = level_;
@@ -166,9 +168,6 @@ namespace core
 
         action.ipc_update.ts_mono_ns = sample.ts_mono_ns;
         action.ipc_update.thermal_level = static_cast<uint8_t>( level_ );
-        action.ipc_update.pad[0] = 0u;
-        action.ipc_update.pad[1] = 0u;
-        action.ipc_update.pad[2] = 0u;
         action.ipc_update.temp_soc_c = sample.soc_c;
         action.ipc_update.temp_gpu_c = sample.gpu_c;
 

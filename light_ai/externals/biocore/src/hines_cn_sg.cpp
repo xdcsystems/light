@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 
 #include "biocore/hines_cn_sg.hpp"
 
@@ -279,11 +280,12 @@ namespace biocore
         double max_rel_err = 0.0;
         for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
         {
-            double total_mol = 0.0;
-            for ( size_t c = 0u; c < comp_count; ++c )
-            {
-                total_mol += pools[c].intra_mol[ion] + pools[c].extra_mol[ion];
-            }
+            // Strict left-to-right FP64 order, compartment by compartment: acc + (intra + extra).
+            const double total_mol = std::accumulate( pools,
+                                                      pools + comp_count,
+                                                      0.0,
+                                                      [ion]( const double acc, const IonMolarPool& p ) noexcept
+                                                      { return acc + ( p.intra_mol[ion] + p.extra_mol[ion] ); } );
             const double ref = m_total_ref[ion];
             // Fail closed: a non-finite or non-positive reference / total is +Inf drift, never 0 (NaN compares false).
             if ( !std::isfinite( ref ) || !( ref > 0.0 ) || !std::isfinite( total_mol ) )
@@ -303,10 +305,7 @@ namespace biocore
     {
         if ( out_delta_mol != nullptr )
         {
-            for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
-            {
-                out_delta_mol[ion] = 0.0;
-            }
+            std::fill_n( out_delta_mol, kIonCount, 0.0 );
         }
         if ( pools == nullptr || comp_count == 0u || m_total_ref == nullptr || out_delta_mol == nullptr )
         {
@@ -315,11 +314,12 @@ namespace biocore
 
         for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
         {
-            double total_mol = 0.0;
-            for ( size_t c = 0u; c < comp_count; ++c )
-            {
-                total_mol += pools[c].intra_mol[ion] + pools[c].extra_mol[ion];
-            }
+            // Strict left-to-right FP64 order, compartment by compartment: acc + (intra + extra).
+            const double total_mol = std::accumulate( pools,
+                                                      pools + comp_count,
+                                                      0.0,
+                                                      [ion]( const double acc, const IonMolarPool& p ) noexcept
+                                                      { return acc + ( p.intra_mol[ion] + p.extra_mol[ion] ); } );
             const double ref = m_total_ref[ion];
             if ( !std::isfinite( total_mol ) || !( total_mol > 0.0 ) || !std::isfinite( ref ) || !( ref > 0.0 ) )
             {

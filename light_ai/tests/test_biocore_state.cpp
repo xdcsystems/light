@@ -150,7 +150,7 @@ namespace
     void check_exact_transfer( TestRun& t )
     {
         // 1e6 transfers with "ugly" values: the pool total is bit-identical, not merely close.
-        biocore::IonMolarPool pool{ { 0.15, 1.40, 0.001, 0.10 }, { 1.45, 0.04, 0.020, 1.20 } };
+        biocore::IonMolarPool pool{ { { 0.15, 1.40, 0.001, 0.10 } }, { { 1.45, 0.04, 0.020, 1.20 } } };
         biocore::apply_conservative_ion_flux( pool, biocore::kIonK, 1.0e-3 );  // settles both sides on the quantum grid
         const double total = pool.intra_mol[biocore::kIonK] + pool.extra_mol[biocore::kIonK];
         for ( int i = 0; i < 500000; ++i )

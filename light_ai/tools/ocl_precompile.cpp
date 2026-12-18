@@ -19,6 +19,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -46,7 +47,7 @@ namespace
         std::cerr << "Usage: ocl_precompile [--canary-only] [--kernel-dir <dir>] [--cache-dir <dir>]\n";
     }
 
-    bool parse_args( const std::vector<std::string>& args,
+    bool parse_args( const std::vector<std::string_view>& args,
                      bool& out_canary_only,
                      std::string& out_kernel_dir,
                      std::string& out_cache_dir )
@@ -57,7 +58,7 @@ namespace
 
         for ( size_t i = 1U; i < args.size(); ++i )
         {
-            const std::string& arg = args[i];
+            const std::string_view arg = args[i];
             if ( arg == "--canary-only" )
             {
                 out_canary_only = true;
@@ -597,7 +598,7 @@ int main( int argc, char** argv )
     std::string kernel_dir;
     std::string cache_dir;
 
-    if ( !parse_args( std::vector<std::string>( argv, argv + argc ), canary_only, kernel_dir, cache_dir ) )
+    if ( !parse_args( std::vector<std::string_view>( argv, argv + argc ), canary_only, kernel_dir, cache_dir ) )
     {
         print_usage();
         return kExitBadCli;

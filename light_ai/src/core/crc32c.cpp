@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 
 #include "core/crc32c.hpp"
 
@@ -102,12 +103,11 @@ namespace core
         }
 
         const auto* const bytes = static_cast<const uint8_t*>( data );
-        uint32_t crc = prev_crc ^ kCrc32cInit;
-        for ( size_t i = 0u; i < len; ++i )
-        {
-            const uint32_t idx = ( crc ^ static_cast<uint32_t>( bytes[i] ) ) & 0xFFu;
-            crc = ( crc >> 8u ) ^ kCrc32cTable[idx];
-        }
+        const uint32_t crc = std::accumulate( bytes, bytes + len, uint32_t { prev_crc ^ kCrc32cInit },
+                                              []( const uint32_t acc, const uint8_t byte ) noexcept {
+                                                  const uint32_t idx = ( acc ^ static_cast<uint32_t>( byte ) ) & 0xFFu;
+                                                  return ( acc >> 8u ) ^ kCrc32cTable[idx];
+                                              } );
         return crc ^ kCrc32cInit;
     }
 

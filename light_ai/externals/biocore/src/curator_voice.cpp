@@ -79,14 +79,8 @@ namespace biocore
             state_.voice_energy = 0.0;
         }
         state_.voice_energy = std::clamp( state_.voice_energy, 0.0, 1.0 );
-        if ( state_.backoff_stage > 2u )
-        {
-            state_.backoff_stage = 2u;
-        }
-        if ( state_.cooldown_remaining_ns > kCuratorBackoffStageNs[2] )
-        {
-            state_.cooldown_remaining_ns = kCuratorBackoffStageNs[2];
-        }
+        state_.backoff_stage = std::min( state_.backoff_stage, 2u );
+        state_.cooldown_remaining_ns = std::min( state_.cooldown_remaining_ns, kCuratorBackoffStageNs.back() );
         // Inside their windows: a corrupt value neither overflows the sums nor clears the caps on the next tick.
         state_.hour_elapsed_ns = std::min<uint64_t>( state_.hour_elapsed_ns, kNsPerHour - 1uLL );
         state_.day_elapsed_ns = std::min<uint64_t>( state_.day_elapsed_ns, kNsPerDay - 1uLL );
