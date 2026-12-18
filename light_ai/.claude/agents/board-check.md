@@ -18,7 +18,7 @@ Use existing scripts in `scripts/`, `tools/`, `artifacts/scripts/`; never write 
 - Unit + TSan only: `bash scripts/test.sh > build/test.log 2>&1; echo rc=$?`
 - Live run (`timeout` inside `sudo`; rc 0 or 124 normal):
   `sudo -n timeout -s INT 90 ./build/light_ai --device /dev/video20 --pool 3 --frames 600 > build/run_<name>.log 2>&1; echo rc=$?`
-- Hardware NPU/Re-ID gate & `sudo chown`: consult `docs/board_sdk_and_ops.md` (run `./build/reid_smoke` never concurrent with `light_ai`, check `dmesg | grep -Ei "Oops|BUG:|rknpu|Unable to handle"`, and restore ownership via `sudo -n chown -R linaro: build dataset` after any `sudo` run).
+- License, Mali OpenCL / BioCore & hardware gates: consult `docs/board_sdk_and_ops.md` (run `bash scripts/audit_licenses.sh`; for BioCore/OpenCL changes run `./build/ocl_precompile` and `taskset -c 4 ./build/biocore_mali_bench --cache-dir /tmp/biocore_ocl_cache`; for NPU/RGA changes run `./build/rga2_smoke` never concurrent with `light_ai`, check `dmesg | grep -Ei "Oops|BUG:|rknpu|Unable to handle"`, and restore ownership via `sudo -n chown -R linaro: build dataset` after any `sudo` run).
 - USB replug during run: single foreground Bash call (`run & P=$!; sleep 15; sudo -n /usr/local/sbin/light-usb-replug cycle /dev/video20 5; wait $P; echo rc=$?`).
 - Only one heavy job at a time (3.8 GiB RAM).
 

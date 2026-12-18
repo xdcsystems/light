@@ -2,7 +2,7 @@
 
 Claude Code runs ON the CoolPi RK3588 dev board (Debian 11, aarch64, 3.8 GiB RAM).
 Full architecture/rules: [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), [docs/state.md](docs/state.md), [docs/roadmap.md](docs/roadmap.md).
-On-demand board SDK forks, `BUILD_ON_A76` / `isolcpus`, `clangd`, live-run/NPU/Re-ID/USB-replug, and Free Google AI Studio (`ai_worker.sh`) usage: [docs/board_sdk_and_ops.md](docs/board_sdk_and_ops.md).
+On-demand board SDK details, `BUILD_ON_A76` / `isolcpus`, `clangd`, and live-run/hardware-gate/USB-replug commands: [docs/board_sdk_and_ops.md](docs/board_sdk_and_ops.md).
 
 ## Mandatory 4-Tier Cost & Free Google AI Studio Policy
 Never burn paid Claude quota on routine work. Route every task to the lowest valid tier:
@@ -25,9 +25,9 @@ Never burn paid Claude quota on routine work. Route every task to the lowest val
 
 ## Git, Branches & Gates
 - Run `git status` before any checkout/merge. Uncommitted changes in `light_ai/` -> stop and ask; outside `light_ai/` -> leave untouched. Never `git add -A`, `git add .` from git root, `git commit -a`, `stash`, `reset --hard`, or force-push. Always stage explicit paths inside `light_ai/`.
-- Branches: `fix/*`, `feat/*`, `refactor/*`, `docs/*`. Never push directly to `master` (or active integration branch). Default PR base: `master` (or the active integration branch, e.g. `feat/bio-ai` / `fix/audit-pN`).
+- Branches: `fix/*`, `feat/*`, `refactor/*`, `docs/*`. Never push directly to `master` (or active integration branch). Default PR base: `feat/bio-ai` (active integration branch; `master` for mainline releases).
 - Full gate (run via `board-check` before PR/push): `./scripts/build.sh > build/gate.log 2>&1; echo rc=$?; tail -n 40 build/gate.log` (CMake + unit tests + TSan + 2-pass `clang-tidy-11`/`23` + `rules_lint.sh`). Narrow with `SKIP_TESTS=1` / `SKIP_TSAN=1` / `SKIP_TIDY=1`; strict A76 pinning: `BUILD_ON_A76=1`. Never override `isolcpus`/RT cpuset (`isolate_rt.sh on`) or run `taskset -c 0-7 ./scripts/build.sh`.
-- Hardware NPU/Re-ID gate: PRs touching `src/npu/`, `include/npu/`, `src/media/rga*`, `src/app/pipeline.cpp`, or `reid*` must also run `./build/reid_smoke` + 60s `--pool 3` + `dmesg` (see `docs/board_sdk_and_ops.md`).
+- License & hardware gates: run `bash scripts/audit_licenses.sh`; PRs touching `externals/biocore/` or `kernels/` must also run `./build/ocl_precompile` and `taskset -c 4 ./build/biocore_mali_bench --cache-dir /tmp/biocore_ocl_cache`; PRs touching `src/npu/`, `include/npu/`, `src/media/rga*`, or `src/app/pipeline.cpp` must also run `./build/rga2_smoke` + 60s `--pool 3` + `dmesg` (see `docs/board_sdk_and_ops.md`).
 - Quick tidy on 1-3 changed `.cpp` TUs (allowed in main session):
       TIDY_FILES="src/a.cpp tests/b.cpp" bash scripts/tidy_run.sh > build/tidy-files.log 2>&1; echo rc=$?
       grep -E ': error: |^tidy: (PASS|FAIL|bad)' build/tidy-files.log
@@ -35,7 +35,7 @@ Never burn paid Claude quota on routine work. Route every task to the lowest val
 - Board SDK sources in `/mnt/nvme_data/work` are read-only (never build/install/rebase without user OK).
 
 ## Context Hygiene & Tiering
-- Run `/clear` between stages/PRs using a concise `artifacts/agent_state/handoff_*.md` (`<= 120` lines); keep stdout to LLM `<= 80` lines; `state.json <= 40` lines; `docs/state.md <= 1,200` lines. Max 2 fix iterations per stage before escalating.
+- Run `/clear` between stages/PRs using a concise `artifacts/agent_state/handoff_*.md` (`<= 120` lines); keep stdout to LLM `<= 80` lines; `state.json <= 40` lines; `docs/state.md <= 350` lines (archive older milestones to `docs/archive/`). Max 2 fix iterations per stage before escalating.
 - **Tiering:** Tier 0 (docs/configs) -> deterministic lint only; Tier 1 (1-5 files) -> executor + 1 clean-context `commit-reviewer` (`sonnet`) after deterministic gate; Tier 2 (concurrency/RT/net/drivers/OpenCL/DD) -> add fuzzer/soak + primary-source Rule 9 check before coding (1-2 doc queries, anti-patterns list, ablation of every system tweak) + `commit-reviewer` with explicit `model: "opus"` override.
 
 ## Project Rules Summary (full text: [CONTRIBUTING.md](CONTRIBUTING.md))
