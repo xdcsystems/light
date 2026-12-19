@@ -56,7 +56,7 @@ namespace
 
     // One exact-exponential regulated step over a row of kGrnGeneCount genes. The regulated targets are computed from
     // the pre-step row (prev) so the update order of the genes does not matter.
-    void regulate_row( double* const row, const double* const basal, const double decay,
+    void regulate_row( double* const row, const double* const basal, const double alpha,
                        const biocore::NeuromodulatorState& mods ) noexcept
     {
         constexpr std::size_t n = biocore::kGrnGeneCount;
@@ -70,7 +70,7 @@ namespace
             const double x_inf =
                     std::clamp( base + ( biocore::kGrnModGain * mod_drive( g, mods ) ) + ( biocore::kGrnCoupling * ( up - down ) ),
                                 0.0, 1.0 );
-            row[g] = std::clamp( ( prev[g] * decay ) + ( x_inf * ( 1.0 - decay ) ), 0.0, 1.0 );
+            row[g] = std::clamp( prev[g] + ( alpha * ( x_inf - prev[g] ) ), 0.0, 1.0 );
         }
     }
 
@@ -97,8 +97,8 @@ namespace biocore
             {
                 return;
             }
-            const double decay = std::exp( -dt_s / tau_s_from_mods( mods ) );
-            regulate_row( s.gene_expression.data(), s.gene_target.data(), decay, mods );
+            const double alpha = -std::expm1( -dt_s / tau_s_from_mods( mods ) );
+            regulate_row( s.gene_expression.data(), s.gene_target.data(), alpha, mods );
             // Left-to-right sum per half; the former loop only added +0.0 to the other half, so the result is bit-identical.
             const double* const genes = s.gene_expression.data();
             const double* const split = genes + kGrnHomeoSplit;
@@ -118,10 +118,10 @@ namespace biocore
             {
                 return;
             }
-            const double decay = std::exp( -dt_s / tau_s_from_mods( mods ) );
+            const double alpha = -std::expm1( -dt_s / tau_s_from_mods( mods ) );
             for ( std::size_t n = 0u; n < n_active; ++n )
             {
-                regulate_row( grn_matrix + ( n * kGrnGeneCount ), nullptr, decay, mods );
+                regulate_row( grn_matrix + ( n * kGrnGeneCount ), nullptr, alpha, mods );
             }
         }
 

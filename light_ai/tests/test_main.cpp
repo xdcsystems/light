@@ -92,6 +92,7 @@ int main( int argc, char** argv )
         { "bion_format", &test_bion_format },
         { "bion_horizon", &test_bion_horizon },
         { "kls_coverage", &test_kls_coverage },
+        { "gronwall_horizon", &test_gronwall_horizon },
         { "thermal_policy", &test_thermal_policy },
         { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
         { "biocore", &test_biocore },

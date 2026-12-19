@@ -190,6 +190,41 @@ namespace
         CHECK( t, biocore::grn68_deserialize_section4( into.data(), 4u, buf.data(), buf.size() ) );
         CHECK_EQ( t, into[1], 0.25 );
     }
+
+    void check_expm1_tiny_and_stiff_dt( TestRun& t )
+    {
+        // Tiny dt_s must move smoothly toward target without 1 - exp(-u) cancellation stall.
+        biocore::Grn68ColdState s {};
+        biocore::grn68_init( s );
+        s.gene_expression.fill( 0.0 );
+        s.gene_target.fill( 1.0 );
+        const biocore::NeuromodulatorState rest {};
+        // Default rest tau_s at baseline dopamine (0.2) is 60 * (1 - 0.5 * 0.2) = 54.0 s.
+        constexpr double k_rest_tau_sec = 54.0;
+        const double tiny_dt = 1.0e-9;
+        biocore::grn68_slow_tick( s, tiny_dt, rest );
+        const double taylor_alpha = tiny_dt / k_rest_tau_sec;
+        CHECK( t, s.gene_expression[0u] > 0.0 );
+        CHECK_NEAR( t, s.gene_expression[0u], taylor_alpha, 1.0e-18 );
+        CHECK_NEAR( t, s.gene_expression[34u], taylor_alpha, 1.0e-18 );
+        // Verify matrix path moves smoothly without cancellation stall for tiny dt_s.
+        std::array<double, 2u * biocore::kGrnGeneCount> mat {};
+        mat.fill( 0.0 );
+        biocore::grn68_slow_tick_matrix( mat.data(), 2u, tiny_dt, rest );
+        CHECK( t, mat[biocore::kGrnGeneCount + 34u] > 0.0 );
+        CHECK( t, mat[biocore::kGrnGeneCount + 34u] < 1.0e-6 );
+        // Huge dt_s (alpha == 1.0) must land identically on x_inf within [0, 1].
+        biocore::Grn68ColdState stiff {};
+        biocore::grn68_init( stiff );
+        stiff.gene_expression.fill( 0.0 );
+        stiff.gene_target.fill( 1.0 );
+        biocore::grn68_slow_tick( stiff, 1.0e9, rest );
+        CHECK_EQ( t, stiff.gene_expression[0u], 1.0 );
+        CHECK_EQ( t, stiff.gene_expression[34u], 1.0 );
+        stiff.gene_target.fill( 0.0 );
+        biocore::grn68_slow_tick( stiff, 1.0e9, rest );
+        CHECK_EQ( t, stiff.gene_expression[0u], 0.0 );
+    }
 }  // namespace
 
 void test_grn68( TestRun& t )
@@ -200,4 +235,5 @@ void test_grn68( TestRun& t )
     check_publish_only_buses( t );
     check_section4_bion_round_trip( t );
     check_section4_rejects_bad_payload( t );
+    check_expm1_tiny_and_stiff_dt( t );
 }

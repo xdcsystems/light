@@ -259,6 +259,7 @@ message(STATUS "OpenCL ICD:   ${OPENCL_ICD_LIBRARY}")
 add_executable(ocl_precompile
     tools/ocl_precompile.cpp
 )
+target_include_directories(ocl_precompile PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/externals/biocore/include")
 target_include_directories(ocl_precompile SYSTEM PRIVATE "${LIGHT_AI_OCL_INCLUDE_DIR}")
 target_link_libraries(ocl_precompile PRIVATE "${OPENCL_ICD_LIBRARY}")
 target_compile_options(ocl_precompile PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})

@@ -27,6 +27,7 @@
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/grn68.hpp"
 #include "biocore/mali_ocl3_backend.hpp"
+#include "biocore/ocl_kernel_abi.hpp"
 #include "biocore/retina_y8.hpp"
 
 namespace
@@ -330,29 +331,98 @@ namespace
         return {};
     }
 
-    Status create_step_kernels( cl_program prog, biocore::MaliOclDeviceHandles& h ) noexcept
+    Status verify_kernel_num_args( cl_kernel k, const cl_uint expected_args, const char* const err_msg ) noexcept
+    {
+        cl_uint num_args = 0u;
+        if ( clGetKernelInfo( k, CL_KERNEL_NUM_ARGS, sizeof( cl_uint ), &num_args, nullptr ) != CL_SUCCESS ||
+             num_args != expected_args )
+        {
+            return make_status( Errc::Failed, err_msg );
+        }
+        return {};
+    }
+
+    Status create_verified_kernel( cl_program prog,
+                                   const char* const name,
+                                   const cl_uint expected_args,
+                                   const char* const missing_msg,
+                                   const char* const abi_msg,
+                                   cl_kernel& out_kernel ) noexcept
     {
         cl_int err = CL_SUCCESS;
-        h.kernel_canary = clCreateKernel( prog, "biocore_dd_canary", &err );
-        if ( err != CL_SUCCESS || h.kernel_canary == nullptr )
+        cl_kernel k = clCreateKernel( prog, name, &err );
+        if ( err != CL_SUCCESS || k == nullptr )
         {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: missing biocore_dd_canary kernel" );
+            if ( k != nullptr )
+            {
+                clReleaseKernel( k );
+            }
+            return make_status( Errc::Failed, missing_msg );
         }
-        h.kernel_tick = clCreateKernel( prog, "biocore_tick_neuron", &err );
-        if ( err != CL_SUCCESS || h.kernel_tick == nullptr )
+        const Status st = verify_kernel_num_args( k, expected_args, abi_msg );
+        if ( !st.ok() )
         {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: missing biocore_tick_neuron kernel" );
+            clReleaseKernel( k );
+            return st;
         }
-        h.kernel_slow_stdp = clCreateKernel( prog, "biocore_slow_stdp", &err );
-        if ( err != CL_SUCCESS || h.kernel_slow_stdp == nullptr )
+        out_kernel = k;
+        return {};
+    }
+
+    Status create_step_kernels( cl_program prog, biocore::MaliOclDeviceHandles& h ) noexcept
+    {
+        cl_kernel k_canary = nullptr;
+        cl_kernel k_tick = nullptr;
+        cl_kernel k_slow_stdp = nullptr;
+        cl_kernel k_retina = nullptr;
+        Status st = create_verified_kernel( prog, "biocore_dd_canary", biocore::kOclCanaryKernelArgs,
+                                            "biocore MaliOpenCl3: missing biocore_dd_canary kernel",
+                                            "biocore MaliOpenCl3: biocore_dd_canary ABI arg count mismatch",
+                                            k_canary );
+        if ( st.ok() )
         {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: missing biocore_slow_stdp kernel" );
+            st = create_verified_kernel( prog, "biocore_tick_neuron", biocore::kOclTickNeuronKernelArgs,
+                                         "biocore MaliOpenCl3: missing biocore_tick_neuron kernel",
+                                         "biocore MaliOpenCl3: biocore_tick_neuron ABI arg count mismatch", k_tick );
         }
-        h.kernel_retina = clCreateKernel( prog, "biocore_retina_y8_inject", &err );
-        if ( err != CL_SUCCESS || h.kernel_retina == nullptr )
+        if ( st.ok() )
         {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: missing biocore_retina_y8_inject kernel" );
+            st = create_verified_kernel( prog, "biocore_slow_stdp", biocore::kOclSlowStdpKernelArgs,
+                                         "biocore MaliOpenCl3: missing biocore_slow_stdp kernel",
+                                         "biocore MaliOpenCl3: biocore_slow_stdp ABI arg count mismatch",
+                                         k_slow_stdp );
         }
+        if ( st.ok() )
+        {
+            st = create_verified_kernel( prog, "biocore_retina_y8_inject", biocore::kOclRetinaY8InjectKernelArgs,
+                                         "biocore MaliOpenCl3: missing biocore_retina_y8_inject kernel",
+                                         "biocore MaliOpenCl3: biocore_retina_y8_inject ABI arg count mismatch",
+                                         k_retina );
+        }
+        if ( !st.ok() )
+        {
+            if ( k_retina != nullptr )
+            {
+                clReleaseKernel( k_retina );
+            }
+            if ( k_slow_stdp != nullptr )
+            {
+                clReleaseKernel( k_slow_stdp );
+            }
+            if ( k_tick != nullptr )
+            {
+                clReleaseKernel( k_tick );
+            }
+            if ( k_canary != nullptr )
+            {
+                clReleaseKernel( k_canary );
+            }
+            return st;
+        }
+        h.kernel_canary = k_canary;
+        h.kernel_tick = k_tick;
+        h.kernel_slow_stdp = k_slow_stdp;
+        h.kernel_retina = k_retina;
         return {};
     }
 
