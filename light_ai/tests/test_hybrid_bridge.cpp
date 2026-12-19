@@ -347,7 +347,7 @@ namespace
         biocore::AdexTier1Backend t1( biocore::AdexBackendKind::CpuFp32 );
         CHECK( t, t1.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt05Ms ), topo ).ok() );
 
-        biocore::HybridBridgeConfig bcfg {};
+        const biocore::HybridBridgeConfig bcfg {};
         biocore::HybridBridge bridge;
         CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
 
@@ -390,7 +390,7 @@ namespace
         biocore::AdexTier1Backend t1( biocore::AdexBackendKind::CpuFp32 );
         CHECK( t, t1.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt05Ms ), topo ).ok() );
 
-        biocore::HybridBridgeConfig bcfg {};
+        const biocore::HybridBridgeConfig bcfg {};
         biocore::HybridBridge bridge;
         CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
 

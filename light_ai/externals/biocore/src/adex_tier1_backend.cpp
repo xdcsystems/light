@@ -1078,8 +1078,8 @@ namespace biocore
                 cl_device_id q_dev = nullptr;
                 cl_command_queue_properties q_props = 0u;
                 const bool q_ok =
-                    ( clGetCommandQueueInfo( q, CL_QUEUE_CONTEXT, sizeof( q_ctx ), &q_ctx, nullptr ) == CL_SUCCESS ) &&
-                    ( clGetCommandQueueInfo( q, CL_QUEUE_DEVICE, sizeof( q_dev ), &q_dev, nullptr ) == CL_SUCCESS ) &&
+                    ( clGetCommandQueueInfo( q, CL_QUEUE_CONTEXT, sizeof( void* ), &q_ctx, nullptr ) == CL_SUCCESS ) &&
+                    ( clGetCommandQueueInfo( q, CL_QUEUE_DEVICE, sizeof( void* ), &q_dev, nullptr ) == CL_SUCCESS ) &&
                     ( clGetCommandQueueInfo( q, CL_QUEUE_PROPERTIES, sizeof( q_props ), &q_props, nullptr ) ==
                       CL_SUCCESS ) &&
                     ( q_ctx == ctx ) && ( q_dev == dev ) &&

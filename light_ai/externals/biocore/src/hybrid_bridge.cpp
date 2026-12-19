@@ -109,7 +109,7 @@ namespace biocore
             cl_context q_ctx = nullptr;
             cl_command_queue_properties props = 0u;
             const bool info_ok =
-                ( clGetCommandQueueInfo( q, CL_QUEUE_CONTEXT, sizeof( q_ctx ), &q_ctx, nullptr ) == CL_SUCCESS ) &&
+                ( clGetCommandQueueInfo( q, CL_QUEUE_CONTEXT, sizeof( void* ), &q_ctx, nullptr ) == CL_SUCCESS ) &&
                 ( clGetCommandQueueInfo( q, CL_QUEUE_PROPERTIES, sizeof( props ), &props, nullptr ) == CL_SUCCESS );
             return info_ok && ( q_ctx == expected_ctx ) &&
                    ( ( props & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE ) == 0u );
@@ -118,7 +118,7 @@ namespace biocore
         bool mem_belongs_to_context( cl_mem m, cl_context expected_ctx ) noexcept
         {
             cl_context actual_ctx = nullptr;
-            if ( clGetMemObjectInfo( m, CL_MEM_CONTEXT, sizeof( actual_ctx ), &actual_ctx, nullptr ) != CL_SUCCESS )
+            if ( clGetMemObjectInfo( m, CL_MEM_CONTEXT, sizeof( void* ), &actual_ctx, nullptr ) != CL_SUCCESS )
             {
                 return false;
             }

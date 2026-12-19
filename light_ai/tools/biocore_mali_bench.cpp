@@ -1689,6 +1689,48 @@ namespace
         return true;
     }
 
+    struct HybridParityStats
+    {
+        uint64_t t0_cpu_spk = 0U;
+        uint64_t t0_gpu_spk = 0U;
+        uint64_t t1_cpu_spk = 0U;
+        uint64_t t1_gpu_spk = 0U;
+        uint32_t t1_steps = 0U;
+        uint32_t max_sat = 0U;
+        double gpu_drift = 0.0;
+        std::size_t w_changed = 0U;
+        std::size_t w_mismatches = 0U;
+        bool steps_ok = true;
+    };
+
+    void run_hybrid_parity_steps( biocore::HybridBridge& br_cpu,
+                                  biocore::HybridBridge& br_gpu,
+                                  HybridParityStats& out ) noexcept
+    {
+        Stimulus s {};
+        for ( std::size_t i = 0U; out.steps_ok && ( i < kHybridParitySteps ); ++i )
+        {
+            fill_stimulus( s, static_cast<uint32_t>( i ) );
+            const biocore::HybridStepConfig scfg = make_hybrid_step_cfg( i );
+            biocore::HybridStepMetrics mc {};
+            biocore::HybridStepMetrics mg {};
+            out.steps_ok =
+                br_cpu.step( scfg, s.batch, -1, -1, mc ).ok() && br_gpu.step( scfg, s.batch, -1, -1, mg ).ok();
+            if ( out.steps_ok )
+            {
+                out.t0_cpu_spk += mc.t0.spike_count;
+                out.t0_gpu_spk += mg.t0.spike_count;
+                out.t1_cpu_spk += mc.t1.spike_count;
+                out.t1_gpu_spk += mg.t1.spike_count;
+                out.t1_steps += mg.t1_stepped ? 1U : 0U;
+                out.max_sat = std::max( out.max_sat, mg.t1.sat_flag );
+                out.gpu_drift = max_nan( out.gpu_drift, mg.t0.ion_drift_max );
+                out.steps_ok = ( mc.t1_stepped == mg.t1_stepped ) && ( mc.t0.spike_count == mg.t0.spike_count ) &&
+                               ( mc.t1.spike_count == mg.t1.spike_count );
+            }
+        }
+    }
+
     int run_hybrid_parity_case( const std::string& cache_dir, const float dt_t1 )
     {
         biocore::AdexTier1Topology topo {};
@@ -1720,49 +1762,22 @@ namespace
             return 1;
         }
 
-        Stimulus s {};
-        uint64_t t0_cpu_spk = 0U;
-        uint64_t t0_gpu_spk = 0U;
-        uint64_t t1_cpu_spk = 0U;
-        uint64_t t1_gpu_spk = 0U;
-        uint32_t t1_steps = 0U;
-        uint32_t max_sat = 0U;
-        double gpu_drift = 0.0;
-        bool ok = true;
-        for ( std::size_t i = 0U; ok && i < kHybridParitySteps; ++i )
-        {
-            fill_stimulus( s, static_cast<uint32_t>( i ) );
-            const biocore::HybridStepConfig scfg = make_hybrid_step_cfg( i );
-            biocore::HybridStepMetrics mc {};
-            biocore::HybridStepMetrics mg {};
-            ok = br_cpu.step( scfg, s.batch, -1, -1, mc ).ok() && br_gpu.step( scfg, s.batch, -1, -1, mg ).ok();
-            if ( ok )
-            {
-                t0_cpu_spk += mc.t0.spike_count;
-                t0_gpu_spk += mg.t0.spike_count;
-                t1_cpu_spk += mc.t1.spike_count;
-                t1_gpu_spk += mg.t1.spike_count;
-                t1_steps += mg.t1_stepped ? 1U : 0U;
-                max_sat = std::max( max_sat, mg.t1.sat_flag );
-                gpu_drift = max_nan( gpu_drift, mg.t0.ion_drift_max );
-                ok = ( mc.t1_stepped == mg.t1_stepped ) && ( mc.t0.spike_count == mg.t0.spike_count ) &&
-                     ( mc.t1.spike_count == mg.t1.spike_count );
-            }
-        }
-        std::size_t w_mismatches = 0U;
-        std::size_t w_changed = 0U;
+        HybridParityStats st {};
+        run_hybrid_parity_steps( br_cpu, br_gpu, st );
         const bool snap_ok =
-            verify_hybrid_weight_parity( cpu_t1, gpu_t1, topo.csr_syn_packed, w_changed, w_mismatches );
+            verify_hybrid_weight_parity( cpu_t1, gpu_t1, topo.csr_syn_packed, st.w_changed, st.w_mismatches );
         int failures = 0;
-        std::cout << "  dt_T1=" << dt_t1 << " ms: t0_spk cpu=" << t0_cpu_spk << " gpu=" << t0_gpu_spk
-                  << " t1_spk cpu=" << t1_cpu_spk << " gpu=" << t1_gpu_spk << " t1_steps=" << t1_steps
-                  << " w_chg=" << w_changed << " w_mis=" << w_mismatches << " sat=" << max_sat
-                  << " gpu_drift=" << std::scientific << std::setprecision( 3 ) << gpu_drift << std::defaultfloat
+        std::cout << "  dt_T1=" << dt_t1 << " ms: t0_spk cpu=" << st.t0_cpu_spk << " gpu=" << st.t0_gpu_spk
+                  << " t1_spk cpu=" << st.t1_cpu_spk << " gpu=" << st.t1_gpu_spk << " t1_steps=" << st.t1_steps
+                  << " w_chg=" << st.w_changed << " w_mis=" << st.w_mismatches << " sat=" << st.max_sat
+                  << " gpu_drift=" << std::scientific << std::setprecision( 3 ) << st.gpu_drift << std::defaultfloat
                   << '\n';
-        expect( ok && t0_cpu_spk == t0_gpu_spk && t1_cpu_spk == t1_gpu_spk, "hybrid CPU<->Mali spike parity", failures );
-        expect( snap_ok && ( w_changed > 0U ) && ( w_mismatches == 0U ), "hybrid CPU<->Mali quantized weight parity",
+        expect( st.steps_ok && ( st.t0_cpu_spk == st.t0_gpu_spk ) && ( st.t1_cpu_spk == st.t1_gpu_spk ),
+                "hybrid CPU<->Mali spike parity", failures );
+        expect( snap_ok && ( st.w_changed > 0U ) && ( st.w_mismatches == 0U ), "hybrid CPU<->Mali quantized weight parity",
                 failures );
-        expect( max_sat == 0U && gpu_drift < kIonDriftInvestigate, "hybrid parity sat_flag==0 and drift < 1e-12", failures );
+        expect( ( st.max_sat == 0U ) && ( st.gpu_drift < kIonDriftInvestigate ),
+                "hybrid parity sat_flag==0 and drift < 1e-12", failures );
         return failures;
     }
 
