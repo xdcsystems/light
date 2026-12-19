@@ -9,7 +9,8 @@
 //   cell_w = W / kRetinaGridX, cell_h = H / grid_y; the patch is the centred kRetinaPatch x kRetinaPatch block at
 //   x0 = cx * cell_w + (cell_w - kRetinaPatch) / 2, y0 = cy * cell_h + (cell_h - kRetinaPatch) / 2;
 //   sum = sum of the 16 uint8 samples y8[(y0 + j) * stride + x0 + i] (uint32, <= 4080);
-//   retina_na = float(sum) * kRetinaGainNa (2^-10 nA per unit: exact in float, max 3.984375 nA).
+//   retina_na = 0.0f for n in [kBgMotorSliceBegin, kBgMotorSliceEnd) ([208, 256) BG gating slice),
+//   else float(sum) * kRetinaGainNa (2^-10 nA per unit: exact in float, max 3.984375 nA).
 // The current is ADDED to the neuron's summed sensory current (double on CPU, DD float2 hi/lo on Mali), held
 // constant over the k fused ticks of the step, and applied on every step_fused call that passes a frame. It is a pure
 // transmembrane current: no ion pool is written, so M_total_ref[4] conservation is untouched.

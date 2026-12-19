@@ -107,7 +107,7 @@ namespace biocore
                                       static_cast<double>( kGrnGeneCount - kGrnHomeoSplit );
             s.slow_tick_s += dt_s;
             // Map mean expression [0,1] to bus scale [0.5, 1.5]: 1.0 at neutral (mean = 0.5).
-            s.homeo_scale_bus = std::clamp( 1.0 + ( mean_homeo - 0.5 ), 0.5, 1.5 );
+            s.homeo_scale_bus = std::clamp( 1.0 + ( mean_homeo - kGrnNeutral ), 0.5, 1.5 );
             s.plasticity_mult_bus = std::clamp( 1.0 + ( mean_plast - 0.5 ), 0.5, 1.5 );
         }
 
@@ -122,6 +122,27 @@ namespace biocore
             for ( std::size_t n = 0u; n < n_active; ++n )
             {
                 regulate_row( grn_matrix + ( n * kGrnGeneCount ), nullptr, alpha, mods );
+            }
+        }
+
+        void grn68_compute_homeo_scale_per_neuron( const double* const grn_matrix, const std::size_t n_active,
+                                                   double* const homeo_scale_out ) noexcept
+        {
+            if ( grn_matrix == nullptr || homeo_scale_out == nullptr || n_active == 0u ||
+                 n_active > ( std::numeric_limits<std::size_t>::max() / kGrnGeneCount ) )
+            {
+                return;
+            }
+            for ( std::size_t n = 0u; n < n_active; ++n )
+            {
+                const double* const row = grn_matrix + ( n * kGrnGeneCount );
+                double sum = 0.0;
+                for ( std::size_t g = 0u; g < kGrnHomeoSplit; ++g )
+                {
+                    sum += unit_or( row[g], kGrnNeutral );
+                }
+                const double mean_homeo = sum / static_cast<double>( kGrnHomeoSplit );
+                homeo_scale_out[n] = std::clamp( 1.0 + ( mean_homeo - kGrnNeutral ), 0.5, 1.5 );
             }
         }
 

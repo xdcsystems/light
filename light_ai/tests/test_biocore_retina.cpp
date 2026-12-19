@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/retina_y8.hpp"
 #include "check.hpp"
@@ -41,6 +42,10 @@ namespace
     // Independent reference of the documented formula (no shared code with compute_retina_currents).
     float reference_current( const std::vector<uint8_t>& y8, const biocore::RetinaGeometry& g, const uint32_t n )
     {
+        if ( n >= biocore::kBgMotorSliceBegin && n < biocore::kBgMotorSliceEnd )
+        {
+            return 0.0f;
+        }
         const uint32_t x0 = ( n % 16u ) * g.cell_w + g.off_x;
         const uint32_t y0 = ( n / 16u ) * g.cell_h + g.off_y;
         uint32_t sum = 0u;
@@ -91,7 +96,11 @@ namespace
         std::array<float, kN> out{};
         biocore::compute_retina_currents( y8.data(), g, kN, out.data() );
         CHECK_EQ( t, out[0], 3.984375f );
-        CHECK_EQ( t, out[kN - 1u], 3.984375f );
+        CHECK_EQ( t, out[biocore::kBgMotorSliceBegin - 1u], 3.984375f );
+        for ( uint32_t n = biocore::kBgMotorSliceBegin; n < biocore::kBgMotorSliceEnd; ++n )
+        {
+            CHECK_EQ( t, out[n], 0.0f );
+        }
 
         fill_pattern( y8.data(), y8.size(), 3u );
         biocore::compute_retina_currents( y8.data(), g, kN, out.data() );
