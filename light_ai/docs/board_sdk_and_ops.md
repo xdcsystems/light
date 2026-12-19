@@ -57,20 +57,20 @@ Never modify user-owned SDK source checkouts or `/usr/local` without explicit ap
 - **Models:** `light_ai/misc/` (not in git; default `./misc/yolov5s_relu_int8_mmse_v5.rknn`).
 
 ## Verified Board Hardware Probe (`PR-W1-01`, 2026-12-19)
-Read-only probe on CoolPi Model Plus RK3588 V1.0 (`CPP-3588`, Debian 11 `aarch64`):
+Read-only probe on `/proc/device-tree/model`: `Rockchip RK3588 CokePi Plus LP4 V10 Board RK3588_CPP_DEBUG_FIX_V2` (`compatible=rockchip,rk3588-cpp-mipi0-v10`, board silkscreen CoolPi Model Plus RK3588 V1.0 / `CPP-3588`, Debian 11 `aarch64`):
 - **ALSA audio cards (`/proc/asound/cards`, `arecord -l`, `aplay -l`):**
   - `card 0` (`rockchiphdmi0`): playback (`pcmC0D0p`).
   - `card 1` (`rockchiphdmi1`): playback (`pcmC1D0p`).
-  - `card 2` (`rockchipes8389`, onboard `everest,es8389` at `/i2c@feab0000/es8389@10`): capture (`pcmC2D0c`) and playback (`pcmC2D0p`).
+  - `card 2` (`rockchipes8389`, onboard `everest,es8389` at `/i2c@feab0000/es8389@10`, bound by DT node `/es8388-sound`): capture (`pcmC2D0c`) and playback (`pcmC2D0p`).
   - `card 3` (`Webcam`, USB Audio capture device `1bcf:2283`): capture (`pcmC3D0c`).
 - **Audio DTS nodes (`/proc/device-tree/`):**
   - **HW-VAD: NO** (`/vad@fe4d0000`, `rockchip,rk3588-vad`, `status=disabled`); Wave 2 `PR-W2-01` uses software energy/ZCR/NN-VAD on A55 over ALSA.
   - **PDM:** disabled (`/pdm@fe4b0000`, `/pdm@fe4c0000`, `rockchip,rk3588-pdm`, `status=disabled`).
-  - **Active I2S-TDM (`status=okay`):** `/i2s@fe470000`, `/i2s@fddf0000`, `/i2s@fddf4000`, `/i2s@fddf8000` (with `/es8388-sound`, `/hdmi0-sound`, `/hdmi1-sound` `status=okay`; `/i2c@feab0000/es8388@11` `status=disabled`).
+  - **Enabled I2S-TDM DT nodes (`status=okay`):** `/i2s@fe470000`, `/i2s@fddf0000`, `/i2s@fddf4000`, `/i2s@fddf8000` (`/i2s@fddf8000` has no bound ALSA card); sound nodes `/es8388-sound` (serves `es8389@10` as `rockchip-es8389`), `/hdmi0-sound`, `/hdmi1-sound` are `status=okay`, while `/i2c@feab0000/es8388@11` is `status=disabled`.
 - **CMA & DMA-BUF heaps (`/proc/meminfo`, `/dev/dma_heap/`):**
   - Baseline: `MemTotal=4000632 kB` (~3907 MiB), `MemAvailable=3627116 kB`, `SwapTotal=2097148 kB` (`zram0`), `CmaTotal=524288 kB` (512 MiB), `CmaFree=399740 kB` (~390.4 MiB).
   - Available heaps: `cma`, `cma-uncached`, `system`, `system-dma32`, `system-uncached`, `system-uncached-dma32`.
 - **`librga` 1.10.6 grayscale formats & RGA/MPP hardware:**
-  - True 8-bit grayscale luma for `retina_y8` (`PR-W1-05`) is **`RK_FORMAT_YCbCr_400`** (`0x15 << 8`, `[0:7] Y little endian` in `/usr/local/include/rga.h:75`), **not** `RK_FORMAT_Y8` (`0x34 << 8`, `[0:7] zero:Y 4:4` 4-bit quantized output in `/usr/local/include/rga.h:135`).
+  - On RK3588 `RK_FORMAT_YCbCr_400` (`0x15 << 8`, `/usr/local/include/rga.h:75`) is **RGA2-only** (`IM_SCHEDULER_RGA2_CORE0`, all buffers `dma32`); RGA3 has no grayscale format, and `RK_FORMAT_Y8` (`0x34 << 8`, `/usr/local/include/rga.h:135`) is not listed for RK3588 (RGA2-Pro only). For RGB sources set a full-range CSC mode (default is BT.601 limited).
   - Platform RGA devices: `fdb60000.rga`, `fdb70000.rga`, `fdb80000.rga` (2x RGA3 + 1x RGA2).
-  - MPP headers expose `MPP_VIDEO_CodingHEVC` (`/usr/local/include/rockchip/rk_type.h:131`) and `MPP_FMT_YUV400` (`/usr/local/include/rockchip/mpp_frame.h:270`).
+  - MPP hardware & headers: `rkvdec-core0/1` (`mpp_rkvdec2`, VDPU381 lists HEVC in `mpp_soc.c`), `rkvenc-core0/1` (`mpp_rkvenc2`), headers expose `MPP_VIDEO_CodingHEVC` (`/usr/local/include/rockchip/rk_type.h:131`) and `MPP_FMT_YUV400` (`/usr/local/include/rockchip/mpp_frame.h:270`); runtime H.265 encode/decode not exercised in this probe.

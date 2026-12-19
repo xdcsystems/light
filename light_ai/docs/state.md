@@ -73,7 +73,7 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 
 ## Open Risks & Follow-ups
 
-1. **Wave 1 hardware audit (`PR-W1-01`):** Run read-only CoolPi RK3588 audit for ALSA/I2S/PDM/VAD DTS nodes, RGA Y8 support, and `H.265` MPP decode/encode paths before Wave 2 voice/media PRs.
+1. **Runtime `H.265` MPP encode/decode check:** `PR-W1-01` recorded ALSA/DTS (`HW-VAD: NO`, `es8389` + USB mic), CMA, and RGA2-only `RK_FORMAT_YCbCr_400` in `docs/board_sdk_and_ops.md`; runtime `H.265` MPP encode/decode remains unexercised until Wave 2 media PRs.
 2. **Legacy `.bion` `homeo_scale_` sync & Mali G3/G5 bench coverage (deferred to `PR-W3-01b`):** Recompute `homeo_scale_` from `grn_matrix_` on legacy `.bion v15` import and add non-neutral GRN (`homeo_scale != 1.0`) + oversized `da_delta` clamp parity checks to `biocore_mali_bench`.
 
 ## Recent PR Log (Last 5 PRs on `feat/bio-ai`)
