@@ -41,11 +41,19 @@ namespace
         CHECK( t, backend.step( nan_da, m ).code() == Errc::Invalid );
 
         // Mismatched shadow_w vs csr_syn_packed must be rejected fail-closed without corrupting prior state.
+        biocore::AdexTier1StateSnapshot before {};
+        CHECK( t, backend.read_snapshot( before ).ok() );
         biocore::AdexTier1Topology bad_topo = topo;
         bad_topo.shadow_w[0] = 100.0f;
         CHECK( t, backend.init( ok_cfg, bad_topo ).code() == Errc::Invalid );
         CHECK( t, backend.initialized() );
         CHECK( t, backend.n_neurons() == 64u );
+        biocore::AdexTier1StateSnapshot after {};
+        CHECK( t, backend.read_snapshot( after ).ok() );
+        CHECK( t, after.v == before.v );
+        CHECK( t, after.w == before.w );
+        CHECK( t, after.shadow_w == before.shadow_w );
+        CHECK( t, after.csr_syn_packed == before.csr_syn_packed );
         const biocore::AdexTier1StepConfig probe_sc {};
         CHECK( t, backend.step( probe_sc, m ).ok() );
 

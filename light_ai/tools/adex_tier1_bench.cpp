@@ -233,6 +233,57 @@ namespace
         return cfg;
     }
 
+    biocore::AdexTier1StepConfig make_parity_step_cfg( const std::size_t step_idx ) noexcept
+    {
+        biocore::AdexTier1StepConfig sc {};
+        sc.da_delta = ( ( step_idx % 2u ) == 0u ) ? 0.20f : -0.10f;
+        sc.write_gate = ( ( step_idx % 5u ) != 2u );
+        sc.recall_gate = ( ( step_idx % 6u ) != 1u );
+        sc.replay_gate = ( ( step_idx % 5u ) == 2u );
+        sc.run_plasticity = ( ( step_idx % 4u ) == 3u );
+        sc.force_quantize = ( step_idx == ( kParitySteps - 1u ) );
+        return sc;
+    }
+
+    bool check_parity_snapshots( const biocore::AdexTier1Topology& topo,
+                                 const biocore::AdexTier1StateSnapshot& s_cpu,
+                                 const biocore::AdexTier1StateSnapshot& s_gpu,
+                                 const std::string& device_name )
+    {
+        float max_dv = 0.0f;
+        float max_dw = 0.0f;
+        float max_dsyn = 0.0f;
+        for ( std::size_t i = 0u; i < kParityNeurons; ++i )
+        {
+            max_dv = std::max( max_dv, std::fabs( s_cpu.v[i] - s_gpu.v[i] ) );
+            max_dw = std::max( max_dw, std::fabs( s_cpu.w[i] - s_gpu.w[i] ) );
+            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.i_exc[i] - s_gpu.i_exc[i] ) );
+            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.i_inh[i] - s_gpu.i_inh[i] ) );
+            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.post_trace[i] - s_gpu.post_trace[i] ) );
+        }
+        float max_dshadow = 0.0f;
+        float max_delig = 0.0f;
+        uint32_t packed_mismatch = 0u;
+        uint32_t changed_weights = 0u;
+        for ( std::size_t e = 0u; e < s_cpu.shadow_w.size(); ++e )
+        {
+            max_dshadow = std::max( max_dshadow, std::fabs( s_cpu.shadow_w[e] - s_gpu.shadow_w[e] ) );
+            max_delig = std::max( max_delig, std::fabs( s_cpu.e_ij[e] - s_gpu.e_ij[e] ) );
+            packed_mismatch += ( s_cpu.csr_syn_packed[e] != s_gpu.csr_syn_packed[e] ) ? 1u : 0u;
+            changed_weights += ( s_gpu.shadow_w[e] != topo.shadow_w[e] ) ? 1u : 0u;
+        }
+
+        const bool ok = ( max_dv <= kParityVmLimitMv ) && ( max_dw <= kParityWLimitPa ) &&
+                        ( max_dsyn <= kParityWLimitPa ) && ( max_dshadow <= kParityShadowLimitPa ) &&
+                        ( max_delig <= kParityShadowLimitPa ) && ( packed_mismatch == 0u ) &&
+                        ( changed_weights > 0u ) && ( s_gpu.sat_flag == 0u );
+        std::cout << ( ok ? "  PASS" : "  FAIL" ) << " CPU<->Mali parity (" << device_name
+                  << "): max_dv=" << std::scientific << std::setprecision( 3 ) << max_dv << " mV, max_dw=" << max_dw
+                  << " pA, max_dshadow=" << max_dshadow << " pA, changed=" << changed_weights
+                  << ", packed_mismatch=" << packed_mismatch << ", sat=" << s_gpu.sat_flag << std::fixed << '\n';
+        return ok;
+    }
+
     bool verify_cpu_mali_parity( const CliOptions& opt )
     {
         biocore::AdexTier1Topology topo {};
@@ -251,11 +302,7 @@ namespace
 
         for ( std::size_t s = 0u; s < kParitySteps; ++s )
         {
-            biocore::AdexTier1StepConfig sc {};
-            sc.da_delta = ( s % 2u == 0u ) ? 0.20f : -0.10f;
-            sc.write_gate = true;
-            sc.recall_gate = true;
-            sc.run_plasticity = ( ( s % 4u ) == 3u );
+            const biocore::AdexTier1StepConfig sc = make_parity_step_cfg( s );
             biocore::AdexTier1StepMetrics m_cpu {};
             biocore::AdexTier1StepMetrics m_gpu {};
             if ( !cpu.step( sc, m_cpu ).ok() || !gpu.step( sc, m_gpu ).ok() )
@@ -277,45 +324,7 @@ namespace
         {
             return false;
         }
-
-        float max_dv = 0.0f;
-        float max_dw = 0.0f;
-        float max_dsyn = 0.0f;
-        for ( std::size_t i = 0u; i < kParityNeurons; ++i )
-        {
-            max_dv = std::max( max_dv, std::fabs( s_cpu.v[i] - s_gpu.v[i] ) );
-            max_dw = std::max( max_dw, std::fabs( s_cpu.w[i] - s_gpu.w[i] ) );
-            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.i_exc[i] - s_gpu.i_exc[i] ) );
-            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.i_inh[i] - s_gpu.i_inh[i] ) );
-            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.post_trace[i] - s_gpu.post_trace[i] ) );
-        }
-        float max_dshadow = 0.0f;
-        float max_delig = 0.0f;
-        uint32_t packed_mismatch = 0u;
-        uint32_t changed_weights = 0u;
-        for ( std::size_t e = 0u; e < s_cpu.shadow_w.size(); ++e )
-        {
-            max_dshadow = std::max( max_dshadow, std::fabs( s_cpu.shadow_w[e] - s_gpu.shadow_w[e] ) );
-            max_delig = std::max( max_delig, std::fabs( s_cpu.e_ij[e] - s_gpu.e_ij[e] ) );
-            if ( s_cpu.csr_syn_packed[e] != s_gpu.csr_syn_packed[e] )
-            {
-                ++packed_mismatch;
-            }
-            if ( s_gpu.shadow_w[e] != topo.shadow_w[e] )
-            {
-                ++changed_weights;
-            }
-        }
-
-        const bool ok = ( max_dv <= kParityVmLimitMv ) && ( max_dw <= kParityWLimitPa ) &&
-                        ( max_dsyn <= kParityWLimitPa ) && ( max_dshadow <= kParityShadowLimitPa ) &&
-                        ( max_delig <= kParityShadowLimitPa ) && ( packed_mismatch == 0u ) &&
-                        ( changed_weights > 0u ) && ( s_gpu.sat_flag == 0u );
-        std::cout << ( ok ? "  PASS" : "  FAIL" ) << " CPU<->Mali parity (" << gpu.device_name()
-                  << "): max_dv=" << std::scientific << std::setprecision( 3 ) << max_dv << " mV, max_dw=" << max_dw
-                  << " pA, max_dshadow=" << max_dshadow << " pA, changed=" << changed_weights
-                  << ", packed_mismatch=" << packed_mismatch << ", sat=" << s_gpu.sat_flag << std::fixed << '\n';
-        return ok;
+        return check_parity_snapshots( topo, s_cpu, s_gpu, gpu.device_name() );
     }
 
     bool verify_learning_gates_and_kwta( const CliOptions& opt )
@@ -392,7 +401,7 @@ namespace
     {
         if ( opt.use_uq64 )
         {
-            std::cout << "  PASS sat_flag wrap latch (uq64 mode: 64-bit accumulator headroom)\n";
+            std::cout << "  SKIP sat_flag wrap latch (uq64 mode: 64-bit accumulator headroom)\n";
             return true;
         }
         biocore::AdexTier1Topology topo {};
@@ -488,7 +497,8 @@ namespace
         const double rate_pct =
             ( 100.0 * static_cast<double>( total_spikes ) ) /
             ( static_cast<double>( opt.measure_steps ) * static_cast<double>( n_neurons ) );
-        const bool ok = ( last_sat == 0u );
+        const bool mem_ok = ( n_neurons > kDefaultNeurons ) || ( gpu.total_device_bytes() <= ( 8u * 1024u * 1024u ) );
+        const bool ok = ( last_sat == 0u ) && mem_ok;
         std::cout << ( ok ? "  PASS" : "  FAIL" ) << " N=" << std::setw( 5 ) << n_neurons << " dt=" << std::fixed
                   << std::setprecision( 1 ) << opt.dt_ms << "ms steps=" << opt.measure_steps
                   << " | p50=" << std::setprecision( 3 ) << st.p50_ms << " ms p95=" << st.p95_ms

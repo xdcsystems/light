@@ -287,7 +287,7 @@ __kernel void adex_tier1_trace_update(
     }
 }
 
-// Kernel 4 (12 args; gws = n_edges_padded, lws = 64): dedicated 3-factor DA plasticity and
+// Kernel 4 (12 args; gws = n_edges_padded, lws = 64): dedicated 3-factor DA plasticity (decay_e applied per call) and
 // strictly deterministic round-half-up shadow_w_fp32 -> csr_syn_packed quantization.
 // Runs strictly outside adex_tier1_scatter; zero stochastic rounding (runtime_stochastic_enabled == 0).
 __kernel void adex_tier1_plasticity_quantize(

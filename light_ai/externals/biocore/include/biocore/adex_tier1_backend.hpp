@@ -20,7 +20,7 @@ namespace biocore
     inline constexpr float kAdexDt10Ms = 1.0f;
 
     // Exact IEEE-754 single-precision decay constants matching kernels/adex_tier1.cl:
-    //   tau_exc = 5.0 ms, tau_inh = 2.5 ms (fast k-WTA), tau_post = 20.0 ms, tau_elig = 200.0 ms.
+    //   tau_exc = 5.0 ms, tau_inh = 2.5 ms (fast k-WTA), tau_post = 20.0 ms, tau_elig = 200.0 ms per plasticity call.
     inline constexpr float kAdexDecayExc05 = 0.90483743f;
     inline constexpr float kAdexDecayExc10 = 0.81873077f;
     inline constexpr float kAdexDecayInh05 = 0.81873077f;
@@ -115,7 +115,7 @@ namespace biocore
             ~AdexTier1Backend() noexcept;
 
             Status init( const AdexTier1Config& cfg, const AdexTier1Topology& topo );
-            Status step( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics );
+            Status step( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics ) noexcept;
             Status read_snapshot( AdexTier1StateSnapshot& out_snap ) const;
             void reset() noexcept;
 
@@ -161,7 +161,7 @@ namespace biocore
             void step_cpu_scatter( uint32_t active_spikes ) noexcept;
             void step_cpu_trace( uint32_t active_spikes ) noexcept;
             void step_cpu_plasticity( float da, bool write_gate, bool force_quantize ) noexcept;
-            Status step_cpu( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics );
+            Status step_cpu( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics ) noexcept;
 
             Status init_fresh( const AdexTier1Config& cfg, const AdexTier1Topology& topo );
             void swap_state( AdexTier1Backend& other ) noexcept;
@@ -171,7 +171,9 @@ namespace biocore
             Status init_ocl_program_and_kernels( const AdexTier1Config& cfg );
             Status init_ocl_buffers( const AdexTier1Topology& topo );
             Status bind_ocl_static_args() const noexcept;
-            Status step_ocl( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics );
+            Status enqueue_ocl_plasticity( const AdexTier1StepConfig& step_cfg, uint32_t gates_mask ) noexcept;
+            Status fail_ocl_step( const char* msg ) noexcept;
+            Status step_ocl( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics ) noexcept;
             Status read_snapshot_ocl( AdexTier1StateSnapshot& out_snap ) const;
             void release_ocl() noexcept;
 

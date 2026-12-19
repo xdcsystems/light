@@ -50,6 +50,11 @@ namespace biocore
         constexpr float kAdexReplayExtK = 0.25f;
         constexpr float kAdexWqMaxF = 32767.0f;
 
+        float sanitize_finite( const float val ) noexcept
+        {
+            return std::isfinite( val ) ? val : 0.0f;
+        }
+
         bool resolve_dt_constants( const float dt_ms,
                                    float& out_decay_exc,
                                    float& out_decay_inh,
@@ -260,7 +265,7 @@ namespace biocore
             return true;
         }
 
-        bool is_cached_binary_fresh( const std::string& bin_path, const char* kernel_path ) noexcept
+        bool is_cached_binary_fresh( const std::string& bin_path, const char* kernel_path )
         {
             if ( ( kernel_path == nullptr ) || ( kernel_path[0] == '\0' ) )
             {
@@ -297,9 +302,13 @@ namespace biocore
             const std::size_t bin_len = bin.size();
             cl_int bin_status = CL_SUCCESS;
             cl_int err = CL_SUCCESS;
-            const cl_program prog = clCreateProgramWithBinary( ctx, 1u, &dev, &bin_len, &bin_ptr, &bin_status, &err );
+            cl_program prog = clCreateProgramWithBinary( ctx, 1u, &dev, &bin_len, &bin_ptr, &bin_status, &err );
             if ( ( err != CL_SUCCESS ) || ( bin_status != CL_SUCCESS ) || ( prog == nullptr ) )
             {
+                if ( prog != nullptr )
+                {
+                    clReleaseProgram( prog );
+                }
                 return nullptr;
             }
             if ( clBuildProgram( prog, 1u, &dev, "", nullptr, nullptr ) != CL_SUCCESS )
@@ -324,7 +333,7 @@ namespace biocore
             const char* src_ptr = src.c_str();
             const std::size_t src_len = src.size();
             cl_int err = CL_SUCCESS;
-            const cl_program prog = clCreateProgramWithSource( ctx, 1u, &src_ptr, &src_len, &err );
+            cl_program prog = clCreateProgramWithSource( ctx, 1u, &src_ptr, &src_len, &err );
             if ( ( err != CL_SUCCESS ) || ( prog == nullptr ) )
             {
                 return nullptr;
@@ -384,7 +393,7 @@ namespace biocore
 
         bool set_mem_arg( void* kernel_ptr, const cl_uint idx, void* mem_ptr ) noexcept
         {
-            const cl_mem mem = static_cast<cl_mem>( mem_ptr );
+            cl_mem mem = static_cast<cl_mem>( mem_ptr );
             return clSetKernelArg( static_cast<cl_kernel>( kernel_ptr ), idx, sizeof( cl_mem ), &mem ) == CL_SUCCESS;
         }
 #endif
@@ -604,7 +613,7 @@ namespace biocore
             return Status{};
         }
 
-        Status AdexTier1Backend::step( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics )
+        Status AdexTier1Backend::step( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics ) noexcept
         {
             if ( !initialized_ )
             {
@@ -650,14 +659,8 @@ namespace biocore
                     sat_flag_ |= 2u;
                     v = kAdexElMv;
                     w = 0.0f;
-                    if ( !std::isfinite( i_exc ) )
-                    {
-                        i_exc = 0.0f;
-                    }
-                    if ( !std::isfinite( i_inh ) )
-                    {
-                        i_inh = 0.0f;
-                    }
+                    i_exc = sanitize_finite( i_exc );
+                    i_inh = sanitize_finite( i_inh );
                 }
                 bool spiked = false;
                 if ( v >= kAdexVPeakMv )
@@ -774,7 +777,7 @@ namespace biocore
             }
         }
 
-        Status AdexTier1Backend::step_cpu( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics )
+        Status AdexTier1Backend::step_cpu( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics ) noexcept
         {
             const float da = std::clamp( step_cfg.da_delta, -kAdexDaClamp, kAdexDaClamp );
             const uint32_t spike_count = step_cpu_neurons( da, step_cfg.replay_gate );
@@ -879,7 +882,7 @@ namespace biocore
 
         bool AdexTier1Backend::create_ocl_kernels( void* prog_ptr ) noexcept
         {
-            const cl_program prog = static_cast<cl_program>( prog_ptr );
+            cl_program prog = static_cast<cl_program>( prog_ptr );
             const bool ok =
                 create_checked_kernel( prog, "adex_zero_spike_count", kOclAdexZeroSpikeCountArgs, ocl_.k_zero ) &&
                 create_checked_kernel( prog, "adex_tier1_step", kOclAdexStepArgs, ocl_.k_step ) &&
@@ -896,9 +899,9 @@ namespace biocore
 
         Status AdexTier1Backend::init_ocl_program_and_kernels( const AdexTier1Config& cfg )
         {
-            const cl_context ctx = static_cast<cl_context>( ocl_.context );
-            const cl_device_id dev = static_cast<cl_device_id>( ocl_.device );
-            const cl_program cached = try_load_cached_program( ctx, dev, cfg );
+            cl_context ctx = static_cast<cl_context>( ocl_.context );
+            cl_device_id dev = static_cast<cl_device_id>( ocl_.device );
+            cl_program cached = try_load_cached_program( ctx, dev, cfg );
             if ( cached != nullptr )
             {
                 if ( create_ocl_kernels( cached ) )
@@ -908,7 +911,7 @@ namespace biocore
                 }
                 clReleaseProgram( cached );
             }
-            const cl_program src_prog = build_adex_program_from_source( ctx, dev, cfg );
+            cl_program src_prog = build_adex_program_from_source( ctx, dev, cfg );
             if ( src_prog == nullptr )
             {
                 return make_status( Errc::Failed, "AdexTier1Backend: OpenCL program build failed" );
@@ -924,7 +927,7 @@ namespace biocore
 
         Status AdexTier1Backend::init_ocl_buffers( const AdexTier1Topology& topo )
         {
-            const cl_context ctx = static_cast<cl_context>( ocl_.context );
+            cl_context ctx = static_cast<cl_context>( ocl_.context );
             const std::size_t n = n_neurons_;
             const std::size_t e = n_edges_;
             const std::size_t acc_bytes = use_uq64_ ? ( n * sizeof( uint64_t ) ) : ( n * sizeof( uint32_t ) );
@@ -1013,14 +1016,14 @@ namespace biocore
             ocl_.device = dev;
 
             cl_int err = CL_SUCCESS;
-            const cl_context ctx = clCreateContext( nullptr, 1u, &dev, nullptr, nullptr, &err );
+            cl_context ctx = clCreateContext( nullptr, 1u, &dev, nullptr, nullptr, &err );
             if ( ( err != CL_SUCCESS ) || ( ctx == nullptr ) )
             {
                 return make_status( Errc::Failed, "AdexTier1Backend: clCreateContext failed" );
             }
             ocl_.context = ctx;
 
-            const cl_command_queue q = clCreateCommandQueueWithProperties( ctx, dev, nullptr, &err );
+            cl_command_queue q = clCreateCommandQueueWithProperties( ctx, dev, nullptr, &err );
             if ( ( err != CL_SUCCESS ) || ( q == nullptr ) )
             {
                 return make_status( Errc::Failed, "AdexTier1Backend: clCreateCommandQueueWithProperties failed" );
@@ -1040,14 +1043,44 @@ namespace biocore
             return bind_ocl_static_args();
         }
 
-        Status AdexTier1Backend::step_ocl( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics )
+        Status AdexTier1Backend::fail_ocl_step( const char* msg ) noexcept
         {
-            const cl_command_queue q = static_cast<cl_command_queue>( ocl_.queue );
+            if ( ocl_.queue != nullptr )
+            {
+                clFinish( static_cast<cl_command_queue>( ocl_.queue ) );
+            }
+            initialized_ = false;
+            return make_status( Errc::Failed, msg );
+        }
+
+        Status AdexTier1Backend::enqueue_ocl_plasticity( const AdexTier1StepConfig& step_cfg,
+                                                         const uint32_t gates_mask ) noexcept
+        {
+            if ( !( step_cfg.run_plasticity || step_cfg.force_quantize ) || ( n_edges_ == 0u ) )
+            {
+                return Status{};
+            }
+            cl_command_queue q = static_cast<cl_command_queue>( ocl_.queue );
+            const uint32_t force_q = step_cfg.force_quantize ? 1u : 0u;
+            const std::size_t gws_edges = round_up_wg( n_edges_ );
+            if ( !set_arg( ocl_.k_plast, 8u, gates_mask ) || !set_arg( ocl_.k_plast, 11u, force_q ) ||
+                 ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_plast ), 1u, nullptr, &gws_edges,
+                                           &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS ) )
+            {
+                return fail_ocl_step( "AdexTier1Backend: plasticity kernel enqueue failed" );
+            }
+            return Status{};
+        }
+
+        Status AdexTier1Backend::step_ocl( const AdexTier1StepConfig& step_cfg,
+                                           AdexTier1StepMetrics& out_metrics ) noexcept
+        {
+            cl_command_queue q = static_cast<cl_command_queue>( ocl_.queue );
             const uint32_t gates_mask = build_gates_mask( step_cfg );
             const float da = std::clamp( step_cfg.da_delta, -kAdexDaClamp, kAdexDaClamp );
 
-            if ( clEnqueueWriteBuffer( q, static_cast<cl_mem>( ocl_.b_da_delta ), CL_FALSE, 0u, sizeof( float ), &da,
-                                       0u, nullptr, nullptr ) != CL_SUCCESS )
+            if ( clEnqueueWriteBuffer( q, static_cast<cl_mem>( ocl_.b_da_delta ), CL_TRUE, 0u, sizeof( float ), &da, 0u,
+                                       nullptr, nullptr ) != CL_SUCCESS )
             {
                 return make_status( Errc::Failed, "AdexTier1Backend: da_delta upload failed" );
             }
@@ -1066,37 +1099,25 @@ namespace biocore
                  ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_step ), 1u, nullptr, &gws_step,
                                            &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS ) )
             {
-                return make_status( Errc::Failed, "AdexTier1Backend: core kernel enqueue failed" );
+                return fail_ocl_step( "AdexTier1Backend: core kernel enqueue failed" );
             }
-            if ( ( gates_mask & kAdexGateRecall ) != 0u )
+            if ( ( ( gates_mask & kAdexGateRecall ) != 0u ) &&
+                 ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_scatter ), 1u, nullptr, &gws_scatter,
+                                           &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS ) )
             {
-                if ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_scatter ), 1u, nullptr, &gws_scatter,
-                                             &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS )
-                {
-                    return make_status( Errc::Failed, "AdexTier1Backend: scatter kernel enqueue failed" );
-                }
+                return fail_ocl_step( "AdexTier1Backend: scatter kernel enqueue failed" );
             }
-
-            if ( ( gates_mask & ( kAdexGateWrite | kAdexGateReplay ) ) != 0u )
+            if ( ( ( gates_mask & ( kAdexGateWrite | kAdexGateReplay ) ) != 0u ) &&
+                 ( !set_arg( ocl_.k_trace, 6u, gates_mask ) ||
+                   ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_trace ), 1u, nullptr, &gws_scatter,
+                                             &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS ) ) )
             {
-                if ( !set_arg( ocl_.k_trace, 6u, gates_mask ) ||
-                     ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_trace ), 1u, nullptr, &gws_scatter,
-                                               &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS ) )
-                {
-                    return make_status( Errc::Failed, "AdexTier1Backend: trace kernel enqueue failed" );
-                }
+                return fail_ocl_step( "AdexTier1Backend: trace kernel enqueue failed" );
             }
-
-            if ( ( step_cfg.run_plasticity || step_cfg.force_quantize ) && ( n_edges_ > 0u ) )
+            const Status plast_st = enqueue_ocl_plasticity( step_cfg, gates_mask );
+            if ( !plast_st.ok() )
             {
-                const uint32_t force_q = step_cfg.force_quantize ? 1u : 0u;
-                const std::size_t gws_edges = round_up_wg( n_edges_ );
-                if ( !set_arg( ocl_.k_plast, 8u, gates_mask ) || !set_arg( ocl_.k_plast, 11u, force_q ) ||
-                     ( clEnqueueNDRangeKernel( q, static_cast<cl_kernel>( ocl_.k_plast ), 1u, nullptr, &gws_edges,
-                                               &kLocalSize, 0u, nullptr, nullptr ) != CL_SUCCESS ) )
-                {
-                    return make_status( Errc::Failed, "AdexTier1Backend: plasticity kernel enqueue failed" );
-                }
+                return plast_st;
             }
 
             uint32_t spk = 0u;
@@ -1106,7 +1127,7 @@ namespace biocore
                  ( clEnqueueReadBuffer( q, static_cast<cl_mem>( ocl_.b_sat_flag ), CL_TRUE, 0u, sizeof( uint32_t ),
                                         &sat, 0u, nullptr, nullptr ) != CL_SUCCESS ) )
             {
-                return make_status( Errc::Failed, "AdexTier1Backend: readback failed" );
+                return fail_ocl_step( "AdexTier1Backend: readback failed" );
             }
 
             sat_flag_ = sat;
@@ -1118,7 +1139,7 @@ namespace biocore
 
         Status AdexTier1Backend::read_snapshot_ocl( AdexTier1StateSnapshot& out_snap ) const
         {
-            const cl_command_queue q = static_cast<cl_command_queue>( ocl_.queue );
+            cl_command_queue q = static_cast<cl_command_queue>( ocl_.queue );
             const std::size_t n = n_neurons_;
             const std::size_t e = n_edges_;
             AdexTier1StateSnapshot tmp {};
@@ -1154,6 +1175,7 @@ namespace biocore
                                        &tmp.sat_flag, 0u, nullptr, nullptr ) == CL_SUCCESS );
             if ( !ok )
             {
+                clFinish( q );
                 return make_status( Errc::Failed, "AdexTier1Backend: OpenCL snapshot readback failed" );
             }
             out_snap = std::move( tmp );
@@ -1186,7 +1208,20 @@ namespace biocore
             return make_status( Errc::Unsupported, "AdexTier1Backend: OpenCL disabled in biocore_cpu build" );
         }
 
-        Status AdexTier1Backend::step_ocl( const AdexTier1StepConfig& /*step_cfg*/, AdexTier1StepMetrics& /*out*/ )
+        Status AdexTier1Backend::fail_ocl_step( const char* msg ) noexcept
+        {
+            initialized_ = false;
+            return make_status( Errc::Failed, msg );
+        }
+
+        Status AdexTier1Backend::enqueue_ocl_plasticity( const AdexTier1StepConfig& /*step_cfg*/,
+                                                         const uint32_t /*gates_mask*/ ) noexcept
+        {
+            return make_status( Errc::Unsupported, "AdexTier1Backend: OpenCL disabled in biocore_cpu build" );
+        }
+
+        Status AdexTier1Backend::step_ocl( const AdexTier1StepConfig& /*step_cfg*/,
+                                           AdexTier1StepMetrics& /*out*/ ) noexcept
         {
             return make_status( Errc::Unsupported, "AdexTier1Backend: OpenCL disabled in biocore_cpu build" );
         }
