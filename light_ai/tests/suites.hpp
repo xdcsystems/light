@@ -99,5 +99,6 @@ void test_rtsp_jitter_threads( TestRun& t );
 void test_telemetry( TestRun& t );
 void test_da_stdp_math( TestRun& t );
 void test_basal_ganglia( TestRun& t );
+void test_adex_tier1( TestRun& t );
 void test_grn68( TestRun& t );
 void test_bio_engine_sleep( TestRun& t );

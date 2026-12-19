@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// kernels/adex_tier1.cl -- Tier 1 Adaptive Exponential Integrate-and-Fire (AdEx) GPU kernels for Mali-G610.
-// Deterministic FP32 ODE (FP_CONTRACT OFF) + event-driven sparse CSR scatter with fixed-point uq32/uq64 accumulators.
-// All kernel arguments are static buffers (da_delta lives in a 1-float device buffer) for cl_khr_command_buffer 0.9.0.
+// kernels/adex_tier1.cl -- Trainable Tier 1 AdEx OpenCL 3.0 kernels for Mali-G610.
+// Deterministic FP32 ODE (FP_CONTRACT OFF), fast k-WTA inhibition (tau_inh = 2.5 ms),
+// event-driven sparse CSR scatter (uq32/uq64), and dedicated 3-factor DA plasticity +
+// deterministic shadow-weight quantization strictly outside adex_tier1_scatter.
 
 #pragma OPENCL FP_CONTRACT OFF
 
@@ -14,8 +15,8 @@ typedef uint adex_acc_t;
 #define ADEX_ACC_MAX 0xFFFFFFFFU
 #endif
 
-// Biophysical cortical RS AdEx constants (Brette & Gerstner 2005), dt = 0.5 ms per Tier 0 fused macro-step.
-#define ADEX_DT_MS          0.5f
+// Biophysical cortical RS AdEx constants (Brette & Gerstner 2005).
+// Supported dt_ms values: 0.5f or 1.0f (host rejects 2.0f and all other values).
 #define ADEX_INV_CM         ( 1.0f / 200.0f )
 #define ADEX_GL             10.0f
 #define ADEX_EL_MV          ( -70.0f )
@@ -30,13 +31,22 @@ typedef uint adex_acc_t;
 #define ADEX_V_MIN_MV       ( -120.0f )
 #define ADEX_EXP_LO         ( -20.0f )
 #define ADEX_EXP_HI         10.0f
-// Exact single-precision decay factors: exp(-0.5 / 5.0) and exp(-0.5 / 10.0).
-#define ADEX_DECAY_EXC      0.90483743f
-#define ADEX_DECAY_INH      0.95122945f
-// Fixed-point synaptic weight scale: 128 units per pA (1/128 pA resolution; 15-bit packed weight <= 255.99 pA).
+// Fixed-point synaptic weight scale: 128 units per pA (1/128 pA resolution; 15-bit packed weight <= 255.9921875 pA).
+#define ADEX_Q_SCALE        128.0f
 #define ADEX_INV_Q_SCALE    ( 1.0f / 128.0f )
-// Tonic DA modulation gain (pA per unit da_delta, clamped to [-1, 1]).
+#define ADEX_WQ_MAX_F       32767.0f
+// Tonic DA modulation gain (pA per unit da_delta) and G5-aligned clamp |da_delta| <= 0.25.
 #define ADEX_DA_GAIN_PA     20.0f
+#define ADEX_DA_CLAMP       0.25f
+#define ADEX_TRACE_MAX      8.0f
+#define ADEX_ELIG_MAX       4.0f
+#define ADEX_PRE_BASE_ELIG  0.25f
+#define ADEX_REPLAY_EXT_K   0.25f
+
+// Plasticity/operating gate bitmask (gates_mask).
+#define ADEX_GATE_WRITE     1U
+#define ADEX_GATE_RECALL    2U  // Gates recurrent synaptic scatter (host skips adex_tier1_scatter when clear).
+#define ADEX_GATE_REPLAY    4U
 
 // Packed 32-bit CSR synapse layout:
 //   bits [15:0]  = dst neuron index (0..65535)
@@ -47,8 +57,8 @@ typedef uint adex_acc_t;
 #define ADEX_SYN_WQ_MASK    0x7FFFU
 #define ADEX_SYN_INH_SHIFT  31U
 
-// Kernel 0 (gws=1, lws=1): reset per-step spike counter before adex_tier1_step.
-// Preserves sticky sat_flag[0] so any fixed-point wrap/saturation remains latched until host inspects it.
+// Kernel 0 (1 arg; gws=1, lws=1): reset per-step spike counter before adex_tier1_step.
+// Preserves sticky sat_flag[0] until host inspects or resets state.
 __kernel void adex_zero_spike_count( __global uint* spike_count )
 {
     if ( get_global_id( 0 ) == 0U )
@@ -57,8 +67,8 @@ __kernel void adex_zero_spike_count( __global uint* spike_count )
     }
 }
 
-// Kernel 1 (gws=N1_padded, lws=64): advance AdEx state by dt=0.5 ms, consume and zero synaptic accumulators,
-// and append spiking neuron indices to spike_list[0..spike_count[0]-1].
+// Kernel 1 (18 args; gws=N1_padded, lws=64): advance AdEx state by dt_ms in {0.5, 1.0},
+// consume and zero synaptic accumulators, update post_trace, and emit spike_list.
 __kernel void adex_tier1_step(
     __global float* v_arr,
     __global float* w_arr,
@@ -67,10 +77,16 @@ __kernel void adex_tier1_step(
     __global const float* i_ext_arr,
     __global adex_acc_t* i_exc_q,
     __global adex_acc_t* i_inh_q,
+    __global float* post_trace,
     __global const float* da_delta_buf,
     __global uint* spike_list,
     __global uint* spike_count,
     __global uint* sat_flag,
+    const float dt_ms,
+    const float decay_exc,
+    const float decay_inh,
+    const float decay_post,
+    const uint gates_mask,
     const uint n_neurons )
 {
     const uint idx = (uint)get_global_id( 0 );
@@ -84,12 +100,15 @@ __kernel void adex_tier1_step(
     i_exc_q[idx] = (adex_acc_t)0U;
     i_inh_q[idx] = (adex_acc_t)0U;
 
-    const float i_exc = ( i_exc_arr[idx] * ADEX_DECAY_EXC ) + ( (float)q_exc * ADEX_INV_Q_SCALE );
-    const float i_inh = ( i_inh_arr[idx] * ADEX_DECAY_INH ) + ( (float)q_inh * ADEX_INV_Q_SCALE );
+    float i_exc = ( i_exc_arr[idx] * decay_exc ) + ( (float)q_exc * ADEX_INV_Q_SCALE );
+    float i_inh = ( i_inh_arr[idx] * decay_inh ) + ( (float)q_inh * ADEX_INV_Q_SCALE );
 
     const float da_raw = da_delta_buf[0];
-    const float da_clamped = isfinite( da_raw ) ? clamp( da_raw, -1.0f, 1.0f ) : 0.0f;
-    const float i_total = i_ext_arr[idx] + ( da_clamped * ADEX_DA_GAIN_PA ) + i_exc - i_inh;
+    const float da_clamped = isfinite( da_raw ) ? clamp( da_raw, -ADEX_DA_CLAMP, ADEX_DA_CLAMP ) : 0.0f;
+    const float ext_scale = ( ( gates_mask & ADEX_GATE_REPLAY ) != 0U ) ? ADEX_REPLAY_EXT_K : 1.0f;
+    const float i_ext_raw = i_ext_arr[idx];
+    const float i_ext_safe = isfinite( i_ext_raw ) ? ( i_ext_raw * ext_scale ) : 0.0f;
+    const float i_total = i_ext_safe + ( da_clamped * ADEX_DA_GAIN_PA ) + i_exc - i_inh;
 
     float v = v_arr[idx];
     float w = w_arr[idx];
@@ -99,20 +118,30 @@ __kernel void adex_tier1_step(
     const float dv = ( ( -ADEX_GL * ( v - ADEX_EL_MV ) ) + i_exp - w + i_total ) * ADEX_INV_CM;
     const float dw = ( ( ADEX_A_NS * ( v - ADEX_EL_MV ) ) - w ) * ADEX_INV_TAU_W;
 
-    v = v + ( ADEX_DT_MS * dv );
-    w = w + ( ADEX_DT_MS * dw );
+    v = v + ( dt_ms * dv );
+    w = w + ( dt_ms * dw );
 
     if ( !isfinite( v ) || !isfinite( w ) )
     {
         atomic_or( &sat_flag[0], 2U );
         v = ADEX_EL_MV;
         w = 0.0f;
+        if ( !isfinite( i_exc ) )
+        {
+            i_exc = 0.0f;
+        }
+        if ( !isfinite( i_inh ) )
+        {
+            i_inh = 0.0f;
+        }
     }
 
+    uint spiked = 0U;
     if ( v >= ADEX_V_PEAK_MV )
     {
         v = ADEX_V_RESET_MV;
         w = w + ADEX_B_PA;
+        spiked = 1U;
         const uint slot = atomic_inc( &spike_count[0] );
         if ( slot < n_neurons )
         {
@@ -124,14 +153,18 @@ __kernel void adex_tier1_step(
         v = ADEX_V_MIN_MV;
     }
 
+    const float pt_prev = post_trace[idx];
+    const float pt_base = isfinite( pt_prev ) ? ( pt_prev * decay_post ) : 0.0f;
+    post_trace[idx] = clamp( pt_base + ( ( spiked != 0U ) ? 1.0f : 0.0f ), 0.0f, ADEX_TRACE_MAX );
+
     v_arr[idx] = v;
     w_arr[idx] = w;
     i_exc_arr[idx] = i_exc;
     i_inh_arr[idx] = i_inh;
 }
 
-// Kernel 2 (gws = scatter_wgs * 64, lws = 64): event-driven sparse CSR scatter over spike_list[0..n_spikes-1].
-// Grid-stride loop over active spikes allows a static global_work_size inside cl_khr_command_buffer 0.9.0.
+// Kernel 2 (8 args; gws = scatter_wgs * 64, lws = 64): pure read-only sparse CSR scatter.
+// Strictly performs zero plasticity updates and zero weight quantization.
 __kernel void adex_tier1_scatter(
     __global const uint* spike_list,
     __global const uint* spike_count,
@@ -202,4 +235,125 @@ __kernel void adex_tier1_scatter(
             }
         }
     }
+}
+
+// Kernel 3 (8 args; gws = trace_wgs * 64, lws = 64): event-driven pre-post eligibility tag update.
+// Touches only outgoing excitatory edges of spiking neurons when write_gate or replay_gate is active.
+__kernel void adex_tier1_trace_update(
+    __global const uint* spike_list,
+    __global const uint* spike_count,
+    __global const uint* csr_row_ptr,
+    __global const uint* csr_syn_packed,
+    __global const float* post_trace,
+    __global float* e_ij,
+    const uint gates_mask,
+    const uint n_neurons )
+{
+    if ( ( gates_mask & ( ADEX_GATE_WRITE | ADEX_GATE_REPLAY ) ) == 0U )
+    {
+        return;
+    }
+    const uint raw_spikes = spike_count[0];
+    const uint n_spikes = ( raw_spikes < n_neurons ) ? raw_spikes : n_neurons;
+    const uint wg_id = (uint)get_group_id( 0 );
+    const uint num_wgs = (uint)get_num_groups( 0 );
+    const uint lid = (uint)get_local_id( 0 );
+    const uint lsz = (uint)get_local_size( 0 );
+
+    for ( uint s = wg_id; s < n_spikes; s += num_wgs )
+    {
+        const uint src = spike_list[s];
+        if ( src >= n_neurons )
+        {
+            continue;
+        }
+        const uint row_begin = csr_row_ptr[src];
+        const uint row_end = csr_row_ptr[src + 1U];
+        for ( uint edge = row_begin + lid; edge < row_end; edge += lsz )
+        {
+            const uint packed = csr_syn_packed[edge];
+            const uint dst = packed & ADEX_SYN_DST_MASK;
+            const uint is_inh = ( packed >> ADEX_SYN_INH_SHIFT ) & 1U;
+            if ( ( is_inh != 0U ) || ( dst >= n_neurons ) )
+            {
+                continue;
+            }
+            const float pt = post_trace[dst];
+            const float inc = ADEX_PRE_BASE_ELIG + ( isfinite( pt ) ? pt : 0.0f );
+            const float prev_e = e_ij[edge];
+            const float base_e = isfinite( prev_e ) ? prev_e : 0.0f;
+            e_ij[edge] = clamp( base_e + inc, 0.0f, ADEX_ELIG_MAX );
+        }
+    }
+}
+
+// Kernel 4 (12 args; gws = n_edges_padded, lws = 64): dedicated 3-factor DA plasticity (decay_e applied per call) and
+// strictly deterministic round-half-up shadow_w_fp32 -> csr_syn_packed quantization.
+// Runs strictly outside adex_tier1_scatter; zero stochastic rounding (runtime_stochastic_enabled == 0).
+__kernel void adex_tier1_plasticity_quantize(
+    __global float* e_ij,
+    __global float* shadow_w,
+    __global uint* csr_syn_packed,
+    __global const float* da_delta_buf,
+    __global uint* sat_flag,
+    const float decay_e,
+    const float lr_da,
+    const float w_max_pa,
+    const uint gates_mask,
+    const uint n_edges,
+    const uint n_neurons,
+    const uint force_quantize )
+{
+    const uint edge = (uint)get_global_id( 0 );
+    if ( edge >= n_edges )
+    {
+        return;
+    }
+
+    const uint packed = csr_syn_packed[edge];
+    const uint dst = packed & ADEX_SYN_DST_MASK;
+    const uint is_inh = ( packed >> ADEX_SYN_INH_SHIFT ) & 1U;
+    if ( ( is_inh != 0U ) || ( dst >= n_neurons ) )
+    {
+        return;
+    }
+
+    const float raw_e = e_ij[edge];
+    float e = isfinite( raw_e ) ? ( raw_e * decay_e ) : 0.0f;
+
+    const float da_raw = da_delta_buf[0];
+    const float da = isfinite( da_raw ) ? clamp( da_raw, -ADEX_DA_CLAMP, ADEX_DA_CLAMP ) : 0.0f;
+    const uint write_active = ( ( gates_mask & ADEX_GATE_WRITE ) != 0U ) ? 1U : 0U;
+
+    uint need_quantize = ( force_quantize != 0U ) ? 1U : 0U;
+    float w = shadow_w[edge];
+    if ( !isfinite( w ) )
+    {
+        atomic_or( &sat_flag[0], 2U );
+        w = 0.0f;
+        shadow_w[edge] = 0.0f;
+        need_quantize = 1U;
+    }
+
+    if ( ( write_active != 0U ) && ( da != 0.0f ) && ( e > 0.0f ) )
+    {
+        w = clamp( w + ( lr_da * da * e ), 0.0f, w_max_pa );
+        e = 0.0f;
+        if ( !isfinite( w ) )
+        {
+            atomic_or( &sat_flag[0], 2U );
+            w = 0.0f;
+        }
+        shadow_w[edge] = w;
+        need_quantize = 1U;
+    }
+
+    if ( need_quantize != 0U )
+    {
+        const float w_clamped = clamp( w, 0.0f, w_max_pa );
+        const uint w_q = (uint)clamp( floor( ( w_clamped * ADEX_Q_SCALE ) + 0.5f ), 0.0f, ADEX_WQ_MAX_F );
+        csr_syn_packed[edge] = dst | ( w_q << ADEX_SYN_WQ_SHIFT );
+    }
+
+    e_ij[edge] = isfinite( e ) ? e : 0.0f;
 }

@@ -53,6 +53,7 @@ set(BIOCORE_MIT_SOURCES
     src/grn68.cpp
     src/bio_engine.cpp
     src/retina_y8.cpp
+    src/adex_tier1_backend.cpp
 )
 
 # PosixMutex (include/platform/posix_mutex.hpp) in BioEngine uses pthread directly.
