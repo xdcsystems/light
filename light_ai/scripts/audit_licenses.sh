@@ -88,6 +88,8 @@ if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt" 2
     fi
     if [ -x "$BUILD_DIR/adex_tier1_bench" ]; then
         check_binary "$BUILD_DIR/adex_tier1_bench" 1
+    elif [ "$AUDITED_BINS" -gt 0 ] && [ -f "$PROJ_ROOT/tools/adex_tier1_bench.cpp" ]; then
+        fail "missing Tier 1 bench binary: $BUILD_DIR/adex_tier1_bench"
     fi
 fi
 if [ -x "$BUILD_DIR/light-ai-telemetry" ]; then
