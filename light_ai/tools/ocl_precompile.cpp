@@ -495,7 +495,28 @@ namespace
         return program;
     }
 
-    bool verify_step_kernels( cl_program prog )
+    void log_kernel_wg_info( cl_kernel kernel, cl_device_id device, const char* const name )
+    {
+        size_t max_wg = 0U;
+        cl_ulong local_mem = 0U;
+        cl_ulong private_mem = 0U;
+        const cl_int rc_wg =
+            clGetKernelWorkGroupInfo( kernel, device, CL_KERNEL_WORK_GROUP_SIZE, sizeof( max_wg ), &max_wg, nullptr );
+        const cl_int rc_loc =
+            clGetKernelWorkGroupInfo( kernel, device, CL_KERNEL_LOCAL_MEM_SIZE, sizeof( local_mem ), &local_mem, nullptr );
+        const cl_int rc_priv = clGetKernelWorkGroupInfo(
+            kernel, device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof( private_mem ), &private_mem, nullptr );
+        if ( rc_wg != CL_SUCCESS || rc_loc != CL_SUCCESS || rc_priv != CL_SUCCESS )
+        {
+            std::cerr << "Warning: clGetKernelWorkGroupInfo failed for '" << name << "' (rc_wg=" << rc_wg
+                      << ", rc_loc=" << rc_loc << ", rc_priv=" << rc_priv << ")\n";
+            return;
+        }
+        std::cout << "Kernel '" << name << "': max_wg=" << max_wg << " static_local_b=" << local_mem
+                  << " private_mem_b=" << private_mem << "\n";
+    }
+
+    bool verify_step_kernels( cl_program prog, cl_device_id device )
     {
         for ( const char* const name : kStepKernels )
         {
@@ -506,6 +527,7 @@ namespace
                 std::cerr << "Error: missing required kernel '" << name << "' (cl_int=" << err << ")\n";
                 return false;
             }
+            log_kernel_wg_info( k, device, name );
             clReleaseKernel( k );
         }
         return true;
@@ -527,7 +549,7 @@ namespace
         {
             return false;
         }
-        const bool ok = verify_step_kernels( step_prog ) &&
+        const bool ok = verify_step_kernels( step_prog, device ) &&
                         save_program_binary( dd_prog, cache_dir, "dd_math.cl30.bin" ) &&
                         save_program_binary( step_prog, cache_dir, "biocore_step.cl30.bin" );
         clReleaseProgram( step_prog );

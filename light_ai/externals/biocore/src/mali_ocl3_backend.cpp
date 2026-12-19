@@ -791,12 +791,12 @@ namespace
     }
 
     // Dynamic __local block of biocore_tick_neuron (kernel arg 36), comps = cpn * 16 tile compartments:
-    // v / rhs / inv_d / factor (4 x comps float2) + ion_intra / ion_extra (2 x kIonCount x comps float2)
-    // + per-lane synaptic current partials (cpn x comps float).
+    // v / rhs / inv_d / factor (4 x comps float2, reused for epilogue ion-total tree reduction)
+    // + per-lane synaptic current partials (cpn x comps float, reused for epilogue subgroup invariant partials).
     std::size_t tick_dynamic_local_bytes( const uint32_t cpn ) noexcept
     {
         const std::size_t comps = static_cast<std::size_t>( cpn ) * kTickNeurons;
-        return ( ( 4u + ( 2u * biocore::kIonCount ) ) * comps * 2u * sizeof( float ) ) + ( cpn * comps * sizeof( float ) );
+        return ( 4u * comps * 2u * sizeof( float ) ) + ( cpn * comps * sizeof( float ) );
     }
 
     // biocore_tick_neuron maps one sub-group per compartment slot of a 16-neuron tile; fail closed unless the driver
