@@ -97,8 +97,13 @@ static inline dd_t dd_from_f32(const float x) {
     return (dd_t){ x, 0.0f };
 }
 
-static inline float vtrap_f32(const float x, const float y) {
-    return y * bernoulli_f32(x / y);
+// Evaluates B(r) = r / (exp(r) - 1) reusing a precomputed er = exp(r); avoids expm1() on Valhall.
+static inline float bernoulli_from_exp_f32(const float r, const float er) {
+    if (fabs(r) < 5.0e-2f) {
+        const float r2 = r * r;
+        return 1.0f - (0.5f * r) + (r2 * ((1.0f / 12.0f) - (r2 * (1.0f / 720.0f))));
+    }
+    return r / (er - 1.0f);
 }
 
 static inline float rush_larsen_f32(const float gate, const float alpha, const float beta, const float dt_ms) {
@@ -125,7 +130,7 @@ static inline float sg_flux_f32(const float v_dimless,
         return 0.0f;
     }
     const float ax = fabs(v_dimless);
-    const float b_hi = bernoulli_f32(ax);
+    const float b_hi = (ax > 80.0f) ? 0.0f : bernoulli_from_exp_f32(ax, exp(ax));
     const float b_lo = b_hi + ax;
     const int non_neg = (v_dimless >= 0.0f);
     const float b_pos = non_neg ? b_hi : b_lo;
@@ -159,9 +164,8 @@ static inline void apply_conservative_ion_flux_dd(dd_t* intra, dd_t* extra, cons
     const float applied = (fabs(clamped) < 0x1.0p-20f)
         ? (trunc(clamped * 0x1.0p+44f) * 0x1.0p-44f)
         : clamped;
-    const dd_t d = dd_from_f32(applied);
-    *intra = dd_add(*intra, d);
-    *extra = dd_sub(*extra, d);
+    *intra = dd_add_f(*intra, applied);
+    *extra = dd_sub_f(*extra, applied);
 }
 
 // One compartment's DD ion pools as named scalars (no indexed private arrays, so nothing can spill to private memory).
@@ -210,7 +214,7 @@ static inline void apply_homeostatic_pumps_dd(ion_pools_dd_t* p, const float v_m
     const int k_ok = (int)((ion_finite_mask >> BIOCORE_ION_K) & 1u);
     const int ca_ok = (int)((ion_finite_mask >> BIOCORE_ION_CA) & 1u);
     const int cl_ok = (int)((ion_finite_mask >> BIOCORE_ION_CL) & 1u);
-    const float v_dimless = v_mv / BIO_THERMAL_VOLTAGE_MV;
+    const float v_dimless = v_mv * (1.0f / BIO_THERMAL_VOLTAGE_MV);
     const float na_leak = sg_flux_f32(v_dimless, p->na_in.hi, p->na_ex.hi, BIO_SG_PASSIVE_NA_PERM);
     apply_conservative_ion_flux_dd(&p->na_in, &p->na_ex, dt_ms * na_leak, na_ok);
 
@@ -263,16 +267,24 @@ static inline void apply_homeostatic_pumps_dd(ion_pools_dd_t* p, const float v_m
 #define BIOCORE_TICK_COMPS 128u
 #define BIOCORE_RB_NAN_OFF 0u
 #define BIOCORE_RB_ION_OFF 24u
-// Invariant telemetry (PR-VERIFY-1, mirrors biocore/bio_invariant_telemetry.hpp): per-tile flags, max |V_m| bits and
-// faulted-compartment count, 3 x 24 words between the ion partials and the spike rows.
+// Invariant telemetry (PR-VERIFY-1 + PR-HORIZON-1, mirrors biocore/bio_invariant_telemetry.hpp): per-tile flags,
+// max |V_m|, fault_count, max |dV/dt|, min_ion_conc, first_fault_comp (6 x 24 words) plus weight word 360.
 #define BIOCORE_RB_INV_OFF 216u
-#define BIOCORE_RB_SPK_OFF 288u
+#define BIOCORE_RB_WEIGHT_INV_OFF 360u
+#define BIOCORE_RB_SPK_OFF 364u
 #define BIOCORE_VM_ABS_MAX_MV 250.0f
+#define BIOCORE_DV_DT_MAX_MV_PER_MS 1000.0f
+#define BIOCORE_MIN_POSITIVE_ION_MOL 1.0e-5f
+#define BIOCORE_MIN_ION_SENTINEL 0x7F7FFFFFu
+#define BIOCORE_NO_FAULT_COMP 0xFFFFFFFFu
 #define BIOCORE_INV_ION_NEG_NA 1u
 #define BIOCORE_INV_GATE_RANGE 16u
 #define BIOCORE_INV_VM_BOUND 64u
 #define BIOCORE_INV_NON_FINITE 128u
-#define BIOCORE_INV_BIT_COUNT 8u
+#define BIOCORE_INV_DV_DT_STIFF 256u
+#define BIOCORE_INV_ION_MIN_FLOOR 512u
+#define BIOCORE_INV_WEIGHT_BOUND 1024u
+#define BIOCORE_INV_BIT_COUNT 11u
 #define BIOCORE_MAX_SUB_GROUPS 8u
 #define BIOCORE_FLAG_OK 1u
 #define BIOCORE_FLAG_SPIKE 2u
@@ -331,12 +343,18 @@ static inline void soma_hh_and_ions(uint li, uint comps, float v_old, float dt_m
                              float* gate_h, float* gate_n, __local float2* l_ion_in, __local float2* l_ion_ex,
                              float* g_tot_out, float* i_gates_out) {
     const float v_clamped = clamp(v_old, -150.0f, 150.0f);
-    const float alpha_m = 0.1f * vtrap_f32(-(v_clamped + 40.0f), 10.0f);
-    const float beta_m = 4.0f * exp(-(v_clamped + 65.0f) / 18.0f);
-    const float alpha_h = 0.07f * exp(-(v_clamped + 65.0f) / 20.0f);
-    const float beta_h = 1.0f / (exp(-(v_clamped + 35.0f) / 10.0f) + 1.0f);
-    const float alpha_n = 0.01f * vtrap_f32(-(v_clamped + 55.0f), 10.0f);
-    const float beta_n = 0.125f * exp(-(v_clamped + 65.0f) / 80.0f);
+    // Algebraic factorization of the 6 HH rates from 3 native SFU exp() + 2 sqrt() (eliminates 2 expm1 + 2 exp).
+    const float r10 = -(v_clamped + 40.0f) * 0.1f;
+    const float e10 = exp(r10);
+    const float v65 = -(v_clamped + 65.0f);
+    const float e18 = exp(v65 / 18.0f);
+    const float e20 = exp(v65 * 0.05f);
+    const float alpha_m = bernoulli_from_exp_f32(r10, e10);
+    const float beta_m = 4.0f * e18;
+    const float alpha_h = 0.07f * e20;
+    const float beta_h = 1.0f / fma(e10, 1.648721271f, 1.0f);
+    const float alpha_n = 0.1f * bernoulli_from_exp_f32(-(v_clamped + 55.0f) * 0.1f, e10 * 0.223130160f);
+    const float beta_n = 0.125f * sqrt(sqrt(e20));
 
     const float gm = rush_larsen_f32(*gate_m, alpha_m, beta_m, dt_ms);
     const float gh = rush_larsen_f32(*gate_h, alpha_h, beta_h, dt_ms);
@@ -418,7 +436,20 @@ static inline int dd_pivot_ok(const float2 d, const float2 rhs) {
 static inline uint ion_invariant_bits(const float2 x, const uint ion) {
     const dd_t v = dd_from_float2(x);
     const int finite = dd_finite(v);
-    return (finite ? 0u : BIOCORE_INV_NON_FINITE) | ((finite && dd_negative(v)) ? (BIOCORE_INV_ION_NEG_NA << ion) : 0u);
+    const int neg = finite && dd_negative(v);
+    const int low = finite && !neg &&
+                    ((v.hi < BIOCORE_MIN_POSITIVE_ION_MOL) ||
+                     ((v.hi == BIOCORE_MIN_POSITIVE_ION_MOL) && (v.lo < 0.0f)));
+    return (finite ? 0u : BIOCORE_INV_NON_FINITE) | (neg ? (BIOCORE_INV_ION_NEG_NA << ion) : 0u) |
+           (low ? BIOCORE_INV_ION_MIN_FLOOR : 0u);
+}
+
+static inline uint ion_min_conc_bits(const float2 x) {
+    const dd_t v = dd_from_float2(x);
+    if (!dd_finite(v)) {
+        return BIOCORE_MIN_ION_SENTINEL;
+    }
+    return (dd_negative(v) || (v.hi <= 0.0f)) ? 0u : as_uint(v.hi);
 }
 
 static inline uint vm_invariant_bits(const dd_t v) {
@@ -633,6 +664,12 @@ __kernel void biocore_tick_neuron(
             readback[BIOCORE_RB_INV_OFF + wg_id] = BIOCORE_INV_NON_FINITE;
             readback[BIOCORE_RB_INV_OFF + BIOCORE_RING_TILES_PER_SLOT + wg_id] = 0u;
             readback[BIOCORE_RB_INV_OFF + (2u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = 0u;
+            readback[BIOCORE_RB_INV_OFF + (3u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = 0u;
+            readback[BIOCORE_RB_INV_OFF + (4u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = BIOCORE_MIN_ION_SENTINEL;
+            readback[BIOCORE_RB_INV_OFF + (5u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = BIOCORE_NO_FAULT_COMP;
+            if (wg_id == 0u) {
+                readback[BIOCORE_RB_WEIGHT_INV_OFF] = 0u;
+            }
         }
         return;
     }
@@ -699,6 +736,7 @@ __kernel void biocore_tick_neuron(
     // inv_max_bits is the running max of finite |V_m.hi| as raw bits: non-negative finite floats order like their
     // uint patterns, so no fmax / FMAXNM is involved.
     uint inv_max_bits = 0u;
+    uint inv_max_dv_bits = 0u;
     uint inv_bits = (in_range && lane == 0u) ? (gate_invariant_bits(gm) | gate_invariant_bits(gh) | gate_invariant_bits(gn))
                                              : 0u;
     if (in_range && !active) {
@@ -764,6 +802,8 @@ __kernel void biocore_tick_neuron(
             add_axial_rhs(lane, nl, comps_per_neuron, v_old, l_parent, l_half_ga, l_v, &rhs);
             l_rhs[li] = dd_to_float2(rhs);
         }
+        // Snapshot v_old.hi after Phase B+C so it is not live across soma_hh_and_ions (peak VGPRs).
+        const float v_old_hi = active ? l_v[li].x : 0.0f;
         barrier(CLK_LOCAL_MEM_FENCE);
 
         // D. Lane 0: Hines solve, spike detection, post-trace and firing-rate EMA (state kept on chip).
@@ -790,6 +830,11 @@ __kernel void biocore_tick_neuron(
             inv_bits |= vm_invariant_bits(v_new);
             const uint abs_bits = as_uint(fabs(v_new.hi));
             inv_max_bits = (dd_finite(v_new) && (abs_bits > inv_max_bits)) ? abs_bits : inv_max_bits;
+            const float abs_dv = fabs(v_new.hi - v_old_hi);
+            const int dv_ok = dd_finite(v_new) && isfinite(v_old_hi) && isfinite(abs_dv);
+            inv_bits |= dv_ok ? 0u : BIOCORE_INV_NON_FINITE;
+            const uint dv_bits = as_uint(abs_dv);
+            inv_max_dv_bits = (dv_ok && (dv_bits > inv_max_dv_bits)) ? dv_bits : inv_max_dv_bits;
         }
         inv_bits |= (lane == 0u && active && (flags & BIOCORE_FLAG_OK) == 0u) ? BIOCORE_INV_NON_FINITE : 0u;
         // l_v was last written in phase D (before the barrier above); this work-item owns its ion pools and gates.
@@ -814,6 +859,13 @@ __kernel void biocore_tick_neuron(
     }
 
     // Window epilogue: per-neuron state leaves local / private memory once; ion invariants scan every in-range neuron.
+    const float max_dvdt = as_float(inv_max_dv_bits) / dt_ms;
+    const uint inv_max_dvdt_bits = isfinite(max_dvdt) ? as_uint(max_dvdt) : 0u;
+    if (active) {
+        inv_bits |= isfinite(max_dvdt) ? ((max_dvdt > BIOCORE_DV_DT_MAX_MV_PER_MS) ? BIOCORE_INV_DV_DT_STIFF : 0u)
+                                       : BIOCORE_INV_NON_FINITE;
+    }
+    uint inv_min_ion_bits = BIOCORE_MIN_ION_SENTINEL;
     if (in_range) {
         if (active) {
             v_m[slot] = l_v[li];
@@ -827,6 +879,8 @@ __kernel void biocore_tick_neuron(
                 ion_extra[io] = ex_v;
             }
             inv_bits |= ion_invariant_bits(in_v, ion) | ion_invariant_bits(ex_v, ion);
+            inv_min_ion_bits = min(inv_min_ion_bits, ion_min_conc_bits(in_v));
+            inv_min_ion_bits = min(inv_min_ion_bits, ion_min_conc_bits(ex_v));
         }
     }
     if (lane == 0u && active) {
@@ -842,8 +896,16 @@ __kernel void biocore_tick_neuron(
     // cl_khr_subgroups) and the work-group's DD ion totals (fixed-order tree over the work-items' own compartments,
     // which only they wrote in this window), zero global atomics.
     uint sg_bits = 0u;
-    for (uint b = 0u; b < BIOCORE_INV_BIT_COUNT; ++b) {
-        sg_bits |= sub_group_any((inv_bits & (1u << b)) != 0u) ? (1u << b) : 0u;
+    uint sg_cnt = 0u;
+    uint sg_first_fault = BIOCORE_NO_FAULT_COMP;
+    if (sub_group_any(inv_bits != 0u)) {
+        for (uint b = 0u; b < BIOCORE_INV_BIT_COUNT; ++b) {
+            sg_bits |= sub_group_any((inv_bits & (1u << b)) != 0u) ? (1u << b) : 0u;
+        }
+        sg_cnt = sub_group_reduce_add((inv_bits != 0u) ? 1u : 0u);
+        const uint comp_id = (n * comps_per_neuron) + lane;
+        const uint local_first_fault = (in_range && (inv_bits != 0u)) ? comp_id : BIOCORE_NO_FAULT_COMP;
+        sg_first_fault = sub_group_reduce_min(local_first_fault);
     }
     if (get_sub_group_local_id() == 0u && sg_id < BIOCORE_MAX_SUB_GROUPS) {
         l_sg_nan[sg_id] = ((sg_bits & BIOCORE_INV_NON_FINITE) != 0u) ? 1u : 0u;
@@ -854,13 +916,14 @@ __kernel void biocore_tick_neuron(
         const uint io = (ion * comps) + li;
         l_ion_in[io] = dd_to_float2(dd_add(dd_from_float2(l_ion_in[io]), dd_from_float2(l_ion_ex[io])));
     }
-    // Invariant partials per subgroup reuse l_rhs (flags, max bits) and l_inv_d (fault count): neither is read after
-    // the tick loop, whose last access precedes the barrier ahead of the final emit. A Hines / NaN fault marks the soma.
+    // Invariant partials per subgroup reuse l_rhs, l_inv_d, and l_factor: none is read after the tick loop.
     const uint sg_max = sub_group_reduce_max(inv_max_bits);
-    const uint sg_cnt = sub_group_reduce_add((inv_bits != 0u) ? 1u : 0u);
+    const uint sg_max_dvdt = sub_group_reduce_max(inv_max_dvdt_bits);
+    const uint sg_min_ion = sub_group_reduce_min(inv_min_ion_bits);
     if (get_sub_group_local_id() == 0u && sg_id < BIOCORE_MAX_SUB_GROUPS) {
         l_rhs[sg_id] = (float2)(as_float(sg_bits), as_float(sg_max));
-        l_inv_d[sg_id].x = as_float(sg_cnt);
+        l_inv_d[sg_id] = (float2)(as_float(sg_cnt), as_float(sg_max_dvdt));
+        l_factor[sg_id] = (float2)(as_float(sg_min_ion), as_float(sg_first_fault));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint stride = BIOCORE_TICK_COMPS / 2u; stride > 0u; stride >>= 1u) {
@@ -877,11 +940,17 @@ __kernel void biocore_tick_neuron(
         uint wg_bits = 0u;
         uint wg_max = 0u;
         uint wg_cnt = 0u;
+        uint wg_max_dvdt = 0u;
+        uint wg_min_ion = BIOCORE_MIN_ION_SENTINEL;
+        uint wg_first_fault = BIOCORE_NO_FAULT_COMP;
         for (uint i = 0u; i < min(num_sg, BIOCORE_MAX_SUB_GROUPS); ++i) {
             wg_nan |= l_sg_nan[i];
             wg_bits |= as_uint(l_rhs[i].x);
             wg_max = max(wg_max, as_uint(l_rhs[i].y));
             wg_cnt += as_uint(l_inv_d[i].x);
+            wg_max_dvdt = max(wg_max_dvdt, as_uint(l_inv_d[i].y));
+            wg_min_ion = min(wg_min_ion, as_uint(l_factor[i].x));
+            wg_first_fault = min(wg_first_fault, as_uint(l_factor[i].y));
         }
         readback[BIOCORE_RB_NAN_OFF + wg_id] = wg_nan;
         for (uint ion = 0u; ion < BIOCORE_ION_COUNT; ++ion) {
@@ -893,11 +962,20 @@ __kernel void biocore_tick_neuron(
         readback[BIOCORE_RB_INV_OFF + wg_id] = wg_bits;
         readback[BIOCORE_RB_INV_OFF + BIOCORE_RING_TILES_PER_SLOT + wg_id] = wg_max;
         readback[BIOCORE_RB_INV_OFF + (2u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = wg_cnt;
+        readback[BIOCORE_RB_INV_OFF + (3u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = wg_max_dvdt;
+        readback[BIOCORE_RB_INV_OFF + (4u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = wg_min_ion;
+        readback[BIOCORE_RB_INV_OFF + (5u * BIOCORE_RING_TILES_PER_SLOT) + wg_id] = wg_first_fault;
+        if (wg_id == 0u) {
+            readback[BIOCORE_RB_WEIGHT_INV_OFF] = 0u;
+        }
         for (uint w = (wg_id == 0u) ? num_wg : BIOCORE_RING_TILES_PER_SLOT; w < BIOCORE_RING_TILES_PER_SLOT; ++w) {
             readback[BIOCORE_RB_NAN_OFF + w] = 0u;
             readback[BIOCORE_RB_INV_OFF + w] = 0u;
             readback[BIOCORE_RB_INV_OFF + BIOCORE_RING_TILES_PER_SLOT + w] = 0u;
             readback[BIOCORE_RB_INV_OFF + (2u * BIOCORE_RING_TILES_PER_SLOT) + w] = 0u;
+            readback[BIOCORE_RB_INV_OFF + (3u * BIOCORE_RING_TILES_PER_SLOT) + w] = 0u;
+            readback[BIOCORE_RB_INV_OFF + (4u * BIOCORE_RING_TILES_PER_SLOT) + w] = BIOCORE_MIN_ION_SENTINEL;
+            readback[BIOCORE_RB_INV_OFF + (5u * BIOCORE_RING_TILES_PER_SLOT) + w] = BIOCORE_NO_FAULT_COMP;
             for (uint k = 0u; k < BIOCORE_ION_COUNT * 2u; ++k) {
                 readback[BIOCORE_RB_ION_OFF + (w * BIOCORE_ION_COUNT * 2u) + k] = 0u;
             }
@@ -915,15 +993,28 @@ __kernel void biocore_slow_stdp(
     __global const uchar* syn_type,
     __global const float* e_ij,
     __global float* w_curr,
-    __global float* w_late
+    __global float* w_late,
+    __global uint* readback
 ) {
     const uint s = (uint)get_global_id(0);
     if (da_stdp_gate == 0u || !isfinite(da_delta) || s >= active_synapses || !is_bit_set_u64(syn_active, s)) {
         return;
     }
+    uint w_flags = 0u;
     float w = w_curr[s];
+    const float wl_in = w_late[s];
     if (!isfinite(w)) {
+        w_flags |= BIOCORE_INV_NON_FINITE;
         w = BIO_WEIGHT_MIN;
+    }
+    if (isfinite(w) && (fabs(w) > BIO_WEIGHT_MAX)) {
+        w_flags |= BIOCORE_INV_WEIGHT_BOUND;
+    }
+    if (!isfinite(wl_in)) {
+        w_flags |= BIOCORE_INV_NON_FINITE;
+    }
+    if (isfinite(wl_in) && (fabs(wl_in) > BIO_WEIGHT_MAX)) {
+        w_flags |= BIOCORE_INV_WEIGHT_BOUND;
     }
     const float elig = e_ij[s];
     if (isfinite(elig)) {
@@ -933,8 +1024,18 @@ __kernel void biocore_slow_stdp(
     } else {
         w = clamp(w, BIO_WEIGHT_MIN, BIO_WEIGHT_MAX);
     }
+    const float wl_out = (0.999f * wl_in) + (0.001f * w);
+    if (!isfinite(wl_out)) {
+        w_flags |= BIOCORE_INV_NON_FINITE;
+    }
+    if (isfinite(wl_out) && (fabs(wl_out) > BIO_WEIGHT_MAX)) {
+        w_flags |= BIOCORE_INV_WEIGHT_BOUND;
+    }
     w_curr[s] = w;
-    w_late[s] = (0.999f * w_late[s]) + (0.001f * w);
+    w_late[s] = wl_out;
+    if (w_flags != 0u) {
+        atomic_or(&readback[BIOCORE_RB_WEIGHT_INV_OFF], w_flags);
+    }
 }
 
 // Kernel 3: Stage 2 retina Y8 injection (exact parity with biocore::compute_retina_currents, retina_y8.hpp).

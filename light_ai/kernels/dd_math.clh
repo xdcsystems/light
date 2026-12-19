@@ -38,6 +38,17 @@ static inline dd_t dd_sub(dd_t a, dd_t b) {
     return quick_two_sum(s.hi, s.lo);
 }
 
+// Fast DD + float32 addition using two_sum (safe when |b| > |a.hi| for normalized a with |a.hi| >= |a.lo|).
+static inline dd_t dd_add_f(dd_t a, float b) {
+    dd_t s = two_sum(a.hi, b);
+    s.lo += a.lo;
+    return quick_two_sum(s.hi, s.lo);
+}
+
+static inline dd_t dd_sub_f(dd_t a, float b) {
+    return dd_add_f(a, -b);
+}
+
 static inline dd_t dd_mul_f(dd_t a, float b) {
     dd_t p = two_prod(a.hi, b);
     p.lo += a.lo * b;
@@ -58,19 +69,6 @@ static inline dd_t dd_div(dd_t a, dd_t b) {
     float q3 = r2.hi / b.hi;
     dd_t  s1 = two_sum(q1, q2);
     return two_sum(s1.hi, s1.lo + q3);
-}
-
-static inline float bernoulli_f32(float x) {
-    const int use_poly = (fabs(x) < 1.0e-2f);
-    const int is_large = (x > 88.0f);
-    const int is_neg   = (x < -18.0f);
-    const float x_safe = select(x, 1.0f, use_poly | is_large | is_neg);
-    const float x2     = x * x;
-    const float poly   = fma(x2, fma(x2, -1.0f / 720.0f, 1.0f / 12.0f), fma(-0.5f, x, 1.0f));
-    float res = select(x_safe / expm1(x_safe), poly, use_poly);
-    res       = select(res, 0.0f, is_large);
-    res       = select(res, -x, is_neg);
-    return select(res, 0.0f, (int)(!isfinite(x)));
 }
 
 static inline dd_t bernoulli_dd(dd_t x) {

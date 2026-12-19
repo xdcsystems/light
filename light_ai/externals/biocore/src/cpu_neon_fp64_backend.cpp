@@ -378,7 +378,8 @@ namespace biocore
         v_m_.assign( active_compartments_, kRestVmMv );
         gates_.assign( active_compartments_, HhGates{} );
         ion_pools_.assign( active_compartments_, IonMolarPool{} );
-        inv_comp_flags_.assign( active_compartments_, uint8_t{ 0u } );
+        inv_comp_flags_.assign( active_compartments_, 0u );
+        v_m_prev_tick_.assign( active_compartments_, kRestVmMv );
         comp_i_syn_.assign( active_compartments_, 0.0 );
         comp_g_tot_.assign( active_compartments_, 0.0 );
         comp_i_drive_.assign( active_compartments_, 0.0 );
@@ -562,7 +563,9 @@ namespace biocore
         apply_conservative_ion_flux( pool, kIonCl, cl_restore );
     }
 
-    void CpuNeonFp64Backend::apply_da_stdp_pass( const float da_delta, const uint8_t da_stdp_gate ) noexcept
+    void CpuNeonFp64Backend::apply_da_stdp_pass( const float da_delta,
+                                                 const uint8_t da_stdp_gate,
+                                                 BioInvariantTelemetry& tel ) noexcept
     {
         const double rpe = static_cast<double>( da_delta );
         if ( da_stdp_gate == 0u || !std::isfinite( rpe ) )
@@ -575,9 +578,11 @@ namespace biocore
             {
                 continue;
             }
+            tel.flags |= weight_invariant_flags( w_curr_[s] ) | weight_invariant_flags( w_late_[s] );
             w_curr_[s] = da_apply( w_curr_[s], e_ij_[s], rpe, kDaStdpLearnRate, kWeightMin, kWeightMax, da_stdp_gate,
                                    syn_type_from_byte( syn_type_[s] ) );
             w_late_[s] = ( 0.999 * w_late_[s] ) + ( 0.001 * w_curr_[s] );
+            tel.flags |= weight_invariant_flags( w_curr_[s] ) | weight_invariant_flags( w_late_[s] );
         }
     }
 
@@ -643,7 +648,7 @@ namespace biocore
                                                        hines_upper_.data() );
             if ( !hines_ok || !all_compartments_finite( v_m_.data() + base, comps_per_neuron_ ) )
             {
-                inv_comp_flags_[base] = static_cast<uint8_t>( inv_comp_flags_[base] | kInvNonFinite );
+                inv_comp_flags_[base] |= kInvNonFinite;
                 nan_flag = 1u;
                 return;
             }
@@ -728,42 +733,79 @@ namespace biocore
         return {};
     }
 
+    namespace
+    {
+        uint32_t scan_ion_pool_invariants( const IonMolarPool& pool, float& min_ion ) noexcept
+        {
+            uint32_t flags = 0u;
+            for ( uint32_t ion = 0u; ion < kIonCount; ++ion )
+            {
+                const double in_m = pool.intra_mol[ion];
+                const double ex_m = pool.extra_mol[ion];
+                flags |= ion_invariant_flags( ion, in_m ) | ion_invariant_flags( ion, ex_m ) |
+                         ion_floor_invariant_flags( in_m ) | ion_floor_invariant_flags( ex_m );
+                if ( std::isfinite( in_m ) )
+                {
+                    const float clamped = ( in_m <= 0.0 ) ? 0.0f : static_cast<float>( in_m );
+                    min_ion = std::min( min_ion, clamped );
+                }
+                if ( std::isfinite( ex_m ) )
+                {
+                    const float clamped = ( ex_m <= 0.0 ) ? 0.0f : static_cast<float>( ex_m );
+                    min_ion = std::min( min_ion, clamped );
+                }
+            }
+            return flags;
+        }
+    }  // namespace
+
     // Window edges, bits OR-ed into inv_comp_flags_ and tel.flags. Entry: every soma's HH gates (rush_larsen clamps
     // every later value to [0, 1], so later ticks cannot raise GateRange). Exit: both ion pools of every compartment.
     void CpuNeonFp64Backend::scan_edge_invariants( BioInvariantTelemetry& tel, const bool window_exit ) noexcept
     {
+        float min_ion = tel.min_ion_conc;
         for ( size_t c = 0u; c < active_compartments_; ++c )
         {
             uint32_t local = 0u;
-            const IonMolarPool& pool = ion_pools_[c];
-            for ( uint32_t ion = 0u; window_exit && ion < kIonCount; ++ion )
+            if ( window_exit )
             {
-                local |= ion_invariant_flags( ion, pool.intra_mol[ion] ) | ion_invariant_flags( ion, pool.extra_mol[ion] );
+                local = scan_ion_pool_invariants( ion_pools_[c], min_ion );
             }
-            if ( !window_exit && c % comps_per_neuron_ == 0u )  // the HH gates live on the soma compartment (lc == 0) only
+            if ( !window_exit && ( c % comps_per_neuron_ == 0u ) )  // HH gates live on the soma compartment (lc == 0) only
             {
                 const HhGates& g = gates_[c];
                 local |= gate_invariant_flags( g.m ) | gate_invariant_flags( g.h ) | gate_invariant_flags( g.n );
             }
-            inv_comp_flags_[c] = static_cast<uint8_t>( inv_comp_flags_[c] | local );
+            inv_comp_flags_[c] |= local;
             tel.flags |= local;
         }
+        tel.min_ion_conc = min_ion;
     }
 
     // After every tick: V_m of every compartment (VmBound / NonFinite) and the running max of the finite |V_m|.
-    void CpuNeonFp64Backend::scan_vm_invariants( BioInvariantTelemetry& tel ) noexcept
+    void CpuNeonFp64Backend::scan_vm_invariants( BioInvariantTelemetry& tel, const double dt_ms ) noexcept
     {
         float max_abs = tel.max_abs_vm;
+        float max_dv = tel.max_abs_dv_dt;
         for ( size_t c = 0u; c < active_compartments_; ++c )
         {
             const double v = v_m_[c];
-            const uint32_t local = vm_invariant_flags( v );
+            uint32_t local = vm_invariant_flags( v );
             const float abs_v = static_cast<float>( std::fabs( v ) );
             max_abs = ( std::isfinite( v ) && abs_v > max_abs ) ? abs_v : max_abs;
-            inv_comp_flags_[c] = static_cast<uint8_t>( inv_comp_flags_[c] | local );
+            const uint16_t neuron_idx = static_cast<uint16_t>( c / comps_per_neuron_ );
+            if ( is_bit_set( active_mask_.data(), neuron_idx ) )
+            {
+                const double dv_dt = ( v - v_m_prev_tick_[c] ) / dt_ms;
+                local |= dv_dt_invariant_flags( dv_dt );
+                const float abs_dv = static_cast<float>( std::fabs( dv_dt ) );
+                max_dv = ( std::isfinite( dv_dt ) && abs_dv > max_dv ) ? abs_dv : max_dv;
+            }
+            inv_comp_flags_[c] |= local;
             tel.flags |= local;
         }
         tel.max_abs_vm = max_abs;
+        tel.max_abs_dv_dt = max_dv;
     }
 
     // Mirrors the Mali kernel's window scan: the soma gates on entry, V_m after every tick and the ion pools after the
@@ -772,10 +814,11 @@ namespace biocore
     // closed, after that first tick (so both backends count the same compartments).
     Status CpuNeonFp64Backend::run_fused_ticks( const FastStepConfig& cfg, BioInvariantTelemetry& tel, uint32_t& total_spikes ) noexcept
     {
-        std::fill( inv_comp_flags_.begin(), inv_comp_flags_.end(), uint8_t{ 0u } );
+        std::fill( inv_comp_flags_.begin(), inv_comp_flags_.end(), 0u );
         scan_edge_invariants( tel, false );
         for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
         {
+            std::copy_n( v_m_.data(), active_compartments_, v_m_prev_tick_.data() );
             uint32_t tick_spikes = 0u;
             uint8_t nan_flag = 0u;
             step_single_tick( cfg, tick_spikes, nan_flag );
@@ -784,7 +827,7 @@ namespace biocore
                 tel.flags |= kInvNonFinite;
                 return make_status( Errc::Failed, "biocore NaN/Inf or Hines solver fault during step_fused" );
             }
-            scan_vm_invariants( tel );
+            scan_vm_invariants( tel, cfg.dt_ms );
             if ( k + 1u == cfg.fused_k )
             {
                 scan_edge_invariants( tel, true );
@@ -807,7 +850,7 @@ namespace biocore
     {
         if ( cfg.run_slow_stdp != 0u )
         {
-            apply_da_stdp_pass( cfg.da_delta, cfg.da_stdp_gate );
+            apply_da_stdp_pass( cfg.da_delta, cfg.da_stdp_gate, tel );
         }
         const uint64_t slow_ticks = ( tick_count_ / kGrnSlowTickPeriodTicks ) - ( tick_before / kGrnSlowTickPeriodTicks );
         if ( slow_ticks != 0uLL )
@@ -865,11 +908,13 @@ namespace biocore
         const double ion_drift = ( run_st.ok() && ( tel.flags & kInvNonFinite ) == 0u )
                                      ? run_window_slow_passes( cfg, tick_before, tel )
                                      : std::numeric_limits<double>::quiet_NaN();
-        tel.fault_count = static_cast<uint32_t>(
-            std::count_if( inv_comp_flags_.cbegin(), inv_comp_flags_.cend(), []( const uint8_t f ) { return f != 0u; } ) );
-        // An aborted window has no defined V_m maximum (this backend stops at the faulting neuron, the device does not):
-        // both backends report 0.
-        tel.max_abs_vm = ( tel.flags & kInvNonFinite ) != 0u ? 0.0f : tel.max_abs_vm;
+        tally_faulted_compartments( tel );
+        // An aborted window has no defined V_m / dV_m/dt maximum (CPU stops at faulting neuron, GPU does not).
+        if ( ( tel.flags & kInvNonFinite ) != 0u )
+        {
+            tel.max_abs_vm = 0.0f;
+            tel.max_abs_dv_dt = 0.0f;
+        }
         last_telemetry_ = tel;
         if ( !run_st.ok() || ( tel.flags & kInvNonFinite ) != 0u )
         {
@@ -894,6 +939,25 @@ namespace biocore
         metrics.nan_inf_detected = 0u;
         out = metrics;
         return {};
+    }
+
+    void CpuNeonFp64Backend::tally_faulted_compartments( BioInvariantTelemetry& tel ) const noexcept
+    {
+        uint32_t fault_cnt = 0u;
+        uint32_t first_comp = kNoFaultCompartment;
+        for ( size_t c = 0u; c < inv_comp_flags_.size(); ++c )
+        {
+            if ( inv_comp_flags_[c] != 0u )
+            {
+                ++fault_cnt;
+                if ( first_comp == kNoFaultCompartment )
+                {
+                    first_comp = static_cast<uint32_t>( c );
+                }
+            }
+        }
+        tel.fault_count = fault_cnt;
+        tel.first_fault_compartment = first_comp;
     }
 
     Status CpuNeonFp64Backend::pull_dirty_for_sleep( double* const canonical_fp64_out, const std::size_t count ) const noexcept
@@ -1067,6 +1131,14 @@ namespace biocore
         }
     }
 
+    void CpuNeonFp64Backend::debug_set_synapse_weight_raw( const std::size_t s, const double w ) noexcept
+    {
+        if ( s < w_curr_.size() )
+        {
+            w_curr_[s] = w;
+        }
+    }
+
     void CpuNeonFp64Backend::debug_set_gate( const std::size_t neuron, const uint32_t gate_idx, const double value ) noexcept
     {
         const std::size_t soma = neuron * comps_per_neuron_;
@@ -1190,7 +1262,9 @@ namespace biocore
         return digest;
     }
 
-    bool CpuNeonFp64Backend::write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept
+    bool CpuNeonFp64Backend::write_bion_sections( const bion::HeaderV15& hdr,
+                                                  const bion::BionHorizonContract* const contract,
+                                                  std::vector<uint8_t>& out_bytes ) const noexcept
     {
         size_t cur = static_cast<size_t>( hdr.sections[bion::kSecTopologyHines].offset_bytes );
         write_span( out_bytes, cur, active_mask_.data(), active_mask_.size() );
@@ -1228,6 +1302,10 @@ namespace biocore
         write_pod( out_bytes, cur, rng_state_ );
         write_span( out_bytes, cur, firing_rate_ema_.data(), firing_rate_ema_.size() );
         write_span( out_bytes, cur, homeo_scale_.data(), homeo_scale_.size() );
+        if ( contract != nullptr )
+        {
+            bion::serialize_horizon_contract_le( *contract, out_bytes.data() + cur );
+        }
 
         // Section 4 shares one FP64 wire format with grn68 (grn68_serialize_section4).
         cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
@@ -1237,17 +1315,166 @@ namespace biocore
         return written > 0u && written == expected_grn && written == hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes;
     }
 
+    Status CpuNeonFp64Backend::init_rollback_state( CpuRollbackState& out ) const
+    {
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore init_rollback_state before init" );
+        }
+        CpuRollbackState tmp {};
+        try
+        {
+            tmp.v_m.assign( v_m_.size(), 0.0 );
+            tmp.gates.assign( gates_.size(), HhGates {} );
+            tmp.ion_pools.assign( ion_pools_.size(), IonMolarPool {} );
+            tmp.neuron_prev_v.assign( neuron_prev_v_.size(), 0.0 );
+            tmp.post_trace.assign( post_trace_.size(), 0.0 );
+            tmp.firing_rate_ema.assign( firing_rate_ema_.size(), 0.0 );
+            tmp.w_curr.assign( w_curr_.size(), 0.0 );
+            tmp.w_late.assign( w_late_.size(), 0.0 );
+            tmp.e_ij.assign( e_ij_.size(), 0.0 );
+            tmp.pre_trace.assign( pre_trace_.size(), 0.0 );
+            tmp.d_ring.assign( d_ring_.size(), 0uLL );
+            tmp.grn_matrix.assign( grn_matrix_.size(), 0.0 );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore init_rollback_state allocation failed" );
+        }
+        tmp.valid = false;
+        out = std::move( tmp );
+        return {};
+    }
+
+    void CpuNeonFp64Backend::capture_rollback_state( CpuRollbackState& out ) const noexcept
+    {
+        const bool sizes_ok = ( out.v_m.size() == v_m_.size() ) && ( out.gates.size() == gates_.size() ) &&
+                              ( out.ion_pools.size() == ion_pools_.size() ) &&
+                              ( out.neuron_prev_v.size() == neuron_prev_v_.size() ) &&
+                              ( out.post_trace.size() == post_trace_.size() ) &&
+                              ( out.firing_rate_ema.size() == firing_rate_ema_.size() ) &&
+                              ( out.w_curr.size() == w_curr_.size() ) && ( out.w_late.size() == w_late_.size() ) &&
+                              ( out.e_ij.size() == e_ij_.size() ) && ( out.pre_trace.size() == pre_trace_.size() ) &&
+                              ( out.d_ring.size() == d_ring_.size() ) &&
+                              ( out.grn_matrix.size() == grn_matrix_.size() );
+        if ( !initialized_ || !sizes_ok )
+        {
+            out.valid = false;
+            return;
+        }
+        std::copy_n( v_m_.data(), v_m_.size(), out.v_m.data() );
+        std::copy_n( gates_.data(), gates_.size(), out.gates.data() );
+        std::copy_n( ion_pools_.data(), ion_pools_.size(), out.ion_pools.data() );
+        std::copy_n( neuron_prev_v_.data(), neuron_prev_v_.size(), out.neuron_prev_v.data() );
+        std::copy_n( post_trace_.data(), post_trace_.size(), out.post_trace.data() );
+        std::copy_n( firing_rate_ema_.data(), firing_rate_ema_.size(), out.firing_rate_ema.data() );
+        std::copy_n( w_curr_.data(), w_curr_.size(), out.w_curr.data() );
+        std::copy_n( w_late_.data(), w_late_.size(), out.w_late.data() );
+        std::copy_n( e_ij_.data(), e_ij_.size(), out.e_ij.data() );
+        std::copy_n( pre_trace_.data(), pre_trace_.size(), out.pre_trace.data() );
+        std::copy_n( d_ring_.data(), d_ring_.size(), out.d_ring.data() );
+        std::copy_n( grn_matrix_.data(), grn_matrix_.size(), out.grn_matrix.data() );
+        out.mods = mods_;
+        out.delay_ring_cursor = delay_ring_cursor_;
+        out.grn_flags = grn_flags_;
+        out.tick_count = tick_count_;
+        out.last_dt_ms = last_dt_ms_;
+        out.last_fused_k = last_fused_k_;
+        out.valid = true;
+    }
+
+    Status CpuNeonFp64Backend::restore_rollback_state( const CpuRollbackState& snap ) noexcept
+    {
+        const bool sizes_ok = ( snap.v_m.size() == v_m_.size() ) && ( snap.gates.size() == gates_.size() ) &&
+                              ( snap.ion_pools.size() == ion_pools_.size() ) &&
+                              ( snap.neuron_prev_v.size() == neuron_prev_v_.size() ) &&
+                              ( snap.post_trace.size() == post_trace_.size() ) &&
+                              ( snap.firing_rate_ema.size() == firing_rate_ema_.size() ) &&
+                              ( snap.w_curr.size() == w_curr_.size() ) && ( snap.w_late.size() == w_late_.size() ) &&
+                              ( snap.e_ij.size() == e_ij_.size() ) && ( snap.pre_trace.size() == pre_trace_.size() ) &&
+                              ( snap.d_ring.size() == d_ring_.size() ) &&
+                              ( snap.grn_matrix.size() == grn_matrix_.size() );
+        if ( !snap.valid || !sizes_ok )
+        {
+            return make_status( Errc::Failed, "biocore restore_rollback_state: invalid or mismatched snapshot" );
+        }
+        std::copy_n( snap.v_m.data(), v_m_.size(), v_m_.data() );
+        std::copy_n( snap.gates.data(), gates_.size(), gates_.data() );
+        std::copy_n( snap.ion_pools.data(), ion_pools_.size(), ion_pools_.data() );
+        std::copy_n( snap.neuron_prev_v.data(), neuron_prev_v_.size(), neuron_prev_v_.data() );
+        std::copy_n( snap.post_trace.data(), post_trace_.size(), post_trace_.data() );
+        std::copy_n( snap.firing_rate_ema.data(), firing_rate_ema_.size(), firing_rate_ema_.data() );
+        std::copy_n( snap.w_curr.data(), w_curr_.size(), w_curr_.data() );
+        std::copy_n( snap.w_late.data(), w_late_.size(), w_late_.data() );
+        std::copy_n( snap.e_ij.data(), e_ij_.size(), e_ij_.data() );
+        std::copy_n( snap.pre_trace.data(), pre_trace_.size(), pre_trace_.data() );
+        std::copy_n( snap.d_ring.data(), d_ring_.size(), d_ring_.data() );
+        std::copy_n( snap.grn_matrix.data(), grn_matrix_.size(), grn_matrix_.data() );
+        mods_ = snap.mods;
+        delay_ring_cursor_ = snap.delay_ring_cursor;
+        grn_flags_ = snap.grn_flags;
+        tick_count_ = snap.tick_count;
+        last_dt_ms_ = snap.last_dt_ms;
+        last_fused_k_ = snap.last_fused_k;
+        initialized_ = true;
+        // last_telemetry_ is intentionally preserved so callers can inspect the triggering fault flags.
+        return {};
+    }
+
     Status CpuNeonFp64Backend::export_bion_v15( const uint64_t generation_id,
                                                 const uint64_t timestamp_utc_ns,
                                                 std::vector<uint8_t>& out_bytes ) const
+    {
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, nullptr, false, out_bytes );
+    }
+
+    Status CpuNeonFp64Backend::export_bion_v15_with_horizon( const uint64_t generation_id,
+                                                             const uint64_t timestamp_utc_ns,
+                                                             const bion::BionHorizonContract& contract,
+                                                             std::vector<uint8_t>& out_bytes ) const
+    {
+        const Status vst = bion::validate_horizon_contract( contract );
+        if ( !vst.ok() )
+        {
+            return vst;
+        }
+        if ( contract.snapshot_reason != bion::kSnapshotNormal )
+        {
+            return make_status( Errc::Invalid, "canonical export_bion_v15_with_horizon requires Normal snapshot_reason" );
+        }
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, false, out_bytes );
+    }
+
+    Status CpuNeonFp64Backend::export_bion_v15_quarantined( const uint64_t generation_id,
+                                                            const uint64_t timestamp_utc_ns,
+                                                            const bion::BionHorizonContract& contract,
+                                                            std::vector<uint8_t>& out_bytes ) const
+    {
+        const Status vst = bion::validate_horizon_contract( contract );
+        if ( !vst.ok() )
+        {
+            return vst;
+        }
+        if ( contract.snapshot_reason == bion::kSnapshotNormal )
+        {
+            return make_status( Errc::Invalid, "quarantined export requires non-Normal snapshot_reason" );
+        }
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, true, out_bytes );
+    }
+
+    Status CpuNeonFp64Backend::export_bion_v15_impl( const uint64_t generation_id,
+                                                     const uint64_t timestamp_utc_ns,
+                                                     const bion::BionHorizonContract* const contract,
+                                                     const bool allow_quarantined,
+                                                     std::vector<uint8_t>& out_bytes ) const
     {
         // Fail closed with zero mutation: out_bytes is replaced via std::move( tmp ) only on full success.
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore cannot export uninitialized state" );
         }
-        // PR-VERIFY-1: a window that raised any invariant bit (or a non-finite watchdog) is never checkpointed.
-        if ( !invariant_telemetry_clean( last_telemetry_ ) )
+        // PR-VERIFY-1: canonical exports refuse any window that raised an invariant bit (or non-finite watchdog).
+        if ( !allow_quarantined && !invariant_telemetry_clean( last_telemetry_ ) )
         {
             return make_status( Errc::Invalid, "biocore export refused: invariant telemetry flags set" );
         }
@@ -1258,11 +1485,12 @@ namespace biocore
             return sane;
         }
 
+        const size_t horizon_extra = ( contract != nullptr ) ? static_cast<size_t>( bion::kHorizonContractBytes ) : 0u;
         const std::array<size_t, bion::kSecCount> sec_lens = { {
             compute_topology_section_len( active_compartments_, active_synapses_ ),
             compute_fast_section_len( active_neurons_, active_compartments_, active_synapses_, delay_ring_depth_ ),
             mod_table_256nt_.size() * sizeof( double ),
-            compute_slow_section_len( active_neurons_ ),
+            compute_slow_section_len( active_neurons_ ) + horizon_extra,
             grn_matrix_.size() * sizeof( double ),
         } };
 
@@ -1284,6 +1512,9 @@ namespace biocore
         for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
         {
             hdr.sections[i].section_id = i;
+            hdr.sections[i].flags = ( i == bion::kSecSlowBioCurator && contract != nullptr )
+                                        ? bion::kSecFlagHasHorizonContract
+                                        : 0u;
             hdr.sections[i].offset_bytes = offset;
             hdr.sections[i].length_bytes = sec_lens[i];
             offset = bion::align_up_64( offset + sec_lens[i] );
@@ -1299,7 +1530,7 @@ namespace biocore
             return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );  // out_bytes stays untouched
         }
 
-        if ( !write_bion_sections( hdr, tmp ) )
+        if ( !write_bion_sections( hdr, contract, tmp ) )
         {
             return make_status( Errc::Invalid, "biocore .bion v15 section serialization failed" );
         }
@@ -1361,6 +1592,21 @@ namespace biocore
 
         cur = static_cast<size_t>( hdr.sections[bion::kSecSlowBioCurator].offset_bytes );
         end = cur + static_cast<size_t>( hdr.sections[bion::kSecSlowBioCurator].length_bytes );
+        const bool has_horizon = ( hdr.sections[bion::kSecSlowBioCurator].flags & bion::kSecFlagHasHorizonContract ) != 0u;
+        if ( has_horizon )
+        {
+            if ( ( end - cur ) < static_cast<size_t>( bion::kHorizonContractBytes ) )
+            {
+                return false;
+            }
+            bion::BionHorizonContract hc{};
+            bion::deserialize_horizon_contract_le( file_bytes + ( end - static_cast<size_t>( bion::kHorizonContractBytes ) ), hc );
+            if ( !bion::validate_horizon_contract( hc ).ok() || hc.snapshot_reason != bion::kSnapshotNormal )
+            {
+                return false;
+            }
+            end -= static_cast<size_t>( bion::kHorizonContractBytes );
+        }
         CuratorVoiceState curator_state{};
         ok = ok && read_pod( file_bytes, end, cur, mods_ ) && read_pod( file_bytes, end, cur, curator_state ) &&
              read_pod( file_bytes, end, cur, rng_state_ ) &&

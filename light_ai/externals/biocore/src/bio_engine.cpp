@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/bio_engine.hpp"
+#include "biocore/bion_ab_writer.hpp"
 
 namespace
 {
@@ -101,6 +103,11 @@ namespace biocore
             {
                 return make_status( Errc::NoMemory, "BioEngine init: arena allocation failed" );
             }
+            const Status rb_st = backend.init_rollback_state( rollback_ );
+            if ( !rb_st.ok() )
+            {
+                return rb_st;
+            }
             backend_ = &backend;
             max_neurons_ = max_neurons;
             cpn_ = backend.comps_per_neuron();
@@ -108,6 +115,10 @@ namespace biocore
             sync_arena_from_backend( active_ );
             reset_shadow_from_active();
             grn68_init( grn_cold_ );
+            faulted_.store( false, std::memory_order_release );
+            rollback_failed_.store( false, std::memory_order_release );
+            pm_slot_state_.store( kPmSlotEmpty, std::memory_order_release );
+            dropped_postmortem_count_.store( 0uLL, std::memory_order_relaxed );
             last_delta_mol_.fill( 0.0 );
             last_run_logged_delta_ = false;
             initialized_ = true;
@@ -144,18 +155,304 @@ namespace biocore
             }
         }
 
-        Status BioEngine::step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept
+        Status BioEngine::configure_horizon( const bion::BionHorizonContract& contract ) noexcept
+        {
+            const Status vst = bion::validate_horizon_contract( contract );
+            if ( !vst.ok() )
+            {
+                return vst;
+            }
+            if ( contract.snapshot_reason != bion::kSnapshotNormal )
+            {
+                return make_status( Errc::Invalid, "BioEngine::configure_horizon requires Normal snapshot_reason" );
+            }
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::BlowUpDetected, "BioEngine::configure_horizon refused while faulted" );
+            }
+            if ( pm_slot_state_.load( std::memory_order_acquire ) != kPmSlotEmpty )
+            {
+                return make_status( Errc::Busy, "BioEngine::configure_horizon refused while post-mortem is pending" );
+            }
+            horizon_ = contract;
+            horizon_configured_ = true;
+            return {};
+        }
+
+        Status BioEngine::reset_horizon( const uint64_t new_certified_step_start,
+                                         const uint64_t new_valid_horizon_steps ) noexcept
         {
             const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
             if ( !lk.locked() )
             {
                 return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
             }
-            if ( backend_ == nullptr )
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::BlowUpDetected, "BioEngine::reset_horizon refused while faulted" );
+            }
+            if ( pm_slot_state_.load( std::memory_order_acquire ) != kPmSlotEmpty )
+            {
+                return make_status( Errc::Busy, "BioEngine::reset_horizon refused while post-mortem is pending" );
+            }
+            if ( !horizon_configured_ )
+            {
+                return make_status( Errc::Invalid, "BioEngine::reset_horizon called before configure_horizon()" );
+            }
+            bion::BionHorizonContract next = horizon_;
+            next.certified_step_start = new_certified_step_start;
+            next.valid_horizon_steps = new_valid_horizon_steps;
+            next.current_step_idx = new_certified_step_start;
+            next.snapshot_reason = bion::kSnapshotNormal;
+            const Status vst = bion::validate_horizon_contract( next );
+            if ( !vst.ok() )
+            {
+                return vst;
+            }
+            horizon_ = next;
+            return {};
+        }
+
+        bool BioEngine::horizon_configured() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return false;
+            }
+            return horizon_configured_;
+        }
+
+        bion::BionHorizonContract BioEngine::horizon_contract() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return bion::BionHorizonContract {};
+            }
+            return horizon_;
+        }
+
+        Status BioEngine::check_horizon_gate( const uint32_t fused_k, const double dt_ms ) const noexcept
+        {
+            if ( !horizon_configured_ )
+            {
+                return {};
+            }
+            if ( fused_k == 0u )
+            {
+                return make_status( Errc::Invalid, "BioEngine::step_fused: fused_k must be > 0" );
+            }
+            const double dt_tol = std::max( 1.0e-15, 1.0e-12 * horizon_.dt_sec );
+            if ( !std::isfinite( dt_ms ) || ( dt_ms <= 0.0 ) ||
+                 ( std::fabs( ( dt_ms * 1.0e-3 ) - horizon_.dt_sec ) > dt_tol ) )
+            {
+                return make_status( Errc::Invalid, "BioEngine::step_fused: cfg.dt_ms mismatches certified horizon dt_sec" );
+            }
+            if ( horizon_.current_step_idx < horizon_.certified_step_start )
+            {
+                return make_status( Errc::Invalid, "BioEngine::step_fused: horizon step counter underflow" );
+            }
+            const uint64_t elapsed = horizon_.current_step_idx - horizon_.certified_step_start;
+            if ( elapsed >= horizon_.valid_horizon_steps )
+            {
+                return make_status( Errc::HorizonExpired, "BioEngine::step_fused: certified finite horizon expired" );
+            }
+            const uint64_t remaining = horizon_.valid_horizon_steps - elapsed;
+            if ( static_cast<uint64_t>( fused_k ) > remaining )
+            {
+                return make_status( Errc::HorizonExpired,
+                                    "BioEngine::step_fused: fused_k batch exceeds certified finite horizon" );
+            }
+            return {};
+        }
+
+        Status BioEngine::handle_blowup_fault( const FastStepConfig& cfg, const BioInvariantTelemetry& tel ) noexcept
+        {
+            const Status rb_st = backend_->restore_rollback_state( rollback_ );
+            faulted_.store( true, std::memory_order_release );
+            if ( !rb_st.ok() )
+            {
+                rollback_.valid = false;
+                rollback_failed_.store( true, std::memory_order_release );
+            }
+            uint32_t expected = kPmSlotEmpty;
+            if ( pm_slot_state_.compare_exchange_strong( expected, kPmSlotWriting, std::memory_order_acq_rel,
+                                                         std::memory_order_acquire ) )
+            {
+                pm_staging_tel_ = tel;
+                bion::BionHorizonContract pm_h = horizon_;
+                if ( !horizon_configured_ )
+                {
+                    pm_h.certified_step_start = 0uLL;
+                    const uint64_t tc = backend_->tick_count();
+                    pm_h.valid_horizon_steps = ( tc < std::numeric_limits<uint64_t>::max() ) ? ( tc + 1uLL ) : tc;
+                    pm_h.current_step_idx = tc;
+                    pm_h.dt_sec = ( std::isfinite( cfg.dt_ms ) && cfg.dt_ms > 0.0 ) ? ( cfg.dt_ms * 1.0e-3 ) : 2.5e-5;
+                    pm_h.max_ion_drift_certified = 1.0e-12;
+                    pm_h.backend_pair_mask = bion::kBackendPairCpuA55VsA76;
+                    pm_h.reserved_zero = 0uLL;
+                }
+                pm_h.snapshot_reason = bion::kSnapshotBlowUpDetected;
+                pm_staging_horizon_ = pm_h;
+                pm_staging_step_idx_ = pm_h.current_step_idx;
+                pm_slot_state_.store( kPmSlotReady, std::memory_order_release );
+            }
+            else
+            {
+                dropped_postmortem_count_.fetch_add( 1uLL, std::memory_order_relaxed );
+            }
+            return make_status( Errc::BlowUpDetected, "BioEngine::step_fused: pre-NaN blow-up sentinel tripped" );
+        }
+
+        Status BioEngine::step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept
+        {
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::BlowUpDetected, "BioEngine::step_fused: engine latched in faulted state" );
+            }
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::BlowUpDetected, "BioEngine::step_fused: engine latched in faulted state" );
+            }
+            if ( !initialized_ || backend_ == nullptr )
             {
                 return make_status( Errc::Failed, "BioEngine::step_fused before init()" );
             }
-            return backend_->step_fused( cfg, spikes, -1, -1, out );
+            const Status h_st = check_horizon_gate( cfg.fused_k, cfg.dt_ms );
+            if ( !h_st.ok() )
+            {
+                return h_st;
+            }
+            backend_->capture_rollback_state( rollback_ );
+            if ( !rollback_.valid )
+            {
+                return make_status( Errc::Failed, "BioEngine::step_fused: rollback snapshot unavailable" );
+            }
+            FastStepMetrics local_metrics {};
+            const Status st = backend_->step_fused( cfg, spikes, -1, -1, local_metrics );
+            if ( st.code() == Errc::Invalid )
+            {
+                return st;
+            }
+            BioInvariantTelemetry tel = backend_->last_invariant_telemetry();
+            const bool drift_exceeded = st.ok() && horizon_configured_ &&
+                                        ( !std::isfinite( local_metrics.ion_drift_max ) ||
+                                          ( local_metrics.ion_drift_max > horizon_.max_ion_drift_certified ) );
+            if ( drift_exceeded )
+            {
+                tel.flags |= kInvIonDrift;
+            }
+            if ( !invariant_telemetry_clean( tel ) || drift_exceeded )
+            {
+                return handle_blowup_fault( cfg, tel );
+            }
+            if ( !st.ok() )
+            {
+                const Status rb_st = backend_->restore_rollback_state( rollback_ );
+                if ( !rb_st.ok() )
+                {
+                    rollback_.valid = false;
+                    rollback_failed_.store( true, std::memory_order_release );
+                    faulted_.store( true, std::memory_order_release );
+                    return rb_st;
+                }
+                return st;
+            }
+            out = local_metrics;
+            if ( horizon_configured_ )
+            {
+                horizon_.current_step_idx += static_cast<uint64_t>( cfg.fused_k );
+            }
+            return {};
+        }
+
+        Status BioEngine::reset_fault_latch() noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+            }
+            if ( rollback_failed_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::Failed, "BioEngine::reset_fault_latch refused after rollback failure" );
+            }
+            if ( pm_slot_state_.load( std::memory_order_acquire ) != kPmSlotEmpty )
+            {
+                return make_status( Errc::Busy, "BioEngine::reset_fault_latch refused while post-mortem is pending or draining" );
+            }
+            faulted_.store( false, std::memory_order_release );
+            return {};
+        }
+
+        BioInvariantTelemetry BioEngine::last_postmortem_telemetry() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return faulted_invariant_telemetry();
+            }
+            return pm_staging_tel_;
+        }
+
+        Status BioEngine::drain_postmortem( const std::string& state_dir, std::string& out_path ) noexcept
+        {
+            uint32_t expected = kPmSlotReady;
+            if ( !pm_slot_state_.compare_exchange_strong( expected, kPmSlotDraining, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire ) )
+            {
+                return make_status( Errc::Absent, "BioEngine::drain_postmortem: no quarantined snapshot ready" );
+            }
+            const bion::BionHorizonContract pm_h = pm_staging_horizon_;
+            const uint64_t step_idx = pm_staging_step_idx_;
+            std::vector<uint8_t> bion_bytes {};
+            Status export_st {};
+            {
+                const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+                if ( !lk.locked() )
+                {
+                    export_st = errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
+                }
+                if ( export_st.ok() && ( backend_ == nullptr ) )
+                {
+                    export_st = make_status( Errc::Failed, "BioEngine::drain_postmortem before init()" );
+                }
+                if ( export_st.ok() )
+                {
+                    try
+                    {
+                        const uint64_t gen_id =
+                            ( step_idx < std::numeric_limits<uint64_t>::max() ) ? ( step_idx + 1uLL ) : step_idx;
+                        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::system_clock::now().time_since_epoch() )
+                                                .count();
+                        const uint64_t ts_ns = ( now_ns > 0 ) ? static_cast<uint64_t>( now_ns ) : 0uLL;
+                        export_st = backend_->export_bion_v15_quarantined( gen_id, ts_ns, pm_h, bion_bytes );
+                    }
+                    catch ( const std::bad_alloc& )
+                    {
+                        export_st = make_status( Errc::NoMemory, "BioEngine::drain_postmortem export allocation failed" );
+                    }
+                }
+            }
+            Status write_st = export_st;
+            if ( write_st.ok() )
+            {
+                write_st = write_quarantined_postmortem( state_dir, step_idx, bion_bytes.data(), bion_bytes.size(), out_path );
+            }
+            pm_slot_state_.store( write_st.ok() ? kPmSlotEmpty : kPmSlotReady, std::memory_order_release );
+            return write_st;
         }
 
         double BioEngine::last_m_delta( const std::size_t ion_idx ) const noexcept
@@ -173,7 +470,7 @@ namespace biocore
             const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
             if ( !lk.locked() || ( backend_ == nullptr ) )
             {
-                return BioInvariantTelemetry { kInvNonFinite, 0.0f, 0u, 0u };
+                return faulted_invariant_telemetry();
             }
             return backend_->last_invariant_telemetry();
         }
@@ -411,6 +708,10 @@ namespace biocore
             {
                 return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
             }
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::BlowUpDetected, "Phase C refused while engine is faulted" );
+            }
             if ( check_abort() )
             {
                 return make_status( Errc::Timeout, "aborted in Phase C (pre-commit)" );
@@ -486,6 +787,11 @@ namespace biocore
                 {
                     phase_.store( SleepPhase::kIdle, std::memory_order_release );
                     return make_status( Errc::Failed, "BioEngine::run_sleep_consolidation before init()" );
+                }
+                if ( faulted_.load( std::memory_order_acquire ) )
+                {
+                    phase_.store( SleepPhase::kIdle, std::memory_order_release );
+                    return make_status( Errc::BlowUpDetected, "BioEngine::run_sleep_consolidation refused while faulted" );
                 }
                 last_run_logged_delta_ = false;
                 last_delta_mol_.fill( 0.0 );

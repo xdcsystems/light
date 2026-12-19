@@ -587,7 +587,11 @@ namespace
             biocore::FastStepMetrics m{};
             CHECK( t, step_ticks( cpu, 2u, m ).ok() );
             const biocore::BioInvariantTelemetry tel = cpu.last_invariant_telemetry();
-            CHECK_EQ( t, tel.flags, biocore::kInvGateRange | biocore::kInvGrnNeg );
+            // m = 1.05 at rest also drives |dV_m/dt| > kMaxDvDtMvPerMs via g_Na * m^3 * h.
+            const uint32_t expected_flags =
+                ( g > 1.0 ) ? ( biocore::kInvGateRange | biocore::kInvGrnNeg | biocore::kInvDvDtStiff )
+                            : ( biocore::kInvGateRange | biocore::kInvGrnNeg );
+            CHECK_EQ( t, tel.flags, expected_flags );
             CHECK_EQ( t, tel.fault_count, 3u );
         }
     }
@@ -649,7 +653,7 @@ namespace
         cpu.debug_set_gate( 5u, 0u, 1.05 );
         biocore::FastStepMetrics m{};
         CHECK( t, step_ticks( cpu, 1u, m ).ok() );
-        CHECK_EQ( t, cpu.last_invariant_telemetry().flags, biocore::kInvGateRange );
+        CHECK_EQ( t, cpu.last_invariant_telemetry().flags, biocore::kInvGateRange | biocore::kInvDvDtStiff );
         std::vector<uint8_t> bytes( 7u, 0xABu );
         CHECK_EQ( t, cpu.export_bion_v15( 2uLL, 0uLL, bytes ).code(), Errc::Invalid );
         CHECK( t, bytes == std::vector<uint8_t>( 7u, 0xABu ) );

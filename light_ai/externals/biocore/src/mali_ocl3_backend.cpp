@@ -44,11 +44,13 @@ namespace
     constexpr uint32_t kMaxTiles = 24u;
     constexpr uint32_t kRbNanOff = 0u;
     constexpr uint32_t kRbIonOff = 24u;
-    constexpr uint32_t kRbInvOff = 216u;  // invariant telemetry: flags[24], max |V_m| bits[24], fault count[24]
-    constexpr uint32_t kRbSpkOff = 288u;
+    constexpr uint32_t kRbInvOff = 216u;  // invariant telemetry: 6 x 24 words (flags, vm, cnt, dvdt, min_ion, first_comp)
+    constexpr uint32_t kRbWeightInvOff = 360u;  // DA-STDP weight bound / non-finite bitmask
+    constexpr uint32_t kRbSpkOff = 364u;
     static_assert( kRbIonOff == kRbNanOff + kMaxTiles, "readback layout: ion partials follow NaN flags" );
     static_assert( kRbInvOff == kRbIonOff + ( kMaxTiles * 4u * 2u ), "readback layout: invariants follow ion partials" );
-    static_assert( kRbSpkOff == kRbInvOff + ( kMaxTiles * 3u ), "readback layout: spikes follow invariant telemetry" );
+    static_assert( kRbWeightInvOff == kRbInvOff + ( kMaxTiles * 6u ), "readback layout: weight inv follows tile inv" );
+    static_assert( kRbSpkOff >= kRbWeightInvOff + 1u, "readback layout: spikes follow weight inv" );
     static_assert( kMaxTiles * kTickNeurons == kRingWordsPerSlot * 64u, "ring tiles cover the 384-neuron pool" );
     static_assert( __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ushort ring tiles alias host ulong ring words" );
     constexpr uint32_t kMaxCompsPerNeuron = 8u;
@@ -849,7 +851,8 @@ namespace
         cl_kernel k = as_kernel( h.kernel_slow_stdp );
         return set_arg( k, 0u, p.syn_slots ) && set_mem_arg( k, 3u, h.buf_syn_active ) &&
                set_mem_arg( k, 4u, h.buf_syn_type ) && set_mem_arg( k, 5u, h.buf_e_ij ) &&
-               set_mem_arg( k, 6u, h.buf_w_curr ) && set_mem_arg( k, 7u, h.buf_w_late );
+               set_mem_arg( k, 6u, h.buf_w_curr ) && set_mem_arg( k, 7u, h.buf_w_late ) &&
+               set_mem_arg( k, 8u, h.buf_readback );
     }
 
     // Arguments 1..8 of biocore_retina_y8_inject are fixed between init and reset; only the Y8 cl_mem (arg 0) is
@@ -1398,7 +1401,7 @@ namespace biocore
     // Cache lookup by dma-buf identity (st_dev, st_ino, size), never by fd number. A hit is safe against fd reuse:
     // the cached cl_mem holds a reference on its dma-buf, so that inode cannot be recycled while the slot lives.
     // A miss re-validates the fd (dma-buf filesystem, size >= stride * height) and imports into the least recently
-    // used slot. step_fused ends with clFinish, so no evicted import is still read by the GPU.
+    // used slot. step_fused ends with a blocking CL_TRUE readback on the in-order queue (clFinish on error).
     Status MaliOpenCl3Backend::acquire_retina_import( const int retina_y8_dma_fd, void*& y8_mem ) noexcept
     {
         DmaBufId id {};
@@ -1496,17 +1499,17 @@ namespace biocore
         cl_command_queue q = as_queue( ocl_.queue );
         const std::size_t rb_bytes = readback_words( fused_k ) * sizeof( uint32_t );
         cl_event ev = nullptr;
-        const bool rd_ok = clEnqueueReadBuffer( q, as_mem( ocl_.buf_readback ), CL_FALSE, 0u, rb_bytes, host_readback_.data(), 0u,
+        const bool rd_ok = clEnqueueReadBuffer( q, as_mem( ocl_.buf_readback ), CL_TRUE, 0u, rb_bytes, host_readback_.data(), 0u,
                                                 nullptr, event_arg( prof_event, ev ) ) == CL_SUCCESS;
-        if ( rd_ok )
+        if ( !rd_ok )
         {
-            keep_event( prof_event, ev );
+            if ( ev != nullptr )
+            {
+                clReleaseEvent( ev );
+            }
+            return make_status( Errc::Failed, "biocore MaliOpenCl3: step_fused readback failed" );
         }
-        const bool fin_ok = ( clFinish( q ) == CL_SUCCESS );
-        if ( !rd_ok || !fin_ok )
-        {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: step_fused readback/clFinish failed" );
-        }
+        keep_event( prof_event, ev );
         return {};
     }
 
@@ -1526,7 +1529,7 @@ namespace biocore
     }
 
     // One in-order chain with no host synchronization between commands: the retina current is added on top of the
-    // uploaded sensory current before the first tick, and only the final readback drains the queue (clFinish).
+    // uploaded sensory current before the first tick, and only the final blocking readback drains the in-order queue.
     Status MaliOpenCl3Backend::enqueue_step_commands( const FastStepConfig& cfg,
                                                       const uint32_t base_cursor,
                                                       void* const y8_mem ) noexcept
@@ -1597,6 +1600,7 @@ namespace biocore
             // Drain any in-flight CL_FALSE DMA before returning and mark backend faulted so host/GPU never desync.
             clFinish( as_queue( ocl_.queue ) );
             collect_step_profile( false );
+            last_telemetry_ = faulted_invariant_telemetry();
             initialized_ = false;
             return st;
         }
@@ -1635,18 +1639,27 @@ namespace biocore
 
     BioInvariantTelemetry MaliOpenCl3Backend::reduce_invariant_tiles() const noexcept
     {
-        // Only the num_wg live tiles: the kernel's work-group 0 zeroes slots num_wg..kMaxTiles-1 every dispatch anyway.
+        // Only the num_wg live tiles: work-group 0 initializes unused slots num_wg..kMaxTiles-1 every dispatch.
         const uint32_t num_wg = std::min( ceil_to_tile16( active_neurons_ ) / kTickNeurons, kMaxTiles );
         BioInvariantTelemetry tel {};
-        uint32_t max_bits = 0u;
+        uint32_t max_vm_bits = 0u;
+        uint32_t max_dvdt_bits = 0u;
+        uint32_t min_ion_bits = 0x7F7FFFFFu;
+        uint32_t first_fault = kNoFaultCompartment;
         for ( uint32_t w = 0u; w < num_wg; ++w )
         {
             tel.flags |= host_readback_[kRbInvOff + w];
-            max_bits = std::max( max_bits, host_readback_[kRbInvOff + kMaxTiles + w] );
+            max_vm_bits = std::max( max_vm_bits, host_readback_[kRbInvOff + kMaxTiles + w] );
             tel.fault_count += host_readback_[kRbInvOff + ( 2u * kMaxTiles ) + w];
+            max_dvdt_bits = std::max( max_dvdt_bits, host_readback_[kRbInvOff + ( 3u * kMaxTiles ) + w] );
+            min_ion_bits = std::min( min_ion_bits, host_readback_[kRbInvOff + ( 4u * kMaxTiles ) + w] );
+            first_fault = std::min( first_fault, host_readback_[kRbInvOff + ( 5u * kMaxTiles ) + w] );
         }
-        // The kernel stores as_uint(fabs(v.hi)) of finite voltages only, so the bits are a non-negative finite float.
-        std::memcpy( &tel.max_abs_vm, &max_bits, sizeof( float ) );
+        tel.flags |= host_readback_[kRbWeightInvOff];
+        std::memcpy( &tel.max_abs_vm, &max_vm_bits, sizeof( float ) );
+        std::memcpy( &tel.max_abs_dv_dt, &max_dvdt_bits, sizeof( float ) );
+        std::memcpy( &tel.min_ion_conc, &min_ion_bits, sizeof( float ) );
+        tel.first_fault_compartment = first_fault;
         return tel;
     }
 
@@ -1668,7 +1681,8 @@ namespace biocore
         tel.flags |= std::isfinite( max_rel_err ) ? 0u : kInvNonFinite;
         if ( ( tel.flags & kInvNonFinite ) != 0u )
         {
-            tel.max_abs_vm = 0.0f;  // an aborted window has no defined V_m maximum (matches the FP64 reference)
+            tel.max_abs_vm = 0.0f;
+            tel.max_abs_dv_dt = 0.0f;
             last_telemetry_ = tel;
             initialized_ = false;  // device state is poisoned: fail closed until re-init
             return make_status( Errc::Failed, "biocore MaliOpenCl3 NaN/Inf detected" );
@@ -1699,6 +1713,7 @@ namespace biocore
         if ( ( tel.flags & kInvNonFinite ) != 0u )
         {
             tel.max_abs_vm = 0.0f;
+            tel.max_abs_dv_dt = 0.0f;
         }
         last_telemetry_ = tel;
         if ( ( tel.flags & kInvNonFinite ) != 0u )
@@ -1774,6 +1789,18 @@ namespace biocore
         return rmw_device_dd( as_queue( ocl_.queue ), ocl_.buf_ion_intra, io * 2u, delta_hi, delta_lo, false )
                    ? Status {}
                    : make_status( Errc::Failed, "biocore MaliOpenCl3 debug_perturb_ion_dd transfer failed" );
+    }
+
+    Status MaliOpenCl3Backend::debug_set_synapse_weight_raw( const std::size_t syn_slot, const float weight ) const noexcept
+    {
+        if ( !initialized_ || syn_slot >= syn_slots_ )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 debug_set_synapse_weight_raw out of range or before init" );
+        }
+        const std::size_t off = syn_slot * sizeof( float );
+        const bool ok = clEnqueueWriteBuffer( as_queue( ocl_.queue ), as_mem( ocl_.buf_w_curr ), CL_TRUE, off, sizeof( float ),
+                                              &weight, 0u, nullptr, nullptr ) == CL_SUCCESS;
+        return ok ? Status {} : make_status( Errc::Failed, "biocore MaliOpenCl3 debug_set_synapse_weight_raw transfer failed" );
     }
 
     Status MaliOpenCl3Backend::debug_set_gate( const std::size_t neuron, const uint32_t gate_idx, const double value ) noexcept

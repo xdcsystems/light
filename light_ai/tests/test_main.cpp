@@ -90,6 +90,8 @@ int main( int argc, char** argv )
         { "bit_cast_crc32c", &test_bit_cast_crc32c },
         { "ipc_contracts", &test_ipc_contracts },
         { "bion_format", &test_bion_format },
+        { "bion_horizon", &test_bion_horizon },
+        { "kls_coverage", &test_kls_coverage },
         { "thermal_policy", &test_thermal_policy },
         { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
         { "biocore", &test_biocore },

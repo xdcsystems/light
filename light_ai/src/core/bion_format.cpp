@@ -14,6 +14,38 @@
 
 namespace
 {
+    void write_u32_le( uint8_t* const dst, const uint32_t value ) noexcept
+    {
+        dst[0] = static_cast<uint8_t>( value & 0xFFu );
+        dst[1] = static_cast<uint8_t>( ( value >> 8u ) & 0xFFu );
+        dst[2] = static_cast<uint8_t>( ( value >> 16u ) & 0xFFu );
+        dst[3] = static_cast<uint8_t>( ( value >> 24u ) & 0xFFu );
+    }
+
+    void write_u64_le( uint8_t* const dst, const uint64_t value ) noexcept
+    {
+        for ( size_t i = 0u; i < 8u; ++i )
+        {
+            dst[i] = static_cast<uint8_t>( ( value >> ( i * 8u ) ) & 0xFFuLL );
+        }
+    }
+
+    uint32_t read_u32_le( const uint8_t* const src ) noexcept
+    {
+        return static_cast<uint32_t>( src[0] ) | ( static_cast<uint32_t>( src[1] ) << 8u ) |
+               ( static_cast<uint32_t>( src[2] ) << 16u ) | ( static_cast<uint32_t>( src[3] ) << 24u );
+    }
+
+    uint64_t read_u64_le( const uint8_t* const src ) noexcept
+    {
+        uint64_t out = 0uLL;
+        for ( size_t i = 0u; i < 8u; ++i )
+        {
+            out |= static_cast<uint64_t>( src[i] ) << ( i * 8u );
+        }
+        return out;
+    }
+
     bool is_zero_range( const uint8_t* const buf, const uint64_t begin, const uint64_t end ) noexcept
     {
         return std::all_of( buf + begin, buf + end, []( const uint8_t byte ) noexcept { return byte == 0u; } );
@@ -217,6 +249,140 @@ namespace bion
         {
             return make_status( Errc::Invalid, "bion v15 non-zero trailing padding" );
         }
+
+        bool has_horizon = false;
+        BionHorizonContract horizon{};
+        const Status hst = extract_horizon_contract_v15( file_bytes, actual_file_bytes, has_horizon, horizon );
+        if ( !hst.ok() )
+        {
+            return hst;
+        }
+        return {};
+    }
+
+    void serialize_horizon_contract_le( const BionHorizonContract& contract, uint8_t* const dst ) noexcept
+    {
+        if ( dst == nullptr )
+        {
+            return;
+        }
+        uint64_t dt_bits = 0uLL;
+        uint64_t drift_bits = 0uLL;
+        std::memcpy( &dt_bits, &contract.dt_sec, sizeof( dt_bits ) );
+        std::memcpy( &drift_bits, &contract.max_ion_drift_certified, sizeof( drift_bits ) );
+        write_u64_le( dst + 0u, contract.certified_step_start );
+        write_u64_le( dst + 8u, contract.valid_horizon_steps );
+        write_u64_le( dst + 16u, contract.current_step_idx );
+        write_u64_le( dst + 24u, dt_bits );
+        write_u64_le( dst + 32u, drift_bits );
+        write_u32_le( dst + 40u, contract.snapshot_reason );
+        write_u32_le( dst + 44u, contract.backend_pair_mask );
+        write_u64_le( dst + 48u, contract.reserved_zero );
+    }
+
+    void deserialize_horizon_contract_le( const uint8_t* const src, BionHorizonContract& out_contract ) noexcept
+    {
+        out_contract = BionHorizonContract{};
+        if ( src == nullptr )
+        {
+            return;
+        }
+        out_contract.certified_step_start = read_u64_le( src + 0u );
+        out_contract.valid_horizon_steps = read_u64_le( src + 8u );
+        out_contract.current_step_idx = read_u64_le( src + 16u );
+        const uint64_t dt_bits = read_u64_le( src + 24u );
+        const uint64_t drift_bits = read_u64_le( src + 32u );
+        std::memcpy( &out_contract.dt_sec, &dt_bits, sizeof( out_contract.dt_sec ) );
+        std::memcpy( &out_contract.max_ion_drift_certified, &drift_bits, sizeof( out_contract.max_ion_drift_certified ) );
+        out_contract.snapshot_reason = read_u32_le( src + 40u );
+        out_contract.backend_pair_mask = read_u32_le( src + 44u );
+        out_contract.reserved_zero = read_u64_le( src + 48u );
+    }
+
+    Status validate_horizon_contract( const BionHorizonContract& contract ) noexcept
+    {
+        if ( contract.valid_horizon_steps == 0uLL )
+        {
+            return make_status( Errc::Invalid, "bion horizon valid_horizon_steps must be > 0" );
+        }
+        if ( contract.certified_step_start > ( std::numeric_limits<uint64_t>::max() - contract.valid_horizon_steps ) )
+        {
+            return make_status( Errc::Invalid, "bion horizon certified_step_start + valid_horizon_steps overflow" );
+        }
+        if ( contract.current_step_idx < contract.certified_step_start )
+        {
+            return make_status( Errc::Invalid, "bion horizon current_step_idx precedes certified_step_start" );
+        }
+        if ( !std::isfinite( contract.dt_sec ) || contract.dt_sec <= 0.0 )
+        {
+            return make_status( Errc::Invalid, "bion horizon dt_sec must be finite and > 0" );
+        }
+        if ( !std::isfinite( contract.max_ion_drift_certified ) || contract.max_ion_drift_certified <= 0.0 ||
+             contract.max_ion_drift_certified > kMaxCertifiedIonDrift )
+        {
+            return make_status( Errc::Invalid, "bion horizon max_ion_drift_certified out of (0, 1e-9]" );
+        }
+        if ( contract.snapshot_reason > kSnapshotReasonMax )
+        {
+            return make_status( Errc::Invalid, "bion horizon snapshot_reason out of range" );
+        }
+        if ( contract.backend_pair_mask == 0u || ( contract.backend_pair_mask & ~kValidBackendPairMask ) != 0u )
+        {
+            return make_status( Errc::Invalid, "bion horizon backend_pair_mask invalid" );
+        }
+        if ( contract.reserved_zero != 0uLL )
+        {
+            return make_status( Errc::Invalid, "bion horizon reserved_zero must be 0" );
+        }
+        return {};
+    }
+
+    bool horizon_contract_within_bounds( const BionHorizonContract& contract ) noexcept
+    {
+        if ( !validate_horizon_contract( contract ).ok() )
+        {
+            return false;
+        }
+        return ( contract.current_step_idx - contract.certified_step_start ) <= contract.valid_horizon_steps;
+    }
+
+    Status extract_horizon_contract_v15( const uint8_t* const file_bytes,
+                                         const uint64_t actual_file_bytes,
+                                         bool& out_present,
+                                         BionHorizonContract& out_contract ) noexcept
+    {
+        out_present = false;
+        out_contract = BionHorizonContract{};
+        if ( file_bytes == nullptr || actual_file_bytes < kHeaderBytes )
+        {
+            return make_status( Errc::Invalid, "bion horizon buffer too small" );
+        }
+        HeaderV15 hdr{};
+        std::memcpy( &hdr, file_bytes, sizeof( hdr ) );
+        const SectionEntry& slow = hdr.sections[kSecSlowBioCurator];
+        if ( ( slow.flags & ~kSecFlagHasHorizonContract ) != 0u )
+        {
+            return make_status( Errc::Invalid, "bion slow section has unknown flags" );
+        }
+        if ( ( slow.flags & kSecFlagHasHorizonContract ) == 0u )
+        {
+            return {};
+        }
+        if ( slow.length_bytes < kHorizonContractBytes || slow.offset_bytes > actual_file_bytes ||
+             slow.length_bytes > ( actual_file_bytes - slow.offset_bytes ) )
+        {
+            return make_status( Errc::Invalid, "bion horizon payload truncated or out of bounds" );
+        }
+        const uint64_t tail_off = slow.offset_bytes + ( slow.length_bytes - kHorizonContractBytes );
+        BionHorizonContract parsed{};
+        deserialize_horizon_contract_le( file_bytes + tail_off, parsed );
+        const Status vst = validate_horizon_contract( parsed );
+        if ( !vst.ok() )
+        {
+            return vst;
+        }
+        out_present = true;
+        out_contract = parsed;
         return {};
     }
 

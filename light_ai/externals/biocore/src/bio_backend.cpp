@@ -155,7 +155,7 @@ namespace biocore
             return gpu->last_invariant_telemetry();
         }
 #endif
-        return BioInvariantTelemetry{};
+        return faulted_invariant_telemetry();
     }
 
     BioBackendKind BioBackend::active_kind() const noexcept

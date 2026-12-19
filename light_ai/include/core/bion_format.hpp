@@ -103,6 +103,45 @@ namespace bion
     // Expects file_bytes[256..total_file_bytes) to already hold aligned 5 sections with 0x00 padding tails.
     Status finalize_header_v15( HeaderV15& header, const uint8_t* file_bytes, uint64_t total_file_bytes ) noexcept;
 
+    // Optional trailing horizon validation contract in kSecSlowBioCurator (CRC32C-covered, exact 56 bytes).
+    inline constexpr uint32_t kSecFlagHasHorizonContract = 1u << 0;
+    inline constexpr uint32_t kSnapshotNormal = 0u;
+    inline constexpr uint32_t kSnapshotHorizonReached = 1u;
+    inline constexpr uint32_t kSnapshotBlowUpDetected = 2u;
+    inline constexpr uint32_t kSnapshotCanaryMismatch = 3u;
+    inline constexpr uint32_t kSnapshotReasonMax = kSnapshotCanaryMismatch;
+    inline constexpr uint32_t kBackendPairCpuA55VsA76 = 1u << 0;
+    inline constexpr uint32_t kBackendPairMaliDdVsCpuFp64 = 1u << 1;
+    inline constexpr uint32_t kValidBackendPairMask = kBackendPairCpuA55VsA76 | kBackendPairMaliDdVsCpuFp64;
+    inline constexpr double kMaxCertifiedIonDrift = 1.0e-9;
+    inline constexpr uint64_t kHorizonContractBytes = 56uLL;
+
+    struct alignas( 8 ) BionHorizonContract
+    {
+        uint64_t certified_step_start = 0uLL;
+        uint64_t valid_horizon_steps = 0uLL;
+        uint64_t current_step_idx = 0uLL;
+        double dt_sec = 0.0;
+        double max_ion_drift_certified = 1.0e-12;
+        uint32_t snapshot_reason = kSnapshotNormal;
+        uint32_t backend_pair_mask = 0u;
+        uint64_t reserved_zero = 0uLL;
+    };
+    static_assert( sizeof( BionHorizonContract ) == 56 );
+    static_assert( std::is_trivially_copyable_v<BionHorizonContract> );
+
+    // Explicit little-endian 56-byte wire codec for BionHorizonContract.
+    void serialize_horizon_contract_le( const BionHorizonContract& contract, uint8_t* dst ) noexcept;
+    void deserialize_horizon_contract_le( const uint8_t* src, BionHorizonContract& out_contract ) noexcept;
+
+    // Overflow-safe validation and extraction of BionHorizonContract.
+    Status validate_horizon_contract( const BionHorizonContract& contract ) noexcept;
+    bool horizon_contract_within_bounds( const BionHorizonContract& contract ) noexcept;
+    Status extract_horizon_contract_v15( const uint8_t* file_bytes,
+                                         uint64_t actual_file_bytes,
+                                         bool& out_present,
+                                         BionHorizonContract& out_contract ) noexcept;
+
     // Strict validation helpers for Recovery Ladder & bion_inspect.
     Status validate_header_v15( const HeaderV15& header, uint64_t actual_file_bytes ) noexcept;
     Status validate_file_v15( const uint8_t* file_bytes, uint64_t actual_file_bytes ) noexcept;
