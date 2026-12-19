@@ -7,7 +7,7 @@
 namespace biocore
 {
     inline constexpr uint32_t kOclCanaryKernelArgs = 2u;
-    inline constexpr uint32_t kOclTickNeuronKernelArgs = 37u;
+    inline constexpr uint32_t kOclTickNeuronKernelArgs = 38u;
     inline constexpr uint32_t kOclSlowStdpKernelArgs = 9u;
     inline constexpr uint32_t kOclRetinaY8InjectKernelArgs = 9u;
 }  // namespace biocore

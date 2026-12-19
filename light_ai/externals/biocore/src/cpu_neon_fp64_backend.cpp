@@ -510,13 +510,13 @@ namespace biocore
             {
                 const double sign = ( syn_type_[s] == 0u ) ? 1.0 : -1.0;
                 const uint16_t post_comp = syn_post_comp_[s];
-                comp_i_syn_[post_comp] += sign * w_curr_[s] * 6.0;
+                const uint16_t post_n = static_cast<uint16_t>( post_comp / comps_per_neuron_ );
+                comp_i_syn_[post_comp] += sign * w_curr_[s] * 6.0 * homeo_scale_[post_n];
                 pre_trace_[s] += 1.0;
 
                 if ( cfg.da_stdp_gate != 0u )
                 {
                     // Anti-causal (post-before-pre) LTD eligibility update.
-                    const uint16_t post_n = static_cast<uint16_t>( post_comp / comps_per_neuron_ );
                     e_ij_[s] -= kStdpLtdGain * post_trace_[post_n];
                 }
             }
@@ -567,11 +567,12 @@ namespace biocore
                                                  const uint8_t da_stdp_gate,
                                                  BioInvariantTelemetry& tel ) noexcept
     {
-        const double rpe = static_cast<double>( da_delta );
-        if ( da_stdp_gate == 0u || !std::isfinite( rpe ) )
+        const double raw_rpe = static_cast<double>( da_delta );
+        if ( da_stdp_gate == 0u || !std::isfinite( raw_rpe ) )
         {
             return;
         }
+        const double rpe = std::clamp( raw_rpe, -kDaDeltaClampAbs, kDaDeltaClampAbs );
         for ( uint16_t s = 0u; s < active_synapses_; ++s )
         {
             if ( !is_bit_set( syn_active_.data(), s ) )
@@ -582,6 +583,7 @@ namespace biocore
             w_curr_[s] = da_apply( w_curr_[s], e_ij_[s], rpe, kDaStdpLearnRate, kWeightMin, kWeightMax, da_stdp_gate,
                                    syn_type_from_byte( syn_type_[s] ) );
             w_late_[s] = ( 0.999 * w_late_[s] ) + ( 0.001 * w_curr_[s] );
+            e_ij_[s] = 0.0;
             tel.flags |= weight_invariant_flags( w_curr_[s] ) | weight_invariant_flags( w_late_[s] );
         }
     }
@@ -857,6 +859,7 @@ namespace biocore
         {
             const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * cfg.dt_ms * 1.0e-3;
             grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
+            grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
             grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         }
         tel.flags |= grn_flags_;
@@ -1164,6 +1167,7 @@ namespace biocore
         if ( idx < grn_matrix_.size() )
         {
             grn_matrix_[idx] = value;
+            grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
             grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         }
     }
@@ -1410,6 +1414,7 @@ namespace biocore
         std::copy_n( snap.pre_trace.data(), pre_trace_.size(), pre_trace_.data() );
         std::copy_n( snap.d_ring.data(), d_ring_.size(), d_ring_.data() );
         std::copy_n( snap.grn_matrix.data(), grn_matrix_.size(), grn_matrix_.data() );
+        grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
         mods_ = snap.mods;
         delay_ring_cursor_ = snap.delay_ring_cursor;
         grn_flags_ = snap.grn_flags;
@@ -1640,7 +1645,7 @@ namespace biocore
     {
         const std::array<double, 6> levels{ mods_.da, mods_.sht, mods_.ne, mods_.ach, mods_.adenosine, mods_.melatonin };
         return std::all_of( levels.begin(), levels.end(), in_unit_range ) && all_finite( post_trace_ ) &&
-               all_in_range( firing_rate_ema_, 0.0, 1.0 ) && all_finite( homeo_scale_ ) && all_finite( mod_table_256nt_ ) &&
+               all_in_range( firing_rate_ema_, 0.0, 1.0 ) && all_in_range( homeo_scale_, 0.5, 1.5 ) && all_finite( mod_table_256nt_ ) &&
                all_in_range( grn_matrix_, 0.0, 1.0 );
     }
 

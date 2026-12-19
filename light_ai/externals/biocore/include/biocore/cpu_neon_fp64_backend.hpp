@@ -53,6 +53,8 @@ namespace biocore
         return ( max_delay > kDefaultMaxAxonalDelayTicks ) ? max_delay : kDefaultMaxAxonalDelayTicks;
     }
     inline constexpr uint32_t kGrnGeneCount = 68u;
+    // Per-pass DA-STDP RPE clamp (exact power of two so FP64 CPU and FP32 Mali match bit-for-bit).
+    inline constexpr double kDaDeltaClampAbs = 0.25;
     inline constexpr uint32_t kModTableEntries = 256u;
 
     struct alignas( 8 ) FastStepConfig
@@ -271,6 +273,8 @@ namespace biocore
         const std::vector<double>& w_late_view() const noexcept { return w_late_; }
         const std::vector<uint8_t>& prune_streak_view() const noexcept { return prune_streak_; }
         const std::vector<double>& grn_matrix_view() const noexcept { return grn_matrix_; }
+        const std::vector<double>& homeo_scale_view() const noexcept { return homeo_scale_; }
+        const std::vector<double>& e_ij_view() const noexcept { return e_ij_; }
         const std::array<uint64_t, 256>& syn_active_view() const noexcept { return syn_active_; }
         const std::array<uint64_t, 256>& syn_structural_lock_view() const noexcept { return syn_structural_lock_; }
         bool synapse_active( std::size_t s ) const noexcept;

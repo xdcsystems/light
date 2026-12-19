@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <ctime>
 
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/retina_y8.hpp"
 
 namespace
@@ -237,6 +238,11 @@ namespace biocore
     {
         for ( uint32_t n = 0u; n < active_neurons; ++n )
         {
+            if ( n >= kBgMotorSliceBegin && n < kBgMotorSliceEnd )
+            {
+                out_na[n] = 0.0f;
+                continue;
+            }
             const uint32_t x0 = ( ( n % kRetinaGridX ) * geo.cell_w ) + geo.off_x;
             const uint32_t y0 = ( ( n / kRetinaGridX ) * geo.cell_h ) + geo.off_y;
             uint32_t sum = 0u;

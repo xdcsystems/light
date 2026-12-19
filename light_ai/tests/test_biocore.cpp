@@ -492,6 +492,94 @@ namespace
         CHECK_EQ( t, clock_cv.evaluate( in, 1.0 ).proactive_allowed, 0u );
         CHECK_EQ( t, clock_cv.state().cooldown_remaining_ns, cd_after_back - biocore::kNsPerSec );
     }
+
+    void check_g5_da_stdp_clamp_and_consume( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend clamped_ref {};
+        biocore::CpuNeonFp64Backend oversized {};
+        const biocore::BioBackendInitConfig icfg { 16u, 80u, 64u, 20u, nullptr };
+        CHECK( t, clamped_ref.init( icfg ).ok() );
+        CHECK( t, oversized.init( icfg ).ok() );
+
+        const uint16_t drive_idx[4] = { 0u, 1u, 2u, 3u };
+        const float drive_cur[4] = { 45.0f, 45.0f, 45.0f, 45.0f };
+        const biocore::SensorySpikeBatch drive { drive_idx, 4u, drive_cur, 4u };
+        const biocore::FastStepConfig build_elig { 0.05, 10u, 0.0f, 1u, 0u, { 0u, 0u } };
+        biocore::FastStepMetrics m_a {};
+        biocore::FastStepMetrics m_b {};
+        for ( int step = 0; step < 8; ++step )
+        {
+            CHECK( t, clamped_ref.step_fused( build_elig, drive, -1, -1, m_a ).ok() );
+            CHECK( t, oversized.step_fused( build_elig, drive, -1, -1, m_b ).ok() );
+        }
+        bool has_nonzero_elig = false;
+        for ( const double e : clamped_ref.e_ij_view() )
+        {
+            if ( e != 0.0 )
+            {
+                has_nonzero_elig = true;
+            }
+        }
+        CHECK( t, has_nonzero_elig );
+
+        // QuietWatch (da_stdp_gate == 0) must not mutate w_curr or consume e_ij.
+        std::vector<double> w_before( clamped_ref.active_synapses(), 0.0 );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+        {
+            w_before[idx] = clamped_ref.synapse_weight( idx );
+        }
+        const biocore::FastStepConfig gated_off { 0.05, 10u, 5.0f, 0u, 1u, { 0u, 0u } };
+        CHECK( t, clamped_ref.step_fused( gated_off, biocore::SensorySpikeBatch {}, -1, -1, m_a ).ok() );
+        CHECK( t, oversized.step_fused( gated_off, biocore::SensorySpikeBatch {}, -1, -1, m_b ).ok() );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+        {
+            CHECK_EQ( t, clamped_ref.synapse_weight( idx ), w_before[idx] );
+        }
+        bool has_nonzero_elig_after_gate_off = false;
+        for ( const double e : clamped_ref.e_ij_view() )
+        {
+            if ( e != 0.0 )
+            {
+                has_nonzero_elig_after_gate_off = true;
+            }
+        }
+        CHECK( t, has_nonzero_elig_after_gate_off );
+
+        // da_delta == +10.0 must clamp identically to +0.25 and consume e_ij to 0.0.
+        const biocore::FastStepConfig step_clamped { 0.05, 10u, 0.25f, 1u, 1u, { 0u, 0u } };
+        const biocore::FastStepConfig step_over { 0.05, 10u, 10.0f, 1u, 1u, { 0u, 0u } };
+        CHECK( t, clamped_ref.step_fused( step_clamped, biocore::SensorySpikeBatch {}, -1, -1, m_a ).ok() );
+        CHECK( t, oversized.step_fused( step_over, biocore::SensorySpikeBatch {}, -1, -1, m_b ).ok() );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+        {
+            CHECK_EQ( t, clamped_ref.synapse_weight( idx ), oversized.synapse_weight( idx ) );
+        }
+        for ( const double e : clamped_ref.e_ij_view() )
+        {
+            CHECK_EQ( t, e, 0.0 );
+        }
+        for ( const double e : oversized.e_ij_view() )
+        {
+            CHECK_EQ( t, e, 0.0 );
+        }
+
+        // Negative da_delta == -10.0 must clamp identically to -0.25 and consume e_ij to 0.0.
+        for ( int step = 0; step < 8; ++step )
+        {
+            CHECK( t, clamped_ref.step_fused( build_elig, drive, -1, -1, m_a ).ok() );
+            CHECK( t, oversized.step_fused( build_elig, drive, -1, -1, m_b ).ok() );
+        }
+        const biocore::FastStepConfig step_neg_clamped { 0.05, 10u, -0.25f, 1u, 1u, { 0u, 0u } };
+        const biocore::FastStepConfig step_neg_over { 0.05, 10u, -10.0f, 1u, 1u, { 0u, 0u } };
+        CHECK( t, clamped_ref.step_fused( step_neg_clamped, biocore::SensorySpikeBatch {}, -1, -1, m_a ).ok() );
+        CHECK( t, oversized.step_fused( step_neg_over, biocore::SensorySpikeBatch {}, -1, -1, m_b ).ok() );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+        {
+            CHECK_EQ( t, clamped_ref.synapse_weight( idx ), oversized.synapse_weight( idx ) );
+            CHECK_EQ( t, clamped_ref.e_ij_view()[idx], 0.0 );
+            CHECK_EQ( t, oversized.e_ij_view()[idx], 0.0 );
+        }
+    }
 }  // namespace
 
 void test_biocore( TestRun& t )
@@ -503,5 +591,6 @@ void test_biocore( TestRun& t )
     check_curator_caps_survive_reboot( t );
     check_layout_and_hines_guards( t );
     check_curator_config_and_clock_guards( t );
+    check_g5_da_stdp_clamp_and_consume( t );
     check_backend_and_roundtrip( t );
 }

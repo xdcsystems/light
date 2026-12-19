@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/grn68.hpp"
 #include "biocore/mali_ocl3_backend.hpp"
 #include "biocore/ocl_kernel_abi.hpp"
@@ -149,6 +150,7 @@ namespace
         release_mem_handle( h.buf_neuron_prev_v );
         release_mem_handle( h.buf_post_trace );
         release_mem_handle( h.buf_firing_rate_ema );
+        release_mem_handle( h.buf_homeo_scale );
         release_mem_handle( h.buf_d_ring );
         release_mem_handle( h.buf_readback );
 
@@ -662,6 +664,7 @@ namespace
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_neuron_prev_v ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_post_trace ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_firing_rate_ema ) &&
+            alloc_device_buf( ctx, CL_MEM_READ_ONLY, n_pad * sizeof( float ), h.buf_homeo_scale ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, ring_words * sizeof( uint64_t ), h.buf_d_ring ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, rb_len * sizeof( uint32_t ), h.buf_readback );
         if ( !alloc_ok )
@@ -675,6 +678,8 @@ namespace
         staging.host_prev_v.assign( n_pad, static_cast<float>( kRestVmMv ) );
         staging.grn_matrix.assign(
             static_cast<std::size_t>( biocore::kGrnGeneCount ) * static_cast<std::size_t>( p.active_neurons ), 0.5 );
+        staging.homeo_scale.assign( p.active_neurons, 1.0 );
+        staging.host_homeo_scale.assign( n_pad, 1.0f );
         return {};
     }
 
@@ -732,6 +737,8 @@ namespace
             upload_buf( q, h.buf_neuron_prev_v, staging.host_prev_v.data(), staging.host_prev_v.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_post_trace, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_firing_rate_ema, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
+            upload_buf( q, h.buf_homeo_scale, staging.host_homeo_scale.data(),
+                        staging.host_homeo_scale.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_d_ring, d_ring_zero.data(), d_ring_zero.size() * sizeof( uint64_t ) ) &&
             upload_buf( q, h.buf_readback, staging.host_readback.data(), staging.host_readback.size() * sizeof( uint32_t ) );
         const cl_int fin = clFinish( q );
@@ -788,12 +795,13 @@ namespace
         const uint32_t slots = tile_ptr[tiles];
         const biocore::BucketSpec bucket { p.active_neurons, p.comps_per_neuron };
         const biocore::LayoutBudgetResult budget = biocore::compute_l2_budget( &bucket, 1u, slots, p.delay_ring_depth );
-        // W_hot also covers the per-tile CSR offsets, packed per-step readback, and DD lo word of ext_current.
+        // W_hot also covers per-tile CSR offsets, packed readback, DD lo word of ext_current, and homeo_scale.
         const std::size_t tile_ptr_bytes = tile_ptr.size() * sizeof( uint32_t );
         const std::size_t readback_bytes = readback_words( p.max_fused_ticks ) * sizeof( uint32_t );
         const std::size_t ext_dd_extra_bytes = static_cast<std::size_t>( p.n_padded ) * sizeof( float );
-        const std::size_t w_hot_total =
-            static_cast<std::size_t>( budget.w_hot_bytes ) + tile_ptr_bytes + readback_bytes + ext_dd_extra_bytes;
+        const std::size_t homeo_scale_bytes = static_cast<std::size_t>( p.n_padded ) * sizeof( float );
+        const std::size_t w_hot_total = static_cast<std::size_t>( budget.w_hot_bytes ) + tile_ptr_bytes + readback_bytes +
+                                        ext_dd_extra_bytes + homeo_scale_bytes;
         if ( w_hot_total > biocore::kL2HotBudgetBytes )
         {
             return make_status( Errc::Invalid,
@@ -913,7 +921,8 @@ namespace
                set_mem_arg( k, 30u, h.buf_neuron_prev_v ) && set_mem_arg( k, 31u, h.buf_post_trace ) &&
                set_mem_arg( k, 32u, h.buf_firing_rate_ema ) && set_mem_arg( k, 33u, h.buf_d_ring ) &&
                set_mem_arg( k, 34u, h.buf_readback ) && set_arg( k, 35u, max_delay ) &&
-               clSetKernelArg( k, 36u, tick_dynamic_local_bytes( c_per_n ), nullptr ) == CL_SUCCESS;
+               ( clSetKernelArg( k, 36u, tick_dynamic_local_bytes( c_per_n ), nullptr ) == CL_SUCCESS ) &&
+               set_mem_arg( k, 37u, h.buf_homeo_scale );
     }
 
     bool bind_slow_stdp_invariant_args( const biocore::MaliOclDeviceHandles& h, const biocore::MaliOclInitTopology& p ) noexcept
@@ -1248,6 +1257,8 @@ namespace biocore
         m_total_ref_mol_.fill( 0.0 );
         mods_ = NeuromodulatorState {};
         decltype( grn_matrix_ ) {}.swap( grn_matrix_ );
+        decltype( homeo_scale_ ) {}.swap( homeo_scale_ );
+        decltype( host_homeo_scale_ ) {}.swap( host_homeo_scale_ );
         grn_flags_ = 0u;
         decltype( host_ext_current_ ) {}.swap( host_ext_current_ );
         decltype( host_ext_sum_ ) {}.swap( host_ext_sum_ );
@@ -1332,6 +1343,8 @@ namespace biocore
         m_total_ref_mol_ = staging.m_total_ref_mol;
         mods_ = NeuromodulatorState {};
         grn_matrix_.swap( staging.grn_matrix );
+        homeo_scale_.swap( staging.homeo_scale );
+        host_homeo_scale_.swap( staging.host_homeo_scale );
         grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         host_ext_current_.swap( staging.host_ext_current );
         host_ext_sum_.swap( staging.host_ext_sum );
@@ -1392,8 +1405,10 @@ namespace biocore
         }
         cl_kernel k = as_kernel( ocl_.kernel_slow_stdp );
         const uint32_t gate = cfg.da_stdp_gate;
+        const float clamp_lim = static_cast<float>( kDaDeltaClampAbs );
+        const float clamped_da = std::clamp( cfg.da_delta, -clamp_lim, clamp_lim );
         // Invariant arguments were bound once in init (bind_slow_stdp_invariant_args).
-        const bool args_ok = set_arg( k, 1u, cfg.da_delta ) && set_arg( k, 2u, gate );
+        const bool args_ok = set_arg( k, 1u, clamped_da ) && set_arg( k, 2u, gate );
         if ( !args_ok )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: clSetKernelArg(biocore_slow_stdp) failed" );
@@ -1794,6 +1809,18 @@ namespace biocore
             initialized_ = false;
             return make_status( Errc::Failed, "biocore MaliOpenCl3 non-finite GRN state after the slow tick" );
         }
+        if ( slow_ticks != 0uLL )
+        {
+            const Status homeo_st = sync_homeo_scale_to_device();
+            if ( !homeo_st.ok() )
+            {
+                tick_count_ = tick_before;
+                delay_ring_cursor_ = base_cursor;
+                mods_ = mods_before;
+                initialized_ = false;
+                return homeo_st;
+            }
+        }
 
         FastStepMetrics metrics {};
         metrics.ion_drift_max = max_rel_err;
@@ -1886,6 +1913,27 @@ namespace biocore
         return ok ? Status {} : make_status( Errc::Failed, "biocore MaliOpenCl3 debug_set_gate transfer failed" );
     }
 
+    static_assert( kBgMotorSliceBegin == 208u && kBgMotorSliceEnd == 256u,
+                   "BIOCORE_BG_SLICE_BEGIN/END in kernels/biocore_step.cl must match basal_ganglia.hpp" );
+
+    Status MaliOpenCl3Backend::sync_homeo_scale_to_device() noexcept
+    {
+        grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            host_homeo_scale_[n] = static_cast<float>( homeo_scale_[n] );
+        }
+        const bool ok =
+            clEnqueueWriteBuffer( as_queue( ocl_.queue ), as_mem( ocl_.buf_homeo_scale ), CL_TRUE, 0u,
+                                  host_homeo_scale_.size() * sizeof( float ), host_homeo_scale_.data(), 0u, nullptr,
+                                  nullptr ) == CL_SUCCESS;
+        if ( !ok )
+        {
+            return make_status( Errc::Failed, "biocore MaliOpenCl3 homeo_scale upload failed" );
+        }
+        return {};
+    }
+
     Status MaliOpenCl3Backend::debug_set_grn( const std::size_t idx, const double value ) noexcept
     {
         if ( !initialized_ || idx >= grn_matrix_.size() )
@@ -1894,7 +1942,12 @@ namespace biocore
         }
         grn_matrix_[idx] = value;
         grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
-        return Status {};
+        const Status st = sync_homeo_scale_to_device();
+        if ( !st.ok() )
+        {
+            initialized_ = false;
+        }
+        return st;
     }
 
     Status MaliOpenCl3Backend::export_parity_state( BiocoreParityState& out ) const noexcept

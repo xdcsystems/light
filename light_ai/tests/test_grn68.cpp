@@ -3,6 +3,8 @@
 // Slow-tick bounds, neutral fixed point, dynamic regulation under non-zero neuromodulatory input, publish-to-hot
 // writes only scalar buses, Section 4 FP64 round trip against a real .bion v15 export, backend low-frequency wiring.
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -225,6 +227,73 @@ namespace
         biocore::grn68_slow_tick( stiff, 1.0e9, rest );
         CHECK_EQ( t, stiff.gene_expression[0u], 0.0 );
     }
+
+    void check_homeo_scale_per_neuron_and_backend( TestRun& t )
+    {
+        std::array<double, 3u * biocore::kGrnGeneCount> mat {};
+        mat.fill( 0.5 );
+        constexpr std::size_t kHomeoSplit = biocore::kGrnGeneCount / 2u;
+        for ( std::size_t g = 0u; g < kHomeoSplit; ++g )
+        {
+            mat[biocore::kGrnGeneCount + g] = 1.0;
+            mat[( 2u * biocore::kGrnGeneCount ) + g] = 0.0;
+        }
+        std::array<double, 3u> out {};
+        biocore::grn68_compute_homeo_scale_per_neuron( mat.data(), 3u, out.data() );
+        CHECK_EQ( t, out[0u], 1.0 );
+        CHECK_EQ( t, out[1u], 1.5 );
+        CHECK_EQ( t, out[2u], 0.5 );
+
+        biocore::CpuNeonFp64Backend lo {};
+        biocore::CpuNeonFp64Backend hi {};
+        const biocore::BioBackendInitConfig icfg { 16u, 80u, 64u, 20u, nullptr };
+        CHECK( t, lo.init( icfg ).ok() );
+        CHECK( t, hi.init( icfg ).ok() );
+        for ( std::size_t n = 0u; n < 16u; ++n )
+        {
+            for ( std::size_t g = 0u; g < kHomeoSplit; ++g )
+            {
+                lo.debug_set_grn( ( n * biocore::kGrnGeneCount ) + g, 0.0 );
+                hi.debug_set_grn( ( n * biocore::kGrnGeneCount ) + g, 1.0 );
+            }
+        }
+        CHECK_EQ( t, lo.homeo_scale_view()[0u], 0.5 );
+        CHECK_EQ( t, hi.homeo_scale_view()[0u], 1.5 );
+
+        const uint16_t drive_idx[4] = { 0u, 1u, 2u, 3u };
+        const float drive_cur[4] = { 45.0f, 45.0f, 45.0f, 45.0f };
+        const biocore::SensorySpikeBatch drive { drive_idx, 4u, drive_cur, 4u };
+        const biocore::FastStepConfig scfg { 0.05, 10u, 0.0f, 0u, 0u, { 0u, 0u } };
+        biocore::FastStepMetrics m_lo {};
+        biocore::FastStepMetrics m_hi {};
+        for ( int step = 0; step < 8; ++step )
+        {
+            CHECK( t, lo.step_fused( scfg, drive, -1, -1, m_lo ).ok() );
+            CHECK( t, hi.step_fused( scfg, drive, -1, -1, m_hi ).ok() );
+        }
+        biocore::BiocoreParityState ps_lo {};
+        biocore::BiocoreParityState ps_hi {};
+        CHECK( t, lo.export_parity_state( ps_lo ).ok() );
+        CHECK( t, hi.export_parity_state( ps_hi ).ok() );
+        double max_gate_diff = 0.0;
+        for ( std::size_t i = 0u; i < ps_lo.gate_m.size(); ++i )
+        {
+            max_gate_diff = std::max( max_gate_diff, std::fabs( ps_hi.gate_m[i] - ps_lo.gate_m[i] ) );
+        }
+        CHECK( t, max_gate_diff > 1.0e-4 );
+
+        // Rollback must restore homeo_scale_ in lockstep with grn_matrix_.
+        biocore::CpuRollbackState rb {};
+        CHECK( t, lo.init_rollback_state( rb ).ok() );
+        lo.capture_rollback_state( rb );
+        for ( std::size_t g = 0u; g < kHomeoSplit; ++g )
+        {
+            lo.debug_set_grn( g, 1.0 );
+        }
+        CHECK_EQ( t, lo.homeo_scale_view()[0u], 1.5 );
+        CHECK( t, lo.restore_rollback_state( rb ).ok() );
+        CHECK_EQ( t, lo.homeo_scale_view()[0u], 0.5 );
+    }
 }  // namespace
 
 void test_grn68( TestRun& t )
@@ -236,4 +305,5 @@ void test_grn68( TestRun& t )
     check_section4_bion_round_trip( t );
     check_section4_rejects_bad_payload( t );
     check_expm1_tiny_and_stiff_dt( t );
+    check_homeo_scale_per_neuron_and_backend( t );
 }

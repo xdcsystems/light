@@ -95,6 +95,7 @@ namespace biocore
         void* buf_neuron_prev_v = nullptr;
         void* buf_post_trace = nullptr;
         void* buf_firing_rate_ema = nullptr;
+        void* buf_homeo_scale = nullptr;
         void* buf_d_ring = nullptr;
         // Packed per-launch outputs of biocore_tick_neuron (NaN flags, DD ion partials, tile spike counts).
         void* buf_readback = nullptr;
@@ -130,6 +131,8 @@ namespace biocore
     {
         std::array<double, kIonCount> m_total_ref_mol { 0.0, 0.0, 0.0, 0.0 };
         std::vector<double> grn_matrix {};
+        std::vector<double> homeo_scale {};
+        std::vector<float> host_homeo_scale {};
         std::vector<float> host_ext_current {};
         std::vector<double> host_ext_sum {};
         std::vector<uint32_t> host_readback {};
@@ -226,6 +229,7 @@ namespace biocore
         // Reads (when store) and always releases the recorded events; call only after the queue has drained.
         void collect_step_profile( bool store ) noexcept;
         void update_neuromodulators( double dt_ms, uint32_t tick_spikes ) noexcept;
+        Status sync_homeo_scale_to_device() noexcept;
 
         MaliOclDeviceHandles ocl_ {};
         bool initialized_ { false };
@@ -253,6 +257,8 @@ namespace biocore
         std::array<double, kIonCount> m_total_ref_mol_ { 0.0, 0.0, 0.0, 0.0 };
         NeuromodulatorState mods_ {};
         std::vector<double> grn_matrix_ {};
+        std::vector<double> homeo_scale_ {};
+        std::vector<float> host_homeo_scale_ {};
 
         // Pre-allocated host staging buffers (zero dynamic allocation inside step_fused).
         std::vector<float> host_ext_current_ {};  // float2 (hi, lo) per padded neuron

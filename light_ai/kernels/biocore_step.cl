@@ -21,6 +21,9 @@
 #define BIOCORE_RING_TILES_PER_SLOT 24u
 // Mirrors biocore::kSynapseDelaySpreadTicks: synapse delays are min_axonal_delay_ticks + (s % 4).
 #define BIOCORE_SYN_DELAY_SPREAD_TICKS 3u
+// Mirrors biocore::kBgMotorSliceBegin / kBgMotorSliceEnd ([208, 256) BG gating slice).
+#define BIOCORE_BG_SLICE_BEGIN 208u
+#define BIOCORE_BG_SLICE_END 256u
 
 // Hodgkin-Huxley & cable constants (exact parity with externals/biocore/src/hines_cn_sg.cpp).
 #define HH_G_NA_MAX 120.0f
@@ -54,6 +57,7 @@
 #define BIO_WEIGHT_MIN 0.01f
 #define BIO_WEIGHT_MAX 4.0f
 #define BIO_DA_STDP_LEARN_RATE 0.02f
+#define BIO_DA_DELTA_CLAMP_ABS 0.25f
 
 // Exact IEEE-754 float2 DD splits of FP64 kRestIntraMol = {0.15, 1.40, 0.001, 0.10} (recon err <= 4.44e-16).
 __constant float2 BIO_REST_INTRA_DD[BIOCORE_ION_COUNT] = {
@@ -594,7 +598,8 @@ __kernel void biocore_tick_neuron(
     __global ushort* d_ring,
     __global uint* readback,
     const uint max_delay_ticks,
-    __local float2* l_dyn
+    __local float2* l_dyn,
+    __global const float* homeo_scale
 ) {
     const uint nl = (uint)get_local_id(0);
     const uint lane = (uint)get_local_id(1);
@@ -698,6 +703,7 @@ __kernel void biocore_tick_neuron(
     float gh = 0.0f;
     float gn = 0.0f;
     dd_t ext_dd = dd_from_f32(0.0f);
+    const float n_homeo = active ? homeo_scale[n] : 1.0f;
     if (lane == 0u) {
         l_post[nl] = 0.0f;
         l_flags[nl] = 0u;
@@ -769,6 +775,7 @@ __kernel void biocore_tick_neuron(
             for (uint l = 0u; l < comps_per_neuron; ++l) {
                 i_syn += l_isyn[isyn_index(l, lane, nl, comps_per_neuron)];
             }
+            i_syn *= n_homeo;
             const dd_t v_old = dd_from_float2(l_v[li]);
             const int is_soma = (lane == 0u);
             const float v_clamped = clamp(v_old.hi, -150.0f, 150.0f);
@@ -982,7 +989,7 @@ __kernel void biocore_slow_stdp(
     const uint da_stdp_gate,
     __global const ulong* syn_active,
     __global const uchar* syn_type,
-    __global const float* e_ij,
+    __global float* e_ij,
     __global float* w_curr,
     __global float* w_late,
     __global uint* readback
@@ -1007,9 +1014,10 @@ __kernel void biocore_slow_stdp(
     if (isfinite(wl_in) && (fabs(wl_in) > BIO_WEIGHT_MAX)) {
         w_flags |= BIOCORE_INV_WEIGHT_BOUND;
     }
+    const float da_c = clamp(da_delta, -BIO_DA_DELTA_CLAMP_ABS, BIO_DA_DELTA_CLAMP_ABS);
     const float elig = e_ij[s];
     if (isfinite(elig)) {
-        const float eff_da = (syn_type[s] == (uchar)1u) ? -da_delta : da_delta;
+        const float eff_da = (syn_type[s] == (uchar)1u) ? -da_c : da_c;
         const float next = w + (BIO_DA_STDP_LEARN_RATE * eff_da * elig);
         w = isfinite(next) ? clamp(next, BIO_WEIGHT_MIN, BIO_WEIGHT_MAX) : clamp(w, BIO_WEIGHT_MIN, BIO_WEIGHT_MAX);
     } else {
@@ -1024,6 +1032,7 @@ __kernel void biocore_slow_stdp(
     }
     w_curr[s] = w;
     w_late[s] = wl_out;
+    e_ij[s] = 0.0f;
     if (w_flags != 0u) {
         atomic_or(&readback[BIOCORE_RB_WEIGHT_INV_OFF], w_flags);
     }
@@ -1045,7 +1054,7 @@ __kernel void biocore_retina_y8_inject(
     __global float2* restrict ext_current)
 {
     const uint n = (uint)get_global_id(0);
-    if (n >= active_neurons) {
+    if (n >= active_neurons || (n >= BIOCORE_BG_SLICE_BEGIN && n < BIOCORE_BG_SLICE_END)) {
         return;
     }
     const uint x0 = ((n % 16u) * cell_w) + off_x;

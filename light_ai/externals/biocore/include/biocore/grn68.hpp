@@ -69,6 +69,12 @@ namespace biocore
         void grn68_slow_tick_matrix( double* grn_matrix, std::size_t n_active, double dt_s,
                                      const NeuromodulatorState& mods ) noexcept;
 
+        // Derives per-neuron homeostatic synaptic scaling factors in [0.5, 1.5] (1.0 at neutral 0.5 expression)
+        // from genes [0, kGrnGeneCount / 2) of each row in grn_matrix (n_active rows of kGrnGeneCount).
+        // No-op on null pointers or n_active == 0; non-finite genes fall back to 0.5 (neutral).
+        void grn68_compute_homeo_scale_per_neuron( const double* grn_matrix, std::size_t n_active,
+                                                   double* homeo_scale_out ) noexcept;
+
         // Writes the scalar slow outputs (homeo_scale_bus, plasticity_mult_bus) into every slot of the two hot
         // arrays. The gene_expression[] table is NOT published here: only the two scalar buses leave the cold
         // arena. NaN buses are replaced with 1.0 before writing.
