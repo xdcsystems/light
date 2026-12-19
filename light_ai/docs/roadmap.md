@@ -1,49 +1,78 @@
 # Roadmap (`light_ai` / Aurora Bio-AI)
 
-Active engineering roadmap for `feat/bio-ai` on CoolPi RK3588.
+Canonical 27-PR engineering roadmap for `feat/bio-ai` on CoolPi RK3588 (Waves 0-5). Keep this file strictly under **150 lines**.
 
 - **Pre-Bio-AI 2026 CV milestones (`M1..M6`, `PR #103..#184`):** completed and archived untouched at [`archive/roadmap_master_m1_m6.md`](archive/roadmap_master_m1_m6.md).
 - **Live system snapshot, benchmarks & traps:** see [`state.md`](state.md).
 
-## Completed `feat/bio-ai` Milestones
+## Locked Architectural Constraints (2026-12-19)
 
-| Milestone | Commits / PRs | Status | Key Deliverables |
+- **Zero physical body & zero cerebellum:** Permanently excluded. The 48N basal ganglia slice `[208, 256)` (`kBgMotorSliceBegin/End` legacy symbol names) governs cognitive, attentional, and communicative gating only (`CuratorVoice`, `kQuietWatch`).
+- **Full RK3588 SoC split:** `light_ai` (single RT daemon, `0 libsqlite3`, A76 `4-7` + A55 `0-3`, `NPU CORE_0/1` via `--pool 2`, Mali-G610 Tier 0 + Tier 1, MPP/RGA/V4L2); `light-ai-voice` (A55, `MemoryMax=1600M`, sole owner of `NPU CORE_2` KWS/ASR/TTS + ALSA/VAD + `libsqlite3` WAL on NVMe); `light-ai-telemetry` (A55 HTTP/SSE); `light-ai-curiosity` (A55 `systemd` sandbox, allowlist + SSRF guard, `untrusted_web` quarantine).
+
+## Completed `feat/bio-ai` Foundation
+
+| Milestone | Status | Summary |
+|---|---|---|
+| S1-S2 BioCore CPU + `.bion` v15 + Telemetry (`PR #211..#215`, `PR-2B`) | Done | C++17 gates, deterministic CPU NEON FP64 BioCore, `.bion` v15 A/B writer, `bion_inspect`, `BioEngine`, `light-ai-telemetry`, TSan |
+| `PR-3A.4` Mali-G610 OpenCL 3.0 + `PR-HARDEN-1` | Done | `float2` DD kernels (`FP_CONTRACT OFF`), coherent DMA-BUF retina + `sync_fd`, `ocl_precompile`, `biocore_mali_bench`, 9 P0 + 26 P1 hardening |
+| Hygiene & Perf Stack (`PR-DOCS-1`, `PR-STL-1`, `PR-NOEXCEPT-1`, `PR-ISA-1`, `PR-VERIFY-1`, `PR-HORIZON-1`, `PR-PERF-MALI-1`, `PR-PERF-HH-1 v2`) | Done | RT STL hygiene, error-model cleanup, Gronwall horizon, OpenCL ABI checks, `adex_tier1_bench`, license/RPATH/public-hygiene audit |
+
+## Canonical 27-PR Roadmap (Waves 0-5)
+
+### Wave 0 -- Base Sync, Tier 0 Parity Blockers & SSOT
+
+| PR | Name | Status | Scope |
 |---|---|---|---|
-| BioCore CPU NEON FP64 + `.bion` v15 | `4633e87`, `19ecadb`, `b64427a`, `b5e33d5`, `8a5b947` (`PR #211..#214`, `PR-2B`) | Done | C++17 gates/deps, core contracts, deterministic CPU NEON FP64 BioCore, `.bion` v15 persistence + `bion_inspect`, CPU `BioEngine` (DA-STDP, BG, GRN68), TSan suite |
-| Telemetry HTTP/SSE daemon | `21e205a` (`PR #215`) | Done | `light-ai-telemetry` HTTP/SSE server, SHM snapshot ring, real-time Bio-AI state streaming |
-| `PR-3A.4` Mali-G610 OpenCL 3.0 Stage 1 + Stage 2 | `d655483` | Done | `float2` DD OpenCL 3.0 kernels (`FP_CONTRACT OFF`), coherent DMA-BUF `retina_y8_inject` + `sync_fd`, `ocl_precompile`, `biocore_mali_bench` RK3588 10k soak (`p99=0.776 ms`, `ion_drift=2.850e-14`) |
-| `PR-HARDEN-1` (9 P0 + 26 P1) | `42b6c1c` | Done | BioCore numerics/fail-closed backends/A-B writer hardening, telemetry RFC9112 smuggling + Slowloris + SHM + token scrubbing, IPC ring wraparound, RPATH lock safety, atomic `ocl_precompile` |
+| `PR-W0-01` | `PR-SYNC-REFS` | Done | Align local and remote `feat/bio-ai` refs and push accumulated stack |
+| `PR-W0-02` | `PR-FIX-G4-G5-G3` | Done (`7d60ad8`) | G4 retina BG `[208, 256)` mask, G5 DA-STDP `+/-0.25` clamp & gated `e_ij` consume, G3 GRN68 per-neuron `homeo_scale` (`38u` ABI) |
+| `PR-W0-03` | `PR-T0-INIT-CURATOR-GUARD` | Done (`a6b10bd`) | Preserve `CuratorVoice` config and anti-spam backoff timers across `CpuNeonFp64Backend::init()` |
+| `PR-W0-04` | `PR-DOCS-SSOT-2` | Current | Refresh `docs/state.md` and `docs/roadmap.md` to 27-PR SSOT; make `adex_tier1_bench` fail-closed in `scripts/audit_licenses.sh` |
 
-## Active PR Queue
+### Wave 1 -- SoC Audit, Trainable Tier 1 AdEx, Hybrid Bridge & `gen-0` Harness
 
-Execution order: `PR-DOCS-1` -> `PR-STL-1` -> `PR-NOEXCEPT-1` -> `PR-ISA-1` -> `PR-VERIFY-1` -> `PR-HORIZON-1`.
+| PR | Name | Type | Scope |
+|---|---|---|---|
+| `PR-W1-01` | `PR-HW-AUDIT-PROBE` | `[PAR]` | Read-only CoolPi RK3588 hardware probe (ALSA/I2S/PDM/VAD DTS, RGA Y8, MPP H.265) |
+| `PR-W1-02` | `PR-TIER1-ADEX-KERNEL` | `[CP]` | Trainable Tier 1 AdEx OpenCL kernel (`4K-15K N`, fast k-WTA, 3-factor DA gate) |
+| `PR-W1-03` | `PR-HYBRID-TIER-1` | `[CP]` | Shared `cl_context` Tier 0 <-> Tier 1 spike bridge (device-resident, zero host copy) |
+| `PR-W1-04` | `PR-B1-NPU-TENSOR-GEN` | `[PAR]` | Generalize `RknnEngine` for audio/EC tensors and Vision `--pool 2` (`CORE_0/1`) |
+| `PR-W1-05` | `PR-B2-RGA-RETINA-Y8` | `[PAR]` | Hardware `Y8` (`retina_y8`) output path in `RgaResizer` |
+| `PR-W1-06` | `PR-C2-GEN0-HARNESS` | `[PAR]` | `tools/gen0_seed_writer`, `EventSocialReward` bridge, core audit log |
 
-### 1. `PR-DOCS-1` (Current) -- Docs Archive, Bio-AI SSOT Reset & Hygiene
+### Wave 2 -- Voice Pipeline (`light-ai-voice` on `CORE_2`), Training P0-P1 & Telemetry
 
-- **Scope:** Archive `master` `state.md` and `roadmap.md` untouched under `docs/archive/`; replace with concise, 100% ASCII Bio-AI SSOT `docs/state.md` (`<= 350` lines) and `docs/roadmap.md` (`<= 150` lines); refresh `architecture.md`, `development.md`, `board_sdk_and_ops.md`, and `README.md` to match `feat/bio-ai`.
-- **Exit criteria:** Zero stale CV-only claims or hardcoded host/LAN paths, zero non-ASCII bytes, `scripts/rules_lint.sh` `PASS (0 findings)`, clean rename-aware git history.
+| PR | Name | Type | Scope |
+|---|---|---|---|
+| `PR-W2-01` | `PR-B3-AUDIO-ALSA-VAD` | `[PAR]` | ALSA capture (`16 kHz` S16_LE) + VAD sleep wake `< 200 ms` on A55 |
+| `PR-W2-02` | `PR-B4-NPU-VOICE-PIPELINE` | `[PAR]` | New `light-ai-voice` target: KWS + ASR + TTS exclusively on `NPU CORE_2` |
+| `PR-W2-03` | `PR-C3-TRAINING-P0-P1` | `[CP]` | `tools/training_harness`: Phase 0 (`gen-0 -> gen-1`) and Phase 1 (`gen-1 -> gen-2`) |
+| `PR-W2-04` | `PR-TELEMETRY-EXT-1` | `[PAR]` | Extended live Bio-AI SHM/SSE telemetry and Viewer observability |
 
-### 2. `PR-STL-1` -- RT & Core STL Container / Allocation Hygiene
+### Wave 3 -- BG Per-Channel, `.bion v15 -> v16`, MPP H.265 Clips & Full SoC Stress Gate
 
-- **Scope:** Audit and tighten STL usage across BioCore, telemetry, and pipeline hot paths to enforce zero post-init dynamic allocation, fixed-capacity POD containers, and explicit `<charconv>` / bounded formatting rules.
-- **Exit criteria:** Zero dynamic allocations on step/frame hot paths (`0/0` page faults maintained on RK3588), `light_ai_tests` + `light_ai_tests_tsan` + `tidy_run.sh` green.
+| PR | Name | Type | Scope |
+|---|---|---|---|
+| `PR-W3-01a` | `PR-BG-PER-CHANNEL` | `[CP]` | Per-channel credit assignment in basal ganglia (eliminates BG lock-in) |
+| `PR-W3-01b` | `PR-BION-V15-BG-MALI-PERSIST` | `[CP]` | Serialize `BgState` (`208 B`) in `.bion v15`, `export_bion_v15()` on Mali, legacy `homeo_scale_` import sync |
+| `PR-W3-01c` | `PR-TRAINING-P2-CURATOR` | `[CP]` | Phase 2 training (`gen-2 -> gen-3_curator.bion`), `CuratorVoice` reboot/abort verification |
+| `PR-W3-02` | `PR-B5-MPP-ENC-H265-NVME` | `[PAR]` | Native `MPP_CTX_ENC` episode clips to NVMe + H.265 decode |
+| `PR-W3-03` | `PR-B6-STRESS-CMA-BUS` | `[CP]` | Full RK3588 LPDDR4X bus, CMA, and Mali `p99` simultaneous stress gate |
+| `PR-W3-04` | `PR-PERSIST-V16` | `[CP]` | `.bion v16` format extension for Tier 1 AdEx state and clean migration |
 
-### 3. `PR-NOEXCEPT-1` -- Error-Model & `noexcept` Cleanup
+### Wave 4 -- CLS Long-Term Memory, Non-Motor Sleep SWS/REM & Autonomous Curiosity
 
-- **Scope:** Remove remaining `noexcept` in `modules/telemetry/http_server.hpp:52`; close the 2 non-blocking `PR-HARDEN-1` follow-ups (`bion_ab_writer.cpp` `is_fatal_slot_error()` treating `Errc::NoMemory` as fatal; `cpu_neon_fp64_backend.cpp` `init()` preserving `curator_` like `import_state()`).
-- **Exit criteria:** Consistent `Status`/`Errc` error handling across all first-party modules, unit tests covering `Errc::NoMemory` fatality and `curator_` preservation, `rules_lint.sh` and TSan green.
+| PR | Name | Type | Scope |
+|---|---|---|---|
+| `PR-W4-01` | `PR-C5-CLS-MEMORY-TIER2` | `[CP]` | Tier 1 attractor <-> SQLite WAL (`episodic.db`/`knowledge.db` in `light-ai-voice`, `untrusted_web` quarantine) |
+| `PR-W4-02` | `PR-C6-SLEEP-SWS-REM` | `[CP]` | Non-motor SWS/REM sleep consolidation (zero cerebellum) + paired eMMC backup |
+| `PR-W4-03` | `PR-CURIOSITY-WEB-1` | `[PAR]` | Isolated `light-ai-curiosity` A55 sandbox: boredom/hunger trigger, allowlist + SSRF guard + `lexbor`, `untrusted_web` quarantine, `EventCuriosityNovelty` (`DA <= 0.25 * DA_social`, no STDP) |
 
-### 4. `PR-ISA-1` -- ISA / NEON & OpenCL Kernel Alignment
+### Wave 5 -- End-to-End Runtime, Ops Hardening, 24/7 Soak & Final SSOT
 
-- **Scope:** Align ARMv8.2-A / NEON FP64 and Mali-G610 OpenCL 3.0 kernel math, memory layout, and compiler flags (`-mtune=cortex-a76.cortex-a55`, `FP_CONTRACT OFF`) for tighter CPU/GPU parity and sustained L2 `W_hot <= 768 KiB` compliance.
-- **Exit criteria:** Verified RK3588 CPU vs Mali parity (`ion_drift_max <= 1e-12`, no `p99` regression on `biocore_mali_bench` Stage 1 & Stage 2), full unit + TSan pass.
-
-### 5. `PR-VERIFY-1` -- End-to-End Verification, License Audit & Config Migration
-
-- **Scope:** Expand `strict_prefixes` in `scripts/audit_licenses.sh` to cover all Bio-AI and telemetry binaries; complete 2-phase `.claude/settings.local.json` host-path migration; run full RK3588 verification sweep (unit, TSan, `tidy_run.sh`, `rules_lint.sh`, `audit_licenses.sh`, `biocore_mali_bench` soak).
-- **Exit criteria:** All CI/board gates green with zero allowlist regressions, zero hardcoded host paths in tracked config, verified LGPL-3.0 `DT_RPATH` compliance across every shipped binary.
-
-### 6. `PR-HORIZON-1` -- Next-Horizon Bio-AI Integration & Scaling
-
-- **Scope:** Integrate live CV + retina DMA-BUF + BioEngine + telemetry end-to-end on RK3588 and prepare multi-region scaling within the 4 GB RAM and `W_hot <= 768 KiB` envelope.
-- **Exit criteria:** Sustained real-time end-to-end RK3588 soak with bounded latency, zero RSS/FD growth, `M_total_ref[4]` conservation `<= 1e-9`, and live telemetry streaming.
+| PR | Name | Type | Scope |
+|---|---|---|---|
+| `PR-W5-01` | `PR-RUNTIME-DAEMON-1` | `[CP]` | Wire `BioEngine` end-to-end inside `light_ai` RT daemon with live CV + voice IPC |
+| `PR-W5-02` | `PR-OPS-HARDEN-1` | `[CP]` | `systemd` sandboxes, thermal governor IPC pause (`voice`/`curiosity`), watchdog & recovery |
+| `PR-W5-03` | `PR-E2E-SOAK-24X7` | `[CP]` | Continuous 24/7 CoolPi RK3588 end-to-end soak (RAM/CMA/FD/ion-drift/thermal gates) |
+| `PR-W5-04` | `PR-DOCS-2` | `[CP]` | Final release SSOT documentation sync and acceptance sign-off |
