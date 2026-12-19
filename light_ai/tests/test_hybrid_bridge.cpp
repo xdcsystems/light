@@ -419,6 +419,21 @@ namespace
         bool expect_up = true;
     };
 
+    biocore::HybridStepConfig make_dt10_substep_cfg( const Dt10SubstepCase& tc, const uint32_t step )
+    {
+        if ( step == 38u )
+        {
+            biocore::HybridStepConfig scfg = make_step_cfg( tc.da_38, tc.write_38, true, false, tc.plast_38 );
+            scfg.force_t1_quantize = tc.quant_38;
+            return scfg;
+        }
+        if ( step == 39u )
+        {
+            return make_step_cfg( tc.da_39, tc.write_39, true, false, tc.plast_39 );
+        }
+        return make_step_cfg( 0.25f, true, true, false, false );
+    }
+
     void run_dt10_substep_case( TestRun& t, const Dt10SubstepCase& tc )
     {
         biocore::CpuNeonFp64Backend t0;
@@ -438,13 +453,7 @@ namespace
         const biocore::SensorySpikeBatch empty {};
         for ( uint32_t s = 0u; s < 40u; ++s )
         {
-            const bool is38 = ( s == 38u );
-            const bool is39 = ( s == 39u );
-            const float da = is38 ? tc.da_38 : ( is39 ? tc.da_39 : 0.25f );
-            const bool wg = is38 ? tc.write_38 : ( is39 ? tc.write_39 : true );
-            const bool rp = is38 ? tc.plast_38 : ( is39 ? tc.plast_39 : false );
-            biocore::HybridStepConfig scfg = make_step_cfg( da, wg, true, false, rp );
-            scfg.force_t1_quantize = is38 ? tc.quant_38 : false;
+            const biocore::HybridStepConfig scfg = make_dt10_substep_cfg( tc, s );
             biocore::HybridStepMetrics m {};
             CHECK( t, bridge.step( scfg, empty, -1, -1, m ).ok() );
         }
