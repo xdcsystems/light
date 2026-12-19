@@ -22,6 +22,8 @@
 #include <string_view>
 #include <vector>
 
+#include "biocore/ocl_kernel_abi.hpp"
+
 namespace
 {
     constexpr int kExitOk = 0;
@@ -36,11 +38,18 @@ namespace
         "cl_khr_subgroups",
     };
 
-    constexpr std::array<const char*, 3> kStepKernels = {
-        "biocore_tick_neuron",
-        "biocore_slow_stdp",
-        "biocore_retina_y8_inject",
+    struct StepKernelSpec
+    {
+        const char* name = nullptr;
+        cl_uint expected_args = 0U;
     };
+
+    constexpr cl_uint kCanaryKernelArgs = biocore::kOclCanaryKernelArgs;
+    constexpr std::array<StepKernelSpec, 3> kStepKernels = { {
+            { "biocore_tick_neuron", biocore::kOclTickNeuronKernelArgs },
+            { "biocore_slow_stdp", biocore::kOclSlowStdpKernelArgs },
+            { "biocore_retina_y8_inject", biocore::kOclRetinaY8InjectKernelArgs },
+    } };
 
     void print_usage()
     {
@@ -516,19 +525,40 @@ namespace
                   << " private_mem_b=" << private_mem << "\n";
     }
 
+    bool verify_kernel_num_args( cl_kernel k, const char* const name, const cl_uint expected_args )
+    {
+        cl_uint num_args = 0U;
+        const cl_int err = clGetKernelInfo( k, CL_KERNEL_NUM_ARGS, sizeof( cl_uint ), &num_args, nullptr );
+        if ( err != CL_SUCCESS || num_args != expected_args )
+        {
+            std::cerr << "Error: kernel '" << name << "' ABI arg count mismatch (got=" << num_args
+                      << ", expected=" << expected_args << ", cl_int=" << err << ")\n";
+            return false;
+        }
+        return true;
+    }
+
     bool verify_step_kernels( cl_program prog, cl_device_id device )
     {
-        for ( const char* const name : kStepKernels )
+        for ( const StepKernelSpec& spec : kStepKernels )
         {
             cl_int err = CL_SUCCESS;
-            cl_kernel k = clCreateKernel( prog, name, &err );
+            cl_kernel k = clCreateKernel( prog, spec.name, &err );
             if ( err != CL_SUCCESS || k == nullptr )
             {
-                std::cerr << "Error: missing required kernel '" << name << "' (cl_int=" << err << ")\n";
+                std::cerr << "Error: missing required kernel '" << spec.name << "' (cl_int=" << err << ")\n";
                 return false;
             }
-            log_kernel_wg_info( k, device, name );
+            const bool args_ok = verify_kernel_num_args( k, spec.name, spec.expected_args );
+            if ( args_ok )
+            {
+                log_kernel_wg_info( k, device, spec.name );
+            }
             clReleaseKernel( k );
+            if ( !args_ok )
+            {
+                return false;
+            }
         }
         return true;
     }
@@ -601,7 +631,8 @@ namespace
             }
             if ( ok )
             {
-                ok = execute_and_verify_canary( ctx, queue, kernel, buf_in, buf_out );
+                ok = verify_kernel_num_args( kernel, "biocore_dd_canary", kCanaryKernelArgs ) &&
+                     execute_and_verify_canary( ctx, queue, kernel, buf_in, buf_out );
             }
         }
         if ( ok && !canary_only && !cache_dir.empty() )

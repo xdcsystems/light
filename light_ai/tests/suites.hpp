@@ -84,6 +84,7 @@ void test_ipc_contracts( TestRun& t );
 void test_bion_format( TestRun& t );
 void test_bion_horizon( TestRun& t );
 void test_kls_coverage( TestRun& t );
+void test_gronwall_horizon( TestRun& t );
 void test_thermal_policy( TestRun& t );
 void test_ipc_mpmc_tsan( TestRun& t );
 void test_bio_engine_threads( TestRun& t );
