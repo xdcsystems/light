@@ -55,3 +55,22 @@ Never modify user-owned SDK source checkouts or `/usr/local` without explicit ap
       sudo -n /usr/local/sbin/light-usb-replug on <busid>
   Camera may return as `/dev/video21` (check `list`). Root-owned copy of `scripts/usb_replug.sh`.
 - **Models:** `light_ai/misc/` (not in git; default `./misc/yolov5s_relu_int8_mmse_v5.rknn`).
+
+## Verified Board Hardware Probe (`PR-W1-01`, 2026-12-19)
+Read-only probe on CoolPi Model Plus RK3588 V1.0 (`CPP-3588`, Debian 11 `aarch64`):
+- **ALSA audio cards (`/proc/asound/cards`, `arecord -l`, `aplay -l`):**
+  - `card 0` (`rockchiphdmi0`): playback (`pcmC0D0p`).
+  - `card 1` (`rockchiphdmi1`): playback (`pcmC1D0p`).
+  - `card 2` (`rockchipes8389`, onboard `everest,es8389` at `/i2c@feab0000/es8389@10`): capture (`pcmC2D0c`) and playback (`pcmC2D0p`).
+  - `card 3` (`Webcam`, USB Audio capture device `1bcf:2283`): capture (`pcmC3D0c`).
+- **Audio DTS nodes (`/proc/device-tree/`):**
+  - **HW-VAD: NO** (`/vad@fe4d0000`, `rockchip,rk3588-vad`, `status=disabled`); Wave 2 `PR-W2-01` uses software energy/ZCR/NN-VAD on A55 over ALSA.
+  - **PDM:** disabled (`/pdm@fe4b0000`, `/pdm@fe4c0000`, `rockchip,rk3588-pdm`, `status=disabled`).
+  - **Active I2S-TDM (`status=okay`):** `/i2s@fe470000`, `/i2s@fddf0000`, `/i2s@fddf4000`, `/i2s@fddf8000` (with `/es8388-sound`, `/hdmi0-sound`, `/hdmi1-sound` `status=okay`; `/i2c@feab0000/es8388@11` `status=disabled`).
+- **CMA & DMA-BUF heaps (`/proc/meminfo`, `/dev/dma_heap/`):**
+  - Baseline: `MemTotal=4000632 kB` (~3907 MiB), `MemAvailable=3627116 kB`, `SwapTotal=2097148 kB` (`zram0`), `CmaTotal=524288 kB` (512 MiB), `CmaFree=399740 kB` (~390.4 MiB).
+  - Available heaps: `cma`, `cma-uncached`, `system`, `system-dma32`, `system-uncached`, `system-uncached-dma32`.
+- **`librga` 1.10.6 grayscale formats & RGA/MPP hardware:**
+  - True 8-bit grayscale luma for `retina_y8` (`PR-W1-05`) is **`RK_FORMAT_YCbCr_400`** (`0x15 << 8`, `[0:7] Y little endian` in `/usr/local/include/rga.h:75`), **not** `RK_FORMAT_Y8` (`0x34 << 8`, `[0:7] zero:Y 4:4` 4-bit quantized output in `/usr/local/include/rga.h:135`).
+  - Platform RGA devices: `fdb60000.rga`, `fdb70000.rga`, `fdb80000.rga` (2x RGA3 + 1x RGA2).
+  - MPP headers expose `MPP_VIDEO_CodingHEVC` (`/usr/local/include/rockchip/rk_type.h:131`) and `MPP_FMT_YUV400` (`/usr/local/include/rockchip/mpp_frame.h:270`).
