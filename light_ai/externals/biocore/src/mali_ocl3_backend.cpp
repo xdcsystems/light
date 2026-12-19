@@ -1236,6 +1236,7 @@ namespace biocore
         }
         release_all_handles( ocl_ );
         initialized_ = false;
+        ++init_generation_;
         retina_use_counter_ = 0uLL;
         retina_geo_ = RetinaGeometry {};
         ocl_profiling_ = false;
@@ -1266,6 +1267,21 @@ namespace biocore
         decltype( host_vm_dd_ ) {}.swap( host_vm_dd_ );
         decltype( host_prev_v_ ) {}.swap( host_prev_v_ );
         decltype( syn_canonical_to_slot_ ) {}.swap( syn_canonical_to_slot_ );
+    }
+
+    MaliOclSharedContext MaliOpenCl3Backend::shared_ocl_context() const noexcept
+    {
+        if ( !initialized_ )
+        {
+            return MaliOclSharedContext{};
+        }
+        return MaliOclSharedContext {
+            ocl_.device,
+            ocl_.context,
+            ocl_.queue,
+            ocl_.buf_d_ring,
+            delay_ring_depth_,
+        };
     }
 
     bool MaliOpenCl3Backend::holds_production_state() const noexcept
@@ -1353,6 +1369,7 @@ namespace biocore
         host_prev_v_.swap( staging.host_prev_v );
         syn_canonical_to_slot_.swap( staging.syn_canonical_to_slot );
         initialized_ = true;
+        ++init_generation_;
         return {};
     }
 

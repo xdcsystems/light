@@ -339,7 +339,7 @@ export CLANGXX TMO TDB TDB_TESTS CACHE HERE TIDY_NO_CACHE BUILD_ON_A76 TIDY_PP_C
 BIOCORE_OCL=0
 if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$DB/CMakeCache.txt" 2>/dev/null; then
   BIOCORE_OCL=1
-  for ocl_tu in externals/biocore/src/mali_ocl3_backend.cpp tools/biocore_mali_bench.cpp tools/adex_tier1_bench.cpp; do
+  for ocl_tu in externals/biocore/src/mali_ocl3_backend.cpp externals/biocore/src/hybrid_bridge.cpp tools/biocore_mali_bench.cpp tools/adex_tier1_bench.cpp; do
     if [ -f "$ocl_tu" ] && ! grep -qF "$ocl_tu" "$TDB/compile_commands.json"; then
       echo "tidy: FAIL -- BIOCORE_BUILD_OPENCL_TARGET=ON but $ocl_tu is missing from $TDB/compile_commands.json"
       exit 1

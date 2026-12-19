@@ -59,6 +59,23 @@ namespace biocore
         bool use_uq64 = false;
         const char* kernel_path = "kernels/adex_tier1.cl";
         const char* ocl_cache_dir = "build/biocore_ocl_cache";
+        // Optional borrowed OpenCL handles from Tier 0 (MaliOpenCl3Backend::shared_ocl_context()).
+        // Must be all-null (standalone context/queue) or all-non-null (shared context + plain in-order queue).
+        void* shared_ocl_device = nullptr;
+        void* shared_ocl_context = nullptr;
+        void* shared_ocl_queue = nullptr;
+    };
+
+    // Opaque OpenCL handles exposed by AdexTier1Backend for zero-copy Tier 0 <-> Tier 1 bridging (PR-W1-03).
+    struct AdexOclResidentBuffers
+    {
+        void* context = nullptr;
+        void* queue = nullptr;
+        void* program = nullptr;
+        void* b_i_exc_q = nullptr;
+        void* b_spike_list = nullptr;
+        void* b_spike_count = nullptr;
+        void* b_sat_flag = nullptr;
     };
 
     struct AdexTier1StepConfig
@@ -125,6 +142,13 @@ namespace biocore
             uint32_t n_edges() const noexcept { return n_edges_; }
             std::size_t total_device_bytes() const noexcept { return total_device_bytes_; }
             const std::string& device_name() const noexcept { return device_name_; }
+            float dt_ms() const noexcept { return dt_ms_; }
+            uint32_t sat_flag() const noexcept { return sat_flag_; }
+            uint32_t last_spike_count() const noexcept { return last_spike_count_; }
+            uint64_t init_generation() const noexcept { return init_generation_; }
+            AdexOclResidentBuffers ocl_resident_buffers() const noexcept;
+            Status inject_cpu_exc_current_q( uint32_t neuron_idx, uint64_t delta_q ) noexcept;
+            const uint32_t* cpu_spike_list() const noexcept;
 
         private:
             struct OclHandles
@@ -165,6 +189,7 @@ namespace biocore
 
             Status init_fresh( const AdexTier1Config& cfg, const AdexTier1Topology& topo );
             void swap_state( AdexTier1Backend& other ) noexcept;
+            Status init_ocl_context_and_queue( const AdexTier1Config& cfg );
             Status init_ocl( const AdexTier1Config& cfg, const AdexTier1Topology& topo );
             bool create_ocl_kernels( void* prog_ptr ) noexcept;
             void release_ocl_kernels() noexcept;
@@ -190,6 +215,8 @@ namespace biocore
             float lr_da_ = 4.0f;
             float w_max_pa_ = kAdexMaxWeightPa;
             uint32_t sat_flag_ = 0u;
+            uint32_t last_spike_count_ = 0u;
+            uint64_t init_generation_ = 0uLL;
             std::size_t total_device_bytes_ = 0u;
             std::string device_name_ = "CPU-FP32-Ref";
 

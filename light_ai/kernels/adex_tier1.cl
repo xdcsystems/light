@@ -357,3 +357,96 @@ __kernel void adex_tier1_plasticity_quantize(
 
     e_ij[edge] = isfinite( e ) ? e : 0.0f;
 }
+
+// Tier 0 <-> Tier 1 fixed-mapping bridge constants (256N Tier 0 <-> 4K..15K Tier 1 without re-partitioning 256N;
+// 48N Basal Ganglia cognitive/gating slice [208, 256) is strictly excluded from Tier 1 coupling).
+#define ADEX_BRIDGE_T0_CORTICAL   208U
+#define ADEX_BRIDGE_T0_RING_TILES 24U
+
+// Kernel 5 (8 args; gws=N1_padded, lws=64): zero-copy Tier 0 delay-ring -> Tier 1 i_exc_q bridge.
+// Each work-item idx owns t1_i_exc_q[idx] exclusively (zero atomics, deterministic saturating accumulate).
+__kernel void adex_bridge_t0_to_t1(
+    __global const ushort* t0_d_ring,
+    __global adex_acc_t* t1_i_exc_q,
+    __global uint* t1_sat_flag,
+    const uint base_cursor,
+    const uint tick_count,
+    const uint ring_depth,
+    const uint gain_q,
+    const uint n_t1 )
+{
+    const uint idx = (uint)get_global_id( 0 );
+    if ( ( idx >= n_t1 ) || ( ring_depth == 0U ) || ( gain_q == 0U ) || ( tick_count == 0U ) )
+    {
+        return;
+    }
+
+    const uint t0_n = idx % ADEX_BRIDGE_T0_CORTICAL;
+    const uint tile = t0_n >> 4U;
+    const uint bit = t0_n & 15U;
+    const uint ring_mask = ring_depth - 1U;
+
+    uint spk_sum = 0U;
+    for ( uint t = 0U; t < tick_count; ++t )
+    {
+        const uint slot = ( base_cursor + t ) & ring_mask;
+        const uint word = (uint)t0_d_ring[( slot * ADEX_BRIDGE_T0_RING_TILES ) + tile];
+        spk_sum += ( word >> bit ) & 1U;
+    }
+    if ( spk_sum == 0U )
+    {
+        return;
+    }
+
+    const ulong delta_u64 = (ulong)spk_sum * (ulong)gain_q;
+    const adex_acc_t cur = t1_i_exc_q[idx];
+    const ulong max_u64 = (ulong)ADEX_ACC_MAX;
+    if ( ( delta_u64 > max_u64 ) || ( (ulong)cur > ( max_u64 - delta_u64 ) ) )
+    {
+        t1_i_exc_q[idx] = ADEX_ACC_MAX;
+        atomic_or( t1_sat_flag, 1U );
+    }
+    else
+    {
+        t1_i_exc_q[idx] = (adex_acc_t)( (ulong)cur + delta_u64 );
+    }
+}
+
+// Kernel 6 (6 args; gws=64, lws=64): zero-copy Tier 1 spike_list -> Tier 0 cortical [0, 208) feedback reduction.
+// Uses workgroup-local histogram (832 B) for zero global atomics; BG slice [208, 256) is never written.
+__kernel void adex_bridge_t1_to_t0(
+    __global const uint* t1_spike_list,
+    __global const uint* t1_spike_count,
+    __global float* out_t0_fb_na,
+    const float fb_gain_na,
+    const float max_fb_na,
+    const uint n_t1 )
+{
+    __local uint l_counts[ADEX_BRIDGE_T0_CORTICAL];
+    const uint lid = (uint)get_local_id( 0 );
+    const uint lsz = (uint)get_local_size( 0 );
+
+    for ( uint i = lid; i < ADEX_BRIDGE_T0_CORTICAL; i += lsz )
+    {
+        l_counts[i] = 0U;
+    }
+    barrier( CLK_LOCAL_MEM_FENCE );
+
+    const uint raw_cnt = t1_spike_count[0];
+    const uint cnt = ( raw_cnt < n_t1 ) ? raw_cnt : n_t1;
+    for ( uint i = lid; i < cnt; i += lsz )
+    {
+        const uint id = t1_spike_list[i];
+        if ( id < n_t1 )
+        {
+            atomic_inc( &l_counts[id % ADEX_BRIDGE_T0_CORTICAL] );
+        }
+    }
+    barrier( CLK_LOCAL_MEM_FENCE );
+
+    for ( uint n = lid; n < ADEX_BRIDGE_T0_CORTICAL; n += lsz )
+    {
+        const float cur = (float)l_counts[n] * fb_gain_na;
+        out_t0_fb_na[n] = fmin( cur, max_fb_na );
+    }
+}
