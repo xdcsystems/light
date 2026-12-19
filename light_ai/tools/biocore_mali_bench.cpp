@@ -88,6 +88,7 @@ namespace
     constexpr uint32_t kHybridParityT1Neurons = 4096U;
     constexpr uint32_t kHybridSoakT1Neurons = 15000U;
     constexpr uint32_t kHybridT1Fanout = 32U;
+    constexpr float kHybridParityT1IextPa = 600.0F;
     constexpr float kHybridT1IextPa = 320.0F;
     constexpr std::size_t kHybridParitySteps = 40U;
     constexpr std::size_t kHybridDt10Steps = 1000U;
@@ -1744,7 +1745,7 @@ namespace
     int run_hybrid_parity_case( const std::string& cache_dir, const float dt_t1 )
     {
         biocore::AdexTier1Topology topo {};
-        if ( !biocore::build_balanced_kwta_topology( kHybridParityT1Neurons, kHybridT1Fanout, kHybridT1IextPa, topo ) )
+        if ( !biocore::build_balanced_kwta_topology( kHybridParityT1Neurons, kHybridT1Fanout, kHybridParityT1IextPa, topo ) )
         {
             return 1;
         }
@@ -1786,7 +1787,8 @@ namespace
                   << " w_chg=" << st.w_changed << " w_mis=" << st.w_mismatches << " sat=" << st.max_sat
                   << " gpu_drift=" << std::scientific << std::setprecision( 3 ) << st.gpu_drift << std::defaultfloat
                   << '\n';
-        expect( st.steps_ok && ( st.t0_cpu_spk == st.t0_gpu_spk ) && ( st.t1_cpu_spk == st.t1_gpu_spk ),
+        expect( st.steps_ok && ( st.t0_cpu_spk > 0U ) && ( st.t1_cpu_spk > 0U ) &&
+                    ( st.t0_cpu_spk == st.t0_gpu_spk ) && ( st.t1_cpu_spk == st.t1_gpu_spk ),
                 "hybrid CPU<->Mali spike parity", failures );
         expect( snap_ok && ( st.w_changed > 0U ) && ( st.w_mismatches == 0U ), "hybrid CPU<->Mali quantized weight parity",
                 failures );
