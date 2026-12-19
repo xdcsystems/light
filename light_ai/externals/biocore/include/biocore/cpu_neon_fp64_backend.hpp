@@ -194,8 +194,9 @@ namespace biocore
     public:
         CpuNeonFp64Backend() noexcept = default;
 
-        // Builds a fresh state. Errc::Busy while a live >= 256N connectome is held, whatever the new size is:
-        // only an explicit reset() (after a checkpoint) discards it.
+        // Builds a fresh neural state while preserving CuratorVoice config and anti-spam timers (matching import_bion_v15).
+        // Errc::Busy while a live >= 256N connectome is held, whatever the new size is: only an explicit reset()
+        // (after a checkpoint) discards the connectome and CuratorVoice.
         Status init( const BioBackendInitConfig& cfg );
         // Drops the whole state, including CuratorVoice: the engine is as default-constructed.
         void reset() noexcept;
