@@ -34,6 +34,7 @@
 #include "biocore/bio_backend.hpp"
 #include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/hines_cn_sg.hpp"
+#include "biocore/hybrid_bridge.hpp"
 #include "biocore/retina_y8.hpp"
 #include "core/status.hpp"
 #include "dd_math/dd_oracle_vectors.hpp"
@@ -84,6 +85,14 @@ namespace
     constexpr std::size_t kSoakSteps = 10000U;
     constexpr double kRetinaEffectMinMv = 1.0e-6;
     constexpr const char* kDmaHeapPath = "/dev/dma_heap/system";
+    constexpr uint32_t kHybridParityT1Neurons = 4096U;
+    constexpr uint32_t kHybridSoakT1Neurons = 15000U;
+    constexpr uint32_t kHybridT1Fanout = 32U;
+    constexpr float kHybridT1IextPa = 320.0F;
+    constexpr std::size_t kHybridParitySteps = 40U;
+    constexpr std::size_t kHybridDt10Steps = 1000U;
+    constexpr std::size_t kHybridMaxT1MemBytes = 8U * 1024U * 1024U;
+    constexpr uint32_t kHybridMaxWHotBytes = 786432U;
 
     using Clock = std::chrono::steady_clock;
     using Samples = std::array<double, kLatencySteps>;
@@ -1625,6 +1634,306 @@ namespace
         return failures == 0 ? kExitOk : kExitFail;
     }
 
+    biocore::AdexTier1Config make_hybrid_t1_cfg( const uint32_t n_t1,
+                                                 const float dt_t1,
+                                                 const std::string& cache_dir,
+                                                 const biocore::MaliOclSharedContext* shared ) noexcept
+    {
+        biocore::AdexTier1Config cfg {};
+        cfg.n_neurons = n_t1;
+        cfg.dt_ms = dt_t1;
+        cfg.ocl_cache_dir = cache_dir.c_str();
+        if ( shared != nullptr )
+        {
+            cfg.shared_ocl_device = shared->device;
+            cfg.shared_ocl_context = shared->context;
+            cfg.shared_ocl_queue = shared->queue;
+        }
+        return cfg;
+    }
+
+    biocore::HybridStepConfig make_hybrid_step_cfg( const std::size_t step_idx ) noexcept
+    {
+        biocore::HybridStepConfig cfg {};
+        const bool slow = ( ( step_idx + 1U ) % kSlowStdpPeriod ) == 0U;
+        cfg.t0_cfg = make_step_config( slow ? 1U : 0U );
+        cfg.write_gate = ( ( step_idx % 4U ) != 0U );
+        cfg.recall_gate = ( ( step_idx % 5U ) != 0U );
+        cfg.replay_gate = ( ( step_idx % 7U ) == 0U );
+        cfg.run_t1_plasticity = slow;
+        cfg.force_t1_quantize = slow;
+        return cfg;
+    }
+
+    bool verify_hybrid_weight_parity( const biocore::AdexTier1Backend& cpu_t1,
+                                      const biocore::AdexTier1Backend& gpu_t1,
+                                      const std::vector<uint32_t>& initial_csr,
+                                      std::size_t& out_changed,
+                                      std::size_t& out_mismatches )
+    {
+        out_changed = 0U;
+        out_mismatches = 0U;
+        biocore::AdexTier1StateSnapshot snap_cpu {};
+        biocore::AdexTier1StateSnapshot snap_gpu {};
+        if ( !cpu_t1.read_snapshot( snap_cpu ).ok() || !gpu_t1.read_snapshot( snap_gpu ).ok() ||
+             ( snap_cpu.csr_syn_packed.size() != initial_csr.size() ) ||
+             ( snap_gpu.csr_syn_packed.size() != initial_csr.size() ) )
+        {
+            return false;
+        }
+        for ( std::size_t e = 0U; e < initial_csr.size(); ++e )
+        {
+            out_mismatches += ( snap_cpu.csr_syn_packed[e] != snap_gpu.csr_syn_packed[e] ) ? 1U : 0U;
+            out_changed += ( snap_gpu.csr_syn_packed[e] != initial_csr[e] ) ? 1U : 0U;
+        }
+        return true;
+    }
+
+    int run_hybrid_parity_case( const std::string& cache_dir, const float dt_t1 )
+    {
+        biocore::AdexTier1Topology topo {};
+        if ( !biocore::build_balanced_kwta_topology( kHybridParityT1Neurons, kHybridT1Fanout, kHybridT1IextPa, topo ) )
+        {
+            return 1;
+        }
+        biocore::CpuNeonFp64Backend cpu_t0;
+        biocore::MaliOpenCl3Backend gpu_t0;
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        if ( !cpu_t0.init( icfg ).ok() || !gpu_t0.init( icfg ).ok() )
+        {
+            return 1;
+        }
+        const biocore::MaliOclSharedContext shared = gpu_t0.shared_ocl_context();
+        biocore::AdexTier1Backend cpu_t1( biocore::AdexBackendKind::CpuFp32 );
+        biocore::AdexTier1Backend gpu_t1( biocore::AdexBackendKind::MaliOpenCl3 );
+        if ( !cpu_t1.init( make_hybrid_t1_cfg( kHybridParityT1Neurons, dt_t1, cache_dir, nullptr ), topo ).ok() ||
+             !gpu_t1.init( make_hybrid_t1_cfg( kHybridParityT1Neurons, dt_t1, cache_dir, &shared ), topo ).ok() )
+        {
+            return 1;
+        }
+        biocore::HybridBridgeConfig bcfg {};
+        bcfg.t1_dt_ms = dt_t1;
+        biocore::HybridBridge br_cpu;
+        biocore::HybridBridge br_gpu;
+        if ( !br_cpu.init_cpu( bcfg, cpu_t0, cpu_t1 ).ok() || !br_gpu.init_mali( bcfg, gpu_t0, gpu_t1 ).ok() )
+        {
+            return 1;
+        }
+
+        Stimulus s {};
+        uint64_t t0_cpu_spk = 0U;
+        uint64_t t0_gpu_spk = 0U;
+        uint64_t t1_cpu_spk = 0U;
+        uint64_t t1_gpu_spk = 0U;
+        uint32_t t1_steps = 0U;
+        uint32_t max_sat = 0U;
+        double gpu_drift = 0.0;
+        bool ok = true;
+        for ( std::size_t i = 0U; ok && i < kHybridParitySteps; ++i )
+        {
+            fill_stimulus( s, static_cast<uint32_t>( i ) );
+            const biocore::HybridStepConfig scfg = make_hybrid_step_cfg( i );
+            biocore::HybridStepMetrics mc {};
+            biocore::HybridStepMetrics mg {};
+            ok = br_cpu.step( scfg, s.batch, -1, -1, mc ).ok() && br_gpu.step( scfg, s.batch, -1, -1, mg ).ok();
+            if ( ok )
+            {
+                t0_cpu_spk += mc.t0.spike_count;
+                t0_gpu_spk += mg.t0.spike_count;
+                t1_cpu_spk += mc.t1.spike_count;
+                t1_gpu_spk += mg.t1.spike_count;
+                t1_steps += mg.t1_stepped ? 1U : 0U;
+                max_sat = std::max( max_sat, mg.t1.sat_flag );
+                gpu_drift = max_nan( gpu_drift, mg.t0.ion_drift_max );
+                ok = ( mc.t1_stepped == mg.t1_stepped ) && ( mc.t0.spike_count == mg.t0.spike_count ) &&
+                     ( mc.t1.spike_count == mg.t1.spike_count );
+            }
+        }
+        std::size_t w_mismatches = 0U;
+        std::size_t w_changed = 0U;
+        const bool snap_ok =
+            verify_hybrid_weight_parity( cpu_t1, gpu_t1, topo.csr_syn_packed, w_changed, w_mismatches );
+        int failures = 0;
+        std::cout << "  dt_T1=" << dt_t1 << " ms: t0_spk cpu=" << t0_cpu_spk << " gpu=" << t0_gpu_spk
+                  << " t1_spk cpu=" << t1_cpu_spk << " gpu=" << t1_gpu_spk << " t1_steps=" << t1_steps
+                  << " w_chg=" << w_changed << " w_mis=" << w_mismatches << " sat=" << max_sat
+                  << " gpu_drift=" << std::scientific << std::setprecision( 3 ) << gpu_drift << std::defaultfloat
+                  << '\n';
+        expect( ok && t0_cpu_spk == t0_gpu_spk && t1_cpu_spk == t1_gpu_spk, "hybrid CPU<->Mali spike parity", failures );
+        expect( snap_ok && ( w_changed > 0U ) && ( w_mismatches == 0U ), "hybrid CPU<->Mali quantized weight parity",
+                failures );
+        expect( max_sat == 0U && gpu_drift < kIonDriftInvestigate, "hybrid parity sat_flag==0 and drift < 1e-12", failures );
+        return failures;
+    }
+
+    bool run_hybrid_retina_loop( biocore::HybridBridge& bridge,
+                                 const biocore::MaliOpenCl3Backend& gpu_t0,
+                                 const RetinaRig& rig,
+                                 std::vector<double>& samples,
+                                 double& drift_max,
+                                 uint32_t& sat_max ) noexcept
+    {
+        Stimulus s {};
+        bool ok = true;
+        std::size_t i = 0U;
+        while ( ok && i < samples.size() )
+        {
+            const auto u = static_cast<uint32_t>( i );
+            const bool slow = ( ( i + 1U ) % kSlowStdpPeriod ) == 0U;
+            biocore::HybridStepConfig scfg {};
+            scfg.t0_cfg = make_step_config( slow ? 1U : 0U );
+            scfg.write_gate = true;
+            scfg.recall_gate = true;
+            scfg.replay_gate = false;
+            scfg.run_t1_plasticity = slow;
+            scfg.force_t1_quantize = slow;
+            fill_stimulus( s, u );
+            ok = produce_frame( rig, u );
+            biocore::HybridStepMetrics m {};
+            const auto t0 = Clock::now();
+            const bool stepped = bridge.step( scfg, s.batch, frame_fd( rig, u ), rig.fence, m ).ok();
+            samples[i] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+            const bool clean = biocore::invariant_telemetry_clean( gpu_t0.last_invariant_telemetry() );
+            ok = ok && stepped && clean && ( m.t0.nan_inf_detected == 0U ) && ( m.t1.sat_flag == 0U ) &&
+                 drain_fence( rig.fence );
+            drift_max = max_nan( drift_max, m.t0.ion_drift_max );
+            sat_max = std::max( sat_max, m.t1.sat_flag );
+            ++i;
+        }
+        return ok;
+    }
+
+    struct HybridSoakResult
+    {
+        LatencyStats lat {};
+        SoakProbe before {};
+        SoakProbe after {};
+        double mean_ms = 0.0;
+        double drift_max = 0.0;
+        uint32_t sat_max = 0U;
+        uint32_t w_hot_bytes = 0U;
+        std::size_t t1_bytes = 0U;
+        bool loop_ok = false;
+    };
+
+    int report_hybrid_soak( const HybridSoakResult& r,
+                            const float dt_t1,
+                            const std::size_t steps,
+                            const bool enforce_soak_resources )
+    {
+        const double t1_mib = static_cast<double>( r.t1_bytes ) / ( 1024.0 * 1024.0 );
+        std::cout << "  [hybrid dt_T1=" << dt_t1 << " ms, steps=" << steps << ", T1=" << kHybridSoakT1Neurons
+                  << "N, T1_mem=" << std::fixed << std::setprecision( 3 ) << t1_mib << " MiB, W_hot="
+                  << r.w_hot_bytes << " B]\n";
+        print_latency_row( dt_t1 == biocore::kAdexDt05Ms ? "hybrid T0+Ret+15K dt=0.5" : "hybrid T0+Ret+15K dt=1.0",
+                           r.lat );
+        std::cout << "  mean_ms=" << r.mean_ms << " (" << ( r.mean_ms * 10.0 ) << "% @ 100 Hz), rss_kb "
+                  << r.before.rss_kb << " -> " << r.after.rss_kb << ", fds " << r.before.open_fds << " -> "
+                  << r.after.open_fds << ", sat_flag=" << r.sat_max << ", ion_drift_max=" << std::scientific
+                  << r.drift_max << std::defaultfloat << '\n';
+
+        int failures = 0;
+        expect( r.loop_ok, "hybrid warm-up + soak completed without error", failures );
+        expect( r.sat_max == 0U, "hybrid sat_flag == 0", failures );
+        expect( r.drift_max < kIonDriftInvestigate, "hybrid ion_drift_max < 1e-12", failures );
+        expect( r.w_hot_bytes <= kHybridMaxWHotBytes, "hybrid W_hot <= 768 KiB", failures );
+        expect( r.t1_bytes <= kHybridMaxT1MemBytes, "hybrid T1 device memory <= 8.0 MiB", failures );
+        if ( enforce_soak_resources )
+        {
+            expect( r.before.rss_kb > 0 && r.after.rss_kb == r.before.rss_kb, "hybrid soak RSS growth == 0", failures );
+            expect( r.before.open_fds > 0 && r.after.open_fds == r.before.open_fds, "hybrid soak FD growth == 0",
+                    failures );
+            expect( r.lat.minflt == 0 && r.lat.majflt == 0, "hybrid soak page faults 0/0 on calling thread", failures );
+        }
+        return failures;
+    }
+
+    int run_hybrid_soak_case( const std::string& cache_dir,
+                              const RetinaRig& rig,
+                              const float dt_t1,
+                              const std::size_t steps,
+                              const bool enforce_soak_resources )
+    {
+        biocore::AdexTier1Topology topo {};
+        if ( !biocore::build_balanced_kwta_topology( kHybridSoakT1Neurons, kHybridT1Fanout, kHybridT1IextPa, topo ) )
+        {
+            return 1;
+        }
+        const biocore::BioBackendInitConfig icfg = make_retina_init_config( cache_dir );
+        biocore::MaliOpenCl3Backend gpu_t0;
+        if ( !gpu_t0.init( icfg ).ok() )
+        {
+            return 1;
+        }
+        const biocore::MaliOclSharedContext shared = gpu_t0.shared_ocl_context();
+        biocore::AdexTier1Backend gpu_t1( biocore::AdexBackendKind::MaliOpenCl3 );
+        if ( !gpu_t1.init( make_hybrid_t1_cfg( kHybridSoakT1Neurons, dt_t1, cache_dir, &shared ), topo ).ok() )
+        {
+            return 1;
+        }
+        biocore::HybridBridgeConfig bcfg {};
+        bcfg.t1_dt_ms = dt_t1;
+        biocore::HybridBridge bridge;
+        if ( !bridge.init_mali( bcfg, gpu_t0, gpu_t1 ).ok() )
+        {
+            return 1;
+        }
+
+        std::vector<double> warm( kStage2WarmupSteps, 0.0 );
+        std::vector<double> samples( steps, 0.0 );
+        double warm_drift = 0.0;
+        double drift_max = 0.0;
+        uint32_t warm_sat = 0U;
+        uint32_t sat_max = 0U;
+        const bool warm_ok = run_hybrid_retina_loop( bridge, gpu_t0, rig, warm, warm_drift, warm_sat );
+        HybridSoakResult r {};
+        r.before = take_probe( true );
+        r.loop_ok = warm_ok && run_hybrid_retina_loop( bridge, gpu_t0, rig, samples, drift_max, sat_max );
+        r.after = take_probe( false );
+
+        double sum_ms = 0.0;
+        for ( const double v : samples )
+        {
+            sum_ms += v;
+        }
+        r.mean_ms = samples.empty() ? 0.0 : ( sum_ms / static_cast<double>( samples.size() ) );
+        std::sort( samples.begin(), samples.end() );
+        r.lat.p50 = nearest_rank( samples, 0.50 );
+        r.lat.p95 = nearest_rank( samples, 0.95 );
+        r.lat.p99 = nearest_rank( samples, 0.99 );
+        r.lat.max = samples.back();
+        r.lat.minflt = r.after.ru_thread.ru_minflt - r.before.ru_thread.ru_minflt;
+        r.lat.majflt = r.after.ru_thread.ru_majflt - r.before.ru_thread.ru_majflt;
+        r.drift_max = max_nan( drift_max, warm_drift );
+        r.sat_max = std::max( sat_max, warm_sat );
+        r.w_hot_bytes = gpu_t0.w_hot_bytes();
+        r.t1_bytes = gpu_t1.total_device_bytes();
+        return report_hybrid_soak( r, dt_t1, steps, enforce_soak_resources );
+    }
+
+    int run_hybrid_mode( const std::string& cache_dir )
+    {
+        print_environment();
+        std::cout << "[hybrid parity] 256N T0 <-> 4096N T1 (shared cl_context + in-order queue)\n";
+        int failures = run_hybrid_parity_case( cache_dir, biocore::kAdexDt05Ms );
+        failures += run_hybrid_parity_case( cache_dir, biocore::kAdexDt10Ms );
+
+        RetinaRig rig {};
+        if ( !open_rig( rig ) )
+        {
+            release_rig( rig );
+            std::cerr << "  FAIL hybrid retina dma-buf rig setup failed\n";
+            return kExitFail;
+        }
+        std::cout << "[hybrid soak] 256N T0 + Retina Y8 dma-buf + 15000N trainable T1 (10k soak dt_T1=0.5 ms)\n";
+        failures += run_hybrid_soak_case( cache_dir, rig, biocore::kAdexDt05Ms, kSoakSteps, true );
+        std::cout << "[hybrid dt_T1=1.0 ms] 256N T0 + Retina Y8 dma-buf + 15000N trainable T1 (1k timed)\n";
+        failures += run_hybrid_soak_case( cache_dir, rig, biocore::kAdexDt10Ms, kHybridDt10Steps, false );
+        release_rig( rig );
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " hybrid failures=" << failures << '\n';
+        return failures == 0 ? kExitOk : kExitFail;
+    }
+
     int run_bench( const std::string& cache_dir )
     {
         print_environment();
@@ -1670,17 +1979,18 @@ int main( int argc, char** argv )
 {
     try
     {
-        // Exactly: --cache-dir <dir> [--verify-dd-oracle | --verify-blowup-canary]; anything else fails closed.
+        // Exactly: --cache-dir <dir> [--verify-dd-oracle | --verify-blowup-canary | --hybrid]; else fails closed.
         const std::vector<std::string> args( argv, argv + argc );
         const bool shape_ok = args.size() == 3U || args.size() == 4U;
         const std::string flag = shape_ok ? args[1] : std::string();
         const std::string cache_dir = shape_ok ? args[2] : std::string();
         const bool oracle = args.size() == 4U && args[3] == "--verify-dd-oracle";
         const bool blowup = args.size() == 4U && args[3] == "--verify-blowup-canary";
-        if ( flag != "--cache-dir" || cache_dir.empty() || ( args.size() == 4U && !oracle && !blowup ) )
+        const bool hybrid = args.size() == 4U && args[3] == "--hybrid";
+        if ( flag != "--cache-dir" || cache_dir.empty() || ( args.size() == 4U && !oracle && !blowup && !hybrid ) )
         {
             std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> "
-                         "[--verify-dd-oracle|--verify-blowup-canary]\n";
+                         "[--verify-dd-oracle|--verify-blowup-canary|--hybrid]\n";
             return kExitBadCli;
         }
         if ( oracle )
@@ -1690,6 +2000,10 @@ int main( int argc, char** argv )
         if ( blowup )
         {
             return run_blowup_canary_mode( cache_dir );
+        }
+        if ( hybrid )
+        {
+            return run_hybrid_mode( cache_dir );
         }
         return run_bench( cache_dir );
     }

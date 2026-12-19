@@ -56,6 +56,18 @@ namespace biocore
         std::array<uint64_t, kMaliProfCommands> end_ns {};
     };
 
+    // Opaque OpenCL handles exported for zero-copy Tier 0 <-> Tier 1 bridging (PR-W1-03).
+    // All pointers are borrowed from MaliOpenCl3Backend; callers must retain if extending lifetime.
+    struct MaliOclSharedContext
+    {
+        void* device = nullptr;
+        void* context = nullptr;
+        void* queue = nullptr;
+        void* buf_d_ring = nullptr;
+        uint32_t delay_ring_depth = 0u;
+        bool profiling_enabled = false;
+    };
+
     struct MaliOclDeviceHandles
     {
         void* device = nullptr;
@@ -183,6 +195,8 @@ namespace biocore
         uint16_t active_synapses() const noexcept { return active_synapses_; }
         uint32_t w_hot_bytes() const noexcept { return w_hot_bytes_; }
         uint64_t tick_count() const noexcept { return tick_count_; }
+        uint32_t delay_ring_cursor() const noexcept { return delay_ring_cursor_; }
+        MaliOclSharedContext shared_ocl_context() const noexcept;
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
         // Valid only with BioBackendInitConfig::ocl_profiling; otherwise every slot stays valid == 0.
         const MaliStepProfile& last_step_profile() const noexcept { return last_profile_; }

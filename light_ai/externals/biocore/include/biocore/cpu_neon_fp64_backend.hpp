@@ -270,6 +270,8 @@ namespace biocore
         double compute_live_ion_drift_max() const noexcept;
         uint16_t comps_per_neuron() const noexcept { return comps_per_neuron_; }
         uint32_t delay_ring_depth() const noexcept { return delay_ring_depth_; }
+        uint32_t delay_ring_cursor() const noexcept { return delay_ring_cursor_; }
+        const uint64_t* delay_ring_data() const noexcept { return d_ring_.empty() ? nullptr : d_ring_.data(); }
         const std::vector<double>& w_init_view() const noexcept { return w_init_; }
         const std::vector<double>& w_late_view() const noexcept { return w_late_; }
         const std::vector<uint8_t>& prune_streak_view() const noexcept { return prune_streak_; }

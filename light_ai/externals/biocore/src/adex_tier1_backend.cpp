@@ -487,6 +487,7 @@ namespace biocore
             n_neurons_ = 0u;
             n_edges_ = 0u;
             sat_flag_ = 0u;
+            last_spike_count_ = 0u;
             total_device_bytes_ = 0u;
             device_name_.clear();
             v_.clear();
@@ -518,6 +519,7 @@ namespace biocore
             std::swap( lr_da_, other.lr_da_ );
             std::swap( w_max_pa_, other.w_max_pa_ );
             std::swap( sat_flag_, other.sat_flag_ );
+            std::swap( last_spike_count_, other.last_spike_count_ );
             std::swap( total_device_bytes_, other.total_device_bytes_ );
             device_name_.swap( other.device_name_ );
             v_.swap( other.v_ );
@@ -550,6 +552,14 @@ namespace biocore
             {
                 return make_status( Errc::Invalid, "AdexTier1Backend: invalid topology or parameters" );
             }
+            const bool any_shared = ( cfg.shared_ocl_device != nullptr ) || ( cfg.shared_ocl_context != nullptr ) ||
+                                    ( cfg.shared_ocl_queue != nullptr );
+            const bool all_shared = ( cfg.shared_ocl_device != nullptr ) && ( cfg.shared_ocl_context != nullptr ) &&
+                                    ( cfg.shared_ocl_queue != nullptr );
+            if ( any_shared && ( ( kind_ != AdexBackendKind::MaliOpenCl3 ) || !all_shared ) )
+            {
+                return make_status( Errc::Invalid, "AdexTier1Backend: invalid shared OpenCL handles" );
+            }
 
             n_neurons_ = cfg.n_neurons;
             n_edges_ = static_cast<uint32_t>( topo.csr_syn_packed.size() );
@@ -562,6 +572,7 @@ namespace biocore
             lr_da_ = cfg.lr_da;
             w_max_pa_ = cfg.w_max_pa;
             sat_flag_ = 0u;
+            last_spike_count_ = 0u;
             total_device_bytes_ = compute_device_bytes( n_neurons_, n_edges_, use_uq64_ );
 
             const std::size_t n = n_neurons_;
@@ -794,6 +805,7 @@ namespace biocore
             {
                 step_cpu_plasticity( da, step_cfg.write_gate, step_cfg.force_quantize );
             }
+            last_spike_count_ = active_spikes;
             out_metrics.spike_count = spike_count;
             out_metrics.sat_flag = sat_flag_;
             out_metrics.firing_rate_pct =
@@ -821,6 +833,55 @@ namespace biocore
                 return Status{};
             }
             return read_snapshot_ocl( out_snap );
+        }
+
+        AdexOclResidentBuffers AdexTier1Backend::ocl_resident_buffers() const noexcept
+        {
+            if ( !initialized_ || ( kind_ != AdexBackendKind::MaliOpenCl3 ) )
+            {
+                return AdexOclResidentBuffers{};
+            }
+            return AdexOclResidentBuffers {
+                ocl_.context,
+                ocl_.queue,
+                ocl_.program,
+                ocl_.b_i_exc_q,
+                ocl_.b_spike_list,
+                ocl_.b_spike_count,
+                ocl_.b_sat_flag,
+            };
+        }
+
+        Status AdexTier1Backend::inject_cpu_exc_current_q( const uint32_t neuron_idx, const uint64_t delta_q ) noexcept
+        {
+            if ( !initialized_ || ( kind_ != AdexBackendKind::CpuFp32 ) || ( neuron_idx >= n_neurons_ ) )
+            {
+                return make_status( Errc::Invalid, "AdexTier1Backend::inject_cpu_exc_current_q invalid state or index" );
+            }
+            if ( delta_q == 0uLL )
+            {
+                return Status{};
+            }
+            const uint64_t max_acc = use_uq64_ ? std::numeric_limits<uint64_t>::max()
+                                               : static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() );
+            const uint64_t cur = i_exc_q_[neuron_idx];
+            if ( ( delta_q > max_acc ) || ( cur > ( max_acc - delta_q ) ) )
+            {
+                i_exc_q_[neuron_idx] = max_acc;
+                sat_flag_ |= 1u;
+                return Status{};
+            }
+            i_exc_q_[neuron_idx] = cur + delta_q;
+            return Status{};
+        }
+
+        const uint32_t* AdexTier1Backend::cpu_spike_list() const noexcept
+        {
+            if ( !initialized_ || ( kind_ != AdexBackendKind::CpuFp32 ) || spike_list_.empty() )
+            {
+                return nullptr;
+            }
+            return spike_list_.data();
         }
 
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
@@ -1004,8 +1065,45 @@ namespace biocore
             return Status{};
         }
 
-        Status AdexTier1Backend::init_ocl( const AdexTier1Config& cfg, const AdexTier1Topology& topo )
+        Status AdexTier1Backend::init_ocl_context_and_queue( const AdexTier1Config& cfg )
         {
+            if ( cfg.shared_ocl_context != nullptr )
+            {
+                cl_device_id dev = static_cast<cl_device_id>( cfg.shared_ocl_device );
+                cl_context ctx = static_cast<cl_context>( cfg.shared_ocl_context );
+                cl_command_queue q = static_cast<cl_command_queue>( cfg.shared_ocl_queue );
+                std::array<char, 256> name_buf {};
+                std::size_t name_len = 0u;
+                cl_context q_ctx = nullptr;
+                cl_device_id q_dev = nullptr;
+                cl_command_queue_properties q_props = 0u;
+                const bool q_ok =
+                    ( clGetCommandQueueInfo( q, CL_QUEUE_CONTEXT, sizeof( q_ctx ), &q_ctx, nullptr ) == CL_SUCCESS ) &&
+                    ( clGetCommandQueueInfo( q, CL_QUEUE_DEVICE, sizeof( q_dev ), &q_dev, nullptr ) == CL_SUCCESS ) &&
+                    ( clGetCommandQueueInfo( q, CL_QUEUE_PROPERTIES, sizeof( q_props ), &q_props, nullptr ) ==
+                      CL_SUCCESS ) &&
+                    ( q_ctx == ctx ) && ( q_dev == dev ) &&
+                    ( ( q_props & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE ) == 0u );
+                if ( !q_ok || ( clGetDeviceInfo( dev, CL_DEVICE_NAME, name_buf.size() - 1u, name_buf.data(),
+                                                 &name_len ) != CL_SUCCESS ) )
+                {
+                    return make_status( Errc::Invalid, "AdexTier1Backend: invalid or out-of-order shared OpenCL handles" );
+                }
+                if ( clRetainContext( ctx ) != CL_SUCCESS )
+                {
+                    return make_status( Errc::Failed, "AdexTier1Backend: clRetainContext failed" );
+                }
+                ocl_.context = ctx;
+                if ( clRetainCommandQueue( q ) != CL_SUCCESS )
+                {
+                    return make_status( Errc::Failed, "AdexTier1Backend: clRetainCommandQueue failed" );
+                }
+                ocl_.queue = q;
+                ocl_.device = dev;
+                device_name_ = std::string( name_buf.data() );
+                return Status{};
+            }
+
             cl_platform_id plat = nullptr;
             cl_device_id dev = nullptr;
             if ( !select_gpu( plat, dev, device_name_ ) )
@@ -1029,7 +1127,16 @@ namespace biocore
                 return make_status( Errc::Failed, "AdexTier1Backend: clCreateCommandQueueWithProperties failed" );
             }
             ocl_.queue = q;
+            return Status{};
+        }
 
+        Status AdexTier1Backend::init_ocl( const AdexTier1Config& cfg, const AdexTier1Topology& topo )
+        {
+            const Status cq_st = init_ocl_context_and_queue( cfg );
+            if ( !cq_st.ok() )
+            {
+                return cq_st;
+            }
             const Status pk_st = init_ocl_program_and_kernels( cfg );
             if ( !pk_st.ok() )
             {
@@ -1131,6 +1238,7 @@ namespace biocore
             }
 
             sat_flag_ = sat;
+            last_spike_count_ = std::min( spk, n_neurons_ );
             out_metrics.spike_count = spk;
             out_metrics.sat_flag = sat;
             out_metrics.firing_rate_pct = ( 100.0 * static_cast<double>( spk ) ) / static_cast<double>( n_neurons_ );
@@ -1187,6 +1295,11 @@ namespace biocore
         bool AdexTier1Backend::create_ocl_kernels( void* /*prog_ptr*/ ) noexcept { return false; }
 
         void AdexTier1Backend::release_ocl() noexcept { ocl_ = OclHandles {}; }
+
+        Status AdexTier1Backend::init_ocl_context_and_queue( const AdexTier1Config& /*cfg*/ )
+        {
+            return make_status( Errc::Invalid, "AdexTier1Backend: OpenCL unavailable in CPU build" );
+        }
 
         Status AdexTier1Backend::init_ocl( const AdexTier1Config& /*cfg*/, const AdexTier1Topology& /*topo*/ )
         {

@@ -1268,6 +1268,22 @@ namespace biocore
         decltype( syn_canonical_to_slot_ ) {}.swap( syn_canonical_to_slot_ );
     }
 
+    MaliOclSharedContext MaliOpenCl3Backend::shared_ocl_context() const noexcept
+    {
+        if ( !initialized_ )
+        {
+            return MaliOclSharedContext{};
+        }
+        return MaliOclSharedContext {
+            ocl_.device,
+            ocl_.context,
+            ocl_.queue,
+            ocl_.buf_d_ring,
+            delay_ring_depth_,
+            ocl_profiling_,
+        };
+    }
+
     bool MaliOpenCl3Backend::holds_production_state() const noexcept
     {
         return initialized_ && active_neurons_ >= kMinProductionConnectomeNeurons;
