@@ -28,7 +28,7 @@ namespace
     constexpr uint32_t kDefaultFanout = 40u;
     constexpr float kDefaultIextPa = 600.0f;
     constexpr uint32_t kParityNeurons = 4096u;
-    constexpr std::size_t kParitySteps = 20u;
+    constexpr std::size_t kParitySteps = 32u;
     constexpr std::size_t kGateCheckSteps = 24u;
     constexpr float kParityVmLimitMv = 1.0e-3f;
     constexpr float kParityWLimitPa = 1.0e-2f;
@@ -236,12 +236,12 @@ namespace
     biocore::AdexTier1StepConfig make_parity_step_cfg( const std::size_t step_idx ) noexcept
     {
         biocore::AdexTier1StepConfig sc {};
-        sc.da_delta = ( ( step_idx % 2u ) == 0u ) ? 0.20f : -0.10f;
+        sc.da_delta = ( ( ( step_idx / 4u ) % 2u ) == 0u ) ? 0.20f : -0.10f;
         sc.write_gate = ( ( step_idx % 5u ) != 2u );
         sc.recall_gate = ( ( step_idx % 6u ) != 1u );
         sc.replay_gate = ( ( step_idx % 5u ) == 2u );
         sc.run_plasticity = ( ( step_idx % 4u ) == 3u );
-        sc.force_quantize = ( step_idx == ( kParitySteps - 1u ) );
+        sc.force_quantize = ( step_idx == ( kParitySteps - 2u ) );
         return sc;
     }
 
