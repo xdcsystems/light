@@ -65,7 +65,6 @@ namespace biocore
         void* queue = nullptr;
         void* buf_d_ring = nullptr;
         uint32_t delay_ring_depth = 0u;
-        bool profiling_enabled = false;
     };
 
     struct MaliOclDeviceHandles
@@ -196,6 +195,7 @@ namespace biocore
         uint32_t w_hot_bytes() const noexcept { return w_hot_bytes_; }
         uint64_t tick_count() const noexcept { return tick_count_; }
         uint32_t delay_ring_cursor() const noexcept { return delay_ring_cursor_; }
+        uint64_t init_generation() const noexcept { return init_generation_; }
         MaliOclSharedContext shared_ocl_context() const noexcept;
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
         // Valid only with BioBackendInitConfig::ocl_profiling; otherwise every slot stays valid == 0.
@@ -265,6 +265,7 @@ namespace biocore
         uint32_t max_fused_ticks_ { 20u };
         uint32_t w_hot_bytes_ { 0u };
         uint64_t tick_count_ { 0uLL };
+        uint64_t init_generation_ { 0uLL };
         uint64_t retina_use_counter_ { 0uLL };
         RetinaGeometry retina_geo_ {};
         bool ocl_profiling_ { false };

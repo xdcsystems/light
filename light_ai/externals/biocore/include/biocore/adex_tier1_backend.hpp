@@ -145,6 +145,7 @@ namespace biocore
             float dt_ms() const noexcept { return dt_ms_; }
             uint32_t sat_flag() const noexcept { return sat_flag_; }
             uint32_t last_spike_count() const noexcept { return last_spike_count_; }
+            uint64_t init_generation() const noexcept { return init_generation_; }
             AdexOclResidentBuffers ocl_resident_buffers() const noexcept;
             Status inject_cpu_exc_current_q( uint32_t neuron_idx, uint64_t delta_q ) noexcept;
             const uint32_t* cpu_spike_list() const noexcept;
@@ -215,6 +216,7 @@ namespace biocore
             float w_max_pa_ = kAdexMaxWeightPa;
             uint32_t sat_flag_ = 0u;
             uint32_t last_spike_count_ = 0u;
+            uint64_t init_generation_ = 0uLL;
             std::size_t total_device_bytes_ = 0u;
             std::string device_name_ = "CPU-FP32-Ref";
 

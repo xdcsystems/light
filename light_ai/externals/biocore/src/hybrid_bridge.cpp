@@ -152,11 +152,21 @@ namespace biocore
             t1_to_t0_gain_na_ = 0.0f;
             t1_to_t0_max_na_ = 0.0f;
             max_ion_drift_ = kHybridMaxIonDrift;
+            t0_init_gen_ = 0uLL;
+            t1_init_gen_ = 0uLL;
+            t1_n_neurons_ = 0u;
+            t0_cpu_ring_ptr_ = nullptr;
             t0_accum_steps_ = 0u;
             t0_accum_ticks_ = 0u;
             t0_window_cursor_ = 0u;
             pending_t1_plasticity_ = false;
             pending_t1_quantize_ = false;
+            pending_write_gate_ = false;
+            pending_recall_gate_ = false;
+            pending_replay_gate_ = false;
+            pending_da_sum_ = 0.0;
+            pending_plast_da_sum_ = 0.0;
+            pending_plast_count_ = 0u;
             last_sat_flag_ = 0u;
             last_ion_drift_max_ = 0.0;
             t1_to_t0_fb_na_.fill( 0.0f );
@@ -229,6 +239,10 @@ namespace biocore
             t1_dt_ms_ = cfg.t1_dt_ms;
             t0_steps_per_t1_ = steps_per_t1;
             t0_ring_depth_ = t0.delay_ring_depth();
+            t0_init_gen_ = t0.init_generation();
+            t1_init_gen_ = t1.init_generation();
+            t1_n_neurons_ = t1.n_neurons();
+            t0_cpu_ring_ptr_ = t0.delay_ring_data();
             t0_to_t1_gain_q_ = gain_q;
             t1_to_t0_gain_na_ = cfg.t1_to_t0_gain_na;
             t1_to_t0_max_na_ = cfg.t1_to_t0_max_na;
@@ -384,6 +398,9 @@ namespace biocore
             t1_dt_ms_ = cfg.t1_dt_ms;
             t0_steps_per_t1_ = steps_per_t1;
             t0_ring_depth_ = t0_ocl.delay_ring_depth;
+            t0_init_gen_ = t0.init_generation();
+            t1_init_gen_ = t1.init_generation();
+            t1_n_neurons_ = t1.n_neurons();
             t0_to_t1_gain_q_ = gain_q;
             t1_to_t0_gain_na_ = cfg.t1_to_t0_gain_na;
             t1_to_t0_max_na_ = cfg.t1_to_t0_max_na;
@@ -392,6 +409,51 @@ namespace biocore
             return Status{};
         }
 #endif
+
+        Status HybridBridge::verify_bindings() const noexcept
+        {
+            const bool t1_ok = ( t1_ != nullptr ) && t1_->initialized() &&
+                               ( t1_->init_generation() == t1_init_gen_ ) && ( t1_->n_neurons() == t1_n_neurons_ ) &&
+                               ( t1_->dt_ms() == t1_dt_ms_ );
+            if ( !t1_ok )
+            {
+                return make_status( Errc::Failed, "HybridBridge: Tier 1 backend was reset or re-initialized" );
+            }
+            if ( mode_ == HybridMode::Cpu )
+            {
+                const bool t0_ok = ( t0_cpu_ != nullptr ) && t0_cpu_->initialized() &&
+                                   ( t0_cpu_->init_generation() == t0_init_gen_ ) &&
+                                   ( t0_cpu_->active_neurons() == kHybridT0Neurons ) &&
+                                   ( t0_cpu_->delay_ring_depth() == t0_ring_depth_ ) &&
+                                   ( t0_cpu_->delay_ring_data() == t0_cpu_ring_ptr_ );
+                return t0_ok ? Status{}
+                             : make_status( Errc::Failed, "HybridBridge: CPU Tier 0 backend was reset or re-initialized" );
+            }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+            if ( mode_ == HybridMode::MaliOpenCl3 )
+            {
+                const bool t0_live = ( t0_mali_ != nullptr ) && t0_mali_->initialized() &&
+                                     ( t0_mali_->init_generation() == t0_init_gen_ ) &&
+                                     ( t0_mali_->active_neurons() == kHybridT0Neurons );
+                if ( !t0_live )
+                {
+                    return make_status( Errc::Failed, "HybridBridge: Mali Tier 0 backend was reset or re-initialized" );
+                }
+                const MaliOclSharedContext t0_ocl = t0_mali_->shared_ocl_context();
+                const AdexOclResidentBuffers t1_ocl = t1_->ocl_resident_buffers();
+                const bool handles_match =
+                    ( t0_ocl.context == ocl_.context ) && ( t0_ocl.queue == ocl_.queue ) &&
+                    ( t0_ocl.buf_d_ring == ocl_.t0_d_ring ) && ( t0_ocl.delay_ring_depth == t0_ring_depth_ ) &&
+                    ( t1_ocl.context == ocl_.context ) && ( t1_ocl.queue == ocl_.queue ) &&
+                    ( t1_ocl.b_i_exc_q == ocl_.t1_i_exc_q ) && ( t1_ocl.b_spike_list == ocl_.t1_spike_list ) &&
+                    ( t1_ocl.b_spike_count == ocl_.t1_spike_count ) && ( t1_ocl.b_sat_flag == ocl_.t1_sat_flag );
+                return handles_match
+                           ? Status{}
+                           : make_status( Errc::Failed, "HybridBridge: OpenCL handles diverged after re-init" );
+            }
+#endif
+            return make_status( Errc::Failed, "HybridBridge: invalid bridge mode" );
+        }
 
         Status HybridBridge::validate_step_cfg( const HybridStepConfig& step_cfg,
                                                 const SensorySpikeBatch& spikes ) const noexcept
@@ -473,17 +535,50 @@ namespace biocore
             return make_status( Errc::Failed, "HybridBridge: invalid mode" );
         }
 
-        Status HybridBridge::advance_t1_window( const HybridStepConfig& step_cfg,
-                                                const uint32_t window_cursor,
+        void HybridBridge::latch_t1_window_inputs( const HybridStepConfig& step_cfg, const uint32_t cursor_before ) noexcept
+        {
+            if ( t0_accum_steps_ == 0u )
+            {
+                t0_window_cursor_ = cursor_before;
+            }
+            t0_accum_ticks_ += step_cfg.t0_cfg.fused_k;
+            ++t0_accum_steps_;
+            pending_write_gate_ = pending_write_gate_ || step_cfg.write_gate;
+            pending_recall_gate_ = pending_recall_gate_ || step_cfg.recall_gate;
+            pending_replay_gate_ = pending_replay_gate_ || step_cfg.replay_gate;
+            pending_da_sum_ += static_cast<double>( step_cfg.t0_cfg.da_delta );
+            if ( step_cfg.run_t1_plasticity || step_cfg.force_t1_quantize )
+            {
+                pending_plast_da_sum_ += static_cast<double>( step_cfg.t0_cfg.da_delta );
+                ++pending_plast_count_;
+            }
+            pending_t1_plasticity_ = pending_t1_plasticity_ || step_cfg.run_t1_plasticity;
+            pending_t1_quantize_ = pending_t1_quantize_ || step_cfg.force_t1_quantize;
+        }
+
+        Status HybridBridge::advance_t1_window( const uint32_t window_cursor,
                                                 const uint32_t window_ticks,
                                                 HybridStepMetrics& next_metrics ) noexcept
         {
             const bool run_plast = pending_t1_plasticity_;
             const bool force_q = pending_t1_quantize_;
+            const bool write_g = pending_write_gate_;
+            const bool recall_g = pending_recall_gate_;
+            const bool replay_g = pending_replay_gate_;
+            const double da_mean = ( pending_plast_count_ > 0u )
+                                       ? ( pending_plast_da_sum_ / static_cast<double>( pending_plast_count_ ) )
+                                       : ( pending_da_sum_ / static_cast<double>( t0_accum_steps_ ) );
+            const float da_raw = static_cast<float>( da_mean );
             t0_accum_steps_ = 0u;
             t0_accum_ticks_ = 0u;
             pending_t1_plasticity_ = false;
             pending_t1_quantize_ = false;
+            pending_write_gate_ = false;
+            pending_recall_gate_ = false;
+            pending_replay_gate_ = false;
+            pending_da_sum_ = 0.0;
+            pending_plast_da_sum_ = 0.0;
+            pending_plast_count_ = 0u;
 
             const Status fwd_st = bridge_t0_to_t1( window_cursor, window_ticks );
             if ( !fwd_st.ok() )
@@ -493,10 +588,10 @@ namespace biocore
             }
 
             AdexTier1StepConfig t1_cfg {};
-            t1_cfg.da_delta = std::clamp( step_cfg.t0_cfg.da_delta, -kAdexDaClamp, kAdexDaClamp );
-            t1_cfg.write_gate = step_cfg.write_gate;
-            t1_cfg.recall_gate = step_cfg.recall_gate;
-            t1_cfg.replay_gate = step_cfg.replay_gate;
+            t1_cfg.da_delta = std::clamp( da_raw, -kAdexDaClamp, kAdexDaClamp );
+            t1_cfg.write_gate = write_g;
+            t1_cfg.recall_gate = recall_g;
+            t1_cfg.replay_gate = replay_g;
             t1_cfg.run_plasticity = run_plast;
             t1_cfg.force_quantize = force_q;
 
@@ -505,8 +600,8 @@ namespace biocore
             if ( !t1_st.ok() || ( t1_m.sat_flag != 0u ) )
             {
                 faulted_ = true;
-                last_sat_flag_ = ( t1_m.sat_flag != 0u ) ? t1_m.sat_flag : 1u;
-                return make_status( Errc::Failed, "HybridBridge: Tier 1 fault or sat_flag != 0 (fail-closed)" );
+                last_sat_flag_ = t1_m.sat_flag;
+                return !t1_st.ok() ? t1_st : make_status( Errc::Failed, "HybridBridge: Tier 1 sat_flag != 0 (fail-closed)" );
             }
             last_sat_flag_ = 0u;
 
@@ -532,6 +627,12 @@ namespace biocore
             {
                 return make_status( Errc::Failed, "HybridBridge::step: uninitialized or fault-latched" );
             }
+            const Status bind_st = verify_bindings();
+            if ( !bind_st.ok() )
+            {
+                faulted_ = true;
+                return bind_st;
+            }
             const Status v_st = validate_step_cfg( step_cfg, spikes );
             if ( !v_st.ok() )
             {
@@ -556,25 +657,21 @@ namespace biocore
             if ( !t0_st.ok() || physics_bad )
             {
                 faulted_ = true;
-                last_ion_drift_max_ = t0_m.ion_drift_max;
+                if ( physics_bad )
+                {
+                    last_ion_drift_max_ = t0_m.ion_drift_max;
+                }
                 return make_status( Errc::Failed, "HybridBridge: Tier 0 fault or ion drift > threshold (fail-closed)" );
             }
             last_ion_drift_max_ = t0_m.ion_drift_max;
 
-            if ( t0_accum_steps_ == 0u )
-            {
-                t0_window_cursor_ = cursor_before;
-            }
-            t0_accum_ticks_ += step_cfg.t0_cfg.fused_k;
-            ++t0_accum_steps_;
-            pending_t1_plasticity_ = pending_t1_plasticity_ || step_cfg.run_t1_plasticity;
-            pending_t1_quantize_ = pending_t1_quantize_ || step_cfg.force_t1_quantize;
+            latch_t1_window_inputs( step_cfg, cursor_before );
 
             HybridStepMetrics next_metrics {};
             next_metrics.t0 = t0_m;
             if ( t0_accum_steps_ >= t0_steps_per_t1_ )
             {
-                const Status t1_win_st = advance_t1_window( step_cfg, t0_window_cursor_, t0_accum_ticks_, next_metrics );
+                const Status t1_win_st = advance_t1_window( t0_window_cursor_, t0_accum_ticks_, next_metrics );
                 if ( !t1_win_st.ok() )
                 {
                     return t1_win_st;

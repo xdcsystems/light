@@ -1236,6 +1236,7 @@ namespace biocore
         }
         release_all_handles( ocl_ );
         initialized_ = false;
+        ++init_generation_;
         retina_use_counter_ = 0uLL;
         retina_geo_ = RetinaGeometry {};
         ocl_profiling_ = false;
@@ -1280,7 +1281,6 @@ namespace biocore
             ocl_.queue,
             ocl_.buf_d_ring,
             delay_ring_depth_,
-            ocl_profiling_,
         };
     }
 
@@ -1369,6 +1369,7 @@ namespace biocore
         host_prev_v_.swap( staging.host_prev_v );
         syn_canonical_to_slot_.swap( staging.syn_canonical_to_slot );
         initialized_ = true;
+        ++init_generation_;
         return {};
     }
 

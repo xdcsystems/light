@@ -209,7 +209,7 @@ namespace
         CHECK( t, t1.read_snapshot( snap_before ).ok() );
         for ( uint32_t s = 0u; s < 40u; ++s )
         {
-            // Request plasticity on even substep (s == 18), verify it latches and executes on odd substep (s == 19).
+            // Request plasticity on even substep (s == 38), verify it latches and executes on odd substep (s == 39).
             const bool req_plast = ( s == 38u );
             const biocore::HybridStepConfig scfg = make_step_cfg( 0.25f, true, true, false, req_plast );
             biocore::HybridStepMetrics m {};
@@ -407,6 +407,176 @@ namespace
         CHECK_EQ( t, sentinel.t0.spike_count, 333u );
         CHECK_EQ( t, sentinel.t1.spike_count, 444u );
     }
+    struct Dt10SubstepCase
+    {
+        bool plast_38 = false;
+        bool quant_38 = false;
+        bool write_38 = true;
+        float da_38 = 0.25f;
+        bool plast_39 = false;
+        bool write_39 = true;
+        float da_39 = 0.25f;
+        bool expect_up = true;
+    };
+
+    void run_dt10_substep_case( TestRun& t, const Dt10SubstepCase& tc )
+    {
+        biocore::CpuNeonFp64Backend t0;
+        CHECK( t, t0.init( make_t0_cfg() ).ok() );
+        biocore::AdexTier1Topology topo {};
+        CHECK( t, biocore::build_balanced_kwta_topology( kTestT1Neurons, kTestT1Fanout, 600.0f, topo ) );
+        biocore::AdexTier1Backend t1( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, t1.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt10Ms ), topo ).ok() );
+
+        biocore::HybridBridgeConfig bcfg {};
+        bcfg.t1_dt_ms = biocore::kAdexDt10Ms;
+        biocore::HybridBridge bridge;
+        CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
+
+        biocore::AdexTier1StateSnapshot snap_before {};
+        CHECK( t, t1.read_snapshot( snap_before ).ok() );
+        const biocore::SensorySpikeBatch empty {};
+        for ( uint32_t s = 0u; s < 40u; ++s )
+        {
+            const bool is38 = ( s == 38u );
+            const bool is39 = ( s == 39u );
+            const float da = is38 ? tc.da_38 : ( is39 ? tc.da_39 : 0.25f );
+            const bool wg = is38 ? tc.write_38 : ( is39 ? tc.write_39 : true );
+            const bool rp = is38 ? tc.plast_38 : ( is39 ? tc.plast_39 : false );
+            biocore::HybridStepConfig scfg = make_step_cfg( da, wg, true, false, rp );
+            scfg.force_t1_quantize = is38 ? tc.quant_38 : false;
+            biocore::HybridStepMetrics m {};
+            CHECK( t, bridge.step( scfg, empty, -1, -1, m ).ok() );
+        }
+        biocore::AdexTier1StateSnapshot snap_after {};
+        CHECK( t, t1.read_snapshot( snap_after ).ok() );
+        std::size_t w_up = 0u;
+        std::size_t w_down = 0u;
+        for ( std::size_t e = 0u; e < snap_before.shadow_w.size(); ++e )
+        {
+            w_up += ( snap_after.shadow_w[e] > snap_before.shadow_w[e] ) ? 1u : 0u;
+            w_down += ( snap_after.shadow_w[e] < snap_before.shadow_w[e] ) ? 1u : 0u;
+        }
+        CHECK( t, tc.expect_up ? ( w_up > 0u ) : ( w_up == 0u ) );
+        CHECK_EQ( t, w_down, 0u );
+    }
+
+    void test_dt10_substep_plasticity_and_replay_gate( TestRun& t )
+    {
+        // All 3 Opus substep-change scenarios preserve positive plasticity requested on substep 38.
+        run_dt10_substep_case( t, Dt10SubstepCase{ true, false, true, 0.25f, false, true, 0.0f, true } );
+        run_dt10_substep_case( t, Dt10SubstepCase{ true, false, true, 0.25f, false, false, 0.25f, true } );
+        run_dt10_substep_case( t, Dt10SubstepCase{ true, false, true, 0.25f, false, true, -0.25f, true } );
+        // force_t1_quantize-only on substep 38 also latches DA without tearing against substep 39.
+        run_dt10_substep_case( t, Dt10SubstepCase{ false, true, true, 0.25f, false, false, -0.25f, true } );
+        // Dual plasticity (+0.25 on 38, -0.25 on 39) averages symmetrically to net 0.0.
+        run_dt10_substep_case( t, Dt10SubstepCase{ true, false, true, 0.25f, true, true, -0.25f, false } );
+        // write_gate OR-accumulation preserves substep 38 write_gate=true when substep 39 sets false.
+        run_dt10_substep_case( t, Dt10SubstepCase{ false, false, true, 0.0f, true, false, 0.25f, true } );
+
+        // Verify replay_gate OR-accumulation across dt_T1=1.0 ms window alters Tier 1 membrane voltage.
+        biocore::AdexTier1Topology topo {};
+        CHECK( t, biocore::build_balanced_kwta_topology( kTestT1Neurons, kTestT1Fanout, 320.0f, topo ) );
+        biocore::CpuNeonFp64Backend t0_a;
+        biocore::CpuNeonFp64Backend t0_b;
+        CHECK( t, t0_a.init( make_t0_cfg() ).ok() );
+        CHECK( t, t0_b.init( make_t0_cfg() ).ok() );
+        biocore::AdexTier1Backend t1_a( biocore::AdexBackendKind::CpuFp32 );
+        biocore::AdexTier1Backend t1_b( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, t1_a.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt10Ms ), topo ).ok() );
+        CHECK( t, t1_b.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt10Ms ), topo ).ok() );
+
+        biocore::HybridBridgeConfig bcfg {};
+        bcfg.t1_dt_ms = biocore::kAdexDt10Ms;
+        biocore::HybridBridge br_a;
+        biocore::HybridBridge br_b;
+        CHECK( t, br_a.init_cpu( bcfg, t0_a, t1_a ).ok() );
+        CHECK( t, br_b.init_cpu( bcfg, t0_b, t1_b ).ok() );
+        const biocore::SensorySpikeBatch empty {};
+        for ( uint32_t s = 0u; s < 2u; ++s )
+        {
+            biocore::HybridStepMetrics ma {};
+            biocore::HybridStepMetrics mb {};
+            CHECK( t, br_a.step( make_step_cfg( 0.0f, false, true, false, false ), empty, -1, -1, ma ).ok() );
+            CHECK( t, br_b.step( make_step_cfg( 0.0f, false, true, ( s == 0u ), false ), empty, -1, -1, mb ).ok() );
+        }
+        biocore::AdexTier1StateSnapshot sa {};
+        biocore::AdexTier1StateSnapshot sb {};
+        CHECK( t, t1_a.read_snapshot( sa ).ok() );
+        CHECK( t, t1_b.read_snapshot( sb ).ok() );
+        CHECK( t, sa.v != sb.v );
+    }
+
+    void test_reinit_invalidates_bridge( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend t0;
+        CHECK( t, t0.init( make_t0_cfg() ).ok() );
+        biocore::AdexTier1Topology topo {};
+        CHECK( t, biocore::build_balanced_kwta_topology( kTestT1Neurons, kTestT1Fanout, 320.0f, topo ) );
+        biocore::AdexTier1Backend t1( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, t1.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt05Ms ), topo ).ok() );
+
+        const biocore::HybridBridgeConfig bcfg {};
+        biocore::HybridBridge bridge;
+        CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
+
+        // Reset + re-init Tier 0 with a shallower delay ring (min_delay=2 -> depth=32 vs 512).
+        t0.reset();
+        biocore::BioBackendInitConfig small_ring_cfg = make_t0_cfg();
+        small_ring_cfg.min_axonal_delay_ticks = 2u;
+        CHECK( t, t0.init( small_ring_cfg ).ok() );
+
+        biocore::HybridStepMetrics sentinel {};
+        sentinel.t0.spike_count = 111u;
+        const biocore::SensorySpikeBatch empty {};
+        CHECK( t, !bridge.step( make_step_cfg( 0.0f, false, true, false, false ), empty, -1, -1, sentinel ).ok() );
+        CHECK( t, bridge.faulted() );
+        CHECK_EQ( t, sentinel.t0.spike_count, 111u );
+
+        // Re-bind cleanly, then same-config T0 re-init -> isolates t0_init_gen_ check.
+        t0.reset();
+        CHECK( t, t0.init( make_t0_cfg() ).ok() );
+        CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
+        t0.reset();
+        CHECK( t, t0.init( make_t0_cfg() ).ok() );
+        CHECK( t, !bridge.step( make_step_cfg( 0.0f, false, true, false, false ), empty, -1, -1, sentinel ).ok() );
+        CHECK( t, bridge.faulted() );
+        CHECK_EQ( t, sentinel.t0.spike_count, 111u );
+
+        // Re-bind cleanly, then re-init Tier 1 -> must also fail closed.
+        CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
+        CHECK( t, t1.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt05Ms ), topo ).ok() );
+        CHECK( t, !bridge.step( make_step_cfg( 0.0f, false, true, false, false ), empty, -1, -1, sentinel ).ok() );
+        CHECK( t, bridge.faulted() );
+        CHECK_EQ( t, sentinel.t0.spike_count, 111u );
+    }
+
+    void test_nan_da_and_t0_nan_fail_closed( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend t0;
+        CHECK( t, t0.init( make_t0_cfg() ).ok() );
+        biocore::AdexTier1Topology topo {};
+        CHECK( t, biocore::build_balanced_kwta_topology( kTestT1Neurons, kTestT1Fanout, 320.0f, topo ) );
+        biocore::AdexTier1Backend t1( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, t1.init( make_t1_cfg( kTestT1Neurons, biocore::kAdexDt05Ms ), topo ).ok() );
+
+        const biocore::HybridBridgeConfig bcfg {};
+        biocore::HybridBridge bridge;
+        CHECK( t, bridge.init_cpu( bcfg, t0, t1 ).ok() );
+
+        biocore::HybridStepMetrics sentinel {};
+        sentinel.t0.spike_count = 555u;
+        const biocore::SensorySpikeBatch empty {};
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        CHECK( t, !bridge.step( make_step_cfg( qnan, false, true, false, false ), empty, -1, -1, sentinel ).ok() );
+        CHECK( t, !bridge.faulted() );
+        CHECK_EQ( t, sentinel.t0.spike_count, 555u );
+
+        t0.debug_set_vm( 0u, static_cast<double>( qnan ) );
+        CHECK( t, !bridge.step( make_step_cfg( 0.0f, false, true, false, false ), empty, -1, -1, sentinel ).ok() );
+        CHECK( t, bridge.faulted() );
+        CHECK_EQ( t, sentinel.t0.spike_count, 555u );
+    }
 }  // namespace
 
 void test_hybrid_bridge( TestRun& t )
@@ -418,4 +588,7 @@ void test_hybrid_bridge( TestRun& t )
     test_bg_t1_to_t0_isolation( t );
     test_fail_closed_and_no_error_mutation( t );
     test_ion_drift_fail_closed( t );
+    test_dt10_substep_plasticity_and_replay_gate( t );
+    test_reinit_invalidates_bridge( t );
+    test_nan_da_and_t0_nan_fail_closed( t );
 }

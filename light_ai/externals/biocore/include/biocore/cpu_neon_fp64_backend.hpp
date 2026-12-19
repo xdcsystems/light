@@ -271,6 +271,7 @@ namespace biocore
         uint16_t comps_per_neuron() const noexcept { return comps_per_neuron_; }
         uint32_t delay_ring_depth() const noexcept { return delay_ring_depth_; }
         uint32_t delay_ring_cursor() const noexcept { return delay_ring_cursor_; }
+        uint64_t init_generation() const noexcept { return init_generation_; }
         const uint64_t* delay_ring_data() const noexcept { return d_ring_.empty() ? nullptr : d_ring_.data(); }
         const std::vector<double>& w_init_view() const noexcept { return w_init_; }
         const std::vector<double>& w_late_view() const noexcept { return w_late_; }
@@ -351,6 +352,7 @@ namespace biocore
         uint32_t delay_ring_cursor_ = 0u;
         uint32_t w_hot_bytes_ = 0u;
         uint64_t tick_count_ = 0uLL;
+        uint64_t init_generation_ = 0uLL;
         double last_dt_ms_ = 0.05;
         uint32_t last_fused_k_ = 10u;
 

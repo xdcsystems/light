@@ -483,6 +483,7 @@ namespace biocore
         {
             release_ocl();
             initialized_ = false;
+            ++init_generation_;
             use_uq64_ = false;
             n_neurons_ = 0u;
             n_edges_ = 0u;
@@ -620,7 +621,9 @@ namespace biocore
             {
                 return st;
             }
+            const uint64_t next_gen = init_generation_ + 1uLL;
             swap_state( staged );
+            init_generation_ = next_gen;
             return Status{};
         }
 

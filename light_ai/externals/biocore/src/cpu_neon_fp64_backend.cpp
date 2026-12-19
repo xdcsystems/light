@@ -291,7 +291,9 @@ namespace biocore
 
     void CpuNeonFp64Backend::reset() noexcept
     {
+        const uint64_t next_gen = init_generation_ + 1uLL;
         *this = CpuNeonFp64Backend{};
+        init_generation_ = next_gen;
     }
 
     Status CpuNeonFp64Backend::init( const BioBackendInitConfig& cfg )
@@ -367,6 +369,7 @@ namespace biocore
         }
         tmp.curator_ = curator_;
         tmp.initialized_ = true;
+        tmp.init_generation_ = init_generation_ + 1uLL;
         *this = std::move( tmp );
         return {};
     }
@@ -1423,6 +1426,7 @@ namespace biocore
         last_dt_ms_ = snap.last_dt_ms;
         last_fused_k_ = snap.last_fused_k;
         initialized_ = true;
+        ++init_generation_;
         // last_telemetry_ is intentionally preserved so callers can inspect the triggering fault flags.
         return {};
     }
@@ -1749,6 +1753,7 @@ namespace biocore
             return make_status( Errc::NoMemory, "biocore .bion v15 import CSR allocation failed" );  // live state untouched
         }
         tmp.sync_prev_soma_v();
+        tmp.init_generation_ = init_generation_ + 1uLL;
 
         *this = std::move( tmp );
         return {};

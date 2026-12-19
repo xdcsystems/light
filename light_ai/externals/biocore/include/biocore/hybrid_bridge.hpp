@@ -82,20 +82,29 @@ namespace biocore
             ~HybridBridge() noexcept;
 
             // Binds initialized CPU Tier 0 (256N) and CPU Tier 1 (4K..15K, matching t1_dt_ms).
+            // Contract: resetting or re-initializing either backend invalidates the bridge; subsequent step()
+            // calls fail closed until init_cpu() is called again.
             Status init_cpu( const HybridBridgeConfig& cfg, CpuNeonFp64Backend& t0, AdexTier1Backend& t1 ) noexcept;
 
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
             // Binds initialized Mali OpenCL Tier 0 (256N) and Mali OpenCL Tier 1 (4K..15K, sharing Tier 0's
             // cl_context and plain in-order cl_command_queue). Retains all borrowed OpenCL objects.
+            // Contract: resetting or re-initializing either backend invalidates the bridge; subsequent step()
+            // calls fail closed until init_mali() is called again.
             Status init_mali( const HybridBridgeConfig& cfg, MaliOpenCl3Backend& t0, AdexTier1Backend& t1 ) noexcept;
 #endif
 
-            // Runs one Tier 0 fused step (0.5 ms), bridges resident Tier 0 spikes -> Tier 1 when the dt_T1
+            // Runs one Tier 0 fused step (0.5 ms) and bridges Tier 0 -> Tier 1 -> Tier 0 when the dt_T1
             // cadence completes (1 step for dt_T1=0.5 ms, 2 steps for dt_T1=1.0 ms; zero-order hold on
-            // cortical feedback across substeps, OR-latched plasticity/quantize flags), forwards da_delta and
-            // all 3 gates (write/recall/replay) into Tier 1, and reduces Tier 1 feedback strictly into
-            // Tier 0 cortical neurons [0, 208). Fail-closed on sat_flag != 0, ion_drift_max > max_ion_drift,
-            // nan_inf_detected != 0, or any backend/OpenCL runtime error; never mutates out_metrics on error.
+            // cortical feedback across substeps). Window semantics for dt_T1=1.0 ms: boolean triggers
+            // (run_t1_plasticity, force_t1_quantize) and gates (write_gate, recall_gate, replay_gate) are
+            // OR-accumulated across all substeps in the window; da_delta passed to Tier 1 is the arithmetic
+            // mean across substeps requesting run_t1_plasticity or force_t1_quantize when at least one
+            // substep triggers them (preventing a non-plasticity substep from erasing or flipping the sign),
+            // or the arithmetic mean across all substeps in the window otherwise. Reduces Tier 1 feedback
+            // strictly into Tier 0 cortical neurons [0, 208). Fail-closed on backend re-init/reset,
+            // sat_flag != 0, ion_drift_max > max_ion_drift, nan_inf_detected != 0, or any backend/OpenCL
+            // runtime error; never mutates out_metrics on error.
             Status step( const HybridStepConfig& step_cfg,
                          const SensorySpikeBatch& spikes,
                          int retina_y8_dma_fd,
@@ -138,6 +147,7 @@ namespace biocore
                                          AdexBackendKind expected_kind,
                                          uint32_t& out_steps_per_t1,
                                          uint32_t& out_gain_q ) const noexcept;
+            Status verify_bindings() const noexcept;
             Status validate_step_cfg( const HybridStepConfig& step_cfg, const SensorySpikeBatch& spikes ) const noexcept;
             Status merge_t0_inputs( const SensorySpikeBatch& spikes, SensorySpikeBatch& out_batch ) noexcept;
             Status run_t0_step( const FastStepConfig& t0_cfg,
@@ -146,8 +156,8 @@ namespace biocore
                                 int retina_release_fence_fd,
                                 uint32_t& out_cursor_before,
                                 FastStepMetrics& out_t0 ) noexcept;
-            Status advance_t1_window( const HybridStepConfig& step_cfg,
-                                      uint32_t window_cursor,
+            void latch_t1_window_inputs( const HybridStepConfig& step_cfg, uint32_t cursor_before ) noexcept;
+            Status advance_t1_window( uint32_t window_cursor,
                                       uint32_t window_ticks,
                                       HybridStepMetrics& next_metrics ) noexcept;
             Status bridge_t0_to_t1( uint32_t base_cursor, uint32_t tick_count ) noexcept;
@@ -180,11 +190,22 @@ namespace biocore
             float t1_to_t0_max_na_ = 0.0f;
             double max_ion_drift_ = kHybridMaxIonDrift;
 
+            uint64_t t0_init_gen_ = 0uLL;
+            uint64_t t1_init_gen_ = 0uLL;
+            uint32_t t1_n_neurons_ = 0u;
+            const uint64_t* t0_cpu_ring_ptr_ = nullptr;
+
             uint32_t t0_accum_steps_ = 0u;
             uint32_t t0_accum_ticks_ = 0u;
             uint32_t t0_window_cursor_ = 0u;
             bool pending_t1_plasticity_ = false;
             bool pending_t1_quantize_ = false;
+            bool pending_write_gate_ = false;
+            bool pending_recall_gate_ = false;
+            bool pending_replay_gate_ = false;
+            double pending_da_sum_ = 0.0;
+            double pending_plast_da_sum_ = 0.0;
+            uint32_t pending_plast_count_ = 0u;
 
             uint32_t last_sat_flag_ = 0u;
             double last_ion_drift_max_ = 0.0;
