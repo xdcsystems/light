@@ -12,6 +12,7 @@
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "npu/dup_context_tag.hpp"
+#include "npu/rknn_tensor_attr.hpp"
 
 class RknnEngine : private NonCopyable<RknnEngine>
 {
@@ -41,12 +42,15 @@ public:
       , in_dma_( std::move( o.in_dma_ ) )
       , in_is_dma32_( std::move( o.in_is_dma32_ ) )
       , out_mems_( std::move( o.out_mems_ ) )
+      , queried_in_attr_( o.queried_in_attr_ )
       , in_attr_( o.in_attr_ )
+      , queried_out_attrs_( std::move( o.queried_out_attrs_ ) )
       , out_attrs_( std::move( o.out_attrs_ ) )
       , in_w_( o.in_w_ )
       , in_h_( o.in_h_ )
       , in_c_( o.in_c_ )
       , in_stride_bytes_( o.in_stride_bytes_ )
+      , input_layout_( o.input_layout_ )
       , log_( o.log_ )
     {
         o.ctx_ = 0;
@@ -58,29 +62,38 @@ public:
         o.in_h_ = 0;
         o.in_c_ = 0;
         o.in_stride_bytes_ = 0;
+        o.input_layout_ = InputLayout::Rgb888Image;
     }
 
     RknnEngine& operator=( RknnEngine&& ) = delete;
 
-    Status setup_io( bool keep_native_outputs = false, int input_slots = 1 );
-    Status setup_io_shared( const TensorSet& shared_inputs, bool keep_native_outputs = false );
+    Status setup_io( bool keep_native_outputs = false,
+                     int input_slots = 1,
+                     InputLayout layout = InputLayout::Rgb888Image,
+                     bool require_dma32 = true );
+    Status setup_io_shared( const TensorSet& shared_inputs,
+                            bool keep_native_outputs = false,
+                            InputLayout layout = InputLayout::Rgb888Image,
+                            bool require_dma32 = true );
     Status bind_input_slot( int slot ) noexcept;
     [[nodiscard]] Status sync_output( size_t i ) const noexcept;
     // Before a run() on an input slot that RGA filled: brackets the slot's buffer with DMA_BUF_IOCTL_SYNC (read) and
     // drops its CPU cache lines (dma::cache_drop, DC CIVAC). No-op for an invalid or unallocated slot.
     // https://docs.kernel.org/driver-api/dma-buf.html
     void sync_input_from_device( int slot ) const noexcept;
+    // Before a run() on an input slot that CPU wrote (e.g. GenericTensor audio/EC buffers): brackets the slot's buffer
+    // with DMA_BUF_IOCTL_SYNC (write) and cleans its CPU cache lines (dma::cache_clean, DC CVAC). No-op if invalid.
+    void sync_input_to_device( int slot ) const noexcept;
     Status run() const;
 
-    // Pin inference to NPU core(s) via rknn_set_core_mask. mask: an rknn_core_mask
-    // value -- RKNN_NPU_CORE_AUTO (0) keeps the runtime default (no call, ok);
-    // RKNN_NPU_CORE_0 / _1 / _2 (1/2/4, the pool's per-core pins), _0_1 (3) and
-    // _0_1_2 (7) are passed on (Failed with the SDK code if the call fails);
-    // any other value: Invalid "invalid core mask", no call.
+    // Pin inference to NPU core(s) via rknn_set_core_mask. mask: an explicit rknn_core_mask
+    // value -- RKNN_NPU_CORE_0 / _1 / _2 (1/2/4), _0_1 (3), or _0_1_2 (7).
+    // RKNN_NPU_CORE_AUTO (0) and any other value fail closed with Errc::Invalid (no SDK call).
     Status set_core_mask( unsigned mask ) const;
 
     TensorRef input_tensor( int slot ) const noexcept;
     uint32_t input_stride_bytes() const noexcept { return in_stride_bytes_; }
+    InputLayout input_layout() const noexcept { return input_layout_; }
 
     const rknn_tensor_attr& input_attr() const { return in_attr_; }
     // Model input geometry -- parsed from the native tensor layout (NHWC or NCHW);
@@ -126,13 +139,16 @@ private:
     void query_attrs();
     void parse_input_dims();
     void release_io();
-    Status alloc_input_slot( int slot, uint32_t in_size, bool& warned_fallback );
-    // The input row width in pixels (queried w_stride or the tight width), or
-    // Unsupported when it is not RGB888 rows RGA can read.
-    Status input_row( int& row_px ) const;
-    Status prepare_input_attr( uint32_t& out_in_size, uint32_t& out_row_bytes );
-    Status setup_outputs( bool keep_native_outputs );
-    Status finish_setup_io( bool keep_native_outputs, uint32_t row_bytes );
+    Status alloc_input_slot( int slot, uint32_t in_size, bool require_dma32, bool& warned_fallback );
+    Status prepare_input_attr( rknn_tensor_attr& out_attr,
+                               uint32_t& out_in_size,
+                               uint32_t& out_row_bytes,
+                               InputLayout layout ) const;
+    Status setup_outputs( bool keep_native_outputs, std::vector<rknn_tensor_attr>& out_bound_attrs );
+    Status finish_setup_io( rknn_tensor_attr& candidate_in_attr,
+                            InputLayout candidate_layout,
+                            bool keep_native_outputs,
+                            uint32_t row_bytes );
 
 private:
     rknn_context ctx_ = 0;
@@ -142,11 +158,14 @@ private:
     // nonzero = the slot's buffer comes from the system-dma32 heap.
     std::vector<uint8_t> in_is_dma32_;
     std::vector<rknn_tensor_mem*> out_mems_;
+    rknn_tensor_attr queried_in_attr_ {};
     rknn_tensor_attr in_attr_ {};
+    std::vector<rknn_tensor_attr> queried_out_attrs_;
     std::vector<rknn_tensor_attr> out_attrs_;
     int in_w_ = 0;
     int in_h_ = 0;
     int in_c_ = 0;
     uint32_t in_stride_bytes_ = 0;
+    InputLayout input_layout_ = InputLayout::Rgb888Image;
     const Log& log_;  // owned by main(); outlives every engine
 };

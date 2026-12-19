@@ -16,6 +16,7 @@ int main( int argc, char** argv )
         { "box_math", &test_box_math },
         { "fp16", &test_fp16 },
         { "rga_limits", &test_rga_limits },
+        { "rknn_tensor_attr", &test_rknn_tensor_attr },
         { "fixed_fmt", &test_fixed_fmt },
         { "line_scan", &test_line_scan },
         { "yolo_decoder", &test_yolo_decoder },

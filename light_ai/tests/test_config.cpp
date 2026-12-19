@@ -103,8 +103,9 @@ namespace
         CHECK( t, error_text( { "--cal-interval", "x" }, "invalid value for --cal-interval: 'x' (expected 1..10000)\n" ) );
         CHECK( t, error_text( { "--conf", "1.5" }, "invalid value for --conf: '1.5' (expected 0.0..1.0)\n" ) );
         CHECK( t, error_text( { "--iou", "-0.1" }, "invalid value for --iou: '-0.1' (expected 0.0..1.0)\n" ) );
-        CHECK( t, error_text( { "--pool", "2" }, "invalid value for --pool: '2' (expected 0|1|3)\n" ) );
-        CHECK( t, error_text( { "--core", "5" }, "invalid value for --core: '5' (expected 0|1|2|3|4|7)\n" ) );
+        CHECK( t, error_text( { "--pool", "4" }, "invalid value for --pool: '4' (expected 0|1|2|3)\n" ) );
+        CHECK( t, error_text( { "--core", "5" }, "invalid value for --core: '5' (expected 1|2|3|4|7)\n" ) );
+        CHECK( t, error_text( { "--core", "0" }, "invalid value for --core: '0' (expected 1|2|3|4|7)\n" ) );
         CHECK( t, error_text( { "--net-port", "0" }, "invalid value for --net-port: '0' (expected 1..65535)\n" ) );
         CHECK( t, error_text( { "--net-fps", "121" }, "invalid value for --net-fps: '121' (expected 0..120)\n" ) );
         CHECK( t, error_text( { "--net-bitrate", "999" }, "invalid value for --net-bitrate: '999' (expected 1000..100000 kbps)\n" ) );
@@ -166,8 +167,8 @@ namespace
                                                               "a file cannot turn a flag off -- remove the line\n" + rejected_line ) );
         }
         {
-            const TempIni ini( "pool = 2\n" );
-            CHECK( t, error_text( { "--config", ini.path() }, "invalid value for --pool: '2' (expected 0|1|3)\n"
+            const TempIni ini( "pool = 4\n" );
+            CHECK( t, error_text( { "--config", ini.path() }, "invalid value for --pool: '4' (expected 0|1|2|3)\n"
                                                               "config: rejected value (key 'pool')\n" + rejected_line ) );
         }
         {
@@ -515,8 +516,23 @@ namespace
     }
 }  // namespace
 
+namespace
+{
+    void test_pool_two_options( TestRun& t )
+    {
+        Cli cli_flag;
+        CHECK( t, parse( cli_flag, { "--pool", "2" } ) == CliOptions::ParseStatus::Run );
+        CHECK( t, cli_flag.config().infer.pool == 2 && cli_flag.config().infer.core == 1 );
+        const TempIni ini( "pool = 2\n" );
+        Cli cli_ini;
+        CHECK( t, parse( cli_ini, { "--config", ini.path() } ) == CliOptions::ParseStatus::Run );
+        CHECK( t, cli_ini.config().infer.pool == 2 && cli_ini.config().infer.core == 1 );
+    }
+}  // namespace
+
 void test_config( TestRun& t )
 {
+    test_pool_two_options( t );
     check_parse_enum( t );
     check_log_level( t );
     check_stage6_options( t );
@@ -538,7 +554,7 @@ void test_config( TestRun& t )
         CHECK( t, parse( cli, {} ) == Status::Run );
         const Config& c = cli.config();
         CHECK( t, c.sources.size() == 1 && c.sources[0].kind == SourceKind::V4L2 && c.sources[0].uri == "/dev/video20" );
-        CHECK( t, c.frames == 0 && c.infer.pool == 0 && c.infer.core == 0 );
+        CHECK( t, c.frames == 0 && c.infer.pool == 0 && c.infer.core == 1 );
         CHECK( t, !c.stream.enabled && !c.stream.h264 && !c.stream.cpu_draw && !c.cal.dump_one );
         CHECK( t, c.stream.port == 1234 && c.stream.fps == 25 && c.stream.bitrate_kbps == 12000 );
         CHECK_NEAR( t, c.infer.conf_thr, 0.25f, 1e-6f );
@@ -582,7 +598,8 @@ void test_config( TestRun& t )
     CHECK( t, rejected( { "--conf", "abc" } ) );
     CHECK( t, rejected( { "--conf", "nan" } ) );
     CHECK( t, rejected( { "--iou", "-0.1" } ) );
-    CHECK( t, rejected( { "--pool", "2" } ) );
+    CHECK( t, rejected( { "--pool", "4" } ) );
+    CHECK( t, rejected( { "--core", "0" } ) );
     CHECK( t, rejected( { "--core", "5" } ) );
     CHECK( t, rejected( { "--net-port", "70000" } ) );
     CHECK( t, rejected( { "--net-fps", "121" } ) );
@@ -669,7 +686,7 @@ void test_config( TestRun& t )
         CHECK( t, rejected( { "--config", flag_off.path() } ) );
     }
     {
-        const TempIni bad_value( "pool = 2\n" );
+        const TempIni bad_value( "pool = 4\n" );
         CHECK( t, rejected( { "--config", bad_value.path() } ) );
     }
     {

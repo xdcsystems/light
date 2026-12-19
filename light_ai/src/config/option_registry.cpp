@@ -122,7 +122,7 @@ namespace
     bool apply_core( Config& c, const char* v )
     {
         int n = 0;
-        if ( !parse_int( v, &n ) || ( n != 0 && n != 1 && n != 2 && n != 3 && n != 4 && n != 7 ) )
+        if ( !parse_int( v, &n ) || ( n != 1 && n != 2 && n != 3 && n != 4 && n != 7 ) )
             return false;
         c.infer.core = n;
         return true;
@@ -207,7 +207,7 @@ namespace
     bool apply_pool( Config& c, const char* v )
     {
         int n = 0;
-        if ( !parse_int( v, &n ) || ( n != 0 && n != 1 && n != 3 ) )
+        if ( !parse_int( v, &n ) || ( n != 0 && n != 1 && n != 2 && n != 3 ) )
             return false;
         c.infer.pool = n;
         return true;
@@ -226,7 +226,7 @@ namespace
         { "--conf",         { true, "confidence threshold 0.0..1.0", "0.0..1.0",
                               +[]( Config& c, const char* v ) { return set_float_01( v, c.infer.conf_thr ); } } },
         { "--config",       { true, "INI config file (key = value); applied BEFORE the CLI options", nullptr, &apply_config } },
-        { "--core",         { true, "NPU cores: 0 auto, 1/2/4 = core 0/1/2, 3 (0+1), 7 (0+1+2); ignored with --pool > 1", "0|1|2|3|4|7",
+        { "--core",         { true, "NPU cores: 1/2/4 = core 0/1/2, 3 (0+1), 7 (0+1+2); ignored with --pool > 1", "1|2|3|4|7",
                               &apply_core } },
         { "--cpu-draw",     { false, "draw boxes on CPU (A/B vs GPU drawer)", nullptr,
                               +[]( Config& c, const char* ) { return set_flag( c.stream.cpu_draw ); } } },
@@ -261,7 +261,7 @@ namespace
                               +[]( Config& c, const char* v ) { return set_int( v, 1, 65535, c.stream.port ); } } },
         { "--net-src",      { true, "network pull source: http:// MJPEG or rtsp:// H.264 (repeatable)",
                               "http://host:port/path or rtsp://host[:port]/path", &apply_net_src } },
-        { "--pool",         { true, "NPU context pool: 0|1 = single context (baseline), 3 = one engine per core", "0|1|3",
+        { "--pool",         { true, "NPU context pool: 0|1 = single context, 2 = cores 0+1 (core 2 free), 3 = cores 0+1+2", "0|1|2|3",
                               &apply_pool } },
         { "--rtsp-jitter-ms", { true, "rtsp:// jitter buffer, 0..500 ms; auto 150 ms when rtsp:// is configured, pass 0 to disable",
                               "0..500", &apply_rtsp_jitter_ms } },

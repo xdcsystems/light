@@ -4,10 +4,11 @@
 // another source's slow/wedged frame, while same-source frames stay ordered).
 //
 // Mode, picked once from InferConfig::pool:
-//   pool < 3 -> 1 worker, 1 slot: the legacy synchronous path;
-//   pool 3   -> 3 workers (one per NPU core), 6 tensor slots: overlapped
+//   pool 0/1 -> 1 worker, 1 slot: the legacy synchronous path (core = cfg.core);
+//   pool 2   -> 2 workers (NPU core 0 + core 1), 4 tensor slots: vision mode
+//               leaving NPU core 2 physically untouched for light-ai-voice;
+//   pool 3   -> 3 workers (one per NPU core 0/1/2), 6 tensor slots: overlapped
 //               RGA resize, NPU inference, and output GPU/H.264 consumption.
-// 2 is rejected by the CLI; anything below 3 maps to 1 worker / 1 slot.
 //
 // Threading: all public pipeline methods run on the pipeline thread -- fifo_,
 // next_slot_, and last_lb_ have no lock by design. Workers pop slot indices
@@ -78,6 +79,11 @@ namespace inference_pool_detail
         while ( !engines.empty() )
             engines.pop_back();
     }
+
+    constexpr int pool_worker_count( const int pool, const int max_workers ) noexcept
+    {
+        return ( pool >= 2 ) ? std::clamp( pool, 2, max_workers ) : 1;
+    }
 }  // namespace inference_pool_detail
 
 template <typename Engine, typename Decode>
@@ -103,8 +109,8 @@ public:
       : decoders_ { { decode, decode, decode } }
       , log_( log )
       , opts_( opts )
-      , n_workers_( cfg.pool >= kMaxWorkers ? kMaxWorkers : 1 )
-      , n_slots_( n_workers_ >= kMaxWorkers ? kMaxSlots : 1 )
+      , n_workers_( inference_pool_detail::pool_worker_count( cfg.pool, kMaxWorkers ) )
+      , n_slots_( n_workers_ >= 2 ? ( 2 * n_workers_ ) : 1 )
       , infer_core_( cfg.core )
     {
         for ( int s = 0; s < n_slots_; ++s )
@@ -159,11 +165,11 @@ public:
     }
 
     // Mutex serializing rknn_run() on NPU core 2 whenever Re-ID may share that core
-    // with a pool engine: pool == 3 (engines_[2]), or pool == 1 with core == 0 (AUTO)
-    // or core == 7 (0+1+2) (engines_[0]). Nullptr when Re-ID runs on a disjoint core.
+    // with a pool engine: pool == 3 (engines_[2]), or pool <= 1 with core == 7 (0+1+2).
+    // Nullptr for pool == 2 (cores 0+1 only) or any other disjoint core mask.
     light_ai::platform::PiMutex* shared_reid_mutex() const noexcept
     {
-        if ( n_workers_ >= kMaxWorkers || ( n_workers_ == 1 && ( infer_core_ == 0 || infer_core_ == 7 ) ) )
+        if ( n_workers_ >= kMaxWorkers || ( n_workers_ == 1 && infer_core_ == 7 ) )
             return &core2_run_mx_;
         return nullptr;
     }
@@ -357,17 +363,14 @@ private:
         return popped;
     }
 
-    // Pool of one keeps cfg.core verbatim (0 = AUTO: no call -- the A/B
-    // baseline is untouched); the 3-pool pins one engine per core.
+    // Pool of one applies cfg.core unconditionally (core 0 fails closed);
+    // pool 2 pins engines to cores 0+1, and pool 3 pins engines to cores 0+1+2.
     void set_core_masks( int core )
     {
         if ( n_workers_ == 1 )
         {
-            if ( core != 0 )
-            {
-                throw_on( engines_[0].set_core_mask( static_cast<unsigned>( core ) ), "rknn set_core_mask" );
-                log_.info() << "npu: core mask 0x" << std::hex << core << std::dec << "\n";
-            }
+            throw_on( engines_[0].set_core_mask( static_cast<unsigned>( core ) ), "rknn set_core_mask" );
+            log_.info() << "npu: core mask 0x" << std::hex << core << std::dec << "\n";
             return;
         }
         constexpr std::array<unsigned, kMaxWorkers> core_masks { 1U, 2U, 4U };  // NPU core 0 / 1 / 2
@@ -473,7 +476,7 @@ private:
         if ( !job.rga_ok )
             return;  // the tensor holds no valid frame: the NPU is skipped
         const bool share_core = ( n_workers_ >= kMaxWorkers && w == kMaxWorkers - 1 ) ||
-                ( n_workers_ == 1 && ( infer_core_ == 0 || infer_core_ == 7 ) );
+                ( n_workers_ == 1 && infer_core_ == 7 );
         const auto t0 = Timings::clk::now();
         const Status run_st = run_engine( eng, share_core );
         out.infer_ms = ms( t0, Timings::clk::now() );
