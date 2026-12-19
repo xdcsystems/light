@@ -1689,6 +1689,16 @@ namespace
         return true;
     }
 
+    bool check_hybrid_init( const char* what, const Status& st )
+    {
+        if ( !st.ok() )
+        {
+            print_status( what, st );
+            return false;
+        }
+        return true;
+    }
+
     struct HybridParityStats
     {
         uint64_t t0_cpu_spk = 0U;
@@ -1741,15 +1751,18 @@ namespace
         biocore::CpuNeonFp64Backend cpu_t0;
         biocore::MaliOpenCl3Backend gpu_t0;
         const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
-        if ( !cpu_t0.init( icfg ).ok() || !gpu_t0.init( icfg ).ok() )
+        if ( !check_hybrid_init( "hybrid parity cpu_t0.init", cpu_t0.init( icfg ) ) ||
+             !check_hybrid_init( "hybrid parity gpu_t0.init", gpu_t0.init( icfg ) ) )
         {
             return 1;
         }
         const biocore::MaliOclSharedContext shared = gpu_t0.shared_ocl_context();
         biocore::AdexTier1Backend cpu_t1( biocore::AdexBackendKind::CpuFp32 );
         biocore::AdexTier1Backend gpu_t1( biocore::AdexBackendKind::MaliOpenCl3 );
-        if ( !cpu_t1.init( make_hybrid_t1_cfg( kHybridParityT1Neurons, dt_t1, cache_dir, nullptr ), topo ).ok() ||
-             !gpu_t1.init( make_hybrid_t1_cfg( kHybridParityT1Neurons, dt_t1, cache_dir, &shared ), topo ).ok() )
+        if ( !check_hybrid_init( "hybrid parity cpu_t1.init",
+                                 cpu_t1.init( make_hybrid_t1_cfg( kHybridParityT1Neurons, dt_t1, cache_dir, nullptr ), topo ) ) ||
+             !check_hybrid_init( "hybrid parity gpu_t1.init",
+                                 gpu_t1.init( make_hybrid_t1_cfg( kHybridParityT1Neurons, dt_t1, cache_dir, &shared ), topo ) ) )
         {
             return 1;
         }
@@ -1757,7 +1770,8 @@ namespace
         bcfg.t1_dt_ms = dt_t1;
         biocore::HybridBridge br_cpu;
         biocore::HybridBridge br_gpu;
-        if ( !br_cpu.init_cpu( bcfg, cpu_t0, cpu_t1 ).ok() || !br_gpu.init_mali( bcfg, gpu_t0, gpu_t1 ).ok() )
+        if ( !check_hybrid_init( "hybrid parity br_cpu.init_cpu", br_cpu.init_cpu( bcfg, cpu_t0, cpu_t1 ) ) ||
+             !check_hybrid_init( "hybrid parity br_gpu.init_mali", br_gpu.init_mali( bcfg, gpu_t0, gpu_t1 ) ) )
         {
             return 1;
         }
@@ -1876,20 +1890,21 @@ namespace
         }
         const biocore::BioBackendInitConfig icfg = make_retina_init_config( cache_dir );
         biocore::MaliOpenCl3Backend gpu_t0;
-        if ( !gpu_t0.init( icfg ).ok() )
+        if ( !check_hybrid_init( "hybrid soak gpu_t0.init", gpu_t0.init( icfg ) ) )
         {
             return 1;
         }
         const biocore::MaliOclSharedContext shared = gpu_t0.shared_ocl_context();
         biocore::AdexTier1Backend gpu_t1( biocore::AdexBackendKind::MaliOpenCl3 );
-        if ( !gpu_t1.init( make_hybrid_t1_cfg( kHybridSoakT1Neurons, dt_t1, cache_dir, &shared ), topo ).ok() )
+        if ( !check_hybrid_init( "hybrid soak gpu_t1.init",
+                                 gpu_t1.init( make_hybrid_t1_cfg( kHybridSoakT1Neurons, dt_t1, cache_dir, &shared ), topo ) ) )
         {
             return 1;
         }
         biocore::HybridBridgeConfig bcfg {};
         bcfg.t1_dt_ms = dt_t1;
         biocore::HybridBridge bridge;
-        if ( !bridge.init_mali( bcfg, gpu_t0, gpu_t1 ).ok() )
+        if ( !check_hybrid_init( "hybrid soak bridge.init_mali", bridge.init_mali( bcfg, gpu_t0, gpu_t1 ) ) )
         {
             return 1;
         }
