@@ -19,7 +19,7 @@ Single Source of Truth (SSOT) for `feat/bio-ai`. Keep this file strictly under *
 
 | Target | Status / Pinning | Role & Isolation Contract |
 |---|---|---|
-| `light_ai` | Active RT daemon (A76 `4-7` + A55 `0-3` I/O) | Single RT pipeline: V4L2/RTSP -> MPP -> RGA -> RKNN (`--pool 2` on `CORE_0/1`) + `BioEngine` + `.bion` A/B + telemetry SHM. Strictly `0 libsqlite3`. No separate `light-ai-core` daemon. |
+| `light_ai` | Active RT daemon (A76 `4-7` + A55 `0-3` I/O) | Current CV pipeline: V4L2/RTSP -> MPP -> RGA -> RKNN (`--pool 0|1|3`, default `3`). Planned W1/W5: `--pool 2` on `CORE_0/1` (`PR-W1-04`), `BioEngine` + `.bion` A/B + telemetry SHM (`PR-W5-01`). Strictly `0 libsqlite3`; no separate `light-ai-core` daemon. |
 | `light-ai-voice` | Planned Wave 2/4 (A55 `0-3`, `MemoryMax=1600M`) | Sole owner of `NPU CORE_2` (KWS/ASR/TTS), ALSA/VAD capture, `libsqlite3` (`episodic.db`/`knowledge.db` WAL on NVMe), and eMMC backup coordination. |
 | `light-ai-telemetry` | Active daemon (A55 `0-3`) | Read-only HTTP/SSE telemetry server (`modules/telemetry/`), zero AI/media/DB/OpenSSL deps. |
 | `light-ai-curiosity` | Planned Wave 4 (A55 `0-3`, `systemd` sandbox) | Isolated web-foraging service (`modules/curiosity/`, allowlist + SSRF guard + `lexbor`), writes to `untrusted_web` quarantine, emits `EventCuriosityNovelty` (`DA <= 0.25 * DA_social`, no direct STDP). |
@@ -29,13 +29,13 @@ Single Source of Truth (SSOT) for `feat/bio-ai`. Keep this file strictly under *
 ### Verified Test & Lint Counts (SSOT, `a6b10bd`)
 
 - **`light_ai_tests`:** `24,322 checks, 0 failed` (+ `biocore_soak_16n` `7/0`, `biocore_ion_soak_2h` `11/0`).
-- **`light_ai_tests_tsan`:** `6,398 checks, 0 failed` (`13` threaded suites).
+- **`light_ai_tests_tsan`:** `~6.4k checks, 0 failed` (`13` threaded suites).
 - **`scripts/tidy_run.sh`:** `PASS (0 findings: main + rules, self-test and rules-lint clean)`.
 - **`scripts/audit_licenses.sh`:** `PASS` (LGPLv3 FFmpeg, strict `DT_RPATH`, zero `orchestrator_evolution` leakage, `public-hygiene: PASS (0 hits)`).
 
 ### Verified RK3588 Hardware Benchmarks (`PR-W0-02` / `PR-W0-03`)
 
-Run configuration: `biocore_mali_bench --cache-dir /tmp/biocore_ocl_cache`, pinned with `taskset -c 4`, GPU locked at `1.0 GHz`, CPU4 at `2.256 GHz`:
+Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, pinned with `taskset -c 4`, GPU locked at `1.0 GHz`, CPU4 at `2.256 GHz`:
 
 | Stage | Workload | Latency (`p50` / `p99`) | Page Faults (min/maj) | Numerics & Parity | Soak Stability |
 |---|---|---|---|---|---|
@@ -82,6 +82,6 @@ Run configuration: `biocore_mali_bench --cache-dir /tmp/biocore_ocl_cache`, pinn
 |---|---|---|---|
 | 2026-12-19 | `a6b10bd` | `PR-W0-03` (`PR-T0-INIT-CURATOR-GUARD`) | Preserve `CuratorVoice` config and anti-spam backoff timers across `CpuNeonFp64Backend::init()` while keeping `reset()` full-clear |
 | 2026-12-19 | `7d60ad8` | `PR-W0-02` (`PR-FIX-G4-G5-G3`) | G4 retina BG `[208, 256)` mask, G5 DA-STDP `+/-0.25` clamp & gated `e_ij` consume, G3 GRN68 per-neuron `homeo_scale` on CPU + Mali (`38u` ABI) |
-| 2026-12-18 | `f3f92a1` | `PR-PERF-HH-1 v2` | `grn68 -expm1`, OpenCL ABI checks, Gronwall horizon, `adex_tier1_bench` |
-| 2026-12-18 | `b305953` | `PR-HORIZON-1` / `PR-PERF-MALI-1` | Gronwall horizon contract, Mali kernel perf tuning, `PR-STL-1`, `PR-NOEXCEPT-1`, `PR-ISA-1`, `PR-VERIFY-1`, `PR-DOCS-1` |
-| 2026-12-18 | `42b6c1c` | `PR-HARDEN-1` | 9 P0 + 26 P1 fixes across BioCore numerics/A-B persistence, telemetry hardening, IPC ring wraparound, and atomic `ocl_precompile` |
+| 2026-12-19 | `b0d65e4` / `81e5f59` | `adex_tier1_bench` / `PR-PERF-HH-1` | Tier 1 AdEx OpenCL bench, `grn68 -expm1`, OpenCL ABI checks |
+| 2026-12-19 | `40e73f5` / `8d3679e` | `PR-PERF-MALI-1` / `PR-HORIZON-1` | Mali kernel perf tuning and Gronwall horizon contract |
+| 2026-12-19 | `b305953` | `PR-RULES-1` | Expanded rules/lint gate following `PR-VERIFY-1`, `PR-ISA-1`, `PR-NOEXCEPT-1`, `PR-STL-1`, `PR-DOCS-1`, `PR-HARDEN-1` (`42b6c1c`) |
