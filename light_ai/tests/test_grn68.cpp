@@ -232,8 +232,8 @@ namespace
     {
         std::array<double, 3u * biocore::kGrnGeneCount> mat {};
         mat.fill( 0.5 );
-        constexpr std::size_t kHomeoSplit = biocore::kGrnGeneCount / 2u;
-        for ( std::size_t g = 0u; g < kHomeoSplit; ++g )
+        constexpr std::size_t homeo_split = biocore::kGrnGeneCount / 2u;
+        for ( std::size_t g = 0u; g < homeo_split; ++g )
         {
             mat[biocore::kGrnGeneCount + g] = 1.0;
             mat[( 2u * biocore::kGrnGeneCount ) + g] = 0.0;
@@ -251,7 +251,7 @@ namespace
         CHECK( t, hi.init( icfg ).ok() );
         for ( std::size_t n = 0u; n < 16u; ++n )
         {
-            for ( std::size_t g = 0u; g < kHomeoSplit; ++g )
+            for ( std::size_t g = 0u; g < homeo_split; ++g )
             {
                 lo.debug_set_grn( ( n * biocore::kGrnGeneCount ) + g, 0.0 );
                 hi.debug_set_grn( ( n * biocore::kGrnGeneCount ) + g, 1.0 );
@@ -286,7 +286,7 @@ namespace
         biocore::CpuRollbackState rb {};
         CHECK( t, lo.init_rollback_state( rb ).ok() );
         lo.capture_rollback_state( rb );
-        for ( std::size_t g = 0u; g < kHomeoSplit; ++g )
+        for ( std::size_t g = 0u; g < homeo_split; ++g )
         {
             lo.debug_set_grn( g, 1.0 );
         }

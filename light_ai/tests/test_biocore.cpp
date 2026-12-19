@@ -493,6 +493,31 @@ namespace
         CHECK_EQ( t, clock_cv.state().cooldown_remaining_ns, cd_after_back - biocore::kNsPerSec );
     }
 
+    bool has_nonzero_elig( const biocore::CpuNeonFp64Backend& backend )
+    {
+        for ( const double e : backend.e_ij_view() )
+        {
+            if ( e != 0.0 )
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void assert_weights_equal_and_elig_zero( TestRun& t,
+                                             const biocore::CpuNeonFp64Backend& a,
+                                             const biocore::CpuNeonFp64Backend& b )
+    {
+        const std::size_t n_syn = a.active_synapses();
+        for ( std::size_t idx = 0u; idx < n_syn; ++idx )
+        {
+            CHECK_EQ( t, a.synapse_weight( idx ), b.synapse_weight( idx ) );
+            CHECK_EQ( t, a.e_ij_view()[idx], 0.0 );
+            CHECK_EQ( t, b.e_ij_view()[idx], 0.0 );
+        }
+    }
+
     void check_g5_da_stdp_clamp_and_consume( TestRun& t )
     {
         biocore::CpuNeonFp64Backend clamped_ref {};
@@ -512,15 +537,7 @@ namespace
             CHECK( t, clamped_ref.step_fused( build_elig, drive, -1, -1, m_a ).ok() );
             CHECK( t, oversized.step_fused( build_elig, drive, -1, -1, m_b ).ok() );
         }
-        bool has_nonzero_elig = false;
-        for ( const double e : clamped_ref.e_ij_view() )
-        {
-            if ( e != 0.0 )
-            {
-                has_nonzero_elig = true;
-            }
-        }
-        CHECK( t, has_nonzero_elig );
+        CHECK( t, has_nonzero_elig( clamped_ref ) );
 
         // QuietWatch (da_stdp_gate == 0) must not mutate w_curr or consume e_ij.
         std::vector<double> w_before( clamped_ref.active_synapses(), 0.0 );
@@ -535,33 +552,14 @@ namespace
         {
             CHECK_EQ( t, clamped_ref.synapse_weight( idx ), w_before[idx] );
         }
-        bool has_nonzero_elig_after_gate_off = false;
-        for ( const double e : clamped_ref.e_ij_view() )
-        {
-            if ( e != 0.0 )
-            {
-                has_nonzero_elig_after_gate_off = true;
-            }
-        }
-        CHECK( t, has_nonzero_elig_after_gate_off );
+        CHECK( t, has_nonzero_elig( clamped_ref ) );
 
         // da_delta == +10.0 must clamp identically to +0.25 and consume e_ij to 0.0.
         const biocore::FastStepConfig step_clamped { 0.05, 10u, 0.25f, 1u, 1u, { 0u, 0u } };
         const biocore::FastStepConfig step_over { 0.05, 10u, 10.0f, 1u, 1u, { 0u, 0u } };
         CHECK( t, clamped_ref.step_fused( step_clamped, biocore::SensorySpikeBatch {}, -1, -1, m_a ).ok() );
         CHECK( t, oversized.step_fused( step_over, biocore::SensorySpikeBatch {}, -1, -1, m_b ).ok() );
-        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
-        {
-            CHECK_EQ( t, clamped_ref.synapse_weight( idx ), oversized.synapse_weight( idx ) );
-        }
-        for ( const double e : clamped_ref.e_ij_view() )
-        {
-            CHECK_EQ( t, e, 0.0 );
-        }
-        for ( const double e : oversized.e_ij_view() )
-        {
-            CHECK_EQ( t, e, 0.0 );
-        }
+        assert_weights_equal_and_elig_zero( t, clamped_ref, oversized );
 
         // Negative da_delta == -10.0 must clamp identically to -0.25 and consume e_ij to 0.0.
         for ( int step = 0; step < 8; ++step )
@@ -573,12 +571,7 @@ namespace
         const biocore::FastStepConfig step_neg_over { 0.05, 10u, -10.0f, 1u, 1u, { 0u, 0u } };
         CHECK( t, clamped_ref.step_fused( step_neg_clamped, biocore::SensorySpikeBatch {}, -1, -1, m_a ).ok() );
         CHECK( t, oversized.step_fused( step_neg_over, biocore::SensorySpikeBatch {}, -1, -1, m_b ).ok() );
-        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
-        {
-            CHECK_EQ( t, clamped_ref.synapse_weight( idx ), oversized.synapse_weight( idx ) );
-            CHECK_EQ( t, clamped_ref.e_ij_view()[idx], 0.0 );
-            CHECK_EQ( t, oversized.e_ij_view()[idx], 0.0 );
-        }
+        assert_weights_equal_and_elig_zero( t, clamped_ref, oversized );
     }
 }  // namespace
 

@@ -1787,39 +1787,10 @@ namespace biocore
         delay_ring_cursor_ = ( base_cursor + cfg.fused_k ) & ( delay_ring_depth_ - 1u );
         tick_count_ += cfg.fused_k;
 
-        const uint64_t slow_ticks = ( tick_count_ / kGrnSlowTickPeriodTicks ) - ( tick_before / kGrnSlowTickPeriodTicks );
-        if ( slow_ticks != 0uLL )
+        const Status slow_st = advance_slow_grn_and_sync( cfg.dt_ms, tick_before, base_cursor, mods_before, tel );
+        if ( !slow_st.ok() )
         {
-            const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * cfg.dt_ms * 1.0e-3;
-            grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
-            grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
-        }
-        tel.flags |= grn_flags_;
-        if ( ( tel.flags & kInvNonFinite ) != 0u )
-        {
-            tel.max_abs_vm = 0.0f;
-            tel.max_abs_dv_dt = 0.0f;
-        }
-        last_telemetry_ = tel;
-        if ( ( tel.flags & kInvNonFinite ) != 0u )
-        {
-            tick_count_ = tick_before;
-            delay_ring_cursor_ = base_cursor;
-            mods_ = mods_before;
-            initialized_ = false;
-            return make_status( Errc::Failed, "biocore MaliOpenCl3 non-finite GRN state after the slow tick" );
-        }
-        if ( slow_ticks != 0uLL )
-        {
-            const Status homeo_st = sync_homeo_scale_to_device();
-            if ( !homeo_st.ok() )
-            {
-                tick_count_ = tick_before;
-                delay_ring_cursor_ = base_cursor;
-                mods_ = mods_before;
-                initialized_ = false;
-                return homeo_st;
-            }
+            return slow_st;
         }
 
         FastStepMetrics metrics {};
@@ -1930,6 +1901,49 @@ namespace biocore
         if ( !ok )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3 homeo_scale upload failed" );
+        }
+        return {};
+    }
+
+    Status MaliOpenCl3Backend::advance_slow_grn_and_sync( const double dt_ms,
+                                                          const uint64_t tick_before,
+                                                          const uint32_t base_cursor,
+                                                          const NeuromodulatorState& mods_before,
+                                                          BioInvariantTelemetry& tel ) noexcept
+    {
+        const uint64_t slow_ticks = ( tick_count_ / kGrnSlowTickPeriodTicks ) - ( tick_before / kGrnSlowTickPeriodTicks );
+        if ( slow_ticks != 0uLL )
+        {
+            const double slow_dt_s = static_cast<double>( slow_ticks * kGrnSlowTickPeriodTicks ) * dt_ms * 1.0e-3;
+            grn68_slow_tick_matrix( grn_matrix_.data(), active_neurons_, slow_dt_s, mods_ );
+            grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
+        }
+        tel.flags |= grn_flags_;
+        if ( ( tel.flags & kInvNonFinite ) != 0u )
+        {
+            tel.max_abs_vm = 0.0f;
+            tel.max_abs_dv_dt = 0.0f;
+        }
+        last_telemetry_ = tel;
+        if ( ( tel.flags & kInvNonFinite ) != 0u )
+        {
+            tick_count_ = tick_before;
+            delay_ring_cursor_ = base_cursor;
+            mods_ = mods_before;
+            initialized_ = false;
+            return make_status( Errc::Failed, "biocore MaliOpenCl3 non-finite GRN state after the slow tick" );
+        }
+        if ( slow_ticks != 0uLL )
+        {
+            const Status homeo_st = sync_homeo_scale_to_device();
+            if ( !homeo_st.ok() )
+            {
+                tick_count_ = tick_before;
+                delay_ring_cursor_ = base_cursor;
+                mods_ = mods_before;
+                initialized_ = false;
+                return homeo_st;
+            }
         }
         return {};
     }

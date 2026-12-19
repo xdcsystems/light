@@ -230,6 +230,11 @@ namespace biocore
         void collect_step_profile( bool store ) noexcept;
         void update_neuromodulators( double dt_ms, uint32_t tick_spikes ) noexcept;
         Status sync_homeo_scale_to_device() noexcept;
+        Status advance_slow_grn_and_sync( double dt_ms,
+                                          uint64_t tick_before,
+                                          uint32_t base_cursor,
+                                          const NeuromodulatorState& mods_before,
+                                          BioInvariantTelemetry& tel ) noexcept;
 
         MaliOclDeviceHandles ocl_ {};
         bool initialized_ { false };
