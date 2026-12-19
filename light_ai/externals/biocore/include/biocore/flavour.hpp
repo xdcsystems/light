@@ -17,4 +17,5 @@ namespace biocore
 {
     void bio_backend_one_flavour_per_binary() noexcept;
     void bion_ab_writer_one_flavour_per_binary() noexcept;
+    void adex_tier1_backend_one_flavour_per_binary() noexcept;
 }  // namespace biocore

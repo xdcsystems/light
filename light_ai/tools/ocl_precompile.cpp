@@ -51,6 +51,14 @@ namespace
             { "biocore_retina_y8_inject", biocore::kOclRetinaY8InjectKernelArgs },
     } };
 
+    constexpr std::array<StepKernelSpec, 5> kAdexKernels = { {
+            { "adex_zero_spike_count", biocore::kOclAdexZeroSpikeCountArgs },
+            { "adex_tier1_step", biocore::kOclAdexStepArgs },
+            { "adex_tier1_scatter", biocore::kOclAdexScatterArgs },
+            { "adex_tier1_trace_update", biocore::kOclAdexTraceUpdateArgs },
+            { "adex_tier1_plasticity_quantize", biocore::kOclAdexPlasticityQuantizeArgs },
+    } };
+
     void print_usage()
     {
         std::cerr << "Usage: ocl_precompile [--canary-only] [--kernel-dir <dir>] [--cache-dir <dir>]\n";
@@ -538,9 +546,10 @@ namespace
         return true;
     }
 
-    bool verify_step_kernels( cl_program prog, cl_device_id device )
+    template <std::size_t N>
+    bool verify_kernel_specs( cl_program prog, cl_device_id device, const std::array<StepKernelSpec, N>& specs )
     {
-        for ( const StepKernelSpec& spec : kStepKernels )
+        for ( const StepKernelSpec& spec : specs )
         {
             cl_int err = CL_SUCCESS;
             cl_kernel k = clCreateKernel( prog, spec.name, &err );
@@ -579,10 +588,28 @@ namespace
         {
             return false;
         }
-        const bool ok = verify_step_kernels( step_prog, device ) &&
-                        save_program_binary( dd_prog, cache_dir, "dd_math.cl30.bin" ) &&
-                        save_program_binary( step_prog, cache_dir, "biocore_step.cl30.bin" );
+        bool ok = verify_kernel_specs( step_prog, device, kStepKernels ) &&
+                  save_program_binary( dd_prog, cache_dir, "dd_math.cl30.bin" ) &&
+                  save_program_binary( step_prog, cache_dir, "biocore_step.cl30.bin" );
         clReleaseProgram( step_prog );
+        if ( !ok )
+        {
+            return false;
+        }
+
+        std::string adex_src;
+        if ( !read_text_file( kernel_dir + "/adex_tier1.cl", adex_src ) )
+        {
+            return false;
+        }
+        cl_program adex_prog = build_cl30_program( ctx, device, adex_src, kernel_dir );
+        if ( adex_prog == nullptr )
+        {
+            return false;
+        }
+        ok = verify_kernel_specs( adex_prog, device, kAdexKernels ) &&
+             save_program_binary( adex_prog, cache_dir, "adex_tier1.cl30.bin" );
+        clReleaseProgram( adex_prog );
         return ok;
     }
 

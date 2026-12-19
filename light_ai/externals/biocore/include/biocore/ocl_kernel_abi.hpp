@@ -10,4 +10,10 @@ namespace biocore
     inline constexpr uint32_t kOclTickNeuronKernelArgs = 38u;
     inline constexpr uint32_t kOclSlowStdpKernelArgs = 9u;
     inline constexpr uint32_t kOclRetinaY8InjectKernelArgs = 9u;
+
+    inline constexpr uint32_t kOclAdexZeroSpikeCountArgs = 1u;
+    inline constexpr uint32_t kOclAdexStepArgs = 18u;
+    inline constexpr uint32_t kOclAdexScatterArgs = 8u;
+    inline constexpr uint32_t kOclAdexTraceUpdateArgs = 8u;
+    inline constexpr uint32_t kOclAdexPlasticityQuantizeArgs = 12u;
 }  // namespace biocore

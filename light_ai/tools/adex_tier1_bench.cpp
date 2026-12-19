@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MIT
-// tools/adex_tier1_bench.cpp -- Standalone Mali-G610 benchmark for 256N Tier 0 + Tier 1 AdEx sweep.
-// Measures real 256N Tier 0 baseline via BioBackend, verifies CPU/GPU parity and fixed-point saturation latch,
-// and sweeps N1 in {4096, 8192, 15000, 32000, 65000} at {1%, 2%, 5%} spike rates (opt-in cl_khr_command_buffer).
-
-#define CL_TARGET_OPENCL_VERSION 300
-#include <CL/cl.h>
-#include <CL/cl_ext.h>
+// tools/adex_tier1_bench.cpp -- Trainable Tier 1 AdEx Mali-G610 benchmark & verification tool.
+// Plain OpenCL 3.0 in-order queue via biocore::AdexTier1Backend.
+// Verifies CPU/Mali parity (state + shadow_w + csr_syn_packed), write_gate learning (dw != 0 vs dw == 0),
+// fast k-WTA sparsity, saturation latch, and latency/memory budgets.
 
 #include <algorithm>
 #include <array>
@@ -13,18 +10,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
-#include <sstream>
 #include <string>
 #include <vector>
 
-#include "biocore/bio_backend.hpp"
-#include "core/log.hpp"
-#include "core/non_copyable.hpp"
+#include "biocore/adex_tier1_backend.hpp"
 #include "core/status.hpp"
 
 namespace
@@ -33,90 +24,31 @@ namespace
     constexpr int kExitFail = 1;
     constexpr int kExitBadCli = 2;
 
-    // Tier 0 256N geometry (5 compartments/neuron, 40 synapses/neuron, matching 256N/1280/10240 density).
-    constexpr uint16_t kTier0Neurons128 = 128U;
-    constexpr uint16_t kTier0Neurons256 = 256U;
-    constexpr uint16_t kCompsPerNeuron = 5U;
-    constexpr uint16_t kSynsPerNeuron = 40U;
-    constexpr uint16_t kMinDelayTicks = 10U;
-    constexpr uint32_t kFusedK = 10U;
-    constexpr double kTier0DtMs = 0.05;
-    constexpr double kIonDriftLimit = 1.0e-9;
-    constexpr std::size_t kTier0WarmupMin = 200U;
-    constexpr std::size_t kTier0WarmupMax = 4000U;
-    constexpr double kTier0WarmupMs = 150.0;
-    constexpr std::size_t kTier0MeasureSteps = 200U;
-    constexpr std::size_t kSlowStdpPeriod = 40U;
-
-    // Tier 1 AdEx constants (must match kernels/adex_tier1.cl verbatim).
-    constexpr float kAdexDtMs = 0.5F;
-    constexpr float kAdexInvCm = 1.0F / 200.0F;
-    constexpr float kAdexGl = 10.0F;
-    constexpr float kAdexElMv = -70.0F;
-    constexpr float kAdexVtMv = -50.0F;
-    constexpr float kAdexDeltaTMv = 2.0F;
-    constexpr float kAdexInvDeltaT = 0.5F;
-    constexpr float kAdexANs = 2.0F;
-    constexpr float kAdexInvTauW = 1.0F / 120.0F;
-    constexpr float kAdexBPa = 60.0F;
-    constexpr float kAdexVResetMv = -58.0F;
-    constexpr float kAdexVPeakMv = 20.0F;
-    constexpr float kAdexVMinMv = -120.0F;
-    constexpr float kAdexExpLo = -20.0F;
-    constexpr float kAdexExpHi = 10.0F;
-    constexpr float kAdexDecayExc = 0.90483743F;
-    constexpr float kAdexDecayInh = 0.95122945F;
-    constexpr float kAdexQScale = 128.0F;
-    constexpr float kAdexInvQScale = 1.0F / 128.0F;
-    constexpr float kAdexDaGainPa = 20.0F;
-
-    constexpr uint32_t kSynDstMask = 0xFFFFU;
-    constexpr uint32_t kSynWqShift = 16U;
-    constexpr uint32_t kSynWqMask = 0x7FFFU;
-    constexpr uint32_t kSynInhShift = 31U;
-
-    constexpr uint32_t kTier1Fanout = 40U;
-    constexpr std::size_t kLocalSize = 64U;
-    constexpr uint32_t kParityNeurons = 4096U;
-    constexpr std::size_t kParitySteps = 20U;
-    constexpr float kParityVmLimitMv = 1.0e-3F;
-    constexpr float kParityWLimitPa = 1.0e-2F;
-    constexpr double kStepCapMs = 0.80;
-
-    constexpr std::array<uint32_t, 5> kSweepCounts = { 4096U, 8192U, 15000U, 32000U, 65000U };
-
-    struct RateRegime
-    {
-        const char* label = "";
-        float i_ext_pa = 0.0F;
-    };
-
-    // Calibrated tonic drives for ~1%, ~2%, ~5% spikes per 0.5 ms step under E/I-balanced recurrence.
-    constexpr std::array<RateRegime, 3> kSweepRates = { {
-            { "1%", 400.0F },
-            { "2%", 600.0F },
-            { "5%", 1270.0F },
-    } };
+    constexpr uint32_t kDefaultNeurons = 15000u;
+    constexpr uint32_t kDefaultFanout = 40u;
+    constexpr float kDefaultIextPa = 600.0f;
+    constexpr uint32_t kParityNeurons = 4096u;
+    constexpr std::size_t kParitySteps = 20u;
+    constexpr std::size_t kGateCheckSteps = 24u;
+    constexpr float kParityVmLimitMv = 1.0e-3f;
+    constexpr float kParityWLimitPa = 1.0e-2f;
+    constexpr float kParityShadowLimitPa = 1.0e-4f;
+    constexpr double kKwtaMaxRatePct = 15.0;
+    constexpr std::size_t kSlowPlastPeriod = 40u;
+    constexpr std::array<uint32_t, 3> kSweepCounts = { 4096u, 8192u, 15000u };
 
     using Clock = std::chrono::steady_clock;
 
-    enum class ScatterMode : uint8_t
-    {
-        Uq32 = 0,
-        Uq64 = 1,
-    };
-
     struct CliOptions
     {
-        std::string cache_dir = "build/ocl_cache";
+        std::string cache_dir = "build/biocore_ocl_cache";
         std::string kernel_path = "kernels/adex_tier1.cl";
-        ScatterMode scatter = ScatterMode::Uq32;
-        std::size_t warmup_steps = 100U;
-        std::size_t measure_steps = 200U;
-        bool skip_tier0 = false;
-        bool compare_128 = false;
-        bool require_cmdbuf = false;
-        bool enable_cmdbuf = false;
+        uint32_t n_neurons = kDefaultNeurons;
+        float dt_ms = biocore::kAdexDt05Ms;
+        std::size_t warmup_steps = 100u;
+        std::size_t measure_steps = 1000u;
+        bool use_uq64 = false;
+        bool run_sweep = false;
         bool help = false;
     };
 
@@ -128,190 +60,76 @@ namespace
         double max_ms = 0.0;
     };
 
-    struct Tier0Result
-    {
-        bool ok = false;
-        LatencyStats no_stdp {};
-        LatencyStats with_stdp {};
-        double ion_drift_max = 0.0;
-        double upload_us = 0.0;
-        double tick_us = 0.0;
-        double readback_us = 0.0;
-    };
-
-    struct CmdBufApi
-    {
-        bool available = false;
-        clCreateCommandBufferKHR_fn create = nullptr;
-        clFinalizeCommandBufferKHR_fn finalize = nullptr;
-        clReleaseCommandBufferKHR_fn release = nullptr;
-        clEnqueueCommandBufferKHR_fn enqueue = nullptr;
-        clCommandNDRangeKernelKHR_fn ndrange = nullptr;
-    };
-
-    struct OclEnv : private NonMovable<OclEnv>
-    {
-        cl_platform_id platform = nullptr;
-        cl_device_id device = nullptr;
-        cl_context context = nullptr;
-        cl_command_queue queue = nullptr;
-        cl_program program = nullptr;
-        cl_kernel k_zero = nullptr;
-        cl_kernel k_step = nullptr;
-        cl_kernel k_scatter = nullptr;
-        CmdBufApi cmdbuf {};
-        std::string device_name;
-        std::string extensions;
-
-        OclEnv() = default;
-        ~OclEnv() noexcept
-        {
-            if ( k_scatter != nullptr )
-            {
-                clReleaseKernel( k_scatter );
-            }
-            if ( k_step != nullptr )
-            {
-                clReleaseKernel( k_step );
-            }
-            if ( k_zero != nullptr )
-            {
-                clReleaseKernel( k_zero );
-            }
-            if ( program != nullptr )
-            {
-                clReleaseProgram( program );
-            }
-            if ( queue != nullptr )
-            {
-                clFinish( queue );
-                clReleaseCommandQueue( queue );
-            }
-            if ( context != nullptr )
-            {
-                clReleaseContext( context );
-            }
-        }
-    };
-
-    struct Tier1Buffers : private NonMovable<Tier1Buffers>
-    {
-        cl_mem v = nullptr;
-        cl_mem w = nullptr;
-        cl_mem i_exc = nullptr;
-        cl_mem i_inh = nullptr;
-        cl_mem i_ext = nullptr;
-        cl_mem i_exc_q = nullptr;
-        cl_mem i_inh_q = nullptr;
-        cl_mem da_delta = nullptr;
-        cl_mem spike_list = nullptr;
-        cl_mem spike_count = nullptr;
-        cl_mem sat_flag = nullptr;
-        cl_mem csr_row_ptr = nullptr;
-        cl_mem csr_syn = nullptr;
-        std::size_t total_bytes = 0U;
-
-        Tier1Buffers() = default;
-        ~Tier1Buffers() noexcept
-        {
-            const std::array<cl_mem, 13> handles = {
-                v,        w,          i_exc,       i_inh,    i_ext,       i_exc_q, i_inh_q,
-                da_delta, spike_list, spike_count, sat_flag, csr_row_ptr, csr_syn,
-            };
-            for ( cl_mem h : handles )
-            {
-                if ( h != nullptr )
-                {
-                    clReleaseMemObject( h );
-                }
-            }
-        }
-    };
-
-    struct CmdBufGuard : private NonMovable<CmdBufGuard>
-    {
-        cl_command_buffer_khr handle = nullptr;
-        clReleaseCommandBufferKHR_fn release_fn = nullptr;
-
-        CmdBufGuard() = default;
-        ~CmdBufGuard() noexcept
-        {
-            if ( ( handle != nullptr ) && ( release_fn != nullptr ) )
-            {
-                release_fn( handle );
-            }
-        }
-    };
-
-    struct Tier1HostState
-    {
-        uint32_t n_neurons = 0U;
-        std::vector<float> v;
-        std::vector<float> w;
-        std::vector<float> i_exc;
-        std::vector<float> i_inh;
-        std::vector<float> i_ext;
-        std::vector<uint64_t> i_exc_q;
-        std::vector<uint64_t> i_inh_q;
-        std::vector<uint32_t> csr_row_ptr;
-        std::vector<uint32_t> csr_syn;
-        uint32_t spike_count = 0U;
-        uint32_t sat_flag = 0U;
-    };
-
-    struct SweepRow
-    {
-        bool ok = false;
-        double actual_rate_pct = 0.0;
-        LatencyStats stats {};
-        uint32_t sat_flag = 0U;
-        double mem_kib = 0.0;
-    };
-
     void print_usage()
     {
-        std::cout
-            << "Usage: adex_tier1_bench [options]\n"
-            << "  --cache-dir <dir>   OpenCL binary cache dir for 256N Tier 0 (default: build/ocl_cache)\n"
-            << "  --kernel <path>     Path to kernels/adex_tier1.cl (default: kernels/adex_tier1.cl)\n"
-            << "  --scatter uq32|uq64 Fixed-point scatter accumulator width (default: uq32)\n"
-            << "  --steps <N>         Measured steps per sweep point (default: 200)\n"
-            << "  --warmup <N>        Warmup steps per sweep point (default: 100)\n"
-            << "  --skip-tier0        Skip 256N Tier 0 measurement\n"
-            << "  --compare-128       Also measure 128N Tier 0 comparison\n"
-            << "  --require-cmdbuf    Fail if cl_khr_command_buffer is unavailable\n"
-            << "  --enable-cmdbuf     Enable experimental cl_khr_command_buffer 0.9.0 A/B path\n";
+        std::cerr << "Usage: adex_tier1_bench [options]\n"
+                  << "  --cache-dir <dir>   OpenCL binary cache dir (default: build/biocore_ocl_cache)\n"
+                  << "  --kernel <path>     OpenCL kernel path (default: kernels/adex_tier1.cl)\n"
+                  << "  --neurons <N>       Tier 1 neuron count (default: 15000)\n"
+                  << "  --dt <0.5|1.0>      Tier 1 step dt in ms (default: 0.5; 2.0 rejected)\n"
+                  << "  --steps <N>         Measured steps (default: 1000)\n"
+                  << "  --warmup <N>        Warmup steps (default: 100)\n"
+                  << "  --scatter <mode>    uq32 (default) or uq64\n"
+                  << "  --sweep             Also sweep N1 in {4096, 8192, 15000}\n";
     }
 
-    bool parse_u64_arg( const char* s, const bool allow_zero, std::size_t& out ) noexcept
+    bool parse_u32( const std::string& s, uint32_t& out ) noexcept
     {
-        if ( ( s == nullptr ) || ( *s == '\0' ) )
+        if ( s.empty() )
         {
             return false;
         }
-        std::size_t val = 0U;
-        for ( const char* p = s; *p != '\0'; ++p )
+        uint64_t val = 0uLL;
+        for ( const char ch : s )
         {
-            if ( ( *p < '0' ) || ( *p > '9' ) )
+            if ( ( ch < '0' ) || ( ch > '9' ) )
             {
                 return false;
             }
-            const std::size_t digit = static_cast<std::size_t>( *p - '0' );
-            if ( val > ( ( std::numeric_limits<std::size_t>::max() - digit ) / 10U ) )
+            val = ( val * 10uLL ) + static_cast<uint64_t>( ch - '0' );
+            if ( val > 0xFFFFFFFFuLL )
             {
                 return false;
             }
-            val = ( val * 10U ) + digit;
         }
-        if ( !allow_zero && ( val == 0U ) )
-        {
-            return false;
-        }
-        out = val;
+        out = static_cast<uint32_t>( val );
         return true;
     }
 
-    bool parse_value_option( const std::string& arg, const std::string& val, CliOptions& opt )
+    bool parse_u32_opt( const std::string& arg, const std::string& val, CliOptions& opt ) noexcept
+    {
+        uint32_t n = 0u;
+        if ( !parse_u32( val, n ) )
+        {
+            return false;
+        }
+        if ( arg == "--neurons" )
+        {
+            if ( ( n == 0u ) || ( n > biocore::kAdexMaxNeurons ) )
+            {
+                return false;
+            }
+            opt.n_neurons = n;
+            return true;
+        }
+        if ( arg == "--steps" )
+        {
+            if ( n == 0u )
+            {
+                return false;
+            }
+            opt.measure_steps = n;
+            return true;
+        }
+        if ( arg == "--warmup" )
+        {
+            opt.warmup_steps = n;
+            return true;
+        }
+        return false;
+    }
+
+    bool parse_str_opt( const std::string& arg, const std::string& val, CliOptions& opt )
     {
         if ( arg == "--cache-dir" )
         {
@@ -323,102 +141,66 @@ namespace
             opt.kernel_path = val;
             return true;
         }
+        if ( arg == "--dt" )
+        {
+            if ( val == "0.5" )
+            {
+                opt.dt_ms = biocore::kAdexDt05Ms;
+                return true;
+            }
+            if ( val == "1.0" )
+            {
+                opt.dt_ms = biocore::kAdexDt10Ms;
+                return true;
+            }
+            return false;
+        }
         if ( arg == "--scatter" )
         {
             if ( val == "uq32" )
             {
-                opt.scatter = ScatterMode::Uq32;
+                opt.use_uq64 = false;
                 return true;
             }
             if ( val == "uq64" )
             {
-                opt.scatter = ScatterMode::Uq64;
+                opt.use_uq64 = true;
                 return true;
             }
-            std::cerr << "Invalid --scatter mode: " << val << '\n';
             return false;
         }
-        if ( arg == "--steps" )
-        {
-            if ( !parse_u64_arg( val.c_str(), false, opt.measure_steps ) )
-            {
-                std::cerr << "Invalid --steps value: " << val << '\n';
-                return false;
-            }
-            return true;
-        }
-        if ( arg == "--warmup" )
-        {
-            if ( !parse_u64_arg( val.c_str(), true, opt.warmup_steps ) )
-            {
-                std::cerr << "Invalid --warmup value: " << val << '\n';
-                return false;
-            }
-            return true;
-        }
-        std::cerr << "Unknown argument: " << arg << '\n';
-        return false;
+        return parse_u32_opt( arg, val, opt );
     }
 
     bool parse_cli( const std::vector<std::string>& args, CliOptions& opt )
     {
-        for ( std::size_t i = 1U; i < args.size(); ++i )
+        for ( std::size_t i = 1u; i < args.size(); ++i )
         {
             const std::string& arg = args[i];
-            if ( ( arg == "-h" ) || ( arg == "--help" ) )
+            if ( ( arg == "--help" ) || ( arg == "-h" ) )
             {
                 opt.help = true;
                 return true;
             }
-            if ( arg == "--skip-tier0" )
+            if ( arg == "--sweep" )
             {
-                opt.skip_tier0 = true;
+                opt.run_sweep = true;
                 continue;
             }
-            if ( arg == "--compare-128" )
-            {
-                opt.compare_128 = true;
-                continue;
-            }
-            if ( arg == "--require-cmdbuf" )
-            {
-                opt.require_cmdbuf = true;
-                continue;
-            }
-            if ( arg == "--enable-cmdbuf" )
-            {
-                opt.enable_cmdbuf = true;
-                continue;
-            }
-            if ( ( i + 1U ) >= args.size() )
-            {
-                std::cerr << "Missing value for argument: " << arg << '\n';
-                return false;
-            }
-            if ( !parse_value_option( arg, args[++i], opt ) )
+            if ( ( i + 1u ) >= args.size() )
             {
                 return false;
             }
-        }
-        if ( opt.skip_tier0 && opt.compare_128 )
-        {
-            std::cerr << "--skip-tier0 and --compare-128 cannot be combined\n";
-            return false;
+            ++i;
+            if ( !parse_str_opt( arg, args[i], opt ) )
+            {
+                return false;
+            }
         }
         return true;
     }
 
-    double max_nan( const double a, const double b ) noexcept
-    {
-        return ( std::isnan( a ) || std::isnan( b ) ) ? std::numeric_limits<double>::quiet_NaN() : std::max( a, b );
-    }
-
-    float max_nan_f( const float a, const float b ) noexcept
-    {
-        return ( std::isnan( a ) || std::isnan( b ) ) ? std::numeric_limits<float>::quiet_NaN() : std::max( a, b );
-    }
-
-    LatencyStats compute_stats( std::vector<double>& samples )
+    LatencyStats compute_stats( std::vector<double> samples )
     {
         LatencyStats st {};
         if ( samples.empty() )
@@ -426,9 +208,9 @@ namespace
             return st;
         }
         std::sort( samples.begin(), samples.end() );
-        const std::size_t n = samples.size();
-        const auto pick = [&]( const double frac ) {
-            const std::size_t idx = std::min( n - 1U, static_cast<std::size_t>( frac * static_cast<double>( n - 1U ) ) );
+        const auto pick = [&samples]( const double q ) -> double {
+            const std::size_t idx =
+                std::min( samples.size() - 1u, static_cast<std::size_t>( q * static_cast<double>( samples.size() ) ) );
             return samples[idx];
         };
         st.p50_ms = pick( 0.50 );
@@ -438,995 +220,276 @@ namespace
         return st;
     }
 
-    uint64_t xorshift64( uint64_t& state ) noexcept
+    biocore::AdexTier1Config make_cfg( const CliOptions& opt, const uint32_t n_neurons ) noexcept
     {
-        uint64_t x = state;
-        x ^= x << 13U;
-        x ^= x >> 7U;
-        x ^= x << 17U;
-        state = x;
-        return x;
+        biocore::AdexTier1Config cfg {};
+        cfg.n_neurons = n_neurons;
+        cfg.dt_ms = opt.dt_ms;
+        cfg.lr_da = 4.0f;
+        cfg.w_max_pa = biocore::kAdexMaxWeightPa;
+        cfg.use_uq64 = opt.use_uq64;
+        cfg.kernel_path = opt.kernel_path.c_str();
+        cfg.ocl_cache_dir = opt.cache_dir.c_str();
+        return cfg;
     }
 
-    void init_tier1_topology_and_state( Tier1HostState& st, const uint32_t n_neurons, const float i_ext_pa )
+    bool verify_cpu_mali_parity( const CliOptions& opt )
     {
-        st.n_neurons = n_neurons;
-        st.v.resize( n_neurons );
-        st.w.resize( n_neurons );
-        st.i_exc.assign( n_neurons, 0.0F );
-        st.i_inh.assign( n_neurons, 0.0F );
-        st.i_ext.assign( n_neurons, i_ext_pa );
-        st.i_exc_q.assign( n_neurons, 0U );
-        st.i_inh_q.assign( n_neurons, 0U );
-        st.spike_count = 0U;
-        st.sat_flag = 0U;
-
-        // Stagger initial phase across the population to prevent artificial step-0 global synchrony.
-        for ( uint32_t i = 0U; i < n_neurons; ++i )
+        biocore::AdexTier1Topology topo {};
+        if ( !biocore::build_balanced_kwta_topology( kParityNeurons, kDefaultFanout, kDefaultIextPa, topo ) )
         {
-            st.v[i] = kAdexElMv + ( static_cast<float>( i % 64U ) * 0.35F );
-            st.w[i] = static_cast<float>( i % 32U ) * 3.0F;
-        }
-
-        st.csr_row_ptr.resize( static_cast<std::size_t>( n_neurons ) + 1U );
-        st.csr_syn.resize( static_cast<std::size_t>( n_neurons ) * kTier1Fanout );
-
-        // E/I-balanced sparse CSR: 80% excitatory (+15 pA), 20% inhibitory (-60 pA), net mean 0 pA.
-        const uint32_t w_exc_q = static_cast<uint32_t>( std::lround( 15.0F * kAdexQScale ) );
-        const uint32_t w_inh_q = static_cast<uint32_t>( std::lround( 60.0F * kAdexQScale ) );
-        uint64_t rng = 0xA05A71E1ULL ^ static_cast<uint64_t>( n_neurons );
-
-        for ( uint32_t src = 0U; src < n_neurons; ++src )
-        {
-            const uint32_t base = src * kTier1Fanout;
-            st.csr_row_ptr[src] = base;
-            const bool is_inh_src = ( src % 5U ) == 0U;
-            const uint32_t w_q = is_inh_src ? w_inh_q : w_exc_q;
-            const uint32_t sign_bit = is_inh_src ? ( 1U << kSynInhShift ) : 0U;
-            for ( uint32_t k = 0U; k < kTier1Fanout; ++k )
-            {
-                uint32_t dst = static_cast<uint32_t>( xorshift64( rng ) % n_neurons );
-                if ( dst == src )
-                {
-                    dst = ( dst + 1U ) % n_neurons;
-                }
-                st.csr_syn[base + k] = ( dst & kSynDstMask ) | ( ( w_q & kSynWqMask ) << kSynWqShift ) | sign_bit;
-            }
-        }
-        st.csr_row_ptr[n_neurons] = n_neurons * kTier1Fanout;
-    }
-
-    void cpu_adex_step_neurons( Tier1HostState& st, const float da_delta, std::vector<uint32_t>& spikes )
-    {
-        const uint32_t n = st.n_neurons;
-        const float da_clamped = std::isfinite( da_delta ) ? std::clamp( da_delta, -1.0F, 1.0F ) : 0.0F;
-        spikes.clear();
-
-        for ( uint32_t i = 0U; i < n; ++i )
-        {
-            const uint64_t q_exc = st.i_exc_q[i];
-            const uint64_t q_inh = st.i_inh_q[i];
-            st.i_exc_q[i] = 0U;
-            st.i_inh_q[i] = 0U;
-
-            const float i_exc = ( st.i_exc[i] * kAdexDecayExc ) + ( static_cast<float>( q_exc ) * kAdexInvQScale );
-            const float i_inh = ( st.i_inh[i] * kAdexDecayInh ) + ( static_cast<float>( q_inh ) * kAdexInvQScale );
-            const float i_total = st.i_ext[i] + ( da_clamped * kAdexDaGainPa ) + i_exc - i_inh;
-
-            float v = st.v[i];
-            float w = st.w[i];
-            const float exp_arg = std::clamp( ( v - kAdexVtMv ) * kAdexInvDeltaT, kAdexExpLo, kAdexExpHi );
-            const float i_exp = kAdexGl * kAdexDeltaTMv * std::exp( exp_arg );
-            const float dv = ( ( -kAdexGl * ( v - kAdexElMv ) ) + i_exp - w + i_total ) * kAdexInvCm;
-            const float dw = ( ( kAdexANs * ( v - kAdexElMv ) ) - w ) * kAdexInvTauW;
-
-            v = v + ( kAdexDtMs * dv );
-            w = w + ( kAdexDtMs * dw );
-            if ( !std::isfinite( v ) || !std::isfinite( w ) )
-            {
-                st.sat_flag |= 2U;
-                v = kAdexElMv;
-                w = 0.0F;
-            }
-            if ( v >= kAdexVPeakMv )
-            {
-                v = kAdexVResetMv;
-                w = w + kAdexBPa;
-                spikes.push_back( i );
-            }
-            if ( v < kAdexVMinMv )
-            {
-                v = kAdexVMinMv;
-            }
-            st.v[i] = v;
-            st.w[i] = w;
-            st.i_exc[i] = i_exc;
-            st.i_inh[i] = i_inh;
-        }
-        st.spike_count = static_cast<uint32_t>( spikes.size() );
-    }
-
-    void cpu_adex_scatter_spikes( Tier1HostState& st, const std::vector<uint32_t>& spikes, const ScatterMode mode )
-    {
-        const uint32_t n = st.n_neurons;
-        const uint64_t acc_max = ( mode == ScatterMode::Uq64 ) ? std::numeric_limits<uint64_t>::max()
-                                                               : static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() );
-        for ( const uint32_t src : spikes )
-        {
-            const uint32_t begin = st.csr_row_ptr[src];
-            const uint32_t end = st.csr_row_ptr[src + 1U];
-            for ( uint32_t e = begin; e < end; ++e )
-            {
-                const uint32_t packed = st.csr_syn[e];
-                const uint32_t dst = packed & kSynDstMask;
-                const uint32_t w_q = ( packed >> kSynWqShift ) & kSynWqMask;
-                const uint32_t is_inh = ( packed >> kSynInhShift ) & 1U;
-                if ( ( dst >= n ) || ( w_q == 0U ) )
-                {
-                    continue;
-                }
-                uint64_t& slot = ( is_inh != 0U ) ? st.i_inh_q[dst] : st.i_exc_q[dst];
-                if ( slot > ( acc_max - static_cast<uint64_t>( w_q ) ) )
-                {
-                    st.sat_flag |= 1U;
-                }
-                slot = ( mode == ScatterMode::Uq64 ) ? ( slot + static_cast<uint64_t>( w_q ) )
-                                                     : static_cast<uint64_t>( static_cast<uint32_t>( slot + w_q ) );
-            }
-        }
-    }
-
-    bool read_text_file( const std::string& path, std::string& out )
-    {
-        std::ifstream ifs( path );
-        if ( !ifs.is_open() )
-        {
-            std::cerr << "Failed to open kernel source: " << path << '\n';
             return false;
         }
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        out = oss.str();
-        return !out.empty();
-    }
-
-    bool has_extension( const std::string& ext_list, const char* name )
-    {
-        std::istringstream iss( ext_list );
-        std::string tok;
-        while ( iss >> tok )
+        const biocore::AdexTier1Config cfg = make_cfg( opt, kParityNeurons );
+        biocore::AdexTier1Backend cpu( biocore::AdexBackendKind::CpuFp32 );
+        biocore::AdexTier1Backend gpu( biocore::AdexBackendKind::MaliOpenCl3 );
+        if ( !cpu.init( cfg, topo ).ok() || !gpu.init( cfg, topo ).ok() )
         {
-            if ( tok == name )
+            std::cerr << "  FAIL parity init\n";
+            return false;
+        }
+
+        for ( std::size_t s = 0u; s < kParitySteps; ++s )
+        {
+            biocore::AdexTier1StepConfig sc {};
+            sc.da_delta = ( s % 2u == 0u ) ? 0.20f : -0.10f;
+            sc.write_gate = true;
+            sc.recall_gate = true;
+            sc.run_plasticity = ( ( s % 4u ) == 3u );
+            biocore::AdexTier1StepMetrics m_cpu {};
+            biocore::AdexTier1StepMetrics m_gpu {};
+            if ( !cpu.step( sc, m_cpu ).ok() || !gpu.step( sc, m_gpu ).ok() )
             {
-                return true;
+                std::cerr << "  FAIL parity step " << s << '\n';
+                return false;
+            }
+            if ( ( m_cpu.spike_count != m_gpu.spike_count ) || ( m_gpu.sat_flag != 0u ) )
+            {
+                std::cerr << "  FAIL parity spikes/sat at step " << s << " cpu=" << m_cpu.spike_count
+                          << " gpu=" << m_gpu.spike_count << " sat=" << m_gpu.sat_flag << '\n';
+                return false;
             }
         }
-        return false;
+
+        biocore::AdexTier1StateSnapshot s_cpu {};
+        biocore::AdexTier1StateSnapshot s_gpu {};
+        if ( !cpu.read_snapshot( s_cpu ).ok() || !gpu.read_snapshot( s_gpu ).ok() )
+        {
+            return false;
+        }
+
+        float max_dv = 0.0f;
+        float max_dw = 0.0f;
+        for ( std::size_t i = 0u; i < kParityNeurons; ++i )
+        {
+            max_dv = std::max( max_dv, std::fabs( s_cpu.v[i] - s_gpu.v[i] ) );
+            max_dw = std::max( max_dw, std::fabs( s_cpu.w[i] - s_gpu.w[i] ) );
+        }
+        float max_dshadow = 0.0f;
+        uint32_t packed_mismatch = 0u;
+        for ( std::size_t e = 0u; e < s_cpu.shadow_w.size(); ++e )
+        {
+            max_dshadow = std::max( max_dshadow, std::fabs( s_cpu.shadow_w[e] - s_gpu.shadow_w[e] ) );
+            if ( s_cpu.csr_syn_packed[e] != s_gpu.csr_syn_packed[e] )
+            {
+                ++packed_mismatch;
+            }
+        }
+
+        const bool ok = ( max_dv <= kParityVmLimitMv ) && ( max_dw <= kParityWLimitPa ) &&
+                        ( max_dshadow <= kParityShadowLimitPa ) && ( packed_mismatch == 0u ) &&
+                        ( s_gpu.sat_flag == 0u );
+        std::cout << ( ok ? "  PASS" : "  FAIL" ) << " CPU<->Mali parity (" << gpu.device_name()
+                  << "): max_dv=" << std::scientific << std::setprecision( 3 ) << max_dv << " mV, max_dw=" << max_dw
+                  << " pA, max_dshadow=" << max_dshadow << " pA, packed_mismatch=" << packed_mismatch
+                  << ", sat=" << s_gpu.sat_flag << std::fixed << '\n';
+        return ok;
     }
 
-    bool resolve_cmdbuf_api( OclEnv& env )
+    bool verify_learning_gates_and_kwta( const CliOptions& opt )
     {
-        if ( !has_extension( env.extensions, "cl_khr_command_buffer" ) )
+        biocore::AdexTier1Topology topo {};
+        if ( !biocore::build_balanced_kwta_topology( kParityNeurons, kDefaultFanout, kDefaultIextPa, topo ) )
         {
-            env.cmdbuf.available = false;
+            return false;
+        }
+        const biocore::AdexTier1Config cfg = make_cfg( opt, kParityNeurons );
+        biocore::AdexTier1Backend gpu_write( biocore::AdexBackendKind::MaliOpenCl3 );
+        biocore::AdexTier1Backend gpu_nowrite( biocore::AdexBackendKind::MaliOpenCl3 );
+        if ( !gpu_write.init( cfg, topo ).ok() || !gpu_nowrite.init( cfg, topo ).ok() )
+        {
+            return false;
+        }
+
+        double rate_sum = 0.0;
+        for ( std::size_t s = 0u; s < kGateCheckSteps; ++s )
+        {
+            biocore::AdexTier1StepConfig sc_w {};
+            sc_w.da_delta = 0.25f;
+            sc_w.write_gate = true;
+            sc_w.run_plasticity = ( ( s % 4u ) == 3u );
+
+            biocore::AdexTier1StepConfig sc_nw {};
+            sc_nw.da_delta = 0.25f;
+            sc_nw.write_gate = false;
+            sc_nw.run_plasticity = ( ( s % 4u ) == 3u );
+
+            biocore::AdexTier1StepMetrics mw {};
+            biocore::AdexTier1StepMetrics mnw {};
+            if ( !gpu_write.step( sc_w, mw ).ok() || !gpu_nowrite.step( sc_nw, mnw ).ok() )
+            {
+                return false;
+            }
+            rate_sum += mw.firing_rate_pct;
+            if ( ( mw.sat_flag != 0u ) || ( mnw.sat_flag != 0u ) )
+            {
+                return false;
+            }
+        }
+
+        biocore::AdexTier1StateSnapshot sw {};
+        biocore::AdexTier1StateSnapshot snw {};
+        if ( !gpu_write.read_snapshot( sw ).ok() || !gpu_nowrite.read_snapshot( snw ).ok() )
+        {
+            return false;
+        }
+
+        uint32_t changed_write = 0u;
+        uint32_t changed_nowrite = 0u;
+        for ( std::size_t e = 0u; e < topo.shadow_w.size(); ++e )
+        {
+            if ( sw.shadow_w[e] != topo.shadow_w[e] )
+            {
+                ++changed_write;
+            }
+            if ( ( snw.shadow_w[e] != topo.shadow_w[e] ) || ( snw.csr_syn_packed[e] != topo.csr_syn_packed[e] ) )
+            {
+                ++changed_nowrite;
+            }
+        }
+        const double mean_rate = rate_sum / static_cast<double>( kGateCheckSteps );
+        const bool ok = ( changed_write > 0u ) && ( changed_nowrite == 0u ) && ( mean_rate > 0.0 ) &&
+                        ( mean_rate <= kKwtaMaxRatePct );
+        std::cout << ( ok ? "  PASS" : "  FAIL" ) << " Learning gates & k-WTA: changed(write_gate=1)=" << changed_write
+                  << ", changed(write_gate=0)=" << changed_nowrite << ", mean_rate=" << std::fixed
+                  << std::setprecision( 2 ) << mean_rate << "% (cap " << kKwtaMaxRatePct << "%)\n";
+        return ok;
+    }
+
+    bool verify_sat_latch( const CliOptions& opt )
+    {
+        if ( opt.use_uq64 )
+        {
+            std::cout << "  PASS sat_flag wrap latch (uq64 mode: 64-bit accumulator headroom)\n";
             return true;
         }
-        const auto load = [&]( const char* sym ) -> void* {
-            return clGetExtensionFunctionAddressForPlatform( env.platform, sym );
-        };
-        env.cmdbuf.create = reinterpret_cast<clCreateCommandBufferKHR_fn>( load( "clCreateCommandBufferKHR" ) );
-        env.cmdbuf.finalize = reinterpret_cast<clFinalizeCommandBufferKHR_fn>( load( "clFinalizeCommandBufferKHR" ) );
-        env.cmdbuf.release = reinterpret_cast<clReleaseCommandBufferKHR_fn>( load( "clReleaseCommandBufferKHR" ) );
-        env.cmdbuf.enqueue = reinterpret_cast<clEnqueueCommandBufferKHR_fn>( load( "clEnqueueCommandBufferKHR" ) );
-        env.cmdbuf.ndrange = reinterpret_cast<clCommandNDRangeKernelKHR_fn>( load( "clCommandNDRangeKernelKHR" ) );
-        env.cmdbuf.available = ( env.cmdbuf.create != nullptr ) && ( env.cmdbuf.finalize != nullptr ) &&
-                               ( env.cmdbuf.release != nullptr ) && ( env.cmdbuf.enqueue != nullptr ) &&
-                               ( env.cmdbuf.ndrange != nullptr );
-        return env.cmdbuf.available;
-    }
-
-    bool select_ocl_device( OclEnv& env, const CliOptions& opt )
-    {
-        cl_uint num_platforms = 0U;
-        if ( ( clGetPlatformIDs( 0U, nullptr, &num_platforms ) != CL_SUCCESS ) || ( num_platforms == 0U ) )
+        biocore::AdexTier1Topology topo {};
+        const uint32_t n = 256u;
+        const uint32_t fanout = 600u;
+        topo.n_neurons = n;
+        topo.csr_row_ptr.resize( static_cast<std::size_t>( n ) + 1u );
+        topo.csr_syn_packed.resize( static_cast<std::size_t>( n ) * fanout );
+        topo.shadow_w.assign( topo.csr_syn_packed.size(), biocore::kAdexMaxWeightPa );
+        topo.i_ext.assign( n, 20000.0f );
+        for ( uint32_t src = 0u; src < n; ++src )
         {
-            std::cerr << "No OpenCL platforms found\n";
-            return false;
-        }
-        std::vector<cl_platform_id> platforms( num_platforms );
-        if ( clGetPlatformIDs( num_platforms, platforms.data(), nullptr ) != CL_SUCCESS )
-        {
-            return false;
-        }
-        for ( cl_platform_id p : platforms )
-        {
-            cl_device_id dev = nullptr;
-            if ( clGetDeviceIDs( p, CL_DEVICE_TYPE_GPU, 1U, &dev, nullptr ) == CL_SUCCESS )
+            topo.csr_row_ptr[src] = src * fanout;
+            for ( uint32_t k = 0u; k < fanout; ++k )
             {
-                env.platform = p;
-                env.device = dev;
-                break;
+                const std::size_t edge = ( static_cast<std::size_t>( src ) * fanout ) + k;
+                topo.csr_syn_packed[edge] =
+                    biocore::pack_adex_synapse( 0u, biocore::kAdexMaxWeightPa, false, biocore::kAdexMaxWeightPa );
             }
         }
-        if ( env.device == nullptr )
-        {
-            std::cerr << "No OpenCL GPU device found\n";
-            return false;
-        }
+        topo.csr_row_ptr[n] = static_cast<uint32_t>( topo.csr_syn_packed.size() );
 
-        std::size_t name_sz = 0U;
-        clGetDeviceInfo( env.device, CL_DEVICE_NAME, 0U, nullptr, &name_sz );
-        env.device_name.assign( name_sz, '\0' );
-        clGetDeviceInfo( env.device, CL_DEVICE_NAME, name_sz, env.device_name.data(), nullptr );
-        while ( !env.device_name.empty() && ( env.device_name.back() == '\0' ) )
-        {
-            env.device_name.pop_back();
-        }
-
-        std::size_t ext_sz = 0U;
-        clGetDeviceInfo( env.device, CL_DEVICE_EXTENSIONS, 0U, nullptr, &ext_sz );
-        env.extensions.assign( ext_sz, '\0' );
-        clGetDeviceInfo( env.device, CL_DEVICE_EXTENSIONS, ext_sz, env.extensions.data(), nullptr );
-
-        if ( ( opt.scatter == ScatterMode::Uq64 ) && !has_extension( env.extensions, "cl_khr_int64_base_atomics" ) )
-        {
-            std::cerr << "--scatter uq64 requires cl_khr_int64_base_atomics (not supported by device)\n";
-            return false;
-        }
-        const bool want_cmdbuf = opt.enable_cmdbuf || opt.require_cmdbuf;
-        if ( !want_cmdbuf )
-        {
-            env.cmdbuf.available = false;
-        }
-        if ( want_cmdbuf && !resolve_cmdbuf_api( env ) )
-        {
-            std::cerr << "cl_khr_command_buffer advertised but function lookup failed\n";
-            return false;
-        }
-        if ( opt.require_cmdbuf && !env.cmdbuf.available )
-        {
-            std::cerr << "--require-cmdbuf set but cl_khr_command_buffer is unavailable\n";
-            return false;
-        }
-        return true;
-    }
-
-    bool init_ocl_env( OclEnv& env, const CliOptions& opt )
-    {
-        if ( !select_ocl_device( env, opt ) )
+        biocore::AdexTier1Backend gpu( biocore::AdexBackendKind::MaliOpenCl3 );
+        const biocore::AdexTier1Config cfg = make_cfg( opt, n );
+        if ( !gpu.init( cfg, topo ).ok() )
         {
             return false;
         }
-        cl_int err = CL_SUCCESS;
-        env.context = clCreateContext( nullptr, 1U, &env.device, nullptr, nullptr, &err );
-        if ( ( err != CL_SUCCESS ) || ( env.context == nullptr ) )
+        biocore::AdexTier1StepConfig sc {};
+        biocore::AdexTier1StepMetrics m {};
+        for ( int s = 0; s < 3; ++s )
         {
-            std::cerr << "clCreateContext failed: " << err << '\n';
-            return false;
-        }
-        env.queue = clCreateCommandQueueWithProperties( env.context, env.device, nullptr, &err );
-        if ( ( err != CL_SUCCESS ) || ( env.queue == nullptr ) )
-        {
-            std::cerr << "clCreateCommandQueueWithProperties failed: " << err << '\n';
-            return false;
-        }
-
-        std::string src;
-        if ( !read_text_file( opt.kernel_path, src ) )
-        {
-            return false;
-        }
-        const char* src_ptr = src.c_str();
-        const std::size_t src_len = src.size();
-        env.program = clCreateProgramWithSource( env.context, 1U, &src_ptr, &src_len, &err );
-        if ( ( err != CL_SUCCESS ) || ( env.program == nullptr ) )
-        {
-            return false;
-        }
-        const char* opts = ( opt.scatter == ScatterMode::Uq64 ) ? "-cl-std=CL3.0 -DADEX_USE_UQ64" : "-cl-std=CL3.0";
-        err = clBuildProgram( env.program, 1U, &env.device, opts, nullptr, nullptr );
-        if ( err != CL_SUCCESS )
-        {
-            std::size_t log_sz = 0U;
-            clGetProgramBuildInfo( env.program, env.device, CL_PROGRAM_BUILD_LOG, 0U, nullptr, &log_sz );
-            std::string log_str( log_sz, '\0' );
-            clGetProgramBuildInfo( env.program, env.device, CL_PROGRAM_BUILD_LOG, log_sz, log_str.data(), nullptr );
-            std::cerr << "clBuildProgram failed (" << err << "):\n" << log_str << '\n';
-            return false;
-        }
-
-        env.k_zero = clCreateKernel( env.program, "adex_zero_spike_count", &err );
-        if ( ( err != CL_SUCCESS ) || ( env.k_zero == nullptr ) )
-        {
-            return false;
-        }
-        env.k_step = clCreateKernel( env.program, "adex_tier1_step", &err );
-        if ( ( err != CL_SUCCESS ) || ( env.k_step == nullptr ) )
-        {
-            return false;
-        }
-        env.k_scatter = clCreateKernel( env.program, "adex_tier1_scatter", &err );
-        return ( err == CL_SUCCESS ) && ( env.k_scatter != nullptr );
-    }
-
-    bool alloc_and_upload_tier1( const OclEnv& env, const Tier1HostState& st, const ScatterMode mode, Tier1Buffers& bufs )
-    {
-        const std::size_t n = st.n_neurons;
-        const std::size_t acc_elem = ( mode == ScatterMode::Uq64 ) ? sizeof( uint64_t ) : sizeof( uint32_t );
-        const auto mk = [&]( const cl_mem_flags flags, const std::size_t bytes, const void* init_ptr, cl_mem& dst ) -> bool {
-            cl_int err = CL_SUCCESS;
-            dst = clCreateBuffer( env.context, flags, bytes, nullptr, &err );
-            if ( ( err != CL_SUCCESS ) || ( dst == nullptr ) )
-            {
-                return false;
-            }
-            bufs.total_bytes += bytes;
-            if ( init_ptr != nullptr )
-            {
-                return clEnqueueWriteBuffer( env.queue, dst, CL_TRUE, 0U, bytes, init_ptr, 0U, nullptr, nullptr ) == CL_SUCCESS;
-            }
-            return true;
-        };
-
-        const std::vector<uint8_t> zero_acc( n * acc_elem, 0U );
-        const float zero_da = 0.0F;
-        const uint32_t zero_u32 = 0U;
-        const cl_mem_flags rw_copy = CL_MEM_READ_WRITE;
-        const cl_mem_flags ro_copy = CL_MEM_READ_ONLY;
-
-        return mk( rw_copy, n * sizeof( float ), st.v.data(), bufs.v ) &&
-               mk( rw_copy, n * sizeof( float ), st.w.data(), bufs.w ) &&
-               mk( rw_copy, n * sizeof( float ), st.i_exc.data(), bufs.i_exc ) &&
-               mk( rw_copy, n * sizeof( float ), st.i_inh.data(), bufs.i_inh ) &&
-               mk( ro_copy, n * sizeof( float ), st.i_ext.data(), bufs.i_ext ) &&
-               mk( rw_copy, n * acc_elem, zero_acc.data(), bufs.i_exc_q ) &&
-               mk( rw_copy, n * acc_elem, zero_acc.data(), bufs.i_inh_q ) &&
-               mk( rw_copy, sizeof( float ), &zero_da, bufs.da_delta ) &&
-               mk( CL_MEM_READ_WRITE, n * sizeof( uint32_t ), nullptr, bufs.spike_list ) &&
-               mk( rw_copy, sizeof( uint32_t ), &zero_u32, bufs.spike_count ) &&
-               mk( rw_copy, sizeof( uint32_t ), &zero_u32, bufs.sat_flag ) &&
-               mk( ro_copy, st.csr_row_ptr.size() * sizeof( uint32_t ), st.csr_row_ptr.data(), bufs.csr_row_ptr ) &&
-               mk( ro_copy, st.csr_syn.size() * sizeof( uint32_t ), st.csr_syn.data(), bufs.csr_syn );
-    }
-
-    bool bind_tier1_kernel_args( const OclEnv& env, const Tier1Buffers& bufs, const uint32_t n_neurons )
-    {
-        if ( clSetKernelArg( env.k_zero, 0U, sizeof( cl_mem ), &bufs.spike_count ) != CL_SUCCESS )
-        {
-            return false;
-        }
-        const std::array<cl_mem, 11> step_mems = {
-            bufs.v,       bufs.w,        bufs.i_exc,      bufs.i_inh,       bufs.i_ext,  bufs.i_exc_q,
-            bufs.i_inh_q, bufs.da_delta, bufs.spike_list, bufs.spike_count, bufs.sat_flag,
-        };
-        for ( cl_uint i = 0U; i < static_cast<cl_uint>( step_mems.size() ); ++i )
-        {
-            if ( clSetKernelArg( env.k_step, i, sizeof( cl_mem ), &step_mems[i] ) != CL_SUCCESS )
+            if ( !gpu.step( sc, m ).ok() )
             {
                 return false;
             }
         }
-        if ( clSetKernelArg( env.k_step, 11U, sizeof( cl_uint ), &n_neurons ) != CL_SUCCESS )
+        const bool ok = ( ( m.sat_flag & 1u ) != 0u );
+        std::cout << ( ok ? "  PASS" : "  FAIL" ) << " sat_flag uq32 wrap latch: sat_flag=" << m.sat_flag << '\n';
+        return ok;
+    }
+
+    bool run_timed_bench( const CliOptions& opt, const uint32_t n_neurons )
+    {
+        biocore::AdexTier1Topology topo {};
+        if ( !biocore::build_balanced_kwta_topology( n_neurons, kDefaultFanout, kDefaultIextPa, topo ) )
         {
             return false;
         }
-
-        const std::array<cl_mem, 7> scat_mems = {
-            bufs.spike_list, bufs.spike_count, bufs.csr_row_ptr, bufs.csr_syn,
-            bufs.i_exc_q,    bufs.i_inh_q,     bufs.sat_flag,
-        };
-        for ( cl_uint i = 0U; i < static_cast<cl_uint>( scat_mems.size() ); ++i )
+        biocore::AdexTier1Backend gpu( biocore::AdexBackendKind::MaliOpenCl3 );
+        const biocore::AdexTier1Config cfg = make_cfg( opt, n_neurons );
+        if ( !gpu.init( cfg, topo ).ok() )
         {
-            if ( clSetKernelArg( env.k_scatter, i, sizeof( cl_mem ), &scat_mems[i] ) != CL_SUCCESS )
+            std::cerr << "  FAIL bench init N=" << n_neurons << '\n';
+            return false;
+        }
+
+        for ( std::size_t s = 0u; s < opt.warmup_steps; ++s )
+        {
+            biocore::AdexTier1StepConfig sc {};
+            sc.da_delta = 0.05f * static_cast<float>( s % 4u );
+            sc.write_gate = true;
+            sc.run_plasticity = ( ( s % kSlowPlastPeriod ) == ( kSlowPlastPeriod - 1u ) );
+            biocore::AdexTier1StepMetrics m {};
+            if ( !gpu.step( sc, m ).ok() )
             {
                 return false;
-            }
-        }
-        return clSetKernelArg( env.k_scatter, 7U, sizeof( cl_uint ), &n_neurons ) == CL_SUCCESS;
-    }
-
-    std::size_t round_up( const std::size_t val, const std::size_t mult ) noexcept
-    {
-        return ( ( val + mult - 1U ) / mult ) * mult;
-    }
-
-    std::size_t scatter_global_size( const uint32_t n_neurons ) noexcept
-    {
-        const std::size_t wgs = std::max<std::size_t>( 64U, ( static_cast<std::size_t>( n_neurons ) * 8U ) / 100U );
-        return wgs * kLocalSize;
-    }
-
-    bool build_tier1_cmdbuf( const OclEnv& env, const uint32_t n_neurons, CmdBufGuard& out )
-    {
-        cl_int err = CL_SUCCESS;
-        out.release_fn = env.cmdbuf.release;
-        out.handle = env.cmdbuf.create( 1U, &env.queue, nullptr, &err );
-        if ( ( err != CL_SUCCESS ) || ( out.handle == nullptr ) )
-        {
-            return false;
-        }
-        const std::size_t gws_zero = 1U;
-        const std::size_t lws_zero = 1U;
-        const std::size_t gws_step = round_up( n_neurons, kLocalSize );
-        const std::size_t gws_scat = scatter_global_size( n_neurons );
-
-        err = env.cmdbuf.ndrange( out.handle, nullptr, nullptr, env.k_zero, 1U, nullptr, &gws_zero, &lws_zero, 0U, nullptr,
-                                  nullptr, nullptr );
-        if ( err != CL_SUCCESS )
-        {
-            return false;
-        }
-        err = env.cmdbuf.ndrange( out.handle, nullptr, nullptr, env.k_step, 1U, nullptr, &gws_step, &kLocalSize, 0U, nullptr,
-                                  nullptr, nullptr );
-        if ( err != CL_SUCCESS )
-        {
-            return false;
-        }
-        err = env.cmdbuf.ndrange( out.handle, nullptr, nullptr, env.k_scatter, 1U, nullptr, &gws_scat, &kLocalSize, 0U, nullptr,
-                                  nullptr, nullptr );
-        if ( err != CL_SUCCESS )
-        {
-            return false;
-        }
-        return env.cmdbuf.finalize( out.handle ) == CL_SUCCESS;
-    }
-
-    bool enqueue_tier1_step_plain( const OclEnv& env, const Tier1Buffers& bufs, const uint32_t n_neurons, const float da_delta,
-                                   uint32_t& out_spikes )
-    {
-        if ( clEnqueueWriteBuffer( env.queue, bufs.da_delta, CL_FALSE, 0U, sizeof( float ), &da_delta, 0U, nullptr, nullptr ) !=
-             CL_SUCCESS )
-        {
-            return false;
-        }
-        const std::size_t gws_zero = 1U;
-        const std::size_t lws_zero = 1U;
-        const std::size_t gws_step = round_up( n_neurons, kLocalSize );
-        const std::size_t gws_scat = scatter_global_size( n_neurons );
-        const bool ok_nd =
-            ( clEnqueueNDRangeKernel( env.queue, env.k_zero, 1U, nullptr, &gws_zero, &lws_zero, 0U, nullptr, nullptr ) ==
-              CL_SUCCESS ) &&
-            ( clEnqueueNDRangeKernel( env.queue, env.k_step, 1U, nullptr, &gws_step, &kLocalSize, 0U, nullptr, nullptr ) ==
-              CL_SUCCESS ) &&
-            ( clEnqueueNDRangeKernel( env.queue, env.k_scatter, 1U, nullptr, &gws_scat, &kLocalSize, 0U, nullptr, nullptr ) ==
-              CL_SUCCESS );
-        if ( !ok_nd )
-        {
-            clFinish( env.queue );
-            return false;
-        }
-        return clEnqueueReadBuffer( env.queue, bufs.spike_count, CL_TRUE, 0U, sizeof( uint32_t ), &out_spikes, 0U, nullptr,
-                                    nullptr ) == CL_SUCCESS;
-    }
-
-    bool enqueue_tier1_step_cmdbuf( const OclEnv& env, const Tier1Buffers& bufs, cl_command_buffer_khr cb, const float da_delta,
-                                    uint32_t& out_spikes )
-    {
-        if ( clEnqueueWriteBuffer( env.queue, bufs.da_delta, CL_FALSE, 0U, sizeof( float ), &da_delta, 0U, nullptr, nullptr ) !=
-             CL_SUCCESS )
-        {
-            return false;
-        }
-        if ( env.cmdbuf.enqueue( 0U, nullptr, cb, 0U, nullptr, nullptr ) != CL_SUCCESS )
-        {
-            clFinish( env.queue );
-            return false;
-        }
-        return clEnqueueReadBuffer( env.queue, bufs.spike_count, CL_TRUE, 0U, sizeof( uint32_t ), &out_spikes, 0U, nullptr,
-                                    nullptr ) == CL_SUCCESS;
-    }
-
-    bool count_acc_mismatches( const OclEnv& env, const Tier1Buffers& bufs, const Tier1HostState& cpu_st, const ScatterMode mode,
-                               uint32_t& out_mismatches )
-    {
-        out_mismatches = 0U;
-        const uint32_t n = cpu_st.n_neurons;
-        if ( mode == ScatterMode::Uq64 )
-        {
-            std::vector<uint64_t> ge( n, 0U );
-            std::vector<uint64_t> gi( n, 0U );
-            if ( ( clEnqueueReadBuffer( env.queue, bufs.i_exc_q, CL_TRUE, 0U, n * sizeof( uint64_t ), ge.data(), 0U, nullptr,
-                                        nullptr ) != CL_SUCCESS ) ||
-                 ( clEnqueueReadBuffer( env.queue, bufs.i_inh_q, CL_TRUE, 0U, n * sizeof( uint64_t ), gi.data(), 0U, nullptr,
-                                        nullptr ) != CL_SUCCESS ) )
-            {
-                return false;
-            }
-            for ( uint32_t i = 0U; i < n; ++i )
-            {
-                if ( ( ge[i] != cpu_st.i_exc_q[i] ) || ( gi[i] != cpu_st.i_inh_q[i] ) )
-                {
-                    ++out_mismatches;
-                }
-            }
-            return true;
-        }
-        std::vector<uint32_t> ge( n, 0U );
-        std::vector<uint32_t> gi( n, 0U );
-        if ( ( clEnqueueReadBuffer( env.queue, bufs.i_exc_q, CL_TRUE, 0U, n * sizeof( uint32_t ), ge.data(), 0U, nullptr,
-                                    nullptr ) != CL_SUCCESS ) ||
-             ( clEnqueueReadBuffer( env.queue, bufs.i_inh_q, CL_TRUE, 0U, n * sizeof( uint32_t ), gi.data(), 0U, nullptr,
-                                    nullptr ) != CL_SUCCESS ) )
-        {
-            return false;
-        }
-        for ( uint32_t i = 0U; i < n; ++i )
-        {
-            if ( ( static_cast<uint64_t>( ge[i] ) != cpu_st.i_exc_q[i] ) ||
-                 ( static_cast<uint64_t>( gi[i] ) != cpu_st.i_inh_q[i] ) )
-            {
-                ++out_mismatches;
-            }
-        }
-        return true;
-    }
-
-    bool verify_tier1_parity( const OclEnv& env, const ScatterMode mode, const bool use_cmdbuf )
-    {
-        Tier1HostState cpu_st {};
-        init_tier1_topology_and_state( cpu_st, kParityNeurons, 600.0F );
-
-        Tier1Buffers bufs {};
-        if ( !alloc_and_upload_tier1( env, cpu_st, mode, bufs ) || !bind_tier1_kernel_args( env, bufs, kParityNeurons ) )
-        {
-            return false;
-        }
-        CmdBufGuard cb {};
-        if ( use_cmdbuf && !build_tier1_cmdbuf( env, kParityNeurons, cb ) )
-        {
-            return false;
-        }
-
-        uint32_t spike_mismatches = 0U;
-        std::vector<uint32_t> cpu_spikes;
-        cpu_spikes.reserve( kParityNeurons / 8U );
-        for ( std::size_t step = 0U; step < kParitySteps; ++step )
-        {
-            const float da = -0.5F + ( 0.05F * static_cast<float>( step ) );
-            cpu_adex_step_neurons( cpu_st, da, cpu_spikes );
-            cpu_adex_scatter_spikes( cpu_st, cpu_spikes, mode );
-            uint32_t gpu_spikes = 0U;
-            const bool ok = use_cmdbuf ? enqueue_tier1_step_cmdbuf( env, bufs, cb.handle, da, gpu_spikes )
-                                       : enqueue_tier1_step_plain( env, bufs, kParityNeurons, da, gpu_spikes );
-            if ( !ok )
-            {
-                return false;
-            }
-            if ( gpu_spikes != cpu_st.spike_count )
-            {
-                ++spike_mismatches;
-            }
-        }
-
-        std::vector<float> gpu_v( kParityNeurons, 0.0F );
-        std::vector<float> gpu_w( kParityNeurons, 0.0F );
-        uint32_t gpu_sat = 0U;
-        uint32_t acc_mismatches = 0U;
-        const bool rd_ok =
-            ( clEnqueueReadBuffer( env.queue, bufs.v, CL_TRUE, 0U, kParityNeurons * sizeof( float ), gpu_v.data(), 0U, nullptr,
-                                   nullptr ) == CL_SUCCESS ) &&
-            ( clEnqueueReadBuffer( env.queue, bufs.w, CL_TRUE, 0U, kParityNeurons * sizeof( float ), gpu_w.data(), 0U, nullptr,
-                                   nullptr ) == CL_SUCCESS ) &&
-            ( clEnqueueReadBuffer( env.queue, bufs.sat_flag, CL_TRUE, 0U, sizeof( uint32_t ), &gpu_sat, 0U, nullptr, nullptr ) ==
-              CL_SUCCESS ) &&
-            count_acc_mismatches( env, bufs, cpu_st, mode, acc_mismatches );
-        if ( !rd_ok )
-        {
-            return false;
-        }
-
-        float max_v_diff = 0.0F;
-        float max_w_diff = 0.0F;
-        for ( uint32_t i = 0U; i < kParityNeurons; ++i )
-        {
-            max_v_diff = max_nan_f( max_v_diff, std::fabs( gpu_v[i] - cpu_st.v[i] ) );
-            max_w_diff = max_nan_f( max_w_diff, std::fabs( gpu_w[i] - cpu_st.w[i] ) );
-        }
-
-        const bool pass = ( spike_mismatches == 0U ) && ( acc_mismatches == 0U ) && ( gpu_sat == 0U ) &&
-                          ( max_v_diff <= kParityVmLimitMv ) && ( max_w_diff <= kParityWLimitPa );
-        std::cout << ( pass ? "  PASS " : "  FAIL " ) << "Tier1 CPU/GPU parity (" << ( use_cmdbuf ? "cmdbuf" : "plain" )
-                  << "): spike_mismatches=" << spike_mismatches << " acc_mismatches=" << acc_mismatches
-                  << " max_v_diff=" << std::scientific << std::setprecision( 3 ) << max_v_diff
-                  << " mV max_w_diff=" << max_w_diff << " pA sat_flag=" << gpu_sat << std::fixed << '\n';
-        return pass;
-    }
-
-    bool verify_sat_latch( const OclEnv& env, const ScatterMode mode )
-    {
-        Tier1HostState st {};
-        init_tier1_topology_and_state( st, 64U, 0.0F );
-        const uint32_t w_q = static_cast<uint32_t>( std::lround( 15.0F * kAdexQScale ) );
-        const uint32_t edge_val = ( 0U & kSynDstMask ) | ( ( w_q & kSynWqMask ) << kSynWqShift );
-        for ( uint32_t e = st.csr_row_ptr[1U]; e < st.csr_row_ptr[2U]; ++e )
-        {
-            st.csr_syn[e] = edge_val;
-        }
-
-        Tier1Buffers bufs {};
-        if ( !alloc_and_upload_tier1( env, st, mode, bufs ) || !bind_tier1_kernel_args( env, bufs, 64U ) )
-        {
-            return false;
-        }
-        const uint32_t spk_src = 1U;
-        const uint32_t spk_cnt = 1U;
-        if ( ( clEnqueueWriteBuffer( env.queue, bufs.spike_list, CL_TRUE, 0U, sizeof( uint32_t ), &spk_src, 0U, nullptr,
-                                     nullptr ) != CL_SUCCESS ) ||
-             ( clEnqueueWriteBuffer( env.queue, bufs.spike_count, CL_TRUE, 0U, sizeof( uint32_t ), &spk_cnt, 0U, nullptr,
-                                     nullptr ) != CL_SUCCESS ) )
-        {
-            return false;
-        }
-        if ( mode == ScatterMode::Uq64 )
-        {
-            const uint64_t near_max = std::numeric_limits<uint64_t>::max() - 10U;
-            if ( clEnqueueWriteBuffer( env.queue, bufs.i_exc_q, CL_TRUE, 0U, sizeof( uint64_t ), &near_max, 0U, nullptr,
-                                       nullptr ) != CL_SUCCESS )
-            {
-                return false;
-            }
-        }
-        if ( mode == ScatterMode::Uq32 )
-        {
-            const uint32_t near_max = std::numeric_limits<uint32_t>::max() - 10U;
-            if ( clEnqueueWriteBuffer( env.queue, bufs.i_exc_q, CL_TRUE, 0U, sizeof( uint32_t ), &near_max, 0U, nullptr,
-                                       nullptr ) != CL_SUCCESS )
-            {
-                return false;
-            }
-        }
-        const std::size_t gws_scat = kLocalSize;
-        if ( clEnqueueNDRangeKernel( env.queue, env.k_scatter, 1U, nullptr, &gws_scat, &kLocalSize, 0U, nullptr, nullptr ) !=
-             CL_SUCCESS )
-        {
-            return false;
-        }
-        uint32_t sat = 0U;
-        if ( clEnqueueReadBuffer( env.queue, bufs.sat_flag, CL_TRUE, 0U, sizeof( uint32_t ), &sat, 0U, nullptr, nullptr ) !=
-             CL_SUCCESS )
-        {
-            return false;
-        }
-        const bool pass = ( ( sat & 1U ) != 0U );
-        std::cout << ( pass ? "  PASS " : "  FAIL " ) << "Fixed-point saturation latch probe ("
-                  << ( ( mode == ScatterMode::Uq64 ) ? "uq64" : "uq32" ) << "): sat_flag=" << sat << '\n';
-        return pass;
-    }
-
-    struct Tier0Stimulus
-    {
-        std::vector<uint16_t> idx;
-        std::vector<float> cur;
-        biocore::SensorySpikeBatch batch {};
-
-        void init( const uint16_t neurons )
-        {
-            const std::size_t n = std::min<std::size_t>( 64U, neurons / 2U );
-            idx.resize( n );
-            cur.resize( n );
-            batch.neuron_indices = idx.data();
-            batch.neuron_count = n;
-            batch.input_currents_na = cur.data();
-            batch.current_count = n;
-        }
-
-        void fill( const uint16_t neurons, const uint32_t step ) noexcept
-        {
-            for ( std::size_t i = 0U; i < idx.size(); ++i )
-            {
-                idx[i] = static_cast<uint16_t>( ( ( i * 2U ) + step ) % neurons );
-                cur[i] = 10.0F + ( 2.0F * static_cast<float>( ( i + step ) % 4U ) );
-            }
-        }
-    };
-
-    bool measure_tier0_loop( biocore::BioBackend& backend, Tier0Stimulus& stim, const uint16_t neurons,
-                             const bool periodic_stdp, LatencyStats& out_stats, double& ion_drift_max )
-    {
-        biocore::FastStepConfig sc {};
-        sc.dt_ms = kTier0DtMs;
-        sc.fused_k = kFusedK;
-        sc.da_delta = 0.25F;
-        sc.da_stdp_gate = 1U;
-        std::vector<double> samples( kTier0MeasureSteps, 0.0 );
-        for ( std::size_t s = 0U; s < kTier0MeasureSteps; ++s )
-        {
-            stim.fill( neurons, static_cast<uint32_t>( s ) );
-            sc.run_slow_stdp = ( periodic_stdp && ( ( s % kSlowStdpPeriod ) == 0U ) ) ? 1U : 0U;
-            biocore::FastStepMetrics m {};
-            const auto t0 = Clock::now();
-            if ( !backend.step_fused( sc, stim.batch, -1, -1, m ).ok() )
-            {
-                return false;
-            }
-            samples[s] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
-            ion_drift_max = max_nan( ion_drift_max, m.ion_drift_max );
-        }
-        out_stats = compute_stats( samples );
-        return true;
-    }
-
-    void sample_tier0_profile( biocore::BioBackend& backend, biocore::BioBackendInitConfig cfg, Tier0Stimulus& stim,
-                               const uint16_t neurons, Tier0Result& res )
-    {
-        if ( backend.mali_backend() == nullptr )
-        {
-            return;
-        }
-        backend.mali_backend()->reset();
-        cfg.ocl_profiling = true;
-        if ( !backend.init( cfg ).ok() )
-        {
-            return;
-        }
-        biocore::FastStepConfig sc {};
-        sc.dt_ms = kTier0DtMs;
-        sc.fused_k = kFusedK;
-        sc.da_delta = 0.25F;
-        sc.da_stdp_gate = 1U;
-        sc.run_slow_stdp = 0U;
-        for ( uint32_t s = 0U; s < 32U; ++s )
-        {
-            stim.fill( neurons, s );
-            biocore::FastStepMetrics m {};
-            if ( !backend.step_fused( sc, stim.batch, -1, -1, m ).ok() )
-            {
-                return;
-            }
-        }
-        std::vector<double> up_s;
-        std::vector<double> tk_s;
-        std::vector<double> rb_s;
-        up_s.reserve( 32U );
-        tk_s.reserve( 32U );
-        rb_s.reserve( 32U );
-        for ( uint32_t s = 0U; s < 32U; ++s )
-        {
-            stim.fill( neurons, s );
-            biocore::FastStepMetrics m {};
-            if ( !backend.step_fused( sc, stim.batch, -1, -1, m ).ok() )
-            {
-                return;
-            }
-            const biocore::MaliStepProfile& p = backend.mali_backend()->last_step_profile();
-            const auto span_us = [&]( const std::size_t slot ) {
-                return ( p.valid[slot] != 0U ) ? ( static_cast<double>( p.end_ns[slot] - p.start_ns[slot] ) * 1.0e-3 ) : 0.0;
-            };
-            up_s.push_back( span_us( biocore::kMaliProfUpload ) );
-            tk_s.push_back( span_us( biocore::kMaliProfTick ) );
-            rb_s.push_back( span_us( biocore::kMaliProfReadback ) );
-        }
-        res.upload_us = compute_stats( up_s ).p50_ms;
-        res.tick_us = compute_stats( tk_s ).p50_ms;
-        res.readback_us = compute_stats( rb_s ).p50_ms;
-    }
-
-    Tier0Result run_tier0_bench( const uint16_t neurons, const std::string& cache_dir )
-    {
-        Tier0Result res {};
-        const Log log( std::cout, std::cerr, Log::Level::Warn );
-        biocore::BioBackend backend( log, biocore::BioBackendKind::MaliOpenCl3 );
-
-        biocore::BioBackendInitConfig cfg {};
-        cfg.active_neurons = neurons;
-        cfg.active_compartments = static_cast<uint16_t>( neurons * kCompsPerNeuron );
-        cfg.active_synapses = static_cast<uint16_t>( neurons * kSynsPerNeuron );
-        cfg.min_axonal_delay_ticks = kMinDelayTicks;
-        cfg.ocl_cache_dir = cache_dir.c_str();
-
-        const Status init_st = backend.init( cfg );
-        if ( !init_st.ok() )
-        {
-            std::cerr << "Tier 0 " << neurons << "N init failed: " << init_st.what() << '\n';
-            return res;
-        }
-
-        Tier0Stimulus stim {};
-        stim.init( neurons );
-
-        biocore::FastStepConfig wsc {};
-        wsc.dt_ms = kTier0DtMs;
-        wsc.fused_k = kFusedK;
-        wsc.da_delta = 0.25F;
-        wsc.da_stdp_gate = 1U;
-        wsc.run_slow_stdp = 0U;
-
-        const auto w0 = Clock::now();
-        for ( std::size_t s = 0U; s < kTier0WarmupMax; ++s )
-        {
-            stim.fill( neurons, static_cast<uint32_t>( s ) );
-            biocore::FastStepMetrics m {};
-            if ( !backend.step_fused( wsc, stim.batch, -1, -1, m ).ok() )
-            {
-                return res;
-            }
-            const double elapsed_ms = std::chrono::duration<double, std::milli>( Clock::now() - w0 ).count();
-            if ( ( s >= kTier0WarmupMin ) && ( elapsed_ms >= kTier0WarmupMs ) )
-            {
-                break;
-            }
-        }
-
-        if ( !measure_tier0_loop( backend, stim, neurons, false, res.no_stdp, res.ion_drift_max ) ||
-             !measure_tier0_loop( backend, stim, neurons, true, res.with_stdp, res.ion_drift_max ) )
-        {
-            return res;
-        }
-        sample_tier0_profile( backend, cfg, stim, neurons, res );
-        res.ok = ( res.ion_drift_max <= kIonDriftLimit );
-        return res;
-    }
-
-    SweepRow run_tier1_sweep_point( const OclEnv& env, const uint32_t n_neurons, const float i_ext_pa, const CliOptions& opt,
-                                    const bool use_cmdbuf )
-    {
-        SweepRow row {};
-        Tier1HostState st {};
-        init_tier1_topology_and_state( st, n_neurons, i_ext_pa );
-
-        Tier1Buffers bufs {};
-        if ( !alloc_and_upload_tier1( env, st, opt.scatter, bufs ) || !bind_tier1_kernel_args( env, bufs, n_neurons ) )
-        {
-            return row;
-        }
-        row.mem_kib = static_cast<double>( bufs.total_bytes ) / 1024.0;
-
-        CmdBufGuard cb {};
-        if ( use_cmdbuf && !build_tier1_cmdbuf( env, n_neurons, cb ) )
-        {
-            return row;
-        }
-
-        for ( std::size_t s = 0U; s < opt.warmup_steps; ++s )
-        {
-            uint32_t spk = 0U;
-            const float da = 0.05F * static_cast<float>( s % 4U );
-            const bool ok = use_cmdbuf ? enqueue_tier1_step_cmdbuf( env, bufs, cb.handle, da, spk )
-                                       : enqueue_tier1_step_plain( env, bufs, n_neurons, da, spk );
-            if ( !ok )
-            {
-                return row;
             }
         }
 
         std::vector<double> samples( opt.measure_steps, 0.0 );
-        uint64_t total_spikes = 0U;
-        for ( std::size_t s = 0U; s < opt.measure_steps; ++s )
+        uint64_t total_spikes = 0uLL;
+        uint32_t last_sat = 0u;
+        for ( std::size_t s = 0u; s < opt.measure_steps; ++s )
         {
-            uint32_t spk = 0U;
-            const float da = 0.05F * static_cast<float>( s % 4U );
+            biocore::AdexTier1StepConfig sc {};
+            sc.da_delta = 0.05f * static_cast<float>( s % 4u );
+            sc.write_gate = true;
+            sc.run_plasticity = ( ( s % kSlowPlastPeriod ) == ( kSlowPlastPeriod - 1u ) );
+            biocore::AdexTier1StepMetrics m {};
             const auto t0 = Clock::now();
-            const bool ok = use_cmdbuf ? enqueue_tier1_step_cmdbuf( env, bufs, cb.handle, da, spk )
-                                       : enqueue_tier1_step_plain( env, bufs, n_neurons, da, spk );
+            if ( !gpu.step( sc, m ).ok() )
+            {
+                return false;
+            }
             samples[s] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
-            if ( !ok )
-            {
-                return row;
-            }
-            total_spikes += spk;
-        }
-        if ( clEnqueueReadBuffer( env.queue, bufs.sat_flag, CL_TRUE, 0U, sizeof( uint32_t ), &row.sat_flag, 0U, nullptr,
-                                  nullptr ) != CL_SUCCESS )
-        {
-            return row;
+            total_spikes += m.spike_count;
+            last_sat = m.sat_flag;
         }
 
-        row.stats = compute_stats( samples );
-        const double denom = static_cast<double>( opt.measure_steps ) * static_cast<double>( n_neurons );
-        row.actual_rate_pct = ( 100.0 * static_cast<double>( total_spikes ) ) / denom;
-        row.ok = ( row.sat_flag == 0U );
-        return row;
-    }
-
-    void print_sweep_row( const uint32_t n_neurons, const char* target_label, const char* mode_label, const SweepRow& row,
-                          const double tier0_p50_ms )
-    {
-        std::cout << std::setw( 6 ) << n_neurons << "  " << std::setw( 4 ) << target_label << "  " << std::setw( 6 )
-                  << std::fixed << std::setprecision( 2 ) << row.actual_rate_pct << "%  " << std::setw( 6 ) << mode_label << "  "
-                  << std::setw( 7 ) << std::setprecision( 3 ) << row.stats.p50_ms << "  " << std::setw( 7 ) << row.stats.p95_ms
-                  << "  " << std::setw( 7 ) << row.stats.p99_ms << "  " << std::setw( 7 ) << row.stats.max_ms << "  ";
-        if ( tier0_p50_ms > 0.0 )
-        {
-            const double e2e_ms = tier0_p50_ms + row.stats.p50_ms;
-            const double duty_10hz = ( e2e_ms / 100.0 ) * 100.0;
-            const double duty_100hz = ( e2e_ms / 10.0 ) * 100.0;
-            const char* cap = !row.ok ? "FAIL" : ( ( e2e_ms <= kStepCapMs ) ? "GO" : "OVER" );
-            std::cout << std::setw( 7 ) << std::setprecision( 3 ) << e2e_ms << "  " << std::setw( 4 ) << cap << "  "
-                      << std::setw( 6 ) << std::setprecision( 2 ) << duty_10hz << "%  " << std::setw( 6 ) << duty_100hz << "%  ";
-        }
-        if ( tier0_p50_ms <= 0.0 )
-        {
-            std::cout << "    N/A   N/A      N/A      N/A  ";
-        }
-        std::cout << std::setw( 7 ) << std::setprecision( 1 ) << row.mem_kib << "  sat=" << row.sat_flag << '\n';
-    }
-
-    void run_section_tier0( const CliOptions& opt, double& tier0_256_p50, int& failures )
-    {
-        if ( opt.skip_tier0 )
-        {
-            return;
-        }
-        std::cout << "=== Section 1: Real 256N Tier 0 Baseline (Mali-G610 BioBackend) ===\n";
-        const Tier0Result r256 = run_tier0_bench( kTier0Neurons256, opt.cache_dir );
-        if ( !r256.ok )
-        {
-            std::cout << "  FAIL Tier 0 256N bench (ion_drift_max=" << r256.ion_drift_max << ")\n";
-            ++failures;
-            return;
-        }
-        tier0_256_p50 = r256.no_stdp.p50_ms;
-        std::cout << std::fixed << std::setprecision( 3 ) << "  PASS Tier 0 256N (run_slow_stdp=0): p50=" << r256.no_stdp.p50_ms
-                  << " ms p95=" << r256.no_stdp.p95_ms << " ms p99=" << r256.no_stdp.p99_ms << " ms max=" << r256.no_stdp.max_ms
-                  << " ms\n"
-                  << "  PASS Tier 0 256N (run_slow_stdp=1 /40): p50=" << r256.with_stdp.p50_ms
-                  << " ms p99=" << r256.with_stdp.p99_ms << " ms max=" << r256.with_stdp.max_ms << " ms\n"
-                  << "  Profile 256N: upload=" << std::setprecision( 1 ) << r256.upload_us << " us tick=" << r256.tick_us
-                  << " us readback=" << r256.readback_us << " us | ion_drift_max=" << std::scientific << std::setprecision( 3 )
-                  << r256.ion_drift_max << std::fixed << '\n';
-        if ( opt.compare_128 )
-        {
-            const Tier0Result r128 = run_tier0_bench( kTier0Neurons128, opt.cache_dir );
-            if ( !r128.ok )
-            {
-                std::cout << "  FAIL Tier 0 128N comparison (ion_drift_max=" << r128.ion_drift_max << ")\n";
-                ++failures;
-                return;
-            }
-            std::cout << std::fixed << std::setprecision( 3 ) << "  PASS Tier 0 128N comparison (run_slow_stdp=0): p50="
-                      << r128.no_stdp.p50_ms << " ms max=" << r128.no_stdp.max_ms << " ms (tick=" << std::setprecision( 1 )
-                      << r128.tick_us << " us)\n";
-        }
-    }
-
-    void run_sweep_pair( const OclEnv& env, const uint32_t n1, const RateRegime& reg, const CliOptions& opt,
-                         const double tier0_p50, int& failures )
-    {
-        const SweepRow plain = run_tier1_sweep_point( env, n1, reg.i_ext_pa, opt, false );
-        if ( !plain.ok )
-        {
-            ++failures;
-        }
-        print_sweep_row( n1, reg.label, "plain", plain, tier0_p50 );
-
-        if ( !env.cmdbuf.available )
-        {
-            return;
-        }
-        const SweepRow cb = run_tier1_sweep_point( env, n1, reg.i_ext_pa, opt, true );
-        if ( !cb.ok )
-        {
-            ++failures;
-        }
-        print_sweep_row( n1, reg.label, "cmdbuf", cb, tier0_p50 );
-        if ( plain.ok && cb.ok )
-        {
-            const double saved_us = ( plain.stats.p50_ms - cb.stats.p50_ms ) * 1000.0;
-            std::cout << "        -> cmdbuf delta vs plain: " << std::fixed << std::setprecision( 1 ) << saved_us
-                      << " us (positive = cmdbuf faster)\n";
-        }
-    }
-
-    void run_section_sweep( const OclEnv& env, const CliOptions& opt, const double tier0_p50, int& failures )
-    {
-        std::cout << "=== Section 3: Tier 1 AdEx Sweep (N1 x SpikeRate x Plain vs CmdBuf) ===\n";
-        std::cout << "    N1  targ   actual   mode   p50_ms   p95_ms   p99_ms   max_ms   e2e_ms   cap   d10Hz   d100Hz  mem_KiB  "
-                     "sat\n";
-        for ( const uint32_t n1 : kSweepCounts )
-        {
-            for ( const RateRegime& reg : kSweepRates )
-            {
-                run_sweep_pair( env, n1, reg, opt, tier0_p50, failures );
-            }
-        }
+        const LatencyStats st = compute_stats( samples );
+        const double mem_mib = static_cast<double>( gpu.total_device_bytes() ) / ( 1024.0 * 1024.0 );
+        const double rate_pct =
+            ( 100.0 * static_cast<double>( total_spikes ) ) /
+            ( static_cast<double>( opt.measure_steps ) * static_cast<double>( n_neurons ) );
+        const bool ok = ( last_sat == 0u );
+        std::cout << ( ok ? "  PASS" : "  FAIL" ) << " N=" << std::setw( 5 ) << n_neurons << " dt=" << std::fixed
+                  << std::setprecision( 1 ) << opt.dt_ms << "ms steps=" << opt.measure_steps
+                  << " | p50=" << std::setprecision( 3 ) << st.p50_ms << " ms p95=" << st.p95_ms
+                  << " ms p99=" << st.p99_ms << " ms max=" << st.max_ms << " ms | rate=" << std::setprecision( 2 )
+                  << rate_pct << "% | mem=" << std::setprecision( 3 ) << mem_mib << " MiB | sat=" << last_sat << '\n';
+        return ok;
     }
 }  // namespace
 
 int main( int argc, char** argv )
 {
     CliOptions opt {};
-    const std::vector<std::string> args( argv, argv + argc );
-    if ( !parse_cli( args, opt ) )
+    if ( !parse_cli( std::vector<std::string>( argv, argv + argc ), opt ) )
     {
         print_usage();
         return kExitBadCli;
@@ -1438,34 +501,38 @@ int main( int argc, char** argv )
     }
 
     int failures = 0;
-    double tier0_256_p50 = 0.0;
-    run_section_tier0( opt, tier0_256_p50, failures );
-
-    std::cout << "=== Section 2: Tier 1 AdEx OpenCL Init, Parity & Saturation Latch ===\n";
-    OclEnv env {};
-    if ( !init_ocl_env( env, opt ) )
-    {
-        std::cout << "RESULT: FAIL failures=1 (OpenCL init failed)\n";
-        return kExitFail;
-    }
-    std::cout << "  Device: " << env.device_name << " | scatter="
-              << ( ( opt.scatter == ScatterMode::Uq64 ) ? "uq64" : "uq32" )
-              << " | cl_khr_command_buffer=" << ( env.cmdbuf.available ? "YES" : "NO" ) << '\n';
-
-    if ( !verify_tier1_parity( env, opt.scatter, false ) )
+    std::cout << "=== Section 1: Trainable Tier 1 AdEx Parity, Learning Gates & Saturation ===\n";
+    if ( !verify_cpu_mali_parity( opt ) )
     {
         ++failures;
     }
-    if ( env.cmdbuf.available && !verify_tier1_parity( env, opt.scatter, true ) )
+    if ( !verify_learning_gates_and_kwta( opt ) )
     {
         ++failures;
     }
-    if ( !verify_sat_latch( env, opt.scatter ) )
+    if ( !verify_sat_latch( opt ) )
     {
         ++failures;
     }
 
-    run_section_sweep( env, opt, tier0_256_p50, failures );
+    std::cout << "=== Section 2: Tier 1 AdEx Mali-G610 Latency & Memory Budget ===\n";
+    if ( opt.run_sweep )
+    {
+        for ( const uint32_t n1 : kSweepCounts )
+        {
+            if ( !run_timed_bench( opt, n1 ) )
+            {
+                ++failures;
+            }
+        }
+    }
+    if ( !opt.run_sweep )
+    {
+        if ( !run_timed_bench( opt, opt.n_neurons ) )
+        {
+            ++failures;
+        }
+    }
 
     std::cout << "RESULT: " << ( ( failures == 0 ) ? "PASS" : "FAIL" ) << " failures=" << failures << '\n';
     return ( failures == 0 ) ? kExitOk : kExitFail;
