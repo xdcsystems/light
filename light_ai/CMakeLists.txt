@@ -274,6 +274,16 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
     target_include_directories(biocore_mali_bench PRIVATE include)
     target_link_libraries(biocore_mali_bench PRIVATE light_ai::biocore)
     target_compile_options(biocore_mali_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+    add_executable(adex_tier1_bench
+        tools/adex_tier1_bench.cpp
+        src/core/bion_format.cpp
+        src/core/crc32c.cpp
+    )
+    target_include_directories(adex_tier1_bench PRIVATE include)
+    target_include_directories(adex_tier1_bench SYSTEM PRIVATE "${LIGHT_AI_OCL_INCLUDE_DIR}")
+    target_link_libraries(adex_tier1_bench PRIVATE light_ai::biocore "${OPENCL_ICD_LIBRARY}")
+    target_compile_options(adex_tier1_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 endif()
 
 add_executable(rga2_smoke

@@ -86,6 +86,9 @@ if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt" 2
     elif [ "$AUDITED_BINS" -gt 0 ] && [ -f "$PROJ_ROOT/tools/biocore_mali_bench.cpp" ]; then
         fail "missing Stage 3 tool binary: $BUILD_DIR/biocore_mali_bench"
     fi
+    if [ -x "$BUILD_DIR/adex_tier1_bench" ]; then
+        check_binary "$BUILD_DIR/adex_tier1_bench" 1
+    fi
 fi
 if [ -x "$BUILD_DIR/light-ai-telemetry" ]; then
     check_binary "$BUILD_DIR/light-ai-telemetry" 1
@@ -132,7 +135,7 @@ ip_allow_paths = {
 }
 strict_prefixes = (
     "src/", "include/", "modules/", "externals/biocore/", "scripts/", "config/", "kernels/",
-    "tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "tools/biocore_mali_bench.cpp",
+    "tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "tools/biocore_mali_bench.cpp", "tools/adex_tier1_bench.cpp",
     "modules/telemetry/", "CMakeLists.txt", "tests/CMakeLists.txt",
 )
 hits = []
