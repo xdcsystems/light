@@ -163,10 +163,14 @@ namespace biocore
             void step_cpu_plasticity( float da, bool write_gate, bool force_quantize ) noexcept;
             Status step_cpu( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics );
 
+            Status init_fresh( const AdexTier1Config& cfg, const AdexTier1Topology& topo );
+            void swap_state( AdexTier1Backend& other ) noexcept;
             Status init_ocl( const AdexTier1Config& cfg, const AdexTier1Topology& topo );
+            bool create_ocl_kernels( void* prog_ptr ) noexcept;
+            void release_ocl_kernels() noexcept;
             Status init_ocl_program_and_kernels( const AdexTier1Config& cfg );
             Status init_ocl_buffers( const AdexTier1Topology& topo );
-            Status bind_ocl_static_args() noexcept;
+            Status bind_ocl_static_args() const noexcept;
             Status step_ocl( const AdexTier1StepConfig& step_cfg, AdexTier1StepMetrics& out_metrics );
             Status read_snapshot_ocl( AdexTier1StateSnapshot& out_snap ) const;
             void release_ocl() noexcept;

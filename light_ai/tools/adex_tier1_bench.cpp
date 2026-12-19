@@ -280,29 +280,41 @@ namespace
 
         float max_dv = 0.0f;
         float max_dw = 0.0f;
+        float max_dsyn = 0.0f;
         for ( std::size_t i = 0u; i < kParityNeurons; ++i )
         {
             max_dv = std::max( max_dv, std::fabs( s_cpu.v[i] - s_gpu.v[i] ) );
             max_dw = std::max( max_dw, std::fabs( s_cpu.w[i] - s_gpu.w[i] ) );
+            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.i_exc[i] - s_gpu.i_exc[i] ) );
+            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.i_inh[i] - s_gpu.i_inh[i] ) );
+            max_dsyn = std::max( max_dsyn, std::fabs( s_cpu.post_trace[i] - s_gpu.post_trace[i] ) );
         }
         float max_dshadow = 0.0f;
+        float max_delig = 0.0f;
         uint32_t packed_mismatch = 0u;
+        uint32_t changed_weights = 0u;
         for ( std::size_t e = 0u; e < s_cpu.shadow_w.size(); ++e )
         {
             max_dshadow = std::max( max_dshadow, std::fabs( s_cpu.shadow_w[e] - s_gpu.shadow_w[e] ) );
+            max_delig = std::max( max_delig, std::fabs( s_cpu.e_ij[e] - s_gpu.e_ij[e] ) );
             if ( s_cpu.csr_syn_packed[e] != s_gpu.csr_syn_packed[e] )
             {
                 ++packed_mismatch;
             }
+            if ( s_gpu.shadow_w[e] != topo.shadow_w[e] )
+            {
+                ++changed_weights;
+            }
         }
 
         const bool ok = ( max_dv <= kParityVmLimitMv ) && ( max_dw <= kParityWLimitPa ) &&
-                        ( max_dshadow <= kParityShadowLimitPa ) && ( packed_mismatch == 0u ) &&
-                        ( s_gpu.sat_flag == 0u );
+                        ( max_dsyn <= kParityWLimitPa ) && ( max_dshadow <= kParityShadowLimitPa ) &&
+                        ( max_delig <= kParityShadowLimitPa ) && ( packed_mismatch == 0u ) &&
+                        ( changed_weights > 0u ) && ( s_gpu.sat_flag == 0u );
         std::cout << ( ok ? "  PASS" : "  FAIL" ) << " CPU<->Mali parity (" << gpu.device_name()
                   << "): max_dv=" << std::scientific << std::setprecision( 3 ) << max_dv << " mV, max_dw=" << max_dw
-                  << " pA, max_dshadow=" << max_dshadow << " pA, packed_mismatch=" << packed_mismatch
-                  << ", sat=" << s_gpu.sat_flag << std::fixed << '\n';
+                  << " pA, max_dshadow=" << max_dshadow << " pA, changed=" << changed_weights
+                  << ", packed_mismatch=" << packed_mismatch << ", sat=" << s_gpu.sat_flag << std::fixed << '\n';
         return ok;
     }
 
@@ -409,7 +421,7 @@ namespace
         {
             return false;
         }
-        biocore::AdexTier1StepConfig sc {};
+        const biocore::AdexTier1StepConfig sc {};
         biocore::AdexTier1StepMetrics m {};
         for ( int s = 0; s < 3; ++s )
         {

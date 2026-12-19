@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // tests/test_adex_tier1.cpp -- Host CPU unit tests for trainable Tier 1 AdEx backend (PR-W1-02).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -38,6 +39,15 @@ namespace
         nan_da.da_delta = std::numeric_limits<float>::quiet_NaN();
         biocore::AdexTier1StepMetrics m {};
         CHECK( t, backend.step( nan_da, m ).code() == Errc::Invalid );
+
+        // Mismatched shadow_w vs csr_syn_packed must be rejected fail-closed without corrupting prior state.
+        biocore::AdexTier1Topology bad_topo = topo;
+        bad_topo.shadow_w[0] = 100.0f;
+        CHECK( t, backend.init( ok_cfg, bad_topo ).code() == Errc::Invalid );
+        CHECK( t, backend.initialized() );
+        CHECK( t, backend.n_neurons() == 64u );
+        const biocore::AdexTier1StepConfig probe_sc {};
+        CHECK( t, backend.step( probe_sc, m ).ok() );
 
         // OpenCL backend must fail closed with Errc::Unsupported in biocore_cpu builds.
         biocore::AdexTier1Backend ocl_backend( biocore::AdexBackendKind::MaliOpenCl3 );
@@ -179,7 +189,7 @@ namespace
         biocore::AdexTier1Backend b( biocore::AdexBackendKind::CpuFp32 );
         CHECK( t, b.init( cfg, topo ).ok() );
 
-        biocore::AdexTier1StepConfig sc {};
+        const biocore::AdexTier1StepConfig sc {};
         biocore::AdexTier1StepMetrics m {};
         for ( int s = 0; s < 3; ++s )
         {
@@ -196,6 +206,67 @@ namespace
         CHECK( t, b.init( cfg15k, topo15k ).ok() );
         CHECK( t, b.total_device_bytes() <= ( 8u * 1024u * 1024u ) );
     }
+    void check_recall_and_replay_gates( TestRun& t )
+    {
+        biocore::AdexTier1Topology topo {};
+        CHECK( t, biocore::build_balanced_kwta_topology( 128u, 12u, 650.0f, topo ) );
+
+        biocore::AdexTier1Config cfg {};
+        cfg.n_neurons = 128u;
+        cfg.dt_ms = biocore::kAdexDt05Ms;
+
+        biocore::AdexTier1Backend b_no_recall( biocore::AdexBackendKind::CpuFp32 );
+        biocore::AdexTier1Backend b_recall( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, b_no_recall.init( cfg, topo ).ok() );
+        CHECK( t, b_recall.init( cfg, topo ).ok() );
+
+        for ( int s = 0; s < 24; ++s )
+        {
+            biocore::AdexTier1StepConfig sc_nr {};
+            sc_nr.recall_gate = false;
+            biocore::AdexTier1StepConfig sc_r {};
+            sc_r.recall_gate = true;
+            biocore::AdexTier1StepMetrics m1 {};
+            biocore::AdexTier1StepMetrics m2 {};
+            CHECK( t, b_no_recall.step( sc_nr, m1 ).ok() );
+            CHECK( t, b_recall.step( sc_r, m2 ).ok() );
+        }
+        biocore::AdexTier1StateSnapshot snr {};
+        biocore::AdexTier1StateSnapshot sr {};
+        CHECK( t, b_no_recall.read_snapshot( snr ).ok() );
+        CHECK( t, b_recall.read_snapshot( sr ).ok() );
+
+        float max_nr_syn = 0.0f;
+        float max_r_syn = 0.0f;
+        for ( std::size_t i = 0u; i < 128u; ++i )
+        {
+            max_nr_syn = std::max( max_nr_syn, std::fabs( snr.i_exc[i] ) + std::fabs( snr.i_inh[i] ) );
+            max_r_syn = std::max( max_r_syn, std::fabs( sr.i_exc[i] ) + std::fabs( sr.i_inh[i] ) );
+        }
+        CHECK( t, max_nr_syn == 0.0f );
+        CHECK( t, max_r_syn > 0.0f );
+
+        // Replay gate with write_gate=false accumulates eligibility traces without mutating weights;
+        // force_quantize preserves packed weights deterministically.
+        biocore::AdexTier1Backend b_rep( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, b_rep.init( cfg, topo ).ok() );
+        for ( int s = 0; s < 16; ++s )
+        {
+            biocore::AdexTier1StepConfig sc {};
+            sc.da_delta = 0.25f;
+            sc.write_gate = false;
+            sc.recall_gate = true;
+            sc.replay_gate = true;
+            sc.run_plasticity = ( s == 15 );
+            sc.force_quantize = ( s == 15 );
+            biocore::AdexTier1StepMetrics m {};
+            CHECK( t, b_rep.step( sc, m ).ok() );
+        }
+        biocore::AdexTier1StateSnapshot srep {};
+        CHECK( t, b_rep.read_snapshot( srep ).ok() );
+        CHECK( t, srep.shadow_w == topo.shadow_w );
+        CHECK( t, srep.csr_syn_packed == topo.csr_syn_packed );
+    }
 }  // namespace
 
 void test_adex_tier1( TestRun& t )
@@ -204,4 +275,5 @@ void test_adex_tier1( TestRun& t )
     check_write_gate_and_determinism( t );
     check_da_clamp_and_dt10( t );
     check_memory_budget_and_sat_latch( t );
+    check_recall_and_replay_gates( t );
 }

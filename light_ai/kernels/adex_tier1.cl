@@ -45,7 +45,7 @@ typedef uint adex_acc_t;
 
 // Plasticity/operating gate bitmask (gates_mask).
 #define ADEX_GATE_WRITE     1U
-#define ADEX_GATE_RECALL    2U
+#define ADEX_GATE_RECALL    2U  // Gates recurrent synaptic scatter (host skips adex_tier1_scatter when clear).
 #define ADEX_GATE_REPLAY    4U
 
 // Packed 32-bit CSR synapse layout:
@@ -100,8 +100,8 @@ __kernel void adex_tier1_step(
     i_exc_q[idx] = (adex_acc_t)0U;
     i_inh_q[idx] = (adex_acc_t)0U;
 
-    const float i_exc = ( i_exc_arr[idx] * decay_exc ) + ( (float)q_exc * ADEX_INV_Q_SCALE );
-    const float i_inh = ( i_inh_arr[idx] * decay_inh ) + ( (float)q_inh * ADEX_INV_Q_SCALE );
+    float i_exc = ( i_exc_arr[idx] * decay_exc ) + ( (float)q_exc * ADEX_INV_Q_SCALE );
+    float i_inh = ( i_inh_arr[idx] * decay_inh ) + ( (float)q_inh * ADEX_INV_Q_SCALE );
 
     const float da_raw = da_delta_buf[0];
     const float da_clamped = isfinite( da_raw ) ? clamp( da_raw, -ADEX_DA_CLAMP, ADEX_DA_CLAMP ) : 0.0f;
@@ -126,6 +126,14 @@ __kernel void adex_tier1_step(
         atomic_or( &sat_flag[0], 2U );
         v = ADEX_EL_MV;
         w = 0.0f;
+        if ( !isfinite( i_exc ) )
+        {
+            i_exc = 0.0f;
+        }
+        if ( !isfinite( i_inh ) )
+        {
+            i_inh = 0.0f;
+        }
     }
 
     uint spiked = 0U;
@@ -323,6 +331,7 @@ __kernel void adex_tier1_plasticity_quantize(
     {
         atomic_or( &sat_flag[0], 2U );
         w = 0.0f;
+        shadow_w[edge] = 0.0f;
         need_quantize = 1U;
     }
 
