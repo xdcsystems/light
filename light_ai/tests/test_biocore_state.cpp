@@ -441,6 +441,58 @@ namespace
         CHECK_EQ( t, cpu.curator().config().max_initiations_per_hour, 1u );
     }
 
+    void check_init_preserves_curator_state( TestRun& t )
+    {
+        biocore::CuratorVoiceConfig custom{};
+        custom.max_initiations_per_hour = 2u;
+        custom.max_curiosity_initiations_per_day = 1u;
+
+        biocore::CpuNeonFp64Backend cpu{};
+        cpu.curator() = biocore::CuratorVoice( custom );
+
+        biocore::CuratorInputs in{};
+        in.now_ns = 100uLL * biocore::kNsPerMin;
+        in.person_present = true;
+        in.wants_proactive_speak = true;
+        in.is_curiosity_candidate = true;
+        in.person_absence_before_return_ns = 15uLL * biocore::kNsPerMin;
+        in.vad_silence_ns = 5uLL * biocore::kNsPerSec;
+
+        CHECK_EQ( t, cpu.curator().evaluate( in, 1.0 ).proactive_allowed, 1u );
+        cpu.curator().on_proactive_ignored();  // backoff_stage 1 -> 15 min cooldown
+        const biocore::CuratorVoiceState expected = cpu.curator().state();
+        CHECK_EQ( t, expected.backoff_stage, 1u );
+        CHECK_EQ( t, expected.cooldown_remaining_ns, 15uLL * biocore::kNsPerMin );
+        CHECK_EQ( t, expected.hourly_count, 1u );
+        CHECK_EQ( t, expected.daily_curiosity_count, 1u );
+
+        // First init() and a subsequent non-production re-init() must preserve config and backoff state.
+        CHECK( t, cpu.init( { 16u, 48u, 64u, 10u, nullptr } ).ok() );
+        CHECK_EQ( t, cpu.curator().config().max_initiations_per_hour, 2u );
+        CHECK_EQ( t, cpu.curator().state().backoff_stage, expected.backoff_stage );
+        CHECK_EQ( t, cpu.curator().state().cooldown_remaining_ns, expected.cooldown_remaining_ns );
+        CHECK_EQ( t, cpu.curator().state().hourly_count, expected.hourly_count );
+        CHECK_EQ( t, cpu.curator().state().daily_curiosity_count, expected.daily_curiosity_count );
+        CHECK_NEAR( t, cpu.curator().state().voice_energy, expected.voice_energy, 1e-12 );
+
+        CHECK( t, cpu.init( { 8u, 24u, 32u, 10u, nullptr } ).ok() );
+        in.now_ns += biocore::kNsPerSec;
+        CHECK_EQ( t, cpu.curator().evaluate( in, 1.0 ).proactive_allowed, 0u );
+        CHECK_EQ( t, cpu.curator().state().cooldown_remaining_ns, ( 15uLL * biocore::kNsPerMin ) - biocore::kNsPerSec );
+
+        // Failed init() leaves CuratorVoice untouched; explicit reset() discards it back to defaults.
+        const uint64_t cd_before_err = cpu.curator().state().cooldown_remaining_ns;
+        CHECK_EQ( t, cpu.init( { 0u, 0u, 0u, 10u, nullptr } ).code(), Errc::Invalid );
+        CHECK_EQ( t, cpu.curator().state().cooldown_remaining_ns, cd_before_err );
+
+        cpu.reset();
+        CHECK_EQ( t, cpu.curator().config().max_initiations_per_hour, 3u );
+        CHECK_EQ( t, cpu.curator().state().backoff_stage, 0u );
+        CHECK_EQ( t, cpu.curator().state().cooldown_remaining_ns, 0uLL );
+        CHECK_EQ( t, cpu.curator().state().hourly_count, 0u );
+        CHECK_EQ( t, cpu.curator().state().daily_curiosity_count, 0u );
+    }
+
     void check_live_connectome_guard( TestRun& t )
     {
         constexpr biocore::BioBackendInitConfig cfg_384{ 384u, 1152u, 2000u, 10u, nullptr, 0u, 0u, 0u };
@@ -688,6 +740,7 @@ void test_biocore_state( TestRun& t )
     check_damaged_state_is_not_exported( t );
     check_transactional_init_and_step_guards( t );
     check_import_keeps_voice_config( t );
+    check_init_preserves_curator_state( t );
     check_live_connectome_guard( t );
     check_mali_request_is_logged( t );
     check_flavour_in_symbols( t );

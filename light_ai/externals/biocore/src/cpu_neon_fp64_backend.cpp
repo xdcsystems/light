@@ -365,6 +365,7 @@ namespace biocore
         {
             return make_status( Errc::NoMemory, "biocore CPU init: arena allocation failed" );
         }
+        tmp.curator_ = curator_;
         tmp.initialized_ = true;
         *this = std::move( tmp );
         return {};
