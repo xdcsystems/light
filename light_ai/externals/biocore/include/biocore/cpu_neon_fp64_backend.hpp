@@ -157,6 +157,30 @@ namespace biocore
         uint16_t comps_per_neuron = 0u;
     };
 
+    // Pre-allocated zero-RT-alloc rollback snapshot for BioEngine pre-commit halt on blow-up.
+    struct CpuRollbackState
+    {
+        std::vector<double> v_m {};
+        std::vector<HhGates> gates {};
+        std::vector<IonMolarPool> ion_pools {};
+        std::vector<double> neuron_prev_v {};
+        std::vector<double> post_trace {};
+        std::vector<double> firing_rate_ema {};
+        std::vector<double> w_curr {};
+        std::vector<double> w_late {};
+        std::vector<double> e_ij {};
+        std::vector<double> pre_trace {};
+        std::vector<uint64_t> d_ring {};
+        std::vector<double> grn_matrix {};
+        NeuromodulatorState mods {};
+        uint32_t delay_ring_cursor = 0u;
+        uint32_t grn_flags = 0u;
+        uint64_t tick_count = 0uLL;
+        double last_dt_ms = 0.05;
+        uint32_t last_fused_k = 10u;
+        bool valid = false;
+    };
+
     // Deterministic initial weight of canonical synapse s (D2 every fifth synapse), shared by both backends.
     constexpr double canonical_synapse_init_weight( uint32_t s ) noexcept
     {
@@ -200,6 +224,18 @@ namespace biocore
         Status export_bion_v15( uint64_t generation_id,
                                 uint64_t timestamp_utc_ns,
                                 std::vector<uint8_t>& out_bytes ) const;
+        Status export_bion_v15_with_horizon( uint64_t generation_id,
+                                             uint64_t timestamp_utc_ns,
+                                             const bion::BionHorizonContract& contract,
+                                             std::vector<uint8_t>& out_bytes ) const;
+        // Quarantined post-mortem export (strictly snapshot_reason != Normal; never weakens canonical export).
+        Status export_bion_v15_quarantined( uint64_t generation_id,
+                                            uint64_t timestamp_utc_ns,
+                                            const bion::BionHorizonContract& contract,
+                                            std::vector<uint8_t>& out_bytes ) const;
+        Status init_rollback_state( CpuRollbackState& out ) const;
+        void capture_rollback_state( CpuRollbackState& out ) const noexcept;
+        Status restore_rollback_state( const CpuRollbackState& snap ) noexcept;
         Status import_bion_v15( const uint8_t* file_bytes, uint64_t file_len );
 
         // Sleep consolidation FP64 ion renormalization hook.
@@ -260,6 +296,7 @@ namespace biocore
         void debug_set_vm( std::size_t comp, double v_mv ) noexcept;
         void debug_set_grn( std::size_t idx, double value ) noexcept;
         void debug_perturb_ion_dd( std::size_t comp, uint32_t ion, double delta_hi, double delta_lo ) noexcept;
+        void debug_set_synapse_weight_raw( std::size_t s, double w ) noexcept;
 
         // Invariant telemetry of the last step_fused() window (all zero before the first step). Populated on Errc::Ok
         // and on the Errc::Failed non-finite path alike.
@@ -271,15 +308,22 @@ namespace biocore
         void build_post_synaptic_csr();
         void step_single_tick( const FastStepConfig& cfg, uint32_t& tick_spikes, uint8_t& nan_flag ) noexcept;
         void scan_edge_invariants( BioInvariantTelemetry& tel, bool window_exit ) noexcept;
-        void scan_vm_invariants( BioInvariantTelemetry& tel ) noexcept;
+        void scan_vm_invariants( BioInvariantTelemetry& tel, double dt_ms ) noexcept;
         Status run_fused_ticks( const FastStepConfig& cfg, BioInvariantTelemetry& tel, uint32_t& total_spikes ) noexcept;
         double run_window_slow_passes( const FastStepConfig& cfg, uint64_t tick_before, BioInvariantTelemetry& tel ) noexcept;
         void apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept;
         void apply_post_spike_ltp( uint16_t post_neuron, uint8_t da_stdp_gate ) noexcept;
         void apply_homeostatic_pumps( size_t comp_idx, double dt_ms ) noexcept;
-        void apply_da_stdp_pass( float da_delta, uint8_t da_stdp_gate ) noexcept;
+        void apply_da_stdp_pass( float da_delta, uint8_t da_stdp_gate, BioInvariantTelemetry& tel ) noexcept;
         void update_neuromodulators( double dt_ms, uint32_t tick_spikes ) noexcept;
-        bool write_bion_sections( const bion::HeaderV15& hdr, std::vector<uint8_t>& out_bytes ) const noexcept;
+        Status export_bion_v15_impl( uint64_t generation_id,
+                                     uint64_t timestamp_utc_ns,
+                                     const bion::BionHorizonContract* contract,
+                                     bool allow_quarantined,
+                                     std::vector<uint8_t>& out_bytes ) const;
+        bool write_bion_sections( const bion::HeaderV15& hdr,
+                                  const bion::BionHorizonContract* contract,
+                                  std::vector<uint8_t>& out_bytes ) const noexcept;
         bool read_bion_sections( const bion::HeaderV15& hdr, const uint8_t* file_bytes );
         Status validate_state() const noexcept;
         bool synapses_valid() const noexcept;
@@ -287,6 +331,7 @@ namespace biocore
         void sync_prev_soma_v() noexcept;
         Status add_retina_currents( int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
         Status prepare_ext_currents( const SensorySpikeBatch& spikes, int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
+        void tally_faulted_compartments( BioInvariantTelemetry& tel ) const noexcept;
 
     private:
         bool initialized_ = false;
@@ -321,7 +366,8 @@ namespace biocore
         std::vector<double> v_m_;
         std::vector<HhGates> gates_;
         std::vector<IonMolarPool> ion_pools_;
-        std::vector<uint8_t> inv_comp_flags_;  // per-compartment invariant bits OR-ed over one step_fused window
+        std::vector<uint32_t> inv_comp_flags_;  // per-compartment invariant bits OR-ed over one step_fused window
+        std::vector<double> v_m_prev_tick_;
         std::vector<double> comp_i_syn_;
         std::vector<double> comp_g_tot_;
         std::vector<double> comp_i_drive_;

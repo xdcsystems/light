@@ -21,6 +21,7 @@ namespace
     constexpr int kExitOk = 0;
     constexpr int kExitError = 1;
     constexpr int kExitBadCli = 2;
+    constexpr int kExitHorizonOrQuarantine = 4;
 
     void print_usage()
     {
@@ -205,10 +206,45 @@ int main( int argc, char** argv )
         }
     }
 
+    bool has_horizon = false;
+    bion::BionHorizonContract horizon{};
+    const Status horizon_status = bion::extract_horizon_contract_v15( bytes.data(), bytes.size(), has_horizon, horizon );
+    if ( !horizon_status.ok() )
+    {
+        std::cerr << "Error: invalid horizon contract: " << horizon_status.what() << "\n";
+        return kExitError;
+    }
+
     const uint32_t computed_hdr_crc = core::crc32c( bytes.data(), bion::kHeaderBytes - 8U );
     if ( !verify_only )
     {
         print_header_summary( hdr, computed_hdr_crc );
+        if ( has_horizon )
+        {
+            std::cout << "horizon: start=" << horizon.certified_step_start
+                      << " valid_steps=" << horizon.valid_horizon_steps
+                      << " current=" << horizon.current_step_idx
+                      << " dt_sec=" << horizon.dt_sec
+                      << " max_ion_drift_certified=" << horizon.max_ion_drift_certified
+                      << " snapshot_reason=" << horizon.snapshot_reason
+                      << " backend_pair_mask=0x" << std::hex << horizon.backend_pair_mask << std::dec << "\n";
+        }
+    }
+
+    if ( has_horizon )
+    {
+        if ( horizon.snapshot_reason != bion::kSnapshotNormal )
+        {
+            std::cerr << "Quarantined snapshot: snapshot_reason=" << horizon.snapshot_reason << "\n";
+            return kExitHorizonOrQuarantine;
+        }
+        if ( !bion::horizon_contract_within_bounds( horizon ) )
+        {
+            std::cerr << "Horizon exceeded: current_step_idx=" << horizon.current_step_idx
+                      << " exceeds certified_step_start=" << horizon.certified_step_start
+                      << " + valid_horizon_steps=" << horizon.valid_horizon_steps << "\n";
+            return kExitHorizonOrQuarantine;
+        }
     }
     return kExitOk;
 }

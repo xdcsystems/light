@@ -1350,7 +1350,10 @@ namespace
         {
             const double v = gates[i];
             // Three distinct soma compartments; the GRN fault raises its bit but never adds to fault_count.
-            const InvariantCase ic { labels[i], biocore::kInvGateRange | biocore::kInvGrnNeg, true, 3U };
+            const uint32_t expected_flags =
+                ( v > 1.0 ) ? ( biocore::kInvGateRange | biocore::kInvGrnNeg | biocore::kInvDvDtStiff )
+                            : ( biocore::kInvGateRange | biocore::kInvGrnNeg );
+            const InvariantCase ic { labels[i], expected_flags, true, 3U };
             failures += run_invariant_case( cache_dir, ic, [v]( biocore::CpuNeonFp64Backend& c, biocore::MaliOpenCl3Backend& g ) {
                 c.debug_set_gate( 0U, 1U, v );
                 c.debug_set_gate( 2U, 0U, v );
@@ -1372,6 +1375,108 @@ namespace
             return g.debug_set_vm( 1U, nan ).ok();
         } );
         return failures;
+    }
+
+    int check_blowup_stiff_case( const biocore::BioBackendInitConfig& icfg )
+    {
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        const bool init_ok = cpu.init( icfg ).ok() && gpu.init( icfg ).ok();
+        const std::array<uint16_t, 1u> idx = { { 3u } };
+        const std::array<float, 1u> cur = { { 2000.0f } };
+        const biocore::SensorySpikeBatch spk { idx.data(), 1u, cur.data(), 1u };
+        biocore::FastStepConfig fcfg {};
+        fcfg.dt_ms = 0.025;
+        fcfg.fused_k = 1u;
+        fcfg.run_slow_stdp = 0u;
+        biocore::FastStepMetrics mc {};
+        biocore::FastStepMetrics mg {};
+        const bool step_ok =
+            init_ok && cpu.step_fused( fcfg, spk, -1, -1, mc ).ok() && gpu.step_fused( fcfg, spk, -1, -1, mg ).ok();
+        const biocore::BioInvariantTelemetry tc = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry tg = gpu.last_invariant_telemetry();
+        const bool ok = step_ok && ( ( tc.flags & biocore::kInvDvDtStiff ) != 0u ) &&
+                        ( ( tc.flags & ( biocore::kInvNonFinite | biocore::kInvVmBound ) ) == 0u ) &&
+                        ( tc.flags == tg.flags ) && ( tc.first_fault_compartment == 15u ) &&
+                        ( tg.first_fault_compartment == 15u ) && std::isfinite( tc.max_abs_dv_dt ) &&
+                        ( tc.max_abs_dv_dt > biocore::kMaxDvDtMvPerMs ) && std::isfinite( tg.max_abs_dv_dt ) &&
+                        ( tg.max_abs_dv_dt > biocore::kMaxDvDtMvPerMs );
+        std::cout << "  [blowup stiff dV/dt] " << ( ok ? "PASS" : "FAIL" ) << " cpu_flags=0x" << std::hex << tc.flags
+                  << " gpu_flags=0x" << tg.flags << std::dec << " first_comp=" << tc.first_fault_compartment << '/'
+                  << tg.first_fault_compartment << " max_dvdt=" << tc.max_abs_dv_dt << '/' << tg.max_abs_dv_dt << '\n';
+        return ok ? 0 : 1;
+    }
+
+    int check_blowup_ion_floor_case( const biocore::BioBackendInitConfig& icfg )
+    {
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        const double delta = -( biocore::kRestIntraMol[biocore::kIonCa] - ( 0.5 * biocore::kMinPositiveIonMm ) );
+        const bool init_ok =
+            cpu.init( icfg ).ok() && gpu.init( icfg ).ok() && gpu.debug_perturb_ion_dd( 2u, biocore::kIonCa, delta, 0.0 ).ok();
+        cpu.debug_perturb_ion_dd( 2u, biocore::kIonCa, delta, 0.0 );
+        const biocore::SensorySpikeBatch spk {};
+        biocore::FastStepConfig fcfg {};
+        fcfg.dt_ms = 0.025;
+        fcfg.fused_k = 1u;
+        fcfg.run_slow_stdp = 0u;
+        biocore::FastStepMetrics mc {};
+        biocore::FastStepMetrics mg {};
+        const bool step_ok =
+            init_ok && cpu.step_fused( fcfg, spk, -1, -1, mc ).ok() && gpu.step_fused( fcfg, spk, -1, -1, mg ).ok();
+        const biocore::BioInvariantTelemetry tc = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry tg = gpu.last_invariant_telemetry();
+        const bool ok = step_ok && ( tc.flags == biocore::kInvIonMinFloor ) && ( tg.flags == biocore::kInvIonMinFloor ) &&
+                        ( tc.first_fault_compartment == 2u ) && ( tg.first_fault_compartment == 2u ) &&
+                        ( tc.min_ion_conc > 0.0f ) && ( tc.min_ion_conc < biocore::kMinPositiveIonMm ) &&
+                        ( tg.min_ion_conc > 0.0f ) && ( tg.min_ion_conc < biocore::kMinPositiveIonMm );
+        std::cout << "  [blowup ion floor]   " << ( ok ? "PASS" : "FAIL" ) << " cpu_flags=0x" << std::hex << tc.flags
+                  << " gpu_flags=0x" << tg.flags << std::dec << " min_ion=" << tc.min_ion_conc << '/' << tg.min_ion_conc
+                  << '\n';
+        return ok ? 0 : 1;
+    }
+
+    int check_blowup_weight_case( const biocore::BioBackendInitConfig& icfg )
+    {
+        biocore::CpuNeonFp64Backend cpu;
+        biocore::MaliOpenCl3Backend gpu;
+        const bool init_ok = cpu.init( icfg ).ok() && gpu.init( icfg ).ok() && gpu.debug_set_synapse_weight_raw( 0u, 5.0f ).ok();
+        cpu.debug_set_synapse_weight_raw( 0u, 5.0 );
+        const biocore::SensorySpikeBatch spk {};
+        biocore::FastStepConfig fcfg {};
+        fcfg.dt_ms = 0.025;
+        fcfg.fused_k = 1u;
+        fcfg.run_slow_stdp = 1u;
+        fcfg.da_stdp_gate = 1u;
+        fcfg.da_delta = 0.1f;
+        biocore::FastStepMetrics mc {};
+        biocore::FastStepMetrics mg {};
+        const bool step_ok =
+            init_ok && cpu.step_fused( fcfg, spk, -1, -1, mc ).ok() && gpu.step_fused( fcfg, spk, -1, -1, mg ).ok();
+        const biocore::BioInvariantTelemetry tc = cpu.last_invariant_telemetry();
+        const biocore::BioInvariantTelemetry tg = gpu.last_invariant_telemetry();
+        const bool ok = step_ok && ( ( tc.flags & biocore::kInvWeightBound ) != 0u ) &&
+                        ( ( tg.flags & biocore::kInvWeightBound ) != 0u ) &&
+                        ( ( tc.flags & biocore::kInvNonFinite ) == 0u ) &&
+                        ( ( tg.flags & biocore::kInvNonFinite ) == 0u );
+        std::cout << "  [blowup weight]      " << ( ok ? "PASS" : "FAIL" ) << " cpu_flags=0x" << std::hex << tc.flags
+                  << " gpu_flags=0x" << tg.flags << std::dec << '\n';
+        return ok ? 0 : 1;
+    }
+
+    int run_blowup_sentinel_cases( const std::string& cache_dir )
+    {
+        const biocore::BioBackendInitConfig icfg { 16u, 80u, 64u, 10u, cache_dir.c_str() };
+        return check_blowup_stiff_case( icfg ) + check_blowup_ion_floor_case( icfg ) + check_blowup_weight_case( icfg );
+    }
+
+    int run_blowup_canary_mode( const std::string& cache_dir )
+    {
+        print_environment();
+        std::cout << "[blowup-canary] CPU FP64 vs Mali DD pre-NaN blow-up sentinel parity\n";
+        const int failures = run_blowup_sentinel_cases( cache_dir );
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " blowup_canary\n";
+        return failures == 0 ? kExitOk : kExitFail;
     }
 
     // ---- silicon DD oracle (--verify-dd-oracle) ----------------------------------------------------------------------
@@ -1551,6 +1656,7 @@ namespace
         std::cout << "[invariants] inline telemetry: healthy window, injected faults, cpu vs gpu agreement\n";
         failures += run_invariant_ion_cases( cache_dir );
         failures += run_invariant_range_cases( cache_dir );
+        failures += run_blowup_sentinel_cases( cache_dir );
         std::cout << "[latency] warm-up >= " << kWarmupMinSteps << " steps and >= " << kWarmupMinMs << " ms, " << kLatencySteps
                   << " fused steps\n";
         failures += run_latency( cpu, gpu );
@@ -1564,18 +1670,28 @@ int main( int argc, char** argv )
 {
     try
     {
-        // Exactly: --cache-dir <dir> [--verify-dd-oracle]; anything else (unknown or repeated flags) fails closed.
+        // Exactly: --cache-dir <dir> [--verify-dd-oracle | --verify-blowup-canary]; anything else fails closed.
         const std::vector<std::string> args( argv, argv + argc );
         const bool shape_ok = args.size() == 3U || args.size() == 4U;
         const std::string flag = shape_ok ? args[1] : std::string();
         const std::string cache_dir = shape_ok ? args[2] : std::string();
         const bool oracle = args.size() == 4U && args[3] == "--verify-dd-oracle";
-        if ( flag != "--cache-dir" || cache_dir.empty() || ( args.size() == 4U && !oracle ) )
+        const bool blowup = args.size() == 4U && args[3] == "--verify-blowup-canary";
+        if ( flag != "--cache-dir" || cache_dir.empty() || ( args.size() == 4U && !oracle && !blowup ) )
         {
-            std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> [--verify-dd-oracle]\n";
+            std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> "
+                         "[--verify-dd-oracle|--verify-blowup-canary]\n";
             return kExitBadCli;
         }
-        return oracle ? run_dd_oracle_mode( cache_dir ) : run_bench( cache_dir );
+        if ( oracle )
+        {
+            return run_dd_oracle_mode( cache_dir );
+        }
+        if ( blowup )
+        {
+            return run_blowup_canary_mode( cache_dir );
+        }
+        return run_bench( cache_dir );
     }
     catch ( const std::exception& e )
     {

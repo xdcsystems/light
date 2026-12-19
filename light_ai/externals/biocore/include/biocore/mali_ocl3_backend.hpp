@@ -200,6 +200,7 @@ namespace biocore
         Status debug_set_grn( std::size_t idx, double value ) noexcept;
         // Offsets the intra DD hi and lo components independently (no renormalization), to reach lo-only states.
         Status debug_perturb_ion_dd( std::size_t comp, uint32_t ion, double delta_hi, double delta_lo ) const noexcept;
+        Status debug_set_synapse_weight_raw( std::size_t syn_slot, float weight ) const noexcept;
 
     private:
         Status init_impl( const BioBackendInitConfig& cfg );

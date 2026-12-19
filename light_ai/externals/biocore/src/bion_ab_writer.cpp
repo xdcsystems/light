@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -299,6 +300,19 @@ namespace
             out_bytes.clear();
             return vf;
         }
+        bool has_horizon = false;
+        bion::BionHorizonContract horizon{};
+        const Status hst = bion::extract_horizon_contract_v15( out_bytes.data(), out_bytes.size(), has_horizon, horizon );
+        if ( !hst.ok() )
+        {
+            out_bytes.clear();
+            return hst;
+        }
+        if ( has_horizon && horizon.snapshot_reason != bion::kSnapshotNormal )
+        {
+            out_bytes.clear();
+            return make_status( Errc::Invalid, "bion_ab_writer refuses quarantined post-mortem snapshot" );
+        }
         std::memcpy( &out_hdr, out_bytes.data(), sizeof( out_hdr ) );
         if ( expected_schema_hash != 0uLL )
         {
@@ -436,6 +450,150 @@ namespace
         best_bytes = std::move( found_bytes );
         return {};
     }
+
+    Status write_file_atomic( const std::string& state_dir,
+                              const char* const tmp_path,
+                              const char* const dst_path,
+                              const uint8_t* const file_bytes,
+                              const uint64_t file_len,
+                              bool& out_dir_sync_failed ) noexcept
+    {
+        out_dir_sync_failed = false;
+        light_ai::platform::UniqueFd fd(
+            open_retry( tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640 ) );
+        if ( !fd.valid() )
+        {
+            return errno_status( Errc::Failed, "bion_ab_writer open tmp failed", errno );
+        }
+        const Status wr = write_all_fd( fd.get(), file_bytes, file_len );
+        if ( !wr.ok() )
+        {
+            fd.reset();
+            static_cast<void>( ::unlink( tmp_path ) );
+            return wr;
+        }
+        if ( fdatasync_retry( fd.get() ) != 0 )
+        {
+            const int err = errno;
+            fd.reset();
+            static_cast<void>( ::unlink( tmp_path ) );
+            return errno_status( Errc::Failed, "bion_ab_writer fdatasync failed", err );
+        }
+        // Explicit close: its error is part of the durability contract, so the fd leaves the RAII guard here.
+        const int raw_fd = fd.release();
+        const int crc = ::close( raw_fd );
+        if ( ( crc != 0 ) && ( errno != EINTR ) )
+        {
+            const int err = errno;
+            static_cast<void>( ::unlink( tmp_path ) );
+            return errno_status( Errc::Failed, "bion_ab_writer close tmp failed", err );
+        }
+        if ( ::rename( tmp_path, dst_path ) != 0 )
+        {
+            const int err = errno;
+            static_cast<void>( ::unlink( tmp_path ) );
+            return errno_status( Errc::Failed, "bion_ab_writer rename failed", err );
+        }
+        const Status dir_st = fsync_dir( state_dir.c_str() );
+        if ( !dir_st.ok() )
+        {
+            out_dir_sync_failed = true;
+            return dir_st;
+        }
+        return {};
+    }
+
+    constexpr uint32_t kMaxPostmortemSeq = 64u;
+
+    bool format_postmortem_paths( const std::string& state_dir,
+                                  const uint64_t step_idx,
+                                  const uint32_t seq,
+                                  PathBuf& out_final,
+                                  PathBuf& out_tmp ) noexcept
+    {
+        std::array<char, 64> name_buf {};
+        std::array<char, 64> tmp_buf {};
+        const char* const prefix = "postmortem_";
+        const std::size_t plen = std::strlen( prefix );
+        std::memcpy( name_buf.data(), prefix, plen );
+        const auto res = std::to_chars( name_buf.data() + plen, name_buf.data() + name_buf.size() - 16u, step_idx );
+        if ( res.ec != std::errc {} )
+        {
+            return false;
+        }
+        char* cur = res.ptr;
+        if ( seq > 0u )
+        {
+            *cur = '_';
+            ++cur;
+            const auto sres = std::to_chars( cur, name_buf.data() + name_buf.size() - 10u, seq );
+            if ( sres.ec != std::errc {} )
+            {
+                return false;
+            }
+            cur = sres.ptr;
+        }
+        std::memcpy( cur, ".bion", 6u );
+        const std::size_t final_len = static_cast<std::size_t>( cur - name_buf.data() ) + 5u;
+        std::memcpy( tmp_buf.data(), name_buf.data(), final_len );
+        std::memcpy( tmp_buf.data() + final_len, ".tmp", 5u );
+        return join_path_buf( state_dir, std::string_view( name_buf.data(), final_len ), out_final ) &&
+               join_path_buf( state_dir, std::string_view( tmp_buf.data(), final_len + 4u ), out_tmp );
+    }
+
+    Status write_file_exclusive( const std::string& state_dir,
+                                 const char* const tmp_path,
+                                 const char* const dst_path,
+                                 const uint8_t* const file_bytes,
+                                 const uint64_t file_len,
+                                 bool& out_exists ) noexcept
+    {
+        out_exists = false;
+        // Unlink any stale tmp entry before creating a fresh inode so a surviving hard-link to a
+        // published post-mortem can never be truncated on retry.
+        static_cast<void>( ::unlink( tmp_path ) );
+        light_ai::platform::UniqueFd fd(
+            open_retry( tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 ) );
+        if ( !fd.valid() )
+        {
+            return errno_status( Errc::Failed, "bion_ab_writer open postmortem tmp failed", errno );
+        }
+        const Status wr = write_all_fd( fd.get(), file_bytes, file_len );
+        if ( !wr.ok() )
+        {
+            fd.reset();
+            static_cast<void>( ::unlink( tmp_path ) );
+            return wr;
+        }
+        if ( fdatasync_retry( fd.get() ) != 0 )
+        {
+            const int err = errno;
+            fd.reset();
+            static_cast<void>( ::unlink( tmp_path ) );
+            return errno_status( Errc::Failed, "bion_ab_writer fdatasync postmortem failed", err );
+        }
+        const int raw_fd = fd.release();
+        const int crc = ::close( raw_fd );
+        if ( ( crc != 0 ) && ( errno != EINTR ) )
+        {
+            const int err = errno;
+            static_cast<void>( ::unlink( tmp_path ) );
+            return errno_status( Errc::Failed, "bion_ab_writer close postmortem tmp failed", err );
+        }
+        if ( ::link( tmp_path, dst_path ) != 0 )
+        {
+            const int err = errno;
+            static_cast<void>( ::unlink( tmp_path ) );
+            if ( err == EEXIST )
+            {
+                out_exists = true;
+                return make_status( Errc::Busy, "postmortem target already exists" );
+            }
+            return errno_status( Errc::Failed, "bion_ab_writer link postmortem failed", err );
+        }
+        static_cast<void>( ::unlink( tmp_path ) );
+        return fsync_dir( state_dir.c_str() );
+    }
 }  // namespace
 
 namespace biocore
@@ -520,52 +678,14 @@ namespace biocore
             return make_status( Errc::Invalid, "bion_ab_writer state_dir empty or too long for slot paths" );
         }
 
-        light_ai::platform::UniqueFd fd(
-            open_retry( tmp_path.data(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640 ) );
-        if ( !fd.valid() )
-        {
-            return errno_status( Errc::Failed, "bion_ab_writer open tmp failed", errno );
-        }
-
-        const Status wr = write_all_fd( fd.get(), file_bytes, file_len );
-        if ( !wr.ok() )
-        {
-            fd.reset();
-            ::unlink( tmp_path.data() );
-            return wr;
-        }
-
-        if ( fdatasync_retry( fd.get() ) != 0 )
-        {
-            const int err = errno;
-            fd.reset();
-            ::unlink( tmp_path.data() );
-            return errno_status( Errc::Failed, "bion_ab_writer fdatasync failed", err );
-        }
-        // Explicit close: its error is part of the durability contract, so the fd leaves the RAII guard here.
-        const int raw_fd = fd.release();
-        const int crc = ::close( raw_fd );
-        if ( crc != 0 && errno != EINTR )
-        {
-            const int err = errno;
-            ::unlink( tmp_path.data() );
-            return errno_status( Errc::Failed, "bion_ab_writer close tmp failed", err );
-        }
-
-        if ( ::rename( tmp_path.data(), dst_path.data() ) != 0 )
-        {
-            const int err = errno;
-            ::unlink( tmp_path.data() );
-            return errno_status( Errc::Failed, "bion_ab_writer rename failed", err );
-        }
-
-        const Status dir_st = fsync_dir( config_.state_dir.c_str() );
-        if ( !dir_st.ok() )
+        bool dir_sync_failed = false;
+        const Status st =
+            write_file_atomic( config_.state_dir, tmp_path.data(), dst_path.data(), file_bytes, file_len, dir_sync_failed );
+        if ( dir_sync_failed )
         {
             ready_for_writes_ = false;
-            return dir_st;
         }
-        return {};
+        return st;
     }
 
     Status BionAbWriter::write_next_slot( const uint8_t* const file_bytes,
@@ -581,6 +701,17 @@ namespace biocore
         if ( !vf.ok() )
         {
             return vf;
+        }
+        bion::BionHorizonContract contract {};
+        bool has_horizon = false;
+        const Status hst = bion::extract_horizon_contract_v15( file_bytes, file_len, has_horizon, contract );
+        if ( !hst.ok() )
+        {
+            return hst;
+        }
+        if ( has_horizon && ( contract.snapshot_reason != bion::kSnapshotNormal ) )
+        {
+            return make_status( Errc::Invalid, "bion_ab_writer refuses quarantined snapshot for canonical A/B slot" );
         }
 
         bion::HeaderV15 hdr{};
@@ -754,4 +885,52 @@ namespace biocore
         return write_next_slot( mapped_bytes, byte_len, out_slot );
     }
 #endif
+
+    inline namespace BIOCORE_FLAVOUR_NS
+    {
+    Status write_quarantined_postmortem( const std::string& state_dir,
+                                         const uint64_t step_idx,
+                                         const uint8_t* const file_bytes,
+                                         const uint64_t file_len,
+                                         std::string& out_path ) noexcept
+    {
+        if ( file_bytes == nullptr || file_len < bion::kHeaderBytes || file_len > kMaxBionFileBytes )
+        {
+            return make_status( Errc::Invalid, "quarantined postmortem buffer invalid or exceeds cap" );
+        }
+        const Status vf = bion::validate_file_v15( file_bytes, file_len );
+        if ( !vf.ok() )
+        {
+            return vf;
+        }
+        bion::BionHorizonContract contract {};
+        bool has_horizon = false;
+        const Status hst = bion::extract_horizon_contract_v15( file_bytes, file_len, has_horizon, contract );
+        if ( !hst.ok() || !has_horizon || contract.snapshot_reason == bion::kSnapshotNormal )
+        {
+            return make_status( Errc::Invalid, "quarantined postmortem requires non-Normal horizon contract" );
+        }
+        PathBuf final_path {};
+        PathBuf tmp_path {};
+        Status st = make_status( Errc::Busy, "quarantined postmortem sequence limit reached for step" );
+        for ( uint32_t seq = 0u; seq < kMaxPostmortemSeq; ++seq )
+        {
+            if ( !format_postmortem_paths( state_dir, step_idx, seq, final_path, tmp_path ) )
+            {
+                return make_status( Errc::Invalid, "quarantined postmortem path formatting failed" );
+            }
+            bool already_exists = false;
+            st = write_file_exclusive( state_dir, tmp_path.data(), final_path.data(), file_bytes, file_len, already_exists );
+            if ( !already_exists )
+            {
+                break;
+            }
+        }
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        return copy_path( final_path.data(), out_path );
+    }
+    }  // namespace BIOCORE_FLAVOUR_NS
 }  // namespace biocore

@@ -103,5 +103,13 @@ namespace biocore
             bool has_generation_ = false;    // active_generation_id_ holds a recovered or written generation
             bool ready_for_writes_ = false;  // armed by recover_latest() / arm_fresh_state() only
         };
+
+        // Separate quarantined post-mortem writer (unlink stale tmp -> O_EXCL tmp -> fdatasync -> link + unlink -> fsync(dir)).
+        // Strictly requires valid CRC32C and snapshot_reason != Normal; never touches canonical slot_A/slot_B.
+        Status write_quarantined_postmortem( const std::string& state_dir,
+                                             uint64_t step_idx,
+                                             const uint8_t* file_bytes,
+                                             uint64_t file_len,
+                                             std::string& out_path ) noexcept;
     }  // namespace BIOCORE_FLAVOUR_NS
 }  // namespace biocore

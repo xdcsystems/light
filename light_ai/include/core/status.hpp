@@ -33,8 +33,10 @@ enum class Errc : uint8_t
     Timeout,      // nothing within the wait (EAGAIN / EINTR on a poll): retry
     Unsupported,  // a mode / format / layout the program does not handle
     NoMemory,     // an allocation (dma-buf, mpp buffer, mmap)
-    Invalid,      // a bad value (url, argument)
-    Failed        // anything else; sys() says what
+    Invalid,         // a bad value (url, argument)
+    HorizonExpired,  // certified finite horizon exhausted (explicit re-validation required)
+    BlowUpDetected,  // pre-NaN blow-up sentinel tripped (state halted / quarantined)
+    Failed           // anything else; sys() says what
 };
 
 class [[nodiscard]] Status

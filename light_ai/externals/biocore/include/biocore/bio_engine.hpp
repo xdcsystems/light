@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
@@ -96,6 +97,12 @@ namespace biocore
         // Maximum live relative ion drift accepted by Phase A.
         inline constexpr double kEpsIonMaxAbs = 1.0e-9;
 
+        // 4-state lock-free atomic FSM for quarantined post-mortem staging (zero RT disk I/O).
+        inline constexpr uint32_t kPmSlotEmpty = 0u;
+        inline constexpr uint32_t kPmSlotWriting = 1u;
+        inline constexpr uint32_t kPmSlotReady = 2u;
+        inline constexpr uint32_t kPmSlotDraining = 3u;
+
         class BioEngine
         {
         public:
@@ -111,8 +118,25 @@ namespace biocore
 
             void set_phase_hook( PhaseHook h, void* ctx ) noexcept;
 
+            // Finite-horizon validation contract gate (fail-closed, zero auto-extension, zero error-path mutation).
+            Status configure_horizon( const bion::BionHorizonContract& contract ) noexcept;
+            Status reset_horizon( uint64_t new_certified_step_start, uint64_t new_valid_horizon_steps ) noexcept;
+            bool horizon_configured() const noexcept;
+            bion::BionHorizonContract horizon_contract() const noexcept;
+
             // Live step of the wrapped backend under commit_mutex_ (the only step path while the engine is used).
             Status step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept;
+
+            // Pre-NaN blow-up latch & 4-state lock-free quarantined post-mortem handoff (non-RT drain).
+            bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }
+            uint32_t postmortem_slot_state() const noexcept { return pm_slot_state_.load( std::memory_order_acquire ); }
+            uint64_t dropped_postmortem_count() const noexcept
+            {
+                return dropped_postmortem_count_.load( std::memory_order_relaxed );
+            }
+            Status reset_fault_latch() noexcept;
+            BioInvariantTelemetry last_postmortem_telemetry() const noexcept;
+            Status drain_postmortem( const std::string& state_dir, std::string& out_path ) noexcept;
 
             // Orchestrates the full SLEEP_CONSOLIDATION: pause -> rebuild on shadow_ -> commit. Returns Errc::Ok
             // on normal completion, Errc::Timeout on an abort (the backend is left unmodified: Phase A/B never write
@@ -145,6 +169,8 @@ namespace biocore
             Status sleep_phase_c_commit() noexcept;
             Status run_phases() noexcept;
 
+            Status check_horizon_gate( uint32_t fused_k, double dt_ms ) const noexcept;
+            Status handle_blowup_fault( const FastStepConfig& cfg, const BioInvariantTelemetry& tel ) noexcept;
             void fire_hook( SleepPhase ph ) noexcept;
             bool check_abort() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
             void sync_arena_from_backend( BioEngineShadow& dst ) const noexcept;
@@ -172,6 +198,16 @@ namespace biocore
             uint64_t last_w_hot_bytes_ { 0uLL };     // guarded by commit_mutex_ once committed (Phase B scratch)
             uint64_t committed_w_hot_bytes_ { 0uLL };  // guarded by commit_mutex_
             std::array<double, kIonCount> last_delta_mol_ {};  // guarded by commit_mutex_
+            bion::BionHorizonContract horizon_ {};             // guarded by commit_mutex_
+            bool horizon_configured_ { false };                // guarded by commit_mutex_
+            CpuRollbackState rollback_ {};                     // pre-allocated in init(); guarded by commit_mutex_
+            std::atomic<bool> faulted_ { false };
+            std::atomic<bool> rollback_failed_ { false };
+            std::atomic<uint32_t> pm_slot_state_ { kPmSlotEmpty };
+            std::atomic<uint64_t> dropped_postmortem_count_ { 0uLL };
+            BioInvariantTelemetry pm_staging_tel_ {};          // guarded by pm_slot_state_ 4-state FSM
+            bion::BionHorizonContract pm_staging_horizon_ {};  // guarded by pm_slot_state_ 4-state FSM
+            uint64_t pm_staging_step_idx_ { 0uLL };            // guarded by pm_slot_state_ 4-state FSM
         };
     }  // namespace BIOCORE_FLAVOUR_NS
 

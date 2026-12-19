@@ -126,6 +126,8 @@ add_executable(light_ai_tests
     test_bit_cast_crc32c.cpp
     test_ipc_contracts.cpp
     test_bion_format.cpp
+    test_bion_horizon.cpp
+    test_kls_coverage.cpp
     test_thermal_policy.cpp
     test_ipc_mpmc_tsan.cpp
     test_biocore.cpp
