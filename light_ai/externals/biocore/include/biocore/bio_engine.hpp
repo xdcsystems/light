@@ -138,6 +138,11 @@ namespace biocore
 
             // Live step of the wrapped backend under commit_mutex_ (the only step path while the engine is used).
             Status step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept;
+            Status step_fused( const FastStepConfig& cfg,
+                               const SensorySpikeBatch& spikes,
+                               int retina_y8_dma_fd,
+                               int retina_release_fence_fd,
+                               FastStepMetrics& out ) noexcept;
 
             // Pre-NaN blow-up latch & 4-state lock-free quarantined post-mortem handoff (non-RT drain).
             bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }

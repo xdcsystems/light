@@ -53,6 +53,7 @@ set(BIOCORE_MIT_SOURCES
     src/grn68.cpp
     src/bio_engine.cpp
     src/retina_y8.cpp
+    src/retina_temporal_diff.cpp
     src/adex_tier1_backend.cpp
     src/hybrid_bridge.cpp
     src/gen0_seed.cpp

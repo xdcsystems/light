@@ -339,6 +339,15 @@ namespace biocore
 
         Status BioEngine::step_fused( const FastStepConfig& cfg, const SensorySpikeBatch& spikes, FastStepMetrics& out ) noexcept
         {
+            return step_fused( cfg, spikes, -1, -1, out );
+        }
+
+        Status BioEngine::step_fused( const FastStepConfig& cfg,
+                                      const SensorySpikeBatch& spikes,
+                                      const int retina_y8_dma_fd,
+                                      const int retina_release_fence_fd,
+                                      FastStepMetrics& out ) noexcept
+        {
             if ( faulted_.load( std::memory_order_acquire ) )
             {
                 return make_status( Errc::BlowUpDetected, "BioEngine::step_fused: engine latched in faulted state" );
@@ -361,8 +370,8 @@ namespace biocore
             bool consume_social = false;
             const FastStepConfig eff_cfg = merge_pending_social_reward( cfg, consume_social );
             FastStepMetrics local_metrics {};
-            const Status st = backend_->step_fused( eff_cfg, spikes, -1, -1, local_metrics );
-            if ( st.code() == Errc::Invalid )
+            const Status st = backend_->step_fused( eff_cfg, spikes, retina_y8_dma_fd, retina_release_fence_fd, local_metrics );
+            if ( ( st.code() == Errc::Invalid ) || ( st.code() == Errc::Timeout ) )
             {
                 return st;
             }

@@ -85,6 +85,7 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 
 | Date | Commit | PR / Milestone | Summary |
 |---|---|---|---|
+| 2026-12-20 | `pending` | `PR-W2-03` (`PR-C3-TRAINING-P0-P1`) | Offline Phase 0 homeostasis and Phase 1 retina training harness, `RetinaTemporalDiff` 3-frame 50 Hz flicker filter, `BioEngine::step_fused` 5-arg fence/DMA-BUF overload, FiringRateGovernor, Hard Abort + A/B rollback, and `training_p0_p1` test suite |
 | 2026-12-19 | `a6b10bd` | `PR-W0-03` (`PR-T0-INIT-CURATOR-GUARD`) | Preserve `CuratorVoice` config and anti-spam backoff timers across `CpuNeonFp64Backend::init()` while keeping `reset()` full-clear |
 | 2026-12-19 | `7d60ad8` | `PR-W0-02` (`PR-FIX-G4-G5-G3`) | G4 retina BG `[208, 256)` mask, G5 DA-STDP `+/-0.25` clamp & gated `e_ij` consume, G3 GRN68 per-neuron `homeo_scale` on CPU + Mali (`38u` ABI) |
 | 2026-12-19 | `b0d65e4` / `81e5f59` | `adex_tier1_bench` / `PR-PERF-HH-1` | Tier 1 AdEx OpenCL bench, `grn68 -expm1`, OpenCL ABI checks |
