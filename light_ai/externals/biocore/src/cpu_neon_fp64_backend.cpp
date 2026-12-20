@@ -204,7 +204,18 @@ namespace
     size_t compute_slow_section_len( const uint16_t active_neurons ) noexcept
     {
         return sizeof( biocore::NeuromodulatorState ) + sizeof( biocore::CuratorVoiceState ) + sizeof( bion::BioRngState ) +
-               ( static_cast<size_t>( active_neurons ) * ( 2u * sizeof( double ) ) );
+               ( static_cast<size_t>( active_neurons ) * ( 2u * sizeof( double ) ) ) + sizeof( biocore::BgState );
+    }
+
+    bool bg_state_valid( const biocore::BgState& bg ) noexcept
+    {
+        const auto finite_val = []( const double v ) noexcept { return std::isfinite( v ); };
+        const bool rpe_ok = std::isfinite( bg.rpe ) && bg.rpe >= -1.0 && bg.rpe <= 1.0;
+        const bool thresh_ok = in_unit_range( bg.theta_go ) && in_unit_range( bg.conflict_threshold );
+        return rpe_ok && thresh_ok && std::all_of( bg.go.begin(), bg.go.end(), in_unit_range ) &&
+               std::all_of( bg.no_go.begin(), bg.no_go.end(), in_unit_range ) &&
+               std::all_of( bg.gpi.begin(), bg.gpi.end(), finite_val ) &&
+               std::all_of( bg.stn_gpe.begin(), bg.stn_gpe.end(), finite_val );
     }
 
     bool validate_ion_pool( const biocore::IonMolarPool& pool ) noexcept
@@ -1260,6 +1271,7 @@ namespace biocore
         hash_pod( mods_, fnv, crc );
         hash_pod( curator_.state(), fnv, crc );
         hash_pod( rng_state_, fnv, crc );
+        hash_pod( bg_state_, fnv, crc );
 
         StateDigest digest{};
         digest.fnv1a_64 = fnv;
@@ -1310,6 +1322,7 @@ namespace biocore
         write_pod( out_bytes, cur, rng_state_ );
         write_span( out_bytes, cur, firing_rate_ema_.data(), firing_rate_ema_.size() );
         write_span( out_bytes, cur, homeo_scale_.data(), homeo_scale_.size() );
+        write_pod( out_bytes, cur, bg_state_ );
         if ( contract != nullptr )
         {
             bion::serialize_horizon_contract_le( *contract, out_bytes.data() + cur );
@@ -1383,6 +1396,7 @@ namespace biocore
         std::copy_n( d_ring_.data(), d_ring_.size(), out.d_ring.data() );
         std::copy_n( grn_matrix_.data(), grn_matrix_.size(), out.grn_matrix.data() );
         out.mods = mods_;
+        out.bg_state = bg_state_;
         out.delay_ring_cursor = delay_ring_cursor_;
         out.grn_flags = grn_flags_;
         out.tick_count = tick_count_;
@@ -1420,6 +1434,7 @@ namespace biocore
         std::copy_n( snap.grn_matrix.data(), grn_matrix_.size(), grn_matrix_.data() );
         grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
         mods_ = snap.mods;
+        bg_state_ = snap.bg_state;
         delay_ring_cursor_ = snap.delay_ring_cursor;
         grn_flags_ = snap.grn_flags;
         tick_count_ = snap.tick_count;
@@ -1470,6 +1485,80 @@ namespace biocore
             return make_status( Errc::Invalid, "quarantined export requires non-Normal snapshot_reason" );
         }
         return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, true, out_bytes );
+    }
+
+    Status CpuNeonFp64Backend::load_canonical_parity( const CanonicalParitySnapshot& snap ) noexcept
+    {
+        if ( !initialized_ || snap.parity == nullptr || snap.v_m == nullptr || snap.grn_matrix == nullptr )
+        {
+            return make_status( Errc::Invalid, "biocore parity export: uninitialized or null snapshot payload" );
+        }
+        const BiocoreParityState& p = *snap.parity;
+        const size_t ion_len = static_cast<size_t>( active_compartments_ ) * kIonCount;
+        const bool sizes_ok = ( snap.v_m->size() == v_m_.size() ) && ( snap.grn_matrix->size() == grn_matrix_.size() ) &&
+                              ( p.w_curr.size() == w_curr_.size() ) && ( p.w_late.size() == w_late_.size() ) &&
+                              ( p.e_ij.size() == e_ij_.size() ) && ( p.pre_trace.size() == pre_trace_.size() ) &&
+                              ( p.post_trace.size() == post_trace_.size() ) &&
+                              ( p.firing_rate_ema.size() == firing_rate_ema_.size() ) &&
+                              ( p.gate_m.size() == active_neurons_ ) && ( p.gate_h.size() == active_neurons_ ) &&
+                              ( p.gate_n.size() == active_neurons_ ) && ( p.ion_intra.size() == ion_len ) &&
+                              ( p.ion_extra.size() == ion_len ) && ( p.d_ring.size() == d_ring_.size() ) &&
+                              ( p.delay_ring_cursor < delay_ring_depth_ );
+        if ( !sizes_ok )
+        {
+            return make_status( Errc::Invalid, "biocore parity export: mismatched payload dimensions" );
+        }
+        std::copy_n( snap.v_m->data(), v_m_.size(), v_m_.data() );
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            const size_t soma = static_cast<size_t>( n ) * comps_per_neuron_;
+            gates_[soma] = HhGates { p.gate_m[n], p.gate_h[n], p.gate_n[n] };
+        }
+        for ( uint16_t c = 0u; c < active_compartments_; ++c )
+        {
+            const size_t base = static_cast<size_t>( c ) * kIonCount;
+            std::copy_n( p.ion_intra.data() + base, kIonCount, ion_pools_[c].intra_mol.data() );
+            std::copy_n( p.ion_extra.data() + base, kIonCount, ion_pools_[c].extra_mol.data() );
+        }
+        std::copy_n( p.w_curr.data(), w_curr_.size(), w_curr_.data() );
+        std::copy_n( p.w_late.data(), w_late_.size(), w_late_.data() );
+        std::copy_n( p.e_ij.data(), e_ij_.size(), e_ij_.data() );
+        std::copy_n( p.pre_trace.data(), pre_trace_.size(), pre_trace_.data() );
+        std::copy_n( p.post_trace.data(), post_trace_.size(), post_trace_.data() );
+        std::copy_n( p.firing_rate_ema.data(), firing_rate_ema_.size(), firing_rate_ema_.data() );
+        std::copy_n( p.d_ring.data(), d_ring_.size(), d_ring_.data() );
+        std::copy_n( snap.grn_matrix->data(), grn_matrix_.size(), grn_matrix_.data() );
+        grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
+        grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
+        m_total_ref_mol_ = snap.m_total_ref_mol;
+        mods_ = p.mods;
+        bg_state_ = snap.bg_state;
+        delay_ring_cursor_ = p.delay_ring_cursor;
+        tick_count_ = snap.tick_count;
+        last_dt_ms_ = snap.last_dt_ms;
+        last_fused_k_ = snap.last_fused_k;
+        sync_prev_soma_v();
+        return {};
+    }
+
+    Status export_bion_v15_from_parity( const BioBackendInitConfig& init_cfg,
+                                        const CanonicalParitySnapshot& snap,
+                                        const uint64_t generation_id,
+                                        const uint64_t timestamp_utc_ns,
+                                        std::vector<uint8_t>& out_bytes )
+    {
+        CpuNeonFp64Backend tmp {};
+        const Status init_st = tmp.init( init_cfg );
+        if ( !init_st.ok() )
+        {
+            return init_st;
+        }
+        const Status load_st = tmp.load_canonical_parity( snap );
+        if ( !load_st.ok() )
+        {
+            return load_st;
+        }
+        return tmp.export_bion_v15( generation_id, timestamp_utc_ns, out_bytes );
     }
 
     Status CpuNeonFp64Backend::export_bion_v15_impl( const uint64_t generation_id,
@@ -1621,12 +1710,19 @@ namespace biocore
         ok = ok && read_pod( file_bytes, end, cur, mods_ ) && read_pod( file_bytes, end, cur, curator_state ) &&
              read_pod( file_bytes, end, cur, rng_state_ ) &&
              read_span( file_bytes, end, cur, firing_rate_ema_.data(), firing_rate_ema_.size() ) &&
-             read_span( file_bytes, end, cur, homeo_scale_.data(), homeo_scale_.size() ) && cur == end;
+             read_span( file_bytes, end, cur, homeo_scale_.data(), homeo_scale_.size() ) &&
+             read_pod( file_bytes, end, cur, bg_state_ ) && cur == end;
         curator_.load_state( curator_state );
+        // Validate serialized homeo_scale_ before canonical GRN recomputation so corrupt snapshots fail closed.
+        ok = ok && all_in_range( homeo_scale_, 0.5, 1.5 );
 
         cur = static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].offset_bytes );
         end = cur + static_cast<size_t>( hdr.sections[bion::kSecEpigeneticGrnPool].length_bytes );
         ok = ok && end >= cur && grn68_deserialize_section4( grn_matrix_.data(), active_neurons_, file_bytes + cur, end - cur );
+        if ( ok )
+        {
+            grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
+        }
         grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
         return ok;
     }
@@ -1649,8 +1745,9 @@ namespace biocore
     bool CpuNeonFp64Backend::slow_state_valid() const noexcept
     {
         const std::array<double, 6> levels{ mods_.da, mods_.sht, mods_.ne, mods_.ach, mods_.adenosine, mods_.melatonin };
-        return std::all_of( levels.begin(), levels.end(), in_unit_range ) && all_finite( post_trace_ ) &&
-               all_in_range( firing_rate_ema_, 0.0, 1.0 ) && all_in_range( homeo_scale_, 0.5, 1.5 ) && all_finite( mod_table_256nt_ ) &&
+        return std::all_of( levels.begin(), levels.end(), in_unit_range ) && bg_state_valid( bg_state_ ) &&
+               all_finite( post_trace_ ) && all_in_range( firing_rate_ema_, 0.0, 1.0 ) &&
+               all_in_range( homeo_scale_, 0.5, 1.5 ) && all_finite( mod_table_256nt_ ) &&
                all_in_range( grn_matrix_, 0.0, 1.0 );
     }
 

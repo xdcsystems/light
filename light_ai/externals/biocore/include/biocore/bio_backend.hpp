@@ -46,6 +46,9 @@ namespace biocore
 
             Status pull_dirty_for_sleep( double* canonical_fp64_out, std::size_t count ) const noexcept;
             Status push_consolidated_topology_sync( const double* canonical_fp64_in, std::size_t count ) noexcept;
+            Status export_bion_v15( uint64_t generation_id,
+                                    uint64_t timestamp_utc_ns,
+                                    std::vector<uint8_t>& out_bytes ) const;
 
             BioBackendKind active_kind() const noexcept;
             const char* name() const noexcept;

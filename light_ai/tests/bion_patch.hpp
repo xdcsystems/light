@@ -92,6 +92,7 @@ namespace bion_patch
         Field mods() const { return { bion::kSecSlowBioCurator, 0u }; }
         Field firing_rate() const { return { bion::kSecSlowBioCurator, kSlowPrefix }; }
         Field homeo_scale() const { return { bion::kSecSlowBioCurator, kSlowPrefix + ( 8u * n_ ) }; }
+        Field bg_state() const { return { bion::kSecSlowBioCurator, kSlowPrefix + ( 16u * n_ ) }; }
 
     private:
         enum : std::size_t

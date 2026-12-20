@@ -262,7 +262,7 @@ namespace
             { "pre_trace", bion_patch::with_value( base, at.pre_trace(), 0.123 ) },
             { "post_trace", bion_patch::with_value( base, at.post_trace(), 0.123 ) },
             { "firing_rate_ema", bion_patch::with_value( base, at.firing_rate(), 0.123 ) },
-            { "homeo_scale", bion_patch::with_value( base, at.homeo_scale(), 0.5 ) },
+            { "bg_state", bion_patch::with_value( base, at.bg_state(), 0.25 ) },
             { "e_ij", bion_patch::with_value( base, at.e_ij(), 0.5 ) },
             { "w_init", bion_patch::with_value( base, at.w_init(), 0.5 ) },
             { "ring_cursor", bion_patch::with_value( base, at.ring_cursor(), bion_patch::read<uint32_t>( base, at.ring_cursor() ) ^ 1u ) },
@@ -329,6 +329,8 @@ namespace
             { "w_late NaN", bion_patch::with_value( base, at.w_late(), nan ) },
             { "pre_trace NaN", bion_patch::with_value( base, at.pre_trace(), nan ) },
             { "homeo_scale NaN", bion_patch::with_value( base, at.homeo_scale(), nan ) },
+            { "bg_state rpe NaN", bion_patch::with_value( base, at.bg_state(), nan ) },
+            { "bg_state rpe > 1", bion_patch::with_value( base, at.bg_state(), 1.5 ) },
             { "modifier NaN", bion_patch::with_value( base, at.mod_table(), nan ) },
             { "GRN NaN", bion_patch::with_value( base, at.grn(), nan ) },
             { "short section", with_short_fast_section( base ) },
@@ -725,6 +727,96 @@ namespace
         CHECK( t, cpu.export_bion_v15( 2uLL, 0uLL, bytes ).ok() );
         std::filesystem::remove_all( root, ec );
     }
+
+    void check_bg_state_bion_roundtrip_and_rollback( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend cpu {};
+        CHECK( t, make_active_16n( cpu ).ok() );
+        biocore::bg_update_channel( cpu.bg_state(), 2u, 0.6 );
+        biocore::bg_update_channel( cpu.bg_state(), 0u, -0.25 );
+        const biocore::BgState expected = cpu.bg_state();
+        const uint64_t ref_digest = cpu.compute_state_digest().fnv1a_64;
+
+        std::vector<uint8_t> bytes {};
+        CHECK( t, cpu.export_bion_v15( 7uLL, 1700000000000000007uLL, bytes ).ok() );
+        biocore::CpuNeonFp64Backend restored {};
+        CHECK( t, restored.import_bion_v15( bytes.data(), bytes.size() ).ok() );
+        CHECK_EQ( t, restored.compute_state_digest().fnv1a_64, ref_digest );
+        CHECK_EQ( t, std::memcmp( &restored.bg_state(), &expected, sizeof( biocore::BgState ) ), 0 );
+
+        biocore::CpuRollbackState rb {};
+        CHECK( t, cpu.init_rollback_state( rb ).ok() );
+        cpu.capture_rollback_state( rb );
+        biocore::bg_update_channel( cpu.bg_state(), 4u, 0.9 );
+        CHECK( t, std::memcmp( &cpu.bg_state(), &expected, sizeof( biocore::BgState ) ) != 0 );
+        CHECK( t, cpu.restore_rollback_state( rb ).ok() );
+        CHECK_EQ( t, std::memcmp( &cpu.bg_state(), &expected, sizeof( biocore::BgState ) ), 0 );
+
+        // Non-finite bg_state must fail closed on export with zero mutation of out_bytes.
+        cpu.bg_state().go[1] = std::numeric_limits<double>::quiet_NaN();
+        std::vector<uint8_t> guard( 4u, 0x5Au );
+        CHECK_EQ( t, cpu.export_bion_v15( 8uLL, 0uLL, guard ).code(), Errc::Invalid );
+        CHECK( t, guard == std::vector<uint8_t>( 4u, 0x5Au ) );
+    }
+
+    void check_import_syncs_homeo_scale_from_grn( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend cpu {};
+        CHECK( t, make_active_16n( cpu ).ok() );
+        const std::vector<uint8_t> base = snapshot_of( cpu );
+        const bion_patch::Layout at( base );
+        const std::vector<double> expected_homeo = cpu.homeo_scale_view();
+        const std::vector<uint8_t> stale = bion_patch::with_value( base, at.homeo_scale(), 0.5 );
+        biocore::CpuNeonFp64Backend restored {};
+        CHECK( t, restored.import_bion_v15( stale.data(), stale.size() ).ok() );
+        CHECK( t, restored.homeo_scale_view() == expected_homeo );
+    }
+
+    void check_export_from_parity_roundtrip( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend cpu {};
+        CHECK( t, make_active_16n( cpu ).ok() );
+        biocore::bg_update_channel( cpu.bg_state(), 3u, 0.5 );
+        biocore::BiocoreParityState parity {};
+        CHECK( t, cpu.export_parity_state( parity ).ok() );
+        std::vector<double> v_m( cpu.active_compartments(), 0.0 );
+        CHECK( t, cpu.pull_dirty_for_sleep( v_m.data(), v_m.size() ).ok() );
+        const std::array<double, biocore::kIonCount> refs {
+            cpu.get_m_total_ref_mol( 0u ), cpu.get_m_total_ref_mol( 1u ),
+            cpu.get_m_total_ref_mol( 2u ), cpu.get_m_total_ref_mol( 3u ),
+        };
+        const biocore::BioBackendInitConfig cfg { cpu.active_neurons(), cpu.active_compartments(),
+                                                  cpu.active_synapses(), 10u, nullptr };
+        const biocore::CanonicalParitySnapshot snap {
+            &parity, &v_m, &cpu.grn_matrix_view(), refs, cpu.bg_state(), cpu.tick_count(), 0.05, 10u,
+        };
+        std::vector<uint8_t> bytes {};
+        CHECK( t, biocore::export_bion_v15_from_parity( cfg, snap, 11uLL, 99uLL, bytes ).ok() );
+        biocore::CpuNeonFp64Backend imported {};
+        CHECK( t, imported.import_bion_v15( bytes.data(), bytes.size() ).ok() );
+        CHECK_EQ( t, imported.tick_count(), cpu.tick_count() );
+        CHECK_EQ( t, std::memcmp( &imported.bg_state(), &cpu.bg_state(), sizeof( biocore::BgState ) ), 0 );
+
+        // Horizon contract trailing bytes must not disturb BgState roundtrip.
+        const bion::BionHorizonContract hc { 0uLL, 1000uLL, 10uLL, 5.0e-5, 1.0e-12, bion::kSnapshotNormal, 1u, 0uLL };
+        std::vector<uint8_t> h_bytes {};
+        CHECK( t, cpu.export_bion_v15_with_horizon( 12uLL, 100uLL, hc, h_bytes ).ok() );
+        biocore::CpuNeonFp64Backend h_imported {};
+        CHECK( t, h_imported.import_bion_v15( h_bytes.data(), h_bytes.size() ).ok() );
+        CHECK_EQ( t, std::memcmp( &h_imported.bg_state(), &cpu.bg_state(), sizeof( biocore::BgState ) ), 0 );
+
+        // Fail-closed zero mutation on null payload, mismatched dimensions, and non-finite GRN.
+        std::vector<uint8_t> guard( 3u, 0xCCu );
+        const biocore::CanonicalParitySnapshot null_snap {};
+        CHECK_EQ( t, biocore::export_bion_v15_from_parity( cfg, null_snap, 13uLL, 0uLL, guard ).code(), Errc::Invalid );
+        std::vector<double> bad_grn = cpu.grn_matrix_view();
+        bad_grn[0] = std::numeric_limits<double>::quiet_NaN();
+        const biocore::CanonicalParitySnapshot bad_grn_snap {
+            &parity, &v_m, &bad_grn, refs, cpu.bg_state(), cpu.tick_count(), 0.05, 10u,
+        };
+        CHECK_EQ( t, biocore::export_bion_v15_from_parity( cfg, bad_grn_snap, 14uLL, 0uLL, guard ).code(), Errc::Invalid );
+        CHECK( t, guard == std::vector<uint8_t>( 3u, 0xCCu ) );
+    }
 }  // namespace
 
 void test_biocore_state( TestRun& t )
@@ -750,4 +842,7 @@ void test_biocore_state( TestRun& t )
     check_gate_and_grn_faults( t );
     check_vm_bound_and_nan( t );
     check_flagged_window_is_not_exported( t );
+    check_bg_state_bion_roundtrip_and_rollback( t );
+    check_import_syncs_homeo_scale_from_grn( t );
+    check_export_from_parity_roundtrip( t );
 }

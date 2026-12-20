@@ -1119,6 +1119,21 @@ namespace
         return true;
     }
 
+    // DD (hi, lo) membrane voltages in AoSoA-16 order -> canonical [n * cpn + lc] FP64.
+    void unpack_vm_dd_to_fp64( const std::vector<float>& vm_dd, const uint16_t neurons, const uint16_t cpn,
+                               double* const out ) noexcept
+    {
+        for ( uint16_t n = 0u; n < neurons; ++n )
+        {
+            for ( uint16_t lc = 0u; lc < cpn; ++lc )
+            {
+                const std::size_t flat = ( static_cast<std::size_t>( n ) * cpn ) + lc;
+                const std::size_t slot = biocore::aosoa16_offset( n, lc, cpn );
+                out[flat] = static_cast<double>( vm_dd[slot * 2u] ) + static_cast<double>( vm_dd[( slot * 2u ) + 1u] );
+            }
+        }
+    }
+
     // DD (hi, lo) ion pools in AoSoA-16 order -> canonical [comp * kIonCount + ion] FP64.
     void dd_ions_to_canonical( const std::vector<float>& dd, const uint16_t neurons, const uint16_t cpn, const uint32_t c_padded,
                                std::vector<double>& out )
@@ -1213,8 +1228,11 @@ namespace biocore
         max_fused_ticks_ = 20u;
         w_hot_bytes_ = 0u;
         tick_count_ = 0uLL;
+        last_dt_ms_ = 0.05;
+        last_fused_k_ = 10u;
         m_total_ref_mol_.fill( 0.0 );
         mods_ = NeuromodulatorState {};
+        bg_state_ = BgState {};
         decltype( grn_matrix_ ) {}.swap( grn_matrix_ );
         decltype( homeo_scale_ ) {}.swap( homeo_scale_ );
         decltype( host_homeo_scale_ ) {}.swap( host_homeo_scale_ );
@@ -1310,12 +1328,15 @@ namespace biocore
         max_fused_ticks_ = params.max_fused_ticks;
         w_hot_bytes_ = params.w_hot_bytes;
         tick_count_ = 0uLL;
+        last_dt_ms_ = 0.05;
+        last_fused_k_ = ( params.min_axonal_delay_ticks < 10u ) ? params.min_axonal_delay_ticks : 10u;
         retina_geo_ = retina_geo;
         ocl_profiling_ = cfg.ocl_profiling;
         last_profile_ = MaliStepProfile {};
         last_telemetry_ = BioInvariantTelemetry {};
         m_total_ref_mol_ = staging.m_total_ref_mol;
         mods_ = NeuromodulatorState {};
+        bg_state_ = BgState {};
         grn_matrix_.swap( staging.grn_matrix );
         homeo_scale_.swap( staging.homeo_scale );
         host_homeo_scale_.swap( staging.host_homeo_scale );
@@ -1767,6 +1788,8 @@ namespace biocore
         {
             return slow_st;
         }
+        last_dt_ms_ = cfg.dt_ms;
+        last_fused_k_ = cfg.fused_k;
 
         FastStepMetrics metrics {};
         metrics.ion_drift_max = max_rel_err;
@@ -1790,17 +1813,7 @@ namespace biocore
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3 pull_dirty_for_sleep readback failed" );
         }
-        for ( uint16_t n = 0u; n < active_neurons_; ++n )
-        {
-            for ( uint16_t lc = 0u; lc < comps_per_neuron_; ++lc )
-            {
-                const std::size_t flat = ( static_cast<std::size_t>( n ) * comps_per_neuron_ ) + lc;
-                const std::size_t slot = aosoa16_offset( n, lc, comps_per_neuron_ );
-                const double hi = static_cast<double>( host_vm_dd_[slot * 2u] );
-                const double lo = static_cast<double>( host_vm_dd_[( slot * 2u ) + 1u] );
-                canonical_fp64_out[flat] = hi + lo;
-            }
-        }
+        unpack_vm_dd_to_fp64( host_vm_dd_, active_neurons_, comps_per_neuron_, canonical_fp64_out );
         return {};
     }
 
@@ -1988,6 +2001,49 @@ namespace biocore
         tmp.comps_per_neuron = comps_per_neuron_;
         out = std::move( tmp );
         return {};
+    }
+
+    Status MaliOpenCl3Backend::export_bion_v15( const uint64_t generation_id,
+                                                const uint64_t timestamp_utc_ns,
+                                                std::vector<uint8_t>& out_bytes ) const
+    {
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 cannot export uninitialized state" );
+        }
+        if ( !invariant_telemetry_clean( last_telemetry_ ) )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 export refused: invariant telemetry flags set" );
+        }
+        try
+        {
+            BiocoreParityState parity {};
+            const Status pst = export_parity_state( parity );
+            if ( !pst.ok() )
+            {
+                return pst;
+            }
+            std::vector<float> vm_dd {};
+            if ( !read_floats( as_queue( ocl_.queue ), ocl_.buf_v_m, static_cast<std::size_t>( c_padded_ ) * 2u, vm_dd ) )
+            {
+                return make_status( Errc::Failed, "biocore MaliOpenCl3 export_bion_v15 v_m readback failed" );
+            }
+            std::vector<double> v_m( active_compartments_, 0.0 );
+            unpack_vm_dd_to_fp64( vm_dd, active_neurons_, comps_per_neuron_, v_m.data() );
+            const BioBackendInitConfig init_cfg {
+                active_neurons_, active_compartments_, active_synapses_, min_axonal_delay_ticks_,
+                nullptr,         0u,                   0u,               0u,
+                false,
+            };
+            const CanonicalParitySnapshot snap {
+                &parity, &v_m, &grn_matrix_, m_total_ref_mol_, bg_state_, tick_count_, last_dt_ms_, last_fused_k_,
+            };
+            return export_bion_v15_from_parity( init_cfg, snap, generation_id, timestamp_utc_ns, out_bytes );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore MaliOpenCl3 export_bion_v15 allocation failed" );
+        }
     }
 
     Status MaliOpenCl3Backend::push_consolidated_topology_sync( const double* const canonical_fp64_in,
