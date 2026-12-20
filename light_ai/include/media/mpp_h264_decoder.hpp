@@ -1,7 +1,8 @@
-// MppH264Decoder: the RKVDEC H.264 (Annex-B) decoder of a pre-decoded dma-buf
-// source. Separate from MppDecoder (MJPEG, task interface): this one uses the
-// put_packet / get_frame interface, and the decoder picks the output buffer
-// from its DPB pool.
+// SPDX-License-Identifier: MIT
+// MppH264Decoder: the RKVDEC H.264 / H.265 (Annex-B) decoder of a pre-decoded
+// dma-buf source. Separate from MppDecoder (MJPEG, task interface): this one
+// uses the put_packet / get_frame interface, and the decoder picks the output
+// buffer from its DPB pool.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -86,6 +87,12 @@ public:
 class MppH264Decoder : private NonMovable<MppH264Decoder>
 {
 public:
+    enum class Codec : uint8_t
+    {
+        H264 = 0,
+        H265 = 1
+    };
+
     enum : int
     {
         // get_frame() wait. Not MPP_POLL_NON_BLOCK: the VPU decodes
@@ -115,7 +122,8 @@ public:
     // split_mode: MPP's parser split mode. true: put_packet() takes the byte
     // stream in any chunking. false: each packet is one whole access unit (or
     // parameter sets alone); a picture then does not wait for the next one.
-    Status init( bool split_mode = true ) noexcept;
+    // codec: Codec::H264 (default) or Codec::H265 (HEVC Annex-B clip playback).
+    Status init( bool split_mode = true, Codec codec = Codec::H264 ) noexcept;
 
     // The one release path: the MPP context first, then the DPB group. A no-op
     // before init(). Every DecodedFrame must be released first.
@@ -152,10 +160,11 @@ public:
     Status reset() noexcept;
 
     uint64_t dropped() const noexcept { return dropped_; }
+    Codec codec() const noexcept { return codec_; }
 
 private:
     // The steps of init() after pkt_data_ is sized; on a failure init() tears down.
-    Status create_context( bool split_mode ) noexcept;
+    Status create_context( bool split_mode, Codec codec ) noexcept;
     // The DPB group for the geometry of the info_change frame f, then
     // INFO_CHANGE_READY. f stays owned by the caller.
     Status apply_info_change( MppFrame f ) noexcept;
@@ -178,6 +187,7 @@ private:
     // mpp_poll( MPP_POLL_BLOCK ) (mpp/mpp.c, mpp_put_packet).
     std::vector<uint8_t> pkt_data_;
     uint64_t dropped_ = 0;
+    Codec codec_ = Codec::H264;
     bool ready_ = false;
     bool eos_sent_ = false;
 };

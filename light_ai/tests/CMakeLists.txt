@@ -151,9 +151,11 @@ add_executable(light_ai_tests
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
     test_telemetry.cpp
+    test_mpp_clip_encoder.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp
+    ${LIGHT_AI_ROOT}/src/media/mpp_clip_encoder.cpp
     ${LIGHT_AI_ROOT}/src/core/param_set_cache.cpp
     ${LIGHT_AI_ROOT}/src/core/pts_clock.cpp
     ${LIGHT_AI_ROOT}/src/core/encode_pacer.cpp

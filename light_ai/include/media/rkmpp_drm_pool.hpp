@@ -80,13 +80,14 @@ struct RkmppDrmPool : private NonMovable<RkmppDrmPool<N>>
     }
 
     bool is_dma32() const noexcept { return dma32_; }
+    void release() noexcept { release_all(); }
 
 public:
     MppBufferGroup group = nullptr;
     std::array<MppBuffer, N> buf {};
 
 private:
-    void release_all()
+    void release_all() noexcept
     {
         for ( auto& b : buf )
         {

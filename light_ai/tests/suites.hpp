@@ -111,3 +111,4 @@ void test_audio_ring_threads( TestRun& t );
 void test_mel_frontend( TestRun& t );
 void test_training_p0_p1( TestRun& t );
 void test_training_p2_curator( TestRun& t );
+void test_mpp_clip_encoder( TestRun& t );
