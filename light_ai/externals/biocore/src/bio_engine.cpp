@@ -20,6 +20,8 @@
 namespace
 {
     constexpr std::size_t kAbortPollStride = 64u;  // poll abort every <= 64 iterations in Phase B loops
+    static_assert( biocore::kSocialRewardDaClampAbs == biocore::kDaDeltaClampAbs,
+                   "SocialReward clamp must match BioCore G5 kDaDeltaClampAbs" );
 
     bool is_safe_ref_mol( const double v ) noexcept { return std::isfinite( v ) && v > 0.0; }
 
@@ -272,15 +274,40 @@ namespace biocore
             return {};
         }
 
+        Status BioEngine::validate_step_preconditions( const FastStepConfig& cfg ) const noexcept
+        {
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::BlowUpDetected, "BioEngine::step_fused: engine latched in faulted state" );
+            }
+            if ( !initialized_ || ( backend_ == nullptr ) )
+            {
+                return make_status( Errc::Failed, "BioEngine::step_fused before init()" );
+            }
+            if ( !std::isfinite( cfg.da_delta ) )
+            {
+                return make_status( Errc::Invalid, "BioEngine::step_fused: non-finite da_delta" );
+            }
+            return check_horizon_gate( cfg.fused_k, cfg.dt_ms );
+        }
+
         Status BioEngine::handle_blowup_fault( const FastStepConfig& cfg, const BioInvariantTelemetry& tel ) noexcept
         {
             const Status rb_st = backend_->restore_rollback_state( rollback_ );
             faulted_.store( true, std::memory_order_release );
+            pending_social_da_ = 0.0;
+            has_pending_social_da_ = false;
+            uint32_t audit_flags = 0u;
             if ( !rb_st.ok() )
             {
                 rollback_.valid = false;
                 rollback_failed_.store( true, std::memory_order_release );
+                audit_flags |= core::kAuditFlagIoDegraded;
             }
+            const uint64_t inv_packed =
+                static_cast<uint64_t>( tel.flags ) | ( static_cast<uint64_t>( tel.fault_count ) << 32u );
+            record_audit_locked( core::AuditEventKind::InvariantAbort, 0uLL, backend_->tick_count(), inv_packed, 0,
+                                 tel.first_fault_compartment, audit_flags );
             uint32_t expected = kPmSlotEmpty;
             if ( pm_slot_state_.compare_exchange_strong( expected, kPmSlotWriting, std::memory_order_acq_rel,
                                                          std::memory_order_acquire ) )
@@ -321,26 +348,20 @@ namespace biocore
             {
                 return errno_status( Errc::Failed, "biocore commit mutex lock failed", lk.rc() );
             }
-            if ( faulted_.load( std::memory_order_acquire ) )
+            const Status pre_st = validate_step_preconditions( cfg );
+            if ( !pre_st.ok() )
             {
-                return make_status( Errc::BlowUpDetected, "BioEngine::step_fused: engine latched in faulted state" );
-            }
-            if ( !initialized_ || backend_ == nullptr )
-            {
-                return make_status( Errc::Failed, "BioEngine::step_fused before init()" );
-            }
-            const Status h_st = check_horizon_gate( cfg.fused_k, cfg.dt_ms );
-            if ( !h_st.ok() )
-            {
-                return h_st;
+                return pre_st;
             }
             backend_->capture_rollback_state( rollback_ );
             if ( !rollback_.valid )
             {
                 return make_status( Errc::Failed, "BioEngine::step_fused: rollback snapshot unavailable" );
             }
+            bool consume_social = false;
+            const FastStepConfig eff_cfg = merge_pending_social_reward( cfg, consume_social );
             FastStepMetrics local_metrics {};
-            const Status st = backend_->step_fused( cfg, spikes, -1, -1, local_metrics );
+            const Status st = backend_->step_fused( eff_cfg, spikes, -1, -1, local_metrics );
             if ( st.code() == Errc::Invalid )
             {
                 return st;
@@ -355,7 +376,7 @@ namespace biocore
             }
             if ( !invariant_telemetry_clean( tel ) || drift_exceeded )
             {
-                return handle_blowup_fault( cfg, tel );
+                return handle_blowup_fault( eff_cfg, tel );
             }
             if ( !st.ok() )
             {
@@ -370,6 +391,11 @@ namespace biocore
                 return st;
             }
             out = local_metrics;
+            if ( consume_social )
+            {
+                pending_social_da_ = 0.0;
+                has_pending_social_da_ = false;
+            }
             if ( horizon_configured_ )
             {
                 horizon_.current_step_idx += static_cast<uint64_t>( cfg.fused_k );
@@ -799,6 +825,172 @@ namespace biocore
             const Status st = run_phases();
             phase_.store( SleepPhase::kIdle, std::memory_order_release );
             return st;
+        }
+
+        void BioEngine::set_audit_log( core::AuditLog* const log ) noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return;
+            }
+            audit_log_ = log;
+        }
+
+        void BioEngine::record_audit_locked( const core::AuditEventKind kind, const uint64_t ts_mono_ns,
+                                             const uint64_t entity_id, const uint64_t payload_a,
+                                             const int64_t payload_b, const uint32_t payload_c,
+                                             const uint32_t flags ) noexcept
+        {
+            if ( audit_log_ != nullptr )
+            {
+                (void)audit_log_->record( kind, ts_mono_ns, entity_id, payload_a, payload_b, payload_c, flags );
+            }
+        }
+
+        FastStepConfig BioEngine::merge_pending_social_reward( const FastStepConfig& cfg,
+                                                               bool& will_consume ) const noexcept
+        {
+            will_consume = false;
+            if ( !has_pending_social_da_ || ( cfg.da_stdp_gate == 0u ) || !std::isfinite( cfg.da_delta ) )
+            {
+                return cfg;
+            }
+            FastStepConfig eff = cfg;
+            const double sum_da = std::clamp( static_cast<double>( cfg.da_delta ) + pending_social_da_,
+                                              -kDaDeltaClampAbs, kDaDeltaClampAbs );
+            eff.da_delta = static_cast<float>( sum_da );
+            eff.run_slow_stdp = 1u;
+            will_consume = true;
+            return eff;
+        }
+
+        Status BioEngine::apply_social_reward_locked( const SocialRewardDecodeResult& dec,
+                                                      bool& any_clamped ) noexcept
+        {
+            any_clamped = false;
+            if ( !dec.ok )
+            {
+                record_audit_locked( core::AuditEventKind::SocialRewardRejected, dec.ts_mono_ns, dec.episode_id,
+                                     dec.knowledge_id, dec.raw_q16, static_cast<uint32_t>( dec.reject_reason ), 0u );
+                return make_status( Errc::Invalid, "BioEngine::queue_social_reward: invalid EventSocialReward payload" );
+            }
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                record_audit_locked( core::AuditEventKind::SocialRewardRejected, dec.ts_mono_ns, dec.episode_id,
+                                     dec.knowledge_id, dec.raw_q16,
+                                     static_cast<uint32_t>( SocialRewardReject::kEngineFaulted ), 0u );
+                return make_status( Errc::BlowUpDetected, "BioEngine::queue_social_reward: engine faulted" );
+            }
+            if ( !initialized_ || ( backend_ == nullptr ) )
+            {
+                record_audit_locked( core::AuditEventKind::SocialRewardRejected, dec.ts_mono_ns, dec.episode_id,
+                                     dec.knowledge_id, dec.raw_q16,
+                                     static_cast<uint32_t>( SocialRewardReject::kEngineUninit ), 0u );
+                return make_status( Errc::Failed, "BioEngine::queue_social_reward: engine not initialized" );
+            }
+            const double prev = has_pending_social_da_ ? pending_social_da_ : 0.0;
+            const double raw_sum = prev + static_cast<double>( dec.da_delta );
+            const double combined = std::clamp( raw_sum, -kDaDeltaClampAbs, kDaDeltaClampAbs );
+            any_clamped = dec.clamped || ( combined != raw_sum );
+            pending_social_da_ = combined;
+            has_pending_social_da_ = true;
+            const uint32_t flags = any_clamped ? core::kAuditFlagClamped : 0u;
+            record_audit_locked( core::AuditEventKind::SocialRewardApplied, dec.ts_mono_ns, dec.episode_id,
+                                 dec.knowledge_id, dec.raw_q16, 0u, flags );
+            return {};
+        }
+
+        Status BioEngine::queue_social_reward( const ipc::EventSocialReward& ev ) noexcept
+        {
+            const SocialRewardDecodeResult dec = decode_social_reward_payload( ev );
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return errno_status( Errc::Failed, "BioEngine::queue_social_reward: commit mutex lock failed", lk.rc() );
+            }
+            bool any_clamped = false;
+            return apply_social_reward_locked( dec, any_clamped );
+        }
+
+        uint32_t BioEngine::drain_voice_social_rewards( ipc::MpmcRing256<64>& ring, const uint32_t max_msgs,
+                                                        SocialRewardDrainStats& out_stats ) noexcept
+        {
+            out_stats = SocialRewardDrainStats {};
+            const uint32_t budget = std::min( max_msgs, kMaxVoiceRingDrainPerCall );
+            std::array<SocialRewardDecodeResult, kMaxVoiceRingDrainPerCall> batch {};
+            std::array<uint64_t, kMaxVoiceRingDrainPerCall> hdr_packed {};
+            uint8_t buf[ipc::kRingPayloadMaxBytes] {};
+            uint32_t count = 0u;
+            for ( uint32_t i = 0u; i < budget; ++i )
+            {
+                uint16_t msg_type = 0u;
+                uint16_t msg_len = 0u;
+                if ( !ipc::ring_try_pop( ring, msg_type, msg_len, buf ) )
+                {
+                    break;
+                }
+                batch[count] = decode_event_social_reward( msg_type, msg_len, buf );
+                hdr_packed[count] = ( static_cast<uint64_t>( msg_type ) << 16u ) | static_cast<uint64_t>( msg_len );
+                ++count;
+            }
+            out_stats.popped = count;
+            if ( count == 0u )
+            {
+                return 0u;
+            }
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                out_stats.rejected = count;
+                return count;
+            }
+            for ( uint32_t i = 0u; i < count; ++i )
+            {
+                if ( !batch[i].ok )
+                {
+                    ++out_stats.rejected;
+                    record_audit_locked( core::AuditEventKind::SocialRewardRejected, batch[i].ts_mono_ns,
+                                         batch[i].episode_id, hdr_packed[i], batch[i].raw_q16,
+                                         static_cast<uint32_t>( batch[i].reject_reason ), 0u );
+                    continue;
+                }
+                bool any_clamped = false;
+                const Status q_st = apply_social_reward_locked( batch[i], any_clamped );
+                if ( q_st.ok() )
+                {
+                    ++out_stats.accepted;
+                    if ( any_clamped )
+                    {
+                        ++out_stats.clamped;
+                    }
+                }
+                else
+                {
+                    ++out_stats.rejected;
+                }
+            }
+            return out_stats.popped;
+        }
+
+        bool BioEngine::has_pending_social_reward() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return false;
+            }
+            return has_pending_social_da_;
+        }
+
+        float BioEngine::pending_social_reward_da() const noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return 0.0f;
+            }
+            return has_pending_social_da_ ? static_cast<float>( pending_social_da_ ) : 0.0f;
         }
     }  // namespace BIOCORE_FLAVOUR_NS
 

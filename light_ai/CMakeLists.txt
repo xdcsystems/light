@@ -242,6 +242,18 @@ add_executable(bion_inspect
 target_include_directories(bion_inspect PRIVATE include)
 target_compile_options(bion_inspect PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(gen0_seed_writer
+    tools/gen0_seed_writer.cpp
+    src/core/bion_format.cpp
+    src/core/crc32c.cpp
+    src/core/audit_log.cpp
+    src/core/status.cpp
+    src/platform/audit_file_sink.cpp
+)
+target_include_directories(gen0_seed_writer PRIVATE include)
+target_link_libraries(gen0_seed_writer PRIVATE light_ai::biocore_cpu)
+target_compile_options(gen0_seed_writer PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 if(OCL_HEADERS_ROOT)
     set(LIGHT_AI_OCL_INCLUDE_DIR "${OCL_HEADERS_ROOT}")
 else()
@@ -270,6 +282,7 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
         tools/biocore_mali_bench.cpp
         src/core/bion_format.cpp
         src/core/crc32c.cpp
+        src/core/audit_log.cpp
     )
     target_include_directories(biocore_mali_bench PRIVATE include)
     target_link_libraries(biocore_mali_bench PRIVATE light_ai::biocore)
@@ -279,6 +292,7 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
         tools/adex_tier1_bench.cpp
         src/core/bion_format.cpp
         src/core/crc32c.cpp
+        src/core/audit_log.cpp
     )
     target_include_directories(adex_tier1_bench PRIVATE include)
     target_include_directories(adex_tier1_bench SYSTEM PRIVATE "${LIGHT_AI_OCL_INCLUDE_DIR}")

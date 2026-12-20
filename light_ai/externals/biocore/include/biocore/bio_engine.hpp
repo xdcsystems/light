@@ -38,6 +38,8 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/flavour.hpp"
 #include "biocore/grn68.hpp"
+#include "biocore/social_reward_bridge.hpp"
+#include "core/audit_log.hpp"
 #include "core/bion_format.hpp"
 #include "core/status.hpp"
 #include "platform/posix_mutex.hpp"
@@ -117,6 +119,16 @@ namespace biocore
             Status init( CpuNeonFp64Backend& backend, uint16_t max_neurons, uint16_t max_comps, uint16_t max_syn );
 
             void set_phase_hook( PhaseHook h, void* ctx ) noexcept;
+            // Non-owning pointer; caller must keep *log alive until cleared via set_audit_log(nullptr)
+            // and externally synchronize concurrent flush() against engine steps/drains.
+            void set_audit_log( core::AuditLog* log ) noexcept;
+
+            // Fail-closed EventSocialReward bridge (Q16.16 -> G5 [-0.25, +0.25] DA-STDP clamp, zero heap).
+            Status queue_social_reward( const ipc::EventSocialReward& ev ) noexcept;
+            uint32_t drain_voice_social_rewards( ipc::MpmcRing256<64>& ring, uint32_t max_msgs,
+                                                 SocialRewardDrainStats& out_stats ) noexcept;
+            bool has_pending_social_reward() const noexcept;
+            float pending_social_reward_da() const noexcept;
 
             // Finite-horizon validation contract gate (fail-closed, zero auto-extension, zero error-path mutation).
             Status configure_horizon( const bion::BionHorizonContract& contract ) noexcept;
@@ -170,7 +182,14 @@ namespace biocore
             Status run_phases() noexcept;
 
             Status check_horizon_gate( uint32_t fused_k, double dt_ms ) const noexcept;
+            Status validate_step_preconditions( const FastStepConfig& cfg ) const noexcept;
             Status handle_blowup_fault( const FastStepConfig& cfg, const BioInvariantTelemetry& tel ) noexcept;
+            FastStepConfig merge_pending_social_reward( const FastStepConfig& cfg,
+                                                        bool& will_consume ) const noexcept;
+            Status apply_social_reward_locked( const SocialRewardDecodeResult& dec, bool& any_clamped ) noexcept;
+            void record_audit_locked( core::AuditEventKind kind, uint64_t ts_mono_ns, uint64_t entity_id,
+                                      uint64_t payload_a, int64_t payload_b, uint32_t payload_c,
+                                      uint32_t flags ) noexcept;
             void fire_hook( SleepPhase ph ) noexcept;
             bool check_abort() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
             void sync_arena_from_backend( BioEngineShadow& dst ) const noexcept;
@@ -208,6 +227,9 @@ namespace biocore
             BioInvariantTelemetry pm_staging_tel_ {};          // guarded by pm_slot_state_ 4-state FSM
             bion::BionHorizonContract pm_staging_horizon_ {};  // guarded by pm_slot_state_ 4-state FSM
             uint64_t pm_staging_step_idx_ { 0uLL };            // guarded by pm_slot_state_ 4-state FSM
+            core::AuditLog* audit_log_ { nullptr };            // non-owning; guarded by commit_mutex_
+            double pending_social_da_ { 0.0 };                 // guarded by commit_mutex_
+            bool has_pending_social_da_ { false };             // guarded by commit_mutex_
         };
     }  // namespace BIOCORE_FLAVOUR_NS
 

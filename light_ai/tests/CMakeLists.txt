@@ -144,6 +144,8 @@ add_executable(light_ai_tests
     test_hybrid_bridge.cpp
     test_grn68.cpp
     test_bio_engine_sleep.cpp
+    test_audit_log.cpp
+    test_gen0_harness.cpp
     test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
@@ -160,6 +162,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/status.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
+    ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
+    ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/http_url.cpp
@@ -203,6 +207,7 @@ target_include_directories(light_ai_tests PRIVATE
     ${LIGHT_AI_ROOT}/include
     ${LIGHT_AI_ROOT}/externals/inih
     ${LIGHT_AI_ROOT}/modules/telemetry
+    ${LIGHT_AI_ROOT}/tools
 )
 
 # -O2 after the -O3 of Release (the last -O wins): the ~100 TUs of the plain test binary build faster. light_ai itself
@@ -236,6 +241,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_bio_engine_threads.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
+    ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
