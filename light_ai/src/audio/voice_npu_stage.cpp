@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: MIT
+// src/audio/voice_npu_stage.cpp
+// Exclusive NPU CORE_2 voice pipeline stage implementation (SDK-free state, MemAvailable gate, barge-in).
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <fcntl.h>
+#include <mutex>
+#include <string_view>
+#include <unistd.h>
+
+#include "audio/voice_npu_stage.hpp"
+#include "core/log.hpp"
+#include "core/perf_clock.hpp"
+#include "platform/unique_fd.hpp"
+
+namespace light_ai::audio
+{
+
+namespace
+{
+
+constexpr std::string_view kMemAvailableKey = "MemAvailable:";
+constexpr std::string_view kMemUnitKb = "kB";
+
+std::string_view trim_left_ws( std::string_view text ) noexcept
+{
+    while ( !text.empty() && ( text.front() == ' ' || text.front() == '\t' ) )
+        text.remove_prefix( 1u );
+    return text;
+}
+
+std::string_view trim_right_ws( std::string_view text ) noexcept
+{
+    while ( !text.empty() && ( text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ) )
+        text.remove_suffix( 1u );
+    return text;
+}
+
+Status parse_mem_available_line( std::string_view line, uint64_t& out_kib ) noexcept
+{
+    const std::string_view rest = trim_left_ws( line.substr( kMemAvailableKey.size() ) );
+    if ( rest.empty() )
+        return make_status( Errc::Invalid, "MemAvailable value missing" );
+
+    uint64_t parsed = 0;
+    const char* const begin = rest.data();
+    const char* const end = rest.data() + rest.size();
+    const auto res = std::from_chars( begin, end, parsed );
+    if ( res.ec != std::errc {} || res.ptr == begin || parsed == 0u )
+        return make_status( Errc::Invalid, "MemAvailable value is not a positive integer" );
+
+    const std::string_view tail = trim_right_ws( trim_left_ws( std::string_view( res.ptr, static_cast<std::size_t>( end - res.ptr ) ) ) );
+    if ( tail != kMemUnitKb )
+        return make_status( Errc::Invalid, "MemAvailable unit must be kB" );
+
+    out_kib = parsed;
+    return {};
+}
+
+bool ops_valid( const VoiceNpuOps& ops ) noexcept
+{
+    return ops.load != nullptr && ops.unload != nullptr && ops.infer != nullptr;
+}
+
+}  // namespace
+
+Status validate_voice_npu_config( const VoiceNpuConfig& cfg ) noexcept
+{
+    if ( cfg.npu_core_mask != kVoiceNpuCoreMask )
+        return make_status( Errc::Invalid, "VoiceNpuStage must run strictly on RKNN_NPU_CORE_2 (4)" );
+    if ( cfg.kws_model_path.empty() )
+        return make_status( Errc::Invalid, "VoiceNpuConfig requires non-empty kws_model_path" );
+    if ( cfg.input_slots < kVoiceMinInputSlots || cfg.input_slots > kVoiceMaxInputSlots )
+        return make_status( Errc::Invalid, "VoiceNpuConfig input_slots must be in [1, 2]" );
+    if ( cfg.min_mem_available_kib == 0u )
+        return make_status( Errc::Invalid, "VoiceNpuConfig min_mem_available_kib must be > 0" );
+    if ( cfg.barge_in_hard_gate_ms == 0u || cfg.barge_in_hard_gate_ms > kVoiceBargeInHardGateMs )
+        return make_status( Errc::Invalid, "VoiceNpuConfig barge_in_hard_gate_ms must be in [1, 200]" );
+    return {};
+}
+
+Status parse_mem_available_kib( std::string_view meminfo_text, uint64_t& out_kib ) noexcept
+{
+    std::size_t pos = 0;
+    while ( pos < meminfo_text.size() )
+    {
+        const std::size_t nl = meminfo_text.find( '\n', pos );
+        const std::size_t end = ( nl == std::string_view::npos ) ? meminfo_text.size() : nl;
+        const std::string_view line = meminfo_text.substr( pos, end - pos );
+        if ( line.size() >= kMemAvailableKey.size() && line.substr( 0u, kMemAvailableKey.size() ) == kMemAvailableKey )
+            return parse_mem_available_line( line, out_kib );
+        pos = ( nl == std::string_view::npos ) ? meminfo_text.size() : ( nl + 1u );
+    }
+    return make_status( Errc::Absent, "MemAvailable entry not found in meminfo" );
+}
+
+Status read_mem_available_kib( uint64_t& out_kib, const char* path ) noexcept
+{
+    if ( path == nullptr || path[0] == '\0' )
+        return make_status( Errc::Invalid, "meminfo path is empty" );
+
+    const light_ai::platform::UniqueFd fd( ::open( path, O_RDONLY | O_CLOEXEC ) );
+    if ( !fd.valid() )
+        return make_status( Errc::Failed, "cannot open meminfo file" );
+
+    std::array<char, kProcMeminfoMaxReadBytes> buf {};
+    std::size_t total = 0;
+    while ( total < buf.size() )
+    {
+        const ssize_t n = ::read( fd.get(), buf.data() + total, buf.size() - total );
+        if ( n < 0 )
+        {
+            if ( errno == EINTR )
+                continue;
+            return make_status( Errc::Failed, "failed reading meminfo file" );
+        }
+        if ( n == 0 )
+            break;
+        total += static_cast<std::size_t>( n );
+    }
+    return parse_mem_available_kib( std::string_view( buf.data(), total ), out_kib );
+}
+
+Status check_lazy_load_budget( uint64_t mem_available_kib, uint64_t min_required_kib ) noexcept
+{
+    if ( min_required_kib == 0u )
+        return make_status( Errc::Invalid, "lazy-load memory threshold must be > 0" );
+    if ( mem_available_kib < min_required_kib )
+        return make_status( Errc::NoMemory, "MemAvailable below voice lazy-load budget" );
+    return {};
+}
+
+Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, const Log* log,
+                             light_ai::platform::EventFd* external_barge_in_efd ) noexcept
+{
+    const Status valid = validate_voice_npu_config( cfg );
+    if ( !valid.ok() )
+        return valid;
+    if ( !ops_valid( ops ) )
+        return make_status( Errc::Invalid, "VoiceNpuOps requires non-null load, unload, and infer callbacks" );
+
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( started_ )
+        return make_status( Errc::Busy, "VoiceNpuStage is already started" );
+
+    if ( external_barge_in_efd == nullptr )
+    {
+        if ( !own_barge_in_efd_.valid() && !own_barge_in_efd_.open() )
+            return make_status( Errc::Failed, "failed to create VoiceNpuStage barge-in eventfd" );
+        own_barge_in_efd_.drain();
+    }
+
+    const Status load_st = ops.load( ops.ctx, VoiceModelSlot::Kws, cfg.kws_model_path.c_str(),
+                                     kVoiceNpuCoreMask, cfg.input_slots, cfg.require_dma32 );
+    if ( !load_st.ok() )
+        return load_st;
+
+    cfg_ = cfg;
+    ops_ = ops;
+    log_ = log;
+    active_barge_in_efd_.store( external_barge_in_efd != nullptr ? external_barge_in_efd : &own_barge_in_efd_,
+                                std::memory_order_release );
+    abort_req_.store( false, std::memory_order_release );
+    abort_req_us_.store( 0, std::memory_order_release );
+    stats_ = VoiceNpuStats {};
+    stats_.kws_loaded = true;
+    set_state_locked( VoiceState::IdleListening );
+    started_ = true;
+
+    if ( log_ != nullptr )
+        log_->info() << "voice_npu: KWS loaded strictly on RKNN_NPU_CORE_2\n";
+    return {};
+}
+
+void VoiceNpuStage::stop() noexcept
+{
+    abort_req_.store( true, std::memory_order_release );
+    const light_ai::platform::EventFd* const efd = active_barge_in_efd_.load( std::memory_order_acquire );
+    if ( efd != nullptr && efd->valid() )
+        efd->signal();
+
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ )
+        return;
+
+    if ( stats_.tts_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Tts );
+        stats_.tts_loaded = false;
+    }
+    if ( stats_.asr_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Asr );
+        stats_.asr_loaded = false;
+    }
+    if ( stats_.kws_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Kws );
+        stats_.kws_loaded = false;
+    }
+
+    set_state_locked( VoiceState::Stopped );
+    started_ = false;
+    active_barge_in_efd_.store( nullptr, std::memory_order_release );
+    ops_ = VoiceNpuOps {};
+    log_ = nullptr;
+}
+
+Status VoiceNpuStage::read_available_mem_locked( uint64_t& out_kib ) const noexcept
+{
+    if ( ops_.read_mem_available_kib != nullptr )
+        return ops_.read_mem_available_kib( ops_.ctx, out_kib );
+    return read_mem_available_kib( out_kib, cfg_.proc_meminfo_path.c_str() );
+}
+
+Status VoiceNpuStage::ensure_lazy_slot_locked( VoiceModelSlot slot, const std::string& path, bool& loaded_flag ) noexcept
+{
+    if ( !started_ )
+        return make_status( Errc::Invalid, "VoiceNpuStage is not started" );
+    if ( loaded_flag )
+        return {};
+    if ( path.empty() )
+        return make_status( Errc::Absent, "lazy-load model path is not configured" );
+
+    uint64_t avail_kib = 0;
+    const Status mem_st = read_available_mem_locked( avail_kib );
+    if ( !mem_st.ok() )
+    {
+        ++stats_.lazy_load_denials;
+        stats_.last_error = mem_st.code();
+        return mem_st;
+    }
+    stats_.last_mem_available_kib = avail_kib;
+
+    const Status budget_st = check_lazy_load_budget( avail_kib, cfg_.min_mem_available_kib );
+    if ( !budget_st.ok() )
+    {
+        ++stats_.lazy_load_denials;
+        stats_.last_error = budget_st.code();
+        if ( log_ != nullptr )
+        {
+            log_->warn() << "voice_npu: lazy-load denied (MemAvailable=" << avail_kib
+                         << " KiB < " << cfg_.min_mem_available_kib << " KiB)\n";
+        }
+        return budget_st;
+    }
+
+    const Status load_st = ops_.load( ops_.ctx, slot, path.c_str(),
+                                      kVoiceNpuCoreMask, cfg_.input_slots, cfg_.require_dma32 );
+    if ( !load_st.ok() )
+    {
+        stats_.last_error = load_st.code();
+        return load_st;
+    }
+    loaded_flag = true;
+    return {};
+}
+
+Status VoiceNpuStage::run_kws( const void* mel_data, std::size_t mel_bytes,
+                               void* out_data, std::size_t out_cap, std::size_t& out_bytes ) noexcept
+{
+    if ( mel_data == nullptr || mel_bytes == 0u || out_data == nullptr || out_cap == 0u )
+        return make_status( Errc::Invalid, "run_kws requires valid input and output buffers" );
+
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ || !stats_.kws_loaded )
+        return make_status( Errc::Invalid, "KWS slot is not active" );
+
+    std::size_t produced = 0;
+    const Status st = ops_.infer( ops_.ctx, VoiceModelSlot::Kws, 0,
+                                  mel_data, mel_bytes, out_data, out_cap, produced );
+    if ( !st.ok() )
+    {
+        stats_.last_error = st.code();
+        return st;
+    }
+    out_bytes = produced;
+    ++stats_.kws_runs;
+    if ( stats_.state == VoiceState::Stopped )
+        set_state_locked( VoiceState::IdleListening );
+    return {};
+}
+
+Status VoiceNpuStage::ensure_asr_loaded() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    return ensure_lazy_slot_locked( VoiceModelSlot::Asr, cfg_.asr_model_path, stats_.asr_loaded );
+}
+
+Status VoiceNpuStage::run_asr( const void* mel_data, std::size_t mel_bytes,
+                               void* out_data, std::size_t out_cap, std::size_t& out_bytes ) noexcept
+{
+    if ( mel_data == nullptr || mel_bytes == 0u || out_data == nullptr || out_cap == 0u )
+        return make_status( Errc::Invalid, "run_asr requires valid input and output buffers" );
+
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    const Status load_st = ensure_lazy_slot_locked( VoiceModelSlot::Asr, cfg_.asr_model_path, stats_.asr_loaded );
+    if ( !load_st.ok() )
+        return load_st;
+
+    std::size_t produced = 0;
+    const Status st = ops_.infer( ops_.ctx, VoiceModelSlot::Asr, 0,
+                                  mel_data, mel_bytes, out_data, out_cap, produced );
+    if ( !st.ok() )
+    {
+        stats_.last_error = st.code();
+        return st;
+    }
+    out_bytes = produced;
+    ++stats_.asr_runs;
+    set_state_locked( VoiceState::AsrActive );
+    return {};
+}
+
+Status VoiceNpuStage::ensure_tts_loaded() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    return ensure_lazy_slot_locked( VoiceModelSlot::Tts, cfg_.tts_model_path, stats_.tts_loaded );
+}
+
+void VoiceNpuStage::set_state_locked( VoiceState next ) noexcept
+{
+    stats_.state = next;
+    state_.store( next, std::memory_order_release );
+}
+
+void VoiceNpuStage::complete_barge_in_locked() noexcept
+{
+    const int64_t req_us = abort_req_us_.load( std::memory_order_acquire );
+    const int64_t now_us = steady_now_us();
+    const uint64_t elapsed_us = ( req_us > 0 && now_us >= req_us ) ? static_cast<uint64_t>( now_us - req_us ) : 0u;
+    stats_.barge_in_last_us = elapsed_us;
+    stats_.barge_in_max_us = std::max( stats_.barge_in_max_us, elapsed_us );
+    ++stats_.barge_in_aborts;
+    if ( log_ != nullptr && elapsed_us > ( static_cast<uint64_t>( cfg_.barge_in_hard_gate_ms ) * 1000u ) )
+        log_->warn() << "voice_npu: barge-in abort exceeded gate (" << elapsed_us << " us)\n";
+    set_state_locked( VoiceState::IdleListening );
+}
+
+Status VoiceNpuStage::run_tts_step( const void* token_data, std::size_t token_bytes,
+                                    void* out_pcm, std::size_t out_cap, std::size_t& out_bytes,
+                                    bool& out_aborted ) noexcept
+{
+    if ( token_data == nullptr || token_bytes == 0u || out_pcm == nullptr || out_cap == 0u )
+        return make_status( Errc::Invalid, "run_tts_step requires valid input and output buffers" );
+
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ )
+        return make_status( Errc::Invalid, "VoiceNpuStage is not started" );
+
+    if ( abort_req_.load( std::memory_order_acquire ) )
+    {
+        out_bytes = 0;
+        out_aborted = true;
+        complete_barge_in_locked();
+        return {};
+    }
+
+    const Status load_st = ensure_lazy_slot_locked( VoiceModelSlot::Tts, cfg_.tts_model_path, stats_.tts_loaded );
+    if ( !load_st.ok() )
+        return load_st;
+    if ( abort_req_.load( std::memory_order_acquire ) )
+    {
+        out_bytes = 0;
+        out_aborted = true;
+        complete_barge_in_locked();
+        return {};
+    }
+
+    set_state_locked( VoiceState::TtsSynthesizing );
+    std::size_t produced = 0;
+    const Status st = ops_.infer( ops_.ctx, VoiceModelSlot::Tts, 0,
+                                  token_data, token_bytes, out_pcm, out_cap, produced );
+    if ( !st.ok() )
+    {
+        stats_.last_error = st.code();
+        set_state_locked( VoiceState::IdleListening );
+        return st;
+    }
+
+    if ( abort_req_.load( std::memory_order_acquire ) )
+    {
+        out_bytes = 0;
+        out_aborted = true;
+        complete_barge_in_locked();
+        return {};
+    }
+
+    out_bytes = produced;
+    out_aborted = false;
+    ++stats_.tts_chunks;
+    return {};
+}
+
+void VoiceNpuStage::request_barge_in() noexcept
+{
+    int64_t expected = 0;
+    abort_req_us_.compare_exchange_strong( expected, steady_now_us(),
+                                           std::memory_order_release, std::memory_order_relaxed );
+    abort_req_.store( true, std::memory_order_release );
+    const light_ai::platform::EventFd* const efd = active_barge_in_efd_.load( std::memory_order_acquire );
+    if ( efd != nullptr && efd->valid() )
+        efd->signal();
+}
+
+void VoiceNpuStage::clear_barge_in() noexcept
+{
+    abort_req_us_.store( 0, std::memory_order_release );
+    abort_req_.store( false, std::memory_order_release );
+}
+
+void VoiceNpuStage::unload_tts() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( started_ && stats_.tts_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Tts );
+        stats_.tts_loaded = false;
+        if ( stats_.state == VoiceState::TtsSynthesizing )
+            set_state_locked( VoiceState::IdleListening );
+    }
+}
+
+void VoiceNpuStage::unload_asr() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( started_ && stats_.asr_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Asr );
+        stats_.asr_loaded = false;
+        if ( stats_.state == VoiceState::AsrActive )
+            set_state_locked( VoiceState::IdleListening );
+    }
+}
+
+VoiceNpuStats VoiceNpuStage::stats() const noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    return stats_;
+}
+
+VoiceState VoiceNpuStage::state() const noexcept
+{
+    return state_.load( std::memory_order_acquire );
+}
+
+int VoiceNpuStage::barge_in_fd() const noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    const light_ai::platform::EventFd* const efd = active_barge_in_efd_.load( std::memory_order_acquire );
+    return ( efd != nullptr ) ? efd->fd() : -1;
+}
+
+}  // namespace light_ai::audio

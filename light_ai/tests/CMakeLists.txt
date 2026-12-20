@@ -147,6 +147,7 @@ add_executable(light_ai_tests
     test_audit_log.cpp
     test_gen0_harness.cpp
     test_audio_ring_vad.cpp
+    test_mel_frontend.cpp
     test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
@@ -166,6 +167,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
     ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
+    ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
+    ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
