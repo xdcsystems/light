@@ -147,6 +147,7 @@ add_executable(light_ai
     src/source/camera_v4l2.cpp
     src/media/mpp_decoder.cpp
     src/media/mpp_h264_decoder.cpp
+    src/media/mpp_clip_encoder.cpp
     src/npu/yolo_postprocess.cpp
     src/app/pipeline.cpp
     src/app/preprocessor.cpp
@@ -204,7 +205,7 @@ add_executable(light_ai
     src/audio/alsa_capture.cpp
     externals/inih/ini.c
 )
-target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1 LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/")
+target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1 LIGHT_AI_HAS_RKMPP=1 LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/")
 target_include_directories(light_ai PRIVATE include)
 target_include_directories(light_ai SYSTEM PRIVATE
     externals/inih

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #define MODULE_TAG "light_ai"
 
 #include <algorithm>
@@ -7,7 +8,7 @@
 #include "media/mpp_h264_decoder.hpp"
 #include "core/log.hpp"
 
-Status MppH264Decoder::init( bool split_mode ) noexcept
+Status MppH264Decoder::init( bool split_mode, Codec codec ) noexcept
 {
     teardown();
     // As in MppDecoder::init: MPP's info-level banner and dumps stay off.
@@ -18,21 +19,22 @@ Status MppH264Decoder::init( bool split_mode ) noexcept
     }
     catch ( const std::bad_alloc& )
     {
-        log_.error() << "h264 dec: input buffer alloc failed\n";
-        return make_status( Errc::NoMemory, "h264 input buffer alloc failed" );
+        log_.error() << "mpp dec: input buffer alloc failed\n";
+        return make_status( Errc::NoMemory, "mpp dec input buffer alloc failed" );
     }
-    const Status st = create_context( split_mode );
+    const Status st = create_context( split_mode, codec );
     if ( !st.ok() )
     {
-        log_.error() << "h264 dec: " << st << '\n';
+        log_.error() << "mpp dec: " << st << '\n';
         teardown();
         return st;
     }
+    codec_ = codec;
     ready_ = true;
     return {};
 }
 
-Status MppH264Decoder::create_context( bool split_mode ) noexcept
+Status MppH264Decoder::create_context( bool split_mode, Codec codec ) noexcept
 {
     if ( const MPP_RET rc = mpp_create( &ctx_, &mpi_ ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "mpp_create failed", rc );
@@ -44,8 +46,10 @@ Status MppH264Decoder::create_context( bool split_mode ) noexcept
     RK_U32 on = 1;
     if ( const MPP_RET rc = mpi_->control( ctx_, MPP_DEC_SET_IMMEDIATE_OUT, &on ); rc != MPP_OK )
         return sdk_status( Errc::Failed, "MPP_DEC_SET_IMMEDIATE_OUT failed", rc );
-    if ( const MPP_RET rc = mpp_init( ctx_, MPP_CTX_DEC, MPP_VIDEO_CodingAVC ); rc != MPP_OK )
-        return sdk_status( Errc::Failed, "mpp_init(AVC) failed", rc );
+    const MppCodingType coding = ( codec == Codec::H265 ) ? MPP_VIDEO_CodingHEVC : MPP_VIDEO_CodingAVC;
+    const char* init_err = ( codec == Codec::H265 ) ? "mpp_init(HEVC) failed" : "mpp_init(AVC) failed";
+    if ( const MPP_RET rc = mpp_init( ctx_, MPP_CTX_DEC, coding ); rc != MPP_OK )
+        return sdk_status( Errc::Failed, init_err, rc );
     // After mpp_init(). The parameter is 64-bit by rk_mpi_cmd.h ("RK_S64");
     // mpp.c of this build reads it as the 32-bit enum MppPollType. A 64-bit
     // object holds the value under both readings (little-endian).
@@ -70,6 +74,7 @@ void MppH264Decoder::teardown() noexcept
         buf_group_ = nullptr;
     }
     dropped_ = 0;
+    codec_ = Codec::H264;
     ready_ = false;
     eos_sent_ = false;
 }
