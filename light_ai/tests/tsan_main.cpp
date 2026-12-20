@@ -1,4 +1,4 @@
-// light_ai_tests_tsan: the 13 threaded suites only (sibling unthreaded suites are linked in
+// light_ai_tests_tsan: the 15 threaded suites only (sibling unthreaded suites are linked in
 // but not run here), built with -fsanitize=thread (tests/CMakeLists.txt). A data race makes
 // TSan exit non-zero. Arguments (a suite filter, --repeat N): tests/suite_runner.hpp,
 // e.g. light_ai_tests_tsan --repeat 200.
@@ -27,6 +27,7 @@ int main( int argc, char** argv )
         { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
         { "bio_engine_threads", &test_bio_engine_threads },
         { "audio_ring_threads", &test_audio_ring_threads },
+        { "voice_sink_vocos_aec", &test_voice_sink_vocos_aec },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }

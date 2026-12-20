@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT
+// include/audio/speex_aec.hpp
+// Mockable dlopen("libspeexdsp.so.1") wrapper for SpeexDSP acoustic echo cancellation (16 kHz, 160-sample frames).
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "core/non_copyable.hpp"
+#include "core/status.hpp"
+
+namespace light_ai::audio
+{
+
+constexpr uint32_t kSpeexAecSampleRateHz = 16000u;
+constexpr uint32_t kSpeexAecFrameSamples = 160u;
+constexpr uint32_t kSpeexAecMinFilterLen = 160u;
+constexpr uint32_t kSpeexAecMaxFilterLen = 4800u;
+constexpr int kSpeexEchoSetSamplingRate = 24;
+
+// C-style function pointer table for SpeexDSP echo canceller (backed by dlopen or unit-test mock).
+struct SpeexAecOps
+{
+    const void* ctx = nullptr;
+    void* ( *state_init )( const void* ctx, int frame_size, int filter_length ) = nullptr;
+    void ( *state_destroy )( const void* ctx, void* state ) = nullptr;
+    void ( *state_reset )( const void* ctx, void* state ) = nullptr;
+    void ( *cancellation )( const void* ctx,
+                            void* state,
+                            const int16_t* rec,
+                            const int16_t* play,
+                            int16_t* out ) = nullptr;
+    int ( *ctl )( const void* ctx, void* state, int request, void* ptr ) = nullptr;
+};
+
+// Runtime loader for libspeexdsp.so.1 via dlopen (zero compile-time speexdsp header dependency).
+class SpeexLibHandle : private NonMovable<SpeexLibHandle>
+{
+public:
+    using StateInitFn = void* ( * )( int, int );
+    using StateDestroyFn = void ( * )( void* );
+    using StateResetFn = void ( * )( void* );
+    using CancellationFn = void ( * )( void*, const int16_t*, const int16_t*, int16_t* );
+    using CtlFn = int ( * )( void*, int, void* );
+
+    SpeexLibHandle() noexcept = default;
+    ~SpeexLibHandle() { unload(); }
+
+    Status load( const char* soname = "libspeexdsp.so.1" ) noexcept;
+    void unload() noexcept;
+    void swap( SpeexLibHandle& other ) noexcept;
+    bool loaded() const noexcept { return dl_handle_ != nullptr; }
+    SpeexAecOps make_ops() noexcept;
+
+public:
+    StateInitFn state_init_fn = nullptr;
+    StateDestroyFn state_destroy_fn = nullptr;
+    StateResetFn state_reset_fn = nullptr;
+    CancellationFn cancellation_fn = nullptr;
+    CtlFn ctl_fn = nullptr;
+
+private:
+    void* dl_handle_ = nullptr;
+};
+
+class SpeexAec : private NonMovable<SpeexAec>
+{
+public:
+    SpeexAec() noexcept = default;
+    ~SpeexAec() { shutdown(); }
+
+    Status init( uint32_t frame_size,
+                 uint32_t filter_length,
+                 uint32_t sample_rate_hz,
+                 const SpeexAecOps& ops ) noexcept;
+    Status init_system( uint32_t frame_size,
+                        uint32_t filter_length,
+                        uint32_t sample_rate_hz,
+                        const char* soname = "libspeexdsp.so.1" ) noexcept;
+    void shutdown() noexcept;
+    void reset() noexcept;
+
+    // Cancels acoustic echo from `mic_in` using `ref_in` (16 kHz S16_LE, `frame_size` samples).
+    // Fail-closed with zero mutation of `clean_out` on invalid state, null pointers, or size mismatch.
+    Status cancel( const int16_t* mic_in,
+                   const int16_t* ref_in,
+                   int16_t* clean_out,
+                   std::size_t samples ) noexcept;
+
+    bool initialized() const noexcept { return state_ != nullptr; }
+    uint32_t frame_size() const noexcept { return frame_size_; }
+    uint32_t filter_length() const noexcept { return filter_length_; }
+
+private:
+    void destroy_state() noexcept;
+
+private:
+    SpeexLibHandle owned_lib_ {};
+    SpeexAecOps ops_ {};
+    void* state_ = nullptr;
+    uint32_t frame_size_ = 0u;
+    uint32_t filter_length_ = 0u;
+};
+
+}  // namespace light_ai::audio
