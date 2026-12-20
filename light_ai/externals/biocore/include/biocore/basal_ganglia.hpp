@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/flavour.hpp"
@@ -37,6 +38,8 @@ namespace biocore
 
         static_assert( kBgBaseNeuron + kBgSliceSize <= kMinProductionConnectomeNeurons,
                        "BG 48N slice must lie strictly inside the 256N production connectome" );
+        static_assert( kBgStnGpeSlots >= kBgChannelCount + 2u,
+                       "stn_gpe[] must hold per-channel GPe slots plus global STN and mean Go slots" );
 
         struct BgState
         {
@@ -52,15 +55,34 @@ namespace biocore
             double conflict_threshold{ 0.80 };
         };
 
+        static_assert( sizeof( BgState ) == 208u, "BgState ABI must remain 208 bytes for .bion v15 serialization" );
+        static_assert( sizeof( BgState ) == ( 3u + ( 3u * kBgChannelCount ) + kBgStnGpeSlots ) * sizeof( double ),
+                       "BgState must contain zero implicit padding bytes" );
+        static_assert( std::is_trivially_copyable_v<BgState>, "BgState must remain trivially copyable" );
+
         // Clamp-sanitize RPE = received - expected. NaN or +-inf becomes 0.0; otherwise clamped to [-1, 1].
         double compute_rpe( double expected, double received ) noexcept;
 
-        // One BG update with a sanitized RPE (compute_rpe() rules): st.rpe = rpe; D1 Go potentiates and D2 NoGo
-        // depresses on +RPE (go[i] += lr*rpe, no_go[i] -= lr*rpe, both clamped to [0, 1]); stn_gpe[i] = no_go[i]
+        // One global BG update with a sanitized RPE (compute_rpe() rules): st.rpe = rpe; D1 Go potentiates and D2
+        // NoGo depresses on +RPE (go[i] += lr*rpe, no_go[i] -= lr*rpe, both clamped to [0, 1]); stn_gpe[i] = no_go[i]
         // (GPe), stn_gpe[kBgStnGlobalSlot] = kBgStnGain * mean(no_go) (hyperdirect STN), stn_gpe[kBgMeanGoSlot] =
         // mean(go); gpi[i] = go[i] - stn_gpe[i] - stn_gpe[kBgStnGlobalSlot] (> 0 = disinhibited). Non-finite go /
         // no_go entries are reset to 0 first. Deterministic, noexcept.
         void bg_update( BgState& st, double rpe ) noexcept;
+
+        // Three-factor per-channel BG credit assignment: scales the D1/D2 update by each channel's clamped
+        // eligibility[i] in [0, 1], eliminating cross-channel lock-in. Recomputes stn_gpe[] (including the global
+        // hyperdirect STN drive) and gpi[] on every valid call (superseding any prior conflict brake). Fail-closed
+        // with zero state mutation when rpe is non-finite, any eligibility[i] is non-finite or < 0.0, or any
+        // st.go[i] / st.no_go[i] is non-finite.
+        void bg_update_eligible( BgState& st,
+                                 const std::array<double, kBgChannelCount>& eligibility,
+                                 double rpe ) noexcept;
+
+        // Convenience one-hot per-channel BG credit assignment for a single selected channel in [0, kBgChannelCount).
+        // Fail-closed with zero state mutation when channel >= kBgChannelCount or any bg_update_eligible()
+        // precondition fails.
+        void bg_update_channel( BgState& st, std::size_t channel, double rpe ) noexcept;
 
         // Scans ALL channels and returns the one with the highest go[] among the eligible ones (go[i] finite and >
         // theta_go, gpi[i] finite and > 0); ties keep the lowest index. Returns kQuietWatch when no channel is
