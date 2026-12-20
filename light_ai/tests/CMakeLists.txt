@@ -150,6 +150,7 @@ add_executable(light_ai_tests
     test_audio_ring_vad.cpp
     test_mel_frontend.cpp
     test_voice_sink_vocos_aec.cpp
+    test_voice_latent_bank.cpp
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
     test_telemetry.cpp
@@ -180,6 +181,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
     ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
+    ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
