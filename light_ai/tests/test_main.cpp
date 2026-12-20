@@ -111,6 +111,7 @@ int main( int argc, char** argv )
         { "audit_log", &test_audit_log },
         { "gen0_harness", &test_gen0_harness },
         { "audio_ring_vad", &test_audio_ring_vad },
+        { "mel_frontend", &test_mel_frontend },
         { "telemetry", &test_telemetry },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );

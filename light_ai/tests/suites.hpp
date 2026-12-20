@@ -108,3 +108,4 @@ void test_audit_log( TestRun& t );
 void test_gen0_harness( TestRun& t );
 void test_audio_ring_vad( TestRun& t );
 void test_audio_ring_threads( TestRun& t );
+void test_mel_frontend( TestRun& t );

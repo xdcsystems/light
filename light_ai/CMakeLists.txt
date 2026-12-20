@@ -333,3 +333,28 @@ target_include_directories(light-ai-telemetry PRIVATE include modules/telemetry)
 target_include_directories(light-ai-telemetry SYSTEM PRIVATE externals/inih)
 target_link_libraries(light-ai-telemetry PRIVATE pthread rt dl)
 target_compile_options(light-ai-telemetry PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+# Wave 2 dedicated A55 voice daemon (PR-W2-02): sole owner of RKNN_NPU_CORE_2 (KWS/ASR/TTS),
+# ALSA/VAD capture + zero-heap 80-bin MelFrontend + EventFd barge-in (< 200 ms).
+add_executable(light-ai-voice
+    src/main_voice.cpp
+    src/audio/mel_frontend.cpp
+    src/audio/voice_npu_stage.cpp
+    src/audio/voice_rknn_backend.cpp
+    src/audio/alsa_capture.cpp
+    src/audio/vad_trigger.cpp
+    src/npu/rknn_engine.cpp
+    src/core/status.cpp
+    src/sys/process_env.cpp
+    src/sys/signal_waiter.cpp
+    src/sys/cpu_affinity.cpp
+    src/sys/rpath_verify.cpp
+)
+target_compile_definitions(light-ai-voice PRIVATE
+    LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/"
+)
+target_include_directories(light-ai-voice PRIVATE include)
+target_include_directories(light-ai-voice SYSTEM PRIVATE ${RKNN_API_INCLUDE_DIR})
+target_link_libraries(light-ai-voice PRIVATE ${RKNN_RT_LIBRARY} pthread rt dl)
+target_compile_options(light-ai-voice PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+target_link_options(light-ai-voice PRIVATE "-Wl,-Map=${CMAKE_BINARY_DIR}/light-ai-voice.map")
