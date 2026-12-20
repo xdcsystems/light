@@ -31,20 +31,16 @@ namespace
     {
         const GenericValidCase cases[] = {
             // 1D INT8 audio embedding (256 elems)
-            { { 1u, { 256u, 0u, 0u, 0u }, 256u, 256u, 256u, 0u, 0u, rknn_tensor::TensorDType::Int8,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 1u, { 256u, 0u, 0u, 0u }, 256u, 256u, 256u, 0u, rknn_tensor::TensorDType::Int8 },
               1u, 256u, 256u },
             // 2D FP32 EC / mel-band frame (1x80), n_elems omitted (0)
-            { { 2u, { 1u, 80u, 0u, 0u }, 0u, 320u, 0u, 0u, 0u, rknn_tensor::TensorDType::Fp32,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 2u, { 1u, 80u, 0u, 0u }, 0u, 320u, 0u, 0u, rknn_tensor::TensorDType::Fp32 },
               4u, 320u, 320u },
             // 3D FP16 audio spectrogram (1x80x100 = 8000 elems = 16000 B), padded size_with_stride
-            { { 3u, { 1u, 80u, 100u, 0u }, 8000u, 16000u, 16384u, 0u, 0u, rknn_tensor::TensorDType::Fp16,
-                rknn_tensor::TensorFmt::Nchw, 0u },
+            { { 3u, { 1u, 80u, 100u, 0u }, 8000u, 16000u, 16384u, 0u, rknn_tensor::TensorDType::Fp16 },
               2u, 16000u, 16384u },
             // 4D UINT8 generic tensor (1x4x16x16 = 1024 B), raw size smaller than packed -> clamped up
-            { { 4u, { 1u, 4u, 16u, 16u }, 1024u, 512u, 0u, 0u, 0u, rknn_tensor::TensorDType::Uint8,
-                rknn_tensor::TensorFmt::Nhwc, 0u },
+            { { 4u, { 1u, 4u, 16u, 16u }, 1024u, 512u, 0u, 0u, rknn_tensor::TensorDType::Uint8 },
               1u, 1024u, 1024u },
         };
         for ( const GenericValidCase& c : cases )
@@ -64,32 +60,25 @@ namespace
         constexpr uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
         const GenericErrorCase cases[] = {
             // n_dims == 0
-            { { 0u, { 1u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Int8,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 0u, { 1u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Int8 },
               Errc::Unsupported },
             // n_dims == 5
-            { { 5u, { 1u, 1u, 1u, 1u }, 1u, 1u, 1u, 0u, 0u, rknn_tensor::TensorDType::Int8,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 5u, { 1u, 1u, 1u, 1u }, 1u, 1u, 1u, 0u, rknn_tensor::TensorDType::Int8 },
               Errc::Unsupported },
             // zero dimension
-            { { 3u, { 1u, 0u, 80u, 0u }, 0u, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Fp16,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 3u, { 1u, 0u, 80u, 0u }, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Fp16 },
               Errc::Invalid },
             // n_elems mismatch
-            { { 2u, { 1u, 80u, 0u, 0u }, 81u, 160u, 160u, 0u, 0u, rknn_tensor::TensorDType::Fp16,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 2u, { 1u, 80u, 0u, 0u }, 81u, 160u, 160u, 0u, rknn_tensor::TensorDType::Fp16 },
               Errc::Invalid },
             // dims product overflow
-            { { 2u, { 65536u, 65536u, 0u, 0u }, 0u, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Uint8,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 2u, { 65536u, 65536u, 0u, 0u }, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Uint8 },
               Errc::Invalid },
             // unsupported dtype
-            { { 1u, { 64u, 0u, 0u, 0u }, 64u, 64u, 64u, 0u, 0u, rknn_tensor::TensorDType::Unknown,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 1u, { 64u, 0u, 0u, 0u }, 64u, 64u, 64u, 0u, rknn_tensor::TensorDType::Unknown },
               Errc::Unsupported },
             // byte size overflow (elems * 4 > UINT32_MAX)
-            { { 1u, { ( max_u32 / 2u ) + 1u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Fp32,
-                rknn_tensor::TensorFmt::Undefined, 0u },
+            { { 1u, { ( max_u32 / 2u ) + 1u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, rknn_tensor::TensorDType::Fp32 },
               Errc::Invalid },
         };
         for ( const GenericErrorCase& c : cases )
@@ -113,7 +102,6 @@ namespace
         desc.dims = { 1u, 640u, 640u, 3u };
         desc.w_stride = 656u;
         desc.type = rknn_tensor::TensorDType::Uint8;
-        desc.fmt = rknn_tensor::TensorFmt::Nhwc;
         int row_px = 0;
         rknn_tensor::TensorBytePlan plan {};
         CHECK( t, rknn_tensor::validate_rgb888_input( desc, 640, 640, 3, row_px, plan ).ok() );
@@ -180,6 +168,20 @@ namespace
         CHECK_EQ( t, rknn_tensor::align_page_4k( 4097u ), static_cast<size_t>( 8192u ) );
         CHECK_EQ( t, rknn_tensor::align_page_4k( std::numeric_limits<size_t>::max() ), static_cast<size_t>( 0u ) );
     }
+
+    void test_shared_slot_validation( TestRun& t )
+    {
+        const int dummy = 0;
+        const void* const ptr = &dummy;
+        CHECK( t, rknn_tensor::validate_shared_input_slot( 0, ptr, 4096u, true, 4096u, true ).ok() );
+        CHECK( t, rknn_tensor::validate_shared_input_slot( 3, ptr, 4096u, true, 4096u, true ).ok() );
+        CHECK_EQ( t, rknn_tensor::validate_shared_input_slot( -1, ptr, 4096u, true, 4096u, true ).code(), Errc::Invalid );
+        CHECK_EQ( t, rknn_tensor::validate_shared_input_slot( 3, nullptr, 4096u, true, 4096u, true ).code(), Errc::Invalid );
+        CHECK_EQ( t, rknn_tensor::validate_shared_input_slot( 3, ptr, 0u, true, 0u, true ).code(), Errc::Invalid );
+        CHECK_EQ( t, rknn_tensor::validate_shared_input_slot( 3, ptr, 4095u, true, 4096u, true ).code(), Errc::Invalid );
+        CHECK_EQ( t, rknn_tensor::validate_shared_input_slot( 3, ptr, 4096u, false, 4096u, true ).code(), Errc::Invalid );
+        CHECK( t, rknn_tensor::validate_shared_input_slot( 3, ptr, 4096u, false, 4096u, false ).ok() );
+    }
 }  // namespace
 
 void test_rknn_tensor_attr( TestRun& t )
@@ -188,4 +190,5 @@ void test_rknn_tensor_attr( TestRun& t )
     test_generic_fail_closed_and_no_mutation( t );
     test_rgb888_layout_and_stride( t );
     test_core_mask_and_page_align( t );
+    test_shared_slot_validation( t );
 }

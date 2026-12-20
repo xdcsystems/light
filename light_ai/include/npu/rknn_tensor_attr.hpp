@@ -41,13 +41,6 @@ namespace rknn_tensor
         Fp32 = 4,
     };
 
-    enum class TensorFmt : uint8_t
-    {
-        Nchw = 0,
-        Nhwc = 1,
-        Undefined = 2,
-    };
-
     struct TensorAttrDesc
     {
         uint32_t n_dims = 0u;
@@ -56,10 +49,7 @@ namespace rknn_tensor
         uint32_t size = 0u;
         uint32_t size_with_stride = 0u;
         uint32_t w_stride = 0u;
-        uint32_t h_stride = 0u;
         TensorDType type = TensorDType::Unknown;
-        TensorFmt fmt = TensorFmt::Undefined;
-        uint8_t pass_through = 0u;
     };
 
     struct TensorBytePlan
@@ -222,6 +212,25 @@ namespace rknn_tensor
         const uint32_t alloc = byte_native ? ( ( raw_sz >= packed_u8 ) ? raw_sz : packed_u8 ) : packed_u8;
         out_row_px = row_px;
         out_plan = TensorBytePlan { 1u, packed_u8, alloc, row_bytes };
+        return {};
+    }
+
+    // Validates a single shared dma-buf input slot before release_io() / import.
+    inline Status validate_shared_input_slot( const int fd,
+                                              const void* const data,
+                                              const size_t size,
+                                              const bool dma32,
+                                              const uint32_t min_bytes,
+                                              const bool require_dma32 ) noexcept
+    {
+        if ( fd < 0 || !data || min_bytes == 0u || size < static_cast<size_t>( min_bytes ) )
+        {
+            return make_status( Errc::Invalid, "invalid shared input tensor" );
+        }
+        if ( require_dma32 && !dma32 )
+        {
+            return make_status( Errc::Invalid, "shared input tensor is not dma32" );
+        }
         return {};
     }
 }  // namespace rknn_tensor

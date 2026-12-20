@@ -7,7 +7,6 @@
 #include <unistd.h>
 
 #include "npu/rknn_engine.hpp"
-#include "core/rga_limits.hpp"  // rgb888_stride_ok: the input rows every consumer reads
 #include "media/dma_heap.hpp"
 // Rule 9: the input slots are cacheable system-dma32 buffers that RGA writes by non-coherent DMA, so the CPU cache is
 // synced and dropped before the NPU reads them (rationale: media/dma_sync.hpp).
@@ -130,6 +129,9 @@ void RknnEngine::release_io()
             rknn_destroy_mem( ctx_, m );
     }
     out_mems_.clear();
+    in_attr_ = queried_in_attr_;
+    out_attrs_ = queried_out_attrs_;
+    input_layout_ = InputLayout::Rgb888Image;
     in_stride_bytes_ = 0;
 }
 
@@ -173,19 +175,6 @@ namespace
         }
     }
 
-    rknn_tensor::TensorFmt to_tensor_fmt( const rknn_tensor_format fmt ) noexcept
-    {
-        switch ( fmt )
-        {
-            case RKNN_TENSOR_NCHW:
-                return rknn_tensor::TensorFmt::Nchw;
-            case RKNN_TENSOR_NHWC:
-                return rknn_tensor::TensorFmt::Nhwc;
-            default:
-                return rknn_tensor::TensorFmt::Undefined;
-        }
-    }
-
     rknn_tensor::TensorAttrDesc to_attr_desc( const rknn_tensor_attr& attr ) noexcept
     {
         rknn_tensor::TensorAttrDesc desc {};
@@ -199,28 +188,23 @@ namespace
         desc.size = attr.size;
         desc.size_with_stride = attr.size_with_stride;
         desc.w_stride = attr.w_stride;
-        desc.h_stride = attr.h_stride;
         desc.type = to_tensor_dtype( attr.type );
-        desc.fmt = to_tensor_fmt( attr.fmt );
-        desc.pass_through = attr.pass_through;
         return desc;
     }
 
     // Bytes per element; 0: unknown or sub-byte (INT4), no whole-byte size.
-    uint32_t tensor_elem_bytes( rknn_tensor_type tp ) noexcept
+    uint32_t tensor_elem_bytes( const rknn_tensor_type tp ) noexcept
     {
+        if ( const uint32_t common = rknn_tensor::elem_bytes_for( to_tensor_dtype( tp ) ); common > 0u )
+            return common;
         switch ( tp )
         {
-            case RKNN_TENSOR_INT8:
-            case RKNN_TENSOR_UINT8:
             case RKNN_TENSOR_BOOL:
                 return sizeof( uint8_t );
-            case RKNN_TENSOR_FLOAT16:
             case RKNN_TENSOR_BFLOAT16:
             case RKNN_TENSOR_INT16:
             case RKNN_TENSOR_UINT16:
                 return sizeof( uint16_t );
-            case RKNN_TENSOR_FLOAT32:
             case RKNN_TENSOR_INT32:
             case RKNN_TENSOR_UINT32:
                 return sizeof( uint32_t );
@@ -393,13 +377,13 @@ Status RknnEngine::setup_io( const bool keep_native_outputs,
         return make_status( Errc::Failed, "engine not initialized" );
     if ( input_slots <= 0 )
         return make_status( Errc::Invalid, "input_slots must be >= 1" );
-    release_io();
 
     rknn_tensor_attr candidate_in_attr {};
     uint32_t in_size = 0;
     uint32_t row_bytes = 0;
     if ( const Status st = prepare_input_attr( candidate_in_attr, in_size, row_bytes, layout ); !st.ok() )
         return st;
+    release_io();
 
     in_mems_.assign( static_cast<size_t>( input_slots ), nullptr );
     in_dma_.reserve( static_cast<size_t>( input_slots ) );
@@ -424,15 +408,27 @@ Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs,
 {
     if ( !ctx_ )
         return make_status( Errc::Failed, "engine not initialized" );
-    if ( shared_inputs.n <= 0 )
-        return make_status( Errc::Invalid, "shared_inputs must be non-empty" );
-    release_io();
+    if ( shared_inputs.n <= 0 || shared_inputs.n > TensorSet::cap )
+        return make_status( Errc::Invalid, "shared_inputs count out of range" );
 
     rknn_tensor_attr candidate_in_attr {};
     uint32_t in_size = 0;
     uint32_t row_bytes = 0;
     if ( const Status st = prepare_input_attr( candidate_in_attr, in_size, row_bytes, layout ); !st.ok() )
         return st;
+
+    for ( int s = 0; s < shared_inputs.n; ++s )
+    {
+        const TensorRef& t = shared_inputs.d[s];
+        if ( const Status st = rknn_tensor::validate_shared_input_slot( t.fd, t.data, t.size, t.dma32, in_size, require_dma32 ); !st.ok() )
+        {
+            log_.error() << "rknn: shared input slot " << s << " rejected: " << st.what() << " (fd=" << t.fd << ", size=" << t.size
+                         << ", dma32=" << ( t.dma32 ? 1 : 0 ) << ")\n";
+            return st;
+        }
+    }
+
+    release_io();
 
     // Engines[1..n-1] import dma-buf fds owned by engines_[0] without taking
     // ownership of in_dma_ (release_io destroys only this context's mem handles).
@@ -441,18 +437,6 @@ Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs,
     for ( int s = 0; s < shared_inputs.n; ++s )
     {
         const TensorRef& t = shared_inputs.d[s];
-        if ( t.fd < 0 || t.size < in_size )
-        {
-            log_.error() << "rknn: invalid shared input slot " << s << " (fd=" << t.fd << ", size=" << t.size << ")\n";
-            release_io();
-            return make_status( Errc::Invalid, "invalid shared input tensor" );
-        }
-        if ( require_dma32 && !t.dma32 )
-        {
-            log_.error() << "rknn: shared input slot " << s << " is not dma32 (require_dma32=true)\n";
-            release_io();
-            return make_status( Errc::NoMemory, "shared input tensor is not dma32" );
-        }
         rknn_tensor_mem* const mem = rknn_create_mem_from_fd( ctx_, t.fd, t.data, t.size, 0 );
         if ( !mem )
         {
@@ -576,6 +560,8 @@ Status RknnEngine::run() const
 {
     if ( !ctx_ )
         return make_status( Errc::Failed, "engine not initialized" );
+    if ( in_mems_.empty() || out_mems_.empty() )
+        return make_status( Errc::Failed, "engine IO not initialized" );
     const int rc = rknn_run( ctx_, nullptr );
     return rc == RKNN_SUCC ? Status {} : sdk_status( Errc::Failed, "rknn_run failed", rc );
 }
