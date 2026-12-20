@@ -71,6 +71,11 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 - **MPP (`MppDecoder` / `MppH264Decoder`):** Strip task metas on both ports before/after `mpi_->reset()` and release buffer holders before `mpp_destroy()`; use copy-path `mpp_put_packet`, `RK_S64` for `MPP_SET_OUTPUT_TIMEOUT`, and never call blocking `reset()` on the RT frame thread.
 - **RT-Linux & toolchain:** `configure_rt_allocator()` before first thread, `mlockall`, `prefault_current_thread_stack(128 KiB)` per RT thread, `SCHED_FIFO | SCHED_RESET_ON_FORK` on A76 (`4-7`), A55 (`0-3`) for I/O/log/ReID/RTSP. GCC 10.2 has no FP `std::from_chars`, `taskset -c` omits `--`, and `a76_slot.sh` runs via `CMAKE_RULE_LAUNCH_COMPILE`.
 
+### Audio Capture & USB Webcam Mic (`ALSA` + Software VAD)
+
+- **Verified CoolPi USB combo webcam/mic:** `card 3: Webcam [Canyon CNS CWC5 Webcam]` (`1bcf:2283` Sunplus UVC + `snd-usb-audio`, USB2 `480M`), alongside onboard `card 2: rockchipes8389`. Runtime packages: `libasound2 1.2.4-1.1+deb11u1`, `libasound2-dev 1.2.4-1.1+deb11u1`, `alsa-utils 1.2.4-1`.
+- **HW-VAD absent in DTS:** `/proc/device-tree` has no RK3588 HW-VAD node; software integer VAD (`VadTrigger`) runs on A55 (`0-3`) inside `AlsaCapture` (`plughw:CARD=Webcam,DEV=0` auto-detected from `/proc/asound/cards`, `16 kHz` `S16_LE` `10 ms` period, `4-8` periods `<= 64 KiB` DMA, `dlopen("libasound.so.2")`, `EventFd` wake `< 200 ms`).
+
 ## Open Risks & Follow-ups
 
 1. **Runtime `H.265` MPP encode/decode check:** `PR-W1-01` recorded ALSA/DTS (`HW-VAD: NO`, `es8389` + USB mic), CMA, and RGA2-only `RK_FORMAT_YCbCr_400` in `docs/board_sdk_and_ops.md`; runtime `H.265` MPP encode/decode remains unexercised until PR-W3-02 (Wave 3).

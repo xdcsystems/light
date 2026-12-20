@@ -110,6 +110,7 @@ int main( int argc, char** argv )
         { "bio_engine_sleep", &test_bio_engine_sleep },
         { "audit_log", &test_audit_log },
         { "gen0_harness", &test_gen0_harness },
+        { "audio_ring_vad", &test_audio_ring_vad },
         { "telemetry", &test_telemetry },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );

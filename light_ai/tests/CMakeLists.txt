@@ -146,6 +146,7 @@ add_executable(light_ai_tests
     test_bio_engine_sleep.cpp
     test_audit_log.cpp
     test_gen0_harness.cpp
+    test_audio_ring_vad.cpp
     test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
@@ -163,6 +164,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
+    ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
+    ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
@@ -218,7 +221,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(light_ai_tests PRIVATE light_ai::biocore_cpu Threads::Threads anl rt)  # anl: BufferedSocket's getaddrinfo_a
+target_link_libraries(light_ai_tests PRIVATE light_ai::biocore_cpu Threads::Threads anl rt ${CMAKE_DL_LIBS})  # anl: BufferedSocket's getaddrinfo_a
 
 # Threaded suites under ThreadSanitizer (the SourceChannel hand-over, the
 # SourceProber thread against a detaching frame thread): a data
@@ -239,9 +242,12 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_rtsp_jitter_threads.cpp
     test_ipc_mpmc_tsan.cpp
     test_bio_engine_threads.cpp
+    test_audio_ring_vad.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
+    ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
+    ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
@@ -259,7 +265,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     target_compile_options(light_ai_tests_tsan PRIVATE -march=armv8.2-a+dotprod+fp16+crc+rcpc+crypto)
 endif()
 target_link_options(light_ai_tests_tsan PRIVATE -fsanitize=thread)
-target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads)
+target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 # BioEngine threads suite: the biocore sources are compiled into the TSan binary itself (instrumented), with the
 # CPU flavour (BIOCORE_ENABLE_OPENCL=0) and the project FP flags; never linked against light_ai::biocore_cpu.
 foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend bion_ab_writer bio_backend
