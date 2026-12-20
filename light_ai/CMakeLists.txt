@@ -256,6 +256,22 @@ target_include_directories(gen0_seed_writer PRIVATE include)
 target_link_libraries(gen0_seed_writer PRIVATE light_ai::biocore_cpu)
 target_compile_options(gen0_seed_writer PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(training_harness
+    tools/training_harness.cpp
+    src/core/bion_format.cpp
+    src/core/crc32c.cpp
+    src/core/audit_log.cpp
+    src/core/thermal_policy.cpp
+    src/core/status.cpp
+    src/platform/audit_file_sink.cpp
+    externals/inih/ini.c
+)
+target_compile_definitions(training_harness PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
+target_include_directories(training_harness PRIVATE include)
+target_include_directories(training_harness SYSTEM PRIVATE externals/inih)
+target_link_libraries(training_harness PRIVATE light_ai::biocore_cpu)
+target_compile_options(training_harness PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 if(OCL_HEADERS_ROOT)
     set(LIGHT_AI_OCL_INCLUDE_DIR "${OCL_HEADERS_ROOT}")
 else()
