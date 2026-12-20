@@ -12,7 +12,7 @@
 
 namespace telemetry
 {
-    // Capacity of one serialized snapshot (the worst case is well under 2 KiB) and of one SSE frame.
+    // Capacity of one serialized snapshot (the worst case is under 2.7 KiB) and of one SSE frame.
     constexpr size_t kJsonBufBytes = 4096u;
     using JsonBuf = FixedBuf<kJsonBufBytes>;
 

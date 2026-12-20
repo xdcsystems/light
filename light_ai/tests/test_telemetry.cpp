@@ -579,6 +579,37 @@ namespace
         snap.temp_soc_c = -12.25f;
         snap.rss_core_kib = 4096u;
         snap.curiosity_enabled = 1u;
+        snap.inv_flags = 3u;
+        snap.inv_fault_count = 1u;
+        snap.inv_max_abs_vm = 62.5f;
+        snap.inv_min_ion_conc = 1.25f;
+        snap.t1_active_neurons = 4096u;
+        snap.t1_spike_count = 128u;
+        snap.t1_ticks_bridged = 10u;
+        snap.t1_firing_rate_pct = 3.125f;
+        snap.t1_mode = 2u;
+        snap.t1_stepped = 1u;
+        snap.bg_action = 6u;
+        snap.bg_conflict_brake = 1u;
+        snap.bg_rpe = -0.125f;
+        snap.bg_theta_go = 0.55f;
+        snap.curator_directive = 2u;
+        snap.curator_tone_tag = 1u;
+        snap.curator_backoff_stage = 1u;
+        snap.curator_voice_energy = 0.75f;
+        snap.sr_popped = 5u;
+        snap.sr_accepted = 4u;
+        snap.sr_clamped = 1u;
+        snap.da_stdp_gate_active = 1u;
+        snap.voice_state = 2u;
+        snap.voice_models_loaded = 5u;
+        snap.voice_running = 1u;
+        snap.voice_mem_avail_kib = 1536000u;
+        snap.voice_barge_in_aborts = 2u;
+        snap.voice_barge_in_max_us = 18500u;
+        snap.bion_active_slot = 1u;
+        snap.ext_flags = ipc::kTelemExtInvariants | ipc::kTelemExtTier1 | ipc::kTelemExtBg | ipc::kTelemExtCurator |
+                         ipc::kTelemExtSocialReward | ipc::kTelemExtVoice | ipc::kTelemExtBionSlot;
         const float nan_v = std::numeric_limits<float>::quiet_NaN();
         const float inf_v = std::numeric_limits<float>::infinity();
         const float cases[16] = { 0.0f,      -0.0f,    -0.00001f, 1.23456f, -42.5f, 0.99996f, 0.03125f, 0.09375f,
@@ -598,6 +629,19 @@ namespace
             R"("temps_c":{"soc":-12.2500,"gpu":0.0000,"nvme":0.0000},)"
             R"("rss_kib":{"core":4096,"voice":0,"telemetry":0,"curiosity":0},"bion_generation_id":0,)"
             R"("curiosity":{"enabled":1,"facts_today":0},)"
+            R"("invariants":{"flags":3,"fault_count":1,"first_fault_comp":0,)"
+            R"("max_abs_vm":62.5000,"max_abs_dv_dt":0.0000,"min_ion_conc":1.2500},)"
+            R"("tier1":{"active_neurons":4096,"spike_count":128,"sat_flag":0,)"
+            R"("ticks_bridged":10,"firing_rate_pct":3.1250,"mode":2,"stepped":1},)"
+            R"("bg":{"action":6,"conflict_brake":1,"rpe":-0.1250,"theta_go":0.5500,"stn_global":0.0000,"mean_go":0.0000},)"
+            R"("curator":{"directive":2,"tone_tag":1,"backoff_stage":1,"proactive_allowed":0,)"
+            R"("hourly_count":0,"daily_curiosity_count":0,"voice_energy":0.7500,"cooldown_rem_ms":0},)"
+            R"("social_reward":{"popped":5,"accepted":4,"clamped":1,"rejected":0,"da_stdp_gate":1},)"
+            R"("voice":{"state":2,"models_loaded":5,"speech_active":0,"running":1,"mem_avail_kib":1536000,)"
+            R"("kws_runs":0,"asr_runs":0,"tts_chunks":0,"barge_in_aborts":2,"lazy_load_denials":0,)"
+            R"("barge_in_last_us":0,"barge_in_max_us":18500,"alsa_frames_dropped":0,"alsa_xruns":0,)"
+            R"("vad_wake_triggers":0,"vad_silence_ms":0},)"
+            R"("bion_slot":{"active_slot":1,"horizon_reason":0,"gov_state":0,"ext_flags":127},)"
             R"("cluster_spike_hz":[0.0000,0.0000,0.0000,1.2346,-42.5000,1.0000,0.0312,0.0938,)"
             R"(-0.0312,-0.0938,0.0000,0.0000,0.0000,0.0000,0.0000,1234.5677]})"
             "\n";
@@ -690,6 +734,138 @@ namespace
             CHECK( t, srv.start().ok() );
         }
     }
+
+    void fill_worst_case_base( ipc::TelemetrySnapshotShm& snap )
+    {
+        constexpr uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        constexpr float big_neg = -999999930368.0f;
+        snap.ts_mono_ns = std::numeric_limits<uint64_t>::max();
+        snap.seq = max_u32;
+        snap.abi_version = ipc::kTelemetryAbiVersion;
+        snap.da_level = big_neg;
+        snap.sht_level = big_neg;
+        snap.ne_level = big_neg;
+        snap.ach_level = big_neg;
+        snap.adenosine_level = big_neg;
+        snap.melatonin_level = big_neg;
+        snap.bio_phase = 255u;
+        snap.circadian_phase = 255u;
+        snap.dialog_fsm = 255u;
+        snap.thermal_level = 255u;
+        snap.active_neurons = 65535u;
+        snap.active_compartments = 65535u;
+        snap.active_synapses = max_u32;
+        snap.w_hot_bytes = max_u32;
+        snap.vision_fps = big_neg;
+        snap.gpu_wall_ms = big_neg;
+        snap.rt_p99_jitter_ms = big_neg;
+        snap.biocore_time_scale = big_neg;
+        snap.temp_soc_c = big_neg;
+        snap.temp_gpu_c = big_neg;
+        snap.temp_nvme_c = big_neg;
+        snap.rss_core_kib = max_u32;
+        snap.rss_voice_kib = max_u32;
+        snap.rss_telemetry_kib = max_u32;
+        snap.rss_curiosity_kib = max_u32;
+        snap.bion_generation_id = std::numeric_limits<uint64_t>::max();
+        snap.curiosity_enabled = max_u32;
+        snap.curiosity_facts_today = max_u32;
+        for ( float& hz : snap.cluster_spike_hz )
+        {
+            hz = big_neg;
+        }
+    }
+
+    void fill_worst_case_ext( ipc::TelemetrySnapshotShm& snap )
+    {
+        constexpr uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        constexpr float big_neg = -999999930368.0f;
+        snap.inv_flags = max_u32;
+        snap.inv_fault_count = max_u32;
+        snap.inv_first_fault_comp = max_u32;
+        snap.inv_max_abs_vm = big_neg;
+        snap.inv_max_abs_dv_dt = big_neg;
+        snap.inv_min_ion_conc = big_neg;
+        snap.t1_active_neurons = max_u32;
+        snap.t1_spike_count = max_u32;
+        snap.t1_sat_flag = max_u32;
+        snap.t1_ticks_bridged = max_u32;
+        snap.t1_firing_rate_pct = big_neg;
+        snap.t1_mode = 255u;
+        snap.t1_stepped = 255u;
+        snap.bg_action = 255u;
+        snap.bg_conflict_brake = 255u;
+        snap.bg_rpe = big_neg;
+        snap.bg_theta_go = big_neg;
+        snap.bg_stn_global = big_neg;
+        snap.bg_mean_go = big_neg;
+        snap.curator_directive = 255u;
+        snap.curator_tone_tag = 255u;
+        snap.curator_backoff_stage = 255u;
+        snap.curator_proactive_allowed = 255u;
+        snap.curator_hourly_count = max_u32;
+        snap.curator_daily_curiosity_count = max_u32;
+        snap.curator_voice_energy = big_neg;
+        snap.curator_cooldown_rem_ms = max_u32;
+        snap.sr_popped = max_u32;
+        snap.sr_accepted = max_u32;
+        snap.sr_clamped = max_u32;
+        snap.sr_rejected = max_u32;
+        snap.da_stdp_gate_active = max_u32;
+        snap.voice_state = 255u;
+        snap.voice_models_loaded = 255u;
+        snap.voice_speech_active = 255u;
+        snap.voice_running = 255u;
+        snap.voice_mem_avail_kib = max_u32;
+        snap.voice_kws_runs = max_u32;
+        snap.voice_asr_runs = max_u32;
+        snap.voice_tts_chunks = max_u32;
+        snap.voice_barge_in_aborts = max_u32;
+        snap.voice_lazy_load_denials = max_u32;
+        snap.voice_barge_in_last_us = max_u32;
+        snap.voice_barge_in_max_us = max_u32;
+        snap.voice_alsa_frames_dropped = max_u32;
+        snap.voice_alsa_xruns = max_u32;
+        snap.voice_vad_wake_triggers = max_u32;
+        snap.voice_vad_silence_ms = max_u32;
+        snap.bion_active_slot = 255u;
+        snap.bion_horizon_reason = 255u;
+        snap.gov_state = 255u;
+        snap.ext_flags = max_u32;
+    }
+
+    // Worst-case ABI v3 JSON must stay well under kTxBufBytes - 64 B, and legacy ABI v2 SHM must fail closed.
+    void test_ext_json_worst_case_and_abi_v2_reject( TestRun& t )
+    {
+        ipc::TelemetrySnapshotShm snap {};
+        fill_worst_case_base( snap );
+        fill_worst_case_ext( snap );
+        telemetry::JsonBuf jb;
+        CHECK( t, telemetry::append_telemetry_json_buf( snap, jb ) );
+        CHECK( t, !jb.overflow );
+        CHECK( t, jb.view().size() < ( telemetry::kTxBufBytes - 64u ) );
+        const std::string_view sv = jb.view();
+        CHECK( t, sv.size() >= 3u && sv.substr( sv.size() - 3u ) == "]}\n" );
+
+        const std::string shm_name = "/light_ai_telem_abiv2_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map != nullptr )
+        {
+            auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+            ipc::TelemetrySnapshotShm v2_snap {};
+            v2_snap.abi_magic = ipc::kTelemetryMagic;
+            v2_snap.abi_version = 2u;
+            ipc::seqlock_write( *box, v2_snap );
+            telemetry::TelemetryShmReader reader( shm_name );
+            ipc::TelemetrySnapshotShm read_out {};
+            read_out.seq = 777u;
+            bool attached = false;
+            CHECK_EQ( t, reader.read_snapshot( 1000uLL, read_out, attached ).code(), Errc::Invalid );
+            CHECK_EQ( t, read_out.seq, 777u );
+        }
+    }
 }  // namespace
 
 void test_telemetry( TestRun& t )
@@ -705,4 +881,5 @@ void test_telemetry( TestRun& t )
     test_fixed_buf( t );
     test_json_buf_parity( t );
     test_rx_overflow_and_token_limit( t );
+    test_ext_json_worst_case_and_abi_v2_reject( t );
 }
