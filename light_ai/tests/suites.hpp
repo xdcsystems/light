@@ -106,3 +106,5 @@ void test_grn68( TestRun& t );
 void test_bio_engine_sleep( TestRun& t );
 void test_audit_log( TestRun& t );
 void test_gen0_harness( TestRun& t );
+void test_audio_ring_vad( TestRun& t );
+void test_audio_ring_threads( TestRun& t );

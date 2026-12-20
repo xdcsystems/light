@@ -26,6 +26,7 @@ int main( int argc, char** argv )
         { "rtsp_jitter_threads", &test_rtsp_jitter_threads },
         { "ipc_mpmc_tsan", &test_ipc_mpmc_tsan },
         { "bio_engine_threads", &test_bio_engine_threads },
+        { "audio_ring_threads", &test_audio_ring_threads },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }
