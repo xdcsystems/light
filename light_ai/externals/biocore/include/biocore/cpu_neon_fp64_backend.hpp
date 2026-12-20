@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/curator_voice.hpp"
 #include "biocore/hines_cn_sg.hpp"
@@ -31,7 +32,7 @@ namespace biocore
         return hash;
     }
     inline constexpr uint64_t kBioCoreSchemaHashV15 =
-        schema_fnv1a_64( "biocore/v15/r2:topology,fast_state,mod256,slow+curator(remaining_ns,elapsed_ns),grn68" );
+        schema_fnv1a_64( "biocore/v15/r3:topology,fast_state,mod256,slow+curator(remaining_ns,elapsed_ns)+bg208,grn68" );
     inline constexpr uint32_t kDefaultCompsPerNeuron = 3u;
     inline constexpr uint32_t kDefaultMaxAxonalDelayTicks = 20u;
     // Synthetic synapse delays are min_axonal_delay_ticks + (s % 4): the largest is min + 3 (both backends).
@@ -175,12 +176,27 @@ namespace biocore
         std::vector<uint64_t> d_ring {};
         std::vector<double> grn_matrix {};
         NeuromodulatorState mods {};
+        BgState bg_state {};
         uint32_t delay_ring_cursor = 0u;
         uint32_t grn_flags = 0u;
         uint64_t tick_count = 0uLL;
         double last_dt_ms = 0.05;
         uint32_t last_fused_k = 10u;
         bool valid = false;
+    };
+
+    // Canonical host-side readback payload used by MaliOpenCl3Backend::export_bion_v15() to reuse the CPU
+    // backend's exact .bion v15 validation and serialization path without duplicating section layout code.
+    struct CanonicalParitySnapshot
+    {
+        const BiocoreParityState* parity = nullptr;
+        const std::vector<double>* v_m = nullptr;
+        const std::vector<double>* grn_matrix = nullptr;
+        std::array<double, kIonCount> m_total_ref_mol {};
+        BgState bg_state {};
+        uint64_t tick_count = 0uLL;
+        double last_dt_ms = 0.05;
+        uint32_t last_fused_k = 10u;
     };
 
     // Deterministic initial weight of canonical synapse s (D2 every fifth synapse), shared by both backends.
@@ -236,6 +252,9 @@ namespace biocore
                                             uint64_t timestamp_utc_ns,
                                             const bion::BionHorizonContract& contract,
                                             std::vector<uint8_t>& out_bytes ) const;
+        // Loads a canonical readback parity payload into this initialized engine (used by export_bion_v15_from_parity).
+        // Validates payload dimensions before mutating state; caller validates ranges via export_bion_v15().
+        Status load_canonical_parity( const CanonicalParitySnapshot& snap ) noexcept;
         Status init_rollback_state( CpuRollbackState& out ) const;
         void capture_rollback_state( CpuRollbackState& out ) const noexcept;
         Status restore_rollback_state( const CpuRollbackState& snap ) noexcept;
@@ -254,6 +273,8 @@ namespace biocore
         uint32_t w_hot_bytes() const noexcept { return w_hot_bytes_; }
         const bion::BioRngState& rng_state() const noexcept { return rng_state_; }
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
+        BgState& bg_state() noexcept { return bg_state_; }
+        const BgState& bg_state() const noexcept { return bg_state_; }
         Status export_parity_state( BiocoreParityState& out ) const noexcept;
         CuratorVoice& curator() noexcept { return curator_; }
         const CuratorVoice& curator() const noexcept { return curator_; }
@@ -361,6 +382,7 @@ namespace biocore
         std::array<uint64_t, 256> syn_active_{};
         std::array<uint64_t, 256> syn_structural_lock_{};
         NeuromodulatorState mods_{};
+        BgState bg_state_{};
         bion::BioRngState rng_state_{ { 0x9E3779B97F4A7C15uLL, 0xBF58476D1CE4E5B9uLL, 0x94D049BB133111EBuLL, 0x2545F4914F6CDD1DuLL },
                                       0u,
                                       0u };
@@ -412,4 +434,12 @@ namespace biocore
         std::vector<double> grn_matrix_;
     };
     static_assert( sizeof( CpuNeonFp64Backend ) < 32768 );
+
+    // Builds a canonical .bion v15 snapshot from a readback parity payload (used by MaliOpenCl3Backend).
+    // Fail-closed with zero mutation of out_bytes on any validation, size, or allocation error.
+    Status export_bion_v15_from_parity( const BioBackendInitConfig& init_cfg,
+                                        const CanonicalParitySnapshot& snap,
+                                        uint64_t generation_id,
+                                        uint64_t timestamp_utc_ns,
+                                        std::vector<uint8_t>& out_bytes );
 }  // namespace biocore

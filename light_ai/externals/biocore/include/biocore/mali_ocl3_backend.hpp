@@ -198,6 +198,13 @@ namespace biocore
         uint64_t init_generation() const noexcept { return init_generation_; }
         MaliOclSharedContext shared_ocl_context() const noexcept;
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
+        BgState& bg_state() noexcept { return bg_state_; }
+        const BgState& bg_state() const noexcept { return bg_state_; }
+        // Blocking device readback into canonical .bion v15 snapshot (delegates serialization to CPU backend).
+        // Fail-closed with zero mutation of out_bytes or cached host staging buffers on any error.
+        Status export_bion_v15( uint64_t generation_id,
+                                uint64_t timestamp_utc_ns,
+                                std::vector<uint8_t>& out_bytes ) const;
         // Valid only with BioBackendInitConfig::ocl_profiling; otherwise every slot stays valid == 0.
         const MaliStepProfile& last_step_profile() const noexcept { return last_profile_; }
         // Blocking device readback into canonical FP64 order (DD hi + lo, AoSoA-16 -> flat); bench-only, allocates.
@@ -265,6 +272,8 @@ namespace biocore
         uint32_t max_fused_ticks_ { 20u };
         uint32_t w_hot_bytes_ { 0u };
         uint64_t tick_count_ { 0uLL };
+        double last_dt_ms_ { 0.05 };
+        uint32_t last_fused_k_ { 10u };
         uint64_t init_generation_ { 0uLL };
         uint64_t retina_use_counter_ { 0uLL };
         RetinaGeometry retina_geo_ {};
@@ -276,6 +285,7 @@ namespace biocore
 
         std::array<double, kIonCount> m_total_ref_mol_ { 0.0, 0.0, 0.0, 0.0 };
         NeuromodulatorState mods_ {};
+        BgState bg_state_ {};
         std::vector<double> grn_matrix_ {};
         std::vector<double> homeo_scale_ {};
         std::vector<float> host_homeo_scale_ {};
