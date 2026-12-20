@@ -30,6 +30,19 @@ public:
         bool dma32 = false;  // physical memory < 4 GiB (TensorRef::dma32): required by the RGA2 route
     };
 
+    // One Y8 (RK_FORMAT_YCbCr_400, 1 byte/pixel) retina destination buffer.
+    // RGA2-only on RK3588: dma32 must be true on src, dst, and (two-pass) aux.
+    // w_stride: row stride in pixels/bytes (0 = rga_limits::align_y8_stride(w));
+    // non-zero values must satisfy rga_limits::y8_stride_ok(w_stride, w).
+    struct Y8Image
+    {
+        int fd = -1;
+        int w = 0;
+        int h = 0;
+        int w_stride = 0;
+        bool dma32 = false;
+    };
+
     // The resize source: a YUV semi-planar decoder frame. w_stride / h_stride:
     // 0 = the 16-aligned w / h (how MppDecoder allocates its frames).
     // fmt: 0 = YUV420SP, nonzero = YUV422SP -- the actual decoder output
@@ -53,12 +66,12 @@ public:
         int fd = -1;
         int w = 0;
         int h = 0;
-        bool dma32 = false;  // physical memory < 4 GiB: read only by crop_resize(), for its RGA2 two-pass route
+        bool dma32 = false;  // physical memory < 4 GiB: read by RGA2 two-pass routes (crop_resize, resize_to_y8)
     };
 
     // Failures go to log. No process or thread default is set: every job names its core in im_opt_t. RGA3 (own
-    // IOMMU) takes the jobs, because RGA2 cannot map memory above 4 GiB, where 1080p decoder buffers land; the one
-    // RGA2 route is the small-crop case of crop_resize().
+    // IOMMU) takes the jobs, because RGA2 cannot map memory above 4 GiB, where 1080p decoder buffers land; the
+    // RGA2 routes are the small-crop case of crop_resize() and resize_to_y8() (RK_FORMAT_YCbCr_400 is RGA2-only).
     explicit RgaResizer( const Log& log ) : log_( log ) {}
     // src: YUVSP (see ResizeSrc), dst: RGB888, its w_stride the tensor row
     // in pixels (TensorRef::stride_bytes / 3; 0 = dst.w).
@@ -87,6 +100,13 @@ public:
     // align16(aux.w) * align16(aux.h) * 3 bytes; without aux that case fails.
     // Each of the two passes must stay within 8x per axis, else Invalid, no job.
     Status crop_resize( const CropImage& src, LbGeom crop_roi, const CropImage& dst, const AuxImage& aux ) const noexcept;
+    // Converts RGB888 source -> Y8 (RK_FORMAT_YCbCr_400) retina buffer via RGA2
+    // (IM_SCHEDULER_RGA2_CORE0) using full-range BT.601 CSC (IM_RGB_TO_YUV_BT601_FULL).
+    // Enforces DMA32 (< 4 GiB) on src, dst, and (when > 8x downscale) RGB888 aux
+    // (caller allocates at least align16(aux.w) * align16(aux.h) * 3 bytes),
+    // 16-aligned src pixel stride, 64-byte-aligned dst Y8 stride, and 1/8x .. 8x per pass.
+    // Zero dynamic allocation; borrowed fds are never closed; no state mutated on failure.
+    Status resize_to_y8( const CropImage& src, const Y8Image& dst, const AuxImage& aux ) const noexcept;
 
 private:
     // Pass 1 of the two-pass path: src (its strides resolved, read as
