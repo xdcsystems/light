@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // tools/training_harness.cpp
-// Standalone Phase 0 (homeostasis) and Phase 1 (retina DA-STDP) offline training CLI.
+// Standalone Phase 0 (homeostasis), Phase 1 (retina DA-STDP), and Phase 2 (curator) offline training CLI.
 
 #include <algorithm>
 #include <cstdint>
@@ -246,6 +246,13 @@ int main( const int argc, char* const* const argv )
 
     std::cout << "training_harness: phase=" << cfg.phase << " ticks=" << summary.ticks_executed
               << " rate_hz=" << summary.mean_rate_hz << " ion_drift=" << summary.max_ion_drift
-              << " sat_frac=" << summary.saturated_fraction << " sleep=" << summary.sleep_cycles_completed << "\n";
+              << " sat_frac=" << summary.saturated_fraction << " sleep=" << summary.sleep_cycles_completed;
+    if ( cfg.phase == 2u )
+    {
+        std::cout << " curator_init=" << summary.curator_initiations << " curator_ign=" << summary.curator_ignored
+                  << " curator_rep=" << summary.curator_replies << " curator_blk=" << summary.curator_gate_blocks
+                  << " bg_upd=" << summary.bg_updates << " bg_brakes=" << summary.bg_conflict_brakes;
+    }
+    std::cout << "\n";
     return kExitOk;
 }

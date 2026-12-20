@@ -149,6 +149,7 @@ add_executable(light_ai_tests
     test_audio_ring_vad.cpp
     test_mel_frontend.cpp
     test_training_p0_p1.cpp
+    test_training_p2_curator.cpp
     test_telemetry.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
