@@ -18,6 +18,7 @@
 #include <system_error>
 #include <vector>
 
+#include "core/rga_limits.hpp"
 #include "media/dma_heap.hpp"
 
 namespace
@@ -30,6 +31,7 @@ namespace
     constexpr size_t kStressPressureBytes = 4ULL * 1024ULL * 1024ULL;
     constexpr int kY8TargetDim = 80;
     constexpr int kY8RequiredStride = 128;
+    static_assert( rga_limits::align_y8_stride( kY8TargetDim ) == kY8RequiredStride );
     constexpr int kFaceCropDim = 112;
     constexpr int kRga2MaxScaleRatio = 8;
 
@@ -325,12 +327,16 @@ namespace
     {
         const int src_wstride = align_up( src_w, 16 );
         const int src_hstride = align_up( src_h, 2 );
-        const int dst_wstride =
-            ( dst_w == kY8TargetDim && dst_h == kY8TargetDim ) ? kY8RequiredStride : align_up( dst_w, 64 );
+        const int dst_wstride = rga_limits::align_y8_stride( dst_w );
         const int face_wstride = align_up( kFaceCropDim, 16 );
 
         const size_t src_bytes = static_cast<size_t>( src_wstride ) * static_cast<size_t>( src_hstride ) * 3U;
-        const size_t dst_bytes = static_cast<size_t>( dst_wstride ) * static_cast<size_t>( dst_h );
+        const size_t dst_bytes = rga_limits::y8_bytes( dst_w, dst_h, dst_wstride );
+        if ( dst_wstride <= 0 || dst_bytes == 0U )
+        {
+            std::cerr << "Error: invalid Y8 destination geometry " << dst_w << "x" << dst_h << "\n";
+            return kExitError;
+        }
         const size_t face_bytes = static_cast<size_t>( face_wstride ) * static_cast<size_t>( kFaceCropDim ) * 3U;
 
         std::vector<int> pressure_fds;

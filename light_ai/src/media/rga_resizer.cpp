@@ -64,6 +64,46 @@ namespace
                 return 0;
         }
     }
+
+    Status y8_plan_error_status( rga_limits::Y8PlanErr err ) noexcept
+    {
+        switch ( err )
+        {
+            case rga_limits::Y8PlanErr::Ok:
+                return {};
+            case rga_limits::Y8PlanErr::InvalidBufferOrSize:
+                return make_status( Errc::Invalid, "RGA Y8: invalid buffer or size" );
+            case rga_limits::Y8PlanErr::InvalidSrcStride:
+                return make_status( Errc::Invalid, "RGA Y8: source stride must be >= width and 16-aligned" );
+            case rga_limits::Y8PlanErr::InvalidDstStride:
+                return make_status( Errc::Invalid, "RGA Y8: destination stride must be >= width and 64-aligned" );
+            case rga_limits::Y8PlanErr::ExceedsUpscaleLimit:
+                return make_status( Errc::Invalid, "RGA Y8: exceeds 8x upscale limit" );
+            case rga_limits::Y8PlanErr::MissingAux:
+                return make_status( Errc::Failed, "RGA Y8: >8x downscale without aux_fd" );
+            case rga_limits::Y8PlanErr::InvalidAuxRatio:
+                return make_status( Errc::Invalid, "RGA Y8: aux size outside the 8x limit of a pass" );
+            case rga_limits::Y8PlanErr::RequiresDma32:
+                return make_status( Errc::Failed, "RGA2 Y8 requires DMA32 buffer (< 4 GiB)" );
+        }
+        return make_status( Errc::Invalid, "RGA Y8: invalid request" );
+    }
+
+    Status run_rga2_checked_pass( const rga_buffer_t& src, const rga_buffer_t& dst, const im_rect& srect,
+                                  const im_rect& drect, const Log& log, const char* check_what,
+                                  const char* run_what ) noexcept
+    {
+        const rga_buffer_t empty_pat {};
+        const im_rect empty_rect {};
+        if ( Status st = rga_check( imcheck_t( src, dst, empty_pat, srect, drect, empty_rect, 0 ), log, check_what );
+             !st.ok() )
+            return st;
+        im_opt_t opt {};
+        opt.version = RGA_CURRENT_API_HEADER_VERSION;
+        opt.core = IM_SCHEDULER_RGA2_CORE0;
+        return rga_check( improcess( src, dst, empty_pat, srect, drect, empty_rect, -1, nullptr, &opt, IM_SYNC ),
+                          log, run_what );
+    }
 }  // namespace
 
 Status RgaResizer::resize( const ResizeSrc& src_img, const CropImage& dst_img, const AuxImage& aux, int rot_deg,
@@ -201,6 +241,46 @@ Status RgaResizer::crop_resize( const CropImage& src_img, LbGeom crop_roi, const
                                  wrapbuffer_fd_t( dst_img.fd, w_dst, h_dst, wd, h_dst, RK_FORMAT_RGB_888 ),
                                  {}, sr, { 0, 0, w_dst, h_dst }, {}, -1, nullptr, &opt, IM_SYNC ),
                       log_, "RGA crop failed" );
+}
+
+Status RgaResizer::resize_to_y8( const CropImage& src_img, const Y8Image& dst_img, const AuxImage& aux ) const noexcept
+{
+    const rga_limits::Y8BlitInput in { src_img.fd, src_img.w, src_img.h, src_img.w_stride, src_img.dma32,
+                                       dst_img.fd, dst_img.w, dst_img.h, dst_img.w_stride, dst_img.dma32,
+                                       aux.fd,     aux.w,     aux.h,     aux.dma32 };
+    rga_limits::Y8BlitPlan plan {};
+    if ( const rga_limits::Y8PlanErr err = rga_limits::plan_y8_blit( in, plan ); err != rga_limits::Y8PlanErr::Ok )
+        return y8_plan_error_status( err );
+
+    int cur_fd = src_img.fd;
+    int cur_w = src_img.w;
+    int cur_h = src_img.h;
+    int cur_ws = plan.src_w_stride;
+    int cur_hs = src_img.h;
+    if ( plan.two_pass )
+    {
+        const rga_buffer_t p1_src = wrapbuffer_fd_t( cur_fd, cur_w, cur_h, cur_ws, cur_hs, RK_FORMAT_RGB_888 );
+        const rga_buffer_t p1_dst =
+            wrapbuffer_fd_t( aux.fd, aux.w, aux.h, plan.aux_w_stride, plan.aux_h_stride, RK_FORMAT_RGB_888 );
+        if ( Status st = run_rga2_checked_pass( p1_src, p1_dst, { 0, 0, cur_w, cur_h }, { 0, 0, aux.w, aux.h }, log_,
+                                                "RGA Y8 (pass 1) check failed", "RGA Y8 (pass 1) failed" );
+             !st.ok() )
+            return st;
+        cur_fd = aux.fd;
+        cur_w = aux.w;
+        cur_h = aux.h;
+        cur_ws = plan.aux_w_stride;
+        cur_hs = plan.aux_h_stride;
+    }
+
+    const rga_buffer_t final_src = wrapbuffer_fd_t( cur_fd, cur_w, cur_h, cur_ws, cur_hs, RK_FORMAT_RGB_888 );
+    // RK3588 RGA2 grayscale output uses RK_FORMAT_YCbCr_400 (RK_FORMAT_Y8 is RGA2-Pro only).
+    rga_buffer_t final_dst =
+        wrapbuffer_fd_t( dst_img.fd, dst_img.w, dst_img.h, plan.dst_w_stride, dst_img.h, RK_FORMAT_YCbCr_400 );
+    // im2d reads the RGB -> YUV matrix/range from dst; default is BT.601 limited (16..235).
+    final_dst.color_space_mode = IM_RGB_TO_YUV_BT601_FULL;
+    return run_rga2_checked_pass( final_src, final_dst, { 0, 0, cur_w, cur_h }, { 0, 0, dst_img.w, dst_img.h }, log_,
+                                  "RGA Y8 check failed", "RGA Y8 failed" );
 }
 
 // Pass 1 of the two-pass path: the source into the NV12 aux buffer (aux.w / aux.h even, see resize()).

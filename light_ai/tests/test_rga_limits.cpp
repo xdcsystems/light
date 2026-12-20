@@ -10,6 +10,267 @@
 #include "check.hpp"
 #include "suites.hpp"
 
+namespace
+{
+    void check_y8_stride_and_bytes( TestRun& t )
+    {
+        using namespace rga_limits;
+
+        // Y8 (RK_FORMAT_YCbCr_400): 64-byte aligned row stride (80x80 -> 128 B).
+        CHECK( t, align_y8_stride( 80 ) == 128 );
+        CHECK( t, align_y8_stride( 64 ) == 64 );
+        CHECK( t, align_y8_stride( 65 ) == 128 );
+        CHECK( t, align_y8_stride( 1 ) == 64 );
+        CHECK( t, align_y8_stride( 320 ) == 320 );
+        CHECK( t, align_y8_stride( 0 ) == 0 );
+        CHECK( t, align_y8_stride( -8 ) == 0 );
+        constexpr int low = std::numeric_limits<int>::min();
+        CHECK( t, align_y8_stride( low ) == 0 && !y8_stride_ok( low, 80 ) && y8_bytes( 80, low, 128 ) == 0U );
+        constexpr int big = std::numeric_limits<int>::max();
+        CHECK( t, align_y8_stride( big ) == 0 );
+        CHECK( t, align_y8_stride( big - 62 ) == 0 );
+        CHECK( t, align_y8_stride( big - 63 ) == ( big - 63 ) );
+        CHECK( t, align_y8_stride( big - 64 ) == ( big - 63 ) );
+
+        CHECK( t, y8_stride_ok( 128, 80 ) );
+        CHECK( t, y8_stride_ok( 64, 64 ) );
+        CHECK( t, y8_stride_ok( 192, 80 ) );
+        CHECK( t, !y8_stride_ok( 80, 80 ) );    // not 64-aligned
+        CHECK( t, !y8_stride_ok( 96, 80 ) );    // not 64-aligned
+        CHECK( t, !y8_stride_ok( 64, 80 ) );    // narrower than width
+        CHECK( t, !y8_stride_ok( 64, 0 ) );
+        CHECK( t, !y8_stride_ok( 0, 80 ) );
+
+        CHECK( t, y8_bytes( 80, 80, 128 ) == static_cast<size_t>( 128 ) * 80U );
+        CHECK( t, y8_bytes( 80, 80, 80 ) == 0U );
+        CHECK( t, y8_bytes( 0, 80, 128 ) == 0U );
+        CHECK( t, y8_bytes( 80, 0, 128 ) == 0U );
+        CHECK( t, y8_bytes( 80, -1, 128 ) == 0U );
+    }
+
+    void check_y8_plan_valid_and_errors( TestRun& t )
+    {
+        using namespace rga_limits;
+
+        // 1-pass canonical retina: 640x640 RGB888 -> 80x80 Y8 (exact 8x downscale, auto stride -> 128).
+        Y8BlitInput base {};
+        base.src_fd = 3;
+        base.src_w = 640;
+        base.src_h = 640;
+        base.src_w_stride = 0;
+        base.src_dma32 = true;
+        base.dst_fd = 4;
+        base.dst_w = 80;
+        base.dst_h = 80;
+        base.dst_w_stride = 0;
+        base.dst_dma32 = true;
+
+        Y8BlitPlan plan {};
+        CHECK( t, plan_y8_blit( base, plan ) == Y8PlanErr::Ok );
+        CHECK( t, plan.src_w_stride == 640 );
+        CHECK( t, plan.dst_w_stride == 128 );
+        CHECK( t, plan.aux_w_stride == 0 && plan.aux_h_stride == 0 );
+        CHECK( t, plan.dst_bytes == static_cast<size_t>( 128 ) * 80U );
+        CHECK( t, !plan.two_pass );
+
+        // 2-pass retina: 1280x1280 -> aux 320x320 -> 80x80 (4x then 4x, all DMA32).
+        Y8BlitInput two = base;
+        two.src_w = 1280;
+        two.src_h = 1280;
+        two.aux_fd = 5;
+        two.aux_w = 320;
+        two.aux_h = 320;
+        two.aux_dma32 = true;
+        Y8BlitPlan plan2 {};
+        CHECK( t, plan_y8_blit( two, plan2 ) == Y8PlanErr::Ok );
+        CHECK( t, plan2.two_pass );
+        CHECK( t, plan2.aux_w_stride == 320 && plan2.aux_h_stride == 320 );
+        CHECK( t, plan2.dst_w_stride == 128 );
+
+        // Helper: verify error code and zero mutation of caller's Y8BlitPlan.
+        const auto expect_err = [ &t ]( const Y8BlitInput& bad, Y8PlanErr want ) {
+            const Y8BlitPlan sentinel { 111, 222, 333, 444, 555U, true };
+            Y8BlitPlan out = sentinel;
+            CHECK( t, plan_y8_blit( bad, out ) == want );
+            CHECK( t, out.src_w_stride == sentinel.src_w_stride && out.dst_w_stride == sentinel.dst_w_stride &&
+                          out.aux_w_stride == sentinel.aux_w_stride && out.aux_h_stride == sentinel.aux_h_stride &&
+                          out.dst_bytes == sentinel.dst_bytes && out.two_pass == sentinel.two_pass );
+        };
+
+        // Invalid FDs / dimensions.
+        {
+            Y8BlitInput b = base;
+            b.src_fd = -1;
+            expect_err( b, Y8PlanErr::InvalidBufferOrSize );
+        }
+        {
+            Y8BlitInput b = base;
+            b.dst_fd = -1;
+            expect_err( b, Y8PlanErr::InvalidBufferOrSize );
+        }
+        {
+            Y8BlitInput b = base;
+            b.src_w = 0;
+            expect_err( b, Y8PlanErr::InvalidBufferOrSize );
+        }
+        {
+            Y8BlitInput b = base;
+            b.dst_h = -80;
+            expect_err( b, Y8PlanErr::InvalidBufferOrSize );
+        }
+
+        // Source stride validation (negative, < width, not 16-aligned).
+        {
+            Y8BlitInput b = base;
+            b.src_w_stride = -16;
+            expect_err( b, Y8PlanErr::InvalidSrcStride );
+        }
+        {
+            Y8BlitInput b = base;
+            b.src_w_stride = 624;
+            expect_err( b, Y8PlanErr::InvalidSrcStride );
+        }
+        {
+            Y8BlitInput b = base;
+            b.src_w = 650;
+            b.src_w_stride = 0;  // tight 650 is not 16-aligned
+            expect_err( b, Y8PlanErr::InvalidSrcStride );
+        }
+
+        // Destination Y8 stride validation (negative, < width, not 64-aligned, overflow).
+        {
+            Y8BlitInput b = base;
+            b.dst_w_stride = -64;
+            expect_err( b, Y8PlanErr::InvalidDstStride );
+        }
+        {
+            Y8BlitInput b = base;
+            b.dst_w_stride = 80;
+            expect_err( b, Y8PlanErr::InvalidDstStride );
+        }
+        {
+            Y8BlitInput b = base;
+            b.dst_w_stride = 64;
+            expect_err( b, Y8PlanErr::InvalidDstStride );
+        }
+        {
+            Y8BlitInput b = base;
+            b.dst_w = std::numeric_limits<int>::max();
+            expect_err( b, Y8PlanErr::InvalidDstStride );
+        }
+
+        // Upscale > 8x rejected (64-bit safe).
+        {
+            Y8BlitInput b = base;
+            b.src_w = 16;
+            b.src_h = 16;
+            b.dst_w = 129;
+            b.dst_h = 80;
+            expect_err( b, Y8PlanErr::ExceedsUpscaleLimit );
+        }
+
+        // Two-pass missing aux or out-of-range aux ratio (> 8x per pass / > 64x total).
+        {
+            Y8BlitInput b = base;
+            b.src_w = 641;
+            b.src_w_stride = 656;
+            expect_err( b, Y8PlanErr::MissingAux );
+        }
+        {
+            Y8BlitInput b = two;
+            b.aux_w = 641;  // pass 2: 641 -> 80 exceeds 8x
+            expect_err( b, Y8PlanErr::InvalidAuxRatio );
+        }
+
+        // DMA32 fail-closed on src, dst, and (two-pass) aux.
+        {
+            Y8BlitInput b = base;
+            b.src_dma32 = false;
+            expect_err( b, Y8PlanErr::RequiresDma32 );
+        }
+        {
+            Y8BlitInput b = base;
+            b.dst_dma32 = false;
+            expect_err( b, Y8PlanErr::RequiresDma32 );
+        }
+        {
+            Y8BlitInput b = two;
+            b.aux_dma32 = false;
+            expect_err( b, Y8PlanErr::RequiresDma32 );
+        }
+    }
+    void check_y8_plan_boundaries( TestRun& t )
+    {
+        using namespace rga_limits;
+
+        Y8BlitInput base {};
+        base.src_fd = 3;
+        base.src_w = 640;
+        base.src_h = 640;
+        base.src_dma32 = true;
+        base.dst_fd = 4;
+        base.dst_w = 80;
+        base.dst_h = 80;
+        base.dst_dma32 = true;
+
+        // Explicit valid padded src and dst strides.
+        {
+            Y8BlitInput pad = base;
+            pad.src_w = 650;
+            pad.src_w_stride = 656;
+            pad.dst_w_stride = 192;
+            pad.aux_fd = 5;
+            pad.aux_w = 320;
+            pad.aux_h = 320;
+            pad.aux_dma32 = true;
+            Y8BlitPlan out {};
+            CHECK( t, plan_y8_blit( pad, out ) == Y8PlanErr::Ok );
+            CHECK( t, out.src_w_stride == 656 && out.dst_w_stride == 192 && out.two_pass );
+            CHECK( t, out.dst_bytes == static_cast<size_t>( 192 ) * 80U );
+        }
+
+        // Explicit unaligned src_w_stride >= src_w rejected.
+        {
+            Y8BlitInput bad = base;
+            bad.src_w_stride = 648;
+            Y8BlitPlan out {};
+            CHECK( t, plan_y8_blit( bad, out ) == Y8PlanErr::InvalidSrcStride );
+        }
+
+        // Exact 8x upscale passes; height-axis > 8x upscale fails.
+        {
+            Y8BlitInput up = base;
+            up.src_w = 16;
+            up.src_h = 16;
+            up.dst_w = 128;
+            up.dst_h = 128;
+            Y8BlitPlan out {};
+            CHECK( t, plan_y8_blit( up, out ) == Y8PlanErr::Ok && !out.two_pass );
+            up.dst_h = 129;
+            CHECK( t, plan_y8_blit( up, out ) == Y8PlanErr::ExceedsUpscaleLimit );
+        }
+
+        // Height-only two-pass trigger passes; pass-1 ratio failure and near-INT_MAX aux fail.
+        {
+            Y8BlitInput h2 = base;
+            h2.src_h = 1280;
+            h2.aux_fd = 5;
+            h2.aux_w = 320;
+            h2.aux_h = 320;
+            h2.aux_dma32 = true;
+            Y8BlitPlan out {};
+            CHECK( t, plan_y8_blit( h2, out ) == Y8PlanErr::Ok && out.two_pass );
+
+            h2.src_w = 1280;
+            h2.aux_w = 159;  // pass 1: 1280 -> 159 exceeds 8x
+            CHECK( t, plan_y8_blit( h2, out ) == Y8PlanErr::InvalidAuxRatio );
+
+            h2.aux_w = std::numeric_limits<int>::max() - 14;
+            CHECK( t, plan_y8_blit( h2, out ) == Y8PlanErr::InvalidAuxRatio );
+        }
+    }
+}  // namespace
+
 void test_rga_limits( TestRun& t )
 {
     using namespace rga_limits;
@@ -124,4 +385,8 @@ void test_rga_limits( TestRun& t )
     CHECK( t, !rgb888_stride_ok( 640 * 3, 0 ) );
     CHECK( t, rgb888_stride_px( 656 * 3, 650 ) == 656 );
     CHECK( t, rgb888_stride_px( 0, 640 ) == 640 );   // unknown = tight
+
+    check_y8_stride_and_bytes( t );
+    check_y8_plan_valid_and_errors( t );
+    check_y8_plan_boundaries( t );
 }

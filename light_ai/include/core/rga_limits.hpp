@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 // RK3588 RGA hardware limits as pure functions (SDK-free: host-tested in
 // test_rga_limits). RgaResizer, SourceChannel, AnalyticsStage and RknnEngine
@@ -12,6 +13,9 @@
 //  - One pass scales at most 8x per axis (down or up).
 //  - RGB888 buffers need a 16-aligned width stride ("width stride should
 //    be 16 aligned"); YUV420SP/422SP rects need even sizes.
+//  - Y8 (RK_FORMAT_YCbCr_400, 1 byte/px) is RGA2-only on RK3588, requires
+//    DMA32 (< 4 GiB) on every buffer and a 64-byte-aligned row stride
+//    (hardware probe: 80x80 -> 128 B stride).
 namespace rga_limits
 {
     // The layout of a YUV semi-planar RGA source frame.
@@ -33,6 +37,7 @@ namespace rga_limits
     constexpr int kMinPx = 68;
     constexpr int kMaxRatio = 8;
     constexpr int kStrideAlign = 16;
+    constexpr int kY8StrideAlign = 64;
 
     constexpr int align16( int v ) noexcept
     {
@@ -151,5 +156,125 @@ namespace rga_limits
     constexpr int rgb888_stride_px( uint32_t stride_bytes, int w ) noexcept
     {
         return stride_bytes >= 3 ? static_cast<int>( stride_bytes / 3 ) : w;
+    }
+
+    // Y8 (RK_FORMAT_YCbCr_400, 1 byte/px) row stride rounded up to 64 bytes.
+    // Returns 0 for non-positive width or if rounding up would overflow int.
+    constexpr int align_y8_stride( int w ) noexcept
+    {
+        constexpr int max_alignable = std::numeric_limits<int>::max() - ( kY8StrideAlign - 1 );
+        if ( w <= 0 || w > max_alignable )
+            return 0;
+        return ( w + ( kY8StrideAlign - 1 ) ) & ~( kY8StrideAlign - 1 );
+    }
+
+    // Y8 destination row stride is usable by RK3588 RGA2: >= w and 64-byte aligned.
+    constexpr bool y8_stride_ok( int w_stride, int w ) noexcept
+    {
+        return w > 0 && w_stride >= w && ( w_stride % kY8StrideAlign ) == 0;
+    }
+
+    // Total bytes of a Y8 plane (w_stride * h), overflow-checked; 0 on invalid geometry.
+    constexpr size_t y8_bytes( int w, int h, int w_stride ) noexcept
+    {
+        if ( w <= 0 || h <= 0 || !y8_stride_ok( w_stride, w ) )
+            return 0U;
+        const auto ws = static_cast<size_t>( w_stride );
+        const auto hs = static_cast<size_t>( h );
+        if ( hs > std::numeric_limits<size_t>::max() / ws )
+            return 0U;
+        return ws * hs;
+    }
+
+    // Validation status of a pure RGB888 -> Y8 (RK_FORMAT_YCbCr_400) RGA2 blit plan.
+    enum class Y8PlanErr : uint8_t
+    {
+        Ok,
+        InvalidBufferOrSize,
+        InvalidSrcStride,
+        InvalidDstStride,
+        ExceedsUpscaleLimit,
+        MissingAux,
+        InvalidAuxRatio,
+        RequiresDma32
+    };
+
+    // SDK-free input description for planning RgaResizer::resize_to_y8().
+    struct Y8BlitInput
+    {
+        int src_fd = -1;
+        int src_w = 0;
+        int src_h = 0;
+        int src_w_stride = 0;
+        bool src_dma32 = false;
+        int dst_fd = -1;
+        int dst_w = 0;
+        int dst_h = 0;
+        int dst_w_stride = 0;
+        bool dst_dma32 = false;
+        int aux_fd = -1;
+        int aux_w = 0;
+        int aux_h = 0;
+        bool aux_dma32 = false;
+    };
+
+    // Validated parameters for RgaResizer::resize_to_y8(); never mutated on error.
+    struct Y8BlitPlan
+    {
+        int src_w_stride = 0;
+        int dst_w_stride = 0;
+        int aux_w_stride = 0;
+        int aux_h_stride = 0;
+        size_t dst_bytes = 0U;
+        bool two_pass = false;
+    };
+
+    // Validates the intermediate RGB888 aux buffer for a two-pass Y8 downscale.
+    constexpr Y8PlanErr plan_y8_aux( const Y8BlitInput& in, int& aux_ws, int& aux_hs ) noexcept
+    {
+        if ( in.aux_fd < 0 || in.aux_w <= 0 || in.aux_h <= 0 )
+            return Y8PlanErr::MissingAux;
+        constexpr int max_align16 = std::numeric_limits<int>::max() - ( kStrideAlign - 1 );
+        if ( in.aux_w > max_align16 || in.aux_h > max_align16 ||
+             !two_pass_ratio_ok( in.src_w, in.src_h, in.aux_w, in.aux_h, in.dst_w, in.dst_h ) )
+            return Y8PlanErr::InvalidAuxRatio;
+        aux_ws = align16( in.aux_w );
+        aux_hs = align16( in.aux_h );
+        return Y8PlanErr::Ok;
+    }
+
+    // Validates and resolves strides, two-pass routing, and DMA32 requirements for
+    // RGB888 -> Y8 (RK_FORMAT_YCbCr_400) on RK3588 RGA2. Out is left untouched on error.
+    constexpr Y8PlanErr plan_y8_blit( const Y8BlitInput& in, Y8BlitPlan& out ) noexcept
+    {
+        if ( in.src_fd < 0 || in.dst_fd < 0 || in.src_w <= 0 || in.src_h <= 0 || in.dst_w <= 0 || in.dst_h <= 0 )
+            return Y8PlanErr::InvalidBufferOrSize;
+        const int src_ws = in.src_w_stride == 0 ? in.src_w : in.src_w_stride;
+        if ( src_ws < in.src_w || ( src_ws % kStrideAlign ) != 0 )
+            return Y8PlanErr::InvalidSrcStride;
+
+        const int dst_ws = in.dst_w_stride == 0 ? align_y8_stride( in.dst_w ) : in.dst_w_stride;
+        const size_t bytes = y8_bytes( in.dst_w, in.dst_h, dst_ws );
+        if ( bytes == 0U )
+            return Y8PlanErr::InvalidDstStride;
+
+        if ( in.dst_w > static_cast<int64_t>( kMaxRatio ) * in.src_w ||
+             in.dst_h > static_cast<int64_t>( kMaxRatio ) * in.src_h )
+            return Y8PlanErr::ExceedsUpscaleLimit;
+
+        const bool two_pass = needs_two_pass( in.src_w, in.src_h, in.dst_w, in.dst_h, false );
+        int aux_ws = 0;
+        int aux_hs = 0;
+        if ( two_pass )
+        {
+            if ( const Y8PlanErr aux_err = plan_y8_aux( in, aux_ws, aux_hs ); aux_err != Y8PlanErr::Ok )
+                return aux_err;
+        }
+
+        if ( !in.src_dma32 || !in.dst_dma32 || ( two_pass && !in.aux_dma32 ) )
+            return Y8PlanErr::RequiresDma32;
+
+        out = Y8BlitPlan { src_ws, dst_ws, aux_ws, aux_hs, bytes, two_pass };
+        return Y8PlanErr::Ok;
     }
 }  // namespace rga_limits
