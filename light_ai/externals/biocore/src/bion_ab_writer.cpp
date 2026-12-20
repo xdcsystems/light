@@ -512,11 +512,11 @@ namespace
     {
         std::array<char, 64> name_buf {};
         std::array<char, 64> tmp_buf {};
-        constexpr std::string_view kPrefix = "postmortem_";
-        constexpr std::string_view kBionExt = ".bion";
-        constexpr std::string_view kTmpExt = ".tmp";
-        std::copy_n( kPrefix.data(), kPrefix.size(), name_buf.data() );
-        const auto res = std::to_chars( name_buf.data() + kPrefix.size(), name_buf.data() + name_buf.size() - 16u, step_idx );
+        constexpr std::string_view prefix = "postmortem_";
+        constexpr std::string_view bion_ext = ".bion";
+        constexpr std::string_view tmp_ext = ".tmp";
+        std::copy_n( prefix.data(), prefix.size(), name_buf.data() );
+        const auto res = std::to_chars( name_buf.data() + prefix.size(), name_buf.data() + name_buf.size() - 16u, step_idx );
         if ( res.ec != std::errc {} )
         {
             return false;
@@ -533,10 +533,10 @@ namespace
             }
             cur = sres.ptr;
         }
-        std::copy_n( kBionExt.data(), kBionExt.size(), cur );
-        const std::size_t final_len = static_cast<std::size_t>( cur - name_buf.data() ) + kBionExt.size();
+        std::copy_n( bion_ext.data(), bion_ext.size(), cur );
+        const std::size_t final_len = static_cast<std::size_t>( cur - name_buf.data() ) + bion_ext.size();
         std::copy_n( name_buf.data(), final_len, tmp_buf.data() );
-        std::copy_n( kTmpExt.data(), kTmpExt.size(), tmp_buf.data() + final_len );
+        std::copy_n( tmp_ext.data(), tmp_ext.size(), tmp_buf.data() + final_len );
         return join_path_buf( state_dir, std::string_view( name_buf.data(), final_len ), out_final ) &&
                join_path_buf( state_dir, std::string_view( tmp_buf.data(), final_len + 4u ), out_tmp );
     }

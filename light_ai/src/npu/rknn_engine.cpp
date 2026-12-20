@@ -249,6 +249,7 @@ namespace
             attr.size_with_stride = attr.size;
         return {};
     }
+
     Status validate_output_attrs( const std::vector<rknn_tensor_attr>& queried,
                                   const bool keep_native_outputs,
                                   const Log& log ) noexcept

@@ -58,7 +58,6 @@ namespace biocore
             return std::isfinite( val ) ? val : 0.0f;
         }
 
-
         bool validate_topology( const AdexTier1Config& cfg, const AdexTier1Topology& topo ) noexcept
         {
             if ( ( cfg.n_neurons == 0u ) || ( cfg.n_neurons > kAdexMaxNeurons ) || ( topo.n_neurons != cfg.n_neurons ) )
@@ -95,12 +94,8 @@ namespace biocore
                 }
                 return unpack_adex_weight_q( packed ) == quantize_adex_weight_det( sw, cfg.w_max_pa );
             };
-            if ( !std::equal( topo.csr_syn_packed.begin(), topo.csr_syn_packed.end(), topo.shadow_w.begin(),
-                              topo.shadow_w.end(), edge_valid ) )
-            {
-                return false;
-            }
-            return true;
+            return std::equal( topo.csr_syn_packed.begin(), topo.csr_syn_packed.end(), topo.shadow_w.begin(),
+                               topo.shadow_w.end(), edge_valid );
         }
 
         std::size_t compute_device_bytes( const uint32_t n_neurons, const uint32_t n_edges, const bool use_uq64 ) noexcept
