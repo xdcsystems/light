@@ -13,7 +13,7 @@ set(BIOCORE_BUILD_OPENCL_TARGET ON)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../externals/biocore biocore)
 
 set(_core ${LIGHT_AI_CORE_INCLUDE_DIR}/../src/core)
-add_executable(probe probe_main.cpp ${_core}/status.cpp ${_core}/bion_format.cpp ${_core}/crc32c.cpp)
+add_executable(probe probe_main.cpp ${_core}/status.cpp ${_core}/bion_format.cpp ${_core}/bion_format_v16.cpp ${_core}/crc32c.cpp)
 target_link_libraries(probe PRIVATE light_ai::biocore_cpu)
 
 if(PROBE STREQUAL "direct")

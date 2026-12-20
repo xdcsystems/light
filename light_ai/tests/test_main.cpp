@@ -91,6 +91,7 @@ int main( int argc, char** argv )
         { "bit_cast_crc32c", &test_bit_cast_crc32c },
         { "ipc_contracts", &test_ipc_contracts },
         { "bion_format", &test_bion_format },
+        { "bion_v16", &test_bion_v16 },
         { "bion_horizon", &test_bion_horizon },
         { "kls_coverage", &test_kls_coverage },
         { "gronwall_horizon", &test_gronwall_horizon },

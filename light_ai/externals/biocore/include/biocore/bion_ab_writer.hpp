@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // externals/biocore/include/biocore/bion_ab_writer.hpp
-// Atomic A/B .bion v15 writer (tmp -> fdatasync -> rename -> fsync(dir)), backup slot pin,
+// Atomic A/B .bion v15/v16 writer (tmp -> fdatasync -> rename -> fsync(dir)), backup slot pin,
 // statvfs preflight, monotonic generation guard, and Recovery Ladder (Master Plan v3.0 s2.2).
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -11,6 +13,7 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/flavour.hpp"
 #include "core/bion_format.hpp"
+#include "core/bion_format_v16.hpp"
 #include "core/status.hpp"
 
 namespace biocore
@@ -48,6 +51,7 @@ namespace biocore
     {
         RecoverySource source = RecoverySource::None;
         BionSlotId active_slot = BionSlotId::None;
+        bion::BionFormatTag format_tag = bion::BionFormatTag::Unknown;
         uint64_t generation_id = 0uLL;
         std::string loaded_path;
         std::vector<uint8_t> bytes;
@@ -72,7 +76,7 @@ namespace biocore
 
             // Atomic A/B write to the inactive slot. Refused with Errc::Failed, slots untouched, until recover_latest() or
             // arm_fresh_state() succeeds (a failed recover_latest() disarms again). Needs a generation_id above the recovered or
-            // last written one, an unpinned target slot and the statvfs free-space margin.
+            // last written one, an unpinned target slot, no v16->v15 downgrade, and the statvfs free-space margin.
             Status write_next_slot( const uint8_t* file_bytes, uint64_t file_len, BionSlotId& out_written_slot ) noexcept;
 
             // Pin active slot during daily eMMC backup so write_next_slot never overwrites it.
@@ -80,8 +84,10 @@ namespace biocore
             void unpin_backup_slot() noexcept { pinned_backup_slot_ = BionSlotId::None; }
             BionSlotId pinned_backup_slot() const noexcept { return pinned_backup_slot_; }
             BionSlotId active_slot() const noexcept { return active_slot_; }
+            bion::BionFormatTag active_format() const noexcept { return active_format_; }
             uint64_t active_generation_id() const noexcept { return active_generation_id_; }
             bool ready_for_writes() const noexcept { return ready_for_writes_; }
+            size_t read_scratch_capacity() const noexcept { return read_scratch_.capacity(); }
 
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
             // OpenCL GPU shadow-copy hook compiled ONLY in light_ai::biocore (absent in light_ai::biocore_cpu).
@@ -99,17 +105,50 @@ namespace biocore
             BionAbConfig config_;
             BionSlotId active_slot_ = BionSlotId::None;
             BionSlotId pinned_backup_slot_ = BionSlotId::None;
+            bion::BionFormatTag active_format_ = bion::BionFormatTag::Unknown;
             uint64_t active_generation_id_ = 0uLL;
             bool has_generation_ = false;    // active_generation_id_ holds a recovered or written generation
             bool ready_for_writes_ = false;  // armed by recover_latest() / arm_fresh_state() only
+            bion::BionReadScratch read_scratch_;
         };
 
         // Separate quarantined post-mortem writer (unlink stale tmp -> O_EXCL tmp -> fdatasync -> link + unlink -> fsync(dir)).
-        // Strictly requires valid CRC32C and snapshot_reason != Normal; never touches canonical slot_A/slot_B.
+        // Strictly requires valid CRC32C (v15 or v16) and snapshot_reason != Normal; never touches canonical slot_A/slot_B.
         Status write_quarantined_postmortem( const std::string& state_dir,
                                              uint64_t step_idx,
                                              const uint8_t* file_bytes,
                                              uint64_t file_len,
                                              std::string& out_path ) noexcept;
+
+        namespace detail
+        {
+            // Stack path buffers: 1 KiB each keeps the deepest recovery chain (recover_latest -> scan_best_backup_file) near
+            // 4 KiB of stack instead of 16-20 KiB with PATH_MAX; longer configured directories are rejected as Invalid.
+            inline constexpr size_t kBionPathBufBytes = 1024u;
+            using PathBuf = std::array<char, kBionPathBufBytes>;
+
+            struct BackupScanState
+            {
+                bool found = false;
+                bool has_v16 = false;
+                uint64_t max_v16_gen = 0uLL;
+                bool has_v15 = false;
+                uint64_t max_v15_gen = 0uLL;
+                bion::BionFormatTag found_tag = bion::BionFormatTag::Unknown;
+                uint64_t found_gen = 0uLL;
+                PathBuf found_path{};
+                std::vector<uint8_t> found_bytes;
+                Status fatal_seen{};
+            };
+
+            struct LoadedSlot
+            {
+                bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
+                uint64_t gen = 0uLL;
+                std::vector<uint8_t> bytes;
+                Status st{};
+            };
+        }  // namespace detail
+
     }  // namespace BIOCORE_FLAVOUR_NS
 }  // namespace biocore

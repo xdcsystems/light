@@ -83,6 +83,7 @@ void test_ts_fanout( TestRun& t );
 void test_bit_cast_crc32c( TestRun& t );
 void test_ipc_contracts( TestRun& t );
 void test_bion_format( TestRun& t );
+void test_bion_v16( TestRun& t );
 void test_bion_horizon( TestRun& t );
 void test_kls_coverage( TestRun& t );
 void test_gronwall_horizon( TestRun& t );

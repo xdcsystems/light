@@ -17,6 +17,7 @@ namespace bion
     inline constexpr uint16_t kEndianMarker = 0x1234u;
     inline constexpr uint32_t kHeaderBytes = 256u;
     inline constexpr uint32_t kSectionAlignBytes = 64u;
+    inline constexpr uint64_t kMaxBionFileBytes = 64uLL * 1024uLL * 1024uLL;  // 64 MiB canonical cap
     inline constexpr uint32_t kMaxNeuronsPool = 384u;
     inline constexpr uint32_t kMaxCompsPool = 1920u;
     inline constexpr uint32_t kMaxSynapsesPool = 16384u;
