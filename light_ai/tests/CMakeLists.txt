@@ -56,6 +56,7 @@ add_executable(light_ai_tests
     test_box_math.cpp
     test_fp16.cpp
     test_rga_limits.cpp
+    test_rknn_tensor_attr.cpp
     test_fixed_fmt.cpp
     test_line_scan.cpp
     test_yolo_decoder.cpp

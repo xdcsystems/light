@@ -52,14 +52,13 @@ struct InferConfig
     // Detection thresholds, CLI-tunable via --conf / --iou.
     float conf_thr = 0.25f;
     float iou_thr = 0.45f;
-    // NPU core selection (--core): 0 = AUTO (runtime default, no call),
-    // 1/2/4 = core 0/1/2, 3 = cores 0+1, 7 = cores 0+1+2
-    // (rknn_set_core_mask). Ignored when pool > 1 (the pool pins its own).
-    int core = 0;
-    // Context pool (--pool, the CLI accepts 0|1|3):
+    // NPU core selection (--core): 1/2/4 = core 0/1/2, 3 = cores 0+1, 7 = cores 0+1+2
+    // (rknn_set_core_mask; 0 = AUTO is rejected fail-closed). Ignored when pool > 1 (the pool pins its own).
+    int core = 1;
+    // Context pool (--pool, the CLI accepts 0|1|2|3):
     // 0/1   = ring of one (single engine, synchronous semantics);
-    //         (2 is rejected by the CLI; Pipeline maps <3 to 1)
-    // 3     = three engines on one model, pinned one per NPU core,
+    // 2     = two engines on one model, pinned to NPU cores 0+1 (core 2 stays free for voice/audio);
+    // 3     = three engines on one model, pinned one per NPU core (0+1+2),
     //         inference moved to worker threads and overlapped with the rest.
     int pool = 0;
 };

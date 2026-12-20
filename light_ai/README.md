@@ -154,8 +154,8 @@ All CLI options (plus `--help` / `-h`) are shared between the CLI parser and `--
 | `--log-level` | `debug\|info\|warn\|error\|off` -- Diagnostic log threshold: `debug`/`info` on `stdout`, `warn`/`error` on `stderr` *(default: `info`)*. |
 | `--conf` | `0.0..1.0` -- Detection confidence threshold *(default: `0.25`)*. |
 | `--iou` | `0.0..1.0` -- NMS IoU threshold *(default: `0.45`)*. |
-| `--core` | `0\|1\|2\|3\|4\|7` -- NPU core mask (`0` auto, `1/2/4` = core 0/1/2, `3` = 0+1, `7` = 0+1+2; ignored when `--pool > 1`) *(default: `0`)*. |
-| `--pool` | `0\|1\|3` -- NPU context pool (`0\|1` = single context, `3` = 3 parallel engines across cores 0-2) *(default: `0`)*. |
+| `--core` | `1\|2\|3\|4\|7` -- NPU core mask (`1/2/4` = core 0/1/2, `3` = 0+1, `7` = 0+1+2; `0`/AUTO fails closed; ignored when `--pool > 1`) *(default: `1`)*. |
+| `--pool` | `0\|1\|2\|3` -- NPU context pool (`0\|1` = single context, `2` = 2 parallel engines on cores 0-1 leaving core 2 free for voice, `3` = 3 parallel engines across cores 0-2) *(default: `0`)*. |
 | `--frames` | `>= 1` -- Stop cleanly after `N` frames. Omit the flag to run until `SIGINT`/`SIGTERM`; an explicit `--frames 0` is rejected *(default: `0`, no limit)*. |
 | `--net` | Enable network preview server (raw RGB24 NUT unless `--net-h264`) *(default: `false`)*. |
 | `--net-h264` | Encode preview with `h264_rkmpp` inside MPEG-TS *(default: `false`)*. |

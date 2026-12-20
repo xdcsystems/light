@@ -121,8 +121,10 @@ namespace
             bound_slot_ = slot;
             return {};
         }
-        Status set_core_mask( unsigned mask )
+        Status set_core_mask( const unsigned mask )
         {
+            if ( mask == 0U )
+                return make_status( Errc::Invalid, "core mask AUTO not allowed" );
             npu_->masks.push_back( mask );
             return {};
         }
@@ -274,7 +276,7 @@ namespace
     using Pool = InferencePool<FakeEngine, FakeDecode>;
     using GatePool = InferencePool<FakeEngine, GateDecode>;
 
-    InferConfig pool_cfg( int pool, int core = 0 )
+    InferConfig pool_cfg( int pool, int core = 1 )
     {
         InferConfig c;
         c.pool = pool;
@@ -328,7 +330,7 @@ namespace
         {
             FakeNpu npu;
             const Pool p( pool_cfg( 0 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
-            CHECK( t, p.size() == 1 && p.workers_count() == 1 && npu.masks.empty() );  // AUTO: no core-mask call
+            CHECK( t, p.size() == 1 && p.workers_count() == 1 && npu.masks == std::vector<unsigned> { 1U } );
             CHECK( t, p.tensor( 0 ).stride_bytes == 1984 );
         }
         {
@@ -340,7 +342,9 @@ namespace
         {
             FakeNpu npu;
             const Pool p( pool_cfg( 2 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
-            CHECK( t, p.size() == 1 && p.workers_count() == 1 );  // the untested 2-engine mode cannot be built
+            CHECK( t, p.size() == 4 && p.workers_count() == 2 && npu.masks == ( std::vector<unsigned> { 1U, 2U } ) );
+            const TensorSet ts = p.tensors();
+            CHECK( t, ts.n == 4 && ts.d[0].fd == 100 && ts.d[1].fd == 101 && ts.d[2].fd == 102 && ts.d[3].fd == 103 );
         }
         {
             FakeNpu npu;
@@ -364,6 +368,20 @@ namespace
                 threw = true;
             }
             CHECK( t, threw );
+        }
+        {
+            // core == 0 (RKNN_NPU_CORE_AUTO) must fail closed on single-worker pool.
+            FakeNpu npu;
+            bool threw = false;
+            try
+            {
+                const Pool p( pool_cfg( 1, 0 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+            }
+            catch ( const std::runtime_error& )
+            {
+                threw = true;
+            }
+            CHECK( t, threw && npu.masks.empty() );
         }
     }
 
@@ -396,6 +414,15 @@ namespace
             }
             CHECK( t, threw && npu.destroyed == reverse );
         }
+        {
+            const std::vector<int> reverse2 { 1, 0 };
+            FakeNpu npu;
+            {
+                const Pool p( pool_cfg( 2 ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
+                CHECK( t, npu.destroyed.empty() );
+            }
+            CHECK( t, npu.destroyed == reverse2 );
+        }
     }
 
     // An engine with a DupContextTag constructor: the first one is built from the arguments, the rest from engines_[0].
@@ -423,6 +450,15 @@ namespace
             FakeNpu npu;
             const DupPool p( pool_cfg( 0 ), DupDecode {}, log, fast_opts(), engine_arg( npu ) );
             CHECK( t, npu.dup_masters.empty() && npu.next_id == 1 );  // a pool of one never duplicates
+        }
+        {
+            FakeNpu npu;
+            {
+                const DupPool p( pool_cfg( 2 ), DupDecode {}, log, fast_opts(), engine_arg( npu ) );
+                CHECK( t, npu.dup_masters == ( std::vector<int> { 0 } ) && npu.next_id == 2 );
+                CHECK( t, p.workers_count() == 2 && npu.masks == ( std::vector<unsigned> { 1U, 2U } ) );
+            }
+            CHECK( t, npu.destroyed == ( std::vector<int> { 1, 0 } ) );
         }
         {
             // The second duplicate throws: the engine that exists as a whole goes before its master.
@@ -674,7 +710,7 @@ namespace
         std::ostringstream err;
         const Log log( out, err );
         FakeNpu npu;
-        for ( const int mode : { 1, 3 } )
+        for ( const int mode : { 1, 2, 3 } )
         {
             Pool p( pool_cfg( mode ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );
             CHECK( t, p.done_fd() >= 0 );
@@ -705,8 +741,8 @@ namespace
             int core;
             bool shared;
         };
-        for ( const Mode& m : { Mode { 3, 0, true }, Mode { 1, 0, true }, Mode { 1, 7, true }, Mode { 1, 1, false },
-                                Mode { 1, 2, false }, Mode { 1, 3, false }, Mode { 1, 4, false } } )
+        for ( const Mode& m : { Mode { 3, 1, true }, Mode { 2, 1, false }, Mode { 2, 7, false }, Mode { 1, 7, true },
+                                Mode { 1, 1, false }, Mode { 1, 2, false }, Mode { 1, 3, false }, Mode { 1, 4, false } } )
         {
             FakeNpu npu;
             const Pool p( pool_cfg( m.pool, m.core ), FakeDecode {}, log, fast_opts(), engine_arg( npu ) );

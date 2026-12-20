@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstdint>
 #include <ios>
 #include <stdexcept>
@@ -6,7 +7,6 @@
 #include <unistd.h>
 
 #include "npu/rknn_engine.hpp"
-#include "core/rga_limits.hpp"  // rgb888_stride_ok: the input rows every consumer reads
 #include "media/dma_heap.hpp"
 // Rule 9: the input slots are cacheable system-dma32 buffers that RGA writes by non-coherent DMA, so the CPU cache is
 // synced and dropped before the NPU reads them (rationale: media/dma_sync.hpp).
@@ -51,20 +51,22 @@ void RknnEngine::query_attrs()
     if ( rknn_query( ctx_, RKNN_QUERY_IN_OUT_NUM, &io_num, sizeof( io_num ) ) != RKNN_SUCC || io_num.n_input < 1 || io_num.n_output < 1 )
         throw std::runtime_error( "rknn_query IN_OUT_NUM failed" );
 
-    in_attr_ = {};
-    in_attr_.index = 0;
-    if ( rknn_query( ctx_, RKNN_QUERY_INPUT_ATTR, &in_attr_, sizeof( in_attr_ ) ) != RKNN_SUCC )
+    queried_in_attr_ = {};
+    queried_in_attr_.index = 0;
+    if ( rknn_query( ctx_, RKNN_QUERY_INPUT_ATTR, &queried_in_attr_, sizeof( queried_in_attr_ ) ) != RKNN_SUCC )
         throw std::runtime_error( "rknn_query INPUT_ATTR failed" );
+    in_attr_ = queried_in_attr_;
     parse_input_dims();
 
-    out_attrs_.resize( io_num.n_output );
+    queried_out_attrs_.resize( io_num.n_output );
     for ( uint32_t i = 0; i < io_num.n_output; ++i )
     {
-        out_attrs_[i] = {};
-        out_attrs_[i].index = i;
-        if ( rknn_query( ctx_, RKNN_QUERY_OUTPUT_ATTR, &out_attrs_[i], sizeof( out_attrs_[i] ) ) != RKNN_SUCC )
+        queried_out_attrs_[i] = {};
+        queried_out_attrs_[i].index = i;
+        if ( rknn_query( ctx_, RKNN_QUERY_OUTPUT_ATTR, &queried_out_attrs_[i], sizeof( queried_out_attrs_[i] ) ) != RKNN_SUCC )
             throw std::runtime_error( "rknn_query OUTPUT_ATTR[" + std::to_string( i ) + "] failed" );
     }
+    out_attrs_ = queried_out_attrs_;
 }
 
 RknnEngine::~RknnEngine()
@@ -127,20 +129,28 @@ void RknnEngine::release_io()
             rknn_destroy_mem( ctx_, m );
     }
     out_mems_.clear();
+    in_attr_ = queried_in_attr_;
+    out_attrs_ = queried_out_attrs_;
+    input_layout_ = InputLayout::Rgb888Image;
     in_stride_bytes_ = 0;
 }
 
 namespace
 {
-    int alloc_dma32_buf( size_t aligned, void*& out_ptr ) noexcept
+    int alloc_dma32_buf( const size_t aligned, void*& out_ptr, int& out_err ) noexcept
     {
         out_ptr = nullptr;
+        out_err = 0;
         const int fd = dma::alloc_dma_heap_fd( "/dev/dma_heap/system-dma32", aligned );
         if ( fd < 0 )
+        {
+            out_err = errno;
             return -1;
+        }
         void* const ptr = ::mmap( nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
         if ( ptr == reinterpret_cast<void*>( -1 ) )
         {
+            out_err = errno;
             ::close( fd );
             return -1;
         }
@@ -148,21 +158,53 @@ namespace
         return fd;
     }
 
-    // Bytes per element; 0: unknown or sub-byte (INT4), no whole-byte size.
-    uint32_t tensor_elem_bytes( rknn_tensor_type tp ) noexcept
+    rknn_tensor::TensorDType to_tensor_dtype( const rknn_tensor_type tp ) noexcept
     {
         switch ( tp )
         {
             case RKNN_TENSOR_INT8:
+                return rknn_tensor::TensorDType::Int8;
             case RKNN_TENSOR_UINT8:
+                return rknn_tensor::TensorDType::Uint8;
+            case RKNN_TENSOR_FLOAT16:
+                return rknn_tensor::TensorDType::Fp16;
+            case RKNN_TENSOR_FLOAT32:
+                return rknn_tensor::TensorDType::Fp32;
+            default:
+                return rknn_tensor::TensorDType::Unknown;
+        }
+    }
+
+    rknn_tensor::TensorAttrDesc to_attr_desc( const rknn_tensor_attr& attr ) noexcept
+    {
+        rknn_tensor::TensorAttrDesc desc {};
+        desc.n_dims = attr.n_dims;
+        const uint32_t copy_dims = ( attr.n_dims < rknn_tensor::kMaxTensorDims ) ? attr.n_dims : rknn_tensor::kMaxTensorDims;
+        for ( uint32_t i = 0u; i < copy_dims; ++i )
+        {
+            desc.dims[i] = attr.dims[i];
+        }
+        desc.n_elems = attr.n_elems;
+        desc.size = attr.size;
+        desc.size_with_stride = attr.size_with_stride;
+        desc.w_stride = attr.w_stride;
+        desc.type = to_tensor_dtype( attr.type );
+        return desc;
+    }
+
+    // Bytes per element; 0: unknown or sub-byte (INT4), no whole-byte size.
+    uint32_t tensor_elem_bytes( const rknn_tensor_type tp ) noexcept
+    {
+        if ( const uint32_t common = rknn_tensor::elem_bytes_for( to_tensor_dtype( tp ) ); common > 0u )
+            return common;
+        switch ( tp )
+        {
             case RKNN_TENSOR_BOOL:
                 return sizeof( uint8_t );
-            case RKNN_TENSOR_FLOAT16:
             case RKNN_TENSOR_BFLOAT16:
             case RKNN_TENSOR_INT16:
             case RKNN_TENSOR_UINT16:
                 return sizeof( uint16_t );
-            case RKNN_TENSOR_FLOAT32:
             case RKNN_TENSOR_INT32:
             case RKNN_TENSOR_UINT32:
                 return sizeof( uint32_t );
@@ -209,25 +251,27 @@ namespace
     }
 }  // namespace
 
-Status RknnEngine::setup_outputs( bool keep_native_outputs )
+Status RknnEngine::setup_outputs( const bool keep_native_outputs, std::vector<rknn_tensor_attr>& out_bound_attrs )
 {
-    out_mems_.assign( out_attrs_.size(), nullptr );
-    for ( size_t i = 0; i < out_attrs_.size(); ++i )
+    std::vector<rknn_tensor_attr> candidate = queried_out_attrs_;
+    out_mems_.assign( candidate.size(), nullptr );
+    for ( size_t i = 0; i < candidate.size(); ++i )
     {
-        if ( Status st = prepare_output_attr( out_attrs_[i], keep_native_outputs, i, log_ ); !st.ok() )
+        if ( const Status st = prepare_output_attr( candidate[i], keep_native_outputs, i, log_ ); !st.ok() )
             return st;
-        out_mems_[i] = rknn_create_mem( ctx_, out_attrs_[i].size );
+        out_mems_[i] = rknn_create_mem( ctx_, candidate[i].size );
         if ( !out_mems_[i] )
         {
             log_.error() << "rknn_create_mem (output " << i << ") failed\n";
             return make_status( Errc::NoMemory, "rknn_create_mem failed" );
         }
-        if ( const int rc = rknn_set_io_mem( ctx_, out_mems_[i], &out_attrs_[i] ); rc != RKNN_SUCC )
+        if ( const int rc = rknn_set_io_mem( ctx_, out_mems_[i], &candidate[i] ); rc != RKNN_SUCC )
         {
             log_.error() << "rknn_set_io_mem (output " << i << ") failed\n";
             return sdk_status( Errc::Failed, "rknn_set_io_mem failed", rc );
         }
     }
+    out_bound_attrs = std::move( candidate );
     return {};
 }
 
@@ -238,76 +282,84 @@ Status RknnEngine::setup_outputs( bool keep_native_outputs )
 // for it and binds an attr that carries it (was: w_stride zeroed first, so
 // a model that pads its rows got undersized buffers and a tight
 // stride_bytes). A layout no consumer can read fails here, at startup.
-Status RknnEngine::input_row( int& row_px ) const
+// Never mutates member state; caller commits out_attr only after setup succeeds.
+Status RknnEngine::prepare_input_attr( rknn_tensor_attr& out_attr,
+                                       uint32_t& out_in_size,
+                                       uint32_t& out_row_bytes,
+                                       const InputLayout layout ) const
 {
-    if ( in_c_ != 3 )
+    rknn_tensor_attr candidate = queried_in_attr_;
+    const rknn_tensor::TensorAttrDesc desc = to_attr_desc( candidate );
+    rknn_tensor::TensorBytePlan plan {};
+    if ( layout == InputLayout::GenericTensor )
     {
-        log_.error() << "rknn: input has " << in_c_ << " channels, RGB888 (3) required\n";
-        return make_status( Errc::Unsupported, "input tensor is not 3-channel RGB" );
-    }
-    row_px = static_cast<int>( in_attr_.w_stride ) > in_w_ ? static_cast<int>( in_attr_.w_stride ) : in_w_;
-    const uint32_t row_bytes = static_cast<uint32_t>( row_px ) * 3U;
-    if ( !rga_limits::rgb888_stride_ok( row_bytes, in_w_ ) )
-    {
-        log_.error() << "rknn: input row " << row_px << " px (w=" << in_w_ << ", w_stride=" << in_attr_.w_stride
-                     << ") is not 16-aligned for RGA\n";
-        return make_status( Errc::Unsupported, "input row stride not usable by RGA" );
-    }
-    return {};
-}
-
-Status RknnEngine::prepare_input_attr( uint32_t& out_in_size, uint32_t& out_row_bytes )
-{
-    if ( in_attr_.n_dims != 4 || in_w_ <= 0 || in_h_ <= 0 || in_c_ <= 0 )
-    {
-        log_.warn() << "rknn: unsupported input tensor ndims=" << in_attr_.n_dims << " fmt=" << in_attr_.fmt << "\n";
-        return make_status( Errc::Unsupported, "input tensor is not 4-D NHWC/NCHW" );
+        if ( const Status st = rknn_tensor::validate_generic_input( desc, plan ); !st.ok() )
+        {
+            log_.error() << "rknn: generic input rejected: " << st.what() << "\n";
+            return st;
+        }
+        candidate.pass_through = 0;
+        candidate.size = plan.alloc_bytes;
+        candidate.size_with_stride = plan.alloc_bytes;
+        out_attr = candidate;
+        out_in_size = plan.alloc_bytes;
+        out_row_bytes = plan.stride_bytes;
+        return {};
     }
 
     int row_px = 0;
-    if ( Status st = input_row( row_px ); !st.ok() )
+    if ( const Status st = rknn_tensor::validate_rgb888_input( desc, in_w_, in_h_, in_c_, row_px, plan ); !st.ok() )
+    {
+        log_.error() << "rknn: RGB888 input rejected: " << st.what() << "\n";
         return st;
-    const uint32_t row_bytes = static_cast<uint32_t>( row_px ) * static_cast<uint32_t>( in_c_ );
-
-    const rknn_tensor_type native_type = in_attr_.type;
-    in_attr_.fmt = RKNN_TENSOR_NHWC;
-    in_attr_.type = RKNN_TENSOR_UINT8;
-    in_attr_.pass_through = 0;
-    in_attr_.w_stride = row_px == in_w_ ? 0 : static_cast<uint32_t>( row_px );
-    in_attr_.h_stride = 0;
-
-    const uint32_t packed_u8 = row_bytes * static_cast<uint32_t>( in_h_ );
-    const uint32_t raw_sz = in_attr_.size_with_stride ? in_attr_.size_with_stride : in_attr_.size;
-    const uint32_t in_size = ( native_type == RKNN_TENSOR_UINT8 || native_type == RKNN_TENSOR_INT8 )
-            ? ( raw_sz >= packed_u8 ? raw_sz : packed_u8 )
-            : packed_u8;
-    in_attr_.size = in_size;
-    in_attr_.size_with_stride = in_size;  // else the native-type value stays (FP16: twice the UINT8 slot)
-
-    out_in_size = in_size;
-    out_row_bytes = row_bytes;
+    }
+    candidate.fmt = RKNN_TENSOR_NHWC;
+    candidate.type = RKNN_TENSOR_UINT8;
+    candidate.pass_through = 0;
+    candidate.w_stride = ( row_px == in_w_ ) ? 0u : static_cast<uint32_t>( row_px );
+    candidate.h_stride = 0;
+    candidate.size = plan.alloc_bytes;
+    candidate.size_with_stride = plan.alloc_bytes;
+    out_attr = candidate;
+    out_in_size = plan.alloc_bytes;
+    out_row_bytes = plan.stride_bytes;
     return {};
 }
 
-Status RknnEngine::finish_setup_io( bool keep_native_outputs, uint32_t row_bytes )
+Status RknnEngine::finish_setup_io( rknn_tensor_attr& candidate_in_attr,
+                                    const InputLayout candidate_layout,
+                                    const bool keep_native_outputs,
+                                    const uint32_t row_bytes )
 {
-    if ( Status st = bind_input_slot( 0 ); !st.ok() )
+    if ( const int rc = rknn_set_io_mem( ctx_, in_mems_[0], &candidate_in_attr ); rc != RKNN_SUCC )
     {
         log_.error() << "rknn_set_io_mem (input) failed\n";
         release_io();
-        return st;
+        return sdk_status( Errc::Failed, "rknn_set_io_mem failed", rc );
     }
 
-    if ( Status st = setup_outputs( keep_native_outputs ); !st.ok() )
+    std::vector<rknn_tensor_attr> bound_out_attrs;
+    if ( const Status st = setup_outputs( keep_native_outputs, bound_out_attrs ); !st.ok() )
     {
         release_io();
         return st;
     }
 
+    in_attr_ = candidate_in_attr;
+    input_layout_ = candidate_layout;
+    out_attrs_ = std::move( bound_out_attrs );
     in_stride_bytes_ = row_bytes;
 
-    log_.info() << "model input: " << in_w_ << 'x' << in_h_ << ' ' << get_type_string( in_attr_.type ) << " zp=" << in_attr_.zp
-                << " scale=" << in_attr_.scale << ", outputs: " << out_attrs_.size() << "\n";
+    if ( input_layout_ == InputLayout::GenericTensor )
+    {
+        log_.info() << "model input: " << in_attr_.n_dims << "D " << in_attr_.size << "B " << get_type_string( in_attr_.type )
+                    << " zp=" << in_attr_.zp << " scale=" << in_attr_.scale << ", outputs: " << out_attrs_.size() << "\n";
+    }
+    else
+    {
+        log_.info() << "model input: " << in_w_ << 'x' << in_h_ << ' ' << get_type_string( in_attr_.type ) << " zp=" << in_attr_.zp
+                    << " scale=" << in_attr_.scale << ", outputs: " << out_attrs_.size() << "\n";
+    }
     for ( size_t i = 0; i < out_attrs_.size(); ++i )
     {
         log_.info() << "  out[" << i << "]: " << out_attrs_[i].n_elems << " elems, " << get_type_string( out_attrs_[i].type ) << "\n";
@@ -316,18 +368,22 @@ Status RknnEngine::finish_setup_io( bool keep_native_outputs, uint32_t row_bytes
     return {};
 }
 
-Status RknnEngine::setup_io( bool keep_native_outputs, int input_slots )
+Status RknnEngine::setup_io( const bool keep_native_outputs,
+                             const int input_slots,
+                             const InputLayout layout,
+                             const bool require_dma32 )
 {
     if ( !ctx_ )
         return make_status( Errc::Failed, "engine not initialized" );
     if ( input_slots <= 0 )
         return make_status( Errc::Invalid, "input_slots must be >= 1" );
-    release_io();
 
+    rknn_tensor_attr candidate_in_attr {};
     uint32_t in_size = 0;
     uint32_t row_bytes = 0;
-    if ( Status st = prepare_input_attr( in_size, row_bytes ); !st.ok() )
+    if ( const Status st = prepare_input_attr( candidate_in_attr, in_size, row_bytes, layout ); !st.ok() )
         return st;
+    release_io();
 
     in_mems_.assign( static_cast<size_t>( input_slots ), nullptr );
     in_dma_.reserve( static_cast<size_t>( input_slots ) );
@@ -335,28 +391,44 @@ Status RknnEngine::setup_io( bool keep_native_outputs, int input_slots )
     bool warned_fallback = false;
     for ( int s = 0; s < input_slots; ++s )
     {
-        if ( Status st = alloc_input_slot( s, in_size, warned_fallback ); !st.ok() )
+        if ( const Status st = alloc_input_slot( s, in_size, require_dma32, warned_fallback ); !st.ok() )
         {
             release_io();
             return st;
         }
     }
 
-    return finish_setup_io( keep_native_outputs, row_bytes );
+    return finish_setup_io( candidate_in_attr, layout, keep_native_outputs, row_bytes );
 }
 
-Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs, bool keep_native_outputs )
+Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs,
+                                    const bool keep_native_outputs,
+                                    const InputLayout layout,
+                                    const bool require_dma32 )
 {
     if ( !ctx_ )
         return make_status( Errc::Failed, "engine not initialized" );
-    if ( shared_inputs.n <= 0 )
-        return make_status( Errc::Invalid, "shared_inputs must be non-empty" );
-    release_io();
+    if ( shared_inputs.n <= 0 || shared_inputs.n > TensorSet::cap )
+        return make_status( Errc::Invalid, "shared_inputs count out of range" );
 
+    rknn_tensor_attr candidate_in_attr {};
     uint32_t in_size = 0;
     uint32_t row_bytes = 0;
-    if ( Status st = prepare_input_attr( in_size, row_bytes ); !st.ok() )
+    if ( const Status st = prepare_input_attr( candidate_in_attr, in_size, row_bytes, layout ); !st.ok() )
         return st;
+
+    for ( int s = 0; s < shared_inputs.n; ++s )
+    {
+        const TensorRef& t = shared_inputs.d[s];
+        if ( const Status st = rknn_tensor::validate_shared_input_slot( t.fd, t.data, t.size, t.dma32, in_size, require_dma32 ); !st.ok() )
+        {
+            log_.error() << "rknn: shared input slot " << s << " rejected: " << st.what() << " (fd=" << t.fd << ", size=" << t.size
+                         << ", dma32=" << ( t.dma32 ? 1 : 0 ) << ")\n";
+            return st;
+        }
+    }
+
+    release_io();
 
     // Engines[1..n-1] import dma-buf fds owned by engines_[0] without taking
     // ownership of in_dma_ (release_io destroys only this context's mem handles).
@@ -365,12 +437,6 @@ Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs, bool keep_na
     for ( int s = 0; s < shared_inputs.n; ++s )
     {
         const TensorRef& t = shared_inputs.d[s];
-        if ( t.fd < 0 || t.size < in_size )
-        {
-            log_.error() << "rknn: invalid shared input slot " << s << " (fd=" << t.fd << ", size=" << t.size << ")\n";
-            release_io();
-            return make_status( Errc::Invalid, "invalid shared input tensor" );
-        }
         rknn_tensor_mem* const mem = rknn_create_mem_from_fd( ctx_, t.fd, t.data, t.size, 0 );
         if ( !mem )
         {
@@ -382,14 +448,20 @@ Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs, bool keep_na
         in_is_dma32_[static_cast<size_t>( s )] = t.dma32 ? 1 : 0;
     }
 
-    return finish_setup_io( keep_native_outputs, row_bytes );
+    return finish_setup_io( candidate_in_attr, layout, keep_native_outputs, row_bytes );
 }
 
-Status RknnEngine::alloc_input_slot( int slot, uint32_t in_size, bool& warned_fallback )
+Status RknnEngine::alloc_input_slot( const int slot,
+                                     const uint32_t in_size,
+                                     const bool require_dma32,
+                                     bool& warned_fallback )
 {
-    const size_t aligned = ( static_cast<size_t>( in_size ) + 4095 ) & ~static_cast<size_t>( 4095 );
+    const size_t aligned = rknn_tensor::align_page_4k( static_cast<size_t>( in_size ) );
+    if ( aligned == 0u )
+        return make_status( Errc::Invalid, "input buffer size invalid" );
     void* ptr = nullptr;
-    const int fd = alloc_dma32_buf( aligned, ptr );
+    int dma_err = 0;
+    const int fd = alloc_dma32_buf( aligned, ptr, dma_err );
     if ( fd >= 0 )
     {
         rknn_tensor_mem* const mem = rknn_create_mem_from_fd( ctx_, fd, ptr, in_size, 0 );
@@ -404,6 +476,12 @@ Status RknnEngine::alloc_input_slot( int slot, uint32_t in_size, bool& warned_fa
         in_mems_[static_cast<size_t>( slot )] = mem;
         in_is_dma32_[static_cast<size_t>( slot )] = 1;
         return {};
+    }
+    if ( require_dma32 )
+    {
+        log_.error() << "rknn: /dev/dma_heap/system-dma32 allocation failed for slot " << slot << " (errno=" << dma_err
+                     << ", require_dma32=true)\n";
+        return errno_status( Errc::NoMemory, "system-dma32 allocation failed", dma_err );
     }
     if ( !warned_fallback )
     {
@@ -446,51 +524,57 @@ Status RknnEngine::sync_output( size_t i ) const noexcept
     return {};
 }
 
-void RknnEngine::sync_input_from_device( int slot ) const noexcept
+void RknnEngine::sync_input_from_device( const int slot ) const noexcept
 {
     if ( !ctx_ || slot < 0 || slot >= static_cast<int>( in_mems_.size() ) || !in_mems_[static_cast<size_t>( slot )] )
         return;
-    const rknn_tensor_mem* m = in_mems_[static_cast<size_t>( slot )];
-    if ( m->fd >= 0 && m->virt_addr != nullptr && m->size > 0 )
+    const rknn_tensor_mem* const m = in_mems_[static_cast<size_t>( slot )];
+    if ( m->virt_addr == nullptr || m->size == 0 )
+        return;
+    if ( m->fd >= 0 )
     {
         const dma::DmaSync sync( m->fd, false );
         dma::cache_drop( m->virt_addr, m->size );
+        return;
     }
+    dma::cache_drop( m->virt_addr, m->size );
+}
+
+void RknnEngine::sync_input_to_device( const int slot ) const noexcept
+{
+    if ( !ctx_ || slot < 0 || slot >= static_cast<int>( in_mems_.size() ) || !in_mems_[static_cast<size_t>( slot )] )
+        return;
+    const rknn_tensor_mem* const m = in_mems_[static_cast<size_t>( slot )];
+    if ( m->virt_addr == nullptr || m->size == 0 )
+        return;
+    if ( m->fd >= 0 )
+    {
+        const dma::DmaSync sync( m->fd, true );
+        dma::cache_clean( m->virt_addr, m->size );
+        return;
+    }
+    dma::cache_clean( m->virt_addr, m->size );
 }
 
 Status RknnEngine::run() const
 {
     if ( !ctx_ )
         return make_status( Errc::Failed, "engine not initialized" );
+    if ( in_mems_.empty() || out_mems_.empty() )
+        return make_status( Errc::Failed, "engine IO not initialized" );
     const int rc = rknn_run( ctx_, nullptr );
     return rc == RKNN_SUCC ? Status {} : sdk_status( Errc::Failed, "rknn_run failed", rc );
 }
 
-Status RknnEngine::set_core_mask( unsigned mask ) const
+Status RknnEngine::set_core_mask( const unsigned mask ) const
 {
     if ( !ctx_ )
         return make_status( Errc::Failed, "engine not initialized" );
 
-    // mask is an rknn_core_mask value:
-    //  - RKNN_NPU_CORE_AUTO (--core 0): the runtime default stays, no call, ok;
-    //  - RKNN_NPU_CORE_0 / _1 / _2 (the pool pins one engine per core with these) and
-    //    RKNN_NPU_CORE_0_1 / _0_1_2 (the single-context path): rknn_set_core_mask, ok or
-    //    Failed with the SDK code;
-    //  - anything else (RKNN_NPU_CORE_ALL too) is a caller bug: a warning and Invalid,
-    //    no call -- skipping the pin silently would hide it behind an ok.
-    switch ( mask )
+    if ( const Status st = rknn_tensor::validate_core_mask( mask ); !st.ok() )
     {
-        case RKNN_NPU_CORE_AUTO:
-            return {};
-        case RKNN_NPU_CORE_0:
-        case RKNN_NPU_CORE_1:
-        case RKNN_NPU_CORE_0_1:
-        case RKNN_NPU_CORE_2:
-        case RKNN_NPU_CORE_0_1_2:
-            break;
-        default:
-            log_.warn() << "rknn_set_core_mask: invalid mask 0x" << std::hex << mask << std::dec << ", pin skipped\n";
-            return make_status( Errc::Invalid, "invalid core mask" );
+        log_.warn() << "rknn_set_core_mask: rejected mask 0x" << std::hex << mask << std::dec << " (" << st.what() << ")\n";
+        return st;
     }
     if ( const int rc = rknn_set_core_mask( ctx_, static_cast<rknn_core_mask>( mask ) ); rc != RKNN_SUCC )
     {

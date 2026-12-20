@@ -16,6 +16,7 @@ void test_pod_containers( TestRun& t );
 void test_box_math( TestRun& t );
 void test_fp16( TestRun& t );
 void test_rga_limits( TestRun& t );
+void test_rknn_tensor_attr( TestRun& t );
 void test_fixed_fmt( TestRun& t );
 void test_line_scan( TestRun& t );
 void test_tcp_send( TestRun& t );
