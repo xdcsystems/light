@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // tools/training_harness_lib.hpp
-// Reusable Phase 0 (homeostasis) and Phase 1 (retina DA-STDP) training core, INI parser,
-// FiringRateGovernor, Hard Abort matrix, and A/B pinned-slot rollback for Aurora Bio-AI.
+// Reusable Phase 0 (homeostasis), Phase 1 (retina DA-STDP), and Phase 2 (CuratorVoice + BG)
+// training core, INI parser, FiringRateGovernor, Hard Abort matrix, and A/B pinned-slot rollback.
 #pragma once
 
 #include <fcntl.h>
@@ -24,6 +24,7 @@
 #include "biocore/bio_engine.hpp"
 #include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
+#include "biocore/curator_voice.hpp"
 #include "biocore/retina_temporal_diff.hpp"
 #include "biocore/retina_y8.hpp"
 #include "core/audit_log.hpp"
@@ -148,6 +149,12 @@ namespace training
         uint64_t max_w_hot_bytes = 0uLL;
         uint32_t governor_gate_blocks = 0u;
         uint32_t sleep_cycles_completed = 0u;
+        uint32_t curator_initiations = 0u;
+        uint32_t curator_ignored = 0u;
+        uint32_t curator_replies = 0u;
+        uint32_t curator_gate_blocks = 0u;
+        uint32_t bg_updates = 0u;
+        uint32_t bg_conflict_brakes = 0u;
         AbortReason abort_reason = AbortReason::None;
         bool rolled_back = false;
     };
@@ -481,9 +488,46 @@ namespace training
         }
     }  // namespace detail
 
+    namespace detail
+    {
+        inline bool is_unit_finite( const double v ) noexcept
+        {
+            return std::isfinite( v ) && ( v >= 0.0 ) && ( v <= 1.0 );
+        }
+
+        inline Status validate_phase_gates( const TrainingConfig& c ) noexcept
+        {
+            if ( ( c.allow_neurogenesis != 0u ) || ( c.runtime_stochastic_enabled != 0u ) )
+            {
+                return make_status( Errc::Invalid, "training config: neurogenesis and stochasticity must be 0" );
+            }
+            if ( ( c.phase == 0u ) && ( ( c.da_stdp_gate != 0u ) || ( c.run_sleep_cycles == 0u ) ) )
+            {
+                return make_status( Errc::Invalid, "training config: Phase 0 requires da_stdp_gate == 0 and sleep >= 1" );
+            }
+            if ( ( c.phase == 2u ) && ( ( c.da_stdp_gate != 1u ) || ( c.run_sleep_cycles == 0u ) ) )
+            {
+                return make_status( Errc::Invalid, "training config: Phase 2 requires da_stdp_gate == 1 and sleep >= 1" );
+            }
+            return {};
+        }
+
+        inline bool validate_hard_abort_limits( const TrainingConfig& c ) noexcept
+        {
+            return ( c.ion_drift_limit > 0.0 ) && ( c.ion_drift_limit <= kHardIonDriftCeiling ) &&
+                   ( c.zero_hz_abort_sec > 0.0 ) && ( c.zero_hz_abort_sec <= kHardZeroHzAbortSecCeiling ) &&
+                   ( c.high_hz_abort_sec > 0.0 ) && ( c.high_hz_abort_sec <= kHardHighHzAbortSecCeiling ) &&
+                   ( c.max_saturated_fraction > 0.0 ) && ( c.max_saturated_fraction <= kHardSatFracCeiling ) &&
+                   ( c.w_hot_limit_bytes > 0uLL ) && ( c.w_hot_limit_bytes <= kHardWHotCeilingBytes ) &&
+                   ( c.rt_p99_jitter_limit_ms > 0.0 ) && ( c.rt_p99_jitter_limit_ms <= kHardRtJitterCeilingMs ) &&
+                   ( c.thermal_abort_level >= 1u ) && ( c.thermal_abort_level <= kHardThermalAbortLevel ) &&
+                   ( c.rss_limit_bytes > 0uLL ) && ( c.rss_limit_bytes <= kHardRssCeilingBytes );
+        }
+    }  // namespace detail
+
     inline Status validate_training_config( const TrainingConfig& c ) noexcept
     {
-        if ( ( c.phase > 1u ) || ( c.target_ticks == 0u ) || ( c.fused_k == 0u ) || ( c.fused_k > 64u ) )
+        if ( ( c.phase > 2u ) || ( c.target_ticks == 0u ) || ( c.fused_k == 0u ) || ( c.fused_k > 64u ) )
         {
             return make_status( Errc::Invalid, "training config: invalid phase/ticks/fused_k" );
         }
@@ -495,13 +539,10 @@ namespace training
         {
             return make_status( Errc::Invalid, "training config: dt_ms out of range" );
         }
-        if ( ( c.allow_neurogenesis != 0u ) || ( c.runtime_stochastic_enabled != 0u ) )
+        const Status pst = detail::validate_phase_gates( c );
+        if ( !pst.ok() )
         {
-            return make_status( Errc::Invalid, "training config: neurogenesis and stochasticity must be 0" );
-        }
-        if ( ( c.phase == 0u ) && ( ( c.da_stdp_gate != 0u ) || ( c.run_sleep_cycles == 0u ) ) )
-        {
-            return make_status( Errc::Invalid, "training config: Phase 0 requires da_stdp_gate == 0 and sleep >= 1" );
+            return pst;
         }
         const bool stim_ok = std::isfinite( c.bias_current_na ) && ( c.bias_current_na >= 0.0 ) &&
                              ( c.pulse_period_steps > 0u ) && ( c.pulse_active_steps <= c.pulse_period_steps ) &&
@@ -529,16 +570,7 @@ namespace training
         {
             return make_status( Errc::Invalid, "training config: invalid firing-rate bounds" );
         }
-        const bool abort_ok = ( c.ion_drift_limit > 0.0 ) && ( c.ion_drift_limit <= kHardIonDriftCeiling ) &&
-                              ( c.zero_hz_abort_sec > 0.0 ) && ( c.zero_hz_abort_sec <= kHardZeroHzAbortSecCeiling ) &&
-                              ( c.high_hz_abort_sec > 0.0 ) && ( c.high_hz_abort_sec <= kHardHighHzAbortSecCeiling ) &&
-                              ( c.max_saturated_fraction > 0.0 ) && ( c.max_saturated_fraction <= kHardSatFracCeiling ) &&
-                              ( c.w_hot_limit_bytes > 0uLL ) && ( c.w_hot_limit_bytes <= kHardWHotCeilingBytes ) &&
-                              ( c.rt_p99_jitter_limit_ms > 0.0 ) &&
-                              ( c.rt_p99_jitter_limit_ms <= kHardRtJitterCeilingMs ) &&
-                              ( c.thermal_abort_level >= 1u ) && ( c.thermal_abort_level <= kHardThermalAbortLevel ) &&
-                              ( c.rss_limit_bytes > 0uLL ) && ( c.rss_limit_bytes <= kHardRssCeilingBytes );
-        if ( !abort_ok )
+        if ( !detail::validate_hard_abort_limits( c ) )
         {
             return make_status( Errc::Invalid, "training config: hard-abort threshold exceeds safety ceiling" );
         }
@@ -733,9 +765,31 @@ namespace training
         {
             return false;
         }
-        return std::all_of( grn.begin(), grn.begin() + static_cast<std::ptrdiff_t>( count ), []( const double v ) noexcept {
-            return std::isfinite( v ) && ( v >= 0.0 ) && ( v <= 1.0 );
-        } );
+        return std::all_of( grn.begin(), grn.begin() + static_cast<std::ptrdiff_t>( count ), detail::is_unit_finite );
+    }
+
+    inline bool verify_curator_state_bounds( const biocore::CuratorVoice& curator ) noexcept
+    {
+        const biocore::CuratorVoiceState& st = curator.state();
+        const biocore::CuratorVoiceConfig& cfg = curator.config();
+        const bool energy_ok = detail::is_unit_finite( st.voice_energy );
+        const bool timers_ok = ( st.cooldown_remaining_ns <= biocore::kCuratorBackoffStageNs.back() ) &&
+                               ( st.hour_elapsed_ns < biocore::kNsPerHour ) && ( st.day_elapsed_ns < biocore::kNsPerDay );
+        const bool caps_ok = ( st.backoff_stage < biocore::kCuratorBackoffStageNs.size() ) &&
+                             ( st.hourly_count <= cfg.max_initiations_per_hour ) &&
+                             ( st.daily_curiosity_count <= cfg.max_curiosity_initiations_per_day );
+        return energy_ok && timers_ok && caps_ok;
+    }
+
+    inline bool verify_bg_state_bounds( const biocore::BgState& bg ) noexcept
+    {
+        const bool scalars_ok = std::isfinite( bg.rpe ) && ( bg.rpe >= -1.0 ) && ( bg.rpe <= 1.0 ) &&
+                                detail::is_unit_finite( bg.theta_go ) && detail::is_unit_finite( bg.conflict_threshold );
+        const auto gpi_ok = []( const double v ) noexcept { return std::isfinite( v ) && ( v >= -1.5 ) && ( v <= 1.0 ); };
+        return scalars_ok && std::all_of( bg.go.begin(), bg.go.end(), detail::is_unit_finite ) &&
+               std::all_of( bg.no_go.begin(), bg.no_go.end(), detail::is_unit_finite ) &&
+               std::all_of( bg.gpi.begin(), bg.gpi.end(), gpi_ok ) &&
+               std::all_of( bg.stn_gpe.begin(), bg.stn_gpe.end(), detail::is_unit_finite );
     }
 
     inline float clamp_zero_mean_da_delta( const double raw_da, const double clamp_abs ) noexcept
@@ -921,7 +975,7 @@ namespace training
                                           Phase1RetinaCtx& ctx )
     {
         ctx.enabled = false;
-        if ( cfg.phase != 1u )
+        if ( ( cfg.phase != 1u ) && ( cfg.phase != 2u ) )
         {
             return {};
         }
@@ -1021,6 +1075,8 @@ namespace training
         uint32_t win_steps = 0u;
         uint64_t da_pulse_idx = 0uLL;
         uint8_t cur_gate = 0u;
+        uint64_t curator_sim_now_ns = 100uLL * biocore::kNsPerSec;
+        uint32_t target_gen_id = 0u;
     };
 
     inline AbortReason evaluate_window_and_abort( const TrainingConfig& cfg,
@@ -1064,13 +1120,97 @@ namespace training
 
     inline float compute_step_da_delta( const TrainingConfig& cfg, SessionWindowCtx& wctx ) noexcept
     {
-        if ( ( cfg.phase != 1u ) || ( wctx.cur_gate == 0u ) )
+        if ( ( cfg.phase == 0u ) || ( wctx.cur_gate == 0u ) )
         {
             return 0.0f;
         }
         const double raw_da = ( ( wctx.da_pulse_idx & 1uLL ) == 0uLL ) ? cfg.da_delta_clamp_abs : -cfg.da_delta_clamp_abs;
         ++wctx.da_pulse_idx;
         return clamp_zero_mean_da_delta( raw_da, cfg.da_delta_clamp_abs );
+    }
+
+    // Single-threaded Phase 2 curator & BG step (on BlowUpDetected, run_training_session rolls back from pinned slot).
+    inline Status step_phase2_curator_bg( const TrainingConfig& cfg,
+                                          const uint32_t step,
+                                          biocore::CpuNeonFp64Backend& backend,
+                                          SessionWindowCtx& wctx,
+                                          TrainingSummary& out_summary ) noexcept
+    {
+        if ( cfg.phase != 2u )
+        {
+            return {};
+        }
+        if ( ( cfg.pulse_period_steps == 0u ) || ( cfg.fused_k == 0u ) )
+        {
+            return make_status( Errc::Invalid, "Phase 2 cadence requires non-zero pulse_period_steps and fused_k" );
+        }
+        const uint32_t cadence = std::max<uint32_t>( 1u, cfg.pulse_period_steps / 5u );
+        if ( ( step % cadence ) != 0u )
+        {
+            return {};
+        }
+        const uint32_t cycle = step / cadence;
+        const uint32_t slot = cycle % 3u;
+        const uint64_t advance_ns =
+            ( slot == 1u ) ? ( 60uLL * biocore::kNsPerSec )
+                           : ( biocore::kCuratorBackoffStageNs[1] + ( 60uLL * biocore::kNsPerSec ) );
+        wctx.curator_sim_now_ns += advance_ns;
+
+        const biocore::CuratorVoiceConfig& ccfg = backend.curator().config();
+        const biocore::NeuromodulatorState& mods = backend.neuromodulators();
+        biocore::CuratorInputs in {};
+        in.now_ns = wctx.curator_sim_now_ns;
+        in.person_present = true;
+        in.wants_proactive_speak = true;
+        in.is_curiosity_candidate = ( cycle == 0u );
+        in.vad_silence_ns = ccfg.min_vad_silence_ns;
+        in.person_absence_before_return_ns = ccfg.min_return_absence_ns;
+        in.da_level = mods.da;
+        in.ne_level = mods.ne;
+        in.sht_level = mods.sht;
+        in.gen_id = wctx.target_gen_id;
+
+        const ipc::CuratorDirectivePayload dir = backend.curator().evaluate( in, 0.5 );
+        if ( dir.directive == static_cast<uint8_t>( ipc::ActionDirective::SpeakInitiate ) )
+        {
+            ++out_summary.curator_initiations;
+            if ( slot == 0u )
+            {
+                backend.curator().on_proactive_ignored();
+                ++out_summary.curator_ignored;
+            }
+            else
+            {
+                backend.curator().on_human_replied();
+                ++out_summary.curator_replies;
+            }
+        }
+        else
+        {
+            ++out_summary.curator_gate_blocks;
+        }
+
+        // Per-channel BG credit assignment: build contention across channels 0 & 1 to exercise the STN-GPe brake,
+        // then cool down while leaving channels 2..4 untouched (zero cross-channel lock-in).
+        const std::size_t ch = static_cast<std::size_t>( cycle % 2u );
+        const double received = ( ( cycle % 20u ) < 18u ) ? 1.0 : 0.0;
+        const double expected = ( ( cycle % 20u ) < 18u ) ? 0.0 : 0.5;
+        biocore::bg_update_channel( backend.bg_state(), ch, biocore::compute_rpe( expected, received ) );
+        ++out_summary.bg_updates;
+        const auto pre_action = biocore::select_action( backend.bg_state() );
+        biocore::apply_stn_gpe_conflict_brake( backend.bg_state() );
+        const auto post_action = biocore::select_action( backend.bg_state() );
+        if ( ( pre_action != core::BgActionDirective::kQuietWatch ) &&
+             ( post_action == core::BgActionDirective::kQuietWatch ) )
+        {
+            ++out_summary.bg_conflict_brakes;
+        }
+
+        if ( !verify_curator_state_bounds( backend.curator() ) || !verify_bg_state_bounds( backend.bg_state() ) )
+        {
+            return make_status( Errc::BlowUpDetected, "Phase 2 curator/BG state bounds violated" );
+        }
+        return {};
     }
 
     inline Status run_post_sensory_sleep( const TrainingConfig& cfg,
@@ -1120,6 +1260,11 @@ namespace training
         {
             return false;
         }
+        if ( ( cfg.phase == 2u ) &&
+             ( !verify_curator_state_bounds( backend.curator() ) || !verify_bg_state_bounds( backend.bg_state() ) ) )
+        {
+            return false;
+        }
         return true;
     }
 
@@ -1127,7 +1272,7 @@ namespace training
                                      const uint32_t step,
                                      const uint32_t total_steps,
                                      biocore::BioEngine& engine,
-                                     const biocore::CpuNeonFp64Backend& backend,
+                                     biocore::CpuNeonFp64Backend& backend,
                                      Phase1RetinaCtx& p1_ctx,
                                      SessionWindowCtx& wctx,
                                      std::vector<uint16_t>& stim_idx,
@@ -1164,6 +1309,12 @@ namespace training
             out_abort = ( metrics.ion_drift_max > cfg.ion_drift_limit ) ? AbortReason::IonDrift : AbortReason::NanOrInvariant;
             return make_status( Errc::BlowUpDetected, abort_reason_name( out_abort ) );
         }
+        const Status p2st = step_phase2_curator_bg( cfg, step, backend, wctx, out_summary );
+        if ( !p2st.ok() )
+        {
+            out_abort = AbortReason::NanOrInvariant;
+            return p2st;
+        }
         if ( ( wctx.win_steps >= cfg.window_steps ) || ( ( step + 1u ) == total_steps ) )
         {
             out_abort = evaluate_window_and_abort( cfg, backend, engine, metrics, wctx, out_summary );
@@ -1175,7 +1326,7 @@ namespace training
         return {};
     }
 
-    // Runs a deterministic Phase 0 or Phase 1 session; on abort/rollback, out_summary holds diagnostic telemetry.
+    // Runs a deterministic Phase 0, 1, or 2 session; on abort/rollback, out_summary holds diagnostic telemetry.
     inline Status run_training_session( const TrainingConfig& cfg,
                                         biocore::CpuNeonFp64Backend& backend,
                                         biocore::BionAbWriter& writer,
@@ -1225,9 +1376,12 @@ namespace training
         std::vector<float> stim_cur;
         stim_idx.reserve( n_act );
         stim_cur.reserve( n_act );
+        const uint64_t next_gen = writer.active_generation_id() + 1uLL;
+        const uint32_t target_gen = static_cast<uint32_t>( std::min<uint64_t>( next_gen, std::numeric_limits<uint32_t>::max() ) );
         SessionWindowCtx wctx { FiringRateGovernor( cfg.min_hz, cfg.max_hz ),
                                 core::ThermalPolicy( core::ThermalPolicyConfig {} ), {}, 0uLL, 0u, 0uLL,
-                                ( cfg.phase == 0u ) ? uint8_t { 0u } : cfg.da_stdp_gate };
+                                ( cfg.phase == 0u ) ? uint8_t { 0u } : cfg.da_stdp_gate,
+                                100uLL * biocore::kNsPerSec, target_gen };
         wctx.win_lat_ms.reserve( cfg.window_steps );
 
         for ( uint32_t step = 0u; step < total_steps; ++step )
