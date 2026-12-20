@@ -23,7 +23,7 @@ Single Source of Truth (SSOT) for `feat/bio-ai`. Keep this file strictly under *
 | `light-ai-voice` | Planned Wave 2/4 (A55 `0-3`, `MemoryMax=1600M`) | Sole owner of `NPU CORE_2` (KWS/ASR/TTS), ALSA/VAD capture, `libsqlite3` (`episodic.db`/`knowledge.db` WAL on NVMe), and eMMC backup coordination. |
 | `light-ai-telemetry` | Active daemon (A55 `0-3`) | Read-only HTTP/SSE telemetry server (`modules/telemetry/`), zero AI/media/DB/OpenSSL deps. |
 | `light-ai-curiosity` | Planned Wave 4 (A55 `0-3`, `systemd` sandbox) | Isolated web-foraging service (`modules/curiosity/`, allowlist + SSRF guard + `lexbor`), writes to `untrusted_web` quarantine, emits `EventCuriosityNovelty` (`DA <= 0.25 * DA_social`, no direct STDP). |
-| `tools/*` | Active + Wave 1/2 offline tools | `bion_inspect`, `ocl_precompile`, `biocore_mali_bench`, `adex_tier1_bench`, `rga2_smoke`, plus planned `gen0_seed_writer` and `training_harness`. |
+| `tools/*` | Active + Wave 1/2 offline tools | `bion_inspect`, `gen0_seed_writer`, `ocl_precompile`, `biocore_mali_bench`, `adex_tier1_bench`, `rga2_smoke`, plus planned `training_harness`. |
 | `light-ai-fanout`, `person_jitter` | Active utilities | MPEG-TS TCP fan-out proxy (`modules/ts_fanout/`) and tracker anti-jitter evaluation tool. |
 
 ### Verified Test & Lint Counts (SSOT, `a6b10bd`)

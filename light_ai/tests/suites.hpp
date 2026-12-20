@@ -104,3 +104,5 @@ void test_adex_tier1( TestRun& t );
 void test_hybrid_bridge( TestRun& t );
 void test_grn68( TestRun& t );
 void test_bio_engine_sleep( TestRun& t );
+void test_audit_log( TestRun& t );
+void test_gen0_harness( TestRun& t );
