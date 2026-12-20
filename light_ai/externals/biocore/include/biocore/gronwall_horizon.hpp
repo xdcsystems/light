@@ -2,6 +2,7 @@
 // Discrete Gronwall-Bellman finite-horizon error bound estimator for BioCore ODE trajectories.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -123,7 +124,7 @@ namespace biocore
                                                         const uint64_t candidate_steps,
                                                         const double eq_err ) noexcept
         {
-            uint64_t n_cert = ( candidate_steps > p.max_horizon_steps ) ? p.max_horizon_steps : candidate_steps;
+            uint64_t n_cert = std::min( candidate_steps, p.max_horizon_steps );
             double bound = gronwall_eval_error_bound( p, n_cert );
             // Guard against +1 ULP floor overshoot where e(n_cert) exceeds eps_max by floating-point rounding.
             for ( uint32_t iter = 0u; iter < kGronwallOvershootGuardIters; ++iter )

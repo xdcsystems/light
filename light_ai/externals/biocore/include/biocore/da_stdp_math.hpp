@@ -82,6 +82,38 @@ namespace biocore
         // simultaneity, which is the easiest invariant to unit-test and the one the orchestrator relies on when it
         // merges the Phase C delta log.
         double dt_zero_policy( double pre_trace, double post_trace, double tau_pre_ms, double tau_post_ms ) noexcept;
+
+        // Single-precision 3-factor DA-STDP weight update matching da_apply() semantics (Tier 1 FP32).
+        inline float da_apply_f32( const float w,
+                                   const float e_ij,
+                                   const float da_delta,
+                                   const float lr,
+                                   const float w_min,
+                                   const float w_max,
+                                   const uint8_t da_stdp_gate,
+                                   const SynType syn_type ) noexcept
+        {
+            if ( !std::isfinite( w_min ) || !std::isfinite( w_max ) || !( w_min <= w_max ) )
+            {
+                return w;
+            }
+            if ( !std::isfinite( w ) )
+            {
+                return w_min;
+            }
+            const bool inputs_ok = std::isfinite( e_ij ) && std::isfinite( da_delta ) && std::isfinite( lr ) && ( lr >= 0.0f );
+            if ( ( da_stdp_gate == 0u ) || !inputs_ok )
+            {
+                return std::clamp( w, w_min, w_max );
+            }
+            const float sign = ( syn_type == SynType::kD2 ) ? -1.0f : 1.0f;
+            const float next_w = w + ( sign * lr * da_delta * e_ij );
+            if ( !std::isfinite( next_w ) )
+            {
+                return std::clamp( w, w_min, w_max );
+            }
+            return std::clamp( next_w, w_min, w_max );
+        }
     }  // namespace BIOCORE_FLAVOUR_NS
 
     // ODR marker: placed in the outer namespace so mangling is BIOCORE_FLAVOUR_NS-independent. A double-link of

@@ -6,7 +6,7 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +15,9 @@
 #include <string>
 #include <vector>
 
+#include "bench_stats.hpp"
 #include "biocore/adex_tier1_backend.hpp"
+#include "core/perf_clock.hpp"
 #include "core/status.hpp"
 
 namespace
@@ -37,8 +39,6 @@ namespace
     constexpr std::size_t kSlowPlastPeriod = 40u;
     constexpr std::array<uint32_t, 3> kSweepCounts = { 4096u, 8192u, 15000u };
 
-    using Clock = std::chrono::steady_clock;
-
     struct CliOptions
     {
         std::string cache_dir = "build/biocore_ocl_cache";
@@ -50,14 +50,6 @@ namespace
         bool use_uq64 = false;
         bool run_sweep = false;
         bool help = false;
-    };
-
-    struct LatencyStats
-    {
-        double p50_ms = 0.0;
-        double p95_ms = 0.0;
-        double p99_ms = 0.0;
-        double max_ms = 0.0;
     };
 
     void print_usage()
@@ -79,20 +71,15 @@ namespace
         {
             return false;
         }
-        uint64_t val = 0uLL;
-        for ( const char ch : s )
+        uint32_t val = 0u;
+        const char* const begin = s.data();
+        const char* const end = begin + s.size();
+        const auto res = std::from_chars( begin, end, val );
+        if ( ( res.ec != std::errc {} ) || ( res.ptr != end ) )
         {
-            if ( ( ch < '0' ) || ( ch > '9' ) )
-            {
-                return false;
-            }
-            val = ( val * 10uLL ) + static_cast<uint64_t>( ch - '0' );
-            if ( val > 0xFFFFFFFFuLL )
-            {
-                return false;
-            }
+            return false;
         }
-        out = static_cast<uint32_t>( val );
+        out = val;
         return true;
     }
 
@@ -198,26 +185,6 @@ namespace
             }
         }
         return true;
-    }
-
-    LatencyStats compute_stats( std::vector<double> samples )
-    {
-        LatencyStats st {};
-        if ( samples.empty() )
-        {
-            return st;
-        }
-        std::sort( samples.begin(), samples.end() );
-        const auto pick = [&samples]( const double q ) -> double {
-            const std::size_t idx =
-                std::min( samples.size() - 1u, static_cast<std::size_t>( q * static_cast<double>( samples.size() ) ) );
-            return samples[idx];
-        };
-        st.p50_ms = pick( 0.50 );
-        st.p95_ms = pick( 0.95 );
-        st.p99_ms = pick( 0.99 );
-        st.max_ms = samples.back();
-        return st;
     }
 
     biocore::AdexTier1Config make_cfg( const CliOptions& opt, const uint32_t n_neurons ) noexcept
@@ -482,17 +449,17 @@ namespace
             sc.write_gate = true;
             sc.run_plasticity = ( ( s % kSlowPlastPeriod ) == ( kSlowPlastPeriod - 1u ) );
             biocore::AdexTier1StepMetrics m {};
-            const auto t0 = Clock::now();
+            const PerfClock::time_point t0 = PerfClock::now();
             if ( !gpu.step( sc, m ).ok() )
             {
                 return false;
             }
-            samples[s] = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+            samples[s] = ms_since( t0 );
             total_spikes += m.spike_count;
             last_sat = m.sat_flag;
         }
 
-        const LatencyStats st = compute_stats( samples );
+        const bench::LatencyPercentiles st = bench::compute_latency_percentiles( samples );
         const double mem_mib = static_cast<double>( gpu.total_device_bytes() ) / ( 1024.0 * 1024.0 );
         const double rate_pct =
             ( 100.0 * static_cast<double>( total_spikes ) ) /
@@ -501,8 +468,8 @@ namespace
         const bool ok = ( last_sat == 0u ) && mem_ok;
         std::cout << ( ok ? "  PASS" : "  FAIL" ) << " N=" << std::setw( 5 ) << n_neurons << " dt=" << std::fixed
                   << std::setprecision( 1 ) << opt.dt_ms << "ms steps=" << opt.measure_steps
-                  << " | p50=" << std::setprecision( 3 ) << st.p50_ms << " ms p95=" << st.p95_ms
-                  << " ms p99=" << st.p99_ms << " ms max=" << st.max_ms << " ms | rate=" << std::setprecision( 2 )
+                  << " | p50=" << std::setprecision( 3 ) << st.p50 << " ms p95=" << st.p95
+                  << " ms p99=" << st.p99 << " ms max=" << st.max << " ms | rate=" << std::setprecision( 2 )
                   << rate_pct << "% | mem=" << std::setprecision( 3 ) << mem_mib << " MiB | sat=" << last_sat << '\n';
         return ok;
     }

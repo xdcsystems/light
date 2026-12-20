@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "core/bion_format.hpp"
+#include "core/bit_cast.hpp"
 #include "core/crc32c.hpp"
 
 namespace
@@ -266,10 +267,8 @@ namespace bion
         {
             return;
         }
-        uint64_t dt_bits = 0uLL;
-        uint64_t drift_bits = 0uLL;
-        std::memcpy( &dt_bits, &contract.dt_sec, sizeof( dt_bits ) );
-        std::memcpy( &drift_bits, &contract.max_ion_drift_certified, sizeof( drift_bits ) );
+        const uint64_t dt_bits = core::bit_cast<uint64_t>( contract.dt_sec );
+        const uint64_t drift_bits = core::bit_cast<uint64_t>( contract.max_ion_drift_certified );
         write_u64_le( dst + 0u, contract.certified_step_start );
         write_u64_le( dst + 8u, contract.valid_horizon_steps );
         write_u64_le( dst + 16u, contract.current_step_idx );
@@ -292,8 +291,8 @@ namespace bion
         out_contract.current_step_idx = read_u64_le( src + 16u );
         const uint64_t dt_bits = read_u64_le( src + 24u );
         const uint64_t drift_bits = read_u64_le( src + 32u );
-        std::memcpy( &out_contract.dt_sec, &dt_bits, sizeof( out_contract.dt_sec ) );
-        std::memcpy( &out_contract.max_ion_drift_certified, &drift_bits, sizeof( out_contract.max_ion_drift_certified ) );
+        out_contract.dt_sec = core::bit_cast<double>( dt_bits );
+        out_contract.max_ion_drift_certified = core::bit_cast<double>( drift_bits );
         out_contract.snapshot_reason = read_u32_le( src + 40u );
         out_contract.backend_pair_mask = read_u32_le( src + 44u );
         out_contract.reserved_zero = read_u64_le( src + 48u );

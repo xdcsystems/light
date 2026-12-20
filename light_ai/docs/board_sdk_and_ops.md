@@ -45,7 +45,7 @@ Never modify user-owned SDK source checkouts or `/usr/local` without explicit ap
      - `./build/ocl_precompile --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"` (atomic OpenCL binary cache build)
      - `BUILD_ON_A76=1 bash scripts/a76_slot.sh ./build/biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"` (Mali G610 vs CPU NEON FP64 parity, ion conservation, and latency)
   3. **RGA2 DMA-BUF & NPU gate** (PRs touching `src/npu/`, `include/npu/`, `src/media/rga*`, or `src/app/pipeline.cpp`):
-     - `./build/rga2_smoke` (never concurrent with `light_ai`)
+     - `./build/rga2_smoke --src-size 1920x1080 --dst-y8 320x320 --crop 640x320:640x640 --stress-dma32` (never concurrent with `light_ai`)
      - Live `--pool 3` run >= 60 s
      - `dmesg | grep -Ei "Oops|BUG:|rknpu|Unable to handle"` (zero new errors).
 - **USB camera unplug/replug** (never ask the user to pull the cable):

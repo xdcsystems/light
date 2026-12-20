@@ -31,6 +31,13 @@ public:
     explicit operator bool() const noexcept { return fd_ >= 0; }
     [[nodiscard]] int release() noexcept { return std::exchange( fd_, -1 ); }
 
+    // Closes the owned fd and returns the ::close() result (0 on success or if already closed).
+    [[nodiscard]] int close_checked() noexcept
+    {
+        const int raw = std::exchange( fd_, -1 );
+        return ( raw >= 0 ) ? ::close( raw ) : 0;
+    }
+
     void reset( int fd = -1 ) noexcept
     {
         if ( fd_ == fd )

@@ -4,7 +4,6 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -13,6 +12,7 @@
 #include <vector>
 
 #include "core/bion_format.hpp"
+#include "core/file_io.hpp"
 #include "core/crc32c.hpp"
 
 namespace
@@ -103,31 +103,10 @@ namespace
 
     bool read_file_bytes( const std::string& path, std::vector<uint8_t>& out_bytes )
     {
-        std::ifstream ifs( path, std::ios::binary | std::ios::ate );
-        if ( !ifs.is_open() )
+        const Status st = core::read_file_bytes( path, out_bytes, bion::kHeaderBytes, kMaxBionFileBytes );
+        if ( !st.ok() )
         {
-            std::cerr << "Error: cannot open file: " << path << "\n";
-            return false;
-        }
-        const std::streampos end_pos = ifs.tellg();
-        if ( end_pos < 0 )
-        {
-            std::cerr << "Error: failed to determine file size: " << path << "\n";
-            return false;
-        }
-        const uint64_t file_size = static_cast<uint64_t>( end_pos );
-        if ( file_size < bion::kHeaderBytes || file_size > kMaxBionFileBytes )
-        {
-            std::cerr << "Error: file size out of range (" << file_size << " bytes)\n";
-            return false;
-        }
-        ifs.seekg( 0, std::ios::beg );
-        out_bytes.resize( static_cast<size_t>( file_size ) );
-        const std::streamsize byte_count = static_cast<std::streamsize>( out_bytes.size() );
-        ifs.read( reinterpret_cast<char*>( out_bytes.data() ), byte_count );
-        if ( ifs.gcount() != byte_count )
-        {
-            std::cerr << "Error: short read on file: " << path << "\n";
+            std::cerr << "Error: " << st.what() << ": " << path << "\n";
             return false;
         }
         return true;
