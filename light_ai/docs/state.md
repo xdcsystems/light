@@ -62,8 +62,8 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 
 ### RKNN & `rknpu v0.9.8`
 
-- **Cross-process / same-core Kernel Oops (`#329`):** Concurrent `rknpu_submit_ioctl()` on the same core triggers an Oops in `rknpu_job_next`. Production split reserves `CORE_0/1` for `light_ai --pool 2` and `CORE_2` exclusively for `light-ai-voice`; within `light_ai`, `reid_cfg::choose_reid_core_mask()` and `InferencePool::shared_reid_mutex()` (`PiMutex`) prevent collisions.
-- **`rknn_dup_context()` & DMA sync:** Duplicate `engines_[1..2]` before `setup_io()`, destroy back-to-front before `engines_[0]`, update `attr.size_with_stride` on dtype change, and call `sync_input_from_device()` in `ReidWorker` before `rknn_run()`.
+- **Cross-process / same-core Kernel Oops (`#329`):** Concurrent `rknpu_submit_ioctl()` on the same core triggers an Oops in `rknpu_job_next`. Production split reserves `CORE_0/1` for `light_ai --pool 2` and `CORE_2` exclusively for `light-ai-voice`; within `light_ai`, `InferencePool::shared_reid_mutex()` (`PiMutex`) guards core 2 sharing when `--pool 3` or `--core 7` is active.
+- **`rknn_dup_context()` & DMA sync:** Duplicate `engines_[1..2]` before `setup_io()`, destroy back-to-front before `engines_[0]`, update `attr.size_with_stride` on dtype change, and call `sync_input_from_device()` (or `sync_input_to_device()` for CPU-written `GenericTensor`) before `rknn_run()`.
 
 ### RGA, MPP & RT-Linux
 

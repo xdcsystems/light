@@ -33,6 +33,30 @@ namespace biocore
     inline constexpr float kAdexQScale = 128.0f;
     inline constexpr float kAdexInvQScale = 1.0f / 128.0f;
     inline constexpr float kAdexMaxWeightPa = 32767.0f / 128.0f;
+
+    struct AdexDtConstants
+    {
+        float decay_exc = kAdexDecayExc05;
+        float decay_inh = kAdexDecayInh05;
+        float decay_post = kAdexDecayPost05;
+        float decay_elig = kAdexDecayElig05;
+        uint32_t t0_steps_per_t1 = 1u;
+    };
+
+    inline bool resolve_adex_dt_constants( const float dt_ms, AdexDtConstants& out ) noexcept
+    {
+        if ( dt_ms == kAdexDt05Ms )
+        {
+            out = AdexDtConstants { kAdexDecayExc05, kAdexDecayInh05, kAdexDecayPost05, kAdexDecayElig05, 1u };
+            return true;
+        }
+        if ( dt_ms == kAdexDt10Ms )
+        {
+            out = AdexDtConstants { kAdexDecayExc10, kAdexDecayInh10, kAdexDecayPost10, kAdexDecayElig10, 2u };
+            return true;
+        }
+        return false;
+    }
     inline constexpr float kAdexDaClamp = 0.25f;
 
     inline constexpr uint32_t kAdexSynDstMask = 0xFFFFu;

@@ -479,9 +479,8 @@ namespace
             static_cast<void>( ::unlink( tmp_path ) );
             return errno_status( Errc::Failed, "bion_ab_writer fdatasync failed", err );
         }
-        // Explicit close: its error is part of the durability contract, so the fd leaves the RAII guard here.
-        const int raw_fd = fd.release();
-        const int crc = ::close( raw_fd );
+        // Explicit close: its error is part of the durability contract.
+        const int crc = fd.close_checked();
         if ( ( crc != 0 ) && ( errno != EINTR ) )
         {
             const int err = errno;
@@ -513,10 +512,11 @@ namespace
     {
         std::array<char, 64> name_buf {};
         std::array<char, 64> tmp_buf {};
-        const char* const prefix = "postmortem_";
-        const std::size_t plen = std::strlen( prefix );
-        std::memcpy( name_buf.data(), prefix, plen );
-        const auto res = std::to_chars( name_buf.data() + plen, name_buf.data() + name_buf.size() - 16u, step_idx );
+        constexpr std::string_view prefix = "postmortem_";
+        constexpr std::string_view bion_ext = ".bion";
+        constexpr std::string_view tmp_ext = ".tmp";
+        std::copy_n( prefix.data(), prefix.size(), name_buf.data() );
+        const auto res = std::to_chars( name_buf.data() + prefix.size(), name_buf.data() + name_buf.size() - 16u, step_idx );
         if ( res.ec != std::errc {} )
         {
             return false;
@@ -533,10 +533,10 @@ namespace
             }
             cur = sres.ptr;
         }
-        std::memcpy( cur, ".bion", 6u );
-        const std::size_t final_len = static_cast<std::size_t>( cur - name_buf.data() ) + 5u;
-        std::memcpy( tmp_buf.data(), name_buf.data(), final_len );
-        std::memcpy( tmp_buf.data() + final_len, ".tmp", 5u );
+        std::copy_n( bion_ext.data(), bion_ext.size(), cur );
+        const std::size_t final_len = static_cast<std::size_t>( cur - name_buf.data() ) + bion_ext.size();
+        std::copy_n( name_buf.data(), final_len, tmp_buf.data() );
+        std::copy_n( tmp_ext.data(), tmp_ext.size(), tmp_buf.data() + final_len );
         return join_path_buf( state_dir, std::string_view( name_buf.data(), final_len ), out_final ) &&
                join_path_buf( state_dir, std::string_view( tmp_buf.data(), final_len + 4u ), out_tmp );
     }
@@ -572,8 +572,7 @@ namespace
             static_cast<void>( ::unlink( tmp_path ) );
             return errno_status( Errc::Failed, "bion_ab_writer fdatasync postmortem failed", err );
         }
-        const int raw_fd = fd.release();
-        const int crc = ::close( raw_fd );
+        const int crc = fd.close_checked();
         if ( ( crc != 0 ) && ( errno != EINTR ) )
         {
             const int err = errno;

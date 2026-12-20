@@ -22,6 +22,7 @@
 #include <string_view>
 #include <vector>
 
+#include "biocore/ocl_helpers.hpp"
 #include "biocore/ocl_kernel_abi.hpp"
 
 namespace
@@ -136,29 +137,13 @@ namespace
 
     bool select_gpu_device( cl_device_id& out_device )
     {
-        cl_uint num_platforms = 0U;
-        if ( clGetPlatformIDs( 0U, nullptr, &num_platforms ) != CL_SUCCESS || num_platforms == 0U )
+        cl_platform_id plat = nullptr;
+        if ( !biocore::ocl::select_first_gpu_device( plat, out_device ) )
         {
-            std::cerr << "Error: no OpenCL platforms found\n";
+            std::cerr << "Error: no OpenCL GPU device found\n";
             return false;
         }
-        std::vector<cl_platform_id> platforms( num_platforms );
-        if ( clGetPlatformIDs( num_platforms, platforms.data(), nullptr ) != CL_SUCCESS )
-        {
-            std::cerr << "Error: clGetPlatformIDs failed\n";
-            return false;
-        }
-        for ( cl_platform_id platform : platforms )
-        {
-            cl_uint num_devices = 0U;
-            const cl_int rc = clGetDeviceIDs( platform, CL_DEVICE_TYPE_GPU, 1U, &out_device, &num_devices );
-            if ( rc == CL_SUCCESS && num_devices > 0U )
-            {
-                return true;
-            }
-        }
-        std::cerr << "Error: no OpenCL GPU device found\n";
-        return false;
+        return true;
     }
 
     bool verify_required_extensions( cl_device_id device )

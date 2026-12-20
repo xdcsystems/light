@@ -249,6 +249,19 @@ namespace
             attr.size_with_stride = attr.size;
         return {};
     }
+
+    Status validate_output_attrs( const std::vector<rknn_tensor_attr>& queried,
+                                  const bool keep_native_outputs,
+                                  const Log& log ) noexcept
+    {
+        for ( size_t i = 0; i < queried.size(); ++i )
+        {
+            rknn_tensor_attr candidate = queried[i];
+            if ( const Status st = prepare_output_attr( candidate, keep_native_outputs, i, log ); !st.ok() )
+                return st;
+        }
+        return {};
+    }
 }  // namespace
 
 Status RknnEngine::setup_outputs( const bool keep_native_outputs, std::vector<rknn_tensor_attr>& out_bound_attrs )
@@ -383,6 +396,8 @@ Status RknnEngine::setup_io( const bool keep_native_outputs,
     uint32_t row_bytes = 0;
     if ( const Status st = prepare_input_attr( candidate_in_attr, in_size, row_bytes, layout ); !st.ok() )
         return st;
+    if ( const Status st = validate_output_attrs( queried_out_attrs_, keep_native_outputs, log_ ); !st.ok() )
+        return st;
     release_io();
 
     in_mems_.assign( static_cast<size_t>( input_slots ), nullptr );
@@ -427,6 +442,9 @@ Status RknnEngine::setup_io_shared( const TensorSet& shared_inputs,
             return st;
         }
     }
+
+    if ( const Status st = validate_output_attrs( queried_out_attrs_, keep_native_outputs, log_ ); !st.ok() )
+        return st;
 
     release_io();
 

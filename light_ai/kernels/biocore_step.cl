@@ -254,8 +254,8 @@ static inline void update_ion_pools_dd(uint slot, uint c_padded, int is_soma, fl
 // ascending canonical order, interleaved so that a subgroup reads 16 consecutive slots; padding slots are inactive).
 // pre_trace / e_ij are touched only by their owner, both in the gather and in the LTP pass. Gates and the external
 // current stay in lane-0 registers; DD ion pools are updated in-place in L2-resident __global memory so total
-// __local fits <= 8 KiB/WG for cpn <= 7 (5,056 B at cpn = 5 with 896 B static -> 4 WGs/core = 1 wave for 256N). Each work-group emits one 16-bit
-// delay-ring tile per tick.
+// __local fits <= 8 KiB/WG for cpn <= 7 (5,056 B at cpn = 5 with 896 B static -> 4 WGs/core = 1 wave for 256N).
+// Each work-group emits one 16-bit delay-ring tile per tick.
 // The Hines matrix of a neuron is constant over the window except for the soma diagonal (0.5 g_tot of the HH channels),
 // so its elimination factors and inverse pivots are computed once in the window prologue; each tick then does one
 // forward sweep on the right-hand side, one dd_div at the soma and multiply-only back-substitution.

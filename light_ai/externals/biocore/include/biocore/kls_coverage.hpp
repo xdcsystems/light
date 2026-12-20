@@ -168,10 +168,9 @@ namespace biocore
                 }
                 const double t0 = ( -1.0 - z_[i] ) / di;
                 const double t1 = ( 1.0 - z_[i] ) / di;
-                const double lo = ( t0 < t1 ) ? t0 : t1;
-                const double hi = ( t0 < t1 ) ? t1 : t0;
-                t_min = ( lo > t_min ) ? lo : t_min;
-                t_max = ( hi < t_max ) ? hi : t_max;
+                const auto [lo, hi] = std::minmax( t0, t1 );
+                t_min = std::max( t_min, lo );
+                t_max = std::min( t_max, hi );
             }
             if ( !std::isfinite( t_min ) || !std::isfinite( t_max ) || ( t_min > t_max ) )
             {
@@ -196,10 +195,7 @@ namespace biocore
             {
                 return;
             }
-            for ( uint32_t i = 0u; i < contract_.dim; ++i )
-            {
-                out_z[i] = z_[i];
-            }
+            std::copy_n( z_.data(), contract_.dim, out_z );
         }
 
         void current_physical( double* const out_x ) const noexcept

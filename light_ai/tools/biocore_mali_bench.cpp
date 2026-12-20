@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "bench_stats.hpp"
 #include "biocore/bio_backend.hpp"
 #include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/hines_cn_sg.hpp"
@@ -327,12 +328,7 @@ namespace
         return failures;
     }
 
-    template <typename Sorted>
-    double nearest_rank( const Sorted& sorted, const double p ) noexcept
-    {
-        const auto rank = static_cast<std::size_t>( std::ceil( p * static_cast<double>( sorted.size() ) ) );
-        return sorted[std::min( sorted.size(), std::max<std::size_t>( rank, 1U ) ) - 1U];
-    }
+    using bench::nearest_rank;
 
     // Steps the backend kLatencySteps times with no output in the loop; slow_period 0 = fast path only.
     template <typename Backend>

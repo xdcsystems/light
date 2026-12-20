@@ -28,6 +28,8 @@
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/grn68.hpp"
 #include "biocore/mali_ocl3_backend.hpp"
+#include "biocore/ocl_helpers.hpp"
+#include "core/bit_cast.hpp"
 #include "biocore/ocl_kernel_abi.hpp"
 #include "biocore/retina_y8.hpp"
 
@@ -99,18 +101,12 @@ namespace
 
     void release_mem_handle( void*& handle ) noexcept
     {
-        if ( void* const p = std::exchange( handle, nullptr ); p != nullptr )
-        {
-            clReleaseMemObject( as_mem( p ) );
-        }
+        biocore::ocl::release_mem( handle );
     }
 
     void release_kernel_handle( void*& handle ) noexcept
     {
-        if ( void* const p = std::exchange( handle, nullptr ); p != nullptr )
-        {
-            clReleaseKernel( as_kernel( p ) );
-        }
+        biocore::ocl::release_kernel( handle );
     }
 
     // Imported retina cl_mem objects pin their dma-buf; they must be released before the context.
@@ -245,42 +241,13 @@ namespace
 
     Status select_mali_gpu_device( cl_device_id& out_device )
     {
-        cl_uint num_platforms = 0u;
-        if ( clGetPlatformIDs( 0u, nullptr, &num_platforms ) != CL_SUCCESS || num_platforms == 0u )
-        {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: no OpenCL platforms found" );
-        }
-        std::vector<cl_platform_id> platforms( num_platforms, nullptr );
-        if ( clGetPlatformIDs( num_platforms, platforms.data(), nullptr ) != CL_SUCCESS )
-        {
-            return make_status( Errc::Failed, "biocore MaliOpenCl3: clGetPlatformIDs failed" );
-        }
+        cl_platform_id plat = nullptr;
         bool found_any_gpu = false;
-        for ( cl_platform_id plat : platforms )
+        if ( biocore::ocl::select_gpu_device_if(
+                 plat, out_device, found_any_gpu,
+                 []( cl_device_id dev ) { return verify_pr3a_extensions( dev ).ok(); } ) )
         {
-            cl_uint num_devs = 0u;
-            if ( clGetDeviceIDs( plat, CL_DEVICE_TYPE_GPU, 0u, nullptr, &num_devs ) != CL_SUCCESS || num_devs == 0u )
-            {
-                continue;
-            }
-            std::vector<cl_device_id> devs( num_devs, nullptr );
-            if ( clGetDeviceIDs( plat, CL_DEVICE_TYPE_GPU, num_devs, devs.data(), nullptr ) != CL_SUCCESS )
-            {
-                continue;
-            }
-            for ( cl_device_id dev : devs )
-            {
-                if ( dev == nullptr )
-                {
-                    continue;
-                }
-                found_any_gpu = true;
-                if ( verify_pr3a_extensions( dev ).ok() )
-                {
-                    out_device = dev;
-                    return {};
-                }
-            }
+            return {};
         }
         if ( found_any_gpu )
         {
@@ -559,17 +526,8 @@ namespace
         return kRbSpkOff + ( static_cast<std::size_t>( ticks ) * kMaxTiles );
     }
 
-    template <typename T>
-    bool set_arg( cl_kernel k, const cl_uint idx, const T& val ) noexcept
-    {
-        return clSetKernelArg( k, idx, sizeof( T ), &val ) == CL_SUCCESS;
-    }
-
-    bool set_mem_arg( cl_kernel k, const cl_uint idx, void* const mem_handle ) noexcept
-    {
-        cl_mem m = as_mem( mem_handle );
-        return clSetKernelArg( k, idx, sizeof( cl_mem ), &m ) == CL_SUCCESS;
-    }
+    using biocore::ocl::set_arg;
+    using biocore::ocl::set_mem_arg;
 
     Status validate_init_config( const biocore::BioBackendInitConfig& cfg, biocore::MaliOclInitTopology& out_params ) noexcept
     {
@@ -1758,9 +1716,9 @@ namespace biocore
             first_fault = std::min( first_fault, host_readback_[kRbInvOff + ( 5u * kMaxTiles ) + w] );
         }
         tel.flags |= host_readback_[kRbWeightInvOff];
-        std::memcpy( &tel.max_abs_vm, &max_vm_bits, sizeof( float ) );
-        std::memcpy( &tel.max_abs_dv_dt, &max_dvdt_bits, sizeof( float ) );
-        std::memcpy( &tel.min_ion_conc, &min_ion_bits, sizeof( float ) );
+        tel.max_abs_vm = core::bit_cast<float>( max_vm_bits );
+        tel.max_abs_dv_dt = core::bit_cast<float>( max_dvdt_bits );
+        tel.min_ion_conc = core::bit_cast<float>( min_ion_bits );
         tel.first_fault_compartment = first_fault;
         return tel;
     }

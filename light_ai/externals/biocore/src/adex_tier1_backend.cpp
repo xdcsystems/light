@@ -21,6 +21,9 @@
 #include <vector>
 
 #include "biocore/adex_tier1_backend.hpp"
+#include "biocore/da_stdp_math.hpp"
+#include "biocore/ocl_helpers.hpp"
+#include "core/file_io.hpp"
 #include "biocore/ocl_kernel_abi.hpp"
 
 namespace biocore
@@ -55,31 +58,6 @@ namespace biocore
             return std::isfinite( val ) ? val : 0.0f;
         }
 
-        bool resolve_dt_constants( const float dt_ms,
-                                   float& out_decay_exc,
-                                   float& out_decay_inh,
-                                   float& out_decay_post,
-                                   float& out_decay_elig ) noexcept
-        {
-            if ( dt_ms == kAdexDt05Ms )
-            {
-                out_decay_exc = kAdexDecayExc05;
-                out_decay_inh = kAdexDecayInh05;
-                out_decay_post = kAdexDecayPost05;
-                out_decay_elig = kAdexDecayElig05;
-                return true;
-            }
-            if ( dt_ms == kAdexDt10Ms )
-            {
-                out_decay_exc = kAdexDecayExc10;
-                out_decay_inh = kAdexDecayInh10;
-                out_decay_post = kAdexDecayPost10;
-                out_decay_elig = kAdexDecayElig10;
-                return true;
-            }
-            return false;
-        }
-
         bool validate_topology( const AdexTier1Config& cfg, const AdexTier1Topology& topo ) noexcept
         {
             if ( ( cfg.n_neurons == 0u ) || ( cfg.n_neurons > kAdexMaxNeurons ) || ( topo.n_neurons != cfg.n_neurons ) )
@@ -97,33 +75,27 @@ namespace biocore
             {
                 return false;
             }
-            for ( std::size_t i = 0u; i < n; ++i )
+            if ( !std::is_sorted( topo.csr_row_ptr.begin(), topo.csr_row_ptr.end() ) ||
+                 !std::all_of( topo.i_ext.begin(), topo.i_ext.end(),
+                               []( const float v ) noexcept { return std::isfinite( v ); } ) )
             {
-                if ( ( topo.csr_row_ptr[i + 1u] < topo.csr_row_ptr[i] ) || !std::isfinite( topo.i_ext[i] ) )
-                {
-                    return false;
-                }
+                return false;
             }
             const std::size_t n_edges = topo.csr_row_ptr[n];
             if ( ( topo.csr_syn_packed.size() != n_edges ) || ( topo.shadow_w.size() != n_edges ) )
             {
                 return false;
             }
-            for ( std::size_t e = 0u; e < n_edges; ++e )
-            {
-                const uint32_t dst = topo.csr_syn_packed[e] & kAdexSynDstMask;
-                if ( ( dst >= cfg.n_neurons ) || !std::isfinite( topo.shadow_w[e] ) ||
-                     ( topo.shadow_w[e] < 0.0f ) || ( topo.shadow_w[e] > cfg.w_max_pa ) )
+            const auto edge_valid = [&]( const uint32_t packed, const float sw ) noexcept -> bool {
+                const uint32_t dst = packed & kAdexSynDstMask;
+                if ( ( dst >= cfg.n_neurons ) || !std::isfinite( sw ) || ( sw < 0.0f ) || ( sw > cfg.w_max_pa ) )
                 {
                     return false;
                 }
-                const uint32_t expected_q = quantize_adex_weight_det( topo.shadow_w[e], cfg.w_max_pa );
-                if ( unpack_adex_weight_q( topo.csr_syn_packed[e] ) != expected_q )
-                {
-                    return false;
-                }
-            }
-            return true;
+                return unpack_adex_weight_q( packed ) == quantize_adex_weight_det( sw, cfg.w_max_pa );
+            };
+            return std::equal( topo.csr_syn_packed.begin(), topo.csr_syn_packed.end(), topo.shadow_w.begin(),
+                               topo.shadow_w.end(), edge_valid );
         }
 
         std::size_t compute_device_bytes( const uint32_t n_neurons, const uint32_t n_edges, const bool use_uq64 ) noexcept
@@ -162,29 +134,7 @@ namespace biocore
 
         std::size_t round_up_wg( const std::size_t count ) noexcept
         {
-            if ( count == 0u )
-            {
-                return kLocalSize;
-            }
-            return ( ( count + kLocalSize - 1u ) / kLocalSize ) * kLocalSize;
-        }
-
-        bool read_file_bytes( const std::string& path, std::vector<uint8_t>& out_bytes )
-        {
-            std::ifstream ifs( path, std::ios::binary | std::ios::ate );
-            if ( !ifs.is_open() )
-            {
-                return false;
-            }
-            const std::streampos end_pos = ifs.tellg();
-            if ( end_pos <= 0 )
-            {
-                return false;
-            }
-            out_bytes.resize( static_cast<std::size_t>( end_pos ) );
-            ifs.seekg( 0, std::ios::beg );
-            ifs.read( reinterpret_cast<char*>( out_bytes.data() ), end_pos );
-            return ifs.good();
+            return biocore::ocl::round_up_wg( count, kLocalSize );
         }
 
         bool read_file_text( const std::string& path, std::string& out_text )
@@ -222,48 +172,15 @@ namespace biocore
 
         bool select_gpu( cl_platform_id& out_plat, cl_device_id& out_dev, std::string& out_name )
         {
-            cl_uint num_plats = 0u;
-            if ( ( clGetPlatformIDs( 0u, nullptr, &num_plats ) != CL_SUCCESS ) || ( num_plats == 0u ) )
+            if ( !biocore::ocl::select_first_gpu_device( out_plat, out_dev ) )
             {
                 return false;
             }
-            std::vector<cl_platform_id> plats( num_plats, nullptr );
-            if ( clGetPlatformIDs( num_plats, plats.data(), nullptr ) != CL_SUCCESS )
-            {
-                return false;
-            }
-            for ( cl_platform_id plat : plats )
-            {
-                cl_uint num_devs = 0u;
-                if ( ( clGetDeviceIDs( plat, CL_DEVICE_TYPE_GPU, 1u, &out_dev, &num_devs ) == CL_SUCCESS ) &&
-                     ( num_devs > 0u ) )
-                {
-                    out_plat = plat;
-                    read_device_name( out_dev, out_name );
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        bool create_checked_kernel( cl_program prog, const char* name, const uint32_t expected_args, void*& out_kernel )
-        {
-            cl_int err = CL_SUCCESS;
-            cl_kernel k = clCreateKernel( prog, name, &err );
-            if ( ( err != CL_SUCCESS ) || ( k == nullptr ) )
-            {
-                return false;
-            }
-            cl_uint num_args = 0u;
-            err = clGetKernelInfo( k, CL_KERNEL_NUM_ARGS, sizeof( cl_uint ), &num_args, nullptr );
-            if ( ( err != CL_SUCCESS ) || ( num_args != expected_args ) )
-            {
-                clReleaseKernel( k );
-                return false;
-            }
-            out_kernel = k;
+            read_device_name( out_dev, out_name );
             return true;
         }
+
+        using biocore::ocl::create_checked_kernel;
 
         bool is_cached_binary_fresh( const std::string& bin_path, const char* kernel_path )
         {
@@ -294,7 +211,7 @@ namespace biocore
                 return nullptr;
             }
             std::vector<uint8_t> bin;
-            if ( !read_file_bytes( bin_path, bin ) )
+            if ( !core::read_file_bytes( bin_path, bin ).ok() )
             {
                 return nullptr;
             }
@@ -385,17 +302,8 @@ namespace biocore
             return true;
         }
 
-        template <typename T>
-        bool set_arg( void* kernel_ptr, const cl_uint idx, const T& val ) noexcept
-        {
-            return clSetKernelArg( static_cast<cl_kernel>( kernel_ptr ), idx, sizeof( T ), &val ) == CL_SUCCESS;
-        }
-
-        bool set_mem_arg( void* kernel_ptr, const cl_uint idx, void* mem_ptr ) noexcept
-        {
-            cl_mem mem = static_cast<cl_mem>( mem_ptr );
-            return clSetKernelArg( static_cast<cl_kernel>( kernel_ptr ), idx, sizeof( cl_mem ), &mem ) == CL_SUCCESS;
-        }
+        using biocore::ocl::set_arg;
+        using biocore::ocl::set_mem_arg;
 #endif
     }  // namespace
 
@@ -541,11 +449,8 @@ namespace biocore
 
         Status AdexTier1Backend::init_fresh( const AdexTier1Config& cfg, const AdexTier1Topology& topo )
         {
-            float d_exc = 0.0f;
-            float d_inh = 0.0f;
-            float d_post = 0.0f;
-            float d_elig = 0.0f;
-            if ( !resolve_dt_constants( cfg.dt_ms, d_exc, d_inh, d_post, d_elig ) )
+            AdexDtConstants dtc {};
+            if ( !resolve_adex_dt_constants( cfg.dt_ms, dtc ) )
             {
                 return make_status( Errc::Invalid, "AdexTier1Backend: dt_ms must be 0.5 or 1.0 (2.0 ms forbidden)" );
             }
@@ -566,10 +471,10 @@ namespace biocore
             n_edges_ = static_cast<uint32_t>( topo.csr_syn_packed.size() );
             use_uq64_ = cfg.use_uq64;
             dt_ms_ = cfg.dt_ms;
-            decay_exc_ = d_exc;
-            decay_inh_ = d_inh;
-            decay_post_ = d_post;
-            decay_elig_ = d_elig;
+            decay_exc_ = dtc.decay_exc;
+            decay_inh_ = dtc.decay_inh;
+            decay_post_ = dtc.decay_post;
+            decay_elig_ = dtc.decay_elig;
             lr_da_ = cfg.lr_da;
             w_max_pa_ = cfg.w_max_pa;
             sat_flag_ = 0u;
@@ -777,7 +682,7 @@ namespace biocore
                 }
                 if ( write_gate && ( da != 0.0f ) && ( e > 0.0f ) )
                 {
-                    w = std::clamp( w + ( lr_da_ * da * e ), 0.0f, w_max_pa_ );
+                    w = da_apply_f32( w, e, da, lr_da_, 0.0f, w_max_pa_, 1u, SynType::kD1 );
                     e = 0.0f;
                     shadow_w_[edge] = w;
                     need_q = true;
@@ -890,42 +795,20 @@ namespace biocore
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
         void AdexTier1Backend::release_ocl() noexcept
         {
-            const std::array<void*, 16> mems = {
-                ocl_.b_v,        ocl_.b_w,          ocl_.b_i_exc,       ocl_.b_i_inh,
-                ocl_.b_i_ext,    ocl_.b_i_exc_q,    ocl_.b_i_inh_q,     ocl_.b_post_trace,
-                ocl_.b_da_delta, ocl_.b_spike_list, ocl_.b_spike_count, ocl_.b_sat_flag,
-                ocl_.b_csr_row_ptr, ocl_.b_csr_syn, ocl_.b_e_ij,        ocl_.b_shadow_w,
+            const std::array<void**, 16> mems = {
+                &ocl_.b_v,        &ocl_.b_w,          &ocl_.b_i_exc,       &ocl_.b_i_inh,
+                &ocl_.b_i_ext,    &ocl_.b_i_exc_q,    &ocl_.b_i_inh_q,     &ocl_.b_post_trace,
+                &ocl_.b_da_delta, &ocl_.b_spike_list, &ocl_.b_spike_count, &ocl_.b_sat_flag,
+                &ocl_.b_csr_row_ptr, &ocl_.b_csr_syn, &ocl_.b_e_ij,        &ocl_.b_shadow_w,
             };
-            for ( void* m : mems )
+            for ( void** const mp : mems )
             {
-                if ( m != nullptr )
-                {
-                    clReleaseMemObject( static_cast<cl_mem>( m ) );
-                }
+                biocore::ocl::release_mem( *mp );
             }
-            const std::array<void*, 5> kernels = {
-                ocl_.k_zero, ocl_.k_step, ocl_.k_scatter, ocl_.k_trace, ocl_.k_plast,
-            };
-            for ( void* k : kernels )
-            {
-                if ( k != nullptr )
-                {
-                    clReleaseKernel( static_cast<cl_kernel>( k ) );
-                }
-            }
-            if ( ocl_.program != nullptr )
-            {
-                clReleaseProgram( static_cast<cl_program>( ocl_.program ) );
-            }
-            if ( ocl_.queue != nullptr )
-            {
-                clFinish( static_cast<cl_command_queue>( ocl_.queue ) );
-                clReleaseCommandQueue( static_cast<cl_command_queue>( ocl_.queue ) );
-            }
-            if ( ocl_.context != nullptr )
-            {
-                clReleaseContext( static_cast<cl_context>( ocl_.context ) );
-            }
+            release_ocl_kernels();
+            biocore::ocl::release_program( ocl_.program );
+            biocore::ocl::release_queue( ocl_.queue, true );
+            biocore::ocl::release_context( ocl_.context );
             ocl_ = OclHandles {};
         }
 
@@ -934,13 +817,9 @@ namespace biocore
             const std::array<void**, 5> kptrs = {
                 &ocl_.k_zero, &ocl_.k_step, &ocl_.k_scatter, &ocl_.k_trace, &ocl_.k_plast,
             };
-            for ( void** kp : kptrs )
+            for ( void** const kp : kptrs )
             {
-                if ( *kp != nullptr )
-                {
-                    clReleaseKernel( static_cast<cl_kernel>( *kp ) );
-                    *kp = nullptr;
-                }
+                biocore::ocl::release_kernel( *kp );
             }
         }
 

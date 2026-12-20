@@ -14,6 +14,7 @@
 
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/hybrid_bridge.hpp"
+#include "biocore/ocl_helpers.hpp"
 #include "biocore/ocl_kernel_abi.hpp"
 
 namespace biocore
@@ -32,45 +33,26 @@ namespace biocore
 
         bool resolve_t1_cadence( const float t1_dt_ms, uint32_t& out_steps_per_t1 ) noexcept
         {
-            if ( t1_dt_ms == kAdexDt05Ms )
+            AdexDtConstants dtc {};
+            if ( !resolve_adex_dt_constants( t1_dt_ms, dtc ) )
             {
-                out_steps_per_t1 = 1u;
-                return true;
+                return false;
             }
-            if ( t1_dt_ms == kAdexDt10Ms )
-            {
-                out_steps_per_t1 = 2u;
-                return true;
-            }
-            return false;
+            out_steps_per_t1 = dtc.t0_steps_per_t1;
+            return true;
         }
 
 #if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
         std::size_t round_up_wg( const uint32_t count ) noexcept
         {
-            const std::size_t n = static_cast<std::size_t>( count );
-            const std::size_t rem = n % kBridgeLocalSize;
-            return ( rem == 0u ) ? n : ( n + ( kBridgeLocalSize - rem ) );
+            return biocore::ocl::round_up_wg( static_cast<std::size_t>( count ), kBridgeLocalSize );
         }
 
-        bool verify_kernel_args( cl_kernel k, const uint32_t expected_args ) noexcept
-        {
-            cl_uint num_args = 0u;
-            const cl_int err = clGetKernelInfo( k, CL_KERNEL_NUM_ARGS, sizeof( num_args ), &num_args, nullptr );
-            return ( err == CL_SUCCESS ) && ( num_args == expected_args );
-        }
-
-        template <typename T>
-        bool set_arg( void* k_ptr, const cl_uint idx, const T& val ) noexcept
-        {
-            return clSetKernelArg( static_cast<cl_kernel>( k_ptr ), idx, sizeof( T ), &val ) == CL_SUCCESS;
-        }
-
-        bool set_mem_arg( void* k_ptr, const cl_uint idx, void* mem_ptr ) noexcept
-        {
-            cl_mem m = static_cast<cl_mem>( mem_ptr );
-            return clSetKernelArg( static_cast<cl_kernel>( k_ptr ), idx, sizeof( cl_mem ), &m ) == CL_SUCCESS;
-        }
+        using biocore::ocl::release_kernel;
+        using biocore::ocl::release_mem;
+        using biocore::ocl::set_arg;
+        using biocore::ocl::set_mem_arg;
+        using biocore::ocl::verify_kernel_args;
 
         bool retain_mem_into( void* src, void*& dst ) noexcept
         {
@@ -84,24 +66,6 @@ namespace biocore
             }
             dst = src;
             return true;
-        }
-
-        void release_mem( void*& ptr ) noexcept
-        {
-            if ( ptr != nullptr )
-            {
-                clReleaseMemObject( static_cast<cl_mem>( ptr ) );
-                ptr = nullptr;
-            }
-        }
-
-        void release_kernel( void*& ptr ) noexcept
-        {
-            if ( ptr != nullptr )
-            {
-                clReleaseKernel( static_cast<cl_kernel>( ptr ) );
-                ptr = nullptr;
-            }
         }
 
         bool queue_matches_context_and_in_order( cl_command_queue q, cl_context expected_ctx ) noexcept
