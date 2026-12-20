@@ -19,7 +19,14 @@ namespace ipc
     inline constexpr uint32_t kIpcMagic = 0x4C414931u;             // "LAI1"
     inline constexpr uint32_t kIpcAbiVersion = 2u;
     inline constexpr uint32_t kTelemetryMagic = 0x4C544531u;       // "LTE1"
-    inline constexpr uint32_t kTelemetryAbiVersion = 2u;
+    inline constexpr uint32_t kTelemetryAbiVersion = 3u;
+    inline constexpr uint32_t kTelemExtInvariants = 1u << 0u;
+    inline constexpr uint32_t kTelemExtTier1 = 1u << 1u;
+    inline constexpr uint32_t kTelemExtBg = 1u << 2u;
+    inline constexpr uint32_t kTelemExtCurator = 1u << 3u;
+    inline constexpr uint32_t kTelemExtSocialReward = 1u << 4u;
+    inline constexpr uint32_t kTelemExtVoice = 1u << 5u;
+    inline constexpr uint32_t kTelemExtBionSlot = 1u << 6u;
     inline constexpr uint32_t kCurioMagic = 0x43555231u;           // "CUR1"
     inline constexpr uint32_t kCurioMaxPayloadBytes = 30720u;      // Header(32B) + Payload <= 32 KiB
     inline constexpr uint32_t kRingPayloadMaxBytes = 248u;
@@ -586,9 +593,74 @@ namespace ipc
         uint32_t curiosity_enabled;
         uint32_t curiosity_facts_today;
         float biocore_time_scale;  // 1.0 = normal RT; < 1.0 = DegradedSlowTime; 0.0 = DegradedFreeze
-        uint32_t padding_to_4096[977];
+        // ABI v3 Bio-AI extensions (172 B = 43 x uint32_t words, zero implicit padding, 0 PII)
+        // Tier 0 invariants & watchdogs (24 B)
+        uint32_t inv_flags;
+        uint32_t inv_fault_count;
+        uint32_t inv_first_fault_comp;
+        float inv_max_abs_vm;
+        float inv_max_abs_dv_dt;
+        float inv_min_ion_conc;
+        // Tier 1 AdEx & Hybrid Bridge (24 B)
+        uint32_t t1_active_neurons;
+        uint32_t t1_spike_count;
+        uint32_t t1_sat_flag;
+        uint32_t t1_ticks_bridged;
+        float t1_firing_rate_pct;
+        uint8_t t1_mode;
+        uint8_t t1_stepped;
+        uint16_t t1_pad;
+        // Basal Ganglia gating (20 B)
+        uint8_t bg_action;
+        uint8_t bg_conflict_brake;
+        uint16_t bg_pad;
+        float bg_rpe;
+        float bg_theta_go;
+        float bg_stn_global;
+        float bg_mean_go;
+        // CuratorVoice gating & backoff (20 B)
+        uint8_t curator_directive;
+        uint8_t curator_tone_tag;
+        uint8_t curator_backoff_stage;
+        uint8_t curator_proactive_allowed;
+        uint32_t curator_hourly_count;
+        uint32_t curator_daily_curiosity_count;
+        float curator_voice_energy;
+        uint32_t curator_cooldown_rem_ms;
+        // Social reward & DA-STDP gate (24 B)
+        uint32_t sr_popped;
+        uint32_t sr_accepted;
+        uint32_t sr_clamped;
+        uint32_t sr_rejected;
+        uint32_t da_stdp_gate_active;
+        uint32_t sr_pad;
+        // Voice CORE_2 / ALSA / VAD / barge-in (52 B)
+        uint8_t voice_state;
+        uint8_t voice_models_loaded;
+        uint8_t voice_speech_active;
+        uint8_t voice_running;
+        uint32_t voice_mem_avail_kib;
+        uint32_t voice_kws_runs;
+        uint32_t voice_asr_runs;
+        uint32_t voice_tts_chunks;
+        uint32_t voice_barge_in_aborts;
+        uint32_t voice_lazy_load_denials;
+        uint32_t voice_barge_in_last_us;
+        uint32_t voice_barge_in_max_us;
+        uint32_t voice_alsa_frames_dropped;
+        uint32_t voice_alsa_xruns;
+        uint32_t voice_vad_wake_triggers;
+        uint32_t voice_vad_silence_ms;
+        // .bion A/B slot, governor & populated-group bitmask (8 B)
+        uint8_t bion_active_slot;
+        uint8_t bion_horizon_reason;
+        uint8_t gov_state;
+        uint8_t bion_pad;
+        uint32_t ext_flags;
+        uint32_t padding_to_4096[934];
     };
     static_assert( sizeof( TelemetrySnapshotShm ) == 4096 && offsetof( TelemetrySnapshotShm, seq ) == 0 );
+    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 360u );
     static_assert( sizeof( SeqlockBox<TelemetrySnapshotShm> ) == 4096 );
     static_assert( std::is_trivially_copyable_v<TelemetrySnapshotShm> );
 

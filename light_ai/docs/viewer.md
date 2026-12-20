@@ -178,3 +178,19 @@ Select-String -Path C:\mpv64\opt.log -Pattern "Could not set"
 # Check GPU and driver version
 Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion, DriverDate
 ```
+
+## Bio-AI Telemetry Endpoint (`light-ai-telemetry`)
+
+The standalone A55 HTTP/SSE telemetry daemon (`light-ai-telemetry`) exposes read-only, zero-PII Bio-AI snapshots from the 4 KiB POSIX seqlock SHM (`TelemetrySnapshotShm`, ABI v3):
+
+- `GET /health` -- liveness and SHM attach status (`{"status":"ok","shm_attached":true|false}`).
+- `GET /api/v1/snapshot` -- single ABI v3 JSON snapshot (Bearer token required when configured; `503` if SHM is unavailable). Includes neuromodulators, phases, topology, perf, temps, RSS, curiosity, Tier 0 invariants, Tier 1 AdEx/Hybrid Bridge, Basal Ganglia, `CuratorVoice`, social reward / `da_stdp_gate`, `light-ai-voice` (`CORE_2`/ALSA/VAD/barge-in), `.bion` A/B slot / `ext_flags`, and `cluster_spike_hz[16]`.
+- `GET /api/v1/stream` -- live Server-Sent Events (`event: telemetry`, up to 4 concurrent clients).
+
+```bash
+# Default bind_host is loopback (127.0.0.1:8088); access remotely via SSH tunnel
+# (or set bind_host to a LAN interface with a Bearer token in telemetry.conf):
+curl -sN -H "Authorization: Bearer <token>" http://127.0.0.1:8088/api/v1/stream
+```
+
+Live daemon population of `TelemetrySnapshotShm` from `light_ai` and `light-ai-voice` is wired in `PR-W5-01` (`PR-RUNTIME-DAEMON-1`).

@@ -26,6 +26,93 @@ namespace telemetry
             static_cast<void>( out.append( prefix ) );
             static_cast<void>( out.append_fixed4( v ) );
         }
+
+        void append_invariants_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"invariants":{"flags":)", snap.inv_flags );
+            append_kv_u64( out, R"(,"fault_count":)", snap.inv_fault_count );
+            append_kv_u64( out, R"(,"first_fault_comp":)", snap.inv_first_fault_comp );
+            append_kv_fixed4( out, R"(,"max_abs_vm":)", snap.inv_max_abs_vm );
+            append_kv_fixed4( out, R"(,"max_abs_dv_dt":)", snap.inv_max_abs_dv_dt );
+            append_kv_fixed4( out, R"(,"min_ion_conc":)", snap.inv_min_ion_conc );
+            static_cast<void>( out.append_char( '}' ) );
+        }
+
+        void append_tier1_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"tier1":{"active_neurons":)", snap.t1_active_neurons );
+            append_kv_u64( out, R"(,"spike_count":)", snap.t1_spike_count );
+            append_kv_u64( out, R"(,"sat_flag":)", snap.t1_sat_flag );
+            append_kv_u64( out, R"(,"ticks_bridged":)", snap.t1_ticks_bridged );
+            append_kv_fixed4( out, R"(,"firing_rate_pct":)", snap.t1_firing_rate_pct );
+            append_kv_u64( out, R"(,"mode":)", snap.t1_mode );
+            append_kv_u64( out, R"(,"stepped":)", snap.t1_stepped );
+            static_cast<void>( out.append_char( '}' ) );
+        }
+
+        void append_bg_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"bg":{"action":)", snap.bg_action );
+            append_kv_u64( out, R"(,"conflict_brake":)", snap.bg_conflict_brake );
+            append_kv_fixed4( out, R"(,"rpe":)", snap.bg_rpe );
+            append_kv_fixed4( out, R"(,"theta_go":)", snap.bg_theta_go );
+            append_kv_fixed4( out, R"(,"stn_global":)", snap.bg_stn_global );
+            append_kv_fixed4( out, R"(,"mean_go":)", snap.bg_mean_go );
+            static_cast<void>( out.append_char( '}' ) );
+        }
+
+        void append_curator_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"curator":{"directive":)", snap.curator_directive );
+            append_kv_u64( out, R"(,"tone_tag":)", snap.curator_tone_tag );
+            append_kv_u64( out, R"(,"backoff_stage":)", snap.curator_backoff_stage );
+            append_kv_u64( out, R"(,"proactive_allowed":)", snap.curator_proactive_allowed );
+            append_kv_u64( out, R"(,"hourly_count":)", snap.curator_hourly_count );
+            append_kv_u64( out, R"(,"daily_curiosity_count":)", snap.curator_daily_curiosity_count );
+            append_kv_fixed4( out, R"(,"voice_energy":)", snap.curator_voice_energy );
+            append_kv_u64( out, R"(,"cooldown_rem_ms":)", snap.curator_cooldown_rem_ms );
+            static_cast<void>( out.append_char( '}' ) );
+        }
+
+        void append_social_reward_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"social_reward":{"popped":)", snap.sr_popped );
+            append_kv_u64( out, R"(,"accepted":)", snap.sr_accepted );
+            append_kv_u64( out, R"(,"clamped":)", snap.sr_clamped );
+            append_kv_u64( out, R"(,"rejected":)", snap.sr_rejected );
+            append_kv_u64( out, R"(,"da_stdp_gate":)", snap.da_stdp_gate_active );
+            static_cast<void>( out.append_char( '}' ) );
+        }
+
+        void append_voice_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"voice":{"state":)", snap.voice_state );
+            append_kv_u64( out, R"(,"models_loaded":)", snap.voice_models_loaded );
+            append_kv_u64( out, R"(,"speech_active":)", snap.voice_speech_active );
+            append_kv_u64( out, R"(,"running":)", snap.voice_running );
+            append_kv_u64( out, R"(,"mem_avail_kib":)", snap.voice_mem_avail_kib );
+            append_kv_u64( out, R"(,"kws_runs":)", snap.voice_kws_runs );
+            append_kv_u64( out, R"(,"asr_runs":)", snap.voice_asr_runs );
+            append_kv_u64( out, R"(,"tts_chunks":)", snap.voice_tts_chunks );
+            append_kv_u64( out, R"(,"barge_in_aborts":)", snap.voice_barge_in_aborts );
+            append_kv_u64( out, R"(,"lazy_load_denials":)", snap.voice_lazy_load_denials );
+            append_kv_u64( out, R"(,"barge_in_last_us":)", snap.voice_barge_in_last_us );
+            append_kv_u64( out, R"(,"barge_in_max_us":)", snap.voice_barge_in_max_us );
+            append_kv_u64( out, R"(,"alsa_frames_dropped":)", snap.voice_alsa_frames_dropped );
+            append_kv_u64( out, R"(,"alsa_xruns":)", snap.voice_alsa_xruns );
+            append_kv_u64( out, R"(,"vad_wake_triggers":)", snap.voice_vad_wake_triggers );
+            append_kv_u64( out, R"(,"vad_silence_ms":)", snap.voice_vad_silence_ms );
+            static_cast<void>( out.append_char( '}' ) );
+        }
+
+        void append_bion_slot_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"bion_slot":{"active_slot":)", snap.bion_active_slot );
+            append_kv_u64( out, R"(,"horizon_reason":)", snap.bion_horizon_reason );
+            append_kv_u64( out, R"(,"gov_state":)", snap.gov_state );
+            append_kv_u64( out, R"(,"ext_flags":)", snap.ext_flags );
+            static_cast<void>( out.append_char( '}' ) );
+        }
     }  // namespace
 
     std::string_view format_health_json_sv( const bool shm_attached ) noexcept
@@ -67,7 +154,15 @@ namespace telemetry
         append_kv_u64( out, R"(},"bion_generation_id":)", snap.bion_generation_id );
         append_kv_u64( out, R"(,"curiosity":{"enabled":)", snap.curiosity_enabled );
         append_kv_u64( out, R"(,"facts_today":)", snap.curiosity_facts_today );
-        static_cast<void>( out.append( R"(},"cluster_spike_hz":[)" ) );
+        static_cast<void>( out.append_char( '}' ) );
+        append_invariants_json( out, snap );
+        append_tier1_json( out, snap );
+        append_bg_json( out, snap );
+        append_curator_json( out, snap );
+        append_social_reward_json( out, snap );
+        append_voice_json( out, snap );
+        append_bion_slot_json( out, snap );
+        static_cast<void>( out.append( R"(,"cluster_spike_hz":[)" ) );
         for ( size_t i = 0u; i < std::size( snap.cluster_spike_hz ); ++i )
         {
             append_kv_fixed4( out, i > 0u ? std::string_view( "," ) : std::string_view(), snap.cluster_spike_hz[i] );
