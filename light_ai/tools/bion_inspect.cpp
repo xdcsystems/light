@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// tools/bion_inspect.cpp -- inspect and verify .bion v15 snapshots using core/ contracts only.
+// tools/bion_inspect.cpp -- inspect and verify .bion v15 and v16 snapshots using core/ contracts only.
 
 #include <charconv>
 #include <cstdint>
@@ -12,12 +12,11 @@
 #include <vector>
 
 #include "core/bion_format.hpp"
+#include "core/bion_format_v16.hpp"
 #include "core/file_io.hpp"
-#include "core/crc32c.hpp"
 
 namespace
 {
-    constexpr uint64_t kMaxBionFileBytes = 256ULL * 1024ULL * 1024ULL;
     constexpr int kExitOk = 0;
     constexpr int kExitError = 1;
     constexpr int kExitBadCli = 2;
@@ -103,7 +102,7 @@ namespace
 
     bool read_file_bytes( const std::string& path, std::vector<uint8_t>& out_bytes )
     {
-        const Status st = core::read_file_bytes( path, out_bytes, bion::kHeaderBytes, kMaxBionFileBytes );
+        const Status st = core::read_file_bytes( path, out_bytes, bion::kHeaderBytes, bion::kMaxBionFileBytes );
         if ( !st.ok() )
         {
             std::cerr << "Error: " << st.what() << ": " << path << "\n";
@@ -112,12 +111,12 @@ namespace
         return true;
     }
 
-    void print_sections( const bion::HeaderV15& hdr )
+    void print_sections_array( const bion::SectionEntry* const sections, const uint32_t count )
     {
         std::cout << "sections:\n";
-        for ( uint32_t i = 0U; i < bion::kSecCount; ++i )
+        for ( uint32_t i = 0U; i < count; ++i )
         {
-            const bion::SectionEntry& sec = hdr.sections[i];
+            const bion::SectionEntry& sec = sections[i];
             std::cout << "  [" << i << "] id=" << sec.section_id << " flags=0x" << std::hex << std::setw( 8 )
                       << std::setfill( '0' ) << sec.flags << std::dec << " offset=" << sec.offset_bytes
                       << " length=" << sec.length_bytes << " crc32c=0x" << std::hex << std::setw( 8 )
@@ -125,8 +124,12 @@ namespace
         }
     }
 
-    void print_header_summary( const bion::HeaderV15& hdr, const uint32_t computed_hdr_crc )
+    template <typename HeaderT>
+    void print_common_header( const HeaderT& hdr,
+                              const uint32_t sec_count,
+                              const uint32_t computed_hdr_crc )
     {
+        std::cout << "format_version: " << hdr.format_version << "\n";
         std::cout << "generation_id: " << hdr.generation_id << "\n";
         std::cout << "struct_schema_hash: 0x" << std::hex << std::setw( 16 ) << std::setfill( '0' )
                   << hdr.struct_schema_hash << std::dec << "\n";
@@ -138,11 +141,113 @@ namespace
         std::cout << std::setprecision( 12 ) << "m_total_ref_mol: [Na+=" << hdr.m_total_ref_mol[0]
                   << ", K+=" << hdr.m_total_ref_mol[1] << ", Ca2+=" << hdr.m_total_ref_mol[2]
                   << ", Cl-=" << hdr.m_total_ref_mol[3] << "]\n";
-        print_sections( hdr );
+        print_sections_array( hdr.sections, sec_count );
         std::cout << "header_crc32c: 0x" << std::hex << std::setw( 8 ) << std::setfill( '0' ) << hdr.header_crc32c
                   << " (computed: 0x" << std::setw( 8 ) << computed_hdr_crc << ")\n";
         std::cout << "total_file_crc32c: 0x" << std::setw( 8 ) << std::setfill( '0' ) << hdr.total_file_crc32c
                   << std::dec << "\n";
+    }
+
+    void print_horizon( const bion::BionHorizonContract& horizon )
+    {
+        std::cout << "horizon: start=" << horizon.certified_step_start
+                  << " valid_steps=" << horizon.valid_horizon_steps
+                  << " current=" << horizon.current_step_idx
+                  << " dt_sec=" << horizon.dt_sec
+                  << " max_ion_drift_certified=" << horizon.max_ion_drift_certified
+                  << " snapshot_reason=" << horizon.snapshot_reason
+                  << " backend_pair_mask=0x" << std::hex << horizon.backend_pair_mask << std::dec << "\n";
+    }
+
+    int check_horizon_exit( const bool has_horizon, const bion::BionHorizonContract& horizon )
+    {
+        if ( !has_horizon )
+        {
+            return kExitOk;
+        }
+        if ( horizon.snapshot_reason != bion::kSnapshotNormal )
+        {
+            std::cerr << "Quarantined snapshot: snapshot_reason=" << horizon.snapshot_reason << "\n";
+            return kExitHorizonOrQuarantine;
+        }
+        if ( !bion::horizon_contract_within_bounds( horizon ) )
+        {
+            std::cerr << "Horizon exceeded: current_step_idx=" << horizon.current_step_idx
+                      << " exceeds certified_step_start=" << horizon.certified_step_start
+                      << " + valid_horizon_steps=" << horizon.valid_horizon_steps << "\n";
+            return kExitHorizonOrQuarantine;
+        }
+        return kExitOk;
+    }
+
+    int inspect_v15( const std::vector<uint8_t>& bytes,
+                     const bool has_schema_hash,
+                     const uint64_t expected_schema_hash,
+                     const bool verify_only )
+    {
+        bion::HeaderV15 hdr{};
+        std::memcpy( &hdr, bytes.data(), sizeof( hdr ) );
+        if ( has_schema_hash )
+        {
+            const Status schema_status = bion::validate_schema_compatibility( hdr, expected_schema_hash );
+            if ( !schema_status.ok() )
+            {
+                std::cerr << "Error: schema hash mismatch: " << schema_status.what() << "\n";
+                return kExitError;
+            }
+        }
+        bool has_horizon = false;
+        bion::BionHorizonContract horizon{};
+        const Status horizon_status = bion::extract_horizon_contract_v15( bytes.data(), bytes.size(), has_horizon, horizon );
+        if ( !horizon_status.ok() )
+        {
+            std::cerr << "Error: invalid horizon contract: " << horizon_status.what() << "\n";
+            return kExitError;
+        }
+        if ( !verify_only )
+        {
+            print_common_header( hdr, bion::kSecCount, bion::compute_header_crc32c( hdr ) );
+            if ( has_horizon )
+            {
+                print_horizon( horizon );
+            }
+        }
+        return check_horizon_exit( has_horizon, horizon );
+    }
+
+    int inspect_v16( const std::vector<uint8_t>& bytes,
+                     const bool has_schema_hash,
+                     const uint64_t expected_schema_hash,
+                     const bool verify_only )
+    {
+        bion::HeaderV16 hdr{};
+        std::memcpy( &hdr, bytes.data(), sizeof( hdr ) );
+        if ( has_schema_hash )
+        {
+            const Status schema_status = bion::validate_schema_compatibility_v16( hdr, expected_schema_hash );
+            if ( !schema_status.ok() )
+            {
+                std::cerr << "Error: schema hash mismatch: " << schema_status.what() << "\n";
+                return kExitError;
+            }
+        }
+        bool has_horizon = false;
+        bion::BionHorizonContract horizon{};
+        const Status horizon_status = bion::extract_horizon_contract_v16( bytes.data(), bytes.size(), has_horizon, horizon );
+        if ( !horizon_status.ok() )
+        {
+            std::cerr << "Error: invalid horizon contract: " << horizon_status.what() << "\n";
+            return kExitError;
+        }
+        if ( !verify_only )
+        {
+            print_common_header( hdr, bion::kSecCountV16, bion::compute_header_crc32c_v16( hdr ) );
+            if ( has_horizon )
+            {
+                print_horizon( horizon );
+            }
+        }
+        return check_horizon_exit( has_horizon, horizon );
     }
 }  // namespace
 
@@ -165,65 +270,16 @@ int main( int argc, char** argv )
         return kExitError;
     }
 
-    const Status file_status = bion::validate_file_v15( bytes.data(), bytes.size() );
+    bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
+    const Status file_status = bion::validate_file_any( bytes.data(), bytes.size(), tag );
     if ( !file_status.ok() )
     {
-        std::cerr << "Error: invalid BION v15 file: " << file_status.what() << "\n";
+        std::cerr << "Error: invalid BION file: " << file_status.what() << "\n";
         return kExitError;
     }
-
-    bion::HeaderV15 hdr{};
-    std::memcpy( &hdr, bytes.data(), sizeof( hdr ) );
-
-    if ( has_schema_hash )
+    if ( tag == bion::BionFormatTag::V16 )
     {
-        const Status schema_status = bion::validate_schema_compatibility( hdr, expected_schema_hash );
-        if ( !schema_status.ok() )
-        {
-            std::cerr << "Error: schema hash mismatch: " << schema_status.what() << "\n";
-            return kExitError;
-        }
+        return inspect_v16( bytes, has_schema_hash, expected_schema_hash, verify_only );
     }
-
-    bool has_horizon = false;
-    bion::BionHorizonContract horizon{};
-    const Status horizon_status = bion::extract_horizon_contract_v15( bytes.data(), bytes.size(), has_horizon, horizon );
-    if ( !horizon_status.ok() )
-    {
-        std::cerr << "Error: invalid horizon contract: " << horizon_status.what() << "\n";
-        return kExitError;
-    }
-
-    const uint32_t computed_hdr_crc = core::crc32c( bytes.data(), bion::kHeaderBytes - 8U );
-    if ( !verify_only )
-    {
-        print_header_summary( hdr, computed_hdr_crc );
-        if ( has_horizon )
-        {
-            std::cout << "horizon: start=" << horizon.certified_step_start
-                      << " valid_steps=" << horizon.valid_horizon_steps
-                      << " current=" << horizon.current_step_idx
-                      << " dt_sec=" << horizon.dt_sec
-                      << " max_ion_drift_certified=" << horizon.max_ion_drift_certified
-                      << " snapshot_reason=" << horizon.snapshot_reason
-                      << " backend_pair_mask=0x" << std::hex << horizon.backend_pair_mask << std::dec << "\n";
-        }
-    }
-
-    if ( has_horizon )
-    {
-        if ( horizon.snapshot_reason != bion::kSnapshotNormal )
-        {
-            std::cerr << "Quarantined snapshot: snapshot_reason=" << horizon.snapshot_reason << "\n";
-            return kExitHorizonOrQuarantine;
-        }
-        if ( !bion::horizon_contract_within_bounds( horizon ) )
-        {
-            std::cerr << "Horizon exceeded: current_step_idx=" << horizon.current_step_idx
-                      << " exceeds certified_step_start=" << horizon.certified_step_start
-                      << " + valid_horizon_steps=" << horizon.valid_horizon_steps << "\n";
-            return kExitHorizonOrQuarantine;
-        }
-    }
-    return kExitOk;
+    return inspect_v15( bytes, has_schema_hash, expected_schema_hash, verify_only );
 }

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT
+// include/core/bion_format_v16.hpp
+// Binary schema (.bion v16) extending v15 with 64B-aligned Tier 1 AdEx sections,
+// one-way v15->v16 migration, unified v15/v16 validation, and reusable off-RT read scratch.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <vector>
+
+#include "core/bion_format.hpp"
+#include "core/status.hpp"
+
+namespace bion
+{
+    inline constexpr std::array<uint8_t, 8> kMagicV16 = { { 'B', 'I', 'O', 'N', 'V', '1', '6', '\0' } };
+    inline constexpr uint16_t kFormatVersionV16 = 16u;
+    inline constexpr uint32_t kHeaderBytesV16 = 384u;  // 6 * 64B, strictly 64-byte aligned
+
+    enum SectionIdV16 : uint32_t
+    {
+        kSecV16TopologyHines = 0,
+        kSecV16FastState = 1,
+        kSecV16Modifiers256Nt = 2,
+        kSecV16SlowBioCurator = 3,
+        kSecV16EpigeneticGrnPool = 4,
+        kSecTier1CsrTopology = 5,
+        kSecTier1AdexState = 6,
+        kSecTier1ShadowWeights = 7,
+        kSecCountV16 = 8,
+    };
+
+    enum class BionFormatTag : uint8_t
+    {
+        Unknown = 0,
+        V15 = 15,
+        V16 = 16,
+    };
+
+    struct alignas( 64 ) HeaderV16
+    {
+        uint8_t magic[8];                       // [0..8)    "BIONV16\0"
+        uint16_t format_version;                // [8..10)   16
+        uint16_t endian_marker;                 // [10..12)  0x1234
+        uint32_t header_bytes;                  // [12..16)  384
+        uint64_t generation_id;                 // [16..24)  monotonic A/B commit counter
+        uint64_t timestamp_utc_ns;              // [24..32)
+        uint64_t struct_schema_hash;            // [32..40)  FNV-1a base schema
+        uint64_t total_file_bytes;              // [40..48)  exact size on disk, 64B-aligned, <= kMaxBionFileBytes
+        uint16_t active_neurons;                // [48..50)  1..384 (Tier 0)
+        uint16_t active_compartments;           // [50..52)  <= 1920
+        uint16_t active_synapses;               // [52..54)  <= 16384
+        uint16_t min_axonal_delay_ticks;        // [54..56)
+        double m_total_ref_mol[4];              // [56..88)  [Na+, K+, Ca2+, Cl-]
+        SectionEntry sections[kSecCountV16];    // [88..344) 8 * 32 = 256 bytes
+        uint64_t reserved_zero[4];              // [344..376) MUST be 0; eliminates implicit tail padding
+        uint32_t header_crc32c;                 // [376..380) CRC32C over HeaderV16 bytes [0, 376)
+        uint32_t total_file_crc32c;             // [380..384) CRC32C over file bytes [384, total_file_bytes)
+    };
+    static_assert( sizeof( HeaderV16 ) == 384 );
+    static_assert( offsetof( HeaderV16, sections ) == 88 );
+    static_assert( offsetof( HeaderV16, reserved_zero ) == 344 );
+    static_assert( offsetof( HeaderV16, header_crc32c ) == 376 );
+    static_assert( offsetof( HeaderV16, total_file_crc32c ) == 380 );
+    static_assert( std::is_trivially_copyable_v<HeaderV16> );
+
+    struct Tier1SectionBlobs
+    {
+        const uint8_t* csr_data = nullptr;
+        uint64_t csr_bytes = 0uLL;
+        const uint8_t* adex_data = nullptr;
+        uint64_t adex_bytes = 0uLL;
+        const uint8_t* shadow_data = nullptr;
+        uint64_t shadow_bytes = 0uLL;
+    };
+
+    // Reusable off-RT scratch read buffer (never shrinks capacity; avoids repeated heap churn).
+    struct BionReadScratch
+    {
+        std::vector<uint8_t> bytes;
+
+        Status reserve( size_t capacity_bytes ) noexcept;
+        void clear() noexcept { bytes.clear(); }
+        size_t capacity() const noexcept { return bytes.capacity(); }
+    };
+
+    // Version detection and non-cyclic CRC32C helpers for .bion v16.
+    BionFormatTag detect_bion_version( const uint8_t* file_bytes, uint64_t actual_file_bytes ) noexcept;
+    uint32_t compute_header_crc32c_v16( const HeaderV16& header ) noexcept;
+    uint32_t compute_total_file_crc32c_v16( const uint8_t* file_bytes, uint64_t total_file_bytes ) noexcept;
+
+    // Populates section_crc32c[0..7], header_crc32c ([0, 376)), and total_file_crc32c ([384, EOF)).
+    Status finalize_header_v16( HeaderV16& header, const uint8_t* file_bytes, uint64_t total_file_bytes ) noexcept;
+
+    // Strict validation helpers for .bion v16 and unified v15/v16 inspection.
+    Status validate_header_v16( const HeaderV16& header, uint64_t actual_file_bytes ) noexcept;
+    Status validate_file_v16( const uint8_t* file_bytes, uint64_t actual_file_bytes ) noexcept;
+    Status validate_schema_compatibility_v16( const HeaderV16& header, uint64_t expected_schema_hash ) noexcept;
+    Status extract_horizon_contract_v16( const uint8_t* file_bytes,
+                                         uint64_t actual_file_bytes,
+                                         bool& out_present,
+                                         BionHorizonContract& out_contract ) noexcept;
+    Status validate_file_any( const uint8_t* file_bytes,
+                              uint64_t actual_file_bytes,
+                              BionFormatTag& out_tag ) noexcept;
+
+    // One-way migration v15 -> v16:
+    // - Fails closed with Errc::Unsupported on v16 input (zero mutation of out_v16).
+    // - Preserves src_hdr.generation_id; callers must increment HeaderV16::generation_id and
+    //   re-run finalize_header_v16 before writing the result via BionAbWriter::write_next_slot.
+    Status migrate_v15_to_v16( const uint8_t* src_v15,
+                               uint64_t src_len,
+                               const Tier1SectionBlobs& tier1,
+                               std::vector<uint8_t>& out_v16 ) noexcept;
+
+    // Explicit fail-closed helper for any v16 -> v15 downgrade attempt.
+    Status reject_v16_to_v15_downgrade( const uint8_t* src, uint64_t src_len ) noexcept;
+}  // namespace bion

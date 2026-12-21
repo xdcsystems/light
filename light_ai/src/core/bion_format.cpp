@@ -3,6 +3,7 @@
 // Non-cyclic CRC32C calculation and strict structural validation for .bion v15 snapshots.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <limits>
 
 #include "core/bion_format.hpp"
+#include "core/bion_format_v16.hpp"
 #include "core/bit_cast.hpp"
 #include "core/crc32c.hpp"
 
@@ -87,6 +89,11 @@ namespace
 
     Status validate_header_metadata( const bion::HeaderV15& header, const uint64_t actual_file_bytes ) noexcept
     {
+        if ( std::memcmp( header.magic, bion::kMagicV16.data(), bion::kMagicV16.size() ) == 0 &&
+             header.format_version == bion::kFormatVersionV16 )
+        {
+            return make_status( Errc::Unsupported, "bion v16 cannot be downgraded to v15" );
+        }
         if ( std::memcmp( header.magic, bion::kMagic.data(), bion::kMagic.size() ) != 0 )
         {
             return make_status( Errc::Invalid, "bion v15 magic mismatch" );
@@ -103,8 +110,8 @@ namespace
         {
             return make_status( Errc::Invalid, "bion v15 header_bytes must be 256" );
         }
-        if ( header.total_file_bytes != actual_file_bytes || actual_file_bytes < bion::kHeaderBytes ||
-             ( actual_file_bytes % bion::kSectionAlignBytes ) != 0u )
+        if ( actual_file_bytes > bion::kMaxBionFileBytes || header.total_file_bytes != actual_file_bytes ||
+             actual_file_bytes < bion::kHeaderBytes || ( actual_file_bytes % bion::kSectionAlignBytes ) != 0u )
         {
             return make_status( Errc::Invalid, "bion v15 total_file_bytes invalid or unaligned" );
         }
@@ -209,6 +216,10 @@ namespace bion
         if ( file_bytes == nullptr || actual_file_bytes < kHeaderBytes )
         {
             return make_status( Errc::Invalid, "bion v15 buffer too small" );
+        }
+        if ( actual_file_bytes > kMaxBionFileBytes )
+        {
+            return make_status( Errc::Invalid, "bion v15 file exceeds 64 MiB cap" );
         }
 
         HeaderV15 header{};

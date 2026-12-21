@@ -140,6 +140,7 @@ add_executable(light_ai
     src/core/status.cpp
     src/core/crc32c.cpp
     src/core/bion_format.cpp
+    src/core/bion_format_v16.cpp
     src/core/thermal_policy.cpp
     src/core/geometry.cpp
     src/npu/rknn_engine.cpp
@@ -240,6 +241,7 @@ target_compile_options(person_jitter PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI
 add_executable(bion_inspect
     tools/bion_inspect.cpp
     src/core/bion_format.cpp
+    src/core/bion_format_v16.cpp
     src/core/crc32c.cpp
 )
 target_include_directories(bion_inspect PRIVATE include)
@@ -248,6 +250,7 @@ target_compile_options(bion_inspect PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_
 add_executable(gen0_seed_writer
     tools/gen0_seed_writer.cpp
     src/core/bion_format.cpp
+    src/core/bion_format_v16.cpp
     src/core/crc32c.cpp
     src/core/audit_log.cpp
     src/core/status.cpp
@@ -260,6 +263,7 @@ target_compile_options(gen0_seed_writer PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp
+    src/core/bion_format_v16.cpp
     src/core/crc32c.cpp
     src/core/audit_log.cpp
     src/core/thermal_policy.cpp
@@ -300,6 +304,7 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
     add_executable(biocore_mali_bench
         tools/biocore_mali_bench.cpp
         src/core/bion_format.cpp
+        src/core/bion_format_v16.cpp
         src/core/crc32c.cpp
         src/core/audit_log.cpp
     )
@@ -310,6 +315,7 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
     add_executable(adex_tier1_bench
         tools/adex_tier1_bench.cpp
         src/core/bion_format.cpp
+        src/core/bion_format_v16.cpp
         src/core/crc32c.cpp
         src/core/audit_log.cpp
     )

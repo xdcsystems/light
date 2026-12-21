@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // externals/biocore/src/bion_ab_writer.cpp
-// POSIX atomic A/B .bion v15 writer and Recovery Ladder implementation.
+// POSIX atomic A/B .bion v15/v16 writer and Recovery Ladder implementation.
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -29,12 +29,9 @@
 namespace
 {
     constexpr uint32_t kMaxEintrRetries = 64u;
-    constexpr uint64_t kMaxBionFileBytes = 64uLL * 1024uLL * 1024uLL;  // 64 MiB upper cap for .bion snapshots
 
-    // Stack path buffers: 1 KiB each keeps the deepest recovery chain (recover_latest -> scan_best_backup_file) near
-    // 4 KiB of stack instead of 16-20 KiB with PATH_MAX; longer configured directories are rejected as Invalid.
-    constexpr size_t kBionPathBufBytes = 1024u;
-    using PathBuf = std::array<char, kBionPathBufBytes>;
+    using biocore::detail::BackupScanState;
+    using biocore::detail::PathBuf;
 
     // dir + ['/'] + name + NUL into out without heap allocation. False (out = "") when dir or name is empty, either one
     // holds an embedded NUL, or the joined path with its terminator does not fit in N bytes.
@@ -253,7 +250,7 @@ namespace
         }
 
         const auto file_bytes = static_cast<uint64_t>( st.st_size );
-        if ( file_bytes > kMaxBionFileBytes )
+        if ( file_bytes > bion::kMaxBionFileBytes )
         {
             return make_status( Errc::Invalid, "bion_ab_writer file exceeds maximum .bion size" );
         }
@@ -284,44 +281,111 @@ namespace
         }
     }
 
-    Status try_load_validated_file( const char* const path,
-                                    const uint64_t expected_schema_hash,
-                                    std::vector<uint8_t>& out_bytes,
-                                    bion::HeaderV15& out_hdr ) noexcept
+    Status copy_bytes_buf( const std::vector<uint8_t>& src, std::vector<uint8_t>& dst ) noexcept
     {
-        const Status rd = read_whole_file( path, out_bytes );
-        if ( !rd.ok() )
+        try
         {
-            return rd;
+            dst.assign( src.begin(), src.end() );
+            return {};
         }
-        const Status vf = bion::validate_file_v15( out_bytes.data(), out_bytes.size() );
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "bion_ab_writer out of memory copying snapshot buffer" );
+        }
+    }
+
+    Status validate_header_metadata( const uint8_t* const data,
+                                     const bion::BionFormatTag tag,
+                                     const uint64_t expected_schema_hash,
+                                     uint64_t& out_gen ) noexcept
+    {
+        if ( tag == bion::BionFormatTag::V16 )
+        {
+            bion::HeaderV16 hdr{};
+            std::memcpy( &hdr, data, sizeof( hdr ) );
+            if ( expected_schema_hash != 0uLL )
+            {
+                const Status sc = bion::validate_schema_compatibility_v16( hdr, expected_schema_hash );
+                if ( !sc.ok() )
+                {
+                    return sc;
+                }
+            }
+            out_gen = hdr.generation_id;
+            return {};
+        }
+        bion::HeaderV15 hdr{};
+        std::memcpy( &hdr, data, sizeof( hdr ) );
+        if ( expected_schema_hash != 0uLL )
+        {
+            const Status sc = bion::validate_schema_compatibility( hdr, expected_schema_hash );
+            if ( !sc.ok() )
+            {
+                return sc;
+            }
+        }
+        out_gen = hdr.generation_id;
+        return {};
+    }
+
+    Status validate_snapshot_buffer( const uint8_t* const data,
+                                     const uint64_t len,
+                                     const uint64_t expected_schema_hash,
+                                     const bool require_quarantine,
+                                     bion::BionFormatTag& out_tag,
+                                     uint64_t& out_gen ) noexcept
+    {
+        bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
+        const Status vf = bion::validate_file_any( data, len, tag );
         if ( !vf.ok() )
         {
-            out_bytes.clear();
             return vf;
         }
         bool has_horizon = false;
         bion::BionHorizonContract horizon{};
-        const Status hst = bion::extract_horizon_contract_v15( out_bytes.data(), out_bytes.size(), has_horizon, horizon );
+        const Status hst = ( tag == bion::BionFormatTag::V16 )
+                               ? bion::extract_horizon_contract_v16( data, len, has_horizon, horizon )
+                               : bion::extract_horizon_contract_v15( data, len, has_horizon, horizon );
         if ( !hst.ok() )
         {
-            out_bytes.clear();
             return hst;
         }
-        if ( has_horizon && horizon.snapshot_reason != bion::kSnapshotNormal )
+        if ( require_quarantine && ( !has_horizon || horizon.snapshot_reason == bion::kSnapshotNormal ) )
         {
-            out_bytes.clear();
+            return make_status( Errc::Invalid, "quarantined postmortem requires non-Normal horizon contract" );
+        }
+        if ( !require_quarantine && has_horizon && horizon.snapshot_reason != bion::kSnapshotNormal )
+        {
             return make_status( Errc::Invalid, "bion_ab_writer refuses quarantined post-mortem snapshot" );
         }
-        std::memcpy( &out_hdr, out_bytes.data(), sizeof( out_hdr ) );
-        if ( expected_schema_hash != 0uLL )
+        uint64_t gen_id = 0uLL;
+        const Status mh = validate_header_metadata( data, tag, expected_schema_hash, gen_id );
+        if ( !mh.ok() )
         {
-            const Status sc = bion::validate_schema_compatibility( out_hdr, expected_schema_hash );
-            if ( !sc.ok() )
-            {
-                out_bytes.clear();
-                return sc;
-            }
+            return mh;
+        }
+        out_tag = tag;
+        out_gen = gen_id;
+        return {};
+    }
+
+    Status try_load_validated_file( const char* const path,
+                                    const uint64_t expected_schema_hash,
+                                    std::vector<uint8_t>& scratch_bytes,
+                                    bion::BionFormatTag& out_tag,
+                                    uint64_t& out_gen ) noexcept
+    {
+        const Status rd = read_whole_file( path, scratch_bytes );
+        if ( !rd.ok() )
+        {
+            return rd;
+        }
+        const Status vs =
+            validate_snapshot_buffer( scratch_bytes.data(), scratch_bytes.size(), expected_schema_hash, false, out_tag, out_gen );
+        if ( !vs.ok() )
+        {
+            scratch_bytes.clear();
+            return vs;
         }
         return {};
     }
@@ -343,6 +407,7 @@ namespace
     // Commits a validated A/B slot into out. The path copy is the only fallible step and runs before out is touched.
     Status adopt_loaded_slot( const char* const path,
                               const biocore::BionSlotId slot,
+                              const bion::BionFormatTag tag,
                               const uint64_t generation_id,
                               std::vector<uint8_t>& bytes,
                               biocore::BionRecoveryResult& out ) noexcept
@@ -355,6 +420,7 @@ namespace
         }
         out.source = ( slot == biocore::BionSlotId::SlotB ) ? biocore::RecoverySource::SlotB : biocore::RecoverySource::SlotA;
         out.active_slot = slot;
+        out.format_tag = tag;
         out.generation_id = generation_id;
         out.loaded_path = std::move( picked_path );
         out.bytes = std::move( bytes );
@@ -374,6 +440,42 @@ namespace
         return st.code() == Errc::Unsupported || st.code() == Errc::Failed || st.code() == Errc::NoMemory;
     }
 
+    // Fail closed if a v15 snapshot has generation >= a valid v16 snapshot (prevents silent v16 -> v15 downgrade).
+    Status check_mixed_format_downgrade( const bion::BionFormatTag tag_a,
+                                         const uint64_t gen_a,
+                                         const bion::BionFormatTag tag_b,
+                                         const uint64_t gen_b ) noexcept
+    {
+        if ( tag_a == bion::BionFormatTag::V16 && tag_b == bion::BionFormatTag::V15 && gen_b >= gen_a )
+        {
+            return make_status( Errc::Unsupported, "bion_ab_writer refuses mixed-format v16 to v15 downgrade" );
+        }
+        if ( tag_b == bion::BionFormatTag::V16 && tag_a == bion::BionFormatTag::V15 && gen_a >= gen_b )
+        {
+            return make_status( Errc::Unsupported, "bion_ab_writer refuses mixed-format v16 to v15 downgrade" );
+        }
+        return {};
+    }
+
+    void track_backup_format_max( const bion::BionFormatTag tag,
+                                  const uint64_t gen_id,
+                                  bool& has_v16,
+                                  uint64_t& max_v16_gen,
+                                  bool& has_v15,
+                                  uint64_t& max_v15_gen ) noexcept
+    {
+        if ( tag == bion::BionFormatTag::V16 && ( !has_v16 || gen_id > max_v16_gen ) )
+        {
+            has_v16 = true;
+            max_v16_gen = gen_id;
+        }
+        if ( tag == bion::BionFormatTag::V15 && ( !has_v15 || gen_id > max_v15_gen ) )
+        {
+            has_v15 = true;
+            max_v15_gen = gen_id;
+        }
+    }
+
     // The error to report when no backup is valid: a schema mismatch outranks an I/O error (the order of readdir is random).
     Status worse_backup_error( const Status& seen, const Status& next ) noexcept
     {
@@ -381,12 +483,48 @@ namespace
         return replace ? next : seen;
     }
 
+    void consider_backup_entry( const std::string& backup_dir,
+                                const char* const name,
+                                const uint64_t expected_schema_hash,
+                                bion::BionReadScratch& scratch,
+                                BackupScanState& state ) noexcept
+    {
+        if ( !has_bion_suffix( name ) )
+        {
+            return;
+        }
+        PathBuf candidate{};
+        bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
+        uint64_t gen_id = 0uLL;
+        Status st = join_path_buf( backup_dir, name, candidate )
+                        ? try_load_validated_file( candidate.data(), expected_schema_hash, scratch.bytes, tag, gen_id )
+                        : make_status( Errc::Failed, "emmc_backup_dir entry path too long" );
+        if ( st.ok() )
+        {
+            track_backup_format_max( tag, gen_id, state.has_v16, state.max_v16_gen, state.has_v15, state.max_v15_gen );
+            if ( !state.found || gen_id > state.found_gen )
+            {
+                st = copy_bytes_buf( scratch.bytes, state.found_bytes );
+                if ( st.ok() )
+                {
+                    state.found = true;
+                    state.found_tag = tag;
+                    state.found_gen = gen_id;
+                    state.found_path = candidate;
+                }
+            }
+        }
+        state.fatal_seen = worse_backup_error( state.fatal_seen, st );
+    }
+
     // Best valid backup; Absent only when there is none at all or every file is corrupt. Unsupported / Failed / NoMemory
     // when no file is valid but one has another schema or cannot be read: the seed genome must not replace it silently.
     // The outputs are written only on success.
     Status scan_best_backup_file( const std::string& backup_dir,
                                   const uint64_t expected_schema_hash,
+                                  bion::BionReadScratch& scratch,
                                   std::string& best_path,
+                                  bion::BionFormatTag& best_tag,
                                   uint64_t& best_gen,
                                   std::vector<uint8_t>& best_bytes ) noexcept
     {
@@ -402,52 +540,36 @@ namespace
             return errno_status( ec, "cannot open emmc_backup_dir", errno );
         }
 
-        bool found = false;
-        uint64_t found_gen = 0uLL;
-        PathBuf found_path{};
-        std::vector<uint8_t> found_bytes;
-        Status fatal_seen{};
+        BackupScanState state;
         errno = 0;  // readdir returns nullptr both at the end and on an error
-        const dirent* ent = ::readdir( dir.get() );
-        while ( ent != nullptr )
+        for ( const dirent* ent = ::readdir( dir.get() ); ent != nullptr; ent = ::readdir( dir.get() ) )
         {
-            if ( has_bion_suffix( ent->d_name ) )
-            {
-                PathBuf candidate{};
-                std::vector<uint8_t> buf;
-                bion::HeaderV15 hdr{};
-                const Status st = join_path_buf( backup_dir, ent->d_name, candidate )
-                                      ? try_load_validated_file( candidate.data(), expected_schema_hash, buf, hdr )
-                                      : make_status( Errc::Failed, "emmc_backup_dir entry path too long" );
-                if ( st.ok() && ( !found || hdr.generation_id > found_gen ) )
-                {
-                    found = true;
-                    found_gen = hdr.generation_id;
-                    found_path = candidate;
-                    found_bytes = std::move( buf );
-                }
-                fatal_seen = worse_backup_error( fatal_seen, st );
-            }
+            consider_backup_entry( backup_dir, ent->d_name, expected_schema_hash, scratch, state );
             errno = 0;
-            ent = ::readdir( dir.get() );
         }
         if ( errno != 0 )
         {
-            fatal_seen = worse_backup_error( fatal_seen, errno_status( Errc::Failed, "cannot list emmc_backup_dir", errno ) );
+            state.fatal_seen =
+                worse_backup_error( state.fatal_seen, errno_status( Errc::Failed, "cannot list emmc_backup_dir", errno ) );
         }
-        if ( !found )
+        if ( state.has_v16 && state.has_v15 && state.max_v15_gen >= state.max_v16_gen )
         {
-            return fatal_seen.ok() ? make_status( Errc::Absent, "no valid .bion v15 backup found" ) : fatal_seen;
+            return make_status( Errc::Unsupported, "emmc_backup_dir contains v15 backup at or above v16 generation" );
+        }
+        if ( !state.found )
+        {
+            return state.fatal_seen.ok() ? make_status( Errc::Absent, "no valid .bion backup found" ) : state.fatal_seen;
         }
         std::string path_copy;
-        const Status cp = copy_path( found_path.data(), path_copy );
+        const Status cp = copy_path( state.found_path.data(), path_copy );
         if ( !cp.ok() )
         {
             return cp;
         }
         best_path = std::move( path_copy );
-        best_gen = found_gen;
-        best_bytes = std::move( found_bytes );
+        best_tag = state.found_tag;
+        best_gen = state.found_gen;
+        best_bytes = std::move( state.found_bytes );
         return {};
     }
 
@@ -619,6 +741,7 @@ namespace biocore
             return make_status( Errc::Busy, "bion_ab_writer existing slots require recover_latest before writes" );
         }
         active_slot_ = BionSlotId::None;
+        active_format_ = bion::BionFormatTag::Unknown;
         active_generation_id_ = 0uLL;
         has_generation_ = false;
         ready_for_writes_ = true;
@@ -696,34 +819,18 @@ namespace biocore
         {
             return make_status( Errc::Failed, "bion_ab_writer disarmed; run recover_latest or arm_fresh_state first" );
         }
-        const Status vf = bion::validate_file_v15( file_bytes, file_len );
-        if ( !vf.ok() )
+        bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
+        uint64_t gen_id = 0uLL;
+        const Status vs = validate_snapshot_buffer( file_bytes, file_len, config_.expected_schema_hash, false, tag, gen_id );
+        if ( !vs.ok() )
         {
-            return vf;
+            return vs;
         }
-        bion::BionHorizonContract contract {};
-        bool has_horizon = false;
-        const Status hst = bion::extract_horizon_contract_v15( file_bytes, file_len, has_horizon, contract );
-        if ( !hst.ok() )
+        if ( active_format_ == bion::BionFormatTag::V16 && tag == bion::BionFormatTag::V15 )
         {
-            return hst;
+            return make_status( Errc::Unsupported, "bion_ab_writer refuses v16 to v15 downgrade" );
         }
-        if ( has_horizon && ( contract.snapshot_reason != bion::kSnapshotNormal ) )
-        {
-            return make_status( Errc::Invalid, "bion_ab_writer refuses quarantined snapshot for canonical A/B slot" );
-        }
-
-        bion::HeaderV15 hdr{};
-        std::memcpy( &hdr, file_bytes, sizeof( hdr ) );
-        if ( config_.expected_schema_hash != 0uLL )
-        {
-            const Status sc = bion::validate_schema_compatibility( hdr, config_.expected_schema_hash );
-            if ( !sc.ok() )
-            {
-                return sc;
-            }
-        }
-        if ( has_generation_ && hdr.generation_id <= active_generation_id_ )
+        if ( has_generation_ && gen_id <= active_generation_id_ )
         {
             return make_status( Errc::Invalid, "bion_ab_writer generation_id must strictly increase" );
         }
@@ -747,11 +854,30 @@ namespace biocore
         }
 
         active_slot_ = target;
-        active_generation_id_ = hdr.generation_id;
+        active_format_ = tag;
+        active_generation_id_ = gen_id;
         has_generation_ = true;
         out_written_slot = target;
         return {};
     }
+
+    namespace
+    {
+        using detail::LoadedSlot;
+
+        LoadedSlot load_slot_candidate( const char* const path,
+                                        const uint64_t expected_schema_hash,
+                                        bion::BionReadScratch& scratch ) noexcept
+        {
+            LoadedSlot slot;
+            slot.st = try_load_validated_file( path, expected_schema_hash, scratch.bytes, slot.tag, slot.gen );
+            if ( slot.st.ok() )
+            {
+                slot.st = copy_bytes_buf( scratch.bytes, slot.bytes );
+            }
+            return slot;
+        }
+    }  // namespace
 
     Status BionAbWriter::recover_latest( BionRecoveryResult& out )
     {
@@ -766,30 +892,41 @@ namespace biocore
             return make_status( Errc::Invalid, "bion_ab_writer state_dir empty, holds NUL or too long for slot paths" );
         }
         cleanup_dangling_tmp_files( config_.state_dir.c_str() );
-        std::vector<uint8_t> bytes_a;
-        std::vector<uint8_t> bytes_b;
-        bion::HeaderV15 hdr_a{};
-        bion::HeaderV15 hdr_b{};
 
-        const Status st_a = try_load_validated_file( path_a.data(), config_.expected_schema_hash, bytes_a, hdr_a );
-        const Status st_b = try_load_validated_file( path_b.data(), config_.expected_schema_hash, bytes_b, hdr_b );
+        LoadedSlot slot_a = load_slot_candidate( path_a.data(), config_.expected_schema_hash, read_scratch_ );
+        LoadedSlot slot_b = load_slot_candidate( path_b.data(), config_.expected_schema_hash, read_scratch_ );
 
         // Fail-fast on I/O errors (EIO/EACCES) or schema/format mismatch without overwriting any existing slot.
-        if ( is_fatal_slot_error( st_a ) || is_fatal_slot_error( st_b ) )
+        if ( is_fatal_slot_error( slot_a.st ) )
         {
-            return is_fatal_slot_error( st_a ) ? st_a : st_b;
+            return slot_a.st;
+        }
+        if ( is_fatal_slot_error( slot_b.st ) )
+        {
+            return slot_b.st;
         }
 
-        if ( st_a.ok() || st_b.ok() )
+        if ( slot_a.st.ok() && slot_b.st.ok() )
         {
-            const bool pick_b = st_b.ok() && ( !st_a.ok() || hdr_b.generation_id > hdr_a.generation_id );
-            const Status adopted = pick_b ? adopt_loaded_slot( path_b.data(), BionSlotId::SlotB, hdr_b.generation_id, bytes_b, out )
-                                          : adopt_loaded_slot( path_a.data(), BionSlotId::SlotA, hdr_a.generation_id, bytes_a, out );
+            const Status dg = check_mixed_format_downgrade( slot_a.tag, slot_a.gen, slot_b.tag, slot_b.gen );
+            if ( !dg.ok() )
+            {
+                return dg;
+            }
+        }
+
+        if ( slot_a.st.ok() || slot_b.st.ok() )
+        {
+            const bool pick_b = slot_b.st.ok() && ( !slot_a.st.ok() || slot_b.gen > slot_a.gen );
+            const Status adopted =
+                pick_b ? adopt_loaded_slot( path_b.data(), BionSlotId::SlotB, slot_b.tag, slot_b.gen, slot_b.bytes, out )
+                       : adopt_loaded_slot( path_a.data(), BionSlotId::SlotA, slot_a.tag, slot_a.gen, slot_a.bytes, out );
             if ( !adopted.ok() )
             {
                 return adopted;
             }
             active_slot_ = out.active_slot;
+            active_format_ = out.format_tag;
             active_generation_id_ = out.generation_id;
             has_generation_ = true;
             ready_for_writes_ = true;
@@ -808,9 +945,11 @@ namespace biocore
     Status BionAbWriter::recover_from_emmc_backup( BionRecoveryResult& out )
     {
         std::string bk_path;
+        bion::BionFormatTag bk_tag = bion::BionFormatTag::Unknown;
         uint64_t bk_gen = 0uLL;
         std::vector<uint8_t> bk_bytes;
-        const Status bk_st = scan_best_backup_file( config_.emmc_backup_dir, config_.expected_schema_hash, bk_path, bk_gen, bk_bytes );
+        const Status bk_st = scan_best_backup_file(
+            config_.emmc_backup_dir, config_.expected_schema_hash, read_scratch_, bk_path, bk_tag, bk_gen, bk_bytes );
         if ( !bk_st.ok() )
         {
             return bk_st;
@@ -835,10 +974,12 @@ namespace biocore
         }
         out.source = RecoverySource::EmmcBackup;
         out.active_slot = restored_slot;
+        out.format_tag = bk_tag;
         out.generation_id = bk_gen;
         out.loaded_path = std::move( bk_path );
         out.bytes = std::move( bk_bytes );
         active_slot_ = restored_slot;
+        active_format_ = bk_tag;
         active_generation_id_ = bk_gen;
         has_generation_ = true;
         return {};
@@ -850,13 +991,19 @@ namespace biocore
         {
             return make_status( Errc::Absent, "bion_ab_writer no valid slot, backup, or seed genome available" );
         }
-        std::vector<uint8_t> seed_bytes;
-        bion::HeaderV15 seed_hdr{};
-        const Status seed_st =
-            try_load_validated_file( config_.seed_genome_path.c_str(), config_.expected_schema_hash, seed_bytes, seed_hdr );
+        bion::BionFormatTag seed_tag = bion::BionFormatTag::Unknown;
+        uint64_t seed_gen = 0uLL;
+        const Status seed_st = try_load_validated_file(
+            config_.seed_genome_path.c_str(), config_.expected_schema_hash, read_scratch_.bytes, seed_tag, seed_gen );
         if ( !seed_st.ok() )
         {
             return seed_st;
+        }
+        std::vector<uint8_t> seed_bytes;
+        const Status cb = copy_bytes_buf( read_scratch_.bytes, seed_bytes );
+        if ( !cb.ok() )
+        {
+            return cb;
         }
         std::string seed_path;
         const Status cp = copy_path( config_.seed_genome_path.c_str(), seed_path );
@@ -866,11 +1013,13 @@ namespace biocore
         }
         out.source = RecoverySource::SeedGenome;
         out.active_slot = BionSlotId::None;
-        out.generation_id = seed_hdr.generation_id;
+        out.format_tag = seed_tag;
+        out.generation_id = seed_gen;
         out.loaded_path = std::move( seed_path );
         out.bytes = std::move( seed_bytes );
         active_slot_ = BionSlotId::None;
-        active_generation_id_ = seed_hdr.generation_id;
+        active_format_ = seed_tag;
+        active_generation_id_ = seed_gen;
         has_generation_ = true;
         ready_for_writes_ = true;
         return {};
@@ -893,21 +1042,16 @@ namespace biocore
                                          const uint64_t file_len,
                                          std::string& out_path ) noexcept
     {
-        if ( file_bytes == nullptr || file_len < bion::kHeaderBytes || file_len > kMaxBionFileBytes )
+        if ( file_bytes == nullptr || file_len < bion::kHeaderBytes || file_len > bion::kMaxBionFileBytes )
         {
             return make_status( Errc::Invalid, "quarantined postmortem buffer invalid or exceeds cap" );
         }
-        const Status vf = bion::validate_file_v15( file_bytes, file_len );
-        if ( !vf.ok() )
+        bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
+        uint64_t gen_id = 0uLL;
+        const Status vs = validate_snapshot_buffer( file_bytes, file_len, 0uLL, true, tag, gen_id );
+        if ( !vs.ok() )
         {
-            return vf;
-        }
-        bion::BionHorizonContract contract {};
-        bool has_horizon = false;
-        const Status hst = bion::extract_horizon_contract_v15( file_bytes, file_len, has_horizon, contract );
-        if ( !hst.ok() || !has_horizon || contract.snapshot_reason == bion::kSnapshotNormal )
-        {
-            return make_status( Errc::Invalid, "quarantined postmortem requires non-Normal horizon contract" );
+            return vs;
         }
         PathBuf final_path {};
         PathBuf tmp_path {};
