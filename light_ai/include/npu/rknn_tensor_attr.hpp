@@ -22,6 +22,8 @@ namespace rknn_tensor
 {
     inline constexpr uint32_t kMaxTensorDims = 4u;
     inline constexpr size_t kPageSizeBytes = 4096u;
+    inline constexpr uint32_t kVisionEmbMinDim = 128u;
+    inline constexpr uint32_t kVisionEmbMaxDim = 512u;
 
     // Explicit RK3588 NPU core mask bit values matching rknn_core_mask in rknn_api.h.
     // RKNN_NPU_CORE_AUTO (0) is intentionally excluded and rejected fail-closed.
@@ -104,6 +106,48 @@ namespace rknn_tensor
         return {};
     }
 
+    // PR-W4-09 (AC-09-N5): Vision models must strictly run on CORE_0 / CORE_1 / CORE_0_1.
+    // CORE_2 is reserved for audio/voice; touching CORE_2 from vision risks rknpu v0.9.8 kernel#329.
+    constexpr bool is_valid_vision_core_mask( const unsigned mask ) noexcept
+    {
+        switch ( mask )
+        {
+            case kCoreMask0:
+            case kCoreMask1:
+            case kCoreMask01:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    inline Status validate_vision_core_mask( const unsigned mask ) noexcept
+    {
+        if ( mask == kCoreMaskAuto )
+        {
+            return make_status( Errc::Invalid, "vision core mask AUTO (0) is not allowed" );
+        }
+        if ( !is_valid_vision_core_mask( mask ) )
+        {
+            return make_status( Errc::Invalid, "vision core mask must be CORE_0, CORE_1, or CORE_0_1 (0 CORE_2)" );
+        }
+        return {};
+    }
+
+    // PR-W4-09: Fail-closed batch == 1 guard for batched (2D..4D) RKNN tensors.
+    inline Status validate_batch_one( const TensorAttrDesc& desc ) noexcept
+    {
+        if ( desc.n_dims < 1u || desc.n_dims > kMaxTensorDims )
+        {
+            return make_status( Errc::Unsupported, "tensor n_dims must be 1..4" );
+        }
+        if ( desc.n_dims >= 2u && desc.dims[0] != 1u )
+        {
+            return make_status( Errc::Unsupported, "tensor batch size must be 1" );
+        }
+        return {};
+    }
+
     constexpr size_t align_page_4k( const size_t bytes ) noexcept
     {
         const size_t mask = kPageSizeBytes - 1u;
@@ -142,6 +186,31 @@ namespace rknn_tensor
         return {};
     }
 
+    // PR-W4-09: Validates penultimate vision embedding output tensor (batch == 1, dim in [128, 512]).
+    // Never mutates out_dim on error.
+    inline Status validate_vision_embedding_output( const TensorAttrDesc& desc, uint32_t& out_dim ) noexcept
+    {
+        if ( const Status st = validate_batch_one( desc ); !st.ok() )
+        {
+            return st;
+        }
+        uint32_t elems = 0u;
+        if ( const Status st = compute_tensor_elems( desc, elems ); !st.ok() )
+        {
+            return st;
+        }
+        if ( elem_bytes_for( desc.type ) == 0u )
+        {
+            return make_status( Errc::Unsupported, "vision embedding dtype must be INT8/UINT8/FP16/FP32" );
+        }
+        if ( elems < kVisionEmbMinDim || elems > kVisionEmbMaxDim )
+        {
+            return make_status( Errc::Invalid, "vision embedding dim must be in [128, 512]" );
+        }
+        out_dim = elems;
+        return {};
+    }
+
     // Validates a 1D/2D/3D/4D INT8/UINT8/FP16/FP32 generic input tensor and computes its byte plan.
     // Never mutates out_plan on error.
     inline Status validate_generic_input( const TensorAttrDesc& desc, TensorBytePlan& out_plan ) noexcept
@@ -171,7 +240,7 @@ namespace rknn_tensor
         return {};
     }
 
-    // Validates a 4D RGB888 image input tensor (matching RGA 16-pixel stride alignment).
+    // Validates a 4D RGB888 image input tensor (batch == 1, matching RGA 16-pixel stride alignment).
     // Never mutates out_plan or out_row_px on error.
     inline Status validate_rgb888_input( const TensorAttrDesc& desc,
                                          const int in_w,
@@ -183,6 +252,10 @@ namespace rknn_tensor
         if ( desc.n_dims != 4u || in_w <= 0 || in_h <= 0 || in_c <= 0 )
         {
             return make_status( Errc::Unsupported, "input tensor is not 4-D NHWC/NCHW" );
+        }
+        if ( desc.dims[0] != 1u )
+        {
+            return make_status( Errc::Unsupported, "input batch size must be 1" );
         }
         if ( in_c != 3 )
         {

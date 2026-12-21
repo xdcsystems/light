@@ -106,6 +106,8 @@ void test_adex_tier1_soa( TestRun& t );
 void test_adex_tier1_event_qos( TestRun& t );
 void test_voice_sdr_zipformer( TestRun& t );
 void test_ec_index_calib_sprt( TestRun& t );
+void test_vision_latent_sdr( TestRun& t );
+void test_vision_latent_sdr_threads( TestRun& t );
 void test_hybrid_bridge( TestRun& t );
 void test_grn68( TestRun& t );
 void test_bio_engine_sleep( TestRun& t );
