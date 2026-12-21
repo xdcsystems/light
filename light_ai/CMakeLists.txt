@@ -369,9 +369,11 @@ add_executable(light-ai-voice
     src/audio/resampler_24k.cpp
     src/audio/speex_aec.cpp
     src/audio/vocos_istft.cpp
+    src/audio/voice_latent_bank.cpp
     src/audio/vad_trigger.cpp
     src/npu/rknn_engine.cpp
     src/core/status.cpp
+    src/core/crc32c.cpp
     src/sys/process_env.cpp
     src/sys/signal_waiter.cpp
     src/sys/cpu_affinity.cpp

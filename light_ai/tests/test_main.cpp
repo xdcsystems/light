@@ -114,6 +114,7 @@ int main( int argc, char** argv )
         { "audio_ring_vad", &test_audio_ring_vad },
         { "mel_frontend", &test_mel_frontend },
         { "voice_sink_vocos_aec", &test_voice_sink_vocos_aec },
+        { "voice_latent_bank", &test_voice_latent_bank },
         { "training_p0_p1", &test_training_p0_p1 },
         { "training_p2_curator", &test_training_p2_curator },
         { "telemetry", &test_telemetry },
