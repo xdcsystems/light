@@ -260,6 +260,14 @@ target_include_directories(gen0_seed_writer PRIVATE include)
 target_link_libraries(gen0_seed_writer PRIVATE light_ai::biocore_cpu)
 target_compile_options(gen0_seed_writer PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(adex_bottleneck_parity
+    tools/adex_bottleneck_parity.cpp
+    src/core/status.cpp
+)
+target_include_directories(adex_bottleneck_parity PRIVATE include)
+target_link_libraries(adex_bottleneck_parity PRIVATE light_ai::biocore_cpu)
+target_compile_options(adex_bottleneck_parity PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp

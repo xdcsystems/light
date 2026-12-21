@@ -19,6 +19,33 @@ namespace bion
     inline constexpr uint16_t kFormatVersionV16 = 16u;
     inline constexpr uint32_t kHeaderBytesV16 = 384u;  // 6 * 64B, strictly 64-byte aligned
 
+    // PR-W4-05 (.bion v16 r2): Tier 1 SoA int16/int32 + Q1.14 eligibility trailing metadata
+    // in kSecTier1AdexState (section 6). HeaderV16 stays 384 B with reserved_zero[4] == 0.
+    inline constexpr uint32_t kSecFlagTier1SoaInt16R2 = 1u << 0;
+    inline constexpr uint16_t kSchemaRevisionV16R1 = 1u;
+    inline constexpr uint16_t kSchemaRevisionV16R2 = 2u;
+    inline constexpr uint16_t kIntegratorModeEuler = 0u;
+    inline constexpr uint16_t kTier1SoaStateBytesPerNeuron = 12u;
+    inline constexpr uint16_t kTier1SoaSynBytesPerEdge = 4u;
+    inline constexpr uint16_t kTier1SoaEligFracBits = 14u;
+    inline constexpr uint32_t kTier1MetaR2Bytes = 32u;
+
+    struct alignas( 8 ) Tier1SchemaMetaV16R2
+    {
+        uint16_t schema_revision = kSchemaRevisionV16R2;
+        uint16_t integrator_mode = kIntegratorModeEuler;  // 0 = euler only (no dead branches)
+        uint32_t dt_us = 500u;                            // 500 us (dt=0.5 ms default per AC-05-N1)
+        uint16_t state_bytes_per_neuron = kTier1SoaStateBytesPerNeuron;
+        uint16_t syn_bytes_per_edge = kTier1SoaSynBytesPerEdge;
+        uint16_t elig_frac_bits = kTier1SoaEligFracBits;
+        uint16_t flags_zero = 0u;
+        uint32_t tier1_neurons = 0u;
+        uint32_t tier1_synapses = 0u;
+        uint64_t reserved_zero = 0uLL;
+    };
+    static_assert( sizeof( Tier1SchemaMetaV16R2 ) == kTier1MetaR2Bytes, "Tier1SchemaMetaV16R2 must be 32 bytes" );
+    static_assert( std::is_trivially_copyable_v<Tier1SchemaMetaV16R2>, "Tier1SchemaMetaV16R2 must be trivially copyable" );
+
     enum SectionIdV16 : uint32_t
     {
         kSecV16TopologyHines = 0,
@@ -98,6 +125,16 @@ namespace bion
     Status validate_header_v16( const HeaderV16& header, uint64_t actual_file_bytes ) noexcept;
     Status validate_file_v16( const uint8_t* file_bytes, uint64_t actual_file_bytes ) noexcept;
     Status validate_schema_compatibility_v16( const HeaderV16& header, uint64_t expected_schema_hash ) noexcept;
+    Status validate_schema_compatibility_v16( const uint8_t* file_bytes,
+                                              uint64_t actual_file_bytes,
+                                              uint64_t expected_schema_hash ) noexcept;
+    void serialize_tier1_meta_r2_le( const Tier1SchemaMetaV16R2& meta, uint8_t* out_32b ) noexcept;
+    void deserialize_tier1_meta_r2_le( const uint8_t* in_32b, Tier1SchemaMetaV16R2& out_meta ) noexcept;
+    Status validate_tier1_meta_r2( const Tier1SchemaMetaV16R2& meta ) noexcept;
+    Status extract_tier1_meta_v16( const uint8_t* file_bytes,
+                                   uint64_t actual_file_bytes,
+                                   bool& out_present,
+                                   Tier1SchemaMetaV16R2& out_meta ) noexcept;
     Status extract_horizon_contract_v16( const uint8_t* file_bytes,
                                          uint64_t actual_file_bytes,
                                          bool& out_present,

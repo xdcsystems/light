@@ -106,6 +106,7 @@ int main( int argc, char** argv )
         { "da_stdp_math", &test_da_stdp_math },
         { "basal_ganglia", &test_basal_ganglia },
         { "adex_tier1", &test_adex_tier1 },
+        { "adex_tier1_soa", &test_adex_tier1_soa },
         { "hybrid_bridge", &test_hybrid_bridge },
         { "grn68", &test_grn68 },
         { "bio_engine_sleep", &test_bio_engine_sleep },
