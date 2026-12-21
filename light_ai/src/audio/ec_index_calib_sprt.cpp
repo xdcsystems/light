@@ -292,6 +292,38 @@ void compute_intent_diff_weights( const uint32_t intent_id, const uint32_t inten
     }
 }
 
+Status compute_global_diff_table( const SdrCode* const sdrs, const uint32_t* const labels, const std::size_t count,
+                                  const uint32_t num_intents, const uint32_t min_records_per_intent,
+                                  std::array<std::array<float, kSdrDim>, kEcMaxIntents>& out_global_diff ) noexcept
+{
+    std::array<std::array<uint32_t, kSdrDim>, kEcMaxIntents> per_intent_bits {};
+    std::array<uint32_t, kSdrDim> total_bits {};
+    std::array<uint32_t, kEcMaxIntents> intent_counts {};
+
+    for ( std::size_t i = 0u; i < count; ++i )
+    {
+        if ( labels[i] >= num_intents )
+        {
+            return Status( Errc::Invalid, "label out of range" );
+        }
+        intent_counts[labels[i]] += 1u;
+        accumulate_bit_counts( sdrs[i], per_intent_bits[labels[i]] );
+        accumulate_bit_counts( sdrs[i], total_bits );
+    }
+    for ( uint32_t c = 0u; c < num_intents; ++c )
+    {
+        if ( intent_counts[c] == 0u || intent_counts[c] < min_records_per_intent )
+        {
+            return Status( Errc::Invalid, "insufficient records per intent" );
+        }
+    }
+    for ( uint32_t c = 0u; c < num_intents; ++c )
+    {
+        compute_intent_diff_weights( c, intent_counts[c], count, per_intent_bits, total_bits, out_global_diff[c] );
+    }
+    return Status {};
+}
+
 void compute_stratum_blended_diff( const SdrCode* const sdrs, const uint32_t* const labels, const std::size_t count,
                                    const uint32_t num_intents, const uint32_t group_id,
                                    const std::array<std::array<float, kSdrDim>, kEcMaxIntents>& global_diff,
@@ -664,11 +696,11 @@ Status run_single_dialogue_episode( const EcIndexTable& index, app::MemoryIndexB
                                     double& out_turn3_ms ) noexcept
 {
     const uint32_t target_intent = ep % index.config().num_intents;
-    const uint64_t key = 0x5100000000000000ULL + static_cast<uint64_t>( ep + 1u );
+    const uint64_t key = 0x5100000000000000ULL + static_cast<uint64_t>( ep ) + 1ULL;
     app::MemoryBridgeEntry rec {};
     rec.tier0_key = key;
     rec.tier1_attr_id = 100u + ep;
-    rec.sqlite_rowid = static_cast<int64_t>( ep + 1u );
+    rec.sqlite_rowid = static_cast<int64_t>( ep ) + 1LL;
     rec.payload_crc32c = 0xA05A0000u ^ ep;
     rec.source_trust = 1u;
     rec.context_modality = app::kMemoryModalityVoice;
@@ -847,37 +879,21 @@ Status EcIndexTable::train_out_lists( const SdrCode* const sdrs, const uint32_t*
     {
         return Status( Errc::Failed, "EC index not configured" );
     }
+    if ( cfg_.num_intents == 0u || cfg_.num_intents > kEcMaxIntents )
+    {
+        return Status( Errc::Invalid, "invalid num_intents" );
+    }
     if ( sdrs == nullptr || labels == nullptr || count == 0u )
     {
         return Status( Errc::Invalid, "empty training set" );
     }
 
-    std::array<std::array<uint32_t, kSdrDim>, kEcMaxIntents> per_intent_bits {};
-    std::array<uint32_t, kSdrDim> total_bits {};
-    std::array<uint32_t, kEcMaxIntents> intent_counts {};
-
-    for ( std::size_t i = 0u; i < count; ++i )
-    {
-        if ( labels[i] >= cfg_.num_intents )
-        {
-            return Status( Errc::Invalid, "label out of range" );
-        }
-        intent_counts[labels[i]] += 1u;
-        accumulate_bit_counts( sdrs[i], per_intent_bits[labels[i]] );
-        accumulate_bit_counts( sdrs[i], total_bits );
-    }
-    for ( uint32_t c = 0u; c < cfg_.num_intents; ++c )
-    {
-        if ( intent_counts[c] == 0u || intent_counts[c] < cfg_.min_records_per_intent )
-        {
-            return Status( Errc::Invalid, "insufficient records per intent" );
-        }
-    }
-
     std::array<std::array<float, kSdrDim>, kEcMaxIntents> global_diff {};
-    for ( uint32_t c = 0u; c < cfg_.num_intents; ++c )
+    const Status diff_st =
+        compute_global_diff_table( sdrs, labels, count, cfg_.num_intents, cfg_.min_records_per_intent, global_diff );
+    if ( !diff_st.ok() )
     {
-        compute_intent_diff_weights( c, intent_counts[c], count, per_intent_bits, total_bits, global_diff[c] );
+        return diff_st;
     }
 
     const uint32_t group_size = ceil_group_size( cfg_.s_max );
