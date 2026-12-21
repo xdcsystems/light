@@ -1,0 +1,48 @@
+[Unit]
+Description=light_ai Bio-AI Sandboxed Web Curiosity Service (A55, Allowlist + SSRF Guard)
+After=network-online.target light-ai-core.service
+Wants=network-online.target
+StartLimitIntervalSec=120s
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=light-ai-curiosity
+Group=light-ai
+RuntimeDirectory=light_ai_curiosity
+RuntimeDirectoryMode=0770
+UMask=0007
+ExecStart=/opt/light_ai/bin/light-ai-curiosity --allowlist /etc/light_ai/allowlist_curiosity.json --socket /run/light_ai_curiosity/curiosity.sock
+AllowedCPUs=0-3
+CPUAffinity=0 1 2 3
+CPUQuota=25%
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=16
+OOMScoreAdjust=900
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
