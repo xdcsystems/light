@@ -81,6 +81,23 @@ inline namespace BIOCORE_FLAVOUR_NS
             return static_cast<int16_t>( v );
         }
 
+        int32_t float_i_net_to_q8( const float i_pa, uint32_t& sat_flag ) noexcept
+        {
+            if ( !std::isfinite( i_pa ) )
+            {
+                sat_flag |= kSoaSatNonFinite;
+                return 0;
+            }
+            const double scaled = static_cast<double>( i_pa ) * static_cast<double>( kSoaIScale );
+            const double clamped =
+                std::clamp( scaled, -static_cast<double>( kMaxINetQ8 ), static_cast<double>( kMaxINetQ8 ) );
+            if ( clamped != scaled )
+            {
+                sat_flag |= kSoaSatI;
+            }
+            return static_cast<int32_t>( std::llround( clamped ) );
+        }
+
         int32_t clamp_i_net_q8( const int64_t v, uint32_t& sat_flag ) noexcept
         {
             if ( v > kMaxINetQ8 )
@@ -611,6 +628,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         }
         tick_ = 0u;
         sat_flag_ = 0u;
+        elig_dirty_ = false;
         spike_list_.clear();
         oracle_spike_list_.clear();
 #ifdef SNN_REF_FP32
@@ -677,12 +695,17 @@ inline namespace BIOCORE_FLAVOUR_NS
 
     void AdexTier1SoaCore::decay_and_pulse_eligibility() noexcept
     {
+        bool any_nonzero = false;
         // 1. Decay all Q1.14 eligibility traces via unified Q24 LUT (>> 24).
         for ( uint32_t e = 0u; e < n_edges_; ++e )
         {
             const int16_t sw = unpack_soa_shadow_w_q87( se_[e] );
             const int16_t elig = unpack_soa_elig_q114( se_[e] );
             const int16_t elig_dec = static_cast<int16_t>( apply_q24_decay( static_cast<int32_t>( elig ), lut_.decay_elig_q24 ) );
+            if ( elig_dec != 0 )
+            {
+                any_nonzero = true;
+            }
             se_[e] = pack_soa_se( sw, elig_dec );
         }
 
@@ -699,9 +722,14 @@ inline namespace BIOCORE_FLAVOUR_NS
                 const int16_t sw = unpack_soa_shadow_w_q87( se_[e] );
                 const int16_t elig = unpack_soa_elig_q114( se_[e] );
                 const int16_t elig_next = add_q114_sat( elig, inc, sat_flag_ );
+                if ( elig_next != 0 )
+                {
+                    any_nonzero = true;
+                }
                 se_[e] = pack_soa_se( sw, elig_next );
             }
         }
+        elig_dirty_ = any_nonzero;
     }
 
     void AdexTier1SoaCore::apply_dopamine_shadow_weights( const float da_clamped ) noexcept
@@ -873,22 +901,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         for ( uint32_t i = 0u; i < n_neurons_; ++i )
         {
             vw_[i] = pack_soa_vw( float_to_vm_q78( v_buf[i], sat_flag_ ), float_to_w_q114( w_buf[i], sat_flag_ ) );
-            if ( !std::isfinite( i_net_buf[i] ) )
-            {
-                sat_flag_ |= kSoaSatNonFinite;
-                i_net_[i] = 0;
-            }
-            else
-            {
-                const double i_scaled = static_cast<double>( i_net_buf[i] ) * static_cast<double>( kSoaIScale );
-                const double i_clamped =
-                    std::clamp( i_scaled, -static_cast<double>( kMaxINetQ8 ), static_cast<double>( kMaxINetQ8 ) );
-                if ( i_clamped != i_scaled )
-                {
-                    sat_flag_ |= kSoaSatI;
-                }
-                i_net_[i] = static_cast<int32_t>( std::llround( i_clamped ) );
-            }
+            i_net_[i] = float_i_net_to_q8( i_net_buf[i], sat_flag_ );
             const uint16_t lf = unpack_soa_last_fire_tick( ft_[i] );
             const uint8_t phi = unpack_soa_weyl_phi( ft_[i] );
             const uint8_t pt_dec =
@@ -902,6 +915,154 @@ inline namespace BIOCORE_FLAVOUR_NS
             const int32_t pt_next = static_cast<int32_t>( unpack_soa_post_trace_q26( ft_[idx] ) ) + kPostTraceSpikeQ26;
             const uint8_t pt_u8 = static_cast<uint8_t>( std::min<int32_t>( pt_next, 255 ) );
             ft_[idx] = pack_soa_ft( static_cast<uint16_t>( tick_ & 0xFFFFu ), phi, pt_u8 );
+        }
+    }
+
+    bool AdexTier1SoaCore::step_single_neuron_event( const uint32_t neuron_idx, const uint16_t tick_u16,
+                                                     bool& out_spiked ) noexcept
+    {
+        out_spiked = false;
+        if ( !initialized_ || ( neuron_idx >= n_neurons_ ) )
+        {
+            return false;
+        }
+        const uint32_t ft_old = ft_[neuron_idx];
+        const uint16_t last_ft = unpack_soa_last_fire_tick( ft_old );
+        const uint8_t phi = unpack_soa_weyl_phi( ft_old );
+        const uint8_t trace_old = unpack_soa_post_trace_q26( ft_old );
+        uint32_t trace_next = static_cast<uint32_t>( apply_q24_decay( static_cast<int32_t>( trace_old ), lut_.decay_post_q24 ) );
+        const int32_t i_ext = i_ext_q8_[neuron_idx];
+        bool spiked = false;
+        bool state_changed = false;
+        bool i_nonzero = false;
+
+#ifdef SNN_REF_FP32
+        const float dec = ( ref_i_net_[neuron_idx] >= 0.0f ) ? std::exp( -lut_.dt_ms / 5.0f ) : std::exp( -lut_.dt_ms / 2.5f );
+        ref_i_net_[neuron_idx] *= dec;
+        const float v_old = ref_v_[neuron_idx];
+        const float w_old = ref_w_[neuron_idx];
+        const float i_ext_pa = static_cast<float>( i_ext ) * kSoaInvIScale;
+        step_single_neuron_fp32( ref_v_[neuron_idx], ref_w_[neuron_idx], ref_i_net_[neuron_idx] + i_ext_pa, lut_.dt_ms, spiked );
+        const uint32_t vw_old = vw_[neuron_idx];
+        vw_[neuron_idx] =
+            pack_soa_vw( float_to_vm_q78( ref_v_[neuron_idx], sat_flag_ ), float_to_w_q114( ref_w_[neuron_idx], sat_flag_ ) );
+        i_net_[neuron_idx] = float_i_net_to_q8( ref_i_net_[neuron_idx], sat_flag_ );
+        state_changed = ( vw_[neuron_idx] != vw_old ) || ( std::fabs( ref_v_[neuron_idx] - v_old ) > 3e-4f ) ||
+                        ( std::fabs( ref_w_[neuron_idx] - w_old ) > 3e-3f );
+        i_nonzero = ( std::fabs( ref_i_net_[neuron_idx] ) > 1e-6f );
+#else
+        const int32_t i_old = i_net_[neuron_idx];
+        const uint32_t i_decay = ( i_old >= 0 ) ? lut_.decay_exc_q24 : lut_.decay_inh_q24;
+        const int32_t i_next = apply_q24_decay( i_old, i_decay );
+        i_net_[neuron_idx] = i_next;
+        const int64_t i_tot_q8 = static_cast<int64_t>( i_next ) + static_cast<int64_t>( i_ext );
+        const float i_total = static_cast<float>( i_tot_q8 ) * kSoaInvIScale;
+        const uint32_t vw_old = vw_[neuron_idx];
+        step_single_neuron_soa( vw_[neuron_idx], i_total, lut_.dt_ms, phi, enable_weyl_phase_, spiked, sat_flag_ );
+        state_changed = ( vw_[neuron_idx] != vw_old );
+        i_nonzero = ( i_next != 0 );
+#endif
+
+        uint16_t next_ft = last_ft;
+        if ( spiked )
+        {
+            out_spiked = true;
+            next_ft = tick_u16;
+            trace_next = std::min<uint32_t>( trace_next + static_cast<uint32_t>( kPostTraceSpikeQ26 ), 255u );
+        }
+        ft_[neuron_idx] = pack_soa_ft( next_ft, phi, static_cast<uint8_t>( trace_next ) );
+        return spiked || i_nonzero || ( i_ext != 0 ) || ( trace_next != 0u ) || state_changed;
+    }
+
+    void AdexTier1SoaCore::deliver_sparse_synapse( const uint32_t packed, std::vector<uint64_t>& next_active_bits,
+                                                   std::vector<uint32_t>& next_active_queue ) noexcept
+    {
+        const uint32_t dst = packed & kAdexSynDstMask;
+        if ( dst >= n_neurons_ )
+        {
+            return;
+        }
+        const uint32_t w_q = unpack_adex_weight_q( packed );
+        const bool is_inh = ( ( packed >> kAdexSynInhShift ) != 0u );
+#ifdef SNN_REF_FP32
+        const float w_pa = static_cast<float>( w_q ) * kAdexInvQScale;
+        ref_i_net_[dst] += is_inh ? -w_pa : w_pa;
+        i_net_[dst] = float_i_net_to_q8( ref_i_net_[dst], sat_flag_ );
+#else
+        const int64_t delta_q8 = is_inh ? -static_cast<int64_t>( w_q << 1u ) : static_cast<int64_t>( w_q << 1u );
+        i_net_[dst] = clamp_i_net_q8( static_cast<int64_t>( i_net_[dst] ) + delta_q8, sat_flag_ );
+#endif
+        const uint32_t word_idx = dst >> 6u;
+        const uint64_t bit_mask = uint64_t { 1u } << ( dst & 63u );
+        if ( ( word_idx < next_active_bits.size() ) && ( ( next_active_bits[word_idx] & bit_mask ) == 0uLL ) )
+        {
+            next_active_bits[word_idx] |= bit_mask;
+            if ( next_active_queue.size() < next_active_queue.capacity() )
+            {
+                next_active_queue.push_back( dst );
+            }
+        }
+    }
+
+    void AdexTier1SoaCore::scatter_sparse_spikes( const std::vector<uint32_t>& spikes, const uint32_t spike_count,
+                                                  const AdexTier1StepConfig& step_cfg,
+                                                  std::vector<uint64_t>& next_active_bits,
+                                                  std::vector<uint32_t>& next_active_queue ) noexcept
+    {
+        if ( !initialized_ || !step_cfg.recall_gate )
+        {
+            return;
+        }
+        const uint32_t count = std::min<uint32_t>( spike_count, static_cast<uint32_t>( spikes.size() ) );
+        for ( uint32_t k = 0u; k < count; ++k )
+        {
+            const uint32_t src = spikes[k];
+            if ( src >= n_neurons_ )
+            {
+                continue;
+            }
+            const uint32_t row_beg = csr_row_ptr_[src];
+            const uint32_t row_end = csr_row_ptr_[src + 1u];
+            for ( uint32_t e = row_beg; e < row_end; ++e )
+            {
+                deliver_sparse_synapse( csr_syn_packed_[e], next_active_bits, next_active_queue );
+            }
+        }
+    }
+
+    void AdexTier1SoaCore::advance_event_tick( const AdexTier1StepConfig& step_cfg,
+                                               const std::vector<uint32_t>& spikes, const uint32_t spike_count ) noexcept
+    {
+        if ( !initialized_ )
+        {
+            return;
+        }
+        ++tick_;
+        spike_list_.clear();
+#ifdef SNN_REF_FP32
+        ref_spike_list_.clear();
+#endif
+        const uint32_t count = std::min<uint32_t>( spike_count, static_cast<uint32_t>( spikes.size() ) );
+        for ( uint32_t k = 0u; k < count; ++k )
+        {
+            if ( spike_list_.size() < spike_list_.capacity() )
+            {
+                spike_list_.push_back( spikes[k] );
+            }
+#ifdef SNN_REF_FP32
+            if ( ref_spike_list_.size() < ref_spike_list_.capacity() )
+            {
+                ref_spike_list_.push_back( spikes[k] );
+            }
+#endif
+        }
+        if ( count > 0u )
+        {
+            elig_dirty_ = true;
+        }
+        if ( elig_dirty_ || step_cfg.write_gate )
+        {
+            apply_plasticity( step_cfg );
         }
     }
 

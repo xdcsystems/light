@@ -143,6 +143,7 @@ add_executable(light_ai_tests
     test_basal_ganglia.cpp
     test_adex_tier1.cpp
     test_adex_tier1_soa.cpp
+    test_adex_tier1_event_qos.cpp
     test_hybrid_bridge.cpp
     test_grn68.cpp
     test_bio_engine_sleep.cpp

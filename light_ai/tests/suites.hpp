@@ -103,6 +103,7 @@ void test_da_stdp_math( TestRun& t );
 void test_basal_ganglia( TestRun& t );
 void test_adex_tier1( TestRun& t );
 void test_adex_tier1_soa( TestRun& t );
+void test_adex_tier1_event_qos( TestRun& t );
 void test_hybrid_bridge( TestRun& t );
 void test_grn68( TestRun& t );
 void test_bio_engine_sleep( TestRun& t );

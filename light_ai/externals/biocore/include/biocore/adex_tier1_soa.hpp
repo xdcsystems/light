@@ -196,6 +196,17 @@ inline namespace BIOCORE_FLAVOUR_NS
         const std::vector<uint32_t>& csr_row_ptr() const noexcept { return csr_row_ptr_; }
         const std::vector<uint32_t>& csr_syn_packed() const noexcept { return csr_syn_packed_; }
         const std::vector<uint32_t>& spike_list() const noexcept { return spike_list_; }
+        const std::vector<int32_t>& i_ext_q8() const noexcept { return i_ext_q8_; }
+        const SoaQ24DecayLut& decay_lut() const noexcept { return lut_; }
+        bool elig_dirty() const noexcept { return elig_dirty_; }
+
+        // Event-driven Tier 1 single-neuron & sparse-spike hooks (PR-W4-06, zero alloc).
+        bool step_single_neuron_event( uint32_t neuron_idx, uint16_t tick_u16, bool& out_spiked ) noexcept;
+        void scatter_sparse_spikes( const std::vector<uint32_t>& spikes, uint32_t spike_count,
+                                    const AdexTier1StepConfig& step_cfg, std::vector<uint64_t>& next_active_bits,
+                                    std::vector<uint32_t>& next_active_queue ) noexcept;
+        void advance_event_tick( const AdexTier1StepConfig& step_cfg,
+                                 const std::vector<uint32_t>& spikes, uint32_t spike_count ) noexcept;
 
         float read_v_mv( uint32_t neuron_idx ) const noexcept;
         float read_w_pa( uint32_t neuron_idx ) const noexcept;
@@ -209,6 +220,8 @@ inline namespace BIOCORE_FLAVOUR_NS
         void init_neuron_states() noexcept;
         void init_edge_states( const AdexTier1Topology& topo ) noexcept;
         void scatter_spikes( const AdexTier1StepConfig& step_cfg ) noexcept;
+        void deliver_sparse_synapse( uint32_t packed, std::vector<uint64_t>& next_active_bits,
+                                     std::vector<uint32_t>& next_active_queue ) noexcept;
         void step_fp32_state( const AdexTier1StepConfig& step_cfg, std::vector<float>& v_buf,
                               std::vector<float>& w_buf, std::vector<float>& i_net_buf,
                               std::vector<uint32_t>& spk_buf, AdexSoaStepMetrics& out_metrics ) noexcept;
@@ -223,6 +236,7 @@ inline namespace BIOCORE_FLAVOUR_NS
 
         bool initialized_ = false;
         bool enable_weyl_phase_ = true;
+        bool elig_dirty_ = false;
         uint32_t n_neurons_ = 0u;
         uint32_t n_edges_ = 0u;
         uint32_t tick_ = 0u;
