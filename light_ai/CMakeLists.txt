@@ -371,6 +371,7 @@ add_executable(light-ai-voice
     src/audio/vocos_istft.cpp
     src/audio/voice_latent_bank.cpp
     src/speech/sqlite_wal_store.cpp
+    src/speech/emmc_backup.cpp
     src/app/memory_index_bridge.cpp
     src/audio/vad_trigger.cpp
     src/npu/rknn_engine.cpp

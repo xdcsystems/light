@@ -22,6 +22,9 @@ inline constexpr uint32_t kMemoryBridgeMaxTier1AttrId = 65535u;
 inline constexpr size_t kMemoryClipIdBytes = 97u;
 inline constexpr size_t kMemoryClipPathBytes = 512u;
 inline constexpr uint8_t kMemoryTrustUntrustedWeb = 3u;
+inline constexpr uint8_t kMemoryModalityVoice = 0u;
+inline constexpr uint8_t kMemoryModalityVision = 1u;
+inline constexpr uint8_t kMemoryModalityFused = 2u;
 
 struct MemoryClipRef
 {
@@ -43,6 +46,7 @@ struct MemoryBridgeEntry
     int64_t sqlite_rowid = 0;
     uint32_t payload_crc32c = 0u;
     uint8_t source_trust = 1u;
+    uint8_t context_modality = kMemoryModalityVoice;
     bool quarantined = false;
     bool occupied = false;
     MemoryClipRef clip {};

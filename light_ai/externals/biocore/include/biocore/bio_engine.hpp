@@ -98,6 +98,8 @@ namespace biocore
         inline constexpr double kSproutWeightFrac = 0.25;
         // Maximum live relative ion drift accepted by Phase A.
         inline constexpr double kEpsIonMaxAbs = 1.0e-9;
+        // Poll abort_flag_ at least every <= 64 iterations during Phase B and replay planning.
+        inline constexpr std::size_t kAbortPollStride = 64u;
 
         // 4-state lock-free atomic FSM for quarantined post-mortem staging (zero RT disk I/O).
         inline constexpr uint32_t kPmSlotEmpty = 0u;

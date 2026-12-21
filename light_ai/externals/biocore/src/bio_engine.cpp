@@ -19,7 +19,6 @@
 
 namespace
 {
-    constexpr std::size_t kAbortPollStride = 64u;  // poll abort every <= 64 iterations in Phase B loops
     static_assert( biocore::kSocialRewardDaClampAbs == biocore::kDaDeltaClampAbs,
                    "SocialReward clamp must match BioCore G5 kDaDeltaClampAbs" );
 

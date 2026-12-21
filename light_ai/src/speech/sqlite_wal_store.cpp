@@ -41,6 +41,7 @@ constexpr uint64_t kMinSqlitePageSize = 512u;
 constexpr uint64_t kMaxSqlitePageSize = 65536u;
 constexpr const char* kMetaWalBudgetUtcDay = "wal_budget_utc_day";
 constexpr const char* kMetaWalBudgetBytesUsed = "wal_budget_bytes_used";
+constexpr int kSqliteOpenReadOnlyFlag = 0x00000001;
 
 int wal_hook_cb( void* const user, void* const db, const char* const db_name, const int n_pages ) noexcept
 {
@@ -120,6 +121,64 @@ uint32_t crc_append_field( const uint32_t prev, const std::string_view field ) n
     return core::crc32c_update( crc, &sep, sizeof( sep ) );
 }
 
+bool is_safe_vacuum_path( const std::string_view path ) noexcept
+{
+    if ( path.empty() || path.size() > 1024u )
+    {
+        return false;
+    }
+    for ( const char ch : path )
+    {
+        const unsigned char u = static_cast<unsigned char>( ch );
+        if ( u < 0x20u || u == 0x7Fu || ch == '\'' || ch == ';' )
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool table_has_column( const SqliteLibHandle& lib,
+                       void* const db,
+                       const char* const pragma_sql,
+                       const std::string_view col_name,
+                       bool& out_table_exists,
+                       bool& out_has_col ) noexcept
+{
+    void* raw_stmt = nullptr;
+    const int prep_rc = lib.prepare_v2( db, pragma_sql, -1, &raw_stmt, nullptr );
+    if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
+    {
+        return false;
+    }
+    const SqliteStmtGuard guard( lib, raw_stmt );
+    bool exists = false;
+    bool found = false;
+    int step_rc = lib.step( guard.get() );
+    while ( step_rc == kSqliteRow )
+    {
+        exists = true;
+        const unsigned char* const name_ptr = lib.column_text( guard.get(), 1 );
+        const int name_len = lib.column_bytes( guard.get(), 1 );
+        if ( name_ptr != nullptr && name_len >= 0 )
+        {
+            const std::string_view cur( reinterpret_cast<const char*>( name_ptr ), static_cast<size_t>( name_len ) );
+            if ( cur == col_name )
+            {
+                found = true;
+            }
+        }
+        step_rc = lib.step( guard.get() );
+    }
+    if ( step_rc != kSqliteDone )
+    {
+        return false;
+    }
+    out_table_exists = exists;
+    out_has_col = found;
+    return true;
+}
+
 bool validate_episode_input( const EpisodicRecord& rec ) noexcept
 {
     if ( rec.tier0_key == 0u || rec.tier1_attr_id > kMaxTier1AttractorId || rec.ts_utc_ms < 0 )
@@ -130,7 +189,8 @@ bool validate_episode_input( const EpisodicRecord& rec ) noexcept
     {
         return false;
     }
-    if ( rec.clip_codec > 1u || rec.end_pts_us < rec.start_pts_us || !is_valid_source_trust( rec.source_trust ) )
+    if ( rec.clip_codec > 1u || rec.end_pts_us < rec.start_pts_us ||
+         !is_valid_source_trust( rec.source_trust ) || !is_valid_context_modality( rec.context_modality ) )
     {
         return false;
     }
@@ -184,7 +244,8 @@ bool bind_episode_insert_stmt( const SqliteLibHandle& lib,
            lib.bind_int64( stmt, 12, static_cast<int64_t>( crc ) ) == kSqliteOk &&
            bind_str_param( lib, stmt, 13, source_trust_cstr( rec.source_trust ) ) &&
            lib.bind_int64( stmt, 14, eff_quarantined ? 1 : 0 ) == kSqliteOk &&
-           lib.bind_int64( stmt, 15, rec.is_self_voice ? 1 : 0 ) == kSqliteOk;
+           lib.bind_int64( stmt, 15, rec.is_self_voice ? 1 : 0 ) == kSqliteOk &&
+           bind_str_param( lib, stmt, 16, context_modality_cstr( rec.context_modality ) );
 }
 
 bool bind_knowledge_insert_stmt( const SqliteLibHandle& lib,
@@ -214,32 +275,38 @@ bool in_u32_range( const int64_t v ) noexcept
     return v >= 0 && v <= kMaxUint32AsInt64;
 }
 
-bool read_schema_meta_u64( const SqliteLibHandle& lib, void* const db, const char* const key, uint64_t& out_val ) noexcept
+Status read_schema_meta_u64( const SqliteLibHandle& lib, void* const db, const char* const key, uint64_t& out_val ) noexcept
 {
     if ( db == nullptr || key == nullptr || lib.prepare_v2 == nullptr || lib.step == nullptr )
     {
-        return false;
+        return make_status( Errc::Invalid, "sqlite_meta_invalid" );
     }
     constexpr const char* sql = "SELECT value FROM schema_meta WHERE key = ?1 LIMIT 1;";
     void* raw_stmt = nullptr;
-    if ( lib.prepare_v2( db, sql, -1, &raw_stmt, nullptr ) != kSqliteOk || raw_stmt == nullptr )
+    const int prep_rc = lib.prepare_v2( db, sql, -1, &raw_stmt, nullptr );
+    if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
     {
-        return false;
+        return sdk_status( Errc::Failed, "sqlite_meta_prepare", prep_rc );
     }
     const SqliteStmtGuard guard( lib, raw_stmt );
     if ( !bind_str_param( lib, guard.get(), 1, key ) )
     {
-        return false;
+        return make_status( Errc::Failed, "sqlite_meta_bind" );
     }
-    if ( lib.step( guard.get() ) != kSqliteRow )
+    const int step_rc = lib.step( guard.get() );
+    if ( step_rc == kSqliteDone )
     {
-        return false;
+        return make_status( Errc::Absent, "sqlite_meta_absent" );
+    }
+    if ( step_rc != kSqliteRow )
+    {
+        return sdk_status( Errc::Failed, "sqlite_meta_step", step_rc );
     }
     const unsigned char* const raw = lib.column_text( guard.get(), 0 );
     const int nbytes = lib.column_bytes( guard.get(), 0 );
     if ( raw == nullptr || nbytes <= 0 )
     {
-        return false;
+        return make_status( Errc::Failed, "sqlite_meta_corrupt" );
     }
     const char* const begin = reinterpret_cast<const char*>( raw );
     const char* const end = begin + nbytes;
@@ -247,10 +314,10 @@ bool read_schema_meta_u64( const SqliteLibHandle& lib, void* const db, const cha
     const auto res = std::from_chars( begin, end, parsed );
     if ( res.ec != std::errc {} || res.ptr != end )
     {
-        return false;
+        return make_status( Errc::Failed, "sqlite_meta_corrupt" );
     }
     out_val = parsed;
-    return true;
+    return Status {};
 }
 
 bool write_schema_meta_pair_u64( const SqliteLibHandle& lib,
@@ -344,6 +411,70 @@ bool parse_source_trust( const std::string_view text, SourceTrust& out ) noexcep
         return true;
     }
     return false;
+}
+
+const char* context_modality_cstr( const ContextModality modality ) noexcept
+{
+    switch ( modality )
+    {
+    case ContextModality::kVoice:
+        return "voice";
+    case ContextModality::kVision:
+        return "vision";
+    case ContextModality::kFused:
+        return "fused";
+    }
+    return "voice";
+}
+
+bool is_valid_context_modality( const ContextModality modality ) noexcept
+{
+    switch ( modality )
+    {
+    case ContextModality::kVoice:
+    case ContextModality::kVision:
+    case ContextModality::kFused:
+        return true;
+    }
+    return false;
+}
+
+bool parse_context_modality( const std::string_view text, ContextModality& out ) noexcept
+{
+    if ( text == "voice" )
+    {
+        out = ContextModality::kVoice;
+        return true;
+    }
+    if ( text == "vision" )
+    {
+        out = ContextModality::kVision;
+        return true;
+    }
+    if ( text == "fused" )
+    {
+        out = ContextModality::kFused;
+        return true;
+    }
+    return false;
+}
+
+bool is_episode_consolidatable( const EpisodicRecord& rec, const bool allow_self_voice ) noexcept
+{
+    if ( rec.quarantined || rec.source_trust == SourceTrust::UntrustedWeb )
+    {
+        return false;
+    }
+    if ( !is_valid_context_modality( rec.context_modality ) )
+    {
+        return false;
+    }
+    return allow_self_voice || !rec.is_self_voice;
+}
+
+bool is_episode_modality_match( const EpisodicRecord& rec, const ContextModality expected ) noexcept
+{
+    return is_valid_context_modality( rec.context_modality ) && rec.context_modality == expected;
 }
 
 uint32_t compute_episode_crc32c( const EpisodicRecord& rec ) noexcept
@@ -515,6 +646,7 @@ Status SqliteWalStore::open( const SqliteConfig& cfg )
         return sdk_status( Errc::Failed, "sqlite_open_v2", open_rc );
     }
     db_ = raw_db;
+    db_path_ = cfg.db_path;
     const Status cfg_st = configure_wal_connection( cfg );
     if ( !cfg_st.ok() )
     {
@@ -530,6 +662,12 @@ Status SqliteWalStore::open( const SqliteConfig& cfg )
             close_internal( false );
             return make_status( Errc::Failed, "sqlite_quick_check_failed" );
         }
+    }
+    const Status mig_st = ensure_episodic_schema_v2();
+    if ( !mig_st.ok() )
+    {
+        close_internal( false );
+        return mig_st;
     }
     return Status {};
 }
@@ -548,8 +686,8 @@ void SqliteWalStore::load_wal_budget_meta( const int64_t today_utc_day ) noexcep
 {
     uint64_t stored_day = 0u;
     uint64_t stored_bytes = 0u;
-    const bool has_day = read_schema_meta_u64( lib_, db_, kMetaWalBudgetUtcDay, stored_day );
-    const bool has_bytes = read_schema_meta_u64( lib_, db_, kMetaWalBudgetBytesUsed, stored_bytes );
+    const bool has_day = read_schema_meta_u64( lib_, db_, kMetaWalBudgetUtcDay, stored_day ).ok();
+    const bool has_bytes = read_schema_meta_u64( lib_, db_, kMetaWalBudgetBytesUsed, stored_bytes ).ok();
     if ( !has_day || !has_bytes )
     {
         return;
@@ -593,6 +731,7 @@ void SqliteWalStore::close_internal( const bool persist_meta ) noexcept
             (void)lib_.close_v2( db_ );
         }
         db_ = nullptr;
+    db_path_.clear();
     }
     lib_.unload();
     page_size_ = 0u;
@@ -791,6 +930,133 @@ Status SqliteWalStore::wal_checkpoint( const int mode, int& out_log_frames, int&
     return Status {};
 }
 
+Status SqliteWalStore::ensure_episodic_schema_v2() noexcept
+{
+    if ( db_ == nullptr )
+    {
+        return make_status( Errc::Invalid, "sqlite_not_open" );
+    }
+    bool table_exists = false;
+    bool has_col = false;
+    if ( !table_has_column( lib_, db_, "PRAGMA table_info(episodes);", "context_modality", table_exists, has_col ) )
+    {
+        return make_status( Errc::Failed, "sqlite_table_info_failed" );
+    }
+    if ( !table_exists || has_col )
+    {
+        return Status {};
+    }
+    const Status tx_st = begin_transaction();
+    if ( !tx_st.ok() )
+    {
+        return tx_st;
+    }
+    constexpr const char* alter_sql =
+        "ALTER TABLE episodes ADD COLUMN context_modality TEXT NOT NULL DEFAULT 'voice' "
+        "CHECK (context_modality IN ('voice', 'vision', 'fused'));";
+    const Status alt_st = exec_simple_sql( alter_sql );
+    if ( !alt_st.ok() )
+    {
+        (void)rollback_transaction();
+        return alt_st;
+    }
+    constexpr const char* idx_modality_sql =
+        "CREATE INDEX IF NOT EXISTS idx_episodes_modality ON episodes(context_modality, is_self_voice, quarantined);";
+    const Status idx_st = exec_simple_sql( idx_modality_sql );
+    if ( !idx_st.ok() )
+    {
+        (void)rollback_transaction();
+        return idx_st;
+    }
+    constexpr const char* bump_meta_sql =
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('episodic_schema_version', '2');";
+    const Status meta_st = exec_simple_sql( bump_meta_sql );
+    if ( !meta_st.ok() )
+    {
+        (void)rollback_transaction();
+        return meta_st;
+    }
+    const Status cmt_st = commit_transaction();
+    if ( !cmt_st.ok() )
+    {
+        (void)rollback_transaction();
+        return cmt_st;
+    }
+    return Status {};
+}
+
+Status SqliteWalStore::query_schema_meta_u64( const char* const key, uint64_t& out_value ) noexcept
+{
+    if ( db_ == nullptr || key == nullptr )
+    {
+        return make_status( Errc::Invalid, "sqlite_meta_invalid" );
+    }
+    uint64_t tmp = 0u;
+    const Status st = read_schema_meta_u64( lib_, db_, key, tmp );
+    if ( !st.ok() )
+    {
+        return st;
+    }
+    out_value = tmp;
+    return Status {};
+}
+
+Status SqliteWalStore::vacuum_into( const std::string& dest_path ) noexcept
+{
+    if ( db_ == nullptr || !is_safe_vacuum_path( dest_path ) )
+    {
+        return make_status( Errc::Invalid, "sqlite_vacuum_into_invalid" );
+    }
+    std::string sql;
+    sql.reserve( dest_path.size() + 24u );
+    sql.append( "VACUUM INTO '" );
+    sql.append( dest_path );
+    sql.append( "';" );
+    return exec_simple_sql( sql.c_str() );
+}
+
+Status SqliteWalStore::verify_db_file_quick_check( const char* const db_path, bool& out_ok )
+{
+    if ( !lib_.loaded() || db_path == nullptr || db_path[0] == '\0' )
+    {
+        return make_status( Errc::Invalid, "sqlite_verify_db_invalid" );
+    }
+    void* raw_db = nullptr;
+    const int open_rc = lib_.open_v2( db_path, &raw_db, kSqliteOpenReadOnlyFlag, nullptr );
+    if ( open_rc != kSqliteOk || raw_db == nullptr )
+    {
+        if ( raw_db != nullptr )
+        {
+            (void)lib_.close_v2( raw_db );
+        }
+        return sdk_status( Errc::Failed, "sqlite_verify_open_ro", open_rc );
+    }
+    void* raw_stmt = nullptr;
+    const int prep_rc = lib_.prepare_v2( raw_db, "PRAGMA quick_check;", -1, &raw_stmt, nullptr );
+    if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
+    {
+        (void)lib_.close_v2( raw_db );
+        return sdk_status( Errc::Failed, "sqlite_verify_prepare_qc", prep_rc );
+    }
+    bool ok = false;
+    int step_rc = 0;
+    {
+        const SqliteStmtGuard guard( lib_, raw_stmt );
+        step_rc = lib_.step( guard.get() );
+        if ( step_rc == kSqliteRow )
+        {
+            ok = read_col_string( lib_, guard.get(), 0 ) == "ok";
+        }
+    }
+    (void)lib_.close_v2( raw_db );
+    if ( step_rc != kSqliteRow )
+    {
+        return sdk_status( Errc::Failed, "sqlite_verify_step_qc", step_rc );
+    }
+    out_ok = ok;
+    return Status {};
+}
+
 Status SqliteWalStore::insert_episode( const EpisodicRecord& rec, int64_t& out_rowid ) noexcept
 {
     if ( db_ == nullptr || !validate_episode_input( rec ) )
@@ -806,8 +1072,8 @@ Status SqliteWalStore::insert_episode( const EpisodicRecord& rec, int64_t& out_r
         "INSERT INTO episodes("
         "tier0_key, tier1_attr_id, ts_utc_ms, clip_id, clip_path, clip_codec, "
         "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, "
-        "payload_crc32c, source_trust, quarantined, is_self_voice) "
-        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15);";
+        "payload_crc32c, source_trust, quarantined, is_self_voice, context_modality) "
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16);";
     void* raw_stmt = nullptr;
     const int prep_rc = lib_.prepare_v2( db_, sql, -1, &raw_stmt, nullptr );
     if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
@@ -872,6 +1138,11 @@ Status SqliteWalStore::read_episode_row( void* const stmt, EpisodicRecord& out_r
         return make_status( Errc::Failed, "sqlite_episode_column_corrupt" );
     }
     tmp.is_self_voice = self_voice_i64 != 0;
+    const std::string modality_str = read_col_string( lib_, stmt, 16 );
+    if ( !parse_context_modality( modality_str, tmp.context_modality ) )
+    {
+        return make_status( Errc::Failed, "sqlite_episode_modality_corrupt" );
+    }
     if ( tmp.payload_crc32c != compute_episode_crc32c( tmp ) )
     {
         return make_status( Errc::Failed, "sqlite_episode_crc_mismatch" );
@@ -890,7 +1161,8 @@ Status SqliteWalStore::get_episode( const int64_t episode_id,
     }
     constexpr const char* sql =
         "SELECT episode_id, tier0_key, tier1_attr_id, ts_utc_ms, clip_id, clip_path, clip_codec, "
-        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, source_trust, quarantined, is_self_voice "
+        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, "
+        "source_trust, quarantined, is_self_voice, context_modality "
         "FROM episodes WHERE episode_id = ?1 AND (?2 = 1 OR quarantined = 0) LIMIT 1;";
     void* raw_stmt = nullptr;
     const int prep_rc = lib_.prepare_v2( db_, sql, -1, &raw_stmt, nullptr );
@@ -927,7 +1199,8 @@ Status SqliteWalStore::lookup_episode_by_tier0_key( const uint64_t tier0_key,
     }
     constexpr const char* sql =
         "SELECT episode_id, tier0_key, tier1_attr_id, ts_utc_ms, clip_id, clip_path, clip_codec, "
-        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, source_trust, quarantined, is_self_voice "
+        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, "
+        "source_trust, quarantined, is_self_voice, context_modality "
         "FROM episodes WHERE tier0_key = ?1 AND (?2 = 1 OR quarantined = 0) ORDER BY episode_id DESC LIMIT 1;";
     void* raw_stmt = nullptr;
     const int prep_rc = lib_.prepare_v2( db_, sql, -1, &raw_stmt, nullptr );
@@ -964,7 +1237,8 @@ Status SqliteWalStore::lookup_episode_by_tier1_attr( const uint32_t tier1_attr_i
     }
     constexpr const char* sql =
         "SELECT episode_id, tier0_key, tier1_attr_id, ts_utc_ms, clip_id, clip_path, clip_codec, "
-        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, source_trust, quarantined, is_self_voice "
+        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, "
+        "source_trust, quarantined, is_self_voice, context_modality "
         "FROM episodes WHERE tier1_attr_id = ?1 AND (?2 = 1 OR quarantined = 0) ORDER BY episode_id DESC LIMIT 1;";
     void* raw_stmt = nullptr;
     const int prep_rc = lib_.prepare_v2( db_, sql, -1, &raw_stmt, nullptr );
@@ -1001,7 +1275,8 @@ Status SqliteWalStore::lookup_episode_by_clip_path( const std::string_view clip_
     }
     constexpr const char* sql =
         "SELECT episode_id, tier0_key, tier1_attr_id, ts_utc_ms, clip_id, clip_path, clip_codec, "
-        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, source_trust, quarantined, is_self_voice "
+        "start_pts_us, end_pts_us, frames_encoded, bytes_written, summary, payload_crc32c, "
+        "source_trust, quarantined, is_self_voice, context_modality "
         "FROM episodes WHERE clip_path = ?1 AND (?2 = 1 OR quarantined = 0) ORDER BY episode_id DESC LIMIT 1;";
     void* raw_stmt = nullptr;
     const int prep_rc = lib_.prepare_v2( db_, sql, -1, &raw_stmt, nullptr );
