@@ -268,6 +268,14 @@ target_include_directories(adex_bottleneck_parity PRIVATE include)
 target_link_libraries(adex_bottleneck_parity PRIVATE light_ai::biocore_cpu)
 target_compile_options(adex_bottleneck_parity PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(sdr_gate
+    tools/sdr_gate.cpp
+    src/audio/voice_sdr_zipformer.cpp
+    src/core/status.cpp
+)
+target_include_directories(sdr_gate PRIVATE include)
+target_compile_options(sdr_gate PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp
@@ -396,6 +404,7 @@ add_executable(light-ai-voice
     src/audio/speex_aec.cpp
     src/audio/vocos_istft.cpp
     src/audio/voice_latent_bank.cpp
+    src/audio/voice_sdr_zipformer.cpp
     src/speech/sqlite_wal_store.cpp
     src/speech/emmc_backup.cpp
     src/app/memory_index_bridge.cpp

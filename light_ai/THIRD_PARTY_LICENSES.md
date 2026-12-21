@@ -21,6 +21,8 @@ each layer enforces a strict licensing boundary audited by `scripts/audit_licens
 | `modules/piper_worker/` (planned; `piper1-gpl` + `espeak-ng`) | **GPL-3.0** / **GPL-3.0+** | Own `LICENSE` (Stage 4, planned) | Strict OS-process and codebase isolation (`posix_spawn`, zero linking to `core/`/`platform/`, only MIT `core/piper_framing.hpp` enforced by `piper-isolation`) |
 | `OpenSSL 3.x LTS`, `libcurl >= 8.x`, `zlib`, `nghttp2`, `lexbor`, `abseil-cpp`, `webrtc-audio-processing-1`, `SpeexDSP` (`/opt/light_ai/deps`) | **Apache-2.0** / **MIT-like** / **zlib** / **BSD-3-Clause** | No (Stage 4 deps) | Isolated in `/opt/light_ai/deps` (system Debian 11 `libssl1.1` is EOL and forbidden) |
 | `llama.cpp`, `sherpa-onnx`, `Silero VAD`, `small-zipformer-ru`, `CAM++ (ModelScope 200k)`, `Qwen2.5-0.5B` / `Qwen3-0.6B` | **MIT** / **Apache-2.0** | No | Commercial-safe open-source runtimes and weights |
+| `openWakeWord` (David Scripka, https://github.com/dscripka/openWakeWord) | **Apache-2.0** (code) / **CC-BY-NC-SA 4.0** (pretrained models) | No | Non-commercial R&D KWS candidate (out-of-tree weights, isolated from MIT core) |
+| `TEN VAD` (TEN-framework, https://github.com/TEN-framework/ten-vad) | **Apache-2.0** | No | Optional Cortex-A55 VAD candidate |
 | `SQLite` | **Public Domain** | No (system lib) | Commercial-safe |
 | `YOLOv5s` (`misc/*.rknn`), `InsightFace` (optional), `ru_RU-irina-medium` | **AGPL-3.0** / **NC Research** / **CC-BY-SA-4.0** | No (`.gitignore`d) | R&D only on Stages 1-4; replaced or commercially licensed in Stage 5 |
 | `rockchip_mpp`, `librga`, `libOpenCL.so.1` (Khronos ICD loader) | **Apache-2.0** | No (preinstalled OS / SDK libs) | Dynamic system libraries on RK3588; never redistributed in Git |
