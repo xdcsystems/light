@@ -35,12 +35,22 @@ using light_ai::speech::kDailyWalWafBudgetBytes;
 using light_ai::speech::kSecondsPerUtcDay;
 using light_ai::speech::KnowledgeRecord;
 using light_ai::speech::kWalCheckpointTruncate;
+using light_ai::app::kMemoryModalityFused;
+using light_ai::app::kMemoryModalityVision;
+using light_ai::app::kMemoryModalityVoice;
+using light_ai::speech::ContextModality;
+using light_ai::speech::is_episode_consolidatable;
+using light_ai::speech::is_episode_modality_match;
+using light_ai::speech::kEpisodicSchemaVersionV2;
 using light_ai::speech::SourceTrust;
 using light_ai::speech::SqliteConfig;
 using light_ai::speech::SqliteWalStore;
 
 static_assert( kMemoryClipIdBytes == ClipMetadata::kMaxClipIdBytes, "MemoryClipRef clip_id size mismatch" );
 static_assert( kMemoryClipPathBytes == ClipMetadata::kMaxFilePathBytes, "MemoryClipRef file_path size mismatch" );
+static_assert( kMemoryModalityVoice == static_cast<uint8_t>( ContextModality::kVoice ), "Modality voice mismatch" );
+static_assert( kMemoryModalityVision == static_cast<uint8_t>( ContextModality::kVision ), "Modality vision mismatch" );
+static_assert( kMemoryModalityFused == static_cast<uint8_t>( ContextModality::kFused ), "Modality fused mismatch" );
 
 std::string make_temp_db_path( const char* const tag )
 {
@@ -801,6 +811,99 @@ void test_insert_knowledge_curator_token_required( TestRun& t )
     remove_db_files( db_path );
 }
 
+void test_schema_v1_to_v2_migration_and_modality( TestRun& t )
+{
+    const std::string db_path = make_temp_db_path( "mig_v1_v2" );
+    remove_db_files( db_path );
+    SqliteConfig cfg {};
+    cfg.db_path = db_path.c_str();
+    // 1. Create a genuine v1 episodic DB (without context_modality column).
+    SqliteWalStore s1;
+    CHECK( t, s1.open( cfg ).ok() );
+    constexpr const char* v1_ddl =
+        "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE episodes ("
+        "episode_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "tier0_key INTEGER NOT NULL, tier1_attr_id INTEGER NOT NULL,"
+        "ts_utc_ms INTEGER NOT NULL, clip_id TEXT NOT NULL DEFAULT '',"
+        "clip_path TEXT NOT NULL DEFAULT '', clip_codec INTEGER NOT NULL DEFAULT 0,"
+        "start_pts_us INTEGER NOT NULL DEFAULT 0, end_pts_us INTEGER NOT NULL DEFAULT 0,"
+        "frames_encoded INTEGER NOT NULL DEFAULT 0, bytes_written INTEGER NOT NULL DEFAULT 0,"
+        "summary TEXT NOT NULL DEFAULT '', payload_crc32c INTEGER NOT NULL DEFAULT 0,"
+        "source_trust TEXT NOT NULL, quarantined INTEGER NOT NULL DEFAULT 0,"
+        "is_self_voice INTEGER NOT NULL);"
+        "INSERT INTO schema_meta(key, value) VALUES ('episodic_schema_version', '1');";
+    CHECK( t, s1.exec_schema( v1_ddl ).ok() );
+    EpisodicRecord legacy {};
+    legacy.tier0_key = 101uLL;
+    legacy.tier1_attr_id = 5u;
+    legacy.clip_id = "legacy_v1";
+    legacy.clip_path = "/tmp/legacy_v1.h265";
+    legacy.summary = "v1 row";
+    const uint32_t legacy_crc = light_ai::speech::compute_episode_crc32c( legacy );
+    const std::string ins_v1 =
+        "INSERT INTO episodes(tier0_key, tier1_attr_id, ts_utc_ms, clip_id, clip_path, summary, "
+        "payload_crc32c, source_trust, quarantined, is_self_voice) VALUES (101, 5, 1000, 'legacy_v1', "
+        "'/tmp/legacy_v1.h265', 'v1 row', " + std::to_string( legacy_crc ) + ", 'sensor_observed', 0, 0);";
+    CHECK( t, s1.exec_schema( ins_v1 ).ok() );
+    s1.close();
+    // 2. Re-open: must auto-migrate v1 -> v2 idempotently preserving legacy rows as kVoice.
+    SqliteWalStore s2;
+    CHECK( t, s2.open( cfg ).ok() );
+    uint64_t ver = 0u;
+    CHECK( t, s2.query_schema_meta_u64( "episodic_schema_version", ver ).ok() );
+    CHECK_EQ( t, ver, kEpisodicSchemaVersionV2 );
+    EpisodicRecord loaded {};
+    CHECK( t, s2.lookup_episode_by_tier0_key( 101uLL, false, loaded ).ok() );
+    CHECK_EQ( t, static_cast<int>( loaded.context_modality ), static_cast<int>( ContextModality::kVoice ) );
+    CHECK( t, is_episode_modality_match( loaded, ContextModality::kVoice ) );
+    CHECK( t, is_episode_consolidatable( loaded ) );
+    // 3. Insert vision & fused rows and verify CHECK constraint rejects invalid modality.
+    EpisodicRecord vis = legacy;
+    vis.tier0_key = 102uLL;
+    vis.context_modality = ContextModality::kVision;
+    int64_t vis_id = 0;
+    CHECK( t, s2.insert_episode( vis, vis_id ).ok() );
+    CHECK( t, s2.get_episode( vis_id, false, loaded ).ok() );
+    CHECK_EQ( t, static_cast<int>( loaded.context_modality ), static_cast<int>( ContextModality::kVision ) );
+    constexpr const char* bad_mod_sql =
+        "INSERT INTO episodes(tier0_key, tier1_attr_id, ts_utc_ms, source_trust, is_self_voice, context_modality) "
+        "VALUES (103, 5, 1000, 'sensor_observed', 0, 'audio');";
+    CHECK( t, !s2.exec_schema( bad_mod_sql ).ok() );
+    loaded.is_self_voice = true;
+    CHECK( t, !is_episode_consolidatable( loaded, false ) );
+    CHECK( t, is_episode_consolidatable( loaded, true ) );
+    // 4. Bridge modality bounds check.
+    MemoryIndexBridge bridge;
+    MemoryBridgeEntry bad {};
+    bad.tier0_key = 1uLL;
+    bad.tier1_attr_id = 1u;
+    bad.sqlite_rowid = 1;
+    bad.context_modality = 9u;
+    CHECK_EQ( t, static_cast<int>( bridge.insert( bad ).code() ), static_cast<int>( Errc::Invalid ) );
+    // 4b. Verify kFused roundtrip, query_schema_meta_u64 absent vs corrupt, and vacuum_into quote rejection.
+    EpisodicRecord fused = vis;
+    fused.tier0_key = 104uLL;
+    fused.context_modality = ContextModality::kFused;
+    int64_t fused_id = 0;
+    CHECK( t, s2.insert_episode( fused, fused_id ).ok() );
+    CHECK( t, s2.get_episode( fused_id, false, loaded ).ok() );
+    CHECK_EQ( t, static_cast<int>( loaded.context_modality ), static_cast<int>( ContextModality::kFused ) );
+    uint64_t meta_val = 77uLL;
+    CHECK_EQ( t, static_cast<int>( s2.query_schema_meta_u64( "no_such_key", meta_val ).code() ), static_cast<int>( Errc::Absent ) );
+    CHECK_EQ( t, meta_val, 77uLL );
+    CHECK( t, s2.exec_schema( "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('bad_u64', 'not_a_num');" ).ok() );
+    CHECK_EQ( t, static_cast<int>( s2.query_schema_meta_u64( "bad_u64", meta_val ).code() ), static_cast<int>( Errc::Failed ) );
+    CHECK_EQ( t, meta_val, 77uLL );
+    CHECK_EQ( t, static_cast<int>( s2.vacuum_into( "/tmp/bad'quote.db" ).code() ), static_cast<int>( Errc::Invalid ) );
+    s2.close();
+    // 5. Re-open again to verify idempotency.
+    SqliteWalStore s3;
+    CHECK( t, s3.open( cfg ).ok() );
+    s3.close();
+    remove_db_files( db_path );
+}
+
 } // namespace
 
 void test_sqlite( TestRun& t )
@@ -818,4 +921,5 @@ void test_sqlite( TestRun& t )
     test_wal_autocheckpoint_bounds_wal_file( t );
     test_wal_budget_utc_day_rollover_and_persistence( t );
     test_insert_knowledge_curator_token_required( t );
+    test_schema_v1_to_v2_migration_and_modality( t );
 }

@@ -52,6 +52,7 @@ set(BIOCORE_MIT_SOURCES
     src/basal_ganglia.cpp
     src/grn68.cpp
     src/bio_engine.cpp
+    src/sleep_replay_planner.cpp
     src/retina_y8.cpp
     src/retina_temporal_diff.cpp
     src/adex_tier1_backend.cpp

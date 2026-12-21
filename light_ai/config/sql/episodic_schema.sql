@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS episodes (
                     )),
     quarantined     INTEGER NOT NULL DEFAULT 0 CHECK (quarantined IN (0, 1)),
     is_self_voice   INTEGER NOT NULL CHECK (is_self_voice IN (0, 1)),
+    context_modality TEXT   NOT NULL DEFAULT 'voice' CHECK (context_modality IN ('voice', 'vision', 'fused')),
     CHECK (source_trust != 'untrusted_web' OR quarantined = 1)
 );
 
@@ -36,6 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_episodes_tier1_attr ON episodes(tier1_attr_id);
 CREATE INDEX IF NOT EXISTS idx_episodes_clip_path  ON episodes(clip_path);
 CREATE INDEX IF NOT EXISTS idx_episodes_ts         ON episodes(ts_utc_ms);
 CREATE INDEX IF NOT EXISTS idx_episodes_trust_quar ON episodes(source_trust, quarantined);
+CREATE INDEX IF NOT EXISTS idx_episodes_modality   ON episodes(context_modality, is_self_voice, quarantined);
 
 CREATE TABLE IF NOT EXISTS episode_tags (
     episode_id  INTEGER NOT NULL REFERENCES episodes(episode_id) ON DELETE CASCADE,
@@ -43,4 +45,4 @@ CREATE TABLE IF NOT EXISTS episode_tags (
     PRIMARY KEY (episode_id, tag)
 );
 
-INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('episodic_schema_version', '1');
+INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('episodic_schema_version', '2');

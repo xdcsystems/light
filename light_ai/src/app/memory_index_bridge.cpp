@@ -34,7 +34,7 @@ bool validate_entry( const MemoryBridgeEntry& entry ) noexcept
     {
         return false;
     }
-    if ( entry.source_trust > kMemoryTrustUntrustedWeb )
+    if ( entry.source_trust > kMemoryTrustUntrustedWeb || entry.context_modality > kMemoryModalityFused )
     {
         return false;
     }

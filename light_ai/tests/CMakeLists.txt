@@ -145,6 +145,7 @@ add_executable(light_ai_tests
     test_hybrid_bridge.cpp
     test_grn68.cpp
     test_bio_engine_sleep.cpp
+    test_sleep.cpp
     test_audit_log.cpp
     test_gen0_harness.cpp
     test_audio_ring_vad.cpp
@@ -156,6 +157,7 @@ add_executable(light_ai_tests
     test_telemetry.cpp
     test_mpp_clip_encoder.cpp
     test_sqlite.cpp
+    test_backup.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp
@@ -184,6 +186,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
+    ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp

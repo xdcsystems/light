@@ -25,6 +25,7 @@ inline constexpr uint64_t kDailyWalWafBudgetBytes = 5ULL * 1024ULL * 1024ULL * 1
 inline constexpr int64_t kSecondsPerUtcDay = 86400;
 inline constexpr int kWalCheckpointPassive = 0;
 inline constexpr int kWalCheckpointTruncate = 3;
+inline constexpr uint64_t kEpisodicSchemaVersionV2 = 2u;
 
 using UnixSecClockFn = int64_t ( * )( const void* ) noexcept;
 
@@ -39,6 +40,17 @@ enum class SourceTrust : uint8_t
 const char* source_trust_cstr( SourceTrust trust ) noexcept;
 bool parse_source_trust( std::string_view text, SourceTrust& out ) noexcept;
 bool is_valid_source_trust( SourceTrust trust ) noexcept;
+
+enum class ContextModality : uint8_t
+{
+    kVoice = 0u,
+    kVision = 1u,
+    kFused = 2u,
+};
+
+const char* context_modality_cstr( ContextModality modality ) noexcept;
+bool parse_context_modality( std::string_view text, ContextModality& out ) noexcept;
+bool is_valid_context_modality( ContextModality modality ) noexcept;
 
 struct SqliteConfig
 {
@@ -71,6 +83,7 @@ struct EpisodicRecord
     SourceTrust source_trust = SourceTrust::SensorObserved;
     bool quarantined = false;
     bool is_self_voice = false;
+    ContextModality context_modality = ContextModality::kVoice;
 };
 
 struct KnowledgeRecord
@@ -90,6 +103,8 @@ struct KnowledgeRecord
 
 uint32_t compute_episode_crc32c( const EpisodicRecord& rec ) noexcept;
 uint32_t compute_knowledge_crc32c( const KnowledgeRecord& rec ) noexcept;
+bool is_episode_consolidatable( const EpisodicRecord& rec, bool allow_self_voice = false ) noexcept;
+bool is_episode_modality_match( const EpisodicRecord& rec, ContextModality expected ) noexcept;
 
 using SqliteOpenV2Fn = int ( * )( const char*, void**, int, const char* );
 using SqliteCloseV2Fn = int ( * )( void* );
@@ -169,6 +184,7 @@ public:
     Status open( const SqliteConfig& cfg );
     void close() noexcept;
     bool is_open() const noexcept { return db_ != nullptr; }
+    const std::string& db_path() const noexcept { return db_path_; }
 
     Status exec_schema( std::string_view sql );
     Status exec_schema_file( const char* sql_path );
@@ -180,6 +196,9 @@ public:
     Status query_journal_mode( std::string& out_mode );
     Status query_quick_check( bool& out_ok );
     Status wal_checkpoint( int mode, int& out_log_frames, int& out_checkpointed_frames ) noexcept;
+    Status vacuum_into( const std::string& dest_path ) noexcept;
+    Status verify_db_file_quick_check( const char* db_path, bool& out_ok );
+    Status query_schema_meta_u64( const char* key, uint64_t& out_value ) noexcept;
 
     Status insert_episode( const EpisodicRecord& rec, int64_t& out_rowid ) noexcept;
     Status get_episode( int64_t episode_id, bool include_quarantined, EpisodicRecord& out_record );
@@ -208,6 +227,7 @@ private:
     void persist_wal_budget_meta() noexcept;
     void close_internal( bool persist_meta ) noexcept;
     Status check_wal_budget() noexcept;
+    Status ensure_episodic_schema_v2() noexcept;
     Status exec_pragma_text( const char* pragma_sql, std::string& out_value );
     Status exec_simple_sql( const char* sql ) noexcept;
     Status read_episode_row( void* stmt, EpisodicRecord& out_record ) const;
@@ -216,6 +236,7 @@ private:
 private:
     SqliteLibHandle lib_ {};
     void* db_ = nullptr;
+    std::string db_path_;
     uint64_t page_size_ = 0u;
     int wal_autocheckpoint_pages_ = 1000;
     uint64_t daily_wal_waf_budget_bytes_ = kDailyWalWafBudgetBytes;

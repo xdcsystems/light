@@ -109,6 +109,7 @@ int main( int argc, char** argv )
         { "hybrid_bridge", &test_hybrid_bridge },
         { "grn68", &test_grn68 },
         { "bio_engine_sleep", &test_bio_engine_sleep },
+        { "sleep", &test_sleep },
         { "audit_log", &test_audit_log },
         { "gen0_harness", &test_gen0_harness },
         { "audio_ring_vad", &test_audio_ring_vad },
@@ -120,6 +121,7 @@ int main( int argc, char** argv )
         { "telemetry", &test_telemetry },
         { "mpp_clip_encoder", &test_mpp_clip_encoder },
         { "sqlite", &test_sqlite },
+        { "backup", &test_backup },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }
