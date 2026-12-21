@@ -149,6 +149,7 @@ add_executable(light_ai_tests
     test_gen0_harness.cpp
     test_audio_ring_vad.cpp
     test_mel_frontend.cpp
+    test_voice_sink_vocos_aec.cpp
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
     test_telemetry.cpp
@@ -175,6 +176,10 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
     ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
+    ${LIGHT_AI_ROOT}/src/audio/resampler_24k.cpp
+    ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
+    ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
+    ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
@@ -252,12 +257,17 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_ipc_mpmc_tsan.cpp
     test_bio_engine_threads.cpp
     test_audio_ring_vad.cpp
+    test_voice_sink_vocos_aec.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
     ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
     ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
+    ${LIGHT_AI_ROOT}/src/audio/resampler_24k.cpp
+    ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
+    ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
+    ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp

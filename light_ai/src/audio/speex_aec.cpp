@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+// src/audio/speex_aec.cpp
+// Mockable dlopen("libspeexdsp.so.1") wrapper for SpeexDSP acoustic echo cancellation.
+
+#include <cstring>
+#include <dlfcn.h>
+#include <utility>
+
+#include "audio/speex_aec.hpp"
+
+namespace light_ai::audio
+{
+namespace
+{
+
+template <typename Fn>
+bool load_sym( void* const handle, const char* const name, Fn& out ) noexcept
+{
+    const void* const sym = ::dlsym( handle, name );
+    if ( sym == nullptr )
+    {
+        return false;
+    }
+    std::memcpy( &out, &sym, sizeof( out ) );
+    return true;
+}
+
+const SpeexLibHandle* as_lib( const void* const ctx ) noexcept
+{
+    return static_cast<const SpeexLibHandle*>( ctx );
+}
+
+void* dl_state_init( const void* const ctx, const int frame_size, const int filter_length )
+{
+    return as_lib( ctx )->state_init_fn( frame_size, filter_length );
+}
+
+void dl_state_destroy( const void* const ctx, void* const state )
+{
+    as_lib( ctx )->state_destroy_fn( state );
+}
+
+void dl_state_reset( const void* const ctx, void* const state )
+{
+    as_lib( ctx )->state_reset_fn( state );
+}
+
+void dl_cancellation( const void* const ctx,
+                      void* const state,
+                      const int16_t* const rec,
+                      const int16_t* const play,
+                      int16_t* const out )
+{
+    as_lib( ctx )->cancellation_fn( state, rec, play, out );
+}
+
+int dl_ctl( const void* const ctx, void* const state, const int request, void* const ptr )
+{
+    return as_lib( ctx )->ctl_fn( state, request, ptr );
+}
+
+bool ops_valid( const SpeexAecOps& ops ) noexcept
+{
+    return ops.state_init != nullptr && ops.state_destroy != nullptr && ops.state_reset != nullptr &&
+           ops.cancellation != nullptr && ops.ctl != nullptr;
+}
+
+Status validate_params( const uint32_t frame_size,
+                        const uint32_t filter_length,
+                        const uint32_t sample_rate_hz ) noexcept
+{
+    if ( frame_size != kSpeexAecFrameSamples || sample_rate_hz != kSpeexAecSampleRateHz )
+    {
+        return make_status( Errc::Invalid, "speex_aec: requires 16000 Hz and 160-sample frames" );
+    }
+    if ( filter_length < kSpeexAecMinFilterLen || filter_length > kSpeexAecMaxFilterLen )
+    {
+        return make_status( Errc::Invalid, "speex_aec: filter_length out of [160, 4800]" );
+    }
+    return {};
+}
+
+}  // namespace
+
+Status SpeexLibHandle::load( const char* const soname ) noexcept
+{
+    unload();
+    if ( soname == nullptr || soname[0] == '\0' )
+    {
+        return make_status( Errc::Invalid, "speex_aec: empty soname" );
+    }
+    void* const h = ::dlopen( soname, RTLD_NOW | RTLD_LOCAL );
+    if ( h == nullptr )
+    {
+        return make_status( Errc::Absent, "speex_aec: dlopen(libspeexdsp) failed" );
+    }
+    StateInitFn init_fn = nullptr;
+    StateDestroyFn destroy_fn = nullptr;
+    StateResetFn reset_fn = nullptr;
+    CancellationFn cancel_fn = nullptr;
+    CtlFn ctl = nullptr;
+    const bool ok = load_sym( h, "speex_echo_state_init", init_fn ) &&
+                    load_sym( h, "speex_echo_state_destroy", destroy_fn ) &&
+                    load_sym( h, "speex_echo_state_reset", reset_fn ) &&
+                    load_sym( h, "speex_echo_cancellation", cancel_fn ) &&
+                    load_sym( h, "speex_echo_ctl", ctl );
+    if ( !ok )
+    {
+        ::dlclose( h );
+        return make_status( Errc::Unsupported, "speex_aec: missing required libspeexdsp symbol" );
+    }
+    dl_handle_ = h;
+    state_init_fn = init_fn;
+    state_destroy_fn = destroy_fn;
+    state_reset_fn = reset_fn;
+    cancellation_fn = cancel_fn;
+    ctl_fn = ctl;
+    return {};
+}
+
+void SpeexLibHandle::unload() noexcept
+{
+    if ( dl_handle_ != nullptr )
+    {
+        ::dlclose( dl_handle_ );
+        dl_handle_ = nullptr;
+    }
+    state_init_fn = nullptr;
+    state_destroy_fn = nullptr;
+    state_reset_fn = nullptr;
+    cancellation_fn = nullptr;
+    ctl_fn = nullptr;
+}
+
+void SpeexLibHandle::swap( SpeexLibHandle& other ) noexcept
+{
+    std::swap( dl_handle_, other.dl_handle_ );
+    std::swap( state_init_fn, other.state_init_fn );
+    std::swap( state_destroy_fn, other.state_destroy_fn );
+    std::swap( state_reset_fn, other.state_reset_fn );
+    std::swap( cancellation_fn, other.cancellation_fn );
+    std::swap( ctl_fn, other.ctl_fn );
+}
+
+SpeexAecOps SpeexLibHandle::make_ops() noexcept
+{
+    if ( !loaded() )
+    {
+        return {};
+    }
+    SpeexAecOps ops {};
+    ops.ctx = this;
+    ops.state_init = &dl_state_init;
+    ops.state_destroy = &dl_state_destroy;
+    ops.state_reset = &dl_state_reset;
+    ops.cancellation = &dl_cancellation;
+    ops.ctl = &dl_ctl;
+    return ops;
+}
+
+Status SpeexAec::init( const uint32_t frame_size,
+                       const uint32_t filter_length,
+                       const uint32_t sample_rate_hz,
+                       const SpeexAecOps& ops ) noexcept
+{
+    const Status v = validate_params( frame_size, filter_length, sample_rate_hz );
+    if ( !v.ok() )
+    {
+        return v;
+    }
+    if ( !ops_valid( ops ) )
+    {
+        return make_status( Errc::Invalid, "speex_aec: incomplete ops table" );
+    }
+
+    void* const new_state = ops.state_init( ops.ctx, static_cast<int>( frame_size ), static_cast<int>( filter_length ) );
+    if ( new_state == nullptr )
+    {
+        return make_status( Errc::Failed, "speex_aec: speex_echo_state_init failed" );
+    }
+    int rate = static_cast<int>( sample_rate_hz );
+    if ( ops.ctl( ops.ctx, new_state, kSpeexEchoSetSamplingRate, &rate ) != 0 )
+    {
+        ops.state_destroy( ops.ctx, new_state );
+        return make_status( Errc::Failed, "speex_aec: SPEEX_ECHO_SET_SAMPLING_RATE failed" );
+    }
+
+    destroy_state();
+    if ( ops.ctx != &owned_lib_ )
+    {
+        owned_lib_.unload();
+    }
+    ops_ = ops;
+    state_ = new_state;
+    frame_size_ = frame_size;
+    filter_length_ = filter_length;
+    return {};
+}
+
+Status SpeexAec::init_system( const uint32_t frame_size,
+                              const uint32_t filter_length,
+                              const uint32_t sample_rate_hz,
+                              const char* const soname ) noexcept
+{
+    const Status v = validate_params( frame_size, filter_length, sample_rate_hz );
+    if ( !v.ok() )
+    {
+        return v;
+    }
+    SpeexLibHandle tmp_lib {};
+    const Status ls = tmp_lib.load( soname );
+    if ( !ls.ok() )
+    {
+        return ls;
+    }
+
+    destroy_state();
+    owned_lib_.unload();
+    owned_lib_.swap( tmp_lib );
+    const Status st = init( frame_size, filter_length, sample_rate_hz, owned_lib_.make_ops() );
+    if ( !st.ok() )
+    {
+        owned_lib_.unload();
+    }
+    return st;
+}
+
+void SpeexAec::destroy_state() noexcept
+{
+    if ( state_ != nullptr && ops_.state_destroy != nullptr )
+    {
+        ops_.state_destroy( ops_.ctx, state_ );
+    }
+    state_ = nullptr;
+    ops_ = {};
+    frame_size_ = 0u;
+    filter_length_ = 0u;
+}
+
+void SpeexAec::shutdown() noexcept
+{
+    destroy_state();
+    owned_lib_.unload();
+}
+
+void SpeexAec::reset() noexcept
+{
+    if ( state_ != nullptr && ops_.state_reset != nullptr )
+    {
+        ops_.state_reset( ops_.ctx, state_ );
+    }
+}
+
+Status SpeexAec::cancel( const int16_t* const mic_in,
+                         const int16_t* const ref_in,
+                         int16_t* const clean_out,
+                         const std::size_t samples ) noexcept
+{
+    if ( state_ == nullptr )
+    {
+        return make_status( Errc::Failed, "speex_aec: not initialized" );
+    }
+    if ( mic_in == nullptr || ref_in == nullptr || clean_out == nullptr )
+    {
+        return make_status( Errc::Invalid, "speex_aec: null audio buffer" );
+    }
+    if ( samples != frame_size_ )
+    {
+        return make_status( Errc::Invalid, "speex_aec: sample count must equal frame_size" );
+    }
+    ops_.cancellation( ops_.ctx, state_, mic_in, ref_in, clean_out );
+    return {};
+}
+
+}  // namespace light_ai::audio

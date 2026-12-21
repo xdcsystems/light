@@ -365,6 +365,10 @@ add_executable(light-ai-voice
     src/audio/voice_npu_stage.cpp
     src/audio/voice_rknn_backend.cpp
     src/audio/alsa_capture.cpp
+    src/audio/alsa_playback.cpp
+    src/audio/resampler_24k.cpp
+    src/audio/speex_aec.cpp
+    src/audio/vocos_istft.cpp
     src/audio/vad_trigger.cpp
     src/npu/rknn_engine.cpp
     src/core/status.cpp

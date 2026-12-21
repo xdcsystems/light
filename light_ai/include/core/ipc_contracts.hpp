@@ -83,6 +83,7 @@ namespace ipc
         NativeCodecAec3 = 0,  // On-board I2S codec (e.g. ES8389) + WebRTC AEC3
         UsbAec = 1,
         HalfDuplex = 2,
+        SpeexDspAec = 3,      // Software SpeexDSP AEC (libspeexdsp.so.1, 16 kHz / 160-sample frame)
     };
 
     enum class BioPhase : uint8_t
@@ -522,7 +523,7 @@ namespace ipc
         uint32_t llm_burst_active;
         uint32_t dialog_fsm_state;
         uint32_t active_gen_id;
-        uint32_t audio_aec_mode;         // AudioAecMode: 0=NativeCodecAec3, 1=UsbAec, 2=HalfDuplex
+        uint32_t audio_aec_mode;         // AudioAecMode: 0=NativeCodecAec3, 1=UsbAec, 2=HalfDuplex, 3=SpeexDspAec
         uint32_t barge_in_seq;           // monotonic priority counter (never dropped)
         uint32_t kws_wake_seq;           // monotonic priority counter (never dropped)
         uint32_t curiosity_enabled;      // mirrored into TelemetrySnapshotShm by core
