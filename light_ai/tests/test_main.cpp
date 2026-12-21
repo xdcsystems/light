@@ -119,6 +119,7 @@ int main( int argc, char** argv )
         { "training_p2_curator", &test_training_p2_curator },
         { "telemetry", &test_telemetry },
         { "mpp_clip_encoder", &test_mpp_clip_encoder },
+        { "sqlite", &test_sqlite },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }
