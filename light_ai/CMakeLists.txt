@@ -276,6 +276,16 @@ add_executable(sdr_gate
 target_include_directories(sdr_gate PRIVATE include)
 target_compile_options(sdr_gate PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(ec_calib_bench
+    tools/ec_calib_bench.cpp
+    src/audio/ec_index_calib_sprt.cpp
+    src/audio/voice_sdr_zipformer.cpp
+    src/app/memory_index_bridge.cpp
+    src/core/status.cpp
+)
+target_include_directories(ec_calib_bench PRIVATE include)
+target_compile_options(ec_calib_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp
@@ -405,6 +415,7 @@ add_executable(light-ai-voice
     src/audio/vocos_istft.cpp
     src/audio/voice_latent_bank.cpp
     src/audio/voice_sdr_zipformer.cpp
+    src/audio/ec_index_calib_sprt.cpp
     src/speech/sqlite_wal_store.cpp
     src/speech/emmc_backup.cpp
     src/app/memory_index_bridge.cpp
