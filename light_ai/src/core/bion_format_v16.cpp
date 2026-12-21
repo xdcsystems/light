@@ -30,8 +30,56 @@ namespace
 
     bool section_flags_valid_v16( const uint32_t section_id, const uint32_t flags ) noexcept
     {
-        const uint32_t allowed = ( section_id == bion::kSecV16SlowBioCurator ) ? bion::kSecFlagHasHorizonContract : 0u;
+        uint32_t allowed = 0u;
+        if ( section_id == bion::kSecV16SlowBioCurator )
+        {
+            allowed = bion::kSecFlagHasHorizonContract;
+        }
+        if ( section_id == bion::kSecTier1AdexState )
+        {
+            allowed = bion::kSecFlagTier1SoaInt16R2;
+        }
         return ( flags & ~allowed ) == 0u;
+    }
+
+    void write_le16( uint8_t* const dst, const uint16_t v ) noexcept
+    {
+        dst[0] = static_cast<uint8_t>( v & 0xFFu );
+        dst[1] = static_cast<uint8_t>( ( v >> 8u ) & 0xFFu );
+    }
+
+    void write_le32( uint8_t* const dst, const uint32_t v ) noexcept
+    {
+        dst[0] = static_cast<uint8_t>( v & 0xFFu );
+        dst[1] = static_cast<uint8_t>( ( v >> 8u ) & 0xFFu );
+        dst[2] = static_cast<uint8_t>( ( v >> 16u ) & 0xFFu );
+        dst[3] = static_cast<uint8_t>( ( v >> 24u ) & 0xFFu );
+    }
+
+    void write_le64( uint8_t* const dst, const uint64_t v ) noexcept
+    {
+        write_le32( dst, static_cast<uint32_t>( v & 0xFFFFFFFFuLL ) );
+        write_le32( dst + 4, static_cast<uint32_t>( ( v >> 32u ) & 0xFFFFFFFFuLL ) );
+    }
+
+    uint16_t read_le16( const uint8_t* const src ) noexcept
+    {
+        return static_cast<uint16_t>( static_cast<uint16_t>( src[0] ) |
+                                      ( static_cast<uint16_t>( src[1] ) << 8u ) );
+    }
+
+    uint32_t read_le32( const uint8_t* const src ) noexcept
+    {
+        return static_cast<uint32_t>( src[0] ) |
+               ( static_cast<uint32_t>( src[1] ) << 8u ) |
+               ( static_cast<uint32_t>( src[2] ) << 16u ) |
+               ( static_cast<uint32_t>( src[3] ) << 24u );
+    }
+
+    uint64_t read_le64( const uint8_t* const src ) noexcept
+    {
+        return static_cast<uint64_t>( read_le32( src ) ) |
+               ( static_cast<uint64_t>( read_le32( src + 4 ) ) << 32u );
     }
 
     Status validate_v16_section_table( const bion::HeaderV16& header, const uint64_t total_file_bytes ) noexcept
@@ -343,7 +391,135 @@ namespace bion
 
         bool has_horizon = false;
         BionHorizonContract horizon{};
-        return extract_horizon_contract_v16( file_bytes, actual_file_bytes, has_horizon, horizon );
+        const Status hor_st = extract_horizon_contract_v16( file_bytes, actual_file_bytes, has_horizon, horizon );
+        if ( !hor_st.ok() )
+        {
+            return hor_st;
+        }
+        bool has_t1_r2 = false;
+        Tier1SchemaMetaV16R2 t1_meta{};
+        return extract_tier1_meta_v16( file_bytes, actual_file_bytes, has_t1_r2, t1_meta );
+    }
+
+    void serialize_tier1_meta_r2_le( const Tier1SchemaMetaV16R2& meta, uint8_t* const out_32b ) noexcept
+    {
+        if ( out_32b == nullptr )
+        {
+            return;
+        }
+        write_le16( out_32b + 0, meta.schema_revision );
+        write_le16( out_32b + 2, meta.integrator_mode );
+        write_le32( out_32b + 4, meta.dt_us );
+        write_le16( out_32b + 8, meta.state_bytes_per_neuron );
+        write_le16( out_32b + 10, meta.syn_bytes_per_edge );
+        write_le16( out_32b + 12, meta.elig_frac_bits );
+        write_le16( out_32b + 14, meta.flags_zero );
+        write_le32( out_32b + 16, meta.tier1_neurons );
+        write_le32( out_32b + 20, meta.tier1_synapses );
+        write_le64( out_32b + 24, meta.reserved_zero );
+    }
+
+    void deserialize_tier1_meta_r2_le( const uint8_t* const in_32b, Tier1SchemaMetaV16R2& out_meta ) noexcept
+    {
+        if ( in_32b == nullptr )
+        {
+            out_meta = Tier1SchemaMetaV16R2 {};
+            return;
+        }
+        out_meta.schema_revision = read_le16( in_32b + 0 );
+        out_meta.integrator_mode = read_le16( in_32b + 2 );
+        out_meta.dt_us = read_le32( in_32b + 4 );
+        out_meta.state_bytes_per_neuron = read_le16( in_32b + 8 );
+        out_meta.syn_bytes_per_edge = read_le16( in_32b + 10 );
+        out_meta.elig_frac_bits = read_le16( in_32b + 12 );
+        out_meta.flags_zero = read_le16( in_32b + 14 );
+        out_meta.tier1_neurons = read_le32( in_32b + 16 );
+        out_meta.tier1_synapses = read_le32( in_32b + 20 );
+        out_meta.reserved_zero = read_le64( in_32b + 24 );
+    }
+
+    Status validate_tier1_meta_r2( const Tier1SchemaMetaV16R2& meta ) noexcept
+    {
+        if ( meta.schema_revision != kSchemaRevisionV16R2 )
+        {
+            return make_status( Errc::Unsupported, "bion v16 unsupported tier1 schema_revision" );
+        }
+        if ( meta.integrator_mode != kIntegratorModeEuler )
+        {
+            return make_status( Errc::Unsupported, "bion v16 unsupported tier1 integrator_mode (only 0=euler)" );
+        }
+        if ( meta.dt_us != 500u && meta.dt_us != 1000u )
+        {
+            return make_status( Errc::Invalid, "bion v16 tier1 dt_us must be 500 or 1000" );
+        }
+        if ( meta.state_bytes_per_neuron != kTier1SoaStateBytesPerNeuron ||
+             meta.syn_bytes_per_edge != kTier1SoaSynBytesPerEdge ||
+             meta.elig_frac_bits != kTier1SoaEligFracBits )
+        {
+            return make_status( Errc::Invalid, "bion v16 tier1 SoA layout constants mismatch" );
+        }
+        if ( meta.flags_zero != 0u || meta.reserved_zero != 0uLL )
+        {
+            return make_status( Errc::Invalid, "bion v16 tier1 r2 reserved fields must be zero" );
+        }
+        if ( meta.tier1_neurons == 0u && meta.tier1_synapses > 0u )
+        {
+            return make_status( Errc::Invalid, "v16 r2 tier1 synapses non-zero with zero neurons" );
+        }
+        return {};
+    }
+
+    Status extract_tier1_meta_v16( const uint8_t* const file_bytes,
+                                   const uint64_t actual_file_bytes,
+                                   bool& out_present,
+                                   Tier1SchemaMetaV16R2& out_meta ) noexcept
+    {
+        if ( file_bytes == nullptr || actual_file_bytes < kHeaderBytesV16 )
+        {
+            return make_status( Errc::Invalid, "bion v16 buffer too small for tier1 meta extraction" );
+        }
+        HeaderV16 header{};
+        std::memcpy( &header, file_bytes, sizeof( header ) );
+        const Status hdr_st = validate_header_v16( header, actual_file_bytes );
+        if ( !hdr_st.ok() )
+        {
+            return hdr_st;
+        }
+        const SectionEntry& state_sec = header.sections[kSecTier1AdexState];
+        if ( ( state_sec.flags & ~kSecFlagTier1SoaInt16R2 ) != 0u )
+        {
+            return make_status( Errc::Invalid, "bion v16 tier1 state section has unknown flags" );
+        }
+        if ( ( state_sec.flags & kSecFlagTier1SoaInt16R2 ) == 0u )
+        {
+            out_present = false;
+            out_meta = Tier1SchemaMetaV16R2{};
+            return {};
+        }
+        if ( state_sec.length_bytes < kTier1MetaR2Bytes )
+        {
+            return make_status( Errc::Invalid, "bion v16 tier1 state section too short for r2 metadata" );
+        }
+        const uint64_t meta_off = state_sec.offset_bytes + ( state_sec.length_bytes - kTier1MetaR2Bytes );
+        Tier1SchemaMetaV16R2 parsed{};
+        deserialize_tier1_meta_r2_le( file_bytes + meta_off, parsed );
+        const Status meta_st = validate_tier1_meta_r2( parsed );
+        if ( !meta_st.ok() )
+        {
+            return meta_st;
+        }
+        const uint64_t expected_state_bytes =
+            static_cast<uint64_t>( parsed.tier1_neurons ) * kTier1SoaStateBytesPerNeuron + kTier1MetaR2Bytes;
+        const uint64_t expected_syn_bytes =
+            static_cast<uint64_t>( parsed.tier1_synapses ) * kTier1SoaSynBytesPerEdge;
+        const SectionEntry& shadow_sec = header.sections[kSecTier1ShadowWeights];
+        if ( state_sec.length_bytes != expected_state_bytes || shadow_sec.length_bytes != expected_syn_bytes )
+        {
+            return make_status( Errc::Invalid, "bion v16 r2 tier1 payload lengths do not match metadata" );
+        }
+        out_present = true;
+        out_meta = parsed;
+        return {};
     }
 
     Status validate_schema_compatibility_v16( const HeaderV16& header, const uint64_t expected_schema_hash ) noexcept
@@ -357,6 +533,20 @@ namespace bion
             return make_status( Errc::Unsupported, "bion v16 struct_schema_hash mismatch" );
         }
         return {};
+    }
+
+    Status validate_schema_compatibility_v16( const uint8_t* const file_bytes,
+                                              const uint64_t actual_file_bytes,
+                                              const uint64_t expected_schema_hash ) noexcept
+    {
+        const Status file_st = validate_file_v16( file_bytes, actual_file_bytes );
+        if ( !file_st.ok() )
+        {
+            return file_st;
+        }
+        HeaderV16 header{};
+        std::memcpy( &header, file_bytes, sizeof( header ) );
+        return validate_schema_compatibility_v16( header, expected_schema_hash );
     }
 
     Status extract_horizon_contract_v16( const uint8_t* const file_bytes,

@@ -916,6 +916,140 @@ namespace
             CHECK( t, out_guard == sentinel );
         }
     }
+
+    std::vector<uint8_t> build_v16_r2_snapshot( const uint32_t tier1_n,
+                                                const uint32_t tier1_e,
+                                                const bion::Tier1SchemaMetaV16R2& meta,
+                                                const bool set_r2_flag,
+                                                const uint64_t override_state_len,
+                                                const uint64_t override_shadow_len )
+    {
+        const uint64_t state_len = ( override_state_len > 0uLL )
+                                       ? override_state_len
+                                       : ( static_cast<uint64_t>( tier1_n ) * 12uLL + bion::kTier1MetaR2Bytes );
+        const uint64_t shadow_len = ( override_shadow_len > 0uLL )
+                                        ? override_shadow_len
+                                        : ( static_cast<uint64_t>( tier1_e ) * 4uLL );
+
+        const std::array<uint64_t, bion::kSecCountV16> lens = {
+            64uLL, 64uLL, 64uLL, 64uLL, 64uLL, 64uLL, state_len, shadow_len
+        };
+        uint64_t cursor = bion::kHeaderBytesV16;
+        bion::HeaderV16 hdr{};
+        std::memcpy( hdr.magic, bion::kMagicV16.data(), sizeof( hdr.magic ) );
+        hdr.format_version = bion::kFormatVersionV16;
+        hdr.endian_marker = bion::kEndianMarker;
+        hdr.header_bytes = bion::kHeaderBytesV16;
+        hdr.generation_id = 42uLL;
+        hdr.timestamp_utc_ns = 1766320000000000000uLL;
+        hdr.struct_schema_hash = 0x123456789ABCDEF0uLL;
+        hdr.active_neurons = 16u;
+        hdr.active_compartments = 32u;
+        hdr.active_synapses = 64u;
+        hdr.min_axonal_delay_ticks = 1u;
+        hdr.m_total_ref_mol[0] = 1.0;
+        hdr.m_total_ref_mol[1] = 1.0;
+        hdr.m_total_ref_mol[2] = 0.5;
+        hdr.m_total_ref_mol[3] = 2.0;
+
+        for ( uint32_t i = 0u; i < bion::kSecCountV16; ++i )
+        {
+            hdr.sections[i].section_id = i;
+            hdr.sections[i].flags = ( i == bion::kSecTier1AdexState && set_r2_flag ) ? bion::kSecFlagTier1SoaInt16R2 : 0u;
+            hdr.sections[i].offset_bytes = cursor;
+            hdr.sections[i].length_bytes = lens[i];
+            cursor = bion::align_up_64( cursor + lens[i] );
+        }
+        hdr.total_file_bytes = cursor;
+
+        std::vector<uint8_t> buf( static_cast<size_t>( cursor ), 0u );
+        if ( set_r2_flag && state_len >= bion::kTier1MetaR2Bytes )
+        {
+            const uint64_t meta_off = hdr.sections[bion::kSecTier1AdexState].offset_bytes +
+                                      ( state_len - bion::kTier1MetaR2Bytes );
+            bion::serialize_tier1_meta_r2_le( meta, buf.data() + meta_off );
+        }
+        (void)bion::finalize_header_v16( hdr, buf.data(), buf.size() );
+        std::memcpy( buf.data(), &hdr, sizeof( hdr ) );
+        return buf;
+    }
+
+    void check_v16_r2_tier1_metadata_and_compat( TestRun& t )
+    {
+        CHECK_EQ( t, sizeof( bion::HeaderV16 ), 384u );
+        CHECK_EQ( t, sizeof( bion::Tier1SchemaMetaV16R2 ), 32u );
+
+        bion::Tier1SchemaMetaV16R2 good{};
+        good.schema_revision = bion::kSchemaRevisionV16R2;
+        good.integrator_mode = bion::kIntegratorModeEuler;
+        good.dt_us = 500u;
+        good.state_bytes_per_neuron = 12u;
+        good.syn_bytes_per_edge = 4u;
+        good.elig_frac_bits = 14u;
+        good.tier1_neurons = 128u;
+        good.tier1_synapses = 512u;
+
+        // Valid r2 roundtrip & compatibility check.
+        const std::vector<uint8_t> r2_ok = build_v16_r2_snapshot( 128u, 512u, good, true, 0uLL, 0uLL );
+        CHECK( t, bion::validate_file_v16( r2_ok.data(), r2_ok.size() ).ok() );
+        CHECK( t, bion::validate_schema_compatibility_v16( r2_ok.data(), r2_ok.size(), 0x123456789ABCDEF0uLL ).ok() );
+        CHECK_EQ( t,
+                  static_cast<int>(
+                      bion::validate_schema_compatibility_v16( r2_ok.data(), r2_ok.size(), 0xDEADBEEFuLL ).code() ),
+                  static_cast<int>( Errc::Unsupported ) );
+
+        bool has_r2 = false;
+        bion::Tier1SchemaMetaV16R2 parsed{};
+        CHECK( t, bion::extract_tier1_meta_v16( r2_ok.data(), r2_ok.size(), has_r2, parsed ).ok() );
+        CHECK( t, has_r2 );
+        CHECK_EQ( t, parsed.schema_revision, 2u );
+        CHECK_EQ( t, parsed.integrator_mode, 0u );
+        CHECK_EQ( t, parsed.dt_us, 500u );
+        CHECK_EQ( t, parsed.tier1_neurons, 128u );
+        CHECK_EQ( t, parsed.tier1_synapses, 512u );
+
+        // Valid r1 (flag unset) passes with has_r2 == false.
+        const std::vector<uint8_t> r1_ok = build_v16_r2_snapshot( 128u, 512u, good, false, 64uLL, 64uLL );
+        CHECK( t, bion::validate_file_v16( r1_ok.data(), r1_ok.size() ).ok() );
+        has_r2 = true;
+        CHECK( t, bion::extract_tier1_meta_v16( r1_ok.data(), r1_ok.size(), has_r2, parsed ).ok() );
+        CHECK( t, !has_r2 );
+
+        // Unknown schema_revision -> Unsupported.
+        bion::Tier1SchemaMetaV16R2 bad_rev = good;
+        bad_rev.schema_revision = 3u;
+        const std::vector<uint8_t> buf_bad_rev = build_v16_r2_snapshot( 128u, 512u, bad_rev, true, 0uLL, 0uLL );
+        CHECK_EQ( t, static_cast<int>( bion::validate_file_v16( buf_bad_rev.data(), buf_bad_rev.size() ).code() ),
+                  static_cast<int>( Errc::Unsupported ) );
+
+        // Unknown integrator_mode != 0 -> Unsupported.
+        bion::Tier1SchemaMetaV16R2 bad_int = good;
+        bad_int.integrator_mode = 1u;
+        const std::vector<uint8_t> buf_bad_int = build_v16_r2_snapshot( 128u, 512u, bad_int, true, 0uLL, 0uLL );
+        CHECK_EQ( t, static_cast<int>( bion::validate_file_v16( buf_bad_int.data(), buf_bad_int.size() ).code() ),
+                  static_cast<int>( Errc::Unsupported ) );
+
+        // Bad layout constants / non-zero reserved / payload mismatch / short section -> Invalid.
+        bion::Tier1SchemaMetaV16R2 bad_layout = good;
+        bad_layout.elig_frac_bits = 12u;
+        const std::vector<uint8_t> buf_bad_lay = build_v16_r2_snapshot( 128u, 512u, bad_layout, true, 0uLL, 0uLL );
+        CHECK_EQ( t, static_cast<int>( bion::validate_file_v16( buf_bad_lay.data(), buf_bad_lay.size() ).code() ),
+                  static_cast<int>( Errc::Invalid ) );
+
+        bion::Tier1SchemaMetaV16R2 bad_res = good;
+        bad_res.reserved_zero = 1uLL;
+        const std::vector<uint8_t> buf_bad_res = build_v16_r2_snapshot( 128u, 512u, bad_res, true, 0uLL, 0uLL );
+        CHECK_EQ( t, static_cast<int>( bion::validate_file_v16( buf_bad_res.data(), buf_bad_res.size() ).code() ),
+                  static_cast<int>( Errc::Invalid ) );
+
+        const std::vector<uint8_t> buf_bad_len = build_v16_r2_snapshot( 128u, 512u, good, true, 0uLL, 1024uLL );
+        CHECK_EQ( t, static_cast<int>( bion::validate_file_v16( buf_bad_len.data(), buf_bad_len.size() ).code() ),
+                  static_cast<int>( Errc::Invalid ) );
+
+        const std::vector<uint8_t> buf_short = build_v16_r2_snapshot( 128u, 512u, good, true, 16uLL, 0uLL );
+        CHECK_EQ( t, static_cast<int>( bion::validate_file_v16( buf_short.data(), buf_short.size() ).code() ),
+                  static_cast<int>( Errc::Invalid ) );
+    }
 }  // namespace
 
 void test_bion_v16( TestRun& t )
@@ -932,4 +1066,5 @@ void test_bion_v16( TestRun& t )
     check_v16_header_boundary_values( t );
     check_v16_section_overlap_overflow_and_flags( t );
     check_v15_migration_rejects_corrupt_input( t );
+    check_v16_r2_tier1_metadata_and_compat( t );
 }

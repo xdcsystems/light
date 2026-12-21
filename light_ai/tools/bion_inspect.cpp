@@ -224,10 +224,11 @@ namespace
         std::memcpy( &hdr, bytes.data(), sizeof( hdr ) );
         if ( has_schema_hash )
         {
-            const Status schema_status = bion::validate_schema_compatibility_v16( hdr, expected_schema_hash );
+            const Status schema_status =
+                bion::validate_schema_compatibility_v16( bytes.data(), bytes.size(), expected_schema_hash );
             if ( !schema_status.ok() )
             {
-                std::cerr << "Error: schema hash mismatch: " << schema_status.what() << "\n";
+                std::cerr << "Error: schema compatibility failed: " << schema_status.what() << "\n";
                 return kExitError;
             }
         }
@@ -239,9 +240,32 @@ namespace
             std::cerr << "Error: invalid horizon contract: " << horizon_status.what() << "\n";
             return kExitError;
         }
+        bool has_t1_r2 = false;
+        bion::Tier1SchemaMetaV16R2 t1_meta{};
+        const Status t1_status = bion::extract_tier1_meta_v16( bytes.data(), bytes.size(), has_t1_r2, t1_meta );
+        if ( !t1_status.ok() )
+        {
+            std::cerr << "Error: invalid Tier 1 r2 metadata: " << t1_status.what() << "\n";
+            return kExitError;
+        }
         if ( !verify_only )
         {
             print_common_header( hdr, bion::kSecCountV16, bion::compute_header_crc32c_v16( hdr ) );
+            if ( !has_t1_r2 )
+            {
+                std::cout << "tier1_schema_revision: 1\n";
+            }
+            if ( has_t1_r2 )
+            {
+                std::cout << "tier1_schema_revision: " << t1_meta.schema_revision << "\n"
+                          << "integrator_mode: " << t1_meta.integrator_mode << " (euler)\n"
+                          << "dt_us: " << t1_meta.dt_us << "\n"
+                          << "soa_layout: " << t1_meta.state_bytes_per_neuron << "B/N (vw u32, I int32, ft u32)\n"
+                          << "syn_layout: " << t1_meta.syn_bytes_per_edge << "B/edge (se u32, elig Q1."
+                          << t1_meta.elig_frac_bits << ")\n"
+                          << "tier1_neurons: " << t1_meta.tier1_neurons << "\n"
+                          << "tier1_synapses: " << t1_meta.tier1_synapses << "\n";
+            }
             if ( has_horizon )
             {
                 print_horizon( horizon );
