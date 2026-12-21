@@ -122,6 +122,7 @@ int main( int argc, char** argv )
         { "mpp_clip_encoder", &test_mpp_clip_encoder },
         { "sqlite", &test_sqlite },
         { "backup", &test_backup },
+        { "curiosity", &test_curiosity },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

@@ -357,6 +357,24 @@ target_include_directories(light-ai-telemetry SYSTEM PRIVATE externals/inih)
 target_link_libraries(light-ai-telemetry PRIVATE pthread rt dl)
 target_compile_options(light-ai-telemetry PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+# Wave 4 isolated A55 curiosity daemon (PR-W4-03): allowlist + SSRF guard + HTML sanitizer,
+# AF_UNIX SOCK_SEQPACKET IPC, zero biocore/sqlite3/GPU/NPU/libssl1.1 dependencies.
+add_executable(light-ai-curiosity
+    modules/curiosity/curiosity_main.cpp
+    modules/curiosity/allowlist_config.cpp
+    modules/curiosity/html_sanitizer.cpp
+    modules/curiosity/curiosity_policy.cpp
+    modules/curiosity/curiosity_ipc.cpp
+    src/core/ssrf_ip_check.cpp
+    src/core/status.cpp
+    src/core/crc32c.cpp
+    src/sys/process_env.cpp
+    src/sys/signal_waiter.cpp
+)
+target_include_directories(light-ai-curiosity PRIVATE include modules/curiosity)
+target_link_libraries(light-ai-curiosity PRIVATE pthread rt)
+target_compile_options(light-ai-curiosity PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 # Wave 2 dedicated A55 voice daemon (PR-W2-02): sole owner of RKNN_NPU_CORE_2 (KWS/ASR/TTS),
 # ALSA/VAD capture + zero-heap 80-bin MelFrontend + EventFd barge-in (< 200 ms).
 add_executable(light-ai-voice

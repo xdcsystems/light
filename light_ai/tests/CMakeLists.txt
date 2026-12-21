@@ -221,6 +221,12 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/telemetry/shm_reader.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/http_server.cpp
+    test_curiosity.cpp
+    ${LIGHT_AI_ROOT}/src/core/ssrf_ip_check.cpp
+    ${LIGHT_AI_ROOT}/modules/curiosity/allowlist_config.cpp
+    ${LIGHT_AI_ROOT}/modules/curiosity/html_sanitizer.cpp
+    ${LIGHT_AI_ROOT}/modules/curiosity/curiosity_policy.cpp
+    ${LIGHT_AI_ROOT}/modules/curiosity/curiosity_ipc.cpp
 )
 # Same inih switch as the main target: the config-file handler relies on it.
 target_compile_definitions(light_ai_tests PRIVATE
@@ -233,6 +239,7 @@ target_include_directories(light_ai_tests PRIVATE
     ${LIGHT_AI_ROOT}/include
     ${LIGHT_AI_ROOT}/externals/inih
     ${LIGHT_AI_ROOT}/modules/telemetry
+    ${LIGHT_AI_ROOT}/modules/curiosity
     ${LIGHT_AI_ROOT}/tools
 )
 

@@ -1,0 +1,14 @@
+{
+  "allowed_domains": [
+    "en.wikipedia.org",
+    "ru.wikipedia.org",
+    "simple.wikipedia.org",
+    "arxiv.org",
+    "www.gutenberg.org"
+  ],
+  "max_redirect_hops": 3,
+  "max_raw_bytes": 262144,
+  "max_clean_chars": 1536,
+  "request_timeout_ms": 8000,
+  "max_facts_per_day": 24
+}
