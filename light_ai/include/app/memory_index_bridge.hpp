@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// include/app/memory_index_bridge.hpp
+// Zero-heap, zero-sqlite3 CLS index bridge mapping Tier 0 64-bit keys <-> Tier 1 AdEx attractors <-> Tier 2 SQLite rowids + MPP clips.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+#include "core/non_copyable.hpp"
+#include "core/status.hpp"
+
+namespace light_ai::app
+{
+
+inline constexpr size_t kMemoryBridgeCapacity = 1024u;
+inline constexpr size_t kMemoryBridgeHashSlots = 2048u;
+inline constexpr uint32_t kMemoryBridgeInvalidSlot = 0xFFFFFFFFu;
+inline constexpr uint32_t kMemoryBridgeMaxTier1AttrId = 65535u;
+inline constexpr size_t kMemoryClipIdBytes = 97u;
+inline constexpr size_t kMemoryClipPathBytes = 512u;
+inline constexpr uint8_t kMemoryTrustUntrustedWeb = 3u;
+
+struct MemoryClipRef
+{
+    std::array<char, kMemoryClipIdBytes> clip_id {};
+    std::array<char, kMemoryClipPathBytes> file_path {};
+    uint16_t clip_id_len = 0u;
+    uint16_t file_path_len = 0u;
+    uint8_t codec = 0u;
+    int64_t start_pts_us = 0;
+    int64_t end_pts_us = 0;
+    uint32_t frames_encoded = 0u;
+    uint64_t bytes_written = 0u;
+};
+
+struct MemoryBridgeEntry
+{
+    uint64_t tier0_key = 0u;
+    uint32_t tier1_attr_id = 0u;
+    int64_t sqlite_rowid = 0;
+    uint32_t payload_crc32c = 0u;
+    uint8_t source_trust = 1u;
+    bool quarantined = false;
+    bool occupied = false;
+    MemoryClipRef clip {};
+};
+
+Status set_clip_ref_strings( MemoryClipRef& ref, std::string_view clip_id, std::string_view file_path ) noexcept;
+
+class MemoryIndexBridge : private NonMovable<MemoryIndexBridge>
+{
+public:
+    MemoryIndexBridge() noexcept;
+
+    void clear() noexcept;
+
+    Status insert( const MemoryBridgeEntry& entry ) noexcept;
+    Status find_by_tier0_key( uint64_t tier0_key, MemoryBridgeEntry& out_entry ) const noexcept;
+    Status find_trusted_by_tier0_key( uint64_t tier0_key, MemoryBridgeEntry& out_entry ) const noexcept;
+    Status find_by_tier1_attr( uint32_t tier1_attr_id, MemoryBridgeEntry& out_entry ) const noexcept;
+    Status find_by_rowid( int64_t sqlite_rowid, MemoryBridgeEntry& out_entry ) const noexcept;
+    Status erase_by_tier0_key( uint64_t tier0_key ) noexcept;
+
+    size_t size() const noexcept { return count_; }
+    constexpr size_t capacity() const noexcept { return kMemoryBridgeCapacity; }
+
+private:
+    uint32_t find_slot_by_t0( uint64_t tier0_key ) const noexcept;
+    uint32_t find_slot_by_t1( uint32_t tier1_attr_id ) const noexcept;
+    uint32_t find_slot_by_rowid( int64_t sqlite_rowid ) const noexcept;
+    uint32_t find_free_entry_slot() const noexcept;
+
+    void insert_t0_index( uint64_t tier0_key, uint32_t entry_slot ) noexcept;
+    void insert_t1_index( uint32_t tier1_attr_id, uint32_t entry_slot ) noexcept;
+    void insert_rowid_index( int64_t sqlite_rowid, uint32_t entry_slot ) noexcept;
+
+    void erase_t0_index( uint64_t tier0_key ) noexcept;
+    void erase_t1_index( uint32_t tier1_attr_id ) noexcept;
+    void erase_rowid_index( int64_t sqlite_rowid ) noexcept;
+
+    std::array<MemoryBridgeEntry, kMemoryBridgeCapacity> entries_ {};
+    std::array<uint32_t, kMemoryBridgeHashSlots> idx_by_t0_ {};
+    std::array<uint32_t, kMemoryBridgeHashSlots> idx_by_t1_ {};
+    std::array<uint32_t, kMemoryBridgeHashSlots> idx_by_rowid_ {};
+    size_t count_ = 0u;
+};
+
+} // namespace light_ai::app

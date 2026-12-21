@@ -155,6 +155,7 @@ add_executable(light_ai_tests
     test_training_p2_curator.cpp
     test_telemetry.cpp
     test_mpp_clip_encoder.cpp
+    test_sqlite.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp
@@ -182,6 +183,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
+    ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
+    ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
@@ -217,7 +220,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/telemetry/http_server.cpp
 )
 # Same inih switch as the main target: the config-file handler relies on it.
-target_compile_definitions(light_ai_tests PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
+target_compile_definitions(light_ai_tests PRIVATE
+    LIGHT_AI_SQL_DIR="${LIGHT_AI_ROOT}/config/sql" INI_CALL_HANDLER_ON_NEW_SECTION=1)
 # The fixtures (tests/data/, see its README): read at run time from the source tree.
 target_compile_definitions(light_ai_tests PRIVATE LIGHT_AI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
