@@ -28,6 +28,8 @@ namespace core
         InvariantAbort = 6u,
         HorizonReset = 7u,
         AuditGap = 8u,
+        SpectralGateViolation = 9u,
+        PlasticityFrozen = 10u,
     };
 
     // Fixed 64-byte (1 cache line) chained-CRC32C audit record.
