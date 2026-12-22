@@ -20,6 +20,19 @@ namespace light_ai::sys
 
     bool is_valid_posix_shm_name( std::string_view name ) noexcept;
 
+    // Safe POSIX SHM create-or-open helper: creates with O_CREAT|O_EXCL|O_NOFOLLOW and resizes newly
+    // created segments; on EEXIST opens with O_NOFOLLOW and verifies S_ISREG, non-world-writable,
+    // euid ownership, and exact st_size == expected_bytes without ftruncate or unlink on failure.
+    Status open_or_create_shm_rw( const std::string& shm_name,
+                                  std::size_t expected_bytes,
+                                  uint32_t mode,
+                                  void*& out_ptr,
+                                  bool& out_created ) noexcept;
+    void close_shm_mapping( void*& ptr,
+                            std::size_t& bytes,
+                            const std::string& shm_name,
+                            bool unlink_on_exit ) noexcept;
+
     class CoreIpcShmHost : private NonMovable<CoreIpcShmHost>
     {
     public:

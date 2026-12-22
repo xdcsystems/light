@@ -21,6 +21,9 @@ UMask=0007
 ExecStart=/opt/light_ai/bin/light_ai --config /etc/light_ai/light_ai.ini
 LimitMEMLOCK=infinity
 LimitRTPRIO=95
+# CoolPi RK3588 4 GB budget: 1150M + 1600M (voice) + 64M (curiosity) + 24M (telemetry) = 2838M <= 2.8 GiB.
+MemoryMax=1150M
+MemorySwapMax=0
 OOMScoreAdjust=-500
 OOMPolicy=stop
 NoNewPrivileges=yes

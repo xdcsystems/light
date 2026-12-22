@@ -5,14 +5,18 @@
 
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
@@ -545,6 +549,121 @@ namespace
         CHECK_EQ( t, out_v16.capacity(), cap_before );
         CHECK( t, bion::validate_file_v16( out_v16.data(), out_v16.size() ).ok() );
     }
+
+    void precreate_raw_shm( TestRun& t, const std::string& name, const std::size_t bytes, const uint8_t fill )
+    {
+        static_cast<void>( ::shm_unlink( name.c_str() ) );
+        const int fd = ::shm_open( name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 );
+        CHECK( t, fd >= 0 );
+        if ( fd < 0 )
+            return;
+        CHECK_EQ( t, ::ftruncate( fd, static_cast<off_t>( bytes ) ), 0 );
+        void* const ptr = ::mmap( nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+        ::close( fd );
+        CHECK( t, ptr != reinterpret_cast<void*>( -1 ) && ptr != nullptr );
+        if ( ptr != reinterpret_cast<void*>( -1 ) && ptr != nullptr )
+        {
+            std::memset( ptr, fill, bytes );
+            static_cast<void>( ::munmap( ptr, bytes ) );
+        }
+    }
+
+    void verify_raw_shm_intact( TestRun& t,
+                                const std::string& name,
+                                const std::size_t expected_bytes,
+                                const std::size_t check_offset,
+                                const uint8_t expected_byte )
+    {
+        const int fd = ::shm_open( name.c_str(), O_RDONLY | O_CLOEXEC, 0 );
+        CHECK( t, fd >= 0 );
+        if ( fd < 0 )
+            return;
+        struct stat st {};
+        CHECK_EQ( t, ::fstat( fd, &st ), 0 );
+        CHECK_EQ( t, static_cast<std::size_t>( st.st_size ), expected_bytes );
+        void* const ptr = ::mmap( nullptr, expected_bytes, PROT_READ, MAP_SHARED, fd, 0 );
+        ::close( fd );
+        CHECK( t, ptr != reinterpret_cast<void*>( -1 ) && ptr != nullptr );
+        if ( ptr != reinterpret_cast<void*>( -1 ) && ptr != nullptr )
+        {
+            const auto* const bytes_ptr = static_cast<const uint8_t*>( ptr );
+            CHECK_EQ( t, bytes_ptr[check_offset], expected_byte );
+            static_cast<void>( ::munmap( ptr, expected_bytes ) );
+        }
+    }
+
+    void check_shm_size_and_safety( TestRun& t )
+    {
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( "" ) );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( "no_slash" ) );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( "/" ) );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( "/a/b" ) );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( "/." ) );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( "/.." ) );
+        const std::string nul_name( "/bad\0x", 6u );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( nul_name ) );
+        const std::string too_long = "/" + std::string( static_cast<std::size_t>( NAME_MAX ) + 1u, 'a' );
+        CHECK( t, !light_ai::sys::is_valid_posix_shm_name( too_long ) );
+
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string under_name = "/light_ai_test_under_" + std::to_string( pid );
+        const std::string over_name = "/light_ai_test_over_" + std::to_string( pid );
+        const std::string fresh_name = "/light_ai_test_fresh_" + std::to_string( pid );
+
+        precreate_raw_shm( t, under_name, 64u, 0x5Au );
+        {
+            light_ai::sys::CoreIpcShmHost host;
+            CHECK( t, !host.open( under_name, true ).ok() );
+            CHECK( t, !host.is_open() );
+        }
+        verify_raw_shm_intact( t, under_name, 64u, 0u, 0x5Au );
+
+        {
+            const std::string tmp_dir = make_temp_state_dir( "shm_under" );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.shm_name = under_name;
+            cfg.unlink_shm_on_exit = true;
+            cfg.state_dir = tmp_dir;
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, !stage.init().ok() );
+            CHECK( t, !stage.initialized() );
+            std::filesystem::remove_all( tmp_dir );
+        }
+        verify_raw_shm_intact( t, under_name, 64u, 0u, 0x5Au );
+        static_cast<void>( ::shm_unlink( under_name.c_str() ) );
+
+        const std::size_t over_bytes = sizeof( ipc::CoreIpcShm ) * 2u;
+        precreate_raw_shm( t, over_name, over_bytes, 0xA5u );
+        {
+            light_ai::sys::CoreIpcShmHost host;
+            CHECK( t, !host.open( over_name, true ).ok() );
+            CHECK( t, !host.is_open() );
+            light_ai::sys::CoreIpcShmClient client;
+            CHECK( t, !client.try_attach( over_name ) );
+        }
+        verify_raw_shm_intact( t, over_name, over_bytes, sizeof( ipc::CoreIpcShm ), 0xA5u );
+        static_cast<void>( ::shm_unlink( over_name.c_str() ) );
+
+        static_cast<void>( ::shm_unlink( fresh_name.c_str() ) );
+        {
+            light_ai::sys::CoreIpcShmHost host;
+            CHECK( t, host.open( fresh_name, false ).ok() );
+            CHECK( t, host.is_open() );
+            host.close();
+            CHECK( t, host.open( fresh_name, true ).ok() );
+            CHECK( t, host.is_open() );
+            host.close();
+        }
+        const int after_unlink_fd = ::shm_open( fresh_name.c_str(), O_RDONLY | O_CLOEXEC, 0 );
+        CHECK( t, after_unlink_fd < 0 );
+        if ( after_unlink_fd >= 0 )
+            ::close( after_unlink_fd );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -554,5 +673,6 @@ void test_bio_runtime_stage( TestRun& t )
     check_bion_v16_recovery_and_no_downgrade( t );
     check_core_ipc_shm_and_curiosity_client( t );
     check_noalloc_rewrap_and_client_hardening( t );
+    check_shm_size_and_safety( t );
 }
 

@@ -12,7 +12,12 @@ Group=light-ai-curiosity
 RuntimeDirectory=light_ai_curiosity
 RuntimeDirectoryMode=2750
 UMask=0007
-ExecStart=/opt/light_ai/bin/light-ai-curiosity --allowlist /etc/light_ai/allowlist_curiosity.json --socket /run/light_ai_curiosity/curiosity.sock
+# SO_PEERCRED fail-closed peer authentication (numeric UID/GID resolved at install time;
+# light-ai-voice.service runs as User=light-ai-voice, Group=light-ai):
+#   printf 'CURIOSITY_ALLOWED_UID=%s\nCURIOSITY_ALLOWED_GID=%s\n' \
+#     "$(id -u light-ai-voice)" "$(getent group light-ai | cut -d: -f3)" > /etc/light_ai/curiosity.env
+EnvironmentFile=/etc/light_ai/curiosity.env
+ExecStart=/opt/light_ai/bin/light-ai-curiosity --allowlist /etc/light_ai/allowlist_curiosity.json --socket /run/light_ai_curiosity/curiosity.sock --allowed-uid ${CURIOSITY_ALLOWED_UID} --allowed-gid ${CURIOSITY_ALLOWED_GID}
 AllowedCPUs=0-3
 CPUAffinity=0 1 2 3
 CPUQuota=25%

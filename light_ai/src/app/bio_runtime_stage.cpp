@@ -6,21 +6,16 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <exception>
-#include <fcntl.h>
 #include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "app/bio_runtime_stage.hpp"
 #include "biocore/basal_ganglia.hpp"
@@ -143,41 +138,13 @@ namespace light_ai::app
 
     Status BioRuntimeStage::open_telemetry_shm() noexcept
     {
-        if ( !sys::is_valid_posix_shm_name( cfg_.shm_name ) )
-            return make_status( Errc::Invalid, "bio_runtime: invalid POSIX SHM name" );
-        const int fd = ::shm_open( cfg_.shm_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0640 );
-        if ( fd < 0 )
-            return errno_status( Errc::Failed, "bio_runtime: shm_open failed", errno );
-        const int flags = ::fcntl( fd, F_GETFD );
-        if ( flags >= 0 )
-            static_cast<void>( ::fcntl( fd, F_SETFD, flags | FD_CLOEXEC ) );
-        struct stat st {};
-        const int fstat_rc = ::fstat( fd, &st );
-        if ( fstat_rc != 0 || !S_ISREG( st.st_mode ) )
-        {
-            const int err = ( fstat_rc != 0 ) ? errno : EINVAL;
-            ::close( fd );
-            if ( cfg_.unlink_shm_on_exit )
-                static_cast<void>( ::shm_unlink( cfg_.shm_name.c_str() ) );
-            return errno_status( Errc::Failed, "bio_runtime: SHM fstat regular-file check failed", err );
-        }
-        if ( ::ftruncate( fd, static_cast<off_t>( kTelemetryShmBytes ) ) != 0 )
-        {
-            const int err = errno;
-            ::close( fd );
-            if ( cfg_.unlink_shm_on_exit )
-                static_cast<void>( ::shm_unlink( cfg_.shm_name.c_str() ) );
-            return errno_status( Errc::Failed, "bio_runtime: ftruncate telemetry SHM failed", err );
-        }
-        void* const ptr = ::mmap( nullptr, kTelemetryShmBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
-        const int mmap_err = errno;
-        ::close( fd );
-        if ( ptr == reinterpret_cast<void*>( -1 ) || ptr == nullptr )
-        {
-            if ( cfg_.unlink_shm_on_exit )
-                static_cast<void>( ::shm_unlink( cfg_.shm_name.c_str() ) );
-            return errno_status( Errc::NoMemory, "bio_runtime: mmap telemetry SHM failed", mmap_err );
-        }
+        void* ptr = nullptr;
+        bool created = false;
+        const Status st = sys::open_or_create_shm_rw(
+            cfg_.shm_name, kTelemetryShmBytes, 0640u, ptr, created );
+        if ( !st.ok() )
+            return st;
+        static_cast<void>( created );
         shm_map_ = ptr;
         shm_bytes_ = kTelemetryShmBytes;
         return {};
@@ -185,14 +152,7 @@ namespace light_ai::app
 
     void BioRuntimeStage::close_telemetry_shm() noexcept
     {
-        if ( shm_map_ != nullptr )
-        {
-            static_cast<void>( ::munmap( shm_map_, shm_bytes_ ) );
-            shm_map_ = nullptr;
-            shm_bytes_ = 0u;
-        }
-        if ( cfg_.unlink_shm_on_exit && sys::is_valid_posix_shm_name( cfg_.shm_name ) )
-            static_cast<void>( ::shm_unlink( cfg_.shm_name.c_str() ) );
+        sys::close_shm_mapping( shm_map_, shm_bytes_, cfg_.shm_name, cfg_.unlink_shm_on_exit );
     }
 
     Status BioRuntimeStage::recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
