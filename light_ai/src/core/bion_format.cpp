@@ -54,6 +54,12 @@ namespace
         return std::all_of( buf + begin, buf + end, []( const uint8_t byte ) noexcept { return byte == 0u; } );
     }
 
+    bool section_flags_valid_v15( const uint32_t section_id, const uint32_t flags ) noexcept
+    {
+        const uint32_t allowed = ( section_id == bion::kSecSlowBioCurator ) ? bion::kSecFlagHasHorizonContract : 0u;
+        return ( flags & ~allowed ) == 0u;
+    }
+
     Status validate_section_table( const bion::HeaderV15& header, const uint64_t total_file_bytes ) noexcept
     {
         uint64_t min_offset = bion::kHeaderBytes;
@@ -63,6 +69,14 @@ namespace
             if ( sec.section_id != i )
             {
                 return make_status( Errc::Invalid, "bion v15 section_id mismatch" );
+            }
+            if ( sec.reserved != 0u )
+            {
+                return make_status( Errc::Invalid, "bion v15 section reserved field must be zero" );
+            }
+            if ( !section_flags_valid_v15( i, sec.flags ) )
+            {
+                return make_status( Errc::Invalid, "bion v15 section has unknown flags" );
             }
             if ( ( sec.offset_bytes % bion::kSectionAlignBytes ) != 0u )
             {

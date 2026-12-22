@@ -275,6 +275,74 @@ namespace
         CHECK( t, srep.shadow_w == topo.shadow_w );
         CHECK( t, srep.csr_syn_packed == topo.csr_syn_packed );
     }
+    void check_scatter_saturates_for_mode( TestRun& t, const bool use_uq64 )
+    {
+        // 131078 * 32767 = 4,294,972,826 > UINT32_MAX (4,294,967,295): saturates in u32 mode, exact in uq64 mode.
+        const uint32_t n_edges = 131078u;
+        const uint32_t w_q = biocore::kAdexSynWqMask;
+        const uint32_t packed = 1u | ( w_q << biocore::kAdexSynWqShift );
+
+        biocore::AdexTier1Topology topo {};
+        topo.n_neurons = 2u;
+        topo.csr_row_ptr = { 0u, n_edges, n_edges };
+        topo.csr_syn_packed.assign( n_edges, packed );
+        topo.shadow_w.assign( n_edges, static_cast<float>( w_q ) * biocore::kAdexInvQScale );
+        topo.i_ext = { 2500.0f, 0.0f };
+
+        biocore::AdexTier1Config cfg {};
+        cfg.n_neurons = 2u;
+        cfg.dt_ms = biocore::kAdexDt05Ms;
+        cfg.use_uq64 = use_uq64;
+
+        biocore::AdexTier1Backend backend( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, backend.init( cfg, topo ).ok() );
+
+        bool spiked = false;
+        for ( int tick = 0; tick < 64 && !spiked; ++tick )
+        {
+            biocore::AdexTier1StepConfig sc {};
+            sc.recall_gate = true;
+            biocore::AdexTier1StepMetrics m {};
+            CHECK( t, backend.step( sc, m ).ok() );
+            if ( m.spike_count > 0u )
+            {
+                spiked = true;
+                if ( !use_uq64 )
+                {
+                    CHECK( t, ( m.sat_flag & 1u ) != 0u );
+                }
+                else
+                {
+                    CHECK_EQ( t, m.sat_flag, 0u );
+                }
+            }
+        }
+        CHECK( t, spiked );
+
+        // Next tick consumes i_exc_q_[1]; saturated u32 accumulator must stay > 1e6 pA, never wrap near 43 pA.
+        biocore::AdexTier1StepConfig sc2 {};
+        sc2.recall_gate = false;
+        biocore::AdexTier1StepMetrics m2 {};
+        CHECK( t, backend.step( sc2, m2 ).ok() );
+        biocore::AdexTier1StateSnapshot snap {};
+        CHECK( t, backend.read_snapshot( snap ).ok() );
+        CHECK( t, snap.i_exc.size() == 2u );
+        CHECK( t, std::isfinite( snap.i_exc[1] ) );
+        CHECK( t, snap.i_exc[1] > 1.0e6f );
+
+        // Direct injection overflow must also saturate (never wrap) in both u32 and uq64 modes.
+        const uint64_t acc_max = use_uq64 ? std::numeric_limits<uint64_t>::max()
+                                          : static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() );
+        CHECK( t, backend.inject_cpu_exc_current_q( 1u, acc_max ).ok() );
+        CHECK( t, backend.inject_cpu_exc_current_q( 1u, 1uLL ).ok() );
+        CHECK( t, ( backend.sat_flag() & 1u ) != 0u );
+    }
+
+    void check_scatter_saturation( TestRun& t )
+    {
+        check_scatter_saturates_for_mode( t, false );
+        check_scatter_saturates_for_mode( t, true );
+    }
 }  // namespace
 
 void test_adex_tier1( TestRun& t )
@@ -284,4 +352,5 @@ void test_adex_tier1( TestRun& t )
     check_da_clamp_and_dt10( t );
     check_memory_budget_and_sat_latch( t );
     check_recall_and_replay_gates( t );
+    check_scatter_saturation( t );
 }
