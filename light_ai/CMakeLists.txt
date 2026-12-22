@@ -204,6 +204,7 @@ add_executable(light_ai
     src/sys/rpath_verify.cpp
     src/audio/vad_trigger.cpp
     src/audio/alsa_capture.cpp
+    src/vision/vision_latent_sdr.cpp
     externals/inih/ini.c
 )
 target_compile_definitions(light_ai PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1 LIGHT_AI_HAS_RKMPP=1 LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/")

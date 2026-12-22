@@ -169,6 +169,51 @@ namespace
         CHECK_EQ( t, rknn_tensor::align_page_4k( std::numeric_limits<size_t>::max() ), static_cast<size_t>( 0u ) );
     }
 
+    void test_vision_core_mask_and_batch_one( TestRun& t )
+    {
+        // PR-W4-09 (AC-09-N5): Vision strictly allows CORE_0, CORE_1, CORE_0_1; rejects AUTO, CORE_2, CORE_0_1_2.
+        CHECK( t, rknn_tensor::validate_vision_core_mask( rknn_tensor::kCoreMask0 ).ok() );
+        CHECK( t, rknn_tensor::validate_vision_core_mask( rknn_tensor::kCoreMask1 ).ok() );
+        CHECK( t, rknn_tensor::validate_vision_core_mask( rknn_tensor::kCoreMask01 ).ok() );
+        CHECK_EQ( t, rknn_tensor::validate_vision_core_mask( rknn_tensor::kCoreMaskAuto ).code(), Errc::Invalid );
+        CHECK_EQ( t, rknn_tensor::validate_vision_core_mask( rknn_tensor::kCoreMask2 ).code(), Errc::Invalid );
+        CHECK_EQ( t, rknn_tensor::validate_vision_core_mask( rknn_tensor::kCoreMask012 ).code(), Errc::Invalid );
+
+        // PR-W4-09: Fail-closed batch == 1 check on RGB888 input and vision embedding output.
+        rknn_tensor::TensorAttrDesc rgb_b2 {};
+        rgb_b2.n_dims = 4u;
+        rgb_b2.dims = { 2u, 640u, 640u, 3u };
+        rgb_b2.type = rknn_tensor::TensorDType::Uint8;
+        int sentinel_row = 77;
+        rknn_tensor::TensorBytePlan sentinel_plan { 3u, 33u, 333u, 3333u };
+        CHECK_EQ( t, rknn_tensor::validate_rgb888_input( rgb_b2, 640, 640, 3, sentinel_row, sentinel_plan ).code(),
+                  Errc::Unsupported );
+        CHECK_EQ( t, sentinel_row, 77 );
+        CHECK_EQ( t, sentinel_plan.alloc_bytes, 333u );
+
+        rknn_tensor::TensorAttrDesc emb_ok {};
+        emb_ok.n_dims = 2u;
+        emb_ok.dims = { 1u, 256u, 0u, 0u };
+        emb_ok.type = rknn_tensor::TensorDType::Fp16;
+        uint32_t out_dim = 999u;
+        CHECK( t, rknn_tensor::validate_vision_embedding_output( emb_ok, out_dim ).ok() );
+        CHECK_EQ( t, out_dim, 256u );
+
+        // Reject batch == 2, dim < 128, dim > 512 without mutating out_dim.
+        out_dim = 555u;
+        emb_ok.dims = { 2u, 256u, 0u, 0u };
+        CHECK_EQ( t, rknn_tensor::validate_vision_embedding_output( emb_ok, out_dim ).code(), Errc::Unsupported );
+        CHECK_EQ( t, out_dim, 555u );
+
+        emb_ok.dims = { 1u, 64u, 0u, 0u };
+        CHECK_EQ( t, rknn_tensor::validate_vision_embedding_output( emb_ok, out_dim ).code(), Errc::Invalid );
+        CHECK_EQ( t, out_dim, 555u );
+
+        emb_ok.dims = { 1u, 1024u, 0u, 0u };
+        CHECK_EQ( t, rknn_tensor::validate_vision_embedding_output( emb_ok, out_dim ).code(), Errc::Invalid );
+        CHECK_EQ( t, out_dim, 555u );
+    }
+
     void test_shared_slot_validation( TestRun& t )
     {
         const int dummy = 0;
@@ -190,5 +235,6 @@ void test_rknn_tensor_attr( TestRun& t )
     test_generic_fail_closed_and_no_mutation( t );
     test_rgb888_layout_and_stride( t );
     test_core_mask_and_page_align( t );
+    test_vision_core_mask_and_batch_one( t );
     test_shared_slot_validation( t );
 }

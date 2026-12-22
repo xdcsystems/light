@@ -28,6 +28,7 @@ int main( int argc, char** argv )
         { "bio_engine_threads", &test_bio_engine_threads },
         { "audio_ring_threads", &test_audio_ring_threads },
         { "voice_sink_vocos_aec", &test_voice_sink_vocos_aec },
+        { "vision_latent_sdr_threads", &test_vision_latent_sdr_threads },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }

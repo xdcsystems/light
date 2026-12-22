@@ -64,6 +64,9 @@ public:
     Status insert( const MemoryBridgeEntry& entry ) noexcept;
     Status find_by_tier0_key( uint64_t tier0_key, MemoryBridgeEntry& out_entry ) const noexcept;
     Status find_trusted_by_tier0_key( uint64_t tier0_key, MemoryBridgeEntry& out_entry ) const noexcept;
+    Status find_trusted_by_tier0_key_for_modality( uint64_t tier0_key,
+                                                   uint8_t required_modality,
+                                                   MemoryBridgeEntry& out_entry ) const noexcept;
     Status find_by_tier1_attr( uint32_t tier1_attr_id, MemoryBridgeEntry& out_entry ) const noexcept;
     Status find_by_rowid( int64_t sqlite_rowid, MemoryBridgeEntry& out_entry ) const noexcept;
     Status erase_by_tier0_key( uint64_t tier0_key ) noexcept;

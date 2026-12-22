@@ -356,6 +356,27 @@ Status MemoryIndexBridge::find_trusted_by_tier0_key( const uint64_t tier0_key, M
     return Status {};
 }
 
+Status MemoryIndexBridge::find_trusted_by_tier0_key_for_modality( const uint64_t tier0_key,
+                                                                   const uint8_t required_modality,
+                                                                   MemoryBridgeEntry& out_entry ) const noexcept
+{
+    if ( required_modality > kMemoryModalityFused )
+    {
+        return make_status( Errc::Invalid, "memory_bridge_invalid_modality" );
+    }
+    MemoryBridgeEntry rec {};
+    if ( const Status st = find_trusted_by_tier0_key( tier0_key, rec ); !st.ok() )
+    {
+        return st;
+    }
+    if ( rec.context_modality != required_modality )
+    {
+        return make_status( Errc::Absent, "memory_bridge_modality_mismatch" );
+    }
+    out_entry = rec;
+    return Status {};
+}
+
 Status MemoryIndexBridge::find_by_tier1_attr( const uint32_t tier1_attr_id, MemoryBridgeEntry& out_entry ) const noexcept
 {
     if ( tier1_attr_id > kMemoryBridgeMaxTier1AttrId )
