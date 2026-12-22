@@ -60,7 +60,6 @@ inline namespace BIOCORE_FLAVOUR_NS
     enum class CortexScaleProfile : uint8_t
     {
         CoolPi4GbCompact = 0u,
-        Gen2LargeRam = 1u,
     };
 
     enum class SynapseStorageFormat : uint8_t
@@ -68,15 +67,12 @@ inline namespace BIOCORE_FLAVOUR_NS
         Bin1bU16Col = 0u,
         Int4U16Col = 1u,
         Int8U16Col = 2u,
-        PackedU32NoPlast = 3u,
-        PackedU32WithPlast = 4u,
     };
 
     enum class PlasticityStorageMode : uint8_t
     {
         Disabled = 0u,
         NvmeDirtyModulePaging = 1u,
-        RamResidentU32 = 2u,
     };
 
     struct ModularCortexConfig
@@ -91,7 +87,6 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint32_t ec_fanout = kEcScaleDefaultFanout;
         float dt_ms = kAdexDt05Ms;
         float compact_weight_scale_pa = 1.0f;
-        uint64_t gen2_ram_budget_bytes = 0uLL;
         bool enable_weyl_phase = true;
     };
 
@@ -247,6 +242,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         void reset() noexcept;
 
         bool is_initialized() const noexcept { return initialized_; }
+        bool is_faulted() const noexcept { return faulted_; }
         uint32_t num_columns() const noexcept { return cfg_.num_columns; }
         uint32_t neurons_per_col() const noexcept { return cfg_.neurons_per_col; }
         const ModularCortexConfig& config() const noexcept { return cfg_; }
@@ -266,13 +262,17 @@ inline namespace BIOCORE_FLAVOUR_NS
         Status init_ec_routing( const ModularCortexConfig& cfg,
                                 const std::vector<uint32_t>& ec_row_ptr,
                                 const std::vector<uint64_t>& ec_entries ) noexcept;
-        uint32_t deliver_delayed_ec_for_column( uint32_t col_id ) noexcept;
+        Status validate_step_preconditions( const AdexTier1StepConfig& step_cfg ) const noexcept;
+        Status deliver_delayed_ec_for_column( uint32_t col_id, uint32_t& out_delivered ) noexcept;
         Status propagate_compact_intra_column( uint32_t col_id ) noexcept;
-        bool enqueue_single_ec_route( uint64_t raw_entry, uint32_t& out_dirty_marked ) noexcept;
-        uint32_t enqueue_ec_routes_for_column( uint32_t col_id,
-                                               uint32_t& out_dirty_marked ) noexcept;
+        Status enqueue_single_ec_route( uint64_t raw_entry, uint32_t& out_dirty_marked,
+                                        uint32_t& out_sat_flag, bool& out_dispatched ) noexcept;
+        Status enqueue_ec_routes_for_column( uint32_t col_id, uint32_t& out_dispatched,
+                                             uint32_t& out_dirty_marked,
+                                             uint32_t& out_sat_flag ) noexcept;
 
         bool initialized_ = false;
+        bool faulted_ = false;
         uint64_t tick_index_ = 0uLL;
         ModularCortexConfig cfg_{};
         ModularCortexMemoryBudget budget_{};

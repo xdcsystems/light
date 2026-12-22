@@ -627,11 +627,14 @@ namespace biocore
                         continue;
                     }
                     uint64_t& acc = ( is_inh != 0u ) ? i_inh_q_[dst] : i_exc_q_[dst];
-                    if ( acc > ( acc_max - w_q ) )
+                    const uint64_t w_add = static_cast<uint64_t>( w_q );
+                    if ( acc > ( acc_max - w_add ) )
                     {
                         sat_flag_ |= 1u;
+                        acc = acc_max;
+                        continue;
                     }
-                    acc = use_uq64_ ? ( acc + w_q ) : static_cast<uint64_t>( static_cast<uint32_t>( acc + w_q ) );
+                    acc += w_add;
                 }
             }
         }

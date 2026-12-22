@@ -13,9 +13,9 @@
 
 namespace
 {
-    std::vector<uint8_t> build_valid_bion_v15( bion::HeaderV15& out_header )
+    std::vector<uint8_t> build_valid_bion_v15( bion::HeaderV15& out_header, const uint64_t slow_len = 40u )
     {
-        const uint64_t lengths[bion::kSecCount] = { 130u, 96u, 65u, 40u, 19u };
+        const uint64_t lengths[bion::kSecCount] = { 130u, 96u, 65u, slow_len, 19u };
         uint64_t offset = bion::kHeaderBytes;
 
         out_header = bion::HeaderV15{};
@@ -174,6 +174,71 @@ namespace
             CHECK_EQ( t, bion::validate_file_v15( bad_file.data(), bad_file.size() ).code(), Errc::Invalid );
         }
     }
+
+    void check_section_reserved_and_flags_rejection( TestRun& t )
+    {
+        bion::HeaderV15 clean_hdr {};
+        const std::vector<uint8_t> clean = build_valid_bion_v15( clean_hdr );
+
+        for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+        {
+            bion::HeaderV15 bad_res = clean_hdr;
+            bad_res.sections[i].reserved = 1u;
+            bad_res.header_crc32c = bion::compute_header_crc32c( bad_res );
+            const bion::HeaderV15 before_mut = bad_res;
+            CHECK_EQ( t, bion::finalize_header_v15( bad_res, clean.data(), clean.size() ).code(), Errc::Invalid );
+            CHECK( t, std::memcmp( &bad_res, &before_mut, sizeof( bad_res ) ) == 0 );
+            CHECK_EQ( t, bion::validate_header_v15( bad_res, clean.size() ).code(), Errc::Invalid );
+
+            std::vector<uint8_t> bad_res_file = clean;
+            std::memcpy( bad_res_file.data(), &bad_res, sizeof( bad_res ) );
+            CHECK_EQ( t, bion::validate_file_v15( bad_res_file.data(), bad_res_file.size() ).code(), Errc::Invalid );
+
+            bion::HeaderV15 bad_flag = clean_hdr;
+            bad_flag.sections[i].flags = ( i == bion::kSecSlowBioCurator ) ? ( 1u << 1 ) : 1u;
+            bad_flag.header_crc32c = bion::compute_header_crc32c( bad_flag );
+            const bion::HeaderV15 before_flag_mut = bad_flag;
+            CHECK_EQ( t, bion::finalize_header_v15( bad_flag, clean.data(), clean.size() ).code(), Errc::Invalid );
+            CHECK( t, std::memcmp( &bad_flag, &before_flag_mut, sizeof( bad_flag ) ) == 0 );
+            CHECK_EQ( t, bion::validate_header_v15( bad_flag, clean.size() ).code(), Errc::Invalid );
+
+            std::vector<uint8_t> bad_flag_file = clean;
+            std::memcpy( bad_flag_file.data(), &bad_flag, sizeof( bad_flag ) );
+            CHECK_EQ( t, bion::validate_file_v15( bad_flag_file.data(), bad_flag_file.size() ).code(), Errc::Invalid );
+        }
+
+        // Bit 0 (kSecFlagHasHorizonContract) on kSecSlowBioCurator with < 56B payload:
+        // header validation accepts the flag, while full file validation rejects truncated horizon payload.
+        bion::HeaderV15 short_flag_hdr = clean_hdr;
+        short_flag_hdr.sections[bion::kSecSlowBioCurator].flags = bion::kSecFlagHasHorizonContract;
+        std::vector<uint8_t> short_flag_file = clean;
+        CHECK( t, bion::finalize_header_v15( short_flag_hdr, short_flag_file.data(), short_flag_file.size() ).ok() );
+        std::memcpy( short_flag_file.data(), &short_flag_hdr, sizeof( short_flag_hdr ) );
+        CHECK( t, bion::validate_header_v15( short_flag_hdr, short_flag_file.size() ).ok() );
+        CHECK_EQ( t, bion::validate_file_v15( short_flag_file.data(), short_flag_file.size() ).code(), Errc::Invalid );
+
+        // Bit 0 (kSecFlagHasHorizonContract) with a valid trailing 56-byte horizon contract passes full validation.
+        bion::HeaderV15 ok_flag_hdr {};
+        std::vector<uint8_t> ok_flag_file = build_valid_bion_v15( ok_flag_hdr, 64u );
+        ok_flag_hdr.sections[bion::kSecSlowBioCurator].flags = bion::kSecFlagHasHorizonContract;
+        const bion::SectionEntry& slow_sec = ok_flag_hdr.sections[bion::kSecSlowBioCurator];
+        CHECK( t, slow_sec.length_bytes >= bion::kHorizonContractBytes );
+        bion::BionHorizonContract hc {};
+        hc.certified_step_start = 0uLL;
+        hc.valid_horizon_steps = 100uLL;
+        hc.current_step_idx = 0uLL;
+        hc.dt_sec = 0.0005;
+        hc.max_ion_drift_certified = 1.0e-12;
+        hc.snapshot_reason = 1u;
+        hc.backend_pair_mask = 1u;
+        hc.reserved_zero = 0uLL;
+        const uint64_t tail_off = slow_sec.offset_bytes + ( slow_sec.length_bytes - bion::kHorizonContractBytes );
+        bion::serialize_horizon_contract_le( hc, ok_flag_file.data() + tail_off );
+        CHECK( t, bion::finalize_header_v15( ok_flag_hdr, ok_flag_file.data(), ok_flag_file.size() ).ok() );
+        std::memcpy( ok_flag_file.data(), &ok_flag_hdr, sizeof( ok_flag_hdr ) );
+        CHECK( t, bion::validate_header_v15( ok_flag_hdr, ok_flag_file.size() ).ok() );
+        CHECK( t, bion::validate_file_v15( ok_flag_file.data(), ok_flag_file.size() ).ok() );
+    }
 }  // namespace
 
 void test_bion_format( TestRun& t )
@@ -182,4 +247,5 @@ void test_bion_format( TestRun& t )
     check_corruption_detection( t );
     check_bad_metadata_rejection( t );
     check_invalid_ion_ref_rejection( t );
+    check_section_reserved_and_flags_rejection( t );
 }

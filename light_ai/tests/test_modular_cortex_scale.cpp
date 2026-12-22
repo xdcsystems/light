@@ -72,7 +72,7 @@ namespace
         CHECK( t, b_paged.total_cortex_bytes == 1509600020uLL );
     }
 
-    void check_fail_closed_and_gen2( TestRun& t )
+    void check_fail_closed_compact( TestRun& t )
     {
         // INT8 300K (1.68 GiB) MUST fail closed on CoolPi 4 GB without mutating out_budget.
         biocore::ModularCortexConfig cfg{};
@@ -93,28 +93,15 @@ namespace
         CHECK( t, st_i8.code() == Errc::NoMemory );
         CHECK( t, sentinel.total_cortex_bytes == 42uLL );
 
-        // CoolPi rejects packed_u32 + u32 plast.
-        cfg.syn_format = biocore::SynapseStorageFormat::PackedU32WithPlast;
-        cfg.plasticity_mode = biocore::PlasticityStorageMode::RamResidentU32;
-        const Status st_p32 = biocore::validate_modular_cortex_config( cfg, nullptr, sentinel );
-        CHECK( t, !st_p32.ok() );
-        CHECK( t, sentinel.total_cortex_bytes == 42uLL );
-
-        // Gen-2 16 GiB accepts packed_u32 + u32 plast (4.4748 GiB > UINT32_MAX, zero wrap!).
-        cfg.profile = biocore::CortexScaleProfile::Gen2LargeRam;
-        cfg.gen2_ram_budget_bytes = 16uLL * 1024uLL * 1024uLL * 1024uLL;
-        biocore::ModularCortexMemoryBudget b_gen2{};
-        CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b_gen2 ).ok() );
-        CHECK( t, b_gen2.total_cortex_bytes == 4804800020uLL );
-        CHECK( t, b_gen2.total_cortex_bytes > 4294967295uLL );
-
-        // Gen-2 max u16 scaling: 5 x 65,535 = 327,675 N (W_hot = 786,420 B <= 768 KiB).
+        // CoolPi max u16 scaling in Bin1bU16Col: 5 x 65,535 = 327,675 N (W_hot = 786,420 B <= 768 KiB).
+        cfg.syn_format = biocore::SynapseStorageFormat::Bin1bU16Col;
         cfg.neurons_per_col = 65535u;
         biocore::ModularCortexMemoryBudget b_max{};
         CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b_max ).ok() );
         CHECK( t, b_max.total_neurons == 327675uLL );
         CHECK( t, b_max.per_col_hot_bytes == 786420uLL );
         CHECK( t, b_max.per_col_hot_bytes <= biocore::kSoaMaxHotL2Bytes );
+        CHECK( t, b_max.total_cortex_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
     }
 
     void check_runtime_memory_and_bounds( TestRun& t )
@@ -351,7 +338,7 @@ namespace
         CHECK( t, i_after_decay < i_before_decay );
     }
 
-    void check_bin1b_gen2_and_syn_edges( TestRun& t )
+    void check_bin1b_and_syn_edges( TestRun& t )
     {
         // Inhibitory + zero-weight edges in CompactInt4Csr.
         const biocore::AdexTier1Topology inh_topo = make_chain_topology( 4u, 40.0f, true );
@@ -397,24 +384,82 @@ namespace
             b1_spikes += m.total_spikes;
         }
         CHECK( t, b1_spikes > 0u );
+    }
 
-        // Gen-2 PackedU32WithPlast end-to-end activity check.
-        biocore::ModularCortexConfig g2 = b1;
-        g2.profile = biocore::CortexScaleProfile::Gen2LargeRam;
-        g2.syn_format = biocore::SynapseStorageFormat::PackedU32WithPlast;
-        g2.plasticity_mode = biocore::PlasticityStorageMode::RamResidentU32;
-        g2.gen2_ram_budget_bytes = 16uLL * 1024uLL * 1024uLL * 1024uLL;
-        biocore::ModularCortexEngine g2_eng{};
-        CHECK( t, g2_eng.init( g2, b1_topos, {}, {}, nullptr ).ok() );
-        uint32_t g2_spikes = 0u;
+    void check_ec_ring_saturation_and_reset( TestRun& t )
+    {
+        // Route 16000 high-weight EC edges onto the same (col 1, neuron 0, delay 1) to force saturation.
+        biocore::ModularCortexConfig cfg{};
+        cfg.profile = biocore::CortexScaleProfile::CoolPi4GbCompact;
+        cfg.syn_format = biocore::SynapseStorageFormat::Int4U16Col;
+        cfg.plasticity_mode = biocore::PlasticityStorageMode::Disabled;
+        cfg.num_columns = 2u;
+        cfg.neurons_per_col = 4u;
+        cfg.fanout_per_neuron = 1u;
+        cfg.ec_modules = 8u;
+        cfg.ec_fanout = 2u;
+        cfg.compact_weight_scale_pa = 10.0f;
+
+        const std::vector<biocore::AdexTier1Topology> topos = {
+            make_chain_topology( 4u, 10.0f, false ),
+            make_chain_topology( 4u, 10.0f, false ),
+        };
+
+        const uint32_t n_edges = 16000u;
+        std::vector<uint32_t> ec_row_ptr( 9u, n_edges );
+        ec_row_ptr[ 0 ] = 0u;
+        biocore::EcRouteFields rf{};
+        rf.local_post = 0u;
+        rf.column_id = 1u;
+        rf.delay_ticks = 1u;
+        rf.tag_flags = biocore::kEcRouteFlagActive;
+        rf.weight_q = 32767;
+        rf.src_module = 0u;
+        const std::vector<uint64_t> ec_entries( n_edges, biocore::pack_ec_route64( rf ) );
+
+        biocore::ModularCortexEngine eng{};
+        CHECK( t, eng.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+        CHECK( t, !eng.is_faulted() );
+
+        const biocore::AdexTier1StepConfig scfg{};
+        bool saw_sat = false;
         for ( uint32_t tick = 0u; tick < 16u; ++tick )
         {
-            CHECK( t, g2_eng.inject_column_current_pa( 1u, 0u, 1500.0f ).ok() );
-            biocore::ModularCortexStepMetrics g2m{};
-            CHECK( t, g2_eng.step( scfg, g2m ).ok() );
-            g2_spikes += g2m.total_spikes;
+            CHECK( t, eng.inject_column_current_pa( 0u, 0u, 2500.0f ).ok() );
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            if ( ( m.sat_flag_or & biocore::kSoaSatI ) != 0u )
+            {
+                saw_sat = true;
+            }
         }
-        CHECK( t, g2_spikes > 0u );
+        CHECK( t, saw_sat );
+        CHECK( t, !eng.is_faulted() );
+
+        // Non-finite da_delta must fail closed without latching faulted_ or advancing tick_index_.
+        const uint64_t tick_before = eng.tick_index();
+        biocore::AdexTier1StepConfig bad_scfg{};
+        bad_scfg.da_delta = std::numeric_limits<float>::quiet_NaN();
+        biocore::ModularCortexStepMetrics sentinel{};
+        sentinel.total_spikes = 777u;
+        CHECK( t, eng.step( bad_scfg, sentinel ).code() == Errc::Invalid );
+        CHECK( t, sentinel.total_spikes == 777u );
+        CHECK( t, eng.tick_index() == tick_before );
+        CHECK( t, !eng.is_faulted() );
+
+        eng.reset();
+        CHECK( t, !eng.is_faulted() && eng.tick_index() == 0uLL );
+
+        // Failed re-init() must not mutate existing initialized state; valid re-init() resets tick_index_.
+        biocore::ModularCortexStepMetrics post_reset_m{};
+        CHECK( t, eng.step( scfg, post_reset_m ).ok() );
+        CHECK( t, eng.tick_index() == 1uLL );
+        biocore::ModularCortexConfig bad_cfg = cfg;
+        bad_cfg.num_columns = 0u;
+        CHECK( t, eng.init( bad_cfg, topos, ec_row_ptr, ec_entries, nullptr ).code() == Errc::Invalid );
+        CHECK( t, eng.is_initialized() && !eng.is_faulted() && eng.tick_index() == 1uLL );
+        CHECK( t, eng.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+        CHECK( t, eng.is_initialized() && !eng.is_faulted() && eng.tick_index() == 0uLL );
     }
 
 }  // namespace
@@ -422,10 +467,11 @@ namespace
 void test_modular_cortex_scale( TestRun& t )
 {
     check_300k_budget_tables( t );
-    check_fail_closed_and_gen2( t );
+    check_fail_closed_compact( t );
     check_runtime_memory_and_bounds( t );
     check_quantization_and_ec64( t );
     check_compact_csr_and_dirty_tracker( t );
     check_modular_engine_end_to_end( t );
-    check_bin1b_gen2_and_syn_edges( t );
+    check_bin1b_and_syn_edges( t );
+    check_ec_ring_saturation_and_reset( t );
 }
