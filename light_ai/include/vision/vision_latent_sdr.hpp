@@ -157,6 +157,8 @@ struct VisionSdrConfig
     uint64_t projection_seed = 0x9E3779B97F4A7C15uLL;
     float cortical_gain_na = 1.0f;
     float cortical_clamp_na = 10.0f;
+    // Optional cortical unit mask; all-zero defaults to make_cortical_mask().
+    // Fail-closed: setting any BG motor slice bit [208, 256) is rejected with Errc::Invalid.
     std::array<uint64_t, kVisionSdrWords> active_unit_mask {};
 };
 

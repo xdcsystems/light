@@ -1,0 +1,47 @@
+# config/systemd/light-ai-voice.service.example
+# Install to /etc/systemd/system/light-ai-voice.service AFTER systemd-sysusers and udev rules.
+# Runs light-ai-voice (A55 0-3, sole owner of NPU CORE_2 KWS/ASR/TTS + ALSA capture + CoreIpcShm).
+[Unit]
+Description=light_ai Bio-AI Voice Daemon (RK3588 A55, NPU CORE_2, ALSA/VAD)
+After=local-fs.target light_ai.service light-ai-curiosity.service
+Wants=light_ai.service light-ai-curiosity.service
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=light-ai-voice
+Group=light-ai
+SupplementaryGroups=audio video render light-ai-curiosity
+UMask=0007
+ExecStart=/opt/light_ai/bin/light-ai-voice --kws-model /opt/light_ai/models/kws.rknn
+AllowedCPUs=0-3
+CPUAffinity=0 1 2 3
+MemoryMax=1600M
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+LimitRTPRIO=90
+OOMScoreAdjust=-200
+OOMPolicy=stop
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_SYS_NICE
+AmbientCapabilities=CAP_IPC_LOCK CAP_SYS_NICE
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/light_ai /dev/shm /run/light_ai_curiosity
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

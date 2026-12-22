@@ -172,7 +172,6 @@ void test_mt5_soc_budget_evaluator( TestRun& t )
     CHECK( t, evaluate_mt5_soc_budget( s, rep ).ok() && !rep.pass && rep.failed_mask == kMt5FailSocTemp );
 
     s = ok_snap;
-    s = ok_snap;
     s.rss_growth_pct = -0.5;
     CHECK( t, evaluate_mt5_soc_budget( s, rep ).ok() && rep.pass && rep.failed_mask == 0u );
 
