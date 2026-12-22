@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -22,7 +24,9 @@
 #include "audio/companion_s2s_arbiter.hpp"
 #include "audio/companion_s2s_jitter.hpp"
 #include "audio/companion_s2s_wire.hpp"
+#include "audio/voice_daemon_helpers.hpp"
 #include "check.hpp"
+#include "core/log.hpp"
 #include "core/audio_ring.hpp"
 #include "core/ipc_contracts.hpp"
 #include "platform/pi_mutex.hpp"
@@ -564,6 +568,206 @@ void run_arbiter_ctrl_stress( light_ai::audio::VoiceProducerArbiter& arbiter )
     (void)arbiter.update_suppression( clear_pol, ts );
 }
 
+bool send_s2s_pkt( int tx_fd,
+                   const sockaddr_in& dst,
+                   const light_ai::audio::CompanionS2sHeader& hdr,
+                   const int16_t* pcm,
+                   std::size_t samples )
+{
+    const light_ai::audio::CompanionS2sAuthKey no_key {};
+    std::array<uint8_t, light_ai::audio::kCompanionS2sMaxPacketBytes> pkt {};
+    std::size_t pkt_len = 0u;
+    if ( !light_ai::audio::companion_s2s_encode_packet(
+             hdr, pcm, samples, no_key, pkt.data(), pkt.size(), pkt_len )
+              .ok() )
+        return false;
+    return ::sendto( tx_fd, pkt.data(), pkt_len, 0,
+                     reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0;
+}
+
+void test_kws_wake_debounce_and_fail_closed( TestRun& t )
+{
+    using namespace light_ai::audio;
+    float parsed = 0.25f;
+    CHECK( t, !parse_voice_float_threshold( "", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "0.0", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "-0.5", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "1.5", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "nan", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "0.7abc", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( " 0.5", parsed ) );
+    CHECK( t, parsed == 0.25f );
+    CHECK( t, parse_voice_float_threshold( "0.65", parsed ) );
+    CHECK( t, parsed > 0.64f && parsed < 0.66f );
+
+    std::array<uint8_t, sizeof( float )> buf {};
+    const KwsWakeConfig cfg { 0.5f, 1500000000uLL };
+    KwsWakeState st {};
+    CHECK( t, !evaluate_kws_wake( nullptr, sizeof( float ), cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), 2u, cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), KwsWakeConfig { 0.0f, 1uLL }, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), KwsWakeConfig { 1.1f, 1uLL }, 1000uLL, st ) );
+
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy( buf.data(), &nan_v, sizeof( float ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1000uLL, st ) );
+    const float over_v = 1.01f;
+    std::memcpy( buf.data(), &over_v, sizeof( float ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1000uLL, st ) );
+    const float neg_v = -0.1f;
+    std::memcpy( buf.data(), &neg_v, sizeof( float ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1000uLL, st ) );
+    const float hit_v = 0.85f;
+    std::memcpy( buf.data(), &hit_v, sizeof( float ) );
+    // Zero timestamp fails closed and does not arm state.
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 0uLL, st ) );
+    CHECK( t, !st.has_wake );
+    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), cfg, 2000000000uLL, st ) );
+    CHECK( t, st.has_wake && st.last_wake_ns == 2000000000uLL );
+    // Non-monotonic regression and in-cooldown both fail closed without mutating last_wake_ns.
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1999999999uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 3000000000uLL, st ) );
+    CHECK( t, st.last_wake_ns == 2000000000uLL );
+    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), cfg, 3500000000uLL, st ) );
+    CHECK( t, st.last_wake_ns == 3500000000uLL );
+}
+
+void test_voice_s2s_lifecycle_and_pacing( TestRun& t )
+{
+    using namespace light_ai::audio;
+    std::ostringstream oss_out;
+    std::ostringstream oss_err;
+    const Log log( oss_out, oss_err );
+
+    VoiceDaemonConfig cfg {};
+    VoiceS2sContext ctx {};
+    MockPcmDevice dev {};
+    const PlaybackPcmOps ops = make_mock_ops( dev );
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+    CHECK( t, !ctx.active && dev.open_calls == 0 );
+
+    cfg.enable_companion_s2s = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    cfg.s2s_jitter_depth = 1u;
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+    CHECK( t, ctx.active && ctx.rx.fd() >= 0 );
+
+    const light_ai::platform::UniqueFd tx_fd( ::socket( AF_INET, SOCK_DGRAM, 0 ) );
+    CHECK( t, tx_fd.valid() );
+    if ( !tx_fd.valid() )
+    {
+        shutdown_voice_s2s_context( ctx );
+        return;
+    }
+    sockaddr_in dst {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons( ctx.rx.bound_port() );
+    CHECK( t, ::inet_pton( AF_INET, "127.0.0.1", &dst.sin_addr ) == 1 );
+
+    std::array<int16_t, 240u> pcm {};
+    pcm.fill( 4000 );
+    CompanionS2sHeader hdr {};
+    hdr.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::StreamStart );
+    hdr.stream_id = 77u;
+    CHECK( t, send_s2s_pkt( tx_fd.get(), dst, hdr, nullptr, 0u ) );
+    hdr.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::AudioPcm16 );
+    hdr.seq_num = 1u;
+    hdr.sample_count = static_cast<uint16_t>( pcm.size() );
+    CHECK( t, send_s2s_pkt( tx_fd.get(), dst, hdr, pcm.data(), pcm.size() ) );
+    hdr.seq_num = 2u;
+    CHECK( t, send_s2s_pkt( tx_fd.get(), dst, hdr, pcm.data(), pcm.size() ) );
+
+    // Pacing: 1 frame played at t0, 0 frames at t0 + 10 ms, 2nd frame at t0 + 20 ms.
+    const CoreIpcVoiceTickState awake_st { static_cast<uint32_t>( ipc::BioPhase::Awake ), 0u, false };
+    step_companion_s2s( ctx, awake_st, false, 1000000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 1uLL );
+    step_companion_s2s( ctx, awake_st, false, 1010000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 1uLL );
+    step_companion_s2s( ctx, awake_st, false, 1000000000LL + kVoiceS2sFrameIntervalNs, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 2uLL );
+
+    // EndOfStream transitions arbiter back to Idle and resets playout cadence.
+    hdr.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::StreamEnd );
+    hdr.seq_num = 3u;
+    hdr.sample_count = 0u;
+    CHECK( t, send_s2s_pkt( tx_fd.get(), dst, hdr, nullptr, 0u ) );
+    step_companion_s2s( ctx, awake_st, false, 1000000000LL + 2LL * kVoiceS2sFrameIntervalNs, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle && ctx.next_playout_ns == 0LL );
+    CHECK( t, oss_err.str().empty() );
+
+    shutdown_voice_s2s_context( ctx );
+    shutdown_voice_s2s_context( ctx );
+    CHECK( t, !ctx.active && dev.close_calls == 1 );
+}
+
+void test_voice_s2s_suppression_barge_in_and_busy( TestRun& t )
+{
+    using namespace light_ai::audio;
+    std::ostringstream oss_out;
+    std::ostringstream oss_err;
+    const Log log( oss_out, oss_err );
+
+    VoiceDaemonConfig bad_cfg {};
+    bad_cfg.enable_companion_s2s = true;
+    bad_cfg.companion_rx.bind_ip = "not_an_ip";
+    VoiceS2sContext ctx {};
+    MockPcmDevice dev {};
+    const PlaybackPcmOps ops = make_mock_ops( dev );
+    CHECK( t, !init_voice_s2s_context( bad_cfg, ctx, log, &ops ).ok() );
+    CHECK( t, !ctx.active && dev.open_calls == 1 && dev.close_calls == 1 );
+
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    cfg.s2s_jitter_depth = 1u;
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+
+    // Immediate barge-in abort (idempotent on same-tick step) + suppression dominance on expiry.
+    abort_s2s_on_barge_in( ctx, 200000000LL );
+    const CoreIpcVoiceTickState quiet_st { static_cast<uint32_t>( ipc::BioPhase::QuietWatch ), 0u, false };
+    step_companion_s2s( ctx, quiet_st, true, 200001000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::BargeInCooldown );
+    CHECK( t, ctx.arbiter.stats().barge_in_aborts == 1uLL );
+    const CoreIpcVoiceTickState hot_st { static_cast<uint32_t>( ipc::BioPhase::Awake ), 3u, false };
+    step_companion_s2s( ctx, hot_st, false, 200001000LL + kVoiceBargeInCooldownNs, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Suppressed );
+
+    // Unknown BioPhase fails closed; DegradedSlowTime and WakeOnDemand restore Idle.
+    const CoreIpcVoiceTickState unk_st { 99u, 0u, false };
+    step_companion_s2s( ctx, unk_st, false, 600000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Suppressed );
+    const CoreIpcVoiceTickState slow_st { static_cast<uint32_t>( ipc::BioPhase::DegradedSlowTime ), 0u, false };
+    step_companion_s2s( ctx, slow_st, false, 610000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+    const CoreIpcVoiceTickState wake_st { static_cast<uint32_t>( ipc::BioPhase::WakeOnDemand ), 0u, false };
+    step_companion_s2s( ctx, wake_st, false, 620000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+
+    // Producer A busy must NOT pop/discard queued jitter frames.
+    std::array<float, 128u> a_pcm {};
+    a_pcm.fill( 0.2f );
+    CHECK( t, ctx.arbiter.write_producer_a( a_pcm.data(), a_pcm.size(), 640000000LL ).ok() );
+    ctx.jitter.begin_stream( 99u, 640000000LL );
+    std::array<int16_t, 240u> b_pcm {};
+    b_pcm.fill( 3000 );
+    CHECK( t, ctx.jitter.push_pcm16( 99u, 1u, b_pcm.data(), b_pcm.size(), 0u, 640000000LL ).ok() );
+    step_companion_s2s( ctx, wake_st, false, 640000000LL, log );
+    CHECK( t, ctx.jitter.queued_frames() == 1u );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 0uLL );
+    CHECK( t, ctx.arbiter.finish_producer_a( 650000000LL ).ok() );
+    step_companion_s2s( ctx, wake_st, false, 660000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 1uLL );
+
+    // Closed UDP socket with active context must not spam warnings.
+    ctx.rx.close();
+    step_companion_s2s( ctx, wake_st, false, 680000000LL, log );
+    CHECK( t, oss_err.str().empty() );
+
+    shutdown_voice_s2s_context( ctx );
+}
+
 }  // namespace
 
 void test_companion_s2s( TestRun& t )
@@ -574,6 +778,9 @@ void test_companion_s2s( TestRun& t )
     test_jitter_buffer( t );
     test_arbiter_priority_and_suppression( t );
     test_udp_receiver_loopback_and_security( t );
+    test_kws_wake_debounce_and_fail_closed( t );
+    test_voice_s2s_lifecycle_and_pacing( t );
+    test_voice_s2s_suppression_barge_in_and_busy( t );
 }
 
 void test_companion_s2s_threads( TestRun& t )

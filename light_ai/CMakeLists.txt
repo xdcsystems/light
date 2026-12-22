@@ -446,6 +446,7 @@ add_executable(light-ai-voice
     src/audio/companion_s2s_wire.cpp
     src/audio/companion_s2s_jitter.cpp
     src/audio/companion_s2s_arbiter.cpp
+    src/audio/voice_daemon_helpers.cpp
     src/sys/core_ipc_shm.cpp
     src/npu/rknn_engine.cpp
     src/core/status.cpp
