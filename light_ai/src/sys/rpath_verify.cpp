@@ -20,12 +20,12 @@ namespace
             "libswresample.so",
     } };
 
-    bool starts_with( std::string_view s, std::string_view prefix ) noexcept
+    bool starts_with( const std::string_view s, const std::string_view prefix ) noexcept
     {
         return s.size() >= prefix.size() && s.substr( 0, prefix.size() ) == prefix;
     }
 
-    std::string_view basename_view( std::string_view path ) noexcept
+    std::string_view basename_view( const std::string_view path ) noexcept
     {
         const std::size_t slash = path.rfind( '/' );
         if ( slash == std::string_view::npos )
@@ -73,7 +73,7 @@ namespace
 
 namespace light_ai::sys
 {
-    bool is_allowed_libav_path( std::string_view path, std::string_view expected_prefix ) noexcept
+    bool is_allowed_libav_path( const std::string_view path, const std::string_view expected_prefix ) noexcept
     {
         if ( path.empty() )
             return true;
@@ -85,7 +85,7 @@ namespace light_ai::sys
         return path.size() == expected_prefix.size() + base.size() && starts_with( path, expected_prefix );
     }
 
-    Status verify_ffmpeg_rpath( std::string_view expected_prefix, const Log& log )
+    Status verify_ffmpeg_rpath( const std::string_view expected_prefix, const Log& log, const bool require_loaded )
     {
         RpathScanState state {};
         state.expected_prefix = expected_prefix;
@@ -103,6 +103,12 @@ namespace light_ai::sys
                 log.error() << "rpath_verify: " << omitted << " additional forbidden libav shared object(s) omitted\n";
             }
             return make_status( Errc::Failed, "forbidden libav* loaded outside isolated deps prefix" );
+        }
+        if ( require_loaded && state.checked_count == 0 )
+        {
+            log.error() << "rpath_verify: zero libav* shared objects loaded under " << expected_prefix
+                        << " (require_loaded=true)\n";
+            return make_status( Errc::Failed, "no libav* objects loaded to verify" );
         }
         log.info() << "rpath_verify: verified " << state.checked_count << " libav* objects under " << expected_prefix << '\n';
         return {};

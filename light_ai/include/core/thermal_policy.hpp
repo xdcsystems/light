@@ -24,7 +24,7 @@ namespace core
     inline constexpr float kThermalEnterL3C = 80.0f;
     inline constexpr float kThermalExitL3ToL1C = 72.0f;
 
-    // PF-9 RK3588 passive heatsink: exact cpufreq OPP <= 2.0 GHz on Cortex-A76 policy4/policy6.
+    // PF-9 RK3588 passive heatsink: exact cpufreq OPP <= 1.8 GHz on Cortex-A76 policy4/policy6.
     inline constexpr uint32_t kThermalA76Throttle1MaxKhz = 1800000u;
 
     struct ThermalSample
@@ -72,11 +72,14 @@ namespace core
         explicit ThermalPolicy( const ThermalPolicyConfig& config = ThermalPolicyConfig{} ) noexcept;
 
         ThermalAction update( const ThermalSample& sample ) noexcept;
+        void ack_emergency_checkpoint() noexcept { pending_emergency_checkpoint_ = false; }
+        bool pending_emergency_checkpoint() const noexcept { return pending_emergency_checkpoint_; }
         ThermalLevel level() const noexcept { return level_; }
         const ThermalPolicyConfig& config() const noexcept { return config_; }
 
     private:
         ThermalPolicyConfig config_;
         ThermalLevel level_ = ThermalLevel::Normal;
+        bool pending_emergency_checkpoint_ = false;
     };
 }  // namespace core

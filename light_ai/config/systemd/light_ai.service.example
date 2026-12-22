@@ -1,0 +1,46 @@
+# config/systemd/light_ai.service.example
+# Install to /etc/systemd/system/light_ai.service alongside 10-light-ai-watchdog.conf.
+# Runs light_ai Bio-AI core daemon with Type=notify + WatchdogSec=30s and RT scheduling on Cortex-A76.
+# Deployment note (PF-9 thermal cpufreq): ReadWritePaths opens the mount namespace, while DAC write
+# permission on /sys/devices/system/cpu/cpufreq/policy{4,6}/scaling_max_freq must be granted to group
+# light-ai via udev/tmpfiles (e.g. chgrp light-ai + chmod 0664 on boot) so ThermalSysfs can clamp OPP.
+[Unit]
+Description=light_ai Bio-AI Core Runtime Daemon (RK3588 A76 RT + Watchdog)
+After=network-online.target local-fs.target
+Wants=network-online.target
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30s
+User=light-ai-core
+Group=light-ai
+UMask=0007
+ExecStart=/opt/light_ai/bin/light_ai --config /etc/light_ai/light_ai.ini
+LimitMEMLOCK=infinity
+LimitRTPRIO=95
+OOMScoreAdjust=-500
+OOMPolicy=stop
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
+ReadWritePaths=/var/lib/light_ai /dev/shm /sys/devices/system/cpu/cpufreq
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

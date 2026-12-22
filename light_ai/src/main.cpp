@@ -9,6 +9,7 @@
 #include "core/throw_on.hpp"
 #include "platform/log_sink.hpp"
 #include "sys/cpu_affinity.hpp"
+#include "sys/meminfo_preflight.hpp"
 #include "sys/process_env.hpp"
 #include "sys/rpath_verify.hpp"
 #include "sys/signal_waiter.hpp"
@@ -70,7 +71,10 @@ int main( int argc, char** argv )
 #else
         constexpr std::string_view deps_prefix = light_ai::sys::kDefaultDepsLibPrefix;
 #endif
-        throw_on( light_ai::sys::verify_ffmpeg_rpath( deps_prefix, log ), "rpath_verify" );
+        throw_on( light_ai::sys::verify_ffmpeg_rpath( deps_prefix, log, true ), "rpath_verify" );
+        light_ai::sys::MeminfoThresholds mem_thr {};
+        mem_thr.require_cma = !cli.config().allow_unlocked_mem;
+        throw_on( light_ai::sys::preflight_meminfo( log, light_ai::sys::kDefaultMeminfoPath, mem_thr ), "meminfo_preflight" );
         StopFlag stop;
         SignalWaiter waiter( env, stop );
         Pipeline p( cli.config(), stop, log );

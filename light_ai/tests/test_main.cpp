@@ -131,6 +131,9 @@ int main( int argc, char** argv )
         { "backup", &test_backup },
         { "curiosity", &test_curiosity },
         { "bio_runtime_stage", &test_bio_runtime_stage },
+        { "thermal_sysfs", &test_thermal_sysfs },
+        { "meminfo_preflight", &test_meminfo_preflight },
+        { "vision_telemetry_tracker", &test_vision_telemetry_tracker },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

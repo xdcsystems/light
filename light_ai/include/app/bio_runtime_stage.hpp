@@ -71,6 +71,9 @@ namespace light_ai::app
         bool enabled() const noexcept { return cfg_.enabled; }
         bool initialized() const noexcept { return initialized_; }
         bool running() const noexcept { return running_.load( std::memory_order_acquire ); }
+        bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }
+        void request_emergency_checkpoint() noexcept { emergency_ckpt_req_.store( true, std::memory_order_release ); }
+        bool consume_emergency_checkpoint_ack() noexcept { return emergency_ckpt_ack_.exchange( false, std::memory_order_acq_rel ); }
         bool shutdown_completed() const noexcept { return shutdown_done_; }
         uint64_t ticks_completed() const noexcept { return ticks_completed_.load( std::memory_order_acquire ); }
         uint64_t snapshots_published() const noexcept { return snapshots_published_.load( std::memory_order_acquire ); }
@@ -101,6 +104,9 @@ namespace light_ai::app
         JoiningThread rt_thread_ {};
         std::atomic<bool> local_stop_ { false };
         std::atomic<bool> running_ { false };
+        std::atomic<bool> faulted_ { false };
+        std::atomic<bool> emergency_ckpt_req_ { false };
+        std::atomic<bool> emergency_ckpt_ack_ { false };
         std::atomic<uint64_t> ticks_completed_ { 0uLL };
         std::atomic<uint64_t> snapshots_published_ { 0uLL };
         uint64_t last_vision_capture_ns_ = 0uLL;

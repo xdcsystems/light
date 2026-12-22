@@ -163,6 +163,9 @@ add_executable(light_ai_tests
     test_training_p2_curator.cpp
     test_telemetry.cpp
     test_bio_runtime_stage.cpp
+    test_thermal_sysfs.cpp
+    test_meminfo_preflight.cpp
+    test_vision_telemetry_tracker.cpp
     test_mpp_clip_encoder.cpp
     test_sqlite.cpp
     test_backup.cpp
@@ -225,6 +228,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/sys/signal_waiter.cpp
     ${LIGHT_AI_ROOT}/src/sys/cpu_affinity.cpp
     ${LIGHT_AI_ROOT}/src/sys/rpath_verify.cpp
+    ${LIGHT_AI_ROOT}/src/sys/meminfo_preflight.cpp
+    ${LIGHT_AI_ROOT}/src/sys/thermal_sysfs.cpp
     ${LIGHT_AI_ROOT}/src/core/timings.cpp
     ${LIGHT_AI_ROOT}/src/app/console_reporter.cpp
     ${LIGHT_AI_ROOT}/src/npu/cal_dumper.cpp

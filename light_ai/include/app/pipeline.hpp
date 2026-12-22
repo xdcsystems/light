@@ -15,11 +15,13 @@
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
 #include "core/timings.hpp"
+#include "core/vision_telemetry_tracker.hpp"
 #include "npu/inference_pool.hpp"
 #include "npu/rknn_engine.hpp"
 #include "npu/yolo_postprocess.hpp"
 #include "render/overlay_sink.hpp"
 #include "sys/sd_watchdog.hpp"
+#include "sys/thermal_sysfs.hpp"
 
 class Pipeline : private NonMovable<Pipeline>
 {
@@ -64,7 +66,8 @@ private:
     // st: the fatal reason, filled only on Step::Fatal (cleared at entry).
     Step step( int& ok, Status& st ) noexcept;
     // step()'s exit for a failed frame (f.st): Fatal with st filled, else Skipped after step_done_perf( t0 ).
-    Step fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st ) noexcept;
+    Step fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st, bool count_drop ) noexcept;
+    void poll_thermal_if_due( PerfClock::time_point now ) noexcept;
     // The per-step upkeep of idle_perf() and step_done_perf(): watchdog ping, RT fault sample; returns now.
     PerfClock::time_point common_perf() noexcept;
     void step_done_perf( PerfClock::time_point t0 ) noexcept;
@@ -95,4 +98,8 @@ private:
     PerfReporter perf_;
     SdWatchdog watchdog_;
     light_ai::app::BioRuntimeStage bio_;
+    core::VisionTelemetryTracker vision_telem_ {};
+    light_ai::sys::ThermalSysfs thermal_gov_ {};
+    PerfClock::time_point last_thermal_poll_ {};
+    bool thermal_polled_ = false;
 };

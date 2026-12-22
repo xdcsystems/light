@@ -84,6 +84,7 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
   , bio_( cfg_.bio, stop_, log_ )
 {
     t_.set_pool( pool_.size() );
+    (void)thermal_gov_.init();
 
     const RknnEngine& eng = pool_.engine( 0 );
     validate_yolo_model( eng, log_ );
@@ -193,10 +194,28 @@ void Pipeline::sync_and_orient( int src, int fd_src, int& ok ) noexcept
         reset_source( src );
 }
 
+void Pipeline::poll_thermal_if_due( const PerfClock::time_point now ) noexcept
+{
+    if ( !thermal_gov_.initialized() )
+        return;
+    if ( bio_.enabled() && bio_.consume_emergency_checkpoint_ack() )
+        thermal_gov_.ack_emergency_checkpoint();
+    if ( thermal_polled_ && ms_between( last_thermal_poll_, now ) < 1000.0 )
+        return;
+    last_thermal_poll_ = now;
+    thermal_polled_ = true;
+    const uint64_t mono_ns = static_cast<uint64_t>( std::max<int64_t>( 0, steady_us( now ) ) ) * 1000uLL;
+    const core::ThermalAction act = thermal_gov_.poll_once( mono_ns );
+    if ( act.request_bion_checkpoint && bio_.enabled() )
+        bio_.request_emergency_checkpoint();
+}
+
 PerfClock::time_point Pipeline::common_perf() noexcept
 {
     const auto now = clk::now();
-    watchdog_.ping_if_due( now );
+    if ( !bio_.faulted() )
+        watchdog_.ping_if_due( now );
+    poll_thermal_if_due( now );
     sample_rt_faults_if_due( perf_, now );
     return now;
 }
@@ -213,7 +232,7 @@ void Pipeline::step_done_perf( PerfClock::time_point t0 ) noexcept
     perf_.step_done( t0, now, sources_.sources(), output_ );
 }
 
-Pipeline::Step Pipeline::fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st ) noexcept
+Pipeline::Step Pipeline::fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st, const bool count_drop ) noexcept
 {
     const auto reset_fn = [this]( int s ) noexcept { reset_source( s ); };
     if ( const Status hst = sources_.handle_failure( f, pool_, reset_fn ); !hst.ok() )
@@ -221,6 +240,8 @@ Pipeline::Step Pipeline::fail_or_skip( const EncodedFrame& f, PerfClock::time_po
         st = hst;
         return Step::Fatal;
     }
+    if ( count_drop )
+        vision_telem_.note_drop();
     step_done_perf( t0 );
     return Step::Skipped;
 }
@@ -241,7 +262,7 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
     {
         if ( fs == FrameStatus::Stopped || stop_.requested() )
             return Step::Stop;
-        return fail_or_skip( f, t0, st );
+        return fail_or_skip( f, t0, st, fs != FrameStatus::NotReady );
     }
 
     const auto t1 = clk::now();
@@ -255,7 +276,7 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
         if ( !dec_st.ok() )
         {
             f.st = dec_st;
-            return fail_or_skip( f, t0, st );
+            return fail_or_skip( f, t0, st, true );
         }
         step_done_perf( t0 );
         return Step::Skipped;
@@ -272,7 +293,11 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
             ok += publish_oldest();
         const int slot = acquire_slot( ok, pre_.expected_band( f.src, sources_[f.src] ) );
         if ( slot < 0 )
+        {
+            if ( !stop_.requested() )
+                vision_telem_.note_drop();
             return stop_.requested() ? Step::Stop : Step::Skipped;
+        }
         const int64_t ts_us = f.cap_us >= 0
                                   ? std::max<int64_t>( 0, f.cap_us - t0_cap_us_ )
                                   : std::chrono::duration_cast<std::chrono::microseconds>( t1 - t0_ ).count();
@@ -313,7 +338,8 @@ Status Pipeline::run()
     }
     sources_.reset_stall_clocks( t0_ );
     watchdog_.notify_ready();
-    watchdog_.ping_now( t0_ );
+    if ( !bio_.faulted() )
+        watchdog_.ping_now( t0_ );
 
     // A fatal step leaves the loop like a stop: in-flight frames are drained and
     // the summaries printed before its Status is returned.
@@ -373,12 +399,20 @@ int Pipeline::publish_oldest() noexcept
             perf_.publish_latency( res_.job.src_idx, static_cast<double>( pub_now_us - res_.job.dq_us ) / 1000.0 );
         enc_ms = output_.publish_frame( res_.job.frame, view, analytics_.dets(), analytics_.trajs(),
                                         analytics_.tracker( res_.job.src_idx ), sources_.size(), defer_enc );
-        if ( bio_.enabled() && view.cap_us > 0 )
+        if ( bio_.enabled() )
         {
-            const uint64_t cap_ns = static_cast<uint64_t>( view.cap_us ) * 1000uLL;
-            bio_.note_vision_frame( cap_ns, 0u, 0u, 0.0f, 0u, 0.0f );
+            const core::VisionTelemetrySummary vis = vision_telem_.record_frame( view.cap_us, pub_now_us );
+            if ( view.cap_us > 0 )
+            {
+                const uint64_t cap_ns = static_cast<uint64_t>( view.cap_us ) * 1000uLL;
+                // foa_clamp_events stays 0 until FoaController is instantiated in Pipeline.
+                bio_.note_vision_frame( cap_ns, vis.dropped_frames, vis.stale_frames, vis.vision_to_brain_p99_ms, 0u,
+                                        vis.vision_fps );
+            }
         }
     }
+    if ( !res_.npu_ok )
+        vision_telem_.note_drop();
 
     res_.job.tr.enc = enc_ms;
     t_.add( res_.job.tr, res_.npu_ok );
