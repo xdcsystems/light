@@ -42,6 +42,8 @@ namespace
 {
 
 constexpr int kVoicePollTimeoutMs = 50;
+constexpr int kVoicePollTimeoutS2sMs = 10;
+constexpr std::size_t kMaxCaptureFramesPerTick = 4u;
 constexpr std::size_t kVoiceScratchOutBytes = 4096u;
 constexpr uint64_t kMiBToKiB = 1024u;
 constexpr uint64_t kNsPerSec = 1000000000uLL;
@@ -51,9 +53,11 @@ using light_ai::audio::ArbiterState;
 using light_ai::audio::CoreIpcVoiceTickState;
 using light_ai::audio::CurioAbortReason;
 using light_ai::audio::CuriosityClient;
+using light_ai::audio::KwsWakeState;
 using light_ai::audio::VoiceCliStatus;
 using light_ai::audio::VoiceDaemonConfig;
 using light_ai::audio::VoiceS2sContext;
+using light_ai::audio::VoiceTickEvents;
 
 uint64_t now_mono_ns() noexcept
 {
@@ -145,7 +149,7 @@ bool parse_log_level( std::string_view text, Log::Level& out ) noexcept
 bool parse_s2s_kws_option( std::string_view arg, std::string_view value, VoiceDaemonConfig& cfg )
 {
     if ( arg == "--kws-threshold" )
-        return light_ai::audio::parse_voice_float_threshold( value, cfg.kws_wake_threshold );
+        return light_ai::audio::parse_voice_float_threshold( value, cfg.kws_wake.threshold );
     if ( arg == "--playback-device" )
     {
         if ( value.empty() )
@@ -282,7 +286,11 @@ CoreIpcVoiceTickState sync_core_ipc_voice_tick( const VoiceDaemonConfig& cfg,
     }
     CoreIpcVoiceTickState tick_st {};
     if ( !core_ipc.is_attached() )
+    {
+        if ( !cfg.core_ipc_shm.empty() )
+            tick_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::DegradedFreeze );
         return tick_st;
+    }
 
     bool pause_curiosity = false;
     core_ipc.poll_core_state( tick_st.bio_phase, tick_st.thermal_level, pause_curiosity, tick_st.pause_voice );
@@ -303,28 +311,37 @@ bool is_voice_speaking( const light_ai::audio::VoiceNpuStage& npu, const VoiceS2
     return s2s.active && s2s.arbiter.state() == ArbiterState::PlayingB;
 }
 
+uint32_t resolve_dialog_fsm( const light_ai::audio::VoiceNpuStage& npu, const VoiceS2sContext& s2s ) noexcept
+{
+    if ( is_voice_speaking( npu, s2s ) )
+        return static_cast<uint32_t>( ipc::DialogFsmState::Speaking );
+    return map_dialog_fsm( npu.state() );
+}
+
 void trigger_voice_barge_in( light_ai::audio::VoiceNpuStage& npu,
+                             VoiceS2sContext& s2s,
                              CuriosityClient& curio,
                              const uint64_t mono_ns,
-                             bool& out_barge_in_event ) noexcept
+                             VoiceTickEvents& events ) noexcept
 {
     if ( npu.state() == light_ai::audio::VoiceState::TtsSynthesizing )
         npu.request_barge_in();
-    out_barge_in_event = true;
+    light_ai::audio::abort_s2s_on_barge_in( s2s, to_i64_ns( mono_ns ) );
+    events.barge_in = true;
     static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::BargeIn ) );
 }
 
 void handle_vad_wake_event( light_ai::audio::VoiceNpuStage& npu,
-                            const VoiceS2sContext& s2s,
+                            VoiceS2sContext& s2s,
                             CuriosityClient& curio,
                             const light_ai::platform::EventFd& vad_wake_efd,
                             const uint64_t mono_ns,
-                            bool& out_barge_in_event ) noexcept
+                            VoiceTickEvents& events ) noexcept
 {
     vad_wake_efd.drain();
     if ( is_voice_speaking( npu, s2s ) )
     {
-        trigger_voice_barge_in( npu, curio, mono_ns, out_barge_in_event );
+        trigger_voice_barge_in( npu, s2s, curio, mono_ns, events );
         return;
     }
     static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::VadSpeech ) );
@@ -334,25 +351,24 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
                            light_ai::audio::AlsaCapture& capture,
                            light_ai::audio::MelFrontend& mel,
                            light_ai::audio::VoiceNpuStage& npu,
-                           const VoiceS2sContext& s2s,
+                           VoiceS2sContext& s2s,
                            CuriosityClient& curio,
                            const bool pause_voice,
-                           uint64_t& last_kws_wake_ns,
-                           bool& out_barge_in_event,
-                           bool& out_kws_wake_event,
+                           KwsWakeState& kws_state,
+                           VoiceTickEvents& events,
                            const Log& log ) noexcept
 {
     light_ai::audio::AudioFrame frame {};
     light_ai::audio::MelFrame mel_frame {};
     std::array<uint8_t, kVoiceScratchOutBytes> out_buf {};
 
-    while ( capture.pop_frame( frame ) )
+    for ( std::size_t n = 0u; n < kMaxCaptureFramesPerTick && capture.pop_frame( frame ); ++n )
     {
         const uint64_t frame_ns = now_mono_ns();
         if ( s2s.active )
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
-        if ( !out_barge_in_event && frame.vad_active != 0u && is_voice_speaking( npu, s2s ) )
-            trigger_voice_barge_in( npu, curio, frame_ns, out_barge_in_event );
+        if ( !events.barge_in && frame.vad_active != 0u && is_voice_speaking( npu, s2s ) )
+            trigger_voice_barge_in( npu, s2s, curio, frame_ns, events );
         if ( pause_voice || !mel.push_frame( frame, mel_frame ) )
             continue;
 
@@ -365,11 +381,8 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
             log.warn() << "light-ai-voice: KWS inference failed: " << st << '\n';
             continue;
         }
-        if ( light_ai::audio::evaluate_kws_wake( out_buf.data(), out_bytes, cfg.kws_wake_threshold,
-                                                 frame_ns, cfg.kws_cooldown_ns, last_kws_wake_ns ) )
-        {
-            out_kws_wake_event = true;
-        }
+        if ( light_ai::audio::evaluate_kws_wake( out_buf.data(), out_bytes, cfg.kws_wake, frame_ns, kws_state ) )
+            events.kws_wake = true;
     }
 }
 
@@ -393,12 +406,13 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
     fds[2].events = POLLIN;
 
     uint64_t last_attach_try_ns = 0uLL;
-    uint64_t last_kws_wake_ns = 0uLL;
+    KwsWakeState kws_state {};
     bool prev_pause_curiosity = false;
 
     while ( !stop.requested() )
     {
-        const int rc = ::poll( fds.data(), static_cast<nfds_t>( fds.size() ), kVoicePollTimeoutMs );
+        const int timeout_ms = s2s.active ? kVoicePollTimeoutS2sMs : kVoicePollTimeoutMs;
+        const int rc = ::poll( fds.data(), static_cast<nfds_t>( fds.size() ), timeout_ms );
         if ( rc < 0 )
         {
             if ( errno == EINTR )
@@ -407,22 +421,26 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         }
         if ( stop.requested() )
             break;
+        if ( fds[2].fd >= 0 && ( fds[2].revents & ( POLLERR | POLLNVAL ) ) != 0 )
+        {
+            log.warn() << "light-ai-voice: Companion S2S UDP fd error; shutting down S2S context\n";
+            light_ai::audio::shutdown_voice_s2s_context( s2s );
+            fds[2].fd = -1;
+        }
 
         const uint64_t mono_ns = now_mono_ns();
         const CoreIpcVoiceTickState ipc_st = sync_core_ipc_voice_tick(
             cfg, core_ipc, curio, mono_ns, last_attach_try_ns, prev_pause_curiosity, log );
 
-        bool barge_in_event = false;
-        bool kws_wake_event = false;
+        VoiceTickEvents events {};
         if ( ( fds[0].revents & POLLIN ) != 0 )
-            handle_vad_wake_event( npu, s2s, curio, vad_wake_efd, mono_ns, barge_in_event );
+            handle_vad_wake_event( npu, s2s, curio, vad_wake_efd, mono_ns, events );
 
-        process_audio_frames( cfg, capture, mel, npu, s2s, curio, ipc_st.pause_voice,
-                              last_kws_wake_ns, barge_in_event, kws_wake_event, log );
+        process_audio_frames( cfg, capture, mel, npu, s2s, curio, ipc_st.pause_voice, kws_state, events, log );
         const uint64_t step_ns = now_mono_ns();
-        light_ai::audio::step_companion_s2s( s2s, ipc_st, barge_in_event, to_i64_ns( step_ns ), log );
+        light_ai::audio::step_companion_s2s( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log );
         if ( core_ipc.is_attached() )
-            core_ipc.publish_voice_state( step_ns, map_dialog_fsm( npu.state() ), barge_in_event, kws_wake_event );
+            core_ipc.publish_voice_state( step_ns, resolve_dialog_fsm( npu, s2s ), events.barge_in, events.kws_wake );
         if ( !capture.stats().running )
             return make_status( Errc::Failed, "ALSA capture thread exited unexpectedly" );
     }

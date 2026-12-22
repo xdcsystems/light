@@ -24,12 +24,31 @@ namespace light_ai::audio
 constexpr float kDefaultKwsWakeThreshold = 0.5f;
 constexpr uint64_t kDefaultKwsCooldownNs = 1500000000uLL;  // 1.5 s refractory debounce
 constexpr int64_t kVoiceBargeInCooldownNs = 300000000LL;   // 300 ms barge-in recovery window
+constexpr int64_t kVoiceS2sFrameIntervalNs = 20000000LL;   // 20 ms Companion S2S playout cadence
 
 enum class VoiceCliStatus : uint8_t
 {
     Run = 0,
     Help = 1,
     Error = 2,
+};
+
+struct KwsWakeConfig
+{
+    float threshold = kDefaultKwsWakeThreshold;
+    uint64_t cooldown_ns = kDefaultKwsCooldownNs;
+};
+
+struct KwsWakeState
+{
+    uint64_t last_wake_ns = 0uLL;
+    bool has_wake = false;
+};
+
+struct VoiceTickEvents
+{
+    bool barge_in = false;
+    bool kws_wake = false;
 };
 
 struct VoiceDaemonConfig
@@ -42,8 +61,7 @@ struct VoiceDaemonConfig
     std::string curiosity_sock = kDefaultCuriositySockPath;
     Log::Level log_level = Log::Level::Info;
     uint32_t s2s_jitter_depth = kCompanionJitterDefaultDepth;
-    float kws_wake_threshold = kDefaultKwsWakeThreshold;
-    uint64_t kws_cooldown_ns = kDefaultKwsCooldownNs;
+    KwsWakeConfig kws_wake {};
     bool allow_unlocked_mem = false;
     bool enable_companion_s2s = false;
 };
@@ -63,6 +81,7 @@ struct VoiceS2sContext
     CompanionS2sReceiver rx {};
     std::array<float, kCompanionS2sMaxSamples> pcm_buf {};
     int64_t barge_in_until_ns = 0LL;
+    int64_t next_playout_ns = 0LL;
     bool active = false;
 };
 

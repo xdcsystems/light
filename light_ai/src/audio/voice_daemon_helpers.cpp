@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // src/audio/voice_daemon_helpers.cpp
-// SDK-free helpers for KWS wake threshold/debounce (C-05) and Companion S2S runtime wiring (C-03).
+// SDK-free helpers for KWS wake threshold/debounce (Audit C-05) and Companion S2S wiring (Audit C-03).
 
 #include <array>
 #include <cctype>
@@ -23,6 +23,15 @@ namespace
 {
 
 constexpr std::size_t kMaxFloatTextBytes = 63u;
+
+int64_t saturating_add_i64( const int64_t base, const int64_t delta ) noexcept
+{
+    if ( delta <= 0LL )
+        return base;
+    if ( base > ( std::numeric_limits<int64_t>::max() - delta ) )
+        return std::numeric_limits<int64_t>::max();
+    return base + delta;
+}
 
 ipc::BioPhase decode_bio_phase( const uint32_t raw ) noexcept
 {
@@ -53,53 +62,44 @@ uint8_t clamp_thermal_u8( const uint32_t raw ) noexcept
     return static_cast<uint8_t>( raw );
 }
 
-void update_s2s_barge_in( VoiceS2sContext& ctx, const bool barge_in_event, const int64_t now_ns ) noexcept
+bool can_play_producer_b( const ArbiterState st ) noexcept
 {
-    if ( barge_in_event )
-    {
-        static_cast<void>( ctx.arbiter.trigger_barge_in( now_ns ) );
-        ctx.jitter.reset();
-        ctx.barge_in_until_ns = ( now_ns <= ( std::numeric_limits<int64_t>::max() - kVoiceBargeInCooldownNs ) )
-                                    ? ( now_ns + kVoiceBargeInCooldownNs )
-                                    : std::numeric_limits<int64_t>::max();
-        return;
-    }
-    if ( ctx.arbiter.state() == ArbiterState::BargeInCooldown && now_ns >= ctx.barge_in_until_ns )
-    {
-        ctx.arbiter.clear_barge_in();
-        ctx.barge_in_until_ns = 0LL;
-    }
+    return st == ArbiterState::Idle || st == ArbiterState::PlayingB;
 }
 
-void drain_s2s_jitter_frames( VoiceS2sContext& ctx, const int64_t now_ns, const Log& log ) noexcept
+void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& log ) noexcept
 {
-    for ( uint32_t step = 0u; step < kCompanionJitterSlots; ++step )
+    if ( !can_play_producer_b( ctx.arbiter.state() ) )
+        return;
+    if ( ctx.next_playout_ns != 0LL && now_ns < ctx.next_playout_ns )
+        return;
+
+    std::size_t n_out = 0u;
+    const CompanionPopResult pop =
+        ctx.jitter.pop_24k_float( ctx.pcm_buf.data(), ctx.pcm_buf.size(), n_out, now_ns );
+    switch ( pop )
     {
-        if ( step > 0u && ctx.jitter.queued_frames() == 0u )
-            return;
-        std::size_t n_out = 0u;
-        const CompanionPopResult pop =
-            ctx.jitter.pop_24k_float( ctx.pcm_buf.data(), ctx.pcm_buf.size(), n_out, now_ns );
-        switch ( pop )
-        {
-            case CompanionPopResult::AudioFrame:
-            case CompanionPopResult::UnderrunFade:
-                if ( n_out > 0u )
+        case CompanionPopResult::AudioFrame:
+        case CompanionPopResult::UnderrunFade:
+            if ( n_out > 0u )
+            {
+                const Status wst = ctx.arbiter.write_producer_b( ctx.pcm_buf.data(), n_out, now_ns );
+                if ( !wst.ok() )
                 {
-                    const Status wst = ctx.arbiter.write_producer_b( ctx.pcm_buf.data(), n_out, now_ns );
-                    if ( !wst.ok() && wst.code() != Errc::Busy )
+                    if ( wst.code() != Errc::Busy )
                         log.warn() << "light-ai-voice: S2S playback write failed: " << wst << '\n';
-                }
-                if ( pop == CompanionPopResult::UnderrunFade )
                     return;
-                break;
-            case CompanionPopResult::EndOfStream:
-            case CompanionPopResult::IdleTimeout:
-                static_cast<void>( ctx.arbiter.finish_producer_b( now_ns ) );
-                return;
-            case CompanionPopResult::Buffering:
-                return;
-        }
+                }
+            }
+            ctx.next_playout_ns = saturating_add_i64( now_ns, kVoiceS2sFrameIntervalNs );
+            return;
+        case CompanionPopResult::EndOfStream:
+        case CompanionPopResult::IdleTimeout:
+            static_cast<void>( ctx.arbiter.finish_producer_b( now_ns ) );
+            ctx.next_playout_ns = 0LL;
+            return;
+        case CompanionPopResult::Buffering:
+            return;
     }
 }
 
@@ -128,28 +128,30 @@ bool parse_voice_float_threshold( const std::string_view text, float& out ) noex
 
 bool evaluate_kws_wake( const uint8_t* const out_data,
                         const std::size_t out_bytes,
-                        const float threshold,
+                        const KwsWakeConfig& cfg,
                         const uint64_t mono_ns,
-                        const uint64_t cooldown_ns,
-                        uint64_t& last_wake_ns ) noexcept
+                        KwsWakeState& state ) noexcept
 {
-    if ( out_data == nullptr || out_bytes < sizeof( float ) )
+    if ( out_data == nullptr || out_bytes < sizeof( float ) || mono_ns == 0uLL )
         return false;
-    if ( !std::isfinite( threshold ) || threshold <= 0.0f || threshold > 1.0f )
+    if ( !std::isfinite( cfg.threshold ) || cfg.threshold <= 0.0f || cfg.threshold > 1.0f )
         return false;
 
     float score = 0.0f;
     std::memcpy( &score, out_data, sizeof( float ) );
-    if ( !std::isfinite( score ) || score < threshold )
+    if ( !std::isfinite( score ) || score < 0.0f || score > 1.0f || score < cfg.threshold )
         return false;
 
-    if ( last_wake_ns != 0uLL && mono_ns >= last_wake_ns &&
-         ( mono_ns - last_wake_ns ) < cooldown_ns )
+    if ( state.has_wake )
     {
-        return false;
+        if ( mono_ns < state.last_wake_ns )
+            return false;
+        if ( ( mono_ns - state.last_wake_ns ) < cfg.cooldown_ns )
+            return false;
     }
 
-    last_wake_ns = ( mono_ns == 0uLL ) ? 1uLL : mono_ns;
+    state.last_wake_ns = mono_ns;
+    state.has_wake = true;
     return true;
 }
 
@@ -205,7 +207,20 @@ void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
     ctx.sink.close();
     ctx.jitter.reset();
     ctx.barge_in_until_ns = 0LL;
+    ctx.next_playout_ns = 0LL;
     ctx.active = false;
+}
+
+void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcept
+{
+    if ( !ctx.active )
+        return;
+    const ArbiterState st = ctx.arbiter.state();
+    if ( st != ArbiterState::Suppressed && st != ArbiterState::BargeInCooldown )
+        static_cast<void>( ctx.arbiter.trigger_barge_in( now_ns ) );
+    ctx.jitter.reset();
+    ctx.next_playout_ns = 0LL;
+    ctx.barge_in_until_ns = saturating_add_i64( now_ns, kVoiceBargeInCooldownNs );
 }
 
 void step_companion_s2s( VoiceS2sContext& ctx,
@@ -217,6 +232,22 @@ void step_companion_s2s( VoiceS2sContext& ctx,
     if ( !ctx.active )
         return;
 
+    // Drain socket first so stale pre-barge-in / pre-suppression datagrams are discarded cleanly.
+    if ( ctx.rx.is_open() )
+    {
+        const Status rx_st = ctx.rx.poll_receive( ctx.jitter, now_ns );
+        if ( !rx_st.ok() )
+            log.warn() << "light-ai-voice: S2S UDP receive error: " << rx_st << '\n';
+    }
+
+    // Expire barge-in cooldown BEFORE applying suppression so suppression always dominates playout.
+    if ( !barge_in_event && ctx.arbiter.state() == ArbiterState::BargeInCooldown &&
+         now_ns >= ctx.barge_in_until_ns )
+    {
+        ctx.arbiter.clear_barge_in();
+        ctx.barge_in_until_ns = 0LL;
+    }
+
     const VoiceSuppressionPolicy policy {
         clamp_thermal_u8( ipc_st.thermal_level ),
         ipc_st.pause_voice ? static_cast<uint8_t>( 1u ) : static_cast<uint8_t>( 0u ),
@@ -226,20 +257,18 @@ void step_companion_s2s( VoiceS2sContext& ctx,
     if ( !sup_st.ok() )
         log.warn() << "light-ai-voice: S2S suppression update failed: " << sup_st << '\n';
 
-    // Drain socket before barge-in/suppression reset so stale pre-barge-in datagrams are discarded.
-    const Status rx_st = ctx.rx.poll_receive( ctx.jitter, now_ns );
-    if ( !rx_st.ok() )
-        log.warn() << "light-ai-voice: S2S UDP receive error: " << rx_st << '\n';
-
-    update_s2s_barge_in( ctx, barge_in_event, now_ns );
+    if ( barge_in_event )
+        abort_s2s_on_barge_in( ctx, now_ns );
 
     const ArbiterState st = ctx.arbiter.state();
-    if ( st == ArbiterState::BargeInCooldown || st == ArbiterState::Suppressed )
+    if ( is_companion_suppressed( policy ) || st == ArbiterState::BargeInCooldown ||
+         st == ArbiterState::Suppressed )
     {
         ctx.jitter.reset();
+        ctx.next_playout_ns = 0LL;
         return;
     }
-    drain_s2s_jitter_frames( ctx, now_ns, log );
+    play_one_s2s_frame( ctx, now_ns, log );
 }
 
 }  // namespace light_ai::audio
