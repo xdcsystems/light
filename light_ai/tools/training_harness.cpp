@@ -114,7 +114,9 @@ namespace
         return writer.write_next_slot( input_bytes.data(), input_bytes.size(), slot );
     }
 
-    Status export_result_slot( const biocore::CpuNeonFp64Backend& backend, biocore::BionAbWriter& writer )
+    Status export_result_slot( const biocore::CpuNeonFp64Backend& backend,
+                               const double ion_drift_limit,
+                               biocore::BionAbWriter& writer )
     {
         if ( writer.active_generation_id() == std::numeric_limits<uint64_t>::max() )
         {
@@ -123,7 +125,7 @@ namespace
         const uint64_t next_gen = writer.active_generation_id() + 1uLL;
         const uint64_t now_ns = static_cast<uint64_t>( steady_now_us() ) * 1000uLL;
         std::vector<uint8_t> out_bytes;
-        const Status est = backend.export_bion_v15( next_gen, now_ns, out_bytes );
+        const Status est = training::export_bion_v15_checked( backend, ion_drift_limit, next_gen, now_ns, out_bytes );
         if ( !est.ok() )
         {
             return est;
@@ -236,7 +238,7 @@ int main( const int argc, char* const* const argv )
         return kExitError;
     }
 
-    const Status xst = export_result_slot( backend, writer );
+    const Status xst = export_result_slot( backend, cfg.ion_drift_limit, writer );
     const Status ast = finalize_audit_sink( cli, audit_log, audit_sink );
     if ( !xst.ok() || !ast.ok() )
     {

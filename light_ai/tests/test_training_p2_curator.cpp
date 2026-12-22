@@ -111,6 +111,8 @@ namespace
         CHECK( t, cfg.allow_neurogenesis == 0u );
         CHECK( t, cfg.run_sleep_cycles >= 1u );
         CHECK( t, cfg.ion_drift_limit <= training::kHardIonDriftCeiling );
+        CHECK( t, cfg.rss_limit_bytes == training::kHardRssCeilingBytes );
+        CHECK( t, cfg.bias_current_na < 8.0 );
 
         // Fail-closed rejections for Phase 2 invariants.
         training::TrainingConfig bad = cfg;
