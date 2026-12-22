@@ -92,6 +92,12 @@ if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt" 2
         fail "missing Tier 1 bench binary: $BUILD_DIR/adex_tier1_bench"
     fi
 fi
+if [ -x "$BUILD_DIR/light-ai-voice" ]; then
+    check_binary "$BUILD_DIR/light-ai-voice" 0
+fi
+if [ -x "$BUILD_DIR/light-ai-curiosity" ]; then
+    check_binary "$BUILD_DIR/light-ai-curiosity" 0
+fi
 if [ -x "$BUILD_DIR/light-ai-telemetry" ]; then
     check_binary "$BUILD_DIR/light-ai-telemetry" 1
     telemetry_forbidden='OpenCL|librga|rockchip_mpp|rknnrt|biocore|libssl|libcrypto|libav|libswresample'
@@ -138,6 +144,8 @@ ip_allow_paths = {
 strict_prefixes = (
     "src/", "include/", "modules/", "externals/biocore/", "scripts/", "config/", "kernels/",
     "tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_smoke.cpp", "tools/biocore_mali_bench.cpp", "tools/adex_tier1_bench.cpp",
+    "tools/training_harness.cpp", "tools/adex_bottleneck_parity.cpp", "tools/ec_calib_bench.cpp", "tools/vision_closed_loop_bench.cpp",
+    "tools/gen0_seed_writer.cpp", "tools/sdr_gate.cpp",
     "modules/telemetry/", "CMakeLists.txt", "tests/CMakeLists.txt",
 )
 hits = []
