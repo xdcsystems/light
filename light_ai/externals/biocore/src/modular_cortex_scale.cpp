@@ -148,7 +148,7 @@ inline namespace BIOCORE_FLAVOUR_NS
             return ok;
         }
 
-        inline constexpr float kMaxEcRingCurrentPa = 4000000.0f;
+        constexpr float kMaxEcRingCurrentPa = 4000000.0f;
 
         bool accum_ring_current_sat( float& slot, const float delta_pa, uint32_t& sat_flag_or ) noexcept
         {
@@ -878,6 +878,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         }
 
         staged.initialized_ = true;
+        staged.faulted_ = false;
         staged.tick_index_ = 0uLL;
         *this = std::move( staged );
         return Status{};
@@ -917,6 +918,11 @@ inline namespace BIOCORE_FLAVOUR_NS
         if ( !std::isfinite( step_cfg.da_delta ) )
         {
             return Status( Errc::Invalid, "step_cfg.da_delta must be finite" );
+        }
+        if ( columns_.size() != cfg_.num_columns || delay_rings_.size() != cfg_.num_columns ||
+             event_states_.size() != cfg_.num_columns )
+        {
+            return Status( Errc::Invalid, "ModularCortexEngine container size mismatch" );
         }
         const uint32_t slot = static_cast<uint32_t>( tick_index_ & ( kEcDelayRingSlots - 1u ) );
         const size_t n_col = static_cast<size_t>( cfg_.neurons_per_col );

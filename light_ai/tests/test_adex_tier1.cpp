@@ -275,9 +275,10 @@ namespace
         CHECK( t, srep.shadow_w == topo.shadow_w );
         CHECK( t, srep.csr_syn_packed == topo.csr_syn_packed );
     }
+
     void check_scatter_saturates_for_mode( TestRun& t, const bool use_uq64 )
     {
-        // 131078 * 32767 = 4,294,972,826 > UINT32_MAX (4,294,967,295): saturates in u32 mode, exact in uq64 mode.
+        // 131078 * 32767 = 4,295,032,826 > UINT32_MAX (4,294,967,295): saturates in u32 mode, exact in uq64 mode.
         const uint32_t n_edges = 131078u;
         const uint32_t w_q = biocore::kAdexSynWqMask;
         const uint32_t packed = 1u | ( w_q << biocore::kAdexSynWqShift );
@@ -319,7 +320,7 @@ namespace
         }
         CHECK( t, spiked );
 
-        // Next tick consumes i_exc_q_[1]; saturated u32 accumulator must stay > 1e6 pA, never wrap near 43 pA.
+        // Next tick consumes i_exc_q_[1]; saturated u32 accumulator must stay > 1e6 pA, never wrap near 512 pA.
         biocore::AdexTier1StepConfig sc2 {};
         sc2.recall_gate = false;
         biocore::AdexTier1StepMetrics m2 {};
@@ -330,12 +331,19 @@ namespace
         CHECK( t, std::isfinite( snap.i_exc[1] ) );
         CHECK( t, snap.i_exc[1] > 1.0e6f );
 
-        // Direct injection overflow must also saturate (never wrap) in both u32 and uq64 modes.
+        // Direct injection overflow must also saturate (never wrap) on a clean backend in both u32 and uq64 modes.
+        biocore::AdexTier1Backend direct_backend( biocore::AdexBackendKind::CpuFp32 );
+        CHECK( t, direct_backend.init( cfg, topo ).ok() );
         const uint64_t acc_max = use_uq64 ? std::numeric_limits<uint64_t>::max()
                                           : static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() );
-        CHECK( t, backend.inject_cpu_exc_current_q( 1u, acc_max ).ok() );
-        CHECK( t, backend.inject_cpu_exc_current_q( 1u, 1uLL ).ok() );
-        CHECK( t, ( backend.sat_flag() & 1u ) != 0u );
+        CHECK( t, direct_backend.inject_cpu_exc_current_q( 1u, acc_max ).ok() );
+        CHECK( t, direct_backend.inject_cpu_exc_current_q( 1u, 1uLL ).ok() );
+        CHECK( t, ( direct_backend.sat_flag() & 1u ) != 0u );
+        biocore::AdexTier1StepMetrics m3 {};
+        CHECK( t, direct_backend.step( sc2, m3 ).ok() );
+        biocore::AdexTier1StateSnapshot snap3 {};
+        CHECK( t, direct_backend.read_snapshot( snap3 ).ok() );
+        CHECK( t, snap3.i_exc.size() == 2u && std::isfinite( snap3.i_exc[1] ) && snap3.i_exc[1] > 1.0e6f );
     }
 
     void check_scatter_saturation( TestRun& t )

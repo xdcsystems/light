@@ -449,6 +449,17 @@ namespace
 
         eng.reset();
         CHECK( t, !eng.is_faulted() && eng.tick_index() == 0uLL );
+
+        // Failed re-init() must not mutate existing initialized state; valid re-init() resets tick_index_.
+        biocore::ModularCortexStepMetrics post_reset_m{};
+        CHECK( t, eng.step( scfg, post_reset_m ).ok() );
+        CHECK( t, eng.tick_index() == 1uLL );
+        biocore::ModularCortexConfig bad_cfg = cfg;
+        bad_cfg.num_columns = 0u;
+        CHECK( t, eng.init( bad_cfg, topos, ec_row_ptr, ec_entries, nullptr ).code() == Errc::Invalid );
+        CHECK( t, eng.is_initialized() && !eng.is_faulted() && eng.tick_index() == 1uLL );
+        CHECK( t, eng.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+        CHECK( t, eng.is_initialized() && !eng.is_faulted() && eng.tick_index() == 0uLL );
     }
 
 }  // namespace
