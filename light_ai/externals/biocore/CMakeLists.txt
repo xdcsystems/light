@@ -60,6 +60,7 @@ set(BIOCORE_MIT_SOURCES
     src/adex_tier1_event_qos.cpp
     src/hybrid_bridge.cpp
     src/gen0_seed.cpp
+    src/modular_cortex_scale.cpp
 )
 
 # PosixMutex (include/platform/posix_mutex.hpp) in BioEngine uses pthread directly.

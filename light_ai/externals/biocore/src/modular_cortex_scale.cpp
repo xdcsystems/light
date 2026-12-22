@@ -1,0 +1,1139 @@
+// SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <new>
+#include <utility>
+
+#include "biocore/modular_cortex_scale.hpp"
+
+namespace biocore
+{
+inline namespace BIOCORE_FLAVOUR_NS
+{
+    namespace
+    {
+        bool checked_mul_u64( uint64_t a, uint64_t b, uint64_t& out ) noexcept
+        {
+            if ( a == 0uLL || b == 0uLL )
+            {
+                out = 0uLL;
+                return true;
+            }
+            if ( a > ( std::numeric_limits<uint64_t>::max() / b ) )
+            {
+                return false;
+            }
+            out = a * b;
+            return true;
+        }
+
+        bool checked_add_u64( uint64_t a, uint64_t b, uint64_t& out ) noexcept
+        {
+            if ( a > ( std::numeric_limits<uint64_t>::max() - b ) )
+            {
+                return false;
+            }
+            out = a + b;
+            return true;
+        }
+
+        bool compute_synapse_format_bytes( SynapseStorageFormat fmt, uint64_t total_edges,
+                                           uint64_t& out_index_bytes,
+                                           uint64_t& out_weight_bytes ) noexcept
+        {
+            switch ( fmt )
+            {
+                case SynapseStorageFormat::Bin1bU16Col:
+                {
+                    if ( !checked_mul_u64( total_edges, 2uLL, out_index_bytes ) )
+                    {
+                        return false;
+                    }
+                    const uint64_t bits_padded =
+                        ( total_edges > ( std::numeric_limits<uint64_t>::max() - 7uLL ) )
+                            ? ( total_edges / 8uLL ) + 1uLL
+                            : ( total_edges + 7uLL ) / 8uLL;
+                    out_weight_bytes = bits_padded;
+                    return true;
+                }
+                case SynapseStorageFormat::Int4U16Col:
+                {
+                    if ( !checked_mul_u64( total_edges, 2uLL, out_index_bytes ) )
+                    {
+                        return false;
+                    }
+                    const uint64_t nib_bytes =
+                        ( total_edges > ( std::numeric_limits<uint64_t>::max() - 1uLL ) )
+                            ? ( total_edges / 2uLL ) + 1uLL
+                            : ( total_edges + 1uLL ) / 2uLL;
+                    out_weight_bytes = nib_bytes;
+                    return true;
+                }
+                case SynapseStorageFormat::Int8U16Col:
+                {
+                    if ( !checked_mul_u64( total_edges, 2uLL, out_index_bytes ) )
+                    {
+                        return false;
+                    }
+                    out_weight_bytes = total_edges;
+                    return true;
+                }
+                case SynapseStorageFormat::PackedU32NoPlast:
+                case SynapseStorageFormat::PackedU32WithPlast:
+                {
+                    out_index_bytes = 0uLL;
+                    return checked_mul_u64( total_edges, kSoaColdSeBytesPerEdge, out_weight_bytes );
+                }
+            }
+            return false;
+        }
+
+        bool validate_dt_ms( float dt_ms ) noexcept
+        {
+            SoaQ24DecayLut lut{};
+            return resolve_soa_q24_lut( dt_ms, lut ).ok();
+        }
+
+        float unpack_topo_signed_weight_pa( uint32_t packed_syn ) noexcept
+        {
+            const uint32_t w_q = ( packed_syn >> kAdexSynWqShift ) & kAdexSynWqMask;
+            const bool is_inh = ( ( packed_syn >> kAdexSynInhShift ) & 1u ) != 0u;
+            const float mag = static_cast<float>( w_q ) / kAdexQScale;
+            return is_inh ? -mag : mag;
+        }
+
+        bool validate_topology_basic( const AdexTier1Topology& topo ) noexcept
+        {
+            if ( topo.n_neurons == 0u || topo.n_neurons > kAdexMaxNeurons )
+            {
+                return false;
+            }
+            if ( topo.csr_row_ptr.size() != ( static_cast<size_t>( topo.n_neurons ) + 1u ) )
+            {
+                return false;
+            }
+            if ( topo.csr_row_ptr.front() != 0u )
+            {
+                return false;
+            }
+            if ( topo.csr_row_ptr.back() != topo.csr_syn_packed.size() )
+            {
+                return false;
+            }
+            return std::is_sorted( topo.csr_row_ptr.begin(), topo.csr_row_ptr.end() );
+        }
+
+        Status make_empty_topology( uint32_t n_neurons, AdexTier1Topology& out_topo ) noexcept
+        {
+            try
+            {
+                AdexTier1Topology empty{};
+                empty.n_neurons = n_neurons;
+                empty.csr_row_ptr.assign( static_cast<size_t>( n_neurons ) + 1u, 0u );
+                empty.i_ext.assign( static_cast<size_t>( n_neurons ), 0.0f );
+                out_topo = std::move( empty );
+                return Status{};
+            }
+            catch ( const std::bad_alloc& )
+            {
+                return Status( Errc::NoMemory, "out of memory building empty column topology" );
+            }
+        }
+
+        bool compute_total_bytes( ModularCortexMemoryBudget& b ) noexcept
+        {
+            uint64_t acc = 0uLL;
+            bool ok = checked_add_u64( b.total_hot_bytes, b.total_row_ptr_bytes, acc );
+            ok = ok && checked_add_u64( acc, b.syn_index_bytes, acc );
+            ok = ok && checked_add_u64( acc, b.syn_weight_bytes, acc );
+            ok = ok && checked_add_u64( acc, b.plasticity_ram_bytes, acc );
+            ok = ok && checked_add_u64( acc, b.dirty_ping_pong_bytes, b.total_cortex_bytes );
+            ok = ok && checked_add_u64( b.total_cortex_bytes, b.ec_index_bytes,
+                                        b.total_with_ec_bytes );
+            return ok;
+        }
+
+        Status validate_compact_profile( const ModularCortexConfig& cfg,
+                                         const RuntimeMemorySnapshot* mem_snap,
+                                         const ModularCortexMemoryBudget& budget ) noexcept
+        {
+            if ( cfg.plasticity_mode == PlasticityStorageMode::RamResidentU32 )
+            {
+                return Status( Errc::Invalid,
+                               "CoolPi4GbCompact forbids RAM-resident u32 plasticity" );
+            }
+            if ( cfg.syn_format == SynapseStorageFormat::PackedU32NoPlast ||
+                 cfg.syn_format == SynapseStorageFormat::PackedU32WithPlast )
+            {
+                return Status( Errc::Invalid,
+                               "CoolPi4GbCompact forbids packed_u32 formats; use bin_1b or INT4" );
+            }
+            if ( budget.total_cortex_bytes > kCoolPiConservativeCortexCapBytes )
+            {
+                return Status( Errc::NoMemory,
+                               "cortex footprint exceeds CoolPi 1.56 GiB conservative cap" );
+            }
+            if ( cfg.syn_format != SynapseStorageFormat::Bin1bU16Col &&
+                 cfg.syn_format != SynapseStorageFormat::Int4U16Col )
+            {
+                return Status( Errc::Invalid,
+                               "CoolPi4GbCompact allows only bin_1b or INT4 synapse formats" );
+            }
+            if ( mem_snap != nullptr )
+            {
+                if ( mem_snap->mem_available_bytes < kCoolPiMinMemAvailableBytes )
+                {
+                    return Status( Errc::NoMemory,
+                                   "MemAvailable below 600 MiB soc_stress_gate floor" );
+                }
+                uint64_t projected_rss = 0uLL;
+                if ( !checked_add_u64( mem_snap->current_rss_bytes, budget.total_cortex_bytes,
+                                       projected_rss ) ||
+                     projected_rss > kCoolPiMaxAppRssBytes )
+                {
+                    return Status( Errc::NoMemory,
+                                   "projected app RSS exceeds CoolPi 2.8 GiB hard gate" );
+                }
+            }
+            return Status{};
+        }
+
+        Status validate_gen2_profile( const ModularCortexConfig& cfg,
+                                      const ModularCortexMemoryBudget& budget ) noexcept
+        {
+            if ( cfg.gen2_ram_budget_bytes == 0uLL )
+            {
+                return Status( Errc::Invalid,
+                               "Gen2LargeRam requires explicit non-zero gen2_ram_budget_bytes" );
+            }
+            if ( budget.total_with_ec_bytes > cfg.gen2_ram_budget_bytes )
+            {
+                return Status( Errc::NoMemory,
+                               "Gen2 cortex + EC footprint exceeds configured RAM budget" );
+            }
+            return Status{};
+        }
+
+    }  // namespace
+
+    Status compute_modular_cortex_budget( const ModularCortexConfig& cfg,
+                                          ModularCortexMemoryBudget& out_budget ) noexcept
+    {
+        if ( cfg.num_columns == 0u || cfg.num_columns > kModularMaxColumns )
+        {
+            return Status( Errc::Invalid, "num_columns must be in [1, 16]" );
+        }
+        if ( cfg.neurons_per_col == 0u || cfg.neurons_per_col > kAdexMaxNeurons )
+        {
+            return Status( Errc::Invalid, "neurons_per_col must be in [1, 65535]" );
+        }
+        ModularCortexMemoryBudget b{};
+        const uint64_t cols = static_cast<uint64_t>( cfg.num_columns );
+        const uint64_t n_col = static_cast<uint64_t>( cfg.neurons_per_col );
+        const uint64_t fanout = static_cast<uint64_t>( cfg.fanout_per_neuron );
+
+        bool ok = checked_mul_u64( cols, n_col, b.total_neurons );
+        ok = ok && checked_mul_u64( b.total_neurons, fanout, b.total_edges );
+        ok = ok && checked_mul_u64( n_col, kSoaHotBytesPerNeuron, b.per_col_hot_bytes );
+        ok = ok && checked_mul_u64( cols, b.per_col_hot_bytes, b.total_hot_bytes );
+
+        uint64_t row_ptr_per_col = 0uLL;
+        ok = ok && checked_mul_u64( n_col + 1uLL, 4uLL, row_ptr_per_col );
+        ok = ok && checked_mul_u64( cols, row_ptr_per_col, b.total_row_ptr_bytes );
+        ok = ok && compute_synapse_format_bytes( cfg.syn_format, b.total_edges, b.syn_index_bytes,
+                                                 b.syn_weight_bytes );
+        if ( !ok )
+        {
+            return Status( Errc::Invalid, "uint64 overflow computing modular cortex budget" );
+        }
+
+        const bool has_ram_plast =
+            ( cfg.syn_format == SynapseStorageFormat::PackedU32WithPlast ) ||
+            ( cfg.plasticity_mode == PlasticityStorageMode::RamResidentU32 );
+        if ( has_ram_plast )
+        {
+            if ( !checked_mul_u64( b.total_edges, kSoaColdSeBytesPerEdge,
+                                   b.plasticity_ram_bytes ) )
+            {
+                return Status( Errc::Invalid, "uint64 overflow computing plasticity bytes" );
+            }
+        }
+        if ( cfg.plasticity_mode == PlasticityStorageMode::NvmeDirtyModulePaging )
+        {
+            b.dirty_ping_pong_bytes = kDirtyModulePingPongBytes;
+        }
+
+        uint64_t ec_entries = 0uLL;
+        const bool ec_ok = checked_mul_u64( static_cast<uint64_t>( cfg.ec_modules ),
+                                            static_cast<uint64_t>( cfg.ec_fanout ), ec_entries ) &&
+                           checked_mul_u64( ec_entries, kEcRouteEntryBytes, b.ec_index_bytes );
+        if ( !ec_ok || !compute_total_bytes( b ) )
+        {
+            return Status( Errc::Invalid, "uint64 overflow summing modular cortex totals" );
+        }
+
+        out_budget = b;
+        return Status{};
+    }
+
+    Status validate_modular_cortex_config( const ModularCortexConfig& cfg,
+                                           const RuntimeMemorySnapshot* mem_snap,
+                                           ModularCortexMemoryBudget& out_budget ) noexcept
+    {
+        if ( !validate_dt_ms( cfg.dt_ms ) )
+        {
+            return Status( Errc::Invalid, "dt_ms must be 0.5 or 1.0 ms" );
+        }
+        if ( !std::isfinite( cfg.compact_weight_scale_pa ) || cfg.compact_weight_scale_pa <= 0.0f )
+        {
+            return Status( Errc::Invalid, "compact_weight_scale_pa must be finite and > 0" );
+        }
+        if ( cfg.syn_format == SynapseStorageFormat::PackedU32WithPlast &&
+             cfg.plasticity_mode != PlasticityStorageMode::RamResidentU32 )
+        {
+            return Status( Errc::Invalid,
+                           "PackedU32WithPlast requires PlasticityStorageMode::RamResidentU32" );
+        }
+
+        ModularCortexMemoryBudget computed{};
+        const Status st = compute_modular_cortex_budget( cfg, computed );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        if ( computed.per_col_hot_bytes > kSoaMaxHotL2Bytes )
+        {
+            return Status( Errc::Invalid, "per-column W_hot exceeds 768 KiB L2 budget" );
+        }
+
+        Status prof_st = Status{};
+        switch ( cfg.profile )
+        {
+            case CortexScaleProfile::CoolPi4GbCompact:
+                prof_st = validate_compact_profile( cfg, mem_snap, computed );
+                break;
+            case CortexScaleProfile::Gen2LargeRam:
+                prof_st = validate_gen2_profile( cfg, computed );
+                break;
+        }
+        if ( !prof_st.ok() )
+        {
+            return prof_st;
+        }
+
+        out_budget = computed;
+        return Status{};
+    }
+
+    uint8_t pack_bin1b_sign( float weight_pa ) noexcept
+    {
+        if ( !std::isfinite( weight_pa ) )
+        {
+            return 0u;
+        }
+        return ( weight_pa >= 0.0f ) ? 1u : 0u;
+    }
+
+    float unpack_bin1b_weight_pa( uint8_t bit, float scale_pa ) noexcept
+    {
+        if ( !std::isfinite( scale_pa ) || scale_pa <= 0.0f )
+        {
+            return 0.0f;
+        }
+        return ( ( bit & 1u ) != 0u ) ? scale_pa : -scale_pa;
+    }
+
+    int8_t quantize_int4_sym( float weight_pa, float scale_pa ) noexcept
+    {
+        if ( !std::isfinite( weight_pa ) || !std::isfinite( scale_pa ) || scale_pa <= 0.0f )
+        {
+            return 0;
+        }
+        const float abs_w = std::fabs( weight_pa );
+        const float scaled = abs_w / scale_pa;
+        if ( !std::isfinite( scaled ) )
+        {
+            return ( weight_pa < 0.0f ) ? static_cast<int8_t>( -7 ) : static_cast<int8_t>( 7 );
+        }
+        const float clamped = std::min( scaled, 7.0f );
+        const int32_t mag = static_cast<int32_t>( std::floor( clamped + 0.5f ) );
+        const int32_t bounded = std::clamp( mag, 0, 7 );
+        return static_cast<int8_t>( ( weight_pa < 0.0f ) ? -bounded : bounded );
+    }
+
+    uint8_t pack_int4_nibble_pair( int8_t even_q, int8_t odd_q ) noexcept
+    {
+        const int8_t c_even = std::clamp<int8_t>( even_q, -7, 7 );
+        const int8_t c_odd = std::clamp<int8_t>( odd_q, -7, 7 );
+        const uint8_t lo = static_cast<uint8_t>( static_cast<uint8_t>( c_even ) & 0x0Fu );
+        const uint8_t hi = static_cast<uint8_t>( ( static_cast<uint8_t>( c_odd ) & 0x0Fu ) << 4u );
+        return static_cast<uint8_t>( lo | hi );
+    }
+
+    int8_t unpack_int4_nibble( uint8_t packed_byte, bool is_odd ) noexcept
+    {
+        const uint8_t raw = static_cast<uint8_t>( ( packed_byte >> ( is_odd ? 4u : 0u ) ) & 0x0Fu );
+        int32_t signed_val = static_cast<int32_t>( raw );
+        if ( signed_val >= 8 )
+        {
+            signed_val -= 16;
+        }
+        return static_cast<int8_t>( std::clamp( signed_val, -7, 7 ) );
+    }
+
+    float dequantize_int4_weight_pa( int8_t q_val, float scale_pa ) noexcept
+    {
+        if ( !std::isfinite( scale_pa ) || scale_pa <= 0.0f )
+        {
+            return 0.0f;
+        }
+        const int8_t clamped = std::clamp<int8_t>( q_val, -7, 7 );
+        return static_cast<float>( clamped ) * scale_pa;
+    }
+
+    uint64_t pack_ec_route64( const EcRouteFields& fields ) noexcept
+    {
+        const uint64_t f_post = static_cast<uint64_t>( fields.local_post ) & kEcRoutePostMask;
+        const uint64_t f_col =
+            ( static_cast<uint64_t>( fields.column_id ) & kEcRouteColMask ) << kEcRouteColShift;
+        const uint64_t f_delay =
+            ( static_cast<uint64_t>( fields.delay_ticks ) & kEcRouteDelayMask )
+            << kEcRouteDelayShift;
+        const uint64_t f_flags =
+            ( static_cast<uint64_t>( fields.tag_flags ) & kEcRouteFlagsMask ) << kEcRouteFlagsShift;
+        const uint64_t f_weight =
+            ( static_cast<uint64_t>( static_cast<uint16_t>( fields.weight_q ) ) &
+              kEcRouteWeightMask )
+            << kEcRouteWeightShift;
+        const uint64_t f_src =
+            ( static_cast<uint64_t>( fields.src_module ) & kEcRouteSrcModMask )
+            << kEcRouteSrcModShift;
+        return f_post | f_col | f_delay | f_flags | f_weight | f_src;
+    }
+
+    EcRouteFields unpack_ec_route64( uint64_t raw ) noexcept
+    {
+        EcRouteFields f{};
+        f.local_post = static_cast<uint16_t>( raw & kEcRoutePostMask );
+        f.column_id = static_cast<uint8_t>( ( raw >> kEcRouteColShift ) & kEcRouteColMask );
+        f.delay_ticks = static_cast<uint8_t>( ( raw >> kEcRouteDelayShift ) & kEcRouteDelayMask );
+        f.tag_flags = static_cast<uint8_t>( ( raw >> kEcRouteFlagsShift ) & kEcRouteFlagsMask );
+        const uint16_t w_u16 =
+            static_cast<uint16_t>( ( raw >> kEcRouteWeightShift ) & kEcRouteWeightMask );
+        f.weight_q = static_cast<int16_t>( w_u16 );
+        f.src_module = static_cast<uint16_t>( ( raw >> kEcRouteSrcModShift ) & kEcRouteSrcModMask );
+        return f;
+    }
+
+    Status CompactBin1bCsr::init_from_topology( const AdexTier1Topology& topo,
+                                                float scale_pa ) noexcept
+    {
+        if ( !validate_topology_basic( topo ) )
+        {
+            return Status( Errc::Invalid, "invalid topology for CompactBin1bCsr" );
+        }
+        if ( !std::isfinite( scale_pa ) || scale_pa <= 0.0f )
+        {
+            return Status( Errc::Invalid, "scale_pa must be finite and > 0" );
+        }
+
+        const size_t n_edges = topo.csr_syn_packed.size();
+        const size_t n_bit_bytes = ( n_edges == 0u ) ? 0u : ( ( ( n_edges - 1u ) / 8u ) + 1u );
+        CompactBin1bCsr staged{};
+        staged.n_neurons_ = topo.n_neurons;
+        staged.scale_pa_ = scale_pa;
+        try
+        {
+            staged.row_ptr_ = topo.csr_row_ptr;
+            staged.dst_local_.resize( n_edges, 0u );
+            staged.weight_bits_.assign( n_bit_bytes, 0u );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "out of memory allocating CompactBin1bCsr" );
+        }
+
+        for ( size_t e = 0u; e < n_edges; ++e )
+        {
+            const uint32_t packed = topo.csr_syn_packed[ e ];
+            const uint32_t dst = packed & kAdexSynDstMask;
+            if ( dst >= topo.n_neurons )
+            {
+                return Status( Errc::Invalid, "CompactBin1bCsr dst out of bounds" );
+            }
+            staged.dst_local_[ e ] = static_cast<uint16_t>( dst );
+            const float w_pa = unpack_topo_signed_weight_pa( packed );
+            const uint8_t bit = pack_bin1b_sign( w_pa );
+            if ( bit != 0u )
+            {
+                staged.weight_bits_[ e >> 3u ] =
+                    static_cast<uint8_t>( staged.weight_bits_[ e >> 3u ] | ( 1u << ( e & 7u ) ) );
+            }
+        }
+
+        *this = std::move( staged );
+        return Status{};
+    }
+
+    void CompactBin1bCsr::clear() noexcept
+    {
+        n_neurons_ = 0u;
+        scale_pa_ = 1.0f;
+        row_ptr_.clear();
+        dst_local_.clear();
+        weight_bits_.clear();
+    }
+
+    Status CompactBin1bCsr::accumulate_for_spikes( const std::vector<uint32_t>& spikes,
+                                                   std::vector<float>& out_post_currents ) const
+        noexcept
+    {
+        if ( n_neurons_ == 0u || out_post_currents.size() != static_cast<size_t>( n_neurons_ ) )
+        {
+            return Status( Errc::Invalid, "CompactBin1bCsr output buffer size mismatch" );
+        }
+        std::fill( out_post_currents.begin(), out_post_currents.end(), 0.0f );
+        for ( const uint32_t pre : spikes )
+        {
+            if ( pre >= n_neurons_ )
+            {
+                continue;
+            }
+            const uint32_t e_begin = row_ptr_[ pre ];
+            const uint32_t e_end = row_ptr_[ pre + 1u ];
+            for ( uint32_t e = e_begin; e < e_end; ++e )
+            {
+                const uint8_t bit = static_cast<uint8_t>(
+                    ( weight_bits_[ e >> 3u ] >> ( e & 7u ) ) & 1u );
+                const uint16_t dst = dst_local_[ e ];
+                out_post_currents[ dst ] += unpack_bin1b_weight_pa( bit, scale_pa_ );
+            }
+        }
+        return Status{};
+    }
+
+    uint64_t CompactBin1bCsr::memory_bytes() const noexcept
+    {
+        const uint64_t rp = static_cast<uint64_t>( row_ptr_.size() ) * sizeof( uint32_t );
+        const uint64_t dst = static_cast<uint64_t>( dst_local_.size() ) * sizeof( uint16_t );
+        const uint64_t wb = static_cast<uint64_t>( weight_bits_.size() ) * sizeof( uint8_t );
+        return rp + dst + wb;
+    }
+
+    Status CompactInt4Csr::init_from_topology( const AdexTier1Topology& topo,
+                                               float scale_pa ) noexcept
+    {
+        if ( !validate_topology_basic( topo ) )
+        {
+            return Status( Errc::Invalid, "invalid topology for CompactInt4Csr" );
+        }
+        if ( !std::isfinite( scale_pa ) || scale_pa <= 0.0f )
+        {
+            return Status( Errc::Invalid, "scale_pa must be finite and > 0" );
+        }
+
+        const size_t n_edges = topo.csr_syn_packed.size();
+        const size_t n_nib_bytes = ( n_edges == 0u ) ? 0u : ( ( ( n_edges - 1u ) / 2u ) + 1u );
+        CompactInt4Csr staged{};
+        staged.n_neurons_ = topo.n_neurons;
+        staged.scale_pa_ = scale_pa;
+        try
+        {
+            staged.row_ptr_ = topo.csr_row_ptr;
+            staged.dst_local_.resize( n_edges, 0u );
+            staged.weight_nibbles_.assign( n_nib_bytes, 0u );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "out of memory allocating CompactInt4Csr" );
+        }
+
+        for ( size_t e = 0u; e < n_edges; e += 2u )
+        {
+            const uint32_t p0 = topo.csr_syn_packed[ e ];
+            const uint32_t dst0 = p0 & kAdexSynDstMask;
+            if ( dst0 >= topo.n_neurons )
+            {
+                return Status( Errc::Invalid, "CompactInt4Csr dst out of bounds" );
+            }
+            staged.dst_local_[ e ] = static_cast<uint16_t>( dst0 );
+            const int8_t q0 = quantize_int4_sym( unpack_topo_signed_weight_pa( p0 ), scale_pa );
+
+            int8_t q1 = 0;
+            if ( ( e + 1u ) < n_edges )
+            {
+                const uint32_t p1 = topo.csr_syn_packed[ e + 1u ];
+                const uint32_t dst1 = p1 & kAdexSynDstMask;
+                if ( dst1 >= topo.n_neurons )
+                {
+                    return Status( Errc::Invalid, "CompactInt4Csr odd dst out of bounds" );
+                }
+                staged.dst_local_[ e + 1u ] = static_cast<uint16_t>( dst1 );
+                q1 = quantize_int4_sym( unpack_topo_signed_weight_pa( p1 ), scale_pa );
+            }
+            staged.weight_nibbles_[ e >> 1u ] = pack_int4_nibble_pair( q0, q1 );
+        }
+
+        *this = std::move( staged );
+        return Status{};
+    }
+
+    void CompactInt4Csr::clear() noexcept
+    {
+        n_neurons_ = 0u;
+        scale_pa_ = 1.0f;
+        row_ptr_.clear();
+        dst_local_.clear();
+        weight_nibbles_.clear();
+    }
+
+    Status CompactInt4Csr::accumulate_for_spikes( const std::vector<uint32_t>& spikes,
+                                                  std::vector<float>& out_post_currents ) const
+        noexcept
+    {
+        if ( n_neurons_ == 0u || out_post_currents.size() != static_cast<size_t>( n_neurons_ ) )
+        {
+            return Status( Errc::Invalid, "CompactInt4Csr output buffer size mismatch" );
+        }
+        std::fill( out_post_currents.begin(), out_post_currents.end(), 0.0f );
+        for ( const uint32_t pre : spikes )
+        {
+            if ( pre >= n_neurons_ )
+            {
+                continue;
+            }
+            const uint32_t e_begin = row_ptr_[ pre ];
+            const uint32_t e_end = row_ptr_[ pre + 1u ];
+            for ( uint32_t e = e_begin; e < e_end; ++e )
+            {
+                const int8_t q = unpack_int4_nibble( weight_nibbles_[ e >> 1u ], ( e & 1u ) != 0u );
+                const uint16_t dst = dst_local_[ e ];
+                out_post_currents[ dst ] += dequantize_int4_weight_pa( q, scale_pa_ );
+            }
+        }
+        return Status{};
+    }
+
+    uint64_t CompactInt4Csr::memory_bytes() const noexcept
+    {
+        const uint64_t rp = static_cast<uint64_t>( row_ptr_.size() ) * sizeof( uint32_t );
+        const uint64_t dst = static_cast<uint64_t>( dst_local_.size() ) * sizeof( uint16_t );
+        const uint64_t wn = static_cast<uint64_t>( weight_nibbles_.size() ) * sizeof( uint8_t );
+        return rp + dst + wn;
+    }
+
+    Status DirtyModuleTracker::init( uint32_t module_count ) noexcept
+    {
+        if ( module_count == 0u )
+        {
+            return Status( Errc::Invalid, "DirtyModuleTracker module_count must be > 0" );
+        }
+        const uint32_t n_words = ( ( module_count - 1u ) / 64u ) + 1u;
+        DirtyModuleTracker staged{};
+        staged.module_count_ = module_count;
+        staged.dirty_count_ = 0u;
+        try
+        {
+            staged.dirty_words_.assign( n_words, 0uLL );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "out of memory allocating DirtyModuleTracker" );
+        }
+        *this = std::move( staged );
+        return Status{};
+    }
+
+    void DirtyModuleTracker::reset() noexcept
+    {
+        std::fill( dirty_words_.begin(), dirty_words_.end(), 0uLL );
+        dirty_count_ = 0u;
+    }
+
+    bool DirtyModuleTracker::mark_dirty( uint32_t module_idx ) noexcept
+    {
+        if ( module_idx >= module_count_ )
+        {
+            return false;
+        }
+        const uint32_t w_idx = module_idx >> 6u;
+        const uint64_t mask = 1uLL << ( module_idx & 63u );
+        if ( ( dirty_words_[ w_idx ] & mask ) != 0uLL )
+        {
+            return false;
+        }
+        dirty_words_[ w_idx ] |= mask;
+        ++dirty_count_;
+        return true;
+    }
+
+    bool DirtyModuleTracker::is_dirty( uint32_t module_idx ) const noexcept
+    {
+        if ( module_idx >= module_count_ )
+        {
+            return false;
+        }
+        const uint32_t w_idx = module_idx >> 6u;
+        const uint64_t mask = 1uLL << ( module_idx & 63u );
+        return ( dirty_words_[ w_idx ] & mask ) != 0uLL;
+    }
+
+    uint32_t DirtyModuleTracker::drain_dirty_batch( std::vector<uint32_t>& out_modules,
+                                                    uint32_t max_batch ) noexcept
+    {
+        out_modules.clear();
+        const uint32_t cap = static_cast<uint32_t>(
+            std::min<size_t>( static_cast<size_t>( max_batch ), out_modules.capacity() ) );
+        if ( cap == 0u || dirty_count_ == 0u )
+        {
+            return 0u;
+        }
+        uint32_t drained = 0u;
+        for ( uint32_t w_idx = 0u; w_idx < dirty_words_.size() && drained < cap; ++w_idx )
+        {
+            uint64_t word = dirty_words_[ w_idx ];
+            while ( word != 0uLL && drained < cap )
+            {
+                const uint32_t bit = static_cast<uint32_t>( __builtin_ctzll( word ) );
+                const uint32_t mod = ( w_idx << 6u ) + bit;
+                word &= ( word - 1uLL );
+                dirty_words_[ w_idx ] &= ~( 1uLL << bit );
+                if ( mod >= module_count_ )
+                {
+                    continue;
+                }
+                out_modules.push_back( mod );
+                ++drained;
+                dirty_count_ -= ( dirty_count_ > 0u ) ? 1u : 0u;
+            }
+        }
+        return drained;
+    }
+
+    Status ModularCortexEngine::init_single_column( uint32_t col_id,
+                                                    const ModularCortexConfig& cfg,
+                                                    const AdexSoaConfig& soa_cfg,
+                                                    const EventTickConfig& ev_cfg,
+                                                    const AdexTier1Topology& topo ) noexcept
+    {
+        if ( topo.n_neurons != cfg.neurons_per_col )
+        {
+            return Status( Errc::Invalid, "column topology n_neurons mismatch" );
+        }
+        const bool use_compact_csr = ( cfg.syn_format == SynapseStorageFormat::Bin1bU16Col ) ||
+                                     ( cfg.syn_format == SynapseStorageFormat::Int4U16Col );
+        AdexTier1Topology empty_topo{};
+        if ( use_compact_csr )
+        {
+            const Status empty_st = make_empty_topology( cfg.neurons_per_col, empty_topo );
+            if ( !empty_st.ok() )
+            {
+                return empty_st;
+            }
+        }
+        const AdexTier1Topology& core_topo = use_compact_csr ? empty_topo : topo;
+        Status st = columns_[ col_id ].init( soa_cfg, core_topo );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        st = event_states_[ col_id ].init( cfg.neurons_per_col, ev_cfg );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        if ( cfg.syn_format == SynapseStorageFormat::Bin1bU16Col )
+        {
+            return bin1b_csrs_[ col_id ].init_from_topology( topo, cfg.compact_weight_scale_pa );
+        }
+        if ( cfg.syn_format == SynapseStorageFormat::Int4U16Col )
+        {
+            return int4_csrs_[ col_id ].init_from_topology( topo, cfg.compact_weight_scale_pa );
+        }
+        return Status{};
+    }
+
+    Status ModularCortexEngine::init_columns(
+        const ModularCortexConfig& cfg,
+        const std::vector<AdexTier1Topology>& col_topologies ) noexcept
+    {
+        if ( cfg.syn_format == SynapseStorageFormat::Int8U16Col ||
+             cfg.syn_format == SynapseStorageFormat::PackedU32NoPlast )
+        {
+            return Status( Errc::Invalid,
+                           "runtime engine supports Bin1bU16Col, Int4U16Col, or PackedU32WithPlast" );
+        }
+        if ( col_topologies.size() != static_cast<size_t>( cfg.num_columns ) )
+        {
+            return Status( Errc::Invalid, "col_topologies size must match num_columns" );
+        }
+
+        try
+        {
+            columns_.resize( cfg.num_columns );
+            event_states_.clear();
+            for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+            {
+                event_states_.emplace_back();
+            }
+            if ( cfg.syn_format == SynapseStorageFormat::Bin1bU16Col )
+            {
+                bin1b_csrs_.resize( cfg.num_columns );
+            }
+            if ( cfg.syn_format == SynapseStorageFormat::Int4U16Col )
+            {
+                int4_csrs_.resize( cfg.num_columns );
+            }
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "out of memory allocating modular columns" );
+        }
+
+        AdexSoaConfig soa_cfg{};
+        soa_cfg.n_neurons = cfg.neurons_per_col;
+        soa_cfg.dt_ms = cfg.dt_ms;
+        soa_cfg.enable_weyl_phase = cfg.enable_weyl_phase;
+
+        EventTickConfig ev_cfg{};
+        ev_cfg.dt_ms = cfg.dt_ms;
+
+        for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+        {
+            const Status st = init_single_column( c, cfg, soa_cfg, ev_cfg, col_topologies[ c ] );
+            if ( !st.ok() )
+            {
+                return st;
+            }
+        }
+        return Status{};
+    }
+
+    Status ModularCortexEngine::init_ec_routing( const ModularCortexConfig& cfg,
+                                                 const std::vector<uint32_t>& ec_row_ptr,
+                                                 const std::vector<uint64_t>& ec_entries ) noexcept
+    {
+        const size_t total_n =
+            static_cast<size_t>( cfg.num_columns ) * static_cast<size_t>( cfg.neurons_per_col );
+        if ( ec_row_ptr.empty() && ec_entries.empty() )
+        {
+            try
+            {
+                ec_row_ptr_.assign( total_n + 1u, 0u );
+                ec_entries_.clear();
+                return Status{};
+            }
+            catch ( const std::bad_alloc& )
+            {
+                return Status( Errc::NoMemory, "out of memory allocating empty EC routing table" );
+            }
+        }
+        if ( ec_row_ptr.size() != ( total_n + 1u ) || ec_row_ptr.front() != 0u ||
+             ec_row_ptr.back() != ec_entries.size() )
+        {
+            return Status( Errc::Invalid, "ec_row_ptr size or bounds invalid" );
+        }
+        if ( !std::is_sorted( ec_row_ptr.begin(), ec_row_ptr.end() ) )
+        {
+            return Status( Errc::Invalid, "ec_row_ptr must be non-decreasing" );
+        }
+        const uint32_t mod_count = ( cfg.ec_modules > 0u ) ? cfg.ec_modules : cfg.num_columns;
+        for ( const uint64_t raw : ec_entries )
+        {
+            const EcRouteFields f = unpack_ec_route64( raw );
+            if ( f.column_id >= cfg.num_columns || f.local_post >= cfg.neurons_per_col )
+            {
+                return Status( Errc::Invalid, "EC route target column or local_post out of range" );
+            }
+            if ( ( f.tag_flags & kEcRouteFlagLearnable ) != 0u && f.src_module >= mod_count )
+            {
+                return Status( Errc::Invalid, "EC route src_module out of range" );
+            }
+        }
+        try
+        {
+            ec_row_ptr_ = ec_row_ptr;
+            ec_entries_ = ec_entries;
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "out of memory copying EC routing table" );
+        }
+        return Status{};
+    }
+
+    Status ModularCortexEngine::init( const ModularCortexConfig& cfg,
+                                      const std::vector<AdexTier1Topology>& col_topologies,
+                                      const std::vector<uint32_t>& ec_row_ptr,
+                                      const std::vector<uint64_t>& ec_entries,
+                                      const RuntimeMemorySnapshot* mem_snap ) noexcept
+    {
+        ModularCortexMemoryBudget validated_budget{};
+        Status st = validate_modular_cortex_config( cfg, mem_snap, validated_budget );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+
+        ModularCortexEngine staged{};
+        staged.cfg_ = cfg;
+        staged.budget_ = validated_budget;
+
+        st = staged.init_columns( cfg, col_topologies );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        st = staged.init_ec_routing( cfg, ec_row_ptr, ec_entries );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+
+        const size_t ring_len =
+            static_cast<size_t>( kEcDelayRingSlots ) * static_cast<size_t>( cfg.neurons_per_col );
+        try
+        {
+            staged.delay_rings_.resize( cfg.num_columns );
+            for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+            {
+                staged.delay_rings_[ c ].assign( ring_len, 0.0f );
+            }
+            staged.scratch_post_currents_.assign( cfg.neurons_per_col, 0.0f );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "out of memory allocating EC delay rings" );
+        }
+
+        const uint32_t mod_count = ( cfg.ec_modules > 0u ) ? cfg.ec_modules : cfg.num_columns;
+        st = staged.dirty_tracker_.init( mod_count );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+
+        staged.initialized_ = true;
+        staged.tick_index_ = 0uLL;
+        *this = std::move( staged );
+        return Status{};
+    }
+
+    Status ModularCortexEngine::inject_column_current_pa( uint32_t col_id, uint32_t local_neuron,
+                                                          float current_pa ) noexcept
+    {
+        if ( !initialized_ )
+        {
+            return Status( Errc::Invalid, "ModularCortexEngine not initialized" );
+        }
+        if ( col_id >= cfg_.num_columns || local_neuron >= cfg_.neurons_per_col )
+        {
+            return Status( Errc::Invalid, "column or local_neuron out of range" );
+        }
+        const Status st = columns_[ col_id ].inject_ext_current_pa( local_neuron, current_pa );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        event_states_[ col_id ].mark_active( local_neuron );
+        return Status{};
+    }
+
+    uint32_t ModularCortexEngine::deliver_delayed_ec_for_column( uint32_t col_id ) noexcept
+    {
+        const uint32_t slot = static_cast<uint32_t>( tick_index_ & ( kEcDelayRingSlots - 1u ) );
+        const size_t n_col = static_cast<size_t>( cfg_.neurons_per_col );
+        const size_t base = static_cast<size_t>( slot ) * n_col;
+        std::vector<float>& ring = delay_rings_[ col_id ];
+        uint32_t delivered = 0u;
+        for ( uint32_t n = 0u; n < cfg_.neurons_per_col; ++n )
+        {
+            const float cur = ring[ base + n ];
+            if ( cur != 0.0f )
+            {
+                ring[ base + n ] = 0.0f;
+                const Status st = columns_[ col_id ].inject_syn_current_pa( n, cur );
+                if ( st.ok() )
+                {
+                    event_states_[ col_id ].mark_active( n );
+                    ++delivered;
+                }
+            }
+        }
+        return delivered;
+    }
+
+    Status ModularCortexEngine::propagate_compact_intra_column( uint32_t col_id ) noexcept
+    {
+        const std::vector<uint32_t>& spikes = columns_[ col_id ].spike_list();
+        if ( spikes.empty() )
+        {
+            return Status{};
+        }
+        Status st = Status{};
+        if ( cfg_.syn_format == SynapseStorageFormat::Bin1bU16Col )
+        {
+            st = bin1b_csrs_[ col_id ].accumulate_for_spikes( spikes, scratch_post_currents_ );
+        }
+        if ( cfg_.syn_format == SynapseStorageFormat::Int4U16Col )
+        {
+            st = int4_csrs_[ col_id ].accumulate_for_spikes( spikes, scratch_post_currents_ );
+        }
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        for ( uint32_t n = 0u; n < cfg_.neurons_per_col; ++n )
+        {
+            const float cur = scratch_post_currents_[ n ];
+            if ( cur != 0.0f )
+            {
+                const Status inj_st = columns_[ col_id ].inject_syn_current_pa( n, cur );
+                if ( !inj_st.ok() )
+                {
+                    return inj_st;
+                }
+                event_states_[ col_id ].mark_active( n );
+            }
+        }
+        return Status{};
+    }
+
+    bool ModularCortexEngine::enqueue_single_ec_route( uint64_t raw_entry,
+                                                       uint32_t& out_dirty_marked ) noexcept
+    {
+        const EcRouteFields f = unpack_ec_route64( raw_entry );
+        if ( ( f.tag_flags & kEcRouteFlagActive ) == 0u )
+        {
+            return false;
+        }
+        const uint32_t eff_delay = ( f.delay_ticks == 0u ) ? 1u : f.delay_ticks;
+        const uint32_t target_slot =
+            static_cast<uint32_t>( ( tick_index_ + eff_delay ) & ( kEcDelayRingSlots - 1u ) );
+        const size_t ring_idx = ( static_cast<size_t>( target_slot ) *
+                                  static_cast<size_t>( cfg_.neurons_per_col ) ) +
+                                static_cast<size_t>( f.local_post );
+        const float w_pa = static_cast<float>( f.weight_q ) / kAdexQScale;
+        delay_rings_[ f.column_id ][ ring_idx ] += w_pa;
+
+        const bool track_dirty =
+            ( cfg_.plasticity_mode == PlasticityStorageMode::NvmeDirtyModulePaging ) &&
+            ( ( f.tag_flags & kEcRouteFlagLearnable ) != 0u );
+        if ( track_dirty && dirty_tracker_.mark_dirty( f.src_module ) )
+        {
+            ++out_dirty_marked;
+        }
+        return true;
+    }
+
+    uint32_t ModularCortexEngine::enqueue_ec_routes_for_column(
+        uint32_t col_id, uint32_t& out_dirty_marked ) noexcept
+    {
+        const std::vector<uint32_t>& spikes = columns_[ col_id ].spike_list();
+        if ( spikes.empty() || ec_entries_.empty() )
+        {
+            return 0u;
+        }
+        const size_t col_offset =
+            static_cast<size_t>( col_id ) * static_cast<size_t>( cfg_.neurons_per_col );
+        uint32_t dispatched = 0u;
+
+        for ( const uint32_t local_pre : spikes )
+        {
+            if ( local_pre >= cfg_.neurons_per_col )
+            {
+                continue;
+            }
+            const size_t g_pre = col_offset + static_cast<size_t>( local_pre );
+            const uint32_t r_begin = ec_row_ptr_[ g_pre ];
+            const uint32_t r_end = ec_row_ptr_[ g_pre + 1u ];
+            for ( uint32_t r = r_begin; r < r_end; ++r )
+            {
+                if ( enqueue_single_ec_route( ec_entries_[ r ], out_dirty_marked ) )
+                {
+                    ++dispatched;
+                }
+            }
+        }
+        return dispatched;
+    }
+
+    Status ModularCortexEngine::step( const AdexTier1StepConfig& step_cfg,
+                                      ModularCortexStepMetrics& out_metrics ) noexcept
+    {
+        if ( !initialized_ )
+        {
+            return Status( Errc::Invalid, "ModularCortexEngine not initialized" );
+        }
+        if ( !std::isfinite( step_cfg.da_delta ) )
+        {
+            return Status( Errc::Invalid, "step_cfg.da_delta must be finite" );
+        }
+
+        ModularCortexStepMetrics acc{};
+        const bool is_compact = ( cfg_.syn_format == SynapseStorageFormat::Bin1bU16Col ) ||
+                                ( cfg_.syn_format == SynapseStorageFormat::Int4U16Col );
+
+        for ( uint32_t c = 0u; c < cfg_.num_columns; ++c )
+        {
+            acc.ec_routes_delivered += deliver_delayed_ec_for_column( c );
+
+            EventStepMetrics col_m{};
+            const Status st = event_states_[ c ].step_event( columns_[ c ], step_cfg, col_m );
+            if ( !st.ok() )
+            {
+                return st;
+            }
+            acc.total_spikes += col_m.spike_count;
+            acc.total_active_neurons += col_m.active_neurons;
+            acc.sat_flag_or |= col_m.sat_flag;
+            if ( col_m.w_hot_active_bytes > acc.max_col_hot_active_bytes )
+            {
+                acc.max_col_hot_active_bytes = col_m.w_hot_active_bytes;
+            }
+        }
+
+        for ( uint32_t c = 0u; c < cfg_.num_columns; ++c )
+        {
+            if ( is_compact )
+            {
+                const Status prop_st = propagate_compact_intra_column( c );
+                if ( !prop_st.ok() )
+                {
+                    return prop_st;
+                }
+            }
+            acc.ec_routes_dispatched +=
+                enqueue_ec_routes_for_column( c, acc.dirty_modules_marked );
+        }
+
+        ++tick_index_;
+        out_metrics = acc;
+        return Status{};
+    }
+
+    void ModularCortexEngine::reset() noexcept
+    {
+        for ( uint32_t c = 0u; c < columns_.size(); ++c )
+        {
+            columns_[ c ].reset();
+            event_states_[ c ].reset();
+            std::fill( delay_rings_[ c ].begin(), delay_rings_[ c ].end(), 0.0f );
+        }
+        std::fill( scratch_post_currents_.begin(), scratch_post_currents_.end(), 0.0f );
+        dirty_tracker_.reset();
+        tick_index_ = 0uLL;
+    }
+
+    const AdexTier1SoaCore* ModularCortexEngine::column_core( uint32_t col_id ) const noexcept
+    {
+        if ( !initialized_ || col_id >= columns_.size() )
+        {
+            return nullptr;
+        }
+        return &columns_[ col_id ];
+    }
+
+}  // namespace BIOCORE_FLAVOUR_NS
+}  // namespace biocore

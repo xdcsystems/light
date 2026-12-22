@@ -108,6 +108,7 @@ int main( int argc, char** argv )
         { "adex_tier1", &test_adex_tier1 },
         { "adex_tier1_soa", &test_adex_tier1_soa },
         { "adex_tier1_event_qos", &test_adex_tier1_event_qos },
+        { "modular_cortex_scale", &test_modular_cortex_scale },
         { "voice_sdr_zipformer", &test_voice_sdr_zipformer },
         { "ec_calib_sprt", &test_ec_index_calib_sprt },
         { "vision_latent_sdr", &test_vision_latent_sdr },
