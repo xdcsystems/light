@@ -413,6 +413,7 @@ add_executable(light-ai-curiosity
     modules/curiosity/html_sanitizer.cpp
     modules/curiosity/curiosity_policy.cpp
     modules/curiosity/curiosity_ipc.cpp
+    modules/curiosity/curiosity_https_fetch.cpp
     src/core/ssrf_ip_check.cpp
     src/core/status.cpp
     src/core/crc32c.cpp
@@ -420,7 +421,7 @@ add_executable(light-ai-curiosity
     src/sys/signal_waiter.cpp
 )
 target_include_directories(light-ai-curiosity PRIVATE include modules/curiosity)
-target_link_libraries(light-ai-curiosity PRIVATE pthread rt)
+target_link_libraries(light-ai-curiosity PRIVATE pthread rt dl)
 target_compile_options(light-ai-curiosity PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
 # Wave 2 dedicated A55 voice daemon (PR-W2-02): sole owner of RKNN_NPU_CORE_2 (KWS/ASR/TTS),

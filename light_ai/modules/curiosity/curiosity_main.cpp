@@ -18,6 +18,7 @@
 #include "core/log.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
+#include "curiosity_https_fetch.hpp"
 #include "curiosity_ipc.hpp"
 #include "sys/process_env.hpp"
 #include "sys/signal_waiter.hpp"
@@ -33,6 +34,7 @@ namespace
     {
         std::string allowlist_path = "/etc/light_ai/allowlist_curiosity.json";
         std::string socket_path = "/run/light_ai_curiosity/curiosity.sock";
+        std::string ca_bundle_path;
         light_ai::curiosity::PeerAuthPolicy peer_auth;
         bool help_only = false;
     };
@@ -40,7 +42,7 @@ namespace
     void print_usage()
     {
         std::cerr << "Usage: light-ai-curiosity [--allowlist <path>] [--socket <path>] "
-                     "[--allowed-uid <uid>] [--allowed-gid <gid>]\n";
+                     "[--ca-bundle <path>] [--allowed-uid <uid>] [--allowed-gid <gid>]\n";
     }
 
     bool parse_u32_arg( const std::string_view text, uint32_t& out ) noexcept
@@ -68,6 +70,11 @@ namespace
         if ( arg == "--socket" )
         {
             out.socket_path.assign( val );
+            return true;
+        }
+        if ( arg == "--ca-bundle" )
+        {
+            out.ca_bundle_path.assign( val );
             return true;
         }
         uint32_t num_val = 0u;
@@ -153,25 +160,9 @@ namespace
         }
         return sd_listen_fd_start;
     }
-}  // namespace
 
-int main( int argc, char** argv )
-{
-    const Log log( std::cout, std::cerr, Log::Level::Info );
-    try
+    int run_curiosity_daemon( const CliOptions& cli, const Log& log )
     {
-        CliOptions cli{};
-        if ( !parse_cli( std::vector<std::string_view>( argv, argv + argc ), cli ) )
-        {
-            print_usage();
-            return kExitBadCli;
-        }
-        if ( cli.help_only )
-        {
-            print_usage();
-            return kExitOk;
-        }
-
         light_ai::curiosity::CuriosityWorkerConfig cfg{};
         cfg.socket_path = cli.socket_path;
         cfg.peer_auth = cli.peer_auth;
@@ -181,6 +172,19 @@ int main( int argc, char** argv )
             log.error() << "curiosity: failed to load allowlist: " << cfg_st;
             return kExitStartup;
         }
+
+        light_ai::curiosity::PinnedHttpsConfig https_cfg{};
+        https_cfg.ca_bundle_path = cli.ca_bundle_path;
+        https_cfg.allow_loopback_for_test = false;
+        light_ai::curiosity::PinnedHttpsFetcher https_fetcher;
+        const Status https_st = https_fetcher.init( https_cfg );
+        if ( !https_st.ok() )
+        {
+            log.error() << "curiosity: failed to initialize OpenSSL 3.x HTTPS transport: " << https_st;
+            return kExitStartup;
+        }
+        cfg.fetch_fn = &light_ai::curiosity::pinned_https_fetch_callback;
+        cfg.fetch_ctx = &https_fetcher;
 
         const ProcessEnv env;
         StopFlag stop;
@@ -204,6 +208,26 @@ int main( int argc, char** argv )
             return kExitFatal;
         }
         return kExitOk;
+    }
+}  // namespace
+
+int main( int argc, char** argv )
+{
+    const Log log( std::cout, std::cerr, Log::Level::Info );
+    try
+    {
+        CliOptions cli{};
+        if ( !parse_cli( std::vector<std::string_view>( argv, argv + argc ), cli ) )
+        {
+            print_usage();
+            return kExitBadCli;
+        }
+        if ( cli.help_only )
+        {
+            print_usage();
+            return kExitOk;
+        }
+        return run_curiosity_daemon( cli, log );
     }
     catch ( const std::exception& ex )
     {
