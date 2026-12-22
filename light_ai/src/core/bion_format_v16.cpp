@@ -867,14 +867,6 @@ namespace bion
 
     namespace
     {
-        struct V16RewrapPlan
-        {
-            HeaderV16 dst_hdr {};
-            uint64_t total_bytes = 0uLL;
-            std::array<const uint8_t*, kSecCountV16> src_ptrs {};
-            std::array<uint64_t, kSecCountV16> sec_lens {};
-        };
-
         bool buffers_alias( const uint8_t* const src, const uint64_t src_len, const std::vector<uint8_t>& buf ) noexcept
         {
             if ( buf.capacity() == 0u || buf.data() == nullptr )
@@ -890,7 +882,9 @@ namespace bion
                                         const uint64_t src_len,
                                         const Tier1SectionBlobs& tier1,
                                         const std::array<uint32_t, 3>& tier1_flags,
-                                        V16RewrapPlan& plan ) noexcept
+                                        HeaderV16& out_dst_hdr,
+                                        std::array<const uint8_t*, kSecCountV16>& out_src_ptrs,
+                                        uint64_t& out_total_bytes ) noexcept
         {
             const Status down_st = reject_v16_to_v15_downgrade( src_v15, src_len );
             if ( !down_st.ok() )
@@ -903,7 +897,7 @@ namespace bion
 
             HeaderV15 src_hdr {};
             std::memcpy( &src_hdr, src_v15, sizeof( src_hdr ) );
-            plan.src_ptrs = { {
+            out_src_ptrs = { {
                 src_v15 + src_hdr.sections[0].offset_bytes,
                 src_v15 + src_hdr.sections[1].offset_bytes,
                 src_v15 + src_hdr.sections[2].offset_bytes,
@@ -913,7 +907,7 @@ namespace bion
                 tier1.adex_data,
                 tier1.shadow_data,
             } };
-            plan.sec_lens = { {
+            const std::array<uint64_t, kSecCountV16> sec_lens = { {
                 src_hdr.sections[0].length_bytes,
                 src_hdr.sections[1].length_bytes,
                 src_hdr.sections[2].length_bytes,
@@ -923,29 +917,32 @@ namespace bion
                 tier1.adex_bytes,
                 tier1.shadow_bytes,
             } };
-            const Status hdr_st = build_v16_migration_header( src_hdr, plan.sec_lens, plan.total_bytes, plan.dst_hdr );
+            const Status hdr_st = build_v16_migration_header( src_hdr, sec_lens, out_total_bytes, out_dst_hdr );
             if ( !hdr_st.ok() )
                 return hdr_st;
             for ( uint32_t j = 0u; j < 3u; ++j )
-                plan.dst_hdr.sections[kSecTier1CsrTopology + j].flags = tier1_flags[j];
+                out_dst_hdr.sections[kSecTier1CsrTopology + j].flags = tier1_flags[j];
             return {};
         }
 
-        Status populate_and_validate_v16( V16RewrapPlan& plan, std::vector<uint8_t>& buf ) noexcept
+        Status populate_and_validate_v16( HeaderV16& dst_hdr,
+                                          const std::array<const uint8_t*, kSecCountV16>& src_ptrs,
+                                          const uint64_t total_bytes,
+                                          std::vector<uint8_t>& buf ) noexcept
         {
             std::fill( buf.begin(), buf.end(), uint8_t { 0u } );
             for ( uint32_t i = 0u; i < kSecCountV16; ++i )
             {
-                if ( plan.sec_lens[i] > 0uLL )
+                const uint64_t len = dst_hdr.sections[i].length_bytes;
+                if ( len > 0uLL )
                 {
-                    std::copy_n( plan.src_ptrs[i], static_cast<size_t>( plan.sec_lens[i] ),
-                                 buf.data() + plan.dst_hdr.sections[i].offset_bytes );
+                    std::copy_n( src_ptrs[i], static_cast<size_t>( len ), buf.data() + dst_hdr.sections[i].offset_bytes );
                 }
             }
-            const Status fin_st = finalize_header_v16( plan.dst_hdr, buf.data(), plan.total_bytes );
+            const Status fin_st = finalize_header_v16( dst_hdr, buf.data(), total_bytes );
             if ( !fin_st.ok() )
                 return fin_st;
-            std::memcpy( buf.data(), &plan.dst_hdr, sizeof( plan.dst_hdr ) );
+            std::memcpy( buf.data(), &dst_hdr, sizeof( dst_hdr ) );
             return validate_file_v16( buf.data(), buf.size() );
         }
     }  // namespace
@@ -956,8 +953,10 @@ namespace bion
                                                const std::array<uint32_t, 3>& tier1_flags,
                                                std::vector<uint8_t>& out_v16 ) noexcept
     {
-        V16RewrapPlan plan {};
-        const Status prep_st = prepare_v16_rewrap_plan( src_v15, src_len, tier1, tier1_flags, plan );
+        HeaderV16 dst_hdr {};
+        std::array<const uint8_t*, kSecCountV16> src_ptrs {};
+        uint64_t total_bytes = 0uLL;
+        const Status prep_st = prepare_v16_rewrap_plan( src_v15, src_len, tier1, tier1_flags, dst_hdr, src_ptrs, total_bytes );
         if ( !prep_st.ok() )
             return prep_st;
         if ( buffers_alias( src_v15, src_len, out_v16 ) )
@@ -966,13 +965,13 @@ namespace bion
         std::vector<uint8_t> staged;
         try
         {
-            staged.resize( static_cast<size_t>( plan.total_bytes ) );
+            staged.resize( static_cast<size_t>( total_bytes ) );
         }
         catch ( const std::bad_alloc& )
         {
             return make_status( Errc::NoMemory, "bion v16 rewrap out of memory" );
         }
-        const Status val_st = populate_and_validate_v16( plan, staged );
+        const Status val_st = populate_and_validate_v16( dst_hdr, src_ptrs, total_bytes, staged );
         if ( !val_st.ok() )
             return val_st;
         out_v16.swap( staged );
@@ -988,17 +987,19 @@ namespace bion
     {
         if ( &scratch_v16 == &out_v16 )
             return make_status( Errc::Invalid, "bion v16 rewrap: scratch and output buffers must be distinct" );
-        V16RewrapPlan plan {};
-        const Status prep_st = prepare_v16_rewrap_plan( src_v15, src_len, tier1, tier1_flags, plan );
+        HeaderV16 dst_hdr {};
+        std::array<const uint8_t*, kSecCountV16> src_ptrs {};
+        uint64_t total_bytes = 0uLL;
+        const Status prep_st = prepare_v16_rewrap_plan( src_v15, src_len, tier1, tier1_flags, dst_hdr, src_ptrs, total_bytes );
         if ( !prep_st.ok() )
             return prep_st;
         if ( buffers_alias( src_v15, src_len, out_v16 ) || buffers_alias( src_v15, src_len, scratch_v16 ) )
             return make_status( Errc::Invalid, "bion v16 rewrap: aliased input and output buffers" );
-        if ( scratch_v16.capacity() < static_cast<size_t>( plan.total_bytes ) )
+        if ( scratch_v16.capacity() < static_cast<size_t>( total_bytes ) )
             return make_status( Errc::NoMemory, "bion v16 rewrap: pre-allocated scratch capacity insufficient" );
 
-        scratch_v16.resize( static_cast<size_t>( plan.total_bytes ) );
-        const Status val_st = populate_and_validate_v16( plan, scratch_v16 );
+        scratch_v16.resize( static_cast<size_t>( total_bytes ) );
+        const Status val_st = populate_and_validate_v16( dst_hdr, src_ptrs, total_bytes, scratch_v16 );
         if ( !val_st.ok() )
             return val_st;
         out_v16.swap( scratch_v16 );
