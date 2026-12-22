@@ -399,6 +399,68 @@ void test_ac10_n4_fallbacks_and_latency_gate( TestRun& t )
     CHECK( t, ctrl.step( spike_in, out ).ok() && !out.latency_budget_ok && out.cycle_latency_p99_ms >= 95.0 );
 }
 
+FoaPose make_osc_target_pose( uint32_t mode, float wave )
+{
+    FoaPose p { 0.5f, 0.5f, 0.6f };
+    switch ( mode )
+    {
+        case 0u:
+            p.cx = 0.5f + wave;
+            break;
+        case 1u:
+            p.cy = 0.5f + wave;
+            break;
+        case 2u:
+            p.scale = 0.65f + wave;
+            break;
+        default:
+            p.cx = 0.5f + wave;
+            p.cy = 0.5f + 0.5f * wave;
+            break;
+    }
+    return p;
+}
+
+void run_oscillation_mode( TestRun& t, const FoaConfig& cfg, uint32_t mode )
+{
+    FoaController osc_ctrl {};
+    CHECK( t, osc_ctrl.init( cfg ).ok() );
+    const uint64_t step_us = ( mode == 3u ) ? 20000u : 10000u;
+    const uint32_t iters = ( mode == 3u ) ? 65u : 120u;
+    uint64_t ts = 2000000u;
+    bool saw_osc = false;
+    FoaStepOutput out {};
+    for ( uint32_t i = 0u; i < iters; ++i )
+    {
+        const double t_sec = static_cast<double>( i ) * static_cast<double>( step_us ) * 1e-6;
+        const float wave = static_cast<float>( 0.25 * std::sin( 2.0 * kPi * 10.0 * t_sec ) );
+        FoaStepInput oin {};
+        oin.now_us = ts;
+        oin.target_valid = true;
+        oin.target_confidence = 0.95f;
+        oin.frame_luma = 0.5f;
+        oin.target_pose = make_osc_target_pose( mode, wave );
+        CHECK( t, osc_ctrl.step( oin, out ).ok() );
+        if ( out.state == FoaState::FallbackFull && out.fallback_reason == FoaFallbackReason::Oscillation )
+        {
+            saw_osc = true;
+            break;
+        }
+        ts += step_us;
+    }
+    CHECK( t, saw_osc && out.crop_plan.full_frame );
+
+    // Verify clean recovery from FallbackFull(Oscillation) -> Fixate(None)
+    FoaStepInput rec {};
+    rec.now_us = ts + step_us;
+    rec.target_valid = true;
+    rec.target_confidence = 0.95f;
+    rec.frame_luma = 0.5f;
+    rec.target_pose = FoaPose { 0.5f, 0.5f, 1.0f };
+    CHECK( t, osc_ctrl.step( rec, out ).ok() );
+    CHECK( t, out.state == FoaState::Fixate && out.fallback_reason == FoaFallbackReason::None );
+}
+
 void test_ac10_n4_multiaxis_oscillation_and_recovery( TestRun& t )
 {
     FoaConfig cfg {};
@@ -409,56 +471,7 @@ void test_ac10_n4_multiaxis_oscillation_and_recovery( TestRun& t )
 
     // Axis modes: 0=cx@100Hz, 1=cy@100Hz, 2=scale@100Hz, 3=cx+cy@50Hz(20ms resampling)
     for ( uint32_t mode = 0u; mode < 4u; ++mode )
-    {
-        FoaController osc_ctrl {};
-        CHECK( t, osc_ctrl.init( cfg ).ok() );
-        const uint64_t step_us = ( mode == 3u ) ? 20000u : 10000u;
-        const uint32_t iters = ( mode == 3u ) ? 65u : 120u;
-        uint64_t ts = 2000000u;
-        bool saw_osc = false;
-        FoaStepOutput out {};
-        for ( uint32_t i = 0u; i < iters; ++i )
-        {
-            const double t_sec = static_cast<double>( i ) * static_cast<double>( step_us ) * 1e-6;
-            const float wave = static_cast<float>( 0.25 * std::sin( 2.0 * kPi * 10.0 * t_sec ) );
-            FoaPose p { 0.5f, 0.5f, 0.6f };
-            if ( mode == 0u )
-                p.cx = 0.5f + wave;
-            if ( mode == 1u )
-                p.cy = 0.5f + wave;
-            if ( mode == 2u )
-                p.scale = 0.65f + wave;
-            if ( mode == 3u )
-            {
-                p.cx = 0.5f + wave;
-                p.cy = 0.5f + 0.5f * wave;
-            }
-            FoaStepInput oin {};
-            oin.now_us = ts;
-            oin.target_valid = true;
-            oin.target_confidence = 0.95f;
-            oin.frame_luma = 0.5f;
-            oin.target_pose = p;
-            CHECK( t, osc_ctrl.step( oin, out ).ok() );
-            if ( out.state == FoaState::FallbackFull && out.fallback_reason == FoaFallbackReason::Oscillation )
-            {
-                saw_osc = true;
-                break;
-            }
-            ts += step_us;
-        }
-        CHECK( t, saw_osc && out.crop_plan.full_frame );
-
-        // Verify clean recovery from FallbackFull(Oscillation) -> Fixate(None)
-        FoaStepInput rec {};
-        rec.now_us = ts + step_us;
-        rec.target_valid = true;
-        rec.target_confidence = 0.95f;
-        rec.frame_luma = 0.5f;
-        rec.target_pose = FoaPose { 0.5f, 0.5f, 1.0f };
-        CHECK( t, osc_ctrl.step( rec, out ).ok() );
-        CHECK( t, out.state == FoaState::Fixate && out.fallback_reason == FoaFallbackReason::None );
-    }
+        run_oscillation_mode( t, cfg, mode );
 }
 
 }  // namespace
