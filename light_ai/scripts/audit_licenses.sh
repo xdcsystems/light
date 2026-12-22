@@ -33,6 +33,7 @@ fi
 check_binary() {
     local bin="$1"
     local strict_core="$2"
+    local require_rpath="${3:-1}"
     local before_fail="$FAIL"
     if [ ! -x "$bin" ]; then
         return 0
@@ -43,8 +44,10 @@ check_binary() {
     if printf '%s\n' "$dyn" | grep -q '(RUNPATH)'; then
         fail "$bin has DT_RUNPATH instead of strict DT_RPATH (--disable-new-dtags required)"
     fi
-    if ! printf '%s\n' "$dyn" | grep -F "(RPATH)" | grep -Fq "[$DEPS_DIR/lib]"; then
-        fail "$bin DT_RPATH is not strictly [$DEPS_DIR/lib]"
+    if [ "$require_rpath" = "1" ]; then
+        if ! printf '%s\n' "$dyn" | grep -F "(RPATH)" | grep -Fq "[$DEPS_DIR/lib]"; then
+            fail "$bin DT_RPATH is not strictly [$DEPS_DIR/lib]"
+        fi
     fi
 
     local libs
@@ -71,13 +74,13 @@ check_binary() {
 }
 
 AUDITED_BINS=0
-if [ -x "$BUILD_DIR/light_ai" ]; then check_binary "$BUILD_DIR/light_ai" 0; AUDITED_BINS=$((AUDITED_BINS + 1)); fi
+if [ -x "$BUILD_DIR/light_ai" ]; then check_binary "$BUILD_DIR/light_ai" 1; AUDITED_BINS=$((AUDITED_BINS + 1)); fi
 if [ -x "$BUILD_DIR/light-ai-core" ]; then check_binary "$BUILD_DIR/light-ai-core" 1; AUDITED_BINS=$((AUDITED_BINS + 1)); fi
-for tool in bion_inspect ocl_precompile rga2_smoke; do
+for tool in bion_inspect ocl_precompile rga2_smoke gen0_seed_writer training_harness adex_bottleneck_parity ec_calib_bench vision_closed_loop_bench sdr_gate; do
     if [ -x "$BUILD_DIR/$tool" ]; then
         check_binary "$BUILD_DIR/$tool" 1
     elif [ "$AUDITED_BINS" -gt 0 ] && [ -f "$PROJ_ROOT/tools/$tool.cpp" ]; then
-        fail "missing Stage 1 tool binary: $BUILD_DIR/$tool"
+        fail "missing Bio-AI tool binary: $BUILD_DIR/$tool"
     fi
 done
 if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then
@@ -91,6 +94,11 @@ if grep -q '^BIOCORE_BUILD_OPENCL_TARGET:BOOL=ON$' "$BUILD_DIR/CMakeCache.txt" 2
     elif [ "$AUDITED_BINS" -gt 0 ] && [ -f "$PROJ_ROOT/tools/adex_tier1_bench.cpp" ]; then
         fail "missing Tier 1 bench binary: $BUILD_DIR/adex_tier1_bench"
     fi
+fi
+if [ -x "$BUILD_DIR/ts_fanout/light-ai-fanout" ]; then
+    check_binary "$BUILD_DIR/ts_fanout/light-ai-fanout" 1 0
+elif [ "$AUDITED_BINS" -gt 0 ] && [ -f "$PROJ_ROOT/modules/ts_fanout/Makefile" ]; then
+    fail "missing fanout binary: $BUILD_DIR/ts_fanout/light-ai-fanout"
 fi
 if [ -x "$BUILD_DIR/light-ai-voice" ]; then
     check_binary "$BUILD_DIR/light-ai-voice" 0

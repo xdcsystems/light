@@ -5,11 +5,11 @@ Single Source of Truth (SSOT) for `feat/bio-ai`. Keep this file strictly under *
 - **Pre-Bio-AI CV history (`#01-#85`, M1-M6):** archived untouched at [`archive/state_master_m1_m6.md`](archive/state_master_m1_m6.md).
 - **Roadmap & active PR queue:** see [`roadmap.md`](roadmap.md).
 
-## Current Snapshot (`feat/bio-ai`, post-`PR-W0-03` `a6b10bd`)
+## Current Snapshot (`feat/bio-ai`, post-Wave 6 & Control Audit `PR-AUDIT-01..05`)
 
-### Hardware Platform
+### Hardware Platform (Locked: CoolPi RK3588 4 GB LPDDR4X ONLY)
 
-- **Board:** CoolPi RK3588 (4 GB / 3.8 GiB usable RAM, 0 disk swap, `zram0` 2 GiB, `CmaTotal=512 MiB`, 4x Cortex-A76 + 4x Cortex-A55).
+- **Board:** CoolPi Model Plus RK3588 **4 GB LPDDR4X ONLY** (`usable_RAM = 3,891.00 MiB`, `app_RSS <= 2.8 GiB` / `2,867 MiB`, `MemAvailable >= 600 MiB`, conservative cortex cap `1,597.65 MiB`, 0 disk swap, `MemorySwapMax=0`, `CmaTotal = 512 MiB`, `CmaFree >= 150 MiB`, 4x Cortex-A76 + 4x Cortex-A55). Gen-2 16-32 GB / ROCK 5B+ is **not planned**.
 - **OS & Toolchain:** Debian 11 Bullseye `aarch64`, GCC 10.2 / glibc 2.31, C++17.
 - **Kernel & RT isolation:** `5.10.226-preempt`, `isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7 irqaffinity=0-3`.
 - **GPU / OpenCL:** Mali-G610 MC4 r0p0 @ 1.0 GHz, OpenCL 3.0 (`libmali g13p0-01eac0`).
@@ -17,21 +17,14 @@ Single Source of Truth (SSOT) for `feat/bio-ai`. Keep this file strictly under *
 
 ### Canonical Process Matrix & Active Targets
 
-| Target | Status / Pinning | Role & Isolation Contract |
+| Target | Status / Pinning & RAM Cap | Role & Isolation Contract |
 |---|---|---|
-| `light_ai` | Active RT daemon (A76 `4-7` + A55 `0-3` I/O) | Current CV pipeline: V4L2/RTSP -> MPP -> RGA -> RKNN (`--pool 0\|1\|2\|3`, default `0`; `--pool 2` pins 2 engines to `CORE_0/1` leaving `CORE_2` untouched; `--core 1\|2\|3\|4\|7`, default `1`, `0`/AUTO fails closed; local profile uses `3`). Planned W5: `BioEngine` + `.bion` A/B + telemetry SHM (`PR-W5-01`). Strictly `0 libsqlite3`; no separate `light-ai-core` daemon. |
-| `light-ai-voice` | Active Wave 2 daemon (A55 `0-3`, `MemoryMax=1600M`) | Sole owner of `NPU CORE_2` (KWS/ASR + planned textless `Vocos` FP16 sink in `PR-W3-05` via `VoiceNpuStage` + `VoiceRknnBackend` `GenericTensor`, `MemAvailable >= 1000 MiB` lazy-load gate, `EventFd` barge-in `< 200 ms`), ALSA/VAD capture + zero-heap 80-bin `MelFrontend`; `SqliteWalStore` (`dlopen` `libsqlite3.so.0`, WAL, `sqlite3_wal_hook` auto-checkpoint + UTC daily budget, `episodic.db`/`knowledge.db`) implemented & unit-tested in `PR-W4-01` (daemon wiring planned in Wave 5). |
-| `light-ai-telemetry` | Active daemon (A55 `0-3`) | Read-only HTTP/SSE telemetry server (`modules/telemetry/`), zero AI/media/DB/OpenSSL deps. |
-| `light-ai-curiosity` | Planned Wave 4 (A55 `0-3`, `systemd` sandbox) | Isolated web-foraging service (`modules/curiosity/`, allowlist + SSRF guard + `lexbor`), writes to `untrusted_web` quarantine, emits `EventCuriosityNovelty` (`DA <= 0.25 * DA_social`, no direct STDP). |
-| `tools/*` | Active + Wave 1/2 offline tools | `bion_inspect`, `gen0_seed_writer`, `ocl_precompile`, `biocore_mali_bench`, `adex_tier1_bench`, `rga2_smoke`, plus planned `training_harness`. |
-| `light-ai-fanout`, `person_jitter` | Active utilities | MPEG-TS TCP fan-out proxy (`modules/ts_fanout/`) and tracker anti-jitter evaluation tool. |
-
-### Verified Test & Lint Counts (SSOT, `a6b10bd`)
-
-- **`light_ai_tests`:** `24,322 checks, 0 failed` (+ `biocore_soak_16n` `7/0`, `biocore_ion_soak_2h` `11/0`).
-- **`light_ai_tests_tsan`:** `~6.4k checks, 0 failed` (`13` threaded suites).
-- **`scripts/tidy_run.sh`:** `PASS (0 findings: main + rules, self-test and rules-lint clean)`.
-- **`scripts/audit_licenses.sh`:** `PASS` (LGPLv3 FFmpeg, strict `DT_RPATH`, zero `orchestrator_evolution` leakage, `public-hygiene: PASS (0 hits)`).
+| `light_ai` | Active RT daemon (A76 `4-7` + A55 `0-3` I/O, `MemoryMax=1150M`, `MemorySwapMax=0`) | CV + `BioEngine` + `.bion` A/B + telemetry SHM (`PR-W5-01`, `PR-DEBT-01`): V4L2/RTSP -> MPP -> RGA -> RKNN (`--pool 2` pins `CORE_0/1` leaving `CORE_2` for voice; `--pool 3` standalone only). Strictly `0 libsqlite3` (`strict_core=1`); no separate `light-ai-core` daemon. |
+| `light-ai-voice` | Active daemon (A55 `0-3`, `MemoryMax=1600M`, `MemorySwapMax=0`) | Sole owner of `NPU CORE_2` (KWS/ASR + textless `Vocos` FP16 + NEON iSTFT OLA + `16-64` Mel latent bank Producer A + Companion S2S Producer B arbiter/jitter/UDP in `PR-W6-01` / `PR-AUDIT-03`), ALSA/VAD capture + `EventFd` barge-in `< 200 ms`, `SqliteWalStore` (`dlopen` `libsqlite3.so.0`, WAL `episodic.db`/`knowledge.db`, paired eMMC backup). |
+| `light-ai-telemetry` | Active daemon (A55 `0-3`, `MemoryMax=24M`, `MemorySwapMax=0`) | Read-only HTTP/SSE telemetry server (`modules/telemetry/`, ABI v3), zero AI/media/DB/OpenSSL deps. |
+| `light-ai-curiosity` | Active daemon (A55 `0-3`, `MemoryMax=64M`, `MemorySwapMax=0`, `SO_PEERCRED`) | Isolated web-foraging service (`modules/curiosity/`, allowlist + SSRF guard + dynamic OpenSSL 3.x pinned-IP HTTPS in `PR-AUDIT-04` + `lexbor`), writes to `untrusted_web` quarantine, emits `EventCuriosityNovelty` (`DA <= 0.25 * DA_social`, no direct STDP). |
+| `tools/*` | Active offline & bench tools | `bion_inspect`, `gen0_seed_writer`, `ocl_precompile`, `biocore_mali_bench`, `adex_tier1_bench`, `rga2_smoke`, `training_harness`, `adex_bottleneck_parity`, `ec_calib_bench`, `vision_closed_loop_bench`, `sdr_gate`. |
+| `light-ai-fanout`, `person_jitter` | Active utilities | MPEG-TS TCP fan-out proxy (`modules/ts_fanout/`, stopped during 24h soak) and tracker anti-jitter evaluation tool. |
 
 ### Verified RK3588 Hardware Benchmarks (`PR-W0-02` / `PR-W0-03`)
 
@@ -45,11 +38,11 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 ### Core Architectural & Domain Invariants
 
 - **Zero physical body & zero cerebellum (locked 2026-12-19):** Aurora has no actuators and no cerebellum. The 48N basal ganglia slice `[208, 256)` (`5` channels; legacy symbol names `kBgMotorSliceBegin`/`kBgMotorSliceEnd` retained for ABI stability) is strictly cognitive, attentional, and communicative gating (`CuratorVoice`, `kQuietWatch`) and is masked out from retina current injection on CPU and Mali.
-- **L2 hot working-set budget:** `W_hot <= 768 KiB` for the BioCore Tier 0 step hot state (including `buf_homeo_scale` `1 KiB`).
+- **L2 hot working-set & 4 GB RAM budget:** `W_hot <= 768 KiB` per active column; sum of active systemd `MemoryMax` caps (`light_ai` `1150M` + `voice` `1600M` + `curiosity` `64M` + `telemetry` `24M` + collector `24M` = `2,862 MiB <= 2,867 MiB`). Modular cortex scaling (`PR-W6-02`) targets 300K neurons (`5 x 60,000`) strictly within the 4 GB CoolPi budget (`Bin1bU16Col` / `Int4U16Col`, zero Gen-2 profile).
 - **Ion conservation:** `M_total_ref[4]` conservation error strictly `<= 1e-9` (target `< 1e-12`; measured `2.850e-14`).
 - **DA-STDP & GRN68 parity:** `da_delta` clamped to `[-0.25, +0.25]`, `e_ij` consumed to `0.0` only when `da_stdp_gate != 0`, and per-neuron `homeo_scale` in `[0.5, 1.5]` derived identically from `GRN68` genes `[0..33]` on CPU and Mali.
 - **ODR flavour isolation:** `BIOCORE_OCL_MODE` / `flavour.hpp` isolates `biocore_cpu` vs `biocore` symbols and namespaces.
-- **Direct Thought-to-Voice (Textless, locked 2026-12-20):** Zero text-string TTS middleman in `light-ai-voice`; `BgState` `[208, 256)` + `CuratorVoice` + negative training gate internal thoughts; Producer A keeps `16-64` `100-bin fp16 Mel` latents in-process inside `light-ai-voice` (distinct from `80-bin 16 kHz` `MelFrontend`) so `core_to_voice` (`32` slots) carries low-rate directives only; `PR-W3-05` locks `libspeexdsp-dev` (BSD-3-Clause, Debian 11) + `5-10 ms` fade-out before `snd_pcm_drop()`.
+- **Direct Thought-to-Voice (Textless, locked 2026-12-20):** Zero text-string TTS middleman in `light-ai-voice`; Producer A (`Vocos` FP16 on `CORE_2` + NEON iSTFT OLA + `16-64` `100-bin fp16 Mel` bank) and optional Producer B (Companion S2S over UDP with `VoiceProducerArbiter`, `SpeexDSP` AEC, and `< 200 ms` barge-in).
 - **Zero-stub / fail-closed policy:** No placeholder stubs, no silent fallbacks, no error-path state mutation, and no post-init heap allocation on RT paths.
 
 ## Verified Hardware & SDK Traps (RK3588)
@@ -63,7 +56,7 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 
 ### RKNN & `rknpu v0.9.8`
 
-- **Cross-process / same-core Kernel Oops (`#329`):** Concurrent `rknpu_submit_ioctl()` on the same core triggers an Oops in `rknpu_job_next`. Production split reserves `CORE_0/1` for `light_ai --pool 2` and `CORE_2` exclusively for `light-ai-voice`; within `light_ai`, `InferencePool::shared_reid_mutex()` (`PiMutex`) guards core 2 sharing when `--pool 3` or `--core 7` is active.
+- **Cross-process / same-core Kernel Oops (`#329`):** Concurrent `rknpu_submit_ioctl()` on the same core triggers an Oops in `rknpu_job_next`. Production split reserves `CORE_0/1` for `light_ai --pool 2` and `CORE_2` exclusively for `light-ai-voice`; within `light_ai`, `InferencePool::shared_reid_mutex()` (`PiMutex`) guards core 2 sharing only when `--pool 3` or `--core 7` is used standalone.
 - **`rknn_dup_context()` & DMA sync:** Duplicate `engines_[1..2]` before `setup_io()`, destroy back-to-front before `engines_[0]`, update `attr.size_with_stride` on dtype change, and call `sync_input_from_device()` (or `sync_input_to_device()` for CPU-written `GenericTensor`) before `rknn_run()`.
 
 ### RGA, MPP & RT-Linux
@@ -77,20 +70,21 @@ Run configuration: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_o
 - **Verified CoolPi USB combo webcam/mic:** `card 3: Webcam [Canyon CNS CWC5 Webcam]` (`1bcf:2283` Sunplus UVC + `snd-usb-audio`, USB2 `480M`), alongside onboard `card 2: rockchipes8389`. Runtime packages: `libasound2 1.2.4-1.1+deb11u1`, `libasound2-dev 1.2.4-1.1+deb11u1`, `alsa-utils 1.2.4-1`.
 - **HW-VAD absent in DTS:** `/proc/device-tree` has no RK3588 HW-VAD node; software integer VAD (`VadTrigger`) runs on A55 (`0-3`) inside `AlsaCapture` (`plughw:CARD=Webcam,DEV=0` auto-detected from `/proc/asound/cards`, `16 kHz` `S16_LE` `10 ms` period, `4-8` periods `<= 64 KiB` DMA, `dlopen("libasound.so.2")`, `EventFd` wake `< 200 ms`).
 
-## Open Risks & Follow-ups
+## Active Pre-Soak Queue & Next Steps
 
-1. **Runtime `H.265` MPP encode/decode check:** `PR-W1-01` recorded ALSA/DTS (`HW-VAD: NO`, `es8389` + USB mic), CMA, and RGA2-only `RK_FORMAT_YCbCr_400` in `docs/board_sdk_and_ops.md`; runtime `H.265` MPP encode/decode remains unexercised until PR-W3-02 (Wave 3).
-2. **Russian S2S companion smoke test (`PR-W6-01`):** Producer B remains gated until a Russian-capable streaming S2S model passes live native-decoder verification on companion PC/GPU; dual-card clock drift (`card 3` USB capture vs `card 2` `es8389` playback) tracked in `PR-W3-05`.
-3. **Legacy `.bion` `homeo_scale_` sync & Mali G3/G5 bench coverage (deferred to `PR-W3-01b`):** Recompute `homeo_scale_` from `grn_matrix_` on legacy `.bion v15` import and add non-neutral GRN (`homeo_scale != 1.0`) + oversized `da_delta` clamp parity checks to `biocore_mali_bench`.
+1. **`PR-AUDIT-05` (Current):** License audit hardening (`strict_core=1` for `light_ai`, 6 Bio-AI tools, `light-ai-fanout`) and SSOT docs sync (`state.md`, `roadmap.md`, `CLAUDE.md`, `board_sdk_and_ops.md`, `THIRD_PARTY_LICENSES.md`).
+2. **`PR-STAGE1-FIX` (Next):** Fix Stage-1 training INI caps (`rss_limit_bytes = 2736783360`, calibrated `bias_current_na < 8.0`), Phase 1 `validate_phase_gates()`, `w_curr` `[0.02, 3.8]` saturation check, and post-sleep `ion_drift_max` export guard.
+3. **`PR-W5-03` (Final):** Host-PC SSH isolated Dry-Run Gate -> Clean-Genesis Gate -> Stage-1 training (`gen0..gen3`) -> 24h CoolPi RK3588 soak with board quiesced (`aurora-bridge.service` paused/masked).
 
-## Recent PR Log (Last 5 PRs on `feat/bio-ai`)
+## Recent PR Log (Control Audit & Wave 6 on `feat/bio-ai`)
 
-| Date | Commit | PR / Milestone | Summary |
-|---|---|---|---|
-| 2026-12-20 | `pending` | `PR-W2-04` (`PR-TELEMETRY-EXT-1`) | Extended `TelemetrySnapshotShm` ABI v3 (+172 B: invariants, Tier 1 AdEx/Hybrid, BG, CuratorVoice, social reward/DA-STDP, Voice CORE_2/ALSA/VAD/barge-in, `.bion` slot/`ext_flags`), zero-alloc `telemetry_json` groups, worst-case headroom & v2-reject tests, `docs/viewer.md`, and 30-PR textless voice roadmap SSOT |
-| 2026-12-20 | `a56cf0a` | `PR-W2-03` (`PR-C3-TRAINING-P0-P1`) | Offline Phase 0 homeostasis and Phase 1 retina training harness, `RetinaTemporalDiff` 3-frame 50 Hz flicker filter, `BioEngine::step_fused` 5-arg fence/DMA-BUF overload, FiringRateGovernor, Hard Abort + A/B rollback, and `training_p0_p1` test suite |
-| 2026-12-19 | `a6b10bd` | `PR-W0-03` (`PR-T0-INIT-CURATOR-GUARD`) | Preserve `CuratorVoice` config and anti-spam backoff timers across `CpuNeonFp64Backend::init()` while keeping `reset()` full-clear |
-| 2026-12-19 | `7d60ad8` | `PR-W0-02` (`PR-FIX-G4-G5-G3`) | G4 retina BG `[208, 256)` mask, G5 DA-STDP `+/-0.25` clamp & gated `e_ij` consume, G3 GRN68 per-neuron `homeo_scale` on CPU + Mali (`38u` ABI) |
-| 2026-12-19 | `b0d65e4` / `81e5f59` | `adex_tier1_bench` / `PR-PERF-HH-1` | Tier 1 AdEx OpenCL bench, `grn68 -expm1`, OpenCL ABI checks |
-| 2026-12-19 | `40e73f5` / `8d3679e` | `PR-PERF-MALI-1` / `PR-HORIZON-1` | Mali kernel perf tuning and Gronwall horizon contract |
-| 2026-12-19 | `b305953` | `PR-RULES-1` | Expanded rules/lint gate following `PR-VERIFY-1`, `PR-ISA-1`, `PR-NOEXCEPT-1`, `PR-STL-1`, `PR-DOCS-1`, `PR-HARDEN-1` (`42b6c1c`) |
+| Date | PR / Milestone | Summary |
+|---|---|---|
+| 2026-12-22 | `PR-AUDIT-05` | `audit_licenses.sh` (`strict_core=1` for `light_ai`, 6 Bio-AI tools, `light-ai-fanout`), `--pool 2` docs sync, `THIRD_PARTY_LICENSES.md`, `state.md`/`roadmap.md` SSOT |
+| 2026-12-22 | `PR-AUDIT-04` | `light-ai-curiosity` real pinned-IP HTTPS transport via dynamic OpenSSL 3.x `dlopen`, SNI/X.509 verify, RFC 9112 smuggling guards (`C-01`) |
+| 2026-12-22 | `PR-AUDIT-03` | `light-ai-voice` real KWS wake trigger (`C-05`) and Companion S2S playback/arbiter/barge-in wiring (`C-03`) |
+| 2026-12-22 | `PR-AUDIT-02` | CoolPi 4 GB `systemd` `MemoryMax`/`MemorySwapMax=0`, `SO_PEERCRED`, SHM `ftruncate` guard, `STORAGE_GUARD_STRICT=1` (`C-02/04/06/07`) |
+| 2026-12-22 | `PR-AUDIT-01` | BioCore `AdexTier1` saturation, `ModularCortexEngine` EC clamp/fault-latch, `.bion` v15 strict flags/reserved, Gen-2 profile removal (`B-02..05`, `A-01`) |
+| 2026-12-22 | `PR-W6-01` / `PR-W6-02` | Companion S2S wire/jitter/arbiter (`eb22ee3`, `73936df`) and 300K modular cortex scaling engine for CoolPi 4 GB (`ab5ce0c`, `d0f26e2`) |
+| 2026-12-22 | `PR-DEBT-01` / `PR-DEBT-02` | Runtime wiring cleanup, test hygiene, and systemd hardening (`075ca21`, `94c8320`) |
+| 2026-12-22 | `PR-W5-01` / `PR-W5-02` | End-to-end `BioEngine` runtime daemon wiring (`db4ae2b`) and ops hardening (`5eb867d`, `cc87123`) |
