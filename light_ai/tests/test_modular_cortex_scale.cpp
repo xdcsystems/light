@@ -259,27 +259,28 @@ namespace
     void check_modular_engine_end_to_end( TestRun& t )
     {
         // Scaled-down 5-column x 16-neuron CoolPi Compact INT4 + NVMe dirty-module paging + EC64.
-        constexpr uint32_t kCols = 5u;
-        constexpr uint32_t kNCol = 16u;
+        constexpr uint32_t cols = 5u;
+        constexpr uint32_t n_col = 16u;
         biocore::ModularCortexConfig cfg{};
         cfg.profile = biocore::CortexScaleProfile::CoolPi4GbCompact;
         cfg.syn_format = biocore::SynapseStorageFormat::Int4U16Col;
         cfg.plasticity_mode = biocore::PlasticityStorageMode::NvmeDirtyModulePaging;
-        cfg.num_columns = kCols;
-        cfg.neurons_per_col = kNCol;
+        cfg.num_columns = cols;
+        cfg.neurons_per_col = n_col;
         cfg.fanout_per_neuron = 1u;
         cfg.ec_modules = 64u;
         cfg.ec_fanout = 2u;
         cfg.compact_weight_scale_pa = 20.0f;
 
         std::vector<biocore::AdexTier1Topology> topos;
-        for ( uint32_t c = 0u; c < kCols; ++c )
+        topos.reserve( cols );
+        for ( uint32_t c = 0u; c < cols; ++c )
         {
-            topos.push_back( make_chain_topology( kNCol, 80.0f, false ) );
+            topos.push_back( make_chain_topology( n_col, 80.0f, false ) );
         }
 
         // Route col 0 neuron 0 -> col 4 neuron 7 with delay 2 ticks and strong weight (+250 pA).
-        const size_t total_n = static_cast<size_t>( kCols ) * static_cast<size_t>( kNCol );
+        const size_t total_n = static_cast<size_t>( cols ) * static_cast<size_t>( n_col );
         std::vector<uint32_t> ec_row_ptr( total_n + 1u, 1u );
         ec_row_ptr[ 0 ] = 0u;
         biocore::EcRouteFields route{};
@@ -299,7 +300,7 @@ namespace
         biocore::ModularCortexConfig bad_cfg = cfg;
         bad_cfg.syn_format = biocore::SynapseStorageFormat::Int8U16Col;
         CHECK( t, !engine.init( bad_cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
-        CHECK( t, engine.is_initialized() && engine.num_columns() == kCols );
+        CHECK( t, engine.is_initialized() && engine.num_columns() == cols );
 
         const biocore::AdexTier1StepConfig scfg{};
         // NaN da_delta must fail closed with zero state mutation.

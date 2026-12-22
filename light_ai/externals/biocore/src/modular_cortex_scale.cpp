@@ -699,15 +699,13 @@ inline namespace BIOCORE_FLAVOUR_NS
                 const uint32_t mod = ( w_idx << 6u ) + bit;
                 word &= ( word - 1uLL );
                 dirty_words_[ w_idx ] &= ~( 1uLL << bit );
-                if ( mod < module_count_ )
+                if ( mod >= module_count_ )
                 {
-                    out_modules.push_back( mod );
-                    ++drained;
-                    if ( dirty_count_ > 0u )
-                    {
-                        --dirty_count_;
-                    }
+                    continue;
                 }
+                out_modules.push_back( mod );
+                ++drained;
+                dirty_count_ -= ( dirty_count_ > 0u ) ? 1u : 0u;
             }
         }
         return drained;
