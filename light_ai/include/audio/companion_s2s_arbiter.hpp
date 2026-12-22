@@ -151,6 +151,7 @@ public:
                          std::size_t max_packets = 16u ) noexcept;
 
     bool is_open() const noexcept { return sock_fd_.valid(); }
+    int fd() const noexcept { return sock_fd_.get(); }
     uint16_t bound_port() const noexcept { return bound_port_; }
     bool auth_required() const noexcept { return require_auth_; }
     CompanionS2sReceiverStats stats() const noexcept { return stats_; }

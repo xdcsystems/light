@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -22,7 +24,9 @@
 #include "audio/companion_s2s_arbiter.hpp"
 #include "audio/companion_s2s_jitter.hpp"
 #include "audio/companion_s2s_wire.hpp"
+#include "audio/voice_daemon_helpers.hpp"
 #include "check.hpp"
+#include "core/log.hpp"
 #include "core/audio_ring.hpp"
 #include "core/ipc_contracts.hpp"
 #include "platform/pi_mutex.hpp"
@@ -564,6 +568,210 @@ void run_arbiter_ctrl_stress( light_ai::audio::VoiceProducerArbiter& arbiter )
     (void)arbiter.update_suppression( clear_pol, ts );
 }
 
+
+void test_kws_wake_debounce_and_fail_closed( TestRun& t )
+{
+    using namespace light_ai::audio;
+    float parsed = 0.25f;
+    CHECK( t, !parse_voice_float_threshold( "", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "0.0", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "-0.5", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "1.5", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "nan", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( "0.7abc", parsed ) );
+    CHECK( t, !parse_voice_float_threshold( " 0.5", parsed ) );
+    CHECK( t, parsed == 0.25f );
+    CHECK( t, parse_voice_float_threshold( "0.65", parsed ) );
+    CHECK( t, parsed > 0.64f && parsed < 0.66f );
+
+    std::array<uint8_t, sizeof( float )> buf {};
+    uint64_t last_wake = 0uLL;
+    const uint64_t cooldown = 1500000000uLL;
+    CHECK( t, !evaluate_kws_wake( nullptr, sizeof( float ), 0.5f, 1000uLL, cooldown, last_wake ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), 2u, 0.5f, 1000uLL, cooldown, last_wake ) );
+
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy( buf.data(), &nan_v, sizeof( float ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), 0.5f, 1000uLL, cooldown, last_wake ) );
+
+    const float low_v = 0.49f;
+    std::memcpy( buf.data(), &low_v, sizeof( float ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), 0.5f, 1000uLL, cooldown, last_wake ) );
+
+    const float hit_v = 0.85f;
+    std::memcpy( buf.data(), &hit_v, sizeof( float ) );
+    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), 0.5f, 2000000000uLL, cooldown, last_wake ) );
+    CHECK( t, last_wake == 2000000000uLL );
+    // Debounced within refractory cooldown.
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), 0.5f, 3000000000uLL, cooldown, last_wake ) );
+    CHECK( t, last_wake == 2000000000uLL );
+    // Triggers again once cooldown elapses.
+    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), 0.5f, 3500000000uLL, cooldown, last_wake ) );
+    CHECK( t, last_wake == 3500000000uLL );
+}
+
+void test_voice_s2s_context_lifecycle_and_step( TestRun& t )
+{
+    using namespace light_ai::audio;
+    std::ostringstream oss_out;
+    std::ostringstream oss_err;
+    const Log log( oss_out, oss_err );
+
+    // Disabled by default -> fail-closed no-op.
+    VoiceDaemonConfig cfg {};
+    VoiceS2sContext ctx {};
+    MockPcmDevice dev {};
+    const PlaybackPcmOps ops = make_mock_ops( dev );
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+    CHECK( t, !ctx.active );
+    CHECK( t, dev.open_calls == 0 );
+
+    // Enabled on loopback ephemeral port -> real UDP recv + playout + barge-in + cooldown recovery.
+    cfg.enable_companion_s2s = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    cfg.s2s_jitter_depth = 1u;
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+    CHECK( t, ctx.active );
+    CHECK( t, ctx.rx.fd() >= 0 );
+
+    const int tx_fd = ::socket( AF_INET, SOCK_DGRAM, 0 );
+    CHECK( t, tx_fd >= 0 );
+    sockaddr_in dst {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons( ctx.rx.bound_port() );
+    CHECK( t, ::inet_pton( AF_INET, "127.0.0.1", &dst.sin_addr ) == 1 );
+
+    const CompanionS2sAuthKey no_key {};
+    std::array<uint8_t, kCompanionS2sMaxPacketBytes> pkt {};
+    std::size_t pkt_len = 0u;
+    CompanionS2sHeader start_hdr {};
+    start_hdr.msg_type = static_cast<uint8_t>( CompanionS2sMsgType::StreamStart );
+    start_hdr.stream_id = 77u;
+    CHECK( t, companion_s2s_encode_packet( start_hdr, nullptr, 0u, no_key, pkt.data(), pkt.size(), pkt_len ).ok() );
+    CHECK( t, ::sendto( tx_fd, pkt.data(), pkt_len, 0, reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+
+    std::array<int16_t, 240u> pcm {};
+    pcm.fill( 4000 );
+    CompanionS2sHeader audio_hdr {};
+    audio_hdr.msg_type = static_cast<uint8_t>( CompanionS2sMsgType::AudioPcm16 );
+    audio_hdr.stream_id = 77u;
+    audio_hdr.seq_num = 1u;
+    audio_hdr.sample_count = static_cast<uint16_t>( pcm.size() );
+    CHECK( t, companion_s2s_encode_packet( audio_hdr, pcm.data(), pcm.size(), no_key, pkt.data(), pkt.size(), pkt_len ).ok() );
+    CHECK( t, ::sendto( tx_fd, pkt.data(), pkt_len, 0, reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+
+    const CoreIpcVoiceTickState awake_st { static_cast<uint32_t>( ipc::BioPhase::Awake ), 0u, false };
+    step_companion_s2s( ctx, awake_st, false, 1000000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written > 0uLL );
+
+    // Barge-in preempts Producer B and enters cooldown; clears after kVoiceBargeInCooldownNs.
+    step_companion_s2s( ctx, awake_st, true, 1050000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::BargeInCooldown );
+    CHECK( t, ctx.arbiter.stats().barge_in_aborts == 1uLL );
+    step_companion_s2s( ctx, awake_st, false, 1050000000LL + kVoiceBargeInCooldownNs, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+
+    // Thermal L3 suppression blocks Producer B.
+    const CoreIpcVoiceTickState hot_st { static_cast<uint32_t>( ipc::BioPhase::Awake ), 3u, false };
+    step_companion_s2s( ctx, hot_st, false, 1500000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Suppressed );
+
+    ::close( tx_fd );
+    shutdown_voice_s2s_context( ctx );
+    shutdown_voice_s2s_context( ctx );
+    CHECK( t, !ctx.active );
+    CHECK( t, dev.close_calls == 1 );
+}
+
+
+void test_voice_s2s_rollback_phases_and_barge_in( TestRun& t )
+{
+    using namespace light_ai::audio;
+    std::ostringstream oss_out;
+    std::ostringstream oss_err;
+    const Log log( oss_out, oss_err );
+
+    // Rollback on rx.open failure (invalid bind IP): sink must be closed and ctx inactive.
+    VoiceDaemonConfig bad_cfg {};
+    bad_cfg.enable_companion_s2s = true;
+    bad_cfg.companion_rx.bind_ip = "not_an_ip";
+    VoiceS2sContext ctx {};
+    MockPcmDevice dev {};
+    const PlaybackPcmOps ops = make_mock_ops( dev );
+    CHECK( t, !init_voice_s2s_context( bad_cfg, ctx, log, &ops ).ok() );
+    CHECK( t, !ctx.active );
+    CHECK( t, dev.open_calls == 1 );
+    CHECK( t, dev.close_calls == 1 );
+
+    // Valid loopback init for phase decoding, multi-frame drain, and pre-barge-in discard.
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    cfg.s2s_jitter_depth = 1u;
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+
+    // Non-suppressing BioPhases: QuietWatch, WakeOnDemand, DegradedSlowTime.
+    const CoreIpcVoiceTickState quiet_st { static_cast<uint32_t>( ipc::BioPhase::QuietWatch ), 0u, false };
+    step_companion_s2s( ctx, quiet_st, false, 100000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+    const CoreIpcVoiceTickState wake_st { static_cast<uint32_t>( ipc::BioPhase::WakeOnDemand ), 0u, false };
+    step_companion_s2s( ctx, wake_st, false, 110000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+    const CoreIpcVoiceTickState slow_st { static_cast<uint32_t>( ipc::BioPhase::DegradedSlowTime ), 0u, false };
+    step_companion_s2s( ctx, slow_st, false, 120000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+
+    // Unknown BioPhase fails closed to Suppressed.
+    const CoreIpcVoiceTickState unk_st { 99u, 0u, false };
+    step_companion_s2s( ctx, unk_st, false, 130000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Suppressed );
+    step_companion_s2s( ctx, wake_st, false, 140000000LL, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+
+    // Send 2 frames -> single step drains both; then queue pre-barge-in frame and verify discard.
+    const int tx_fd = ::socket( AF_INET, SOCK_DGRAM, 0 );
+    CHECK( t, tx_fd >= 0 );
+    sockaddr_in dst {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons( ctx.rx.bound_port() );
+    CHECK( t, ::inet_pton( AF_INET, "127.0.0.1", &dst.sin_addr ) == 1 );
+    const CompanionS2sAuthKey no_key {};
+    std::array<uint8_t, kCompanionS2sMaxPacketBytes> pkt {};
+    std::array<int16_t, 240u> pcm {};
+    pcm.fill( 3000 );
+    std::size_t pkt_len = 0u;
+    CompanionS2sHeader hdr {};
+    hdr.msg_type = static_cast<uint8_t>( CompanionS2sMsgType::StreamStart );
+    hdr.stream_id = 88u;
+    CHECK( t, companion_s2s_encode_packet( hdr, nullptr, 0u, no_key, pkt.data(), pkt.size(), pkt_len ).ok() );
+    CHECK( t, ::sendto( tx_fd, pkt.data(), pkt_len, 0, reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+    hdr.msg_type = static_cast<uint8_t>( CompanionS2sMsgType::AudioPcm16 );
+    hdr.seq_num = 1u;
+    hdr.sample_count = static_cast<uint16_t>( pcm.size() );
+    CHECK( t, companion_s2s_encode_packet( hdr, pcm.data(), pcm.size(), no_key, pkt.data(), pkt.size(), pkt_len ).ok() );
+    CHECK( t, ::sendto( tx_fd, pkt.data(), pkt_len, 0, reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+    hdr.seq_num = 2u;
+    CHECK( t, companion_s2s_encode_packet( hdr, pcm.data(), pcm.size(), no_key, pkt.data(), pkt.size(), pkt_len ).ok() );
+    CHECK( t, ::sendto( tx_fd, pkt.data(), pkt_len, 0, reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+    step_companion_s2s( ctx, wake_st, false, 200000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 2uLL );
+
+    // Queue stale packet right before barge-in -> must be drained and discarded (not played after cooldown).
+    hdr.seq_num = 3u;
+    CHECK( t, companion_s2s_encode_packet( hdr, pcm.data(), pcm.size(), no_key, pkt.data(), pkt.size(), pkt_len ).ok() );
+    CHECK( t, ::sendto( tx_fd, pkt.data(), pkt_len, 0, reinterpret_cast<const sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+    step_companion_s2s( ctx, wake_st, true, 250000000LL, log );
+    CHECK( t, !ctx.jitter.active() );
+    step_companion_s2s( ctx, wake_st, false, 250000000LL + kVoiceBargeInCooldownNs, log );
+    CHECK( t, ctx.arbiter.state() == ArbiterState::Idle );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 2uLL );
+
+    ::close( tx_fd );
+    shutdown_voice_s2s_context( ctx );
+}
+
 }  // namespace
 
 void test_companion_s2s( TestRun& t )
@@ -574,6 +782,9 @@ void test_companion_s2s( TestRun& t )
     test_jitter_buffer( t );
     test_arbiter_priority_and_suppression( t );
     test_udp_receiver_loopback_and_security( t );
+    test_kws_wake_debounce_and_fail_closed( t );
+    test_voice_s2s_context_lifecycle_and_step( t );
+    test_voice_s2s_rollback_phases_and_barge_in( t );
 }
 
 void test_companion_s2s_threads( TestRun& t )
