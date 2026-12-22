@@ -528,11 +528,37 @@ namespace
         CHECK( t, parse( cli_ini, { "--config", ini.path() } ) == CliOptions::ParseStatus::Run );
         CHECK( t, cli_ini.config().infer.pool == 2 && cli_ini.config().infer.core == 1 );
     }
+
+    // PR-W5-01: BioRuntimeStage and --allow-unlocked-mem CLI parsing and validation.
+    void check_bio_runtime_options( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        Cli cli;
+        CHECK( t, parse( cli, { "--bio", "--allow-unlocked-mem", "--bio-cpu", "6", "--bio-rt-prio", "70",
+                                "--bio-step-ms", "10", "--bio-neurons", "32", "--bio-shm-name", "/bio_test_shm",
+                                "--bio-state-dir", "/tmp/bio_test_state" } ) == Status::Run );
+        const Config& c = cli.config();
+        CHECK( t, c.bio.enabled && c.allow_unlocked_mem );
+        CHECK_EQ( t, c.bio.cpu, 6 );
+        CHECK_EQ( t, c.bio.rt_prio, 70 );
+        CHECK_EQ( t, c.bio.step_ms, 10 );
+        CHECK_EQ( t, c.bio.neurons, 32 );
+        CHECK( t, c.bio.shm_name == "/bio_test_shm" );
+        CHECK( t, c.bio.state_dir == "/tmp/bio_test_state" );
+        CHECK( t, rejected( { "--bio-cpu", "3" } ) );
+        CHECK( t, rejected( { "--bio-cpu", "8" } ) );
+        CHECK( t, rejected( { "--bio-rt-prio", "100" } ) );
+        CHECK( t, rejected( { "--bio-step-ms", "0" } ) );
+        CHECK( t, rejected( { "--bio-neurons", "385" } ) );
+        CHECK( t, rejected( { "--bio-shm-name", "missing_slash" } ) );
+        CHECK( t, rejected( { "--bio-shm-name", "/bad/nested" } ) );
+    }
 }  // namespace
 
 void test_config( TestRun& t )
 {
     test_pool_two_options( t );
+    check_bio_runtime_options( t );
     check_parse_enum( t );
     check_log_level( t );
     check_stage6_options( t );

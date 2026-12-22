@@ -642,6 +642,8 @@ namespace
             R"("barge_in_last_us":0,"barge_in_max_us":18500,"alsa_frames_dropped":0,"alsa_xruns":0,)"
             R"("vad_wake_triggers":0,"vad_silence_ms":0},)"
             R"("bion_slot":{"active_slot":1,"horizon_reason":0,"gov_state":0,"ext_flags":127},)"
+            R"("vision":{"dropped_frames":0,"stale_frames":0,"vision_to_brain_p99_ms":0.0000,)"
+            R"("foa_clamp_events":0,"t_capture_ns":0,"t_brain_inject_ns":0},)"
             R"("cluster_spike_hz":[0.0000,0.0000,0.0000,1.2346,-42.5000,1.0000,0.0312,0.0938,)"
             R"(-0.0312,-0.0938,0.0000,0.0000,0.0000,0.0000,0.0000,1234.5677]})"
             "\n";
@@ -832,6 +834,12 @@ namespace
         snap.bion_horizon_reason = 255u;
         snap.gov_state = 255u;
         snap.ext_flags = max_u32;
+        snap.vision_dropped_frames = max_u32;
+        snap.vision_stale_frames = max_u32;
+        snap.vision_to_brain_p99_ms = big_neg;
+        snap.foa_clamp_events = max_u32;
+        snap.vision_capture_mono_ns = std::numeric_limits<uint64_t>::max();
+        snap.vision_brain_inject_mono_ns = std::numeric_limits<uint64_t>::max();
     }
 
     // Worst-case ABI v3 JSON must stay well under kTxBufBytes - 64 B, and legacy ABI v2 SHM must fail closed.

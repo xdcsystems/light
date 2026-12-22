@@ -113,6 +113,17 @@ namespace telemetry
             append_kv_u64( out, R"(,"ext_flags":)", snap.ext_flags );
             static_cast<void>( out.append_char( '}' ) );
         }
+
+        void append_vision_json( JsonBuf& out, const ipc::TelemetrySnapshotShm& snap ) noexcept
+        {
+            append_kv_u64( out, R"(,"vision":{"dropped_frames":)", snap.vision_dropped_frames );
+            append_kv_u64( out, R"(,"stale_frames":)", snap.vision_stale_frames );
+            append_kv_fixed4( out, R"(,"vision_to_brain_p99_ms":)", snap.vision_to_brain_p99_ms );
+            append_kv_u64( out, R"(,"foa_clamp_events":)", snap.foa_clamp_events );
+            append_kv_u64( out, R"(,"t_capture_ns":)", snap.vision_capture_mono_ns );
+            append_kv_u64( out, R"(,"t_brain_inject_ns":)", snap.vision_brain_inject_mono_ns );
+            static_cast<void>( out.append_char( '}' ) );
+        }
     }  // namespace
 
     std::string_view format_health_json_sv( const bool shm_attached ) noexcept
@@ -162,6 +173,7 @@ namespace telemetry
         append_social_reward_json( out, snap );
         append_voice_json( out, snap );
         append_bion_slot_json( out, snap );
+        append_vision_json( out, snap );
         static_cast<void>( out.append( R"(,"cluster_spike_hz":[)" ) );
         for ( size_t i = 0u; i < std::size( snap.cluster_spike_hz ); ++i )
         {

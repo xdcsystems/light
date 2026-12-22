@@ -27,6 +27,7 @@ namespace ipc
     inline constexpr uint32_t kTelemExtSocialReward = 1u << 4u;
     inline constexpr uint32_t kTelemExtVoice = 1u << 5u;
     inline constexpr uint32_t kTelemExtBionSlot = 1u << 6u;
+    inline constexpr uint32_t kTelemExtVision = 1u << 7u;
     inline constexpr uint32_t kCurioMagic = 0x43555231u;           // "CUR1"
     inline constexpr uint32_t kCurioMaxPayloadBytes = 30720u;      // Header(32B) + Payload <= 32 KiB
     inline constexpr uint32_t kRingPayloadMaxBytes = 248u;
@@ -658,10 +659,21 @@ namespace ipc
         uint8_t gov_state;
         uint8_t bion_pad;
         uint32_t ext_flags;
-        uint32_t padding_to_4096[934];
+        // Vision ventral/dorsal pipeline & latency chain (32 B, 0 PII, 8-byte aligned at offset 360)
+        uint32_t vision_dropped_frames;
+        uint32_t vision_stale_frames;
+        float vision_to_brain_p99_ms;
+        uint32_t foa_clamp_events;
+        uint64_t vision_capture_mono_ns;
+        uint64_t vision_brain_inject_mono_ns;
+        uint32_t padding_to_4096[926];
     };
     static_assert( sizeof( TelemetrySnapshotShm ) == 4096 && offsetof( TelemetrySnapshotShm, seq ) == 0 );
-    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 360u );
+    static_assert( offsetof( TelemetrySnapshotShm, ext_flags ) == 356u );
+    static_assert( offsetof( TelemetrySnapshotShm, vision_dropped_frames ) == 360u );
+    static_assert( offsetof( TelemetrySnapshotShm, vision_capture_mono_ns ) == 376u );
+    static_assert( offsetof( TelemetrySnapshotShm, vision_brain_inject_mono_ns ) == 384u );
+    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 392u );
     static_assert( sizeof( SeqlockBox<TelemetrySnapshotShm> ) == 4096 );
     static_assert( std::is_trivially_copyable_v<TelemetrySnapshotShm> );
 

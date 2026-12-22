@@ -96,11 +96,36 @@ namespace
         return true;
     }
 
-    bool apply_cal_dir( Config& c, const char* v )
+    bool apply_nonempty_str( const char* v, std::string& dst )
     {
         if ( !v || !*v )
             return false;
-        c.cal.dir = v;
+        dst = v;
+        return true;
+    }
+
+    bool apply_cal_dir( Config& c, const char* v )
+    {
+        return apply_nonempty_str( v, c.cal.dir );
+    }
+
+    bool apply_bio_shm_name( Config& c, const char* v )
+    {
+        if ( !v || v[0] != '/' || v[1] == '\0' )
+            return false;
+        if ( std::strchr( v + 1, '/' ) != nullptr )
+            return false;
+        c.bio.shm_name = v;
+        return true;
+    }
+
+    bool apply_bio_state_dir( Config& c, const char* v )
+    {
+        if ( !v || !*v )
+            return false;
+        if ( std::strlen( v ) > 1007u )
+            return false;
+        c.bio.state_dir = v;
         return true;
     }
 
@@ -213,6 +238,30 @@ namespace
         return true;
     }
     constexpr std::array<OptionRegistry::Entry, OptionRegistry::kOptionCount> kOptions = { {
+        { "--allow-unlocked-mem",
+                            { false, "allow startup without mlockall(MCL_CURRENT) (tests / non-CAP_IPC_LOCK)", nullptr,
+                              +[]( Config& c, const char* ) { return set_flag( c.allow_unlocked_mem ); } } },
+        { "--bio",          { false, "enable BioEngine A76 RT runtime stage, SHM telemetry, and .bion A/B checkpoints", nullptr,
+                              +[]( Config& c, const char* ) { return set_flag( c.bio.enabled ); } } },
+        { "--bio-backup-dir",
+                            { true, "optional eMMC backup directory for .bion recovery ladder", "non-empty path",
+                              +[]( Config& c, const char* v ) { return apply_nonempty_str( v, c.bio.emmc_backup_dir ); } } },
+        { "--bio-cpu",      { true, "A76 CPU core for BioEngine RT thread (4..7; default 5)", "4..7",
+                              +[]( Config& c, const char* v ) { return set_int( v, 4, 7, c.bio.cpu ); } } },
+        { "--bio-neurons",  { true, "fresh BioEngine neuron count 1..384 (default 16)", "1..384",
+                              +[]( Config& c, const char* v ) { return set_int( v, 1, 384, c.bio.neurons ); } } },
+        { "--bio-rt-prio",  { true, "SCHED_FIFO priority for BioEngine RT thread (0..99, 0 = SCHED_OTHER; default 75)", "0..99",
+                              +[]( Config& c, const char* v ) { return set_int( v, 0, 99, c.bio.rt_prio ); } } },
+        { "--bio-seed-genome",
+                            { true, "optional read-only Gen-0 seed .bion path for recovery ladder", "non-empty path",
+                              +[]( Config& c, const char* v ) { return apply_nonempty_str( v, c.bio.seed_genome_path ); } } },
+        { "--bio-shm-name", { true, "POSIX SHM name for TelemetrySnapshotShm (default /light_ai_telemetry_v1)", "/name",
+                              &apply_bio_shm_name } },
+        { "--bio-state-dir",
+                            { true, "directory for .bion A/B slots and post-mortems (default /var/lib/light_ai/bion)",
+                              "non-empty path <= 1007 B", &apply_bio_state_dir } },
+        { "--bio-step-ms",  { true, "BioEngine RT tick period 1..1000 ms (default 20)", "1..1000",
+                              +[]( Config& c, const char* v ) { return set_int( v, 1, 1000, c.bio.step_ms ); } } },
         { "--box-log",      { true, "per-frame box CSV for jitter A/B (raw vs smoothed)", nullptr,
                               +[]( Config& c, const char* v ) { return set_str( v, c.box_log ); } } },
         { "--box-log-ts",   { false, "write <box-log>.ts sidecar (frame,ts_us,src_w,src_h) alongside --box-log", nullptr,

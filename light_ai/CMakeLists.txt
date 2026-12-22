@@ -141,6 +141,7 @@ add_executable(light_ai
     src/core/crc32c.cpp
     src/core/bion_format.cpp
     src/core/bion_format_v16.cpp
+    src/core/audit_log.cpp
     src/core/thermal_policy.cpp
     src/core/geometry.cpp
     src/npu/rknn_engine.cpp
@@ -153,6 +154,7 @@ add_executable(light_ai
     src/app/pipeline.cpp
     src/app/preprocessor.cpp
     src/app/analytics_stage.cpp
+    src/app/bio_runtime_stage.cpp
     src/app/stream_output.cpp
     src/app/source_supervisor.cpp
     src/source/sources.cpp
@@ -218,12 +220,14 @@ target_include_directories(light_ai SYSTEM PRIVATE
     ${EGL_INCLUDE_DIRS}
 )
 target_link_libraries(light_ai PRIVATE
+    light_ai::biocore_cpu
     PkgConfig::AV
     ${MPP_LIBRARIES}
     ${RGA_LIBRARIES}
     ${RKNN_RT_LIBRARY}
     pthread
     anl
+    rt
     ${EGL_LIBRARIES}
     dl
 )

@@ -162,6 +162,7 @@ add_executable(light_ai_tests
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
     test_telemetry.cpp
+    test_bio_runtime_stage.cpp
     test_mpp_clip_encoder.cpp
     test_sqlite.cpp
     test_backup.cpp
@@ -199,6 +200,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/vision/vision_microbench.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
+    ${LIGHT_AI_ROOT}/src/app/bio_runtime_stage.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
