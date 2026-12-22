@@ -665,6 +665,27 @@ inline namespace BIOCORE_FLAVOUR_NS
         return {};
     }
 
+    Status AdexTier1SoaCore::inject_syn_current_pa( const uint32_t neuron_idx, const float current_pa ) noexcept
+    {
+        if ( !initialized_ || neuron_idx >= n_neurons_ || !std::isfinite( current_pa ) )
+        {
+            return make_status( Errc::Invalid, "soa tier1 invalid synaptic current injection" );
+        }
+        const double scaled = static_cast<double>( current_pa ) * static_cast<double>( kSoaIScale );
+        const double max_q8 = static_cast<double>( kMaxINetQ8 );
+        if ( scaled > max_q8 || scaled < -max_q8 )
+        {
+            sat_flag_ |= kSoaSatI;
+        }
+        const double clamped = std::clamp( scaled, -max_q8, max_q8 );
+        const int64_t delta_q8 = static_cast<int64_t>( std::llround( clamped ) );
+        i_net_[neuron_idx] = clamp_i_net_q8( static_cast<int64_t>( i_net_[neuron_idx] ) + delta_q8, sat_flag_ );
+#ifdef SNN_REF_FP32
+        ref_i_net_[neuron_idx] += current_pa;
+#endif
+        return {};
+    }
+
     void AdexTier1SoaCore::clear_ext_current() noexcept
     {
         std::fill( i_ext_q8_.begin(), i_ext_q8_.end(), 0 );

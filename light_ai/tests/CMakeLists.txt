@@ -144,6 +144,7 @@ add_executable(light_ai_tests
     test_adex_tier1.cpp
     test_adex_tier1_soa.cpp
     test_adex_tier1_event_qos.cpp
+    test_modular_cortex_scale.cpp
     test_voice_sdr_zipformer.cpp
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp

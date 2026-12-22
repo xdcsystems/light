@@ -179,6 +179,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         void reset() noexcept;
 
         Status inject_ext_current_pa( uint32_t neuron_idx, float current_pa ) noexcept;
+        Status inject_syn_current_pa( uint32_t neuron_idx, float current_pa ) noexcept;
         void clear_ext_current() noexcept;
 
         bool initialized() const noexcept { return initialized_; }
