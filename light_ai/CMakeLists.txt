@@ -288,6 +288,19 @@ add_executable(ec_calib_bench
 target_include_directories(ec_calib_bench PRIVATE include)
 target_compile_options(ec_calib_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(vision_closed_loop_bench
+    tools/vision_closed_loop_bench.cpp
+    src/vision/vision_microbench.cpp
+    src/vision/vision_latent_sdr.cpp
+    src/vision/vision_foa_loop.cpp
+    src/audio/voice_sdr_zipformer.cpp
+    src/core/crc32c.cpp
+    src/core/status.cpp
+)
+target_include_directories(vision_closed_loop_bench PRIVATE include)
+target_link_libraries(vision_closed_loop_bench PRIVATE light_ai::biocore_cpu)
+target_compile_options(vision_closed_loop_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp

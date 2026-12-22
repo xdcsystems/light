@@ -112,6 +112,7 @@ int main( int argc, char** argv )
         { "ec_calib_sprt", &test_ec_index_calib_sprt },
         { "vision_latent_sdr", &test_vision_latent_sdr },
         { "vision_foa_loop", &test_vision_foa_loop },
+        { "vision_microbench", &test_vision_microbench },
         { "hybrid_bridge", &test_hybrid_bridge },
         { "grn68", &test_grn68 },
         { "bio_engine_sleep", &test_bio_engine_sleep },
