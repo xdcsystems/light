@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // SdWatchdog: dependency-free systemd NOTIFY_SOCKET client for WatchdogSec.
 // Opens a non-blocking AF_UNIX SOCK_DGRAM socket at startup and sends
 // "WATCHDOG=1" from the pipeline loop without heap allocations or blocking
@@ -6,7 +7,7 @@
 #pragma once
 
 #include <algorithm>
-#include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -21,19 +22,21 @@
 namespace sd_watchdog_detail
 {
 // text as a whole positive decimal number; 0 = absent, empty, malformed, out of range or <= 0.
-inline long long parse_positive( const char* text ) noexcept
+inline long long parse_positive( const char* const text ) noexcept
 {
     if ( text == nullptr || text[0] == '\0' )
         return 0;
-    errno = 0;
-    char* end = nullptr;
-    const long long value = std::strtoll( text, &end, 10 );
-    if ( errno == ERANGE || end == text || end == nullptr || *end != '\0' || value <= 0 )
+    const std::size_t len = std::strlen( text );
+    long long value = 0;
+    const auto res = std::from_chars( text, text + len, value, 10 );
+    if ( res.ec != std::errc {} || res.ptr != text + len || value <= 0 )
         return 0;
     return value;
 }
 
-inline double parse_ping_interval_ms( const char* watchdog_usec, double fallback_ms, double max_ms ) noexcept
+inline double parse_ping_interval_ms( const char* const watchdog_usec,
+                                      const double fallback_ms,
+                                      const double max_ms ) noexcept
 {
     const long long usec = parse_positive( watchdog_usec );
     if ( usec == 0 )
@@ -44,7 +47,7 @@ inline double parse_ping_interval_ms( const char* watchdog_usec, double fallback
 
 // sd_watchdog_enabled(3): keep-alives are expected when WATCHDOG_USEC is positive
 // and WATCHDOG_PID, if set (and not empty), names this process.
-inline bool watchdog_requested( const char* watchdog_usec, const char* watchdog_pid ) noexcept
+inline bool watchdog_requested( const char* const watchdog_usec, const char* const watchdog_pid ) noexcept
 {
     if ( parse_positive( watchdog_usec ) == 0 )
         return false;
@@ -64,9 +67,9 @@ public:
     };
 
 public:
-    explicit SdWatchdog( const char* socket_path = std::getenv( "NOTIFY_SOCKET" ),
-                         const char* watchdog_usec = std::getenv( "WATCHDOG_USEC" ),
-                         const char* watchdog_pid = std::getenv( "WATCHDOG_PID" ) ) noexcept
+    explicit SdWatchdog( const char* const socket_path = std::getenv( "NOTIFY_SOCKET" ),
+                         const char* const watchdog_usec = std::getenv( "WATCHDOG_USEC" ),
+                         const char* const watchdog_pid = std::getenv( "WATCHDOG_PID" ) ) noexcept
       : ping_interval_ms_( sd_watchdog_detail::parse_ping_interval_ms(
             watchdog_usec, static_cast<double>( kPingIntervalMs ), static_cast<double>( kMaxPingIntervalMs ) ) )
       , watchdog_enabled_( sd_watchdog_detail::watchdog_requested( watchdog_usec, watchdog_pid ) )
@@ -100,7 +103,7 @@ public:
 
     void notify_stopping() noexcept { send_msg( "STOPPING=1", 10 ); }
 
-    void ping_now( PerfClock::time_point now ) noexcept
+    void ping_now( const PerfClock::time_point now ) noexcept
     {
         if ( !pinging() )
             return;
@@ -109,7 +112,7 @@ public:
         pinged_ = true;
     }
 
-    void ping_if_due( PerfClock::time_point now ) noexcept
+    void ping_if_due( const PerfClock::time_point now ) noexcept
     {
         if ( !pinging() )
             return;
@@ -120,7 +123,7 @@ public:
 private:
     bool notify_active() const noexcept { return fd_.valid(); }
 
-    void send_msg( const char* msg, std::size_t len ) noexcept
+    void send_msg( const char* const msg, const std::size_t len ) noexcept
     {
         if ( !notify_active() )
             return;

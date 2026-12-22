@@ -33,7 +33,7 @@ namespace light_ai::sys
     bool is_allowed_libav_path( std::string_view path, std::string_view expected_prefix ) noexcept;
 
     // Walks loaded ELF shared objects via dl_iterate_phdr and fails if any libav*
-    // library was loaded outside expected_prefix. Startup-only and not noexcept: the Log streaming after the scan may
-    // throw (e.g. std::bad_alloc); callers (main.cpp, telemetry_main.cpp) run it inside their startup try block.
-    Status verify_ffmpeg_rpath( std::string_view expected_prefix, const Log& log );
+    // library was loaded outside expected_prefix. When require_loaded == true, also fails closed
+    // if checked_count == 0 (for binaries like light_ai that link PkgConfig::AV). Startup-only.
+    Status verify_ffmpeg_rpath( std::string_view expected_prefix, const Log& log, bool require_loaded = false );
 }  // namespace light_ai::sys

@@ -4,6 +4,7 @@
 // SCHED_FIFO | SCHED_RESET_ON_FORK A76 execution loop, and deterministic shutdown checkpoint.
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -87,6 +88,43 @@ namespace light_ai::app
         {
             const float f = static_cast<float>( v );
             return std::isfinite( f ) ? f : 0.0f;
+        }
+
+        float run_engine_tick( biocore::BioEngine& engine,
+                               const biocore::FastStepConfig& step_cfg,
+                               const biocore::SensorySpikeBatch& empty_spikes,
+                               std::atomic<uint64_t>& ticks_completed,
+                               std::atomic<bool>& faulted ) noexcept
+        {
+            float step_wall_ms = 0.0f;
+            if ( !engine.faulted() )
+            {
+                biocore::FastStepMetrics metrics {};
+                const Status st = engine.step_fused( step_cfg, empty_spikes, metrics );
+                step_wall_ms = metrics.wall_time_ms;
+                if ( st.ok() )
+                    ticks_completed.fetch_add( 1uLL, std::memory_order_release );
+            }
+            if ( engine.faulted() )
+                faulted.store( true, std::memory_order_release );
+            return step_wall_ms;
+        }
+
+        void sleep_tick_remainder( const uint64_t tick_start_ns,
+                                   const uint64_t tick_done_ns,
+                                   const uint64_t period_ns,
+                                   const std::atomic<bool>& local_stop,
+                                   const StopFlag& stop ) noexcept
+        {
+            const uint64_t elapsed_ns = ( tick_done_ns >= tick_start_ns ) ? ( tick_done_ns - tick_start_ns ) : 0uLL;
+            uint64_t rem_ns = ( period_ns > elapsed_ns ) ? ( period_ns - elapsed_ns ) : 0uLL;
+            const uint64_t chunk_ns = kMaxSleepChunkMs * kNsPerMs;
+            while ( rem_ns > 0uLL && !local_stop.load( std::memory_order_acquire ) && !stop.requested() )
+            {
+                const uint64_t nap_ns = std::min( rem_ns, chunk_ns );
+                sleep_monotonic_ns( nap_ns );
+                rem_ns -= nap_ns;
+            }
         }
     }  // namespace
 
@@ -226,6 +264,9 @@ namespace light_ai::app
         }
         initialized_ = true;
         shutdown_done_ = false;
+        faulted_.store( engine_.faulted(), std::memory_order_release );
+        emergency_ckpt_req_.store( false, std::memory_order_release );
+        emergency_ckpt_ack_.store( false, std::memory_order_release );
         local_stop_.store( false, std::memory_order_release );
         publish_snapshot( now_mono_ns(), 0uLL, 0.0f );
         return {};
@@ -351,15 +392,9 @@ namespace light_ai::app
         while ( !stop_requested() )
         {
             const uint64_t tick_start_ns = now_mono_ns();
-            float step_wall_ms = 0.0f;
-            if ( !engine_.faulted() )
-            {
-                biocore::FastStepMetrics metrics {};
-                const Status st = engine_.step_fused( step_cfg, empty_spikes, metrics );
-                step_wall_ms = metrics.wall_time_ms;
-                if ( st.ok() )
-                    ticks_completed_.fetch_add( 1uLL, std::memory_order_release );
-            }
+            const float step_wall_ms = run_engine_tick( engine_, step_cfg, empty_spikes, ticks_completed_, faulted_ );
+            if ( emergency_ckpt_req_.exchange( false, std::memory_order_acq_rel ) && write_final_checkpoint().ok() )
+                emergency_ckpt_ack_.store( true, std::memory_order_release );
             const uint64_t tick_done_ns = now_mono_ns();
             VisionTelemetryInput vis {};
             if ( ipc::seqlock_read( vision_box_, vis ) && vis.capture_mono_ns > last_seen_capture_ns )
@@ -371,15 +406,7 @@ namespace light_ai::app
             last_step_wall_ms_ = step_wall_ms;
             publish_snapshot( tick_done_ns, last_inject_ns, step_wall_ms );
 
-            const uint64_t elapsed_ns = ( tick_done_ns >= tick_start_ns ) ? ( tick_done_ns - tick_start_ns ) : 0uLL;
-            uint64_t rem_ns = ( period_ns > elapsed_ns ) ? ( period_ns - elapsed_ns ) : 0uLL;
-            const uint64_t chunk_ns = kMaxSleepChunkMs * kNsPerMs;
-            while ( rem_ns > 0uLL && !stop_requested() )
-            {
-                const uint64_t nap_ns = std::min( rem_ns, chunk_ns );
-                sleep_monotonic_ns( nap_ns );
-                rem_ns -= nap_ns;
-            }
+            sleep_tick_remainder( tick_start_ns, tick_done_ns, period_ns, local_stop_, stop_ );
         }
         running_.store( false, std::memory_order_release );
     }

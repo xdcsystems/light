@@ -159,12 +159,17 @@ namespace core
         const bool fault = !std::isfinite( t_policy );
         const ThermalLevel prev = std::exchange( level_, next_level( level_, t_policy ) );
 
+        if ( ( level_ == ThermalLevel::Emergency ) && ( prev != ThermalLevel::Emergency ) )
+        {
+            pending_emergency_checkpoint_ = true;
+        }
+
         ThermalAction action{};
         action.level = level_;
         action.t_policy_c = t_policy;
         action.level_changed = ( level_ != prev );
         action.sensor_fault = fault;
-        action.request_bion_checkpoint = ( level_ == ThermalLevel::Emergency ) && ( prev != ThermalLevel::Emergency );
+        action.request_bion_checkpoint = pending_emergency_checkpoint_;
 
         action.ipc_update.ts_mono_ns = sample.ts_mono_ns;
         action.ipc_update.thermal_level = static_cast<uint8_t>( level_ );

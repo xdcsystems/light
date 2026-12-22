@@ -1,6 +1,6 @@
 [Unit]
 Description=light_ai Bio-AI Sandboxed Web Curiosity Service (A55, Allowlist + SSRF Guard)
-After=network-online.target light-ai-core.service
+After=network-online.target light_ai.service
 Wants=network-online.target
 StartLimitIntervalSec=120s
 StartLimitBurst=10

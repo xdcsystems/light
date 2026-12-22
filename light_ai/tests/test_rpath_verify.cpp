@@ -33,11 +33,20 @@ void test_rpath_verify( TestRun& t )
     CHECK( t, light_ai::sys::is_allowed_libav_path( "/usr/lib/librknnrt.so", prefix ) );
     CHECK( t, light_ai::sys::is_allowed_libav_path( "/usr/local/lib/librockchip_mpp.so.1", prefix ) );
 
-    // Live dl_iterate_phdr scan in the SDK-free unit test binary loads zero libav* objects -> OK
+    // Live dl_iterate_phdr scan in the SDK-free unit test binary loads zero libav* objects -> OK when require_loaded=false
     std::ostringstream out;
     std::ostringstream err;
     const Log log( out, err );
     const Status st = light_ai::sys::verify_ffmpeg_rpath( prefix, log );
     CHECK( t, st.ok() );
     CHECK( t, err.str().empty() );
+
+    // Fail-closed when require_loaded=true and 0 libav* objects are loaded
+    std::ostringstream out2;
+    std::ostringstream err2;
+    const Log log2( out2, err2 );
+    const Status st_req = light_ai::sys::verify_ffmpeg_rpath( prefix, log2, true );
+    CHECK( t, !st_req.ok() );
+    CHECK_EQ( t, static_cast<int>( st_req.code() ), static_cast<int>( Errc::Failed ) );
+    CHECK( t, !err2.str().empty() );
 }

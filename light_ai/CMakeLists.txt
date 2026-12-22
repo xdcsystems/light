@@ -204,6 +204,8 @@ add_executable(light_ai
     src/sys/signal_waiter.cpp
     src/sys/cpu_affinity.cpp
     src/sys/rpath_verify.cpp
+    src/sys/meminfo_preflight.cpp
+    src/sys/thermal_sysfs.cpp
     src/audio/vad_trigger.cpp
     src/audio/alsa_capture.cpp
     src/vision/vision_latent_sdr.cpp

@@ -664,8 +664,8 @@ namespace ipc
         uint32_t vision_stale_frames;
         float vision_to_brain_p99_ms;
         uint32_t foa_clamp_events;
-        uint64_t vision_capture_mono_ns;
-        uint64_t vision_brain_inject_mono_ns;
+        uint64_t vision_capture_mono_ns;       // 0 sentinel = no frame yet; > 0 = CLOCK_MONOTONIC ns
+        uint64_t vision_brain_inject_mono_ns;  // 0 sentinel when capture == 0; else >= vision_capture_mono_ns
         uint32_t padding_to_4096[926];
     };
     static_assert( sizeof( TelemetrySnapshotShm ) == 4096 && offsetof( TelemetrySnapshotShm, seq ) == 0 );

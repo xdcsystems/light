@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Unit tests for core/thermal_policy.hpp (3-level hysteresis, passive PF-9 OPP cap, NaN fail-safe).
+// Unit tests for core/thermal_policy.hpp (3-level hysteresis, passive PF-9 OPP cap, NaN fail-safe, checkpoint latch).
 
 #include <cmath>
 #include <limits>
@@ -12,12 +12,12 @@ namespace
 {
     core::ThermalSample make_uniform_sample( const uint64_t ts_ns, const float temp_c ) noexcept
     {
-        return core::ThermalSample{ ts_ns, temp_c, temp_c, temp_c, temp_c, temp_c };
+        return core::ThermalSample { ts_ns, temp_c, temp_c, temp_c, temp_c, temp_c };
     }
 
     void check_master_plan_trajectory( TestRun& t )
     {
-        core::ThermalPolicy policy{};
+        core::ThermalPolicy policy {};
         CHECK_EQ( t, static_cast<uint8_t>( policy.level() ), static_cast<uint8_t>( core::ThermalLevel::Normal ) );
 
         // 60 -> L0
@@ -54,7 +54,7 @@ namespace
 
     void check_l2_l3_and_recovery( TestRun& t )
     {
-        core::ThermalPolicy policy{};
+        core::ThermalPolicy policy {};
 
         // 75 -> L2
         const core::ThermalAction a75 = policy.update( make_uniform_sample( 10u, 75.0f ) );
@@ -67,34 +67,49 @@ namespace
         const core::ThermalAction a72 = policy.update( make_uniform_sample( 11u, 72.0f ) );
         CHECK_EQ( t, static_cast<uint8_t>( a72.level ), 2u );
 
-        // 80 -> L3 Emergency (one-shot checkpoint + pause_voice + freeze)
+        // 80 -> L3 Emergency (latched checkpoint + pause_voice + freeze)
         const core::ThermalAction a80 = policy.update( make_uniform_sample( 12u, 80.0f ) );
         CHECK_EQ( t, static_cast<uint8_t>( a80.level ), 3u );
         CHECK( t, a80.request_bion_checkpoint );
+        CHECK( t, policy.pending_emergency_checkpoint() );
         CHECK( t, a80.freeze_biocore_idle );
         CHECK_EQ( t, a80.ipc_update.pause_voice, 1u );
         CHECK_EQ( t, a80.ipc_update.pause_curiosity, 1u );
 
-        // 79 -> stay L3, checkpoint must NOT re-trigger
-        const core::ThermalAction a79 = policy.update( make_uniform_sample( 13u, 79.0f ) );
-        CHECK_EQ( t, static_cast<uint8_t>( a79.level ), 3u );
-        CHECK( t, !a79.request_bion_checkpoint );
-        CHECK( t, a79.freeze_biocore_idle );
+        // 79 -> stay L3, checkpoint remains latched until caller acknowledges completion
+        const core::ThermalAction a79_unacked = policy.update( make_uniform_sample( 13u, 79.0f ) );
+        CHECK_EQ( t, static_cast<uint8_t>( a79_unacked.level ), 3u );
+        CHECK( t, a79_unacked.request_bion_checkpoint );
+        CHECK( t, a79_unacked.freeze_biocore_idle );
+
+        // Once acknowledged, checkpoint must NOT re-trigger while remaining in L3
+        policy.ack_emergency_checkpoint();
+        CHECK( t, !policy.pending_emergency_checkpoint() );
+        const core::ThermalAction a79_acked = policy.update( make_uniform_sample( 14u, 79.0f ) );
+        CHECK_EQ( t, static_cast<uint8_t>( a79_acked.level ), 3u );
+        CHECK( t, !a79_acked.request_bion_checkpoint );
+        CHECK( t, a79_acked.freeze_biocore_idle );
 
         // 71 -> exit L3 directly to L1 (< 72 C)
-        const core::ThermalAction a71 = policy.update( make_uniform_sample( 14u, 71.0f ) );
+        const core::ThermalAction a71 = policy.update( make_uniform_sample( 15u, 71.0f ) );
         CHECK_EQ( t, static_cast<uint8_t>( a71.level ), 1u );
         CHECK( t, !a71.freeze_biocore_idle );
         CHECK_EQ( t, a71.ipc_update.pause_voice, 0u );
+
+        // Re-entering L3 re-arms the emergency checkpoint latch
+        const core::ThermalAction a81 = policy.update( make_uniform_sample( 16u, 81.0f ) );
+        CHECK_EQ( t, static_cast<uint8_t>( a81.level ), 3u );
+        CHECK( t, a81.request_bion_checkpoint );
+        CHECK( t, policy.pending_emergency_checkpoint() );
     }
 
     void check_max_sensor_pwm_and_fault( TestRun& t )
     {
         // T_policy = max(soc, bigcore0, bigcore1, gpu, npu)
-        const core::ThermalSample mixed{ 20u, 55.0f, 58.0f, 76.5f, 61.0f, 60.0f };
+        const core::ThermalSample mixed { 20u, 55.0f, 58.0f, 76.5f, 61.0f, 60.0f };
         CHECK_NEAR( t, core::compute_policy_temp_c( mixed ), 76.5f, 1e-6f );
 
-        core::ThermalPolicyConfig fan_cfg{};
+        core::ThermalPolicyConfig fan_cfg {};
         fan_cfg.has_pwm_fan = true;
         core::ThermalPolicy fan_policy( fan_cfg );
         const core::ThermalAction act = fan_policy.update( mixed );
@@ -108,7 +123,7 @@ namespace
         nan_sample.npu_c = std::numeric_limits<float>::quiet_NaN();
         CHECK( t, std::isnan( core::compute_policy_temp_c( nan_sample ) ) );
 
-        core::ThermalPolicy fault_policy{};
+        core::ThermalPolicy fault_policy {};
         const core::ThermalAction fault_act = fault_policy.update( nan_sample );
         CHECK( t, fault_act.sensor_fault );
         CHECK_EQ( t, static_cast<uint8_t>( fault_act.level ), 3u );
