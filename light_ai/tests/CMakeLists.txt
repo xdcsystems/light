@@ -254,6 +254,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/curiosity/html_sanitizer.cpp
     ${LIGHT_AI_ROOT}/modules/curiosity/curiosity_policy.cpp
     ${LIGHT_AI_ROOT}/modules/curiosity/curiosity_ipc.cpp
+    ${LIGHT_AI_ROOT}/modules/curiosity/curiosity_https_fetch.cpp
 )
 # Same inih switch as the main target: the config-file handler relies on it.
 target_compile_definitions(light_ai_tests PRIVATE

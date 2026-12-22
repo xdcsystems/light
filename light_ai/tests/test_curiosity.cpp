@@ -2,12 +2,22 @@
 // tests/test_curiosity.cpp
 // Unit tests for PR-W4-03: SSRF IPv4/IPv6 guard, allowlist, HTML sanitizer, policy, SOCK_SEQPACKET IPC.
 
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -20,6 +30,7 @@
 #include "core/log.hpp"
 #include "core/ssrf_ip_check.hpp"
 #include "core/stop_flag.hpp"
+#include "curiosity_https_fetch.hpp"
 #include "curiosity_ipc.hpp"
 #include "curiosity_policy.hpp"
 #include "html_sanitizer.hpp"
@@ -518,6 +529,407 @@ namespace
         srv_thread.join();
         server.close_socket();
     }
+    void run_https_request_and_head_tests( TestRun& t )
+    {
+        using namespace light_ai::curiosity;
+
+        std::string req;
+        CHECK( t, build_http11_get_request( "en.wikipedia.org", 443u, "/wiki/Neuron?x=1", req ).ok() );
+        CHECK( t, req.find( "GET /wiki/Neuron?x=1 HTTP/1.1\r\n" ) == 0u );
+        CHECK( t, req.find( "Host: en.wikipedia.org\r\n" ) != std::string::npos );
+        CHECK( t, req.find( "Accept-Encoding: identity\r\n" ) != std::string::npos );
+        CHECK( t, req.find( "Connection: close\r\n" ) != std::string::npos );
+
+        std::string req_port;
+        CHECK( t, build_http11_get_request( "en.wikipedia.org", 8443u, "/ok", req_port ).ok() );
+        CHECK( t, req_port.find( "Host: en.wikipedia.org:8443\r\n" ) != std::string::npos );
+
+        const std::string sentinel = "UNCHANGED_SENTINEL";
+        std::string err_req = sentinel;
+        CHECK( t, !build_http11_get_request( "en.wikipedia.org\r\nEvil: 1", 443u, "/", err_req ).ok() );
+        CHECK( t, !build_http11_get_request( "en.wikipedia.org", 443u, "/a\r\nB: 1", err_req ).ok() );
+        CHECK( t, !build_http11_get_request( "en.wikipedia.org", 443u, "no_slash", err_req ).ok() );
+        CHECK( t, !build_http11_get_request( "en.wikipedia.org", 0u, "/", err_req ).ok() );
+        CHECK_EQ( t, err_req, sentinel );
+
+        ParsedHttpHead head{};
+        CHECK( t,
+               parse_http11_response_head(
+                   "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Encoding: identity", head )
+                   .ok() );
+        CHECK_EQ( t, head.status_code, 200u );
+        CHECK( t, head.has_content_length );
+        CHECK_EQ( t, head.content_length, 42u );
+        CHECK( t, !head.is_chunked );
+
+        ParsedHttpHead chunk_head{};
+        CHECK( t, parse_http11_response_head( "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED", chunk_head ).ok() );
+        CHECK( t, chunk_head.is_chunked );
+        CHECK( t, !chunk_head.has_content_length );
+
+        ParsedHttpHead redir_head{};
+        CHECK( t,
+               parse_http11_response_head(
+                   "HTTP/1.1 302 Found\r\nLocation: https://en.wikipedia.org/wiki/Target", redir_head )
+                   .ok() );
+        CHECK_EQ( t, redir_head.status_code, 302u );
+        CHECK_EQ( t, redir_head.location, std::string( "https://en.wikipedia.org/wiki/Target" ) );
+    }
+
+    void run_https_smuggling_and_chunked_tests( TestRun& t )
+    {
+        using namespace light_ai::curiosity;
+
+        ParsedHttpHead bad{};
+        bad.status_code = 204u;
+        CHECK( t, !parse_http11_response_head( "HTTP/1.1 100 Continue\r\nX-A: 1", bad ).ok() );
+        CHECK( t, !parse_http11_response_head(
+                       "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked", bad )
+                       .ok() );
+        CHECK( t, !parse_http11_response_head(
+                       "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9", bad )
+                       .ok() );
+        CHECK( t, !parse_http11_response_head( "HTTP/1.1 200 OK\r\nContent-Encoding: gzip", bad ).ok() );
+        CHECK( t, !parse_http11_response_head( "HTTP/1.1 200 OK\r\n obs-fold: bad", bad ).ok() );
+        CHECK( t, !parse_http11_response_head( "HTTP/1.1 200 OK\r\nNoColonHeader", bad ).ok() );
+        CHECK( t, !parse_http11_response_head(
+                       "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked", bad )
+                       .ok() );
+        CHECK( t, !parse_http11_response_head( "HTTP/1.1 200 OK\r\nContent-Length: +5", bad ).ok() );
+        CHECK( t, !parse_http11_response_head( "HTTP/1.1 200 OK\r\nContent-Length : 5", bad ).ok() );
+        CHECK_EQ( t, bad.status_code, 204u );
+
+        ParsedHttpHead zero_head{};
+        CHECK( t, parse_http11_response_head( "HTTP/1.1 200 OK\r\nContent-Length: 0", zero_head ).ok() );
+        CHECK( t, zero_head.has_content_length );
+        CHECK_EQ( t, zero_head.content_length, 0u );
+
+        ChunkedBodyDecoder dec( 64u );
+        const std::string_view wire = "5;ext=1\r\nHello\r\n7\r\n, World\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        std::string body;
+        bool exceeded = false;
+        for ( const char ch : wire )
+        {
+            CHECK( t, dec.feed( std::string_view( &ch, 1u ), body, exceeded ).ok() );
+        }
+        CHECK( t, dec.done() );
+        CHECK( t, !exceeded );
+        CHECK_EQ( t, body, std::string( "Hello, World" ) );
+
+        ChunkedBodyDecoder cap_dec( 4u );
+        std::string cap_body;
+        bool cap_exceeded = false;
+        CHECK( t, !cap_dec.feed( "5\r\nHello\r\n0\r\n\r\n", cap_body, cap_exceeded ).ok() );
+        CHECK( t, cap_exceeded );
+
+        ChunkedBodyDecoder bad_dec( 64u );
+        std::string bad_body;
+        bool bad_exceeded = false;
+        CHECK( t, !bad_dec.feed( "ZZ\r\n", bad_body, bad_exceeded ).ok() );
+
+        const std::atomic<bool> no_abort{ false };
+        HttpFetchReply null_reply{};
+        CHECK( t,
+               !pinned_https_fetch_callback(
+                    nullptr, "en.wikipedia.org", "93.184.216.34", 443u, "/", 1024u, 500u, no_abort, null_reply )
+                    .ok() );
+    }
+
+    struct TestOsslServerApi
+    {
+        const void* ( *tls_server_method )() = nullptr;
+        void* ( *ssl_ctx_new )( const void* ) = nullptr;
+        void ( *ssl_ctx_free )( void* ) = nullptr;
+        int ( *ssl_ctx_use_cert )( void*, const char* ) = nullptr;
+        int ( *ssl_ctx_use_key )( void*, const char*, int ) = nullptr;
+        void* ( *ssl_new )( void* ) = nullptr;
+        void ( *ssl_free )( void* ) = nullptr;
+        int ( *ssl_set_fd )( void*, int ) = nullptr;
+        int ( *ssl_accept )( void* ) = nullptr;
+        int ( *ssl_read )( void*, void*, int ) = nullptr;
+        int ( *ssl_write )( void*, const void*, int ) = nullptr;
+        int ( *ssl_shutdown )( void* ) = nullptr;
+    };
+
+    template <typename FnPtr>
+    bool load_test_sym( void* const lib, const char* const name, FnPtr& out ) noexcept
+    {
+        const void* const sym = ::dlsym( lib, name );
+        if ( sym == nullptr )
+        {
+            return false;
+        }
+        std::memcpy( &out, &sym, sizeof( out ) );
+        return true;
+    }
+
+    bool load_test_server_api( void* const lib, TestOsslServerApi& api ) noexcept
+    {
+        return load_test_sym( lib, "TLS_server_method", api.tls_server_method ) &&
+               load_test_sym( lib, "SSL_CTX_new", api.ssl_ctx_new ) &&
+               load_test_sym( lib, "SSL_CTX_free", api.ssl_ctx_free ) &&
+               load_test_sym( lib, "SSL_CTX_use_certificate_chain_file", api.ssl_ctx_use_cert ) &&
+               load_test_sym( lib, "SSL_CTX_use_PrivateKey_file", api.ssl_ctx_use_key ) &&
+               load_test_sym( lib, "SSL_new", api.ssl_new ) &&
+               load_test_sym( lib, "SSL_free", api.ssl_free ) &&
+               load_test_sym( lib, "SSL_set_fd", api.ssl_set_fd ) &&
+               load_test_sym( lib, "SSL_accept", api.ssl_accept ) &&
+               load_test_sym( lib, "SSL_read", api.ssl_read ) &&
+               load_test_sym( lib, "SSL_write", api.ssl_write ) &&
+               load_test_sym( lib, "SSL_shutdown", api.ssl_shutdown );
+    }
+
+    bool generate_ephemeral_test_cert( const std::string& cert_path, const std::string& key_path ) noexcept
+    {
+        const pid_t pid = ::fork();
+        if ( pid < 0 )
+        {
+            return false;
+        }
+        if ( pid == 0 )
+        {
+            const int devnull = ::open( "/dev/null", O_WRONLY | O_CLOEXEC );
+            if ( devnull >= 0 )
+            {
+                (void)::dup2( devnull, STDOUT_FILENO );
+                (void)::dup2( devnull, STDERR_FILENO );
+                (void)::close( devnull );
+            }
+            ::execlp(
+                "openssl", "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-keyout", key_path.c_str(), "-out", cert_path.c_str(), "-days", "1", "-subj",
+                "/CN=en.wikipedia.org", "-addext", "subjectAltName=DNS:en.wikipedia.org", static_cast<char*>( nullptr ) );
+            ::_exit( 127 );
+        }
+        int status = 0;
+        return ::waitpid( pid, &status, 0 ) == pid && WIFEXITED( status ) && WEXITSTATUS( status ) == 0;
+    }
+
+    std::string build_mock_tls_response( const std::string_view req, bool& out_slow )
+    {
+        out_slow = false;
+        if ( req.find( "GET /chunked " ) == 0u )
+        {
+            return "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                   "6\r\n<html>\r\n7\r\nchunked\r\n7\r\n</html>\r\n0\r\nX-End: 1\r\n\r\n";
+        }
+        if ( req.find( "GET /redirect " ) == 0u )
+        {
+            return "HTTP/1.1 302 Found\r\nLocation: https://en.wikipedia.org/wiki/Target\r\n"
+                   "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        if ( req.find( "GET /oversize " ) == 0u )
+        {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n" + std::string( 128u, 'A' );
+        }
+        if ( req.find( "GET /nocontent " ) == 0u )
+        {
+            return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        }
+        if ( req.find( "GET /notmod " ) == 0u )
+        {
+            return "HTTP/1.1 304 Not Modified\r\nContent-Length: 512\r\nConnection: close\r\n\r\n";
+        }
+        if ( req.find( "GET /slow " ) == 0u )
+        {
+            out_slow = true;
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        }
+        return "HTTP/1.1 200 OK\r\nContent-Length: 26\r\nConnection: close\r\n\r\n<html>Hello Aurora!</html>";
+    }
+
+    void serve_single_tls_client(
+        const TestOsslServerApi& api,
+        void* const ctx,
+        const int cfd,
+        const std::atomic<bool>& stop ) noexcept
+    {
+        void* const ssl = api.ssl_new( ctx );
+        if ( ssl == nullptr )
+        {
+            return;
+        }
+        if ( api.ssl_set_fd( ssl, cfd ) == 1 && api.ssl_accept( ssl ) == 1 )
+        {
+            std::array<char, 1024u> req_buf{};
+            const int n = api.ssl_read( ssl, req_buf.data(), static_cast<int>( req_buf.size() ) );
+            if ( n > 0 )
+            {
+                bool slow = false;
+                const std::string resp = build_mock_tls_response( std::string_view( req_buf.data(), static_cast<std::size_t>( n ) ), slow );
+                for ( int step = 0; slow && step < 40 && !stop.load( std::memory_order_acquire ); ++step )
+                {
+                    std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+                }
+                if ( !stop.load( std::memory_order_acquire ) )
+                {
+                    (void)api.ssl_write( ssl, resp.data(), static_cast<int>( resp.size() ) );
+                    (void)api.ssl_shutdown( ssl );
+                }
+            }
+        }
+        api.ssl_free( ssl );
+    }
+
+    void run_tls_server_loop(
+        const TestOsslServerApi& api,
+        void* const ctx,
+        const int listen_fd,
+        const std::atomic<bool>& stop ) noexcept
+    {
+        while ( !stop.load( std::memory_order_acquire ) )
+        {
+            pollfd pfd{};
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            if ( ::poll( &pfd, 1u, 20 ) <= 0 )
+            {
+                continue;
+            }
+            const light_ai::platform::UniqueFd cfd( ::accept4( listen_fd, nullptr, nullptr, SOCK_CLOEXEC ) );
+            if ( cfd.valid() )
+            {
+                serve_single_tls_client( api, ctx, cfd.get(), stop );
+            }
+        }
+    }
+
+    void run_live_tls_assertions( TestRun& t, const std::string& cert_path, const uint16_t port )
+    {
+        using namespace light_ai::curiosity;
+        const std::atomic<bool> no_abort{ false };
+
+        PinnedHttpsFetcher prod_fetcher;
+        PinnedHttpsConfig prod_cfg{};
+        prod_cfg.ca_bundle_path = cert_path;
+        prod_cfg.allow_loopback_for_test = false;
+        CHECK( t, prod_fetcher.init( prod_cfg ).ok() );
+        HttpFetchReply ssrf_reply{};
+        CHECK( t, !prod_fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/ok", 4096u, 1000u, no_abort, ssrf_reply ).ok() );
+        CHECK( t, !prod_fetcher.fetch( "en.wikipedia.org", "::1", port, "/ok", 4096u, 1000u, no_abort, ssrf_reply ).ok() );
+
+        PinnedHttpsFetcher fetcher;
+        PinnedHttpsConfig cfg{};
+        cfg.ca_bundle_path = cert_path;
+        cfg.allow_loopback_for_test = true;
+        CHECK( t, fetcher.init( cfg ).ok() );
+
+        HttpFetchReply ok_reply{};
+        CHECK( t, fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/ok", 4096u, 2000u, no_abort, ok_reply ).ok() );
+        CHECK_EQ( t, ok_reply.http_status, 200u );
+        CHECK_EQ( t, ok_reply.body, std::string( "<html>Hello Aurora!</html>" ) );
+
+        HttpFetchReply chunk_reply{};
+        CHECK( t, fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/chunked", 4096u, 2000u, no_abort, chunk_reply ).ok() );
+        CHECK_EQ( t, chunk_reply.body, std::string( "<html>chunked</html>" ) );
+
+        HttpFetchReply redir_reply{};
+        CHECK( t, fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/redirect", 4096u, 2000u, no_abort, redir_reply ).ok() );
+        CHECK_EQ( t, redir_reply.http_status, 302u );
+        CHECK_EQ( t, redir_reply.location_header, std::string( "https://en.wikipedia.org/wiki/Target" ) );
+        CHECK( t, redir_reply.body.empty() );
+
+        HttpFetchReply nc_reply{};
+        CHECK( t, fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/nocontent", 4096u, 2000u, no_abort, nc_reply ).ok() );
+        CHECK_EQ( t, nc_reply.http_status, 204u );
+        CHECK( t, nc_reply.body.empty() );
+
+        HttpFetchReply nm_reply{};
+        CHECK( t, fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/notmod", 4096u, 2000u, no_abort, nm_reply ).ok() );
+        CHECK_EQ( t, nm_reply.http_status, 304u );
+        CHECK( t, nm_reply.body.empty() );
+
+        HttpFetchReply wrong_host{};
+        CHECK( t, !fetcher.fetch( "example.com", "127.0.0.1", port, "/ok", 4096u, 2000u, no_abort, wrong_host ).ok() );
+        CHECK( t, wrong_host.body.empty() );
+
+        PinnedHttpsFetcher untrusted;
+        PinnedHttpsConfig untrusted_cfg{};
+        untrusted_cfg.allow_loopback_for_test = true;
+        CHECK( t, untrusted.init( untrusted_cfg ).ok() );
+        HttpFetchReply bad_ca{};
+        CHECK( t, !untrusted.fetch( "en.wikipedia.org", "127.0.0.1", port, "/ok", 4096u, 2000u, no_abort, bad_ca ).ok() );
+
+        HttpFetchReply over_reply{};
+        CHECK( t, !fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/oversize", 64u, 2000u, no_abort, over_reply ).ok() );
+        CHECK( t, over_reply.size_exceeded );
+
+        HttpFetchReply slow_reply{};
+        CHECK( t, !fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/slow", 4096u, 100u, no_abort, slow_reply ).ok() );
+        CHECK( t, slow_reply.timed_out );
+
+        std::atomic<bool> abort_flag{ false };
+        std::thread aborter( [&]() {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 30 ) );
+            abort_flag.store( true, std::memory_order_release );
+        } );
+        HttpFetchReply abort_reply{};
+        CHECK( t, !fetcher.fetch( "en.wikipedia.org", "127.0.0.1", port, "/slow", 4096u, 3000u, abort_flag, abort_reply ).ok() );
+        aborter.join();
+        CHECK( t, abort_reply.aborted );
+    }
+
+    void ignore_sigpipe_signal( const int /*sig*/ ) noexcept {}
+
+    void run_https_live_loopback_tls_tests( TestRun& t )
+    {
+        void* lib = ::dlopen( "/opt/light_ai/deps/lib/libssl.so.3", RTLD_NOW | RTLD_LOCAL );
+        if ( lib == nullptr )
+        {
+            lib = ::dlopen( "libssl.so.3", RTLD_NOW | RTLD_LOCAL );
+        }
+        if ( lib == nullptr )
+        {
+            return;
+        }
+        TestOsslServerApi api{};
+        const auto base_dir = std::filesystem::temp_directory_path() / ( "light_ai_tls_test_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        std::filesystem::create_directories( base_dir, ec );
+        const std::string cert_path = ( base_dir / "cert.pem" ).string();
+        const std::string key_path = ( base_dir / "key.pem" ).string();
+
+        const bool api_ok = load_test_server_api( lib, api );
+        const bool cert_ok = api_ok && generate_ephemeral_test_cert( cert_path, key_path );
+        CHECK( t, api_ok );
+        CHECK( t, cert_ok );
+        if ( cert_ok )
+        {
+            void* const ctx = api.ssl_ctx_new( api.tls_server_method() );
+            constexpr int ssl_filetype_pem = 1;
+            const bool loaded = ctx != nullptr && api.ssl_ctx_use_cert( ctx, cert_path.c_str() ) == 1 &&
+                                api.ssl_ctx_use_key( ctx, key_path.c_str(), ssl_filetype_pem ) == 1;
+            const light_ai::platform::UniqueFd lfd( ::socket( AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0 ) );
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+            addr.sin_port = 0u;
+            socklen_t alen = sizeof( addr );
+            const bool listen_ok =
+                loaded && lfd.valid() &&
+                ::bind( lfd.get(), reinterpret_cast<const sockaddr*>( &addr ), sizeof( addr ) ) == 0 &&
+                ::listen( lfd.get(), 8 ) == 0 &&
+                ::getsockname( lfd.get(), reinterpret_cast<sockaddr*>( &addr ), &alen ) == 0;
+            CHECK( t, loaded );
+            CHECK( t, listen_ok );
+            if ( listen_ok )
+            {
+                const auto prev_pipe = std::signal( SIGPIPE, &ignore_sigpipe_signal );
+                std::atomic<bool> stop{ false };
+                std::thread srv( run_tls_server_loop, std::cref( api ), ctx, lfd.get(), std::cref( stop ) );
+                run_live_tls_assertions( t, cert_path, ntohs( addr.sin_port ) );
+                stop.store( true, std::memory_order_release );
+                srv.join();
+                (void)std::signal( SIGPIPE, prev_pipe );
+            }
+            if ( ctx != nullptr )
+            {
+                api.ssl_ctx_free( ctx );
+            }
+        }
+        std::filesystem::remove_all( base_dir, ec );
+        (void)::dlclose( lib );
+    }
 }  // namespace
 
 void test_curiosity( TestRun& t )
@@ -528,4 +940,7 @@ void test_curiosity( TestRun& t )
     run_policy_tests( t );
     run_ipc_end_to_end_tests( t );
     run_adversarial_security_and_abort_tests( t );
+    run_https_request_and_head_tests( t );
+    run_https_smuggling_and_chunked_tests( t );
+    run_https_live_loopback_tls_tests( t );
 }
