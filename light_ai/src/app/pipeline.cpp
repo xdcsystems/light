@@ -1,9 +1,15 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <charconv>
+#include <cmath>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "app/pipeline.hpp"
 #include "core/encoder_config.hpp"
@@ -67,6 +73,143 @@ namespace
         read_thread_page_faults( minflt, majflt );
         perf.note_rt_faults( minflt, majflt );
     }
+
+    bool det_finite( const Detection& d ) noexcept
+    {
+        return std::isfinite( d.x ) && std::isfinite( d.y ) &&
+               std::isfinite( d.w ) && std::isfinite( d.h ) && std::isfinite( d.conf );
+    }
+
+    bool track_finite( const TrackState& tr ) noexcept
+    {
+        return std::isfinite( tr.cx ) && std::isfinite( tr.cy ) &&
+               std::isfinite( tr.bw ) && std::isfinite( tr.bh ) &&
+               std::isfinite( tr.vx ) && std::isfinite( tr.vy );
+    }
+
+    uint32_t read_self_rss_kib() noexcept
+    {
+        const long ps = ::sysconf( _SC_PAGESIZE );
+        const uint64_t page_kib = ( ps >= 1024 ) ? static_cast<uint64_t>( ps / 1024 ) : 4uLL;
+        const int fd = ::open( "/proc/self/statm", O_RDONLY | O_NONBLOCK | O_CLOEXEC );
+        if ( fd < 0 )
+            return 0u;
+        std::array<char, 128u> buf {};
+        const ssize_t n = ::read( fd, buf.data(), buf.size() - 1u );
+        ::close( fd );
+        if ( n <= 0 )
+            return 0u;
+        const std::string_view sv( buf.data(), static_cast<std::size_t>( n ) );
+        const std::size_t sp1 = sv.find( ' ' );
+        if ( sp1 == std::string_view::npos )
+            return 0u;
+        std::size_t pos = sp1 + 1u;
+        while ( pos < sv.size() && sv[pos] == ' ' )
+            ++pos;
+        std::size_t end = pos;
+        while ( end < sv.size() && sv[end] >= '0' && sv[end] <= '9' )
+            ++end;
+        if ( end <= pos )
+            return 0u;
+        uint64_t resident_pages = 0uLL;
+        const auto res = std::from_chars( sv.data() + pos, sv.data() + end, resident_pages );
+        if ( res.ec != std::errc {} )
+            return 0u;
+        const uint64_t kib = resident_pages * page_kib;
+        const uint64_t hi = static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() );
+        return static_cast<uint32_t>( std::min( kib, hi ) );
+    }
+
+    bool select_foa_target( const DetList& dets,
+                            const TrajList& trajs,
+                            const float inv_w,
+                            const float inv_h,
+                            const light_ai::vision::FoaConfig& cfg,
+                            light_ai::vision::FoaPose& out_pose,
+                            float& out_conf ) noexcept
+    {
+        float best_conf = -1.0f;
+        const Detection* best_det = nullptr;
+        const std::size_t det_count = ( dets.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( dets.n ), dets.d.size() ) : 0u;
+        for ( std::size_t i = 0u; i < det_count; ++i )
+        {
+            const Detection& d = dets.d[i];
+            if ( det_usable( d ) && det_finite( d ) && d.conf > best_conf )
+            {
+                best_conf = d.conf;
+                best_det = &d;
+            }
+        }
+        if ( best_det != nullptr )
+        {
+            out_pose.cx = std::clamp( ( best_det->x + 0.5f * best_det->w ) * inv_w, 0.0f, 1.0f );
+            out_pose.cy = std::clamp( ( best_det->y + 0.5f * best_det->h ) * inv_h, 0.0f, 1.0f );
+            const float rel = std::max( best_det->w * inv_w, best_det->h * inv_h ) * 2.0f;
+            out_pose.scale = std::clamp( rel, cfg.min_scale, cfg.max_scale );
+            out_conf = std::clamp( best_det->conf, 0.0f, 1.0f );
+            return true;
+        }
+        const std::size_t traj_count = ( trajs.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( trajs.n ), trajs.d.size() ) : 0u;
+        for ( std::size_t i = 0u; i < traj_count; ++i )
+        {
+            const TrackState& tr = trajs.d[i];
+            if ( tr.state != TRACK_CONF || !track_finite( tr ) || tr.bw <= 0.0f || tr.bh <= 0.0f )
+                continue;
+            out_pose.cx = std::clamp( tr.cx * inv_w, 0.0f, 1.0f );
+            out_pose.cy = std::clamp( tr.cy * inv_h, 0.0f, 1.0f );
+            const float rel = std::max( tr.bw * inv_w, tr.bh * inv_h ) * 2.0f;
+            out_pose.scale = std::clamp( rel, cfg.min_scale, cfg.max_scale );
+            out_conf = 0.75f;
+            return true;
+        }
+        return false;
+    }
+
+    void build_scene_feature_vector( const DetList& dets,
+                                     const TrajList& trajs,
+                                     const FrameView& view,
+                                     std::array<float, light_ai::vision::kVisionSdrDim>& out_emb ) noexcept
+    {
+        static_assert( light_ai::vision::kVisionSdrDim >= 256u, "scene feature vector requires >= 256 dims" );
+        out_emb.fill( 0.0f );
+        const float inv_w = ( view.src_w > 0 ) ? ( 1.0f / static_cast<float>( view.src_w ) ) : 0.0f;
+        const float inv_h = ( view.src_h > 0 ) ? ( 1.0f / static_cast<float>( view.src_h ) ) : 0.0f;
+        if ( inv_w <= 0.0f || inv_h <= 0.0f )
+            return;
+
+        // Deterministic 256-dim scene descriptor: [0..127] class/spatial energy from detections,
+        // [128..255] motion/velocity & spatial occupancy from confirmed tracks (zero heap).
+        const std::size_t det_count = ( dets.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( dets.n ), dets.d.size() ) : 0u;
+        for ( std::size_t i = 0u; i < det_count; ++i )
+        {
+            const Detection& d = dets.d[i];
+            if ( !det_usable( d ) || !det_finite( d ) )
+                continue;
+            const std::size_t cls_bin = static_cast<std::size_t>( std::max( 0, d.cls ) ) % 64u;
+            const float cx = std::clamp( ( d.x + 0.5f * d.w ) * inv_w, 0.0f, 1.0f );
+            const float cy = std::clamp( ( d.y + 0.5f * d.h ) * inv_h, 0.0f, 1.0f );
+            const std::size_t gx = std::min<std::size_t>( 7u, static_cast<std::size_t>( cx * 8.0f ) );
+            const std::size_t gy = std::min<std::size_t>( 7u, static_cast<std::size_t>( cy * 8.0f ) );
+            out_emb[cls_bin] += d.conf;
+            out_emb[64u + gy * 8u + gx] += d.conf;
+        }
+        const std::size_t traj_count = ( trajs.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( trajs.n ), trajs.d.size() ) : 0u;
+        for ( std::size_t i = 0u; i < traj_count; ++i )
+        {
+            const TrackState& tr = trajs.d[i];
+            if ( tr.state != TRACK_CONF || !track_finite( tr ) )
+                continue;
+            const std::size_t slot = ( i % 16u ) * 8u;
+            out_emb[128u + slot + 0u] = std::clamp( tr.cx * inv_w, 0.0f, 1.0f );
+            out_emb[128u + slot + 1u] = std::clamp( tr.cy * inv_h, 0.0f, 1.0f );
+            out_emb[128u + slot + 2u] = std::clamp( tr.bw * inv_w, 0.0f, 1.0f );
+            out_emb[128u + slot + 3u] = std::clamp( tr.bh * inv_h, 0.0f, 1.0f );
+            out_emb[128u + slot + 4u] = std::clamp( tr.vx * inv_w, -2.0f, 2.0f );
+            out_emb[128u + slot + 5u] = std::clamp( tr.vy * inv_h, -2.0f, 2.0f );
+            out_emb[128u + slot + 6u] = 1.0f;
+            out_emb[128u + slot + 7u] = std::clamp( static_cast<float>( tr.n_pts ) * 0.05f, 0.0f, 1.0f );
+        }
+    }
 }  // namespace
 
 Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
@@ -117,7 +260,109 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
     }
     const LbGeom enc_lb = initial_enc_band( enc_src_w, enc_src_h, model_w, model_h, enc_rot_auto );
     output_.init( cfg_.stream, tensors, model_w, model_h, enc_lb, sources_.size() );
+    init_vision_stages( model_w, model_h );
     throw_on( bio_.init(), "bio_runtime_init" );
+}
+
+void Pipeline::init_vision_stages( const int model_w, const int model_h ) noexcept
+{
+    if ( model_w >= 2 && model_h >= 2 )
+    {
+        light_ai::vision::FoaConfig fcfg {};
+        fcfg.src_w = ( sources_.size() >= 1 && sources_[0].live() && sources_[0].geom().w >= 2 ) ? sources_[0].geom().w
+                                                                                                 : model_w;
+        fcfg.src_h = ( sources_.size() >= 1 && sources_[0].live() && sources_[0].geom().h >= 2 ) ? sources_[0].geom().h
+                                                                                                 : model_h;
+        fcfg.dst_w = std::max( 68, std::min( model_w, 224 ) );
+        fcfg.dst_h = std::max( 68, std::min( model_h, 224 ) );
+        fcfg.dst_is_y8 = false;
+        const Status foa_st = foa_.init( fcfg );
+        foa_enabled_ = foa_st.ok();
+        if ( !foa_st.ok() )
+        {
+            try { log_.warn() << "pipeline: FoaController init skipped: " << foa_st << '\n'; }
+            catch ( const std::exception& ) {}
+        }
+    }
+
+    light_ai::vision::VisionSdrConfig scfg {};
+    scfg.input_dim = light_ai::vision::kVisionSdrDim;
+    scfg.k_active = light_ai::vision::kVisionSdrDefaultK;
+    scfg.npu_core_mask = rknn_tensor::kCoreMask01;
+    scfg.active_unit_mask = light_ai::vision::make_disjoint_vision_mask();
+    const Status sdr_st = vision_sdr_.configure( scfg );
+    vision_sdr_enabled_ = sdr_st.ok();
+    if ( !sdr_st.ok() )
+    {
+        try { log_.warn() << "pipeline: VisionSdrEncoder init skipped: " << sdr_st << '\n'; }
+        catch ( const std::exception& ) {}
+    }
+}
+
+void Pipeline::step_foa_from_frame( const FrameView& view, const int64_t pub_now_us ) noexcept
+{
+    if ( !foa_enabled_ || view.src_idx != 0 || pub_now_us <= 0 || view.src_w <= 0 || view.src_h <= 0 )
+        return;
+    const uint64_t now_u64 = static_cast<uint64_t>( pub_now_us );
+    if ( now_u64 < last_foa_us_ )
+        return;
+    last_foa_us_ = now_u64;
+
+    light_ai::vision::FoaStepInput in {};
+    in.now_us = now_u64;
+    in.frame_luma = 0.5f;
+    in.npu_overloaded = pool_.full();
+    in.has_cycle_latency = ( view.cap_us > 0 && pub_now_us >= view.cap_us );
+    in.cycle_latency_ms = in.has_cycle_latency ? static_cast<double>( pub_now_us - view.cap_us ) / 1000.0 : 0.0;
+    const float inv_w = 1.0f / static_cast<float>( view.src_w );
+    const float inv_h = 1.0f / static_cast<float>( view.src_h );
+    in.target_valid = select_foa_target( analytics_.dets(), analytics_.trajs(), inv_w, inv_h, foa_.config(),
+                                         in.target_pose, in.target_confidence );
+
+    light_ai::vision::FoaStepOutput out {};
+    if ( !foa_.step( in, out ).ok() )
+        return;
+    if ( out.fallback_reason != light_ai::vision::FoaFallbackReason::None || !out.latency_budget_ok ||
+         out.effective_gain < foa_.config().requested_gain )
+    {
+        ++foa_clamp_events_;
+    }
+}
+
+void Pipeline::encode_and_push_vision_spikes( const FrameView& view, const uint64_t capture_mono_ns ) noexcept
+{
+    if ( !bio_.enabled() || !vision_sdr_enabled_ || view.src_idx != 0 )
+        return;
+    std::array<float, light_ai::vision::kVisionSdrDim> emb {};
+    build_scene_feature_vector( analytics_.dets(), analytics_.trajs(), view, emb );
+
+    light_ai::vision::TaggedSdrCode sdr {};
+    if ( !vision_sdr_.encode_fp32( emb.data(), static_cast<uint32_t>( emb.size() ), ++vision_sdr_frame_seq_, sdr ).ok() )
+    {
+        bio_.note_sensory_spikes( capture_mono_ns, nullptr, nullptr, 0u );
+        return;
+    }
+    std::array<float, light_ai::vision::kVisionSdrDim> cortical_na {};
+    if ( !vision_sdr_.inject_into_cortical_current( sdr, cortical_na ).ok() )
+    {
+        bio_.note_sensory_spikes( capture_mono_ns, nullptr, nullptr, 0u );
+        return;
+    }
+
+    std::array<uint16_t, light_ai::app::kMaxSensorySpikes> idx_buf {};
+    std::array<float, light_ai::app::kMaxSensorySpikes> cur_buf {};
+    std::size_t n_spikes = 0u;
+    for ( uint16_t n = 0u; n < static_cast<uint16_t>( light_ai::app::kMaxSensorySpikes ); ++n )
+    {
+        const float cur = cortical_na[n];
+        if ( cur != 0.0f && std::isfinite( cur ) )
+        {
+            idx_buf[n_spikes] = n;
+            cur_buf[n_spikes] = cur;
+            ++n_spikes;
+        }
+    }
+    bio_.note_sensory_spikes( capture_mono_ns, idx_buf.data(), cur_buf.data(), n_spikes );
 }
 
 int64_t Pipeline::now_us() const noexcept
@@ -206,8 +451,55 @@ void Pipeline::poll_thermal_if_due( const PerfClock::time_point now ) noexcept
     thermal_polled_ = true;
     const uint64_t mono_ns = static_cast<uint64_t>( std::max<int64_t>( 0, steady_us( now ) ) ) * 1000uLL;
     const core::ThermalAction act = thermal_gov_.poll_once( mono_ns );
-    if ( act.request_bion_checkpoint && bio_.enabled() )
-        bio_.request_emergency_checkpoint();
+    last_thermal_action_ = act;
+    if ( act.level_changed )
+    {
+        try
+        {
+            log_.warn() << "thermal: level=" << static_cast<unsigned>( act.level )
+                        << " t_policy_c=" << act.t_policy_c
+                        << " target_fps=" << static_cast<unsigned>( act.target_vision_fps )
+                        << " freeze_bio=" << ( act.freeze_biocore_idle ? 1 : 0 ) << '\n';
+        }
+        catch ( const std::exception& ) {}
+    }
+    if ( bio_.enabled() )
+    {
+        const uint32_t rss_kib = read_self_rss_kib();
+        if ( rss_kib > 0u )
+            bio_.set_rss_kib( rss_kib );
+        bio_.note_thermal_action( act, thermal_gov_.last_sample() );
+        if ( act.request_bion_checkpoint )
+            bio_.request_emergency_checkpoint();
+    }
+}
+
+bool Pipeline::should_pace_thermal( const PerfClock::time_point now, int& ok ) noexcept
+{
+    if ( !thermal_polled_ )
+        return false;
+    if ( last_thermal_action_.freeze_biocore_idle || last_thermal_action_.target_vision_fps == 0u )
+    {
+        drain_done_slots( ok );
+        idle_perf();
+        std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+        return true;
+    }
+    if ( last_thermal_action_.target_vision_fps < 30u && has_dispatched_frame_ )
+    {
+        const double min_period_ms = 1000.0 / static_cast<double>( last_thermal_action_.target_vision_fps );
+        const double since_ms = ms_between( last_frame_dispatch_, now );
+        if ( since_ms < min_period_ms )
+        {
+            drain_done_slots( ok );
+            const double wait_ms = std::min( 20.0, min_period_ms - since_ms );
+            if ( wait_ms > 0.05 )
+                std::this_thread::sleep_for( std::chrono::microseconds( static_cast<int64_t>( wait_ms * 1000.0 ) ) );
+            idle_perf();
+            return true;
+        }
+    }
+    return false;
 }
 
 PerfClock::time_point Pipeline::common_perf() noexcept
@@ -250,6 +542,9 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
 {
     st = Status {};
     const auto t0 = clk::now();
+    if ( should_pace_thermal( t0, ok ) )
+        return stop_.requested() ? Step::Stop : Step::Skipped;
+
     EncodedFrame f {};
     const auto drain_fn = [this, &ok]() noexcept { drain_done_slots( ok ); };
     const auto idle_fn = [this]() noexcept {
@@ -306,6 +601,8 @@ Pipeline::Step Pipeline::step( int& ok, Status& st ) noexcept
         const int64_t cap_us = f.cap_us >= 0 ? f.cap_us : dq_us;
         pre_.frame_dispatch( pool_, slot, f.src, sources_[f.src], analytics_.next_frame_index( f.src ), fd_src, ts_us,
                              ms( t0, t1 ), ms( t1, t2 ), dq_us, cap_us );
+        last_frame_dispatch_ = clk::now();
+        has_dispatched_frame_ = true;
     }
     if ( pool_.size() == 1 )
         ok += publish_oldest();
@@ -397,6 +694,7 @@ int Pipeline::publish_oldest() noexcept
         const int64_t pub_now_us = steady_us( clk::now() );
         if ( res_.job.dq_us >= 0 && pub_now_us >= res_.job.dq_us )
             perf_.publish_latency( res_.job.src_idx, static_cast<double>( pub_now_us - res_.job.dq_us ) / 1000.0 );
+        step_foa_from_frame( view, pub_now_us );
         enc_ms = output_.publish_frame( res_.job.frame, view, analytics_.dets(), analytics_.trajs(),
                                         analytics_.tracker( res_.job.src_idx ), sources_.size(), defer_enc );
         if ( bio_.enabled() )
@@ -405,9 +703,9 @@ int Pipeline::publish_oldest() noexcept
             if ( view.cap_us > 0 )
             {
                 const uint64_t cap_ns = static_cast<uint64_t>( view.cap_us ) * 1000uLL;
-                // foa_clamp_events stays 0 until FoaController is instantiated in Pipeline.
-                bio_.note_vision_frame( cap_ns, vis.dropped_frames, vis.stale_frames, vis.vision_to_brain_p99_ms, 0u,
-                                        vis.vision_fps );
+                bio_.note_vision_frame( cap_ns, vis.dropped_frames, vis.stale_frames, vis.vision_to_brain_p99_ms,
+                                        foa_clamp_events_, vis.vision_fps );
+                encode_and_push_vision_spikes( view, cap_ns );
             }
         }
     }

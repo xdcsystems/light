@@ -103,6 +103,7 @@ struct BioConfig
     std::string emmc_backup_dir;                      // --bio-backup-dir: optional eMMC backup recovery dir
     std::string seed_genome_path;                     // --bio-seed-genome: optional read-only Gen-0 seed .bion
     std::string shm_name = "/light_ai_telemetry_v1";  // --bio-shm-name: POSIX SHM telemetry segment name
+    std::string core_ipc_shm_name = "/light_ai_core_ipc_v1";  // CoreIpcShm POSIX SHM name (empty = disabled)
     int cpu = 5;                                      // --bio-cpu: A76 core 4..7 (pipeline main uses 4)
     int rt_prio = 75;                                 // --bio-rt-prio: SCHED_FIFO 0..99 (0 = SCHED_OTHER)
     int step_ms = 20;                                 // --bio-step-ms: RT tick period 1..1000 ms (50 Hz default)

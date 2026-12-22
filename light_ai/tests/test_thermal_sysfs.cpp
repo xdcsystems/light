@@ -120,6 +120,7 @@ namespace
         CHECK_EQ( t, static_cast<uint8_t>( a1.level ), 1u );
         CHECK_STR_EQ( t, read_text_file( p4 ), "1800000" );
         CHECK_STR_EQ( t, read_text_file( p6 ), "1800000" );
+        CHECK( t, gov.last_sample().bigcore0_c > 70.0f && gov.last_sample().bigcore0_c < 72.0f );
 
         // Emergency via corrupted sensor -> fail-closed NaN + latched checkpoint
         write_text_file( root / "class/thermal/thermal_zone4/temp", "BAD\n" );

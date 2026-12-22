@@ -1,24 +1,36 @@
 // SPDX-License-Identifier: MIT
 // tests/test_bio_runtime_stage.cpp
-// Unit tests for BioRuntimeStage: opt-in disabled no-op, fail-closed validation, A76 RT loop,
-// POSIX SHM ABI v3 publication (verified through TelemetryShmReader + JSON), lock-free vision
-// telemetry monotonicity, and deterministic shutdown .bion A/B checkpoint + recovery round-trip.
+// Unit tests for BioRuntimeStage, .bion v16 non-downgrade recovery/export, live ABI v3 telemetry,
+// sensory spike BG-mask isolation, thermal L3 freeze, CoreIpcShm host/client, and CuriosityClient.
 
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include "app/bio_runtime_stage.hpp"
+#include "audio/curiosity_client.hpp"
+#include "biocore/cpu_neon_fp64_backend.hpp"
 #include "check.hpp"
+#include "core/bion_format_v16.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/log.hpp"
 #include "core/stop_flag.hpp"
+#include "core/thermal_policy.hpp"
 #include "shm_reader.hpp"
 #include "suites.hpp"
+#include "sys/core_ipc_shm.hpp"
 #include "telemetry_json.hpp"
 
 namespace
@@ -42,6 +54,17 @@ namespace
             waited += 5;
         }
         return stage.ticks_completed() >= target;
+    }
+
+    bool wait_for_snapshots( const light_ai::app::BioRuntimeStage& stage, const uint64_t target, const int max_ms )
+    {
+        int waited = 0;
+        while ( stage.snapshots_published() < target && waited < max_ms )
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+            waited += 5;
+        }
+        return stage.snapshots_published() >= target;
     }
 
     void check_disabled_and_validation( TestRun& t )
@@ -69,6 +92,7 @@ namespace
             cfg.enabled = true;
             cfg.state_dir = make_temp_state_dir( "invalid_shm" );
             cfg.shm_name = "no_leading_slash";
+            cfg.core_ipc_shm_name.clear();
             light_ai::app::BioRuntimeStage stage( cfg, stop, log );
             CHECK_EQ( t, stage.start().code(), Errc::Failed );
             CHECK_EQ( t, stage.init().code(), Errc::Invalid );
@@ -86,11 +110,13 @@ namespace
 
         const std::string state_dir = make_temp_state_dir( "lifecycle" );
         const std::string shm_name = "/light_ai_bio_rt_test_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_core_ipc_test_" + std::to_string( ::getpid() );
 
         BioConfig cfg {};
         cfg.enabled = true;
         cfg.state_dir = state_dir;
         cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name = core_ipc_name;
         cfg.cpu = 5;
         cfg.rt_prio = 0;  // SCHED_OTHER in host unit tests
         cfg.step_ms = 5;
@@ -99,7 +125,7 @@ namespace
         cfg.synapses = 64;
         cfg.unlink_shm_on_exit = true;
 
-        // Run 1: fresh state -> RT ticks -> SHM reader & JSON -> clean shutdown -> slot_A.bion gen 1.
+        // Run 1: fresh state -> sensory spikes + thermal L1/L3 -> SHM reader & JSON -> clean shutdown -> slot_A.bion gen 1.
         {
             light_ai::app::BioRuntimeStage stage( cfg, stop, log );
             CHECK( t, stage.init().ok() );
@@ -111,8 +137,27 @@ namespace
             stage.note_vision_frame( 1000000000uLL, 3u, 1u, 4.25f, 2u, 29.5f );
             // Non-monotonic timestamp must increment stale_frames and preserve monotonic capture_mono_ns.
             stage.note_vision_frame( 500000000uLL, 3u, 1u, 4.25f, 2u, 29.5f );
+
+            // Sensory spikes including out-of-range BG indices (>= 208) and NaN must be sanitized safely.
+            const std::array<uint16_t, 5u> sp_idx = { { 0u, 17u, 207u, 208u, 255u } };
+            const std::array<float, 5u> sp_cur = { { 0.5f, 0.25f, std::numeric_limits<float>::quiet_NaN(), 9.0f, 9.0f } };
+            stage.note_sensory_spikes( 1000000000uLL, sp_idx.data(), sp_cur.data(), sp_idx.size() );
+
+            core::ThermalAction act1 {};
+            act1.level = core::ThermalLevel::Throttle1;
+            act1.target_vision_fps = 18u;
+            act1.t_policy_c = 71.5f;
+            act1.ipc_update.thermal_level = 1u;
+            act1.ipc_update.pause_curiosity = 1u;
+            core::ThermalSample samp1 {};
+            samp1.soc_c = 71.5f;
+            samp1.gpu_c = 68.0f;
+            stage.set_rss_kib( 24576u );
+            stage.note_thermal_action( act1, samp1 );
+
             const uint64_t base_ticks = stage.ticks_completed();
-            CHECK( t, wait_for_ticks( stage, base_ticks + 2uLL, 2000 ) );
+            CHECK( t, wait_for_ticks( stage, base_ticks + 4uLL, 2000 ) );
+            CHECK( t, !stage.faulted() );
 
             telemetry::TelemetryShmReader reader( shm_name );
             ipc::TelemetrySnapshotShm snap {};
@@ -122,9 +167,23 @@ namespace
             CHECK_EQ( t, snap.abi_magic, ipc::kTelemetryMagic );
             CHECK_EQ( t, snap.abi_version, ipc::kTelemetryAbiVersion );
             CHECK( t, ( snap.ext_flags & ipc::kTelemExtInvariants ) != 0u );
+            CHECK( t, ( snap.ext_flags & ipc::kTelemExtBg ) != 0u );
+            CHECK( t, ( snap.ext_flags & ipc::kTelemExtCurator ) != 0u );
+            CHECK( t, ( snap.ext_flags & ipc::kTelemExtSocialReward ) != 0u );
             CHECK( t, ( snap.ext_flags & ipc::kTelemExtBionSlot ) != 0u );
             CHECK( t, ( snap.ext_flags & ipc::kTelemExtVision ) != 0u );
+            CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtTier1, 0u );
+            CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtVoice, 0u );
             CHECK_EQ( t, snap.active_neurons, static_cast<uint16_t>( 16u ) );
+            CHECK_EQ( t, static_cast<unsigned>( snap.thermal_level ), 1u );
+            CHECK_EQ( t, static_cast<unsigned>( snap.gov_state ), 1u );
+            CHECK_NEAR( t, snap.temp_soc_c, 71.5f, 1e-3f );
+            CHECK_NEAR( t, snap.temp_gpu_c, 68.0f, 1e-3f );
+            CHECK( t, std::isfinite( snap.rt_p99_jitter_ms ) && snap.rt_p99_jitter_ms >= 0.0f );
+            CHECK_EQ( t, snap.rss_core_kib, 24576u );
+            CHECK( t, snap.bg_theta_go > 0.0f );
+            CHECK( t, snap.curator_voice_energy > 0.0f );
+            CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
             CHECK_EQ( t, snap.vision_dropped_frames, 3u );
             CHECK_EQ( t, snap.vision_stale_frames, 2u );
             CHECK_NEAR( t, snap.vision_to_brain_p99_ms, 4.25f, 1e-4f );
@@ -137,6 +196,31 @@ namespace
             CHECK( t, json.find( R"("vision":{"dropped_frames":3,"stale_frames":2)" ) != std::string::npos );
             CHECK( t, json.find( R"("foa_clamp_events":2)" ) != std::string::npos );
 
+            // Thermal L3 Emergency freeze: ticks stop advancing while snapshots keep publishing with time_scale=0.
+            core::ThermalAction act3 {};
+            act3.level = core::ThermalLevel::Emergency;
+            act3.freeze_biocore_idle = true;
+            act3.target_vision_fps = 0u;
+            act3.t_policy_c = 86.0f;
+            act3.ipc_update.thermal_level = 3u;
+            act3.ipc_update.pause_curiosity = 1u;
+            act3.ipc_update.pause_voice = 1u;
+            core::ThermalSample samp3 {};
+            samp3.soc_c = 86.0f;
+            samp3.gpu_c = 82.0f;
+            stage.note_thermal_action( act3, samp3 );
+            CHECK( t, stage.thermal_frozen() );
+            const uint64_t snap_before = stage.snapshots_published();
+            CHECK( t, wait_for_snapshots( stage, snap_before + 3uLL, 2000 ) );
+            const uint64_t ticks_frozen_a = stage.ticks_completed();
+            CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 2uLL, 2000 ) );
+            CHECK_EQ( t, stage.ticks_completed(), ticks_frozen_a );
+            CHECK( t, reader.read_snapshot( 3000000000uLL, snap, attached ).ok() );
+            CHECK_EQ( t, static_cast<unsigned>( snap.thermal_level ), 3u );
+            CHECK_EQ( t, static_cast<unsigned>( snap.bio_phase ),
+                      static_cast<unsigned>( ipc::BioPhase::DegradedFreeze ) );
+            CHECK_NEAR( t, snap.biocore_time_scale, 0.0f, 1e-6f );
+
             CHECK( t, stage.shutdown().ok() );
             CHECK( t, stage.shutdown_completed() );
             CHECK( t, !stage.running() );
@@ -144,7 +228,6 @@ namespace
                       static_cast<unsigned>( biocore::BionSlotId::SlotA ) );
             CHECK_EQ( t, stage.active_bion_generation(), 1uLL );
             CHECK( t, std::filesystem::exists( std::filesystem::path( state_dir ) / "slot_A.bion" ) );
-            // Idempotent second shutdown.
             CHECK( t, stage.shutdown().ok() );
         }
 
@@ -165,10 +248,311 @@ namespace
         std::error_code ec;
         std::filesystem::remove_all( state_dir, ec );
     }
+
+    void check_bion_v16_recovery_and_no_downgrade( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+
+        const std::string state_dir = make_temp_state_dir( "v16_roundtrip" );
+        std::filesystem::create_directories( state_dir );
+        const std::string shm_name = "/light_ai_bio_v16_test_" + std::to_string( ::getpid() );
+
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 16u;
+        bcfg.active_compartments = 48u;
+        bcfg.active_synapses = 64u;
+        CHECK( t, backend.init( bcfg ).ok() );
+
+        bion::BionHorizonContract hc_in {};
+        hc_in.certified_step_start = 0uLL;
+        hc_in.valid_horizon_steps = 12000uLL;
+        hc_in.current_step_idx = 0uLL;
+        hc_in.dt_sec = 0.00005;
+        hc_in.max_ion_drift_certified = 1.0e-12;
+        hc_in.snapshot_reason = bion::kSnapshotNormal;
+        hc_in.backend_pair_mask = bion::kBackendPairCpuA55VsA76;
+        CHECK( t, bion::validate_horizon_contract( hc_in ).ok() );
+
+        std::vector<uint8_t> v15_bytes;
+        CHECK( t, backend.export_bion_v15_with_horizon( 5uLL, 1700000000000000000uLL, hc_in, v15_bytes ).ok() );
+
+        const std::array<uint8_t, 16u> csr_blob = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } };
+        std::array<uint8_t, 4u * bion::kTier1SoaStateBytesPerNeuron + bion::kTier1MetaR2Bytes> adex_blob {};
+        adex_blob.fill( 0x5Au );
+        bion::Tier1SchemaMetaV16R2 meta {};
+        meta.tier1_neurons = 4u;
+        meta.tier1_synapses = 8u;
+        bion::serialize_tier1_meta_r2_le( meta, adex_blob.data() + ( adex_blob.size() - bion::kTier1MetaR2Bytes ) );
+        std::array<uint8_t, 8u * bion::kTier1SoaSynBytesPerEdge> shadow_blob {};
+        shadow_blob.fill( 0xA5u );
+
+        bion::Tier1SectionBlobs blobs {};
+        blobs.csr_data = csr_blob.data();
+        blobs.csr_bytes = csr_blob.size();
+        blobs.adex_data = adex_blob.data();
+        blobs.adex_bytes = adex_blob.size();
+        blobs.shadow_data = shadow_blob.data();
+        blobs.shadow_bytes = shadow_blob.size();
+
+        const std::array<uint32_t, 3u> flags = { { 0u, bion::kSecFlagTier1SoaInt16R2, 0u } };
+        // Verify zero error-path mutation and aliasing rejection on rewrap_v15_to_v16_preserving_flags.
+        std::vector<uint8_t> sentinel = { 0xDEu, 0xADu, 0xBEu, 0xEFu };
+        bion::Tier1SectionBlobs bad_blobs = blobs;
+        bad_blobs.adex_bytes = 3u;
+        CHECK( t, !bion::rewrap_v15_to_v16_preserving_flags( v15_bytes.data(), v15_bytes.size(), bad_blobs, flags, sentinel ).ok() );
+        CHECK_EQ( t, sentinel.size(), 4u );
+        CHECK_EQ( t, sentinel[0], 0xDEu );
+        CHECK( t, !bion::rewrap_v15_to_v16_preserving_flags( v15_bytes.data(), v15_bytes.size(), blobs, flags, v15_bytes ).ok() );
+
+        std::vector<uint8_t> v16_bytes;
+        CHECK( t, bion::rewrap_v15_to_v16_preserving_flags( v15_bytes.data(), v15_bytes.size(), blobs, flags, v16_bytes ).ok() );
+        CHECK( t, bion::validate_file_v16( v16_bytes.data(), v16_bytes.size() ).ok() );
+
+        const std::filesystem::path slot_a = std::filesystem::path( state_dir ) / "slot_A.bion";
+        {
+            std::ofstream ofs( slot_a, std::ios::binary );
+            ofs.write( reinterpret_cast<const char*>( v16_bytes.data() ), static_cast<std::streamsize>( v16_bytes.size() ) );
+        }
+
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = state_dir;
+        cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.cpu = 5;
+        cfg.rt_prio = 0;
+        cfg.step_ms = 5;
+        cfg.unlink_shm_on_exit = true;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK_EQ( t, static_cast<unsigned>( stage.active_bion_format() ),
+                      static_cast<unsigned>( bion::BionFormatTag::V16 ) );
+            CHECK_EQ( t, stage.active_bion_generation(), 5uLL );
+            CHECK( t, stage.start().ok() );
+            CHECK( t, wait_for_ticks( stage, 2uLL, 2000 ) );
+            CHECK( t, stage.shutdown().ok() );
+            CHECK_EQ( t, stage.active_bion_generation(), 6uLL );
+        }
+
+        const std::filesystem::path slot_b = std::filesystem::path( state_dir ) / "slot_B.bion";
+        CHECK( t, std::filesystem::exists( slot_b ) );
+        std::ifstream ifs( slot_b, std::ios::binary | std::ios::ate );
+        const std::streamsize sz = ifs.tellg();
+        ifs.seekg( 0 );
+        std::vector<uint8_t> out_bytes( static_cast<std::size_t>( sz > 0 ? sz : 0 ) );
+        if ( sz > 0 )
+            ifs.read( reinterpret_cast<char*>( out_bytes.data() ), sz );
+
+        CHECK_EQ( t, static_cast<unsigned>( bion::detect_bion_version( out_bytes.data(), out_bytes.size() ) ),
+                  static_cast<unsigned>( bion::BionFormatTag::V16 ) );
+        CHECK( t, bion::validate_file_v16( out_bytes.data(), out_bytes.size() ).ok() );
+        bool meta_present = false;
+        bion::Tier1SchemaMetaV16R2 meta_out {};
+        CHECK( t, bion::extract_tier1_meta_v16( out_bytes.data(), out_bytes.size(), meta_present, meta_out ).ok() );
+        CHECK( t, meta_present );
+        CHECK_EQ( t, meta_out.tier1_neurons, 4u );
+        CHECK_EQ( t, meta_out.tier1_synapses, 8u );
+        bool hc_present = false;
+        bion::BionHorizonContract hc_out {};
+        CHECK( t, bion::extract_horizon_contract_v16( out_bytes.data(), out_bytes.size(), hc_present, hc_out ).ok() );
+        CHECK( t, hc_present );
+        CHECK_EQ( t, hc_out.valid_horizon_steps, 12000uLL );
+
+        std::error_code ec;
+        std::filesystem::remove_all( state_dir, ec );
+    }
+
+    void check_core_ipc_shm_and_curiosity_client( TestRun& t )
+    {
+        const std::string shm_name = "/light_ai_core_ipc_unit_" + std::to_string( ::getpid() );
+        light_ai::sys::CoreIpcShmClient client;
+        CHECK( t, !client.try_attach( shm_name ) );
+
+        light_ai::sys::CoreIpcShmHost host;
+        CHECK( t, host.open( shm_name, true ).ok() );
+        CHECK( t, client.try_attach( shm_name ) );
+
+        host.publish_core_state( 12345uLL, static_cast<uint32_t>( ipc::BioPhase::SleepConsolidation ), 0u, 1u );
+        ipc::ThermalPolicyUpdate upd {};
+        upd.ts_mono_ns = 12345uLL;
+        upd.thermal_level = 1u;
+        upd.pause_curiosity = 1u;
+        upd.pause_voice = 0u;
+        CHECK( t, host.push_thermal_policy( upd ) );
+
+        uint32_t bio_phase = 0u;
+        uint32_t thermal_level = 0u;
+        bool pause_curiosity = false;
+        bool pause_voice = false;
+        client.poll_core_state( bio_phase, thermal_level, pause_curiosity, pause_voice );
+        CHECK_EQ( t, bio_phase, static_cast<uint32_t>( ipc::BioPhase::SleepConsolidation ) );
+        CHECK_EQ( t, thermal_level, 1u );
+        CHECK( t, pause_curiosity );
+        CHECK( t, !pause_voice );
+
+        client.publish_voice_state( 54321uLL, static_cast<uint32_t>( ipc::DialogFsmState::Speaking ), true, true );
+        uint32_t dialog_fsm = 0u;
+        uint32_t curio_en = 0u;
+        uint32_t curio_facts = 0u;
+        uint32_t barge_seq = 0u;
+        uint32_t kws_seq = 0u;
+        host.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
+        CHECK_EQ( t, dialog_fsm, static_cast<uint32_t>( ipc::DialogFsmState::Speaking ) );
+        CHECK_EQ( t, barge_seq, 1u );
+        CHECK_EQ( t, kws_seq, 1u );
+
+        // Verify host restart (unlink + recreate new inode) is detected by verify_or_reattach().
+        host.close();
+        CHECK( t, !client.verify_or_reattach( 2000000000uLL ) );
+        CHECK( t, !client.is_attached() );
+        CHECK( t, host.open( shm_name, true ).ok() );
+        CHECK( t, client.try_attach( shm_name ) );
+        host.publish_core_state( 2000000100uLL, static_cast<uint32_t>( ipc::BioPhase::Awake ), 0u, 3u );
+        client.poll_core_state( bio_phase, thermal_level, pause_curiosity, pause_voice );
+        CHECK_EQ( t, thermal_level, 3u );
+        CHECK( t, pause_curiosity );
+        CHECK( t, pause_voice );
+
+        // Verify same_inode == false auto-reattach (host unlink + recreate before verify_or_reattach).
+        host.close();
+        CHECK( t, host.open( shm_name, true ).ok() );
+        CHECK( t, client.verify_or_reattach( 4000000000uLL ) );
+        CHECK( t, client.is_attached() );
+        host.publish_core_state( 4000000100uLL, static_cast<uint32_t>( ipc::BioPhase::Awake ), 0u, 0u );
+        client.poll_core_state( bio_phase, thermal_level, pause_curiosity, pause_voice );
+        CHECK_EQ( t, thermal_level, 0u );
+        CHECK( t, !pause_curiosity );
+        CHECK( t, !pause_voice );
+
+        client.detach();
+        host.close();
+
+        // CuriosityClient AF_UNIX SOCK_SEQPACKET abort framing test.
+        const std::string sock_path = "/tmp/light_ai_curio_client_" + std::to_string( ::getpid() ) + ".sock";
+        ::unlink( sock_path.c_str() );
+        const int lfd = ::socket( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0 );
+        CHECK( t, lfd >= 0 );
+        sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::strncpy( addr.sun_path, sock_path.c_str(), sizeof( addr.sun_path ) - 1u );
+        CHECK( t, ::bind( lfd, reinterpret_cast<const sockaddr*>( &addr ), sizeof( addr ) ) == 0 );
+        CHECK( t, ::listen( lfd, 4 ) == 0 );
+
+        light_ai::audio::CuriosityClient cclient;
+        CHECK( t, cclient.configure( sock_path ) );
+        CHECK( t, cclient.send_abort_all( 999999uLL, light_ai::audio::CurioAbortReason::BargeIn ) );
+        CHECK_EQ( t, cclient.aborts_sent(), 1uLL );
+
+        const int cfd = ::accept4( lfd, nullptr, nullptr, SOCK_CLOEXEC );
+        CHECK( t, cfd >= 0 );
+        std::array<uint8_t, 64u> rx {};
+        const ssize_t n = ::recv( cfd, rx.data(), rx.size(), 0 );
+        ::close( cfd );
+
+        CHECK_EQ( t, n, static_cast<ssize_t>( sizeof( ipc::CurioHeader ) + sizeof( ipc::CurioCmdAbortAll ) ) );
+        ipc::CurioHeader hdr {};
+        ipc::CurioCmdAbortAll cmd {};
+        std::memcpy( &hdr, rx.data(), sizeof( hdr ) );
+        std::memcpy( &cmd, rx.data() + sizeof( hdr ), sizeof( cmd ) );
+        CHECK_EQ( t, hdr.magic, ipc::kCurioMagic );
+        CHECK_EQ( t, hdr.msg_type, static_cast<uint16_t>( ipc::CurioMsgType::CmdAbortAll ) );
+        CHECK_EQ( t, hdr.crc32c, ipc::curio_header_crc32c( hdr, &cmd, sizeof( cmd ) ) );
+        CHECK_EQ( t, cmd.reason_code, static_cast<uint32_t>( light_ai::audio::CurioAbortReason::BargeIn ) );
+
+        // CuriosityClient::ping() round-trip via background responder thread.
+        std::thread pong_srv( [lfd]() {
+            const int pfd = ::accept4( lfd, nullptr, nullptr, SOCK_CLOEXEC );
+            if ( pfd < 0 )
+                return;
+            std::array<uint8_t, 64u> req_buf {};
+            const ssize_t rn = ::recv( pfd, req_buf.data(), req_buf.size(), 0 );
+            if ( rn == static_cast<ssize_t>( sizeof( ipc::CurioHeader ) + sizeof( ipc::CurioPingPong ) ) )
+            {
+                ipc::CurioHeader rhdr {};
+                std::memcpy( &rhdr, req_buf.data(), sizeof( rhdr ) );
+                ipc::CurioPingPong pong {};
+                pong.ts_mono_ns = 777777uLL;
+                pong.worker_rss_kib = 4096u;
+                pong.active_requests = 2u;
+                rhdr.msg_type = static_cast<uint16_t>( ipc::CurioMsgType::RespPong );
+                rhdr.payload_len = sizeof( pong );
+                rhdr.crc32c = ipc::curio_header_crc32c( rhdr, &pong, sizeof( pong ) );
+                std::array<uint8_t, sizeof( ipc::CurioHeader ) + sizeof( ipc::CurioPingPong )> out_buf {};
+                std::memcpy( out_buf.data(), &rhdr, sizeof( rhdr ) );
+                std::memcpy( out_buf.data() + sizeof( rhdr ), &pong, sizeof( pong ) );
+                static_cast<void>( ::send( pfd, out_buf.data(), out_buf.size(), MSG_NOSIGNAL ) );
+            }
+            ::close( pfd );
+        } );
+        ipc::CurioPingPong pong_out {};
+        CHECK( t, cclient.ping( 555555uLL, pong_out, 500 ) );
+        pong_srv.join();
+        CHECK_EQ( t, pong_out.worker_rss_kib, 4096u );
+        CHECK_EQ( t, pong_out.active_requests, 2u );
+
+        ::close( lfd );
+        ::unlink( sock_path.c_str() );
+    }
+
+    void check_noalloc_rewrap_and_client_hardening( TestRun& t )
+    {
+        // CuriosityClient::configure() must reject embedded NUL and preserve prior valid state on error.
+        light_ai::audio::CuriosityClient client;
+        CHECK( t, client.configure( "/tmp/valid_curio.sock" ) );
+        CHECK( t, client.configured() );
+        const std::string nul_path( "/tmp/bad\0sock", 13u );
+        CHECK( t, !client.configure( nul_path ) );
+        CHECK( t, !client.configure( "" ) );
+        CHECK( t, client.configured() );
+
+        // Zero-allocation rewrap_v15_to_v16_preserving_flags_noalloc: fails with NoSpace when undersized,
+        // succeeds with zero reallocation when scratch is pre-reserved.
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 16u;
+        bcfg.active_compartments = 32u;
+        bcfg.active_synapses = 32u;
+        CHECK( t, backend.init( bcfg ).ok() );
+        std::vector<uint8_t> v15_buf;
+        CHECK( t, backend.export_bion_v15( 1uLL, 1000000uLL, v15_buf ).ok() );
+
+        const std::array<uint8_t, 64u> csr_blob { 0x11u, 0x22u, 0x33u };
+        bion::Tier1SectionBlobs blobs {};
+        blobs.csr_data = csr_blob.data();
+        blobs.csr_bytes = csr_blob.size();
+        const std::array<uint32_t, 3u> flags { 0x00u, 0x00u, 0x00u };
+
+        std::vector<uint8_t> tiny_scratch;
+        std::vector<uint8_t> out_v16 { 0xAAu, 0xBBu };
+        const Status no_space_st = bion::rewrap_v15_to_v16_preserving_flags_noalloc(
+            v15_buf.data(), v15_buf.size(), blobs, flags, tiny_scratch, out_v16 );
+        CHECK_EQ( t, static_cast<int>( no_space_st.code() ), static_cast<int>( Errc::NoMemory ) );
+        CHECK_EQ( t, out_v16.size(), 2u );
+        CHECK_EQ( t, out_v16[0], static_cast<uint8_t>( 0xAAu ) );
+
+        std::vector<uint8_t> prealloc_scratch;
+        prealloc_scratch.reserve( v15_buf.size() + 65536u );
+        const std::size_t cap_before = prealloc_scratch.capacity();
+        const Status ok_st = bion::rewrap_v15_to_v16_preserving_flags_noalloc(
+            v15_buf.data(), v15_buf.size(), blobs, flags, prealloc_scratch, out_v16 );
+        CHECK( t, ok_st.ok() );
+        CHECK_EQ( t, out_v16.capacity(), cap_before );
+        CHECK( t, bion::validate_file_v16( out_v16.data(), out_v16.size() ).ok() );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
 {
     check_disabled_and_validation( t );
     check_rt_lifecycle_shm_and_ab_recovery( t );
+    check_bion_v16_recovery_and_no_downgrade( t );
+    check_core_ipc_shm_and_curiosity_client( t );
+    check_noalloc_rewrap_and_client_hardening( t );
 }
+

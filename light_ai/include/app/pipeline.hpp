@@ -14,6 +14,7 @@
 #include "core/perf_reporter.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
+#include "core/thermal_policy.hpp"
 #include "core/timings.hpp"
 #include "core/vision_telemetry_tracker.hpp"
 #include "npu/inference_pool.hpp"
@@ -22,6 +23,8 @@
 #include "render/overlay_sink.hpp"
 #include "sys/sd_watchdog.hpp"
 #include "sys/thermal_sysfs.hpp"
+#include "vision/vision_foa_loop.hpp"
+#include "vision/vision_latent_sdr.hpp"
 
 class Pipeline : private NonMovable<Pipeline>
 {
@@ -68,6 +71,10 @@ private:
     // step()'s exit for a failed frame (f.st): Fatal with st filled, else Skipped after step_done_perf( t0 ).
     Step fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st, bool count_drop ) noexcept;
     void poll_thermal_if_due( PerfClock::time_point now ) noexcept;
+    bool should_pace_thermal( PerfClock::time_point now, int& ok ) noexcept;
+    void init_vision_stages( int model_w, int model_h ) noexcept;
+    void step_foa_from_frame( const FrameView& view, int64_t pub_now_us ) noexcept;
+    void encode_and_push_vision_spikes( const FrameView& view, uint64_t capture_mono_ns ) noexcept;
     // The per-step upkeep of idle_perf() and step_done_perf(): watchdog ping, RT fault sample; returns now.
     PerfClock::time_point common_perf() noexcept;
     void step_done_perf( PerfClock::time_point t0 ) noexcept;
@@ -100,6 +107,16 @@ private:
     light_ai::app::BioRuntimeStage bio_;
     core::VisionTelemetryTracker vision_telem_ {};
     light_ai::sys::ThermalSysfs thermal_gov_ {};
+    core::ThermalAction last_thermal_action_ {};
     PerfClock::time_point last_thermal_poll_ {};
+    PerfClock::time_point last_frame_dispatch_ {};
     bool thermal_polled_ = false;
+    bool has_dispatched_frame_ = false;
+    light_ai::vision::FoaController foa_ {};
+    light_ai::vision::VisionSdrEncoder vision_sdr_ {};
+    bool foa_enabled_ = false;
+    bool vision_sdr_enabled_ = false;
+    uint32_t foa_clamp_events_ = 0u;
+    uint64_t last_foa_us_ = 0uLL;
+    uint32_t vision_sdr_frame_seq_ = 0u;
 };

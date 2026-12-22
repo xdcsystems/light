@@ -154,4 +154,34 @@ namespace bion
 
     // Explicit fail-closed helper for any v16 -> v15 downgrade attempt.
     Status reject_v16_to_v15_downgrade( const uint8_t* src, uint64_t src_len ) noexcept;
+
+    // Startup recovery helper (off-RT): validates a .bion v16 file, extracts its 5 Tier-0
+    // sections into a valid .bion v15 byte image for CpuNeonFp64Backend::import_bion_v15(),
+    // and preserves raw Tier-1 sections [5..7] plus their section flags (incl. kSecFlagTier1SoaInt16R2).
+    // Zero error-path mutation on failure.
+    Status extract_v16_tier0_as_v15( const uint8_t* src_v16,
+                                     uint64_t src_len,
+                                     std::vector<uint8_t>& out_v15,
+                                     std::array<std::vector<uint8_t>, 3>& out_tier1_sections,
+                                     std::array<uint32_t, 3>& out_tier1_flags ) noexcept;
+
+    // Re-wraps a freshly exported .bion v15 Tier-0 image with preserved Tier-1 sections [5..7]
+    // and their exact section flags into a valid .bion v16 image (zero v16->v15 downgrade).
+    // Stages into a local buffer and swaps into out_v16 ONLY after validate_file_v16() succeeds
+    // (guarantees zero error-path mutation and rejects aliased src_v15/out_v16).
+    Status rewrap_v15_to_v16_preserving_flags( const uint8_t* src_v15,
+                                               uint64_t src_len,
+                                               const Tier1SectionBlobs& tier1,
+                                               const std::array<uint32_t, 3>& tier1_flags,
+                                               std::vector<uint8_t>& out_v16 ) noexcept;
+
+    // Zero-allocation RT-safe variant: writes into caller's pre-reserved scratch_v16
+    // (returns Errc::NoMemory if scratch_v16.capacity() is insufficient, never allocates)
+    // and O(1)-swaps into out_v16 ONLY after validate_file_v16() succeeds.
+    Status rewrap_v15_to_v16_preserving_flags_noalloc( const uint8_t* src_v15,
+                                                       uint64_t src_len,
+                                                       const Tier1SectionBlobs& tier1,
+                                                       const std::array<uint32_t, 3>& tier1_flags,
+                                                       std::vector<uint8_t>& scratch_v16,
+                                                       std::vector<uint8_t>& out_v16 ) noexcept;
 }  // namespace bion

@@ -230,6 +230,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/sys/rpath_verify.cpp
     ${LIGHT_AI_ROOT}/src/sys/meminfo_preflight.cpp
     ${LIGHT_AI_ROOT}/src/sys/thermal_sysfs.cpp
+    ${LIGHT_AI_ROOT}/src/sys/core_ipc_shm.cpp
+    ${LIGHT_AI_ROOT}/src/audio/curiosity_client.cpp
     ${LIGHT_AI_ROOT}/src/core/timings.cpp
     ${LIGHT_AI_ROOT}/src/app/console_reporter.cpp
     ${LIGHT_AI_ROOT}/src/npu/cal_dumper.cpp

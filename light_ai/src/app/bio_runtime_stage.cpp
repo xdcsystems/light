@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // src/app/bio_runtime_stage.cpp
-// BioEngine A76 RT runtime stage: startup Recovery Ladder, POSIX SHM ABI v3 telemetry writer,
-// SCHED_FIFO | SCHED_RESET_ON_FORK A76 execution loop, and deterministic shutdown checkpoint.
+// BioEngine A76 RT runtime stage: startup Recovery Ladder (.bion v15 & v16), POSIX SHM ABI v3
+// telemetry writer, CoreIpcShm host, lock-free sensory spike & thermal handoff, SCHED_FIFO A76 loop,
+// and deterministic shutdown checkpoint without v16->v15 downgrade.
 
 #include <algorithm>
-#include <atomic>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,11 +17,13 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "app/bio_runtime_stage.hpp"
+#include "biocore/basal_ganglia.hpp"
 #include "sys/cpu_affinity.hpp"
 
 namespace light_ai::app
@@ -48,18 +52,6 @@ namespace light_ai::app
             return static_cast<uint64_t>( ts.tv_sec ) * kNsPerSec + static_cast<uint64_t>( ts.tv_nsec );
         }
 
-        void sleep_monotonic_ns( const uint64_t duration_ns ) noexcept
-        {
-            if ( duration_ns == 0uLL )
-                return;
-            struct timespec req {};
-            req.tv_sec = static_cast<time_t>( duration_ns / kNsPerSec );
-            req.tv_nsec = static_cast<long>( duration_ns % kNsPerSec );
-            struct timespec rem {};
-            while ( ::clock_nanosleep( CLOCK_MONOTONIC, 0, &req, &rem ) == EINTR )
-                req = rem;
-        }
-
         biocore::BionAbConfig make_ab_config( const BioConfig& cfg )
         {
             biocore::BionAbConfig ab {};
@@ -69,13 +61,6 @@ namespace light_ai::app
             ab.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
             ab.min_free_margin_bytes = biocore::kBionMinFreeMarginBytes;
             return ab;
-        }
-
-        bool is_valid_shm_name( const std::string& name ) noexcept
-        {
-            if ( name.size() < 2u || name[0] != '/' )
-                return false;
-            return name.find( '/', 1u ) == std::string::npos;
         }
 
         uint32_t clamp_u32( const uint64_t v ) noexcept
@@ -90,41 +75,54 @@ namespace light_ai::app
             return std::isfinite( f ) ? f : 0.0f;
         }
 
-        float run_engine_tick( biocore::BioEngine& engine,
-                               const biocore::FastStepConfig& step_cfg,
-                               const biocore::SensorySpikeBatch& empty_spikes,
-                               std::atomic<uint64_t>& ticks_completed,
-                               std::atomic<bool>& faulted ) noexcept
+        void fill_cluster_spike_rates( const biocore::CpuNeonFp64Backend& backend,
+                                       const uint16_t active_neurons,
+                                       float ( &out_hz )[16] ) noexcept
         {
-            float step_wall_ms = 0.0f;
-            if ( !engine.faulted() )
+            std::fill_n( out_hz, 16u, 0.0f );
+            if ( active_neurons == 0u )
+                return;
+            std::array<uint32_t, 16u> counts {};
+            for ( uint16_t n = 0u; n < active_neurons; ++n )
             {
-                biocore::FastStepMetrics metrics {};
-                const Status st = engine.step_fused( step_cfg, empty_spikes, metrics );
-                step_wall_ms = metrics.wall_time_ms;
-                if ( st.ok() )
-                    ticks_completed.fetch_add( 1uLL, std::memory_order_release );
+                const std::size_t bucket = ( static_cast<std::size_t>( n ) * 16u ) / static_cast<std::size_t>( active_neurons );
+                const float ema = backend.firing_rate_ema( n );
+                if ( std::isfinite( ema ) && bucket < 16u )
+                {
+                    out_hz[bucket] += ema;
+                    ++counts[bucket];
+                }
             }
-            if ( engine.faulted() )
-                faulted.store( true, std::memory_order_release );
-            return step_wall_ms;
+            for ( std::size_t b = 0u; b < 16u; ++b )
+            {
+                if ( counts[b] > 0u )
+                    out_hz[b] /= static_cast<float>( counts[b] );
+            }
         }
 
-        void sleep_tick_remainder( const uint64_t tick_start_ns,
-                                   const uint64_t tick_done_ns,
-                                   const uint64_t period_ns,
-                                   const std::atomic<bool>& local_stop,
-                                   const StopFlag& stop ) noexcept
+        void fill_bg_and_curator_telemetry( const biocore::CpuNeonFp64Backend& backend,
+                                            ipc::TelemetrySnapshotShm& snap ) noexcept
         {
-            const uint64_t elapsed_ns = ( tick_done_ns >= tick_start_ns ) ? ( tick_done_ns - tick_start_ns ) : 0uLL;
-            uint64_t rem_ns = ( period_ns > elapsed_ns ) ? ( period_ns - elapsed_ns ) : 0uLL;
-            const uint64_t chunk_ns = kMaxSleepChunkMs * kNsPerMs;
-            while ( rem_ns > 0uLL && !local_stop.load( std::memory_order_acquire ) && !stop.requested() )
+            const biocore::BgState& bg = backend.bg_state();
+            snap.bg_action = static_cast<uint8_t>( biocore::select_action( bg ) );
+            uint32_t above_thr = 0u;
+            for ( std::size_t i = 0u; i < biocore::kBgChannelCount; ++i )
             {
-                const uint64_t nap_ns = std::min( rem_ns, chunk_ns );
-                sleep_monotonic_ns( nap_ns );
-                rem_ns -= nap_ns;
+                if ( !std::isfinite( bg.conflict_threshold ) || !std::isfinite( bg.go[i] ) || bg.go[i] > bg.conflict_threshold )
+                    ++above_thr;
             }
+            snap.bg_conflict_brake = ( above_thr >= 2u ) ? 1u : 0u;
+            snap.bg_rpe = finite_or_zero( bg.rpe );
+            snap.bg_theta_go = finite_or_zero( bg.theta_go );
+            snap.bg_stn_global = finite_or_zero( bg.stn_gpe[biocore::kBgStnGlobalSlot] );
+            snap.bg_mean_go = finite_or_zero( bg.stn_gpe[biocore::kBgMeanGoSlot] );
+
+            const biocore::CuratorVoiceState& cs = backend.curator().state();
+            snap.curator_backoff_stage = static_cast<uint8_t>( std::min<uint32_t>( cs.backoff_stage, 255u ) );
+            snap.curator_hourly_count = cs.hourly_count;
+            snap.curator_daily_curiosity_count = cs.daily_curiosity_count;
+            snap.curator_voice_energy = finite_or_zero( cs.voice_energy );
+            snap.curator_cooldown_rem_ms = clamp_u32( cs.cooldown_remaining_ns / kNsPerMs );
         }
     }  // namespace
 
@@ -145,7 +143,7 @@ namespace light_ai::app
 
     Status BioRuntimeStage::open_telemetry_shm() noexcept
     {
-        if ( !is_valid_shm_name( cfg_.shm_name ) )
+        if ( !sys::is_valid_posix_shm_name( cfg_.shm_name ) )
             return make_status( Errc::Invalid, "bio_runtime: invalid POSIX SHM name" );
         const int fd = ::shm_open( cfg_.shm_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0640 );
         if ( fd < 0 )
@@ -193,43 +191,115 @@ namespace light_ai::app
             shm_map_ = nullptr;
             shm_bytes_ = 0u;
         }
-        if ( cfg_.unlink_shm_on_exit && is_valid_shm_name( cfg_.shm_name ) )
+        if ( cfg_.unlink_shm_on_exit && sys::is_valid_posix_shm_name( cfg_.shm_name ) )
             static_cast<void>( ::shm_unlink( cfg_.shm_name.c_str() ) );
+    }
+
+    Status BioRuntimeStage::recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
+                                                   bool& out_has_horizon,
+                                                   bion::BionHorizonContract& out_horizon )
+    {
+        out_has_horizon = false;
+        out_horizon = bion::BionHorizonContract {};
+        if ( rec.format_tag == bion::BionFormatTag::V16 )
+        {
+            std::vector<uint8_t> tier0_v15;
+            std::array<std::vector<uint8_t>, 3> staged_t1 {};
+            std::array<uint32_t, 3> staged_flags {};
+            const Status ext_st = bion::extract_v16_tier0_as_v15(
+                rec.bytes.data(), rec.bytes.size(), tier0_v15, staged_t1, staged_flags );
+            if ( !ext_st.ok() )
+                return ext_st;
+            const Status hc_st = bion::extract_horizon_contract_v16(
+                rec.bytes.data(), rec.bytes.size(), out_has_horizon, out_horizon );
+            if ( !hc_st.ok() )
+                return hc_st;
+            const Status imp_st = backend_.import_bion_v15( tier0_v15.data(), tier0_v15.size() );
+            if ( !imp_st.ok() )
+                return imp_st;
+            const std::size_t reserve_bytes = std::max<std::size_t>( kExportReserveBytes, rec.bytes.size() + 65536u );
+            v16_reexport_buf_.reserve( reserve_bytes );
+            v16_scratch_buf_.reserve( reserve_bytes );
+            tier1_raw_sections_ = std::move( staged_t1 );
+            tier1_section_flags_ = staged_flags;
+            active_bion_format_ = bion::BionFormatTag::V16;
+            log_.info() << "bio: recovered .bion v16 generation " << rec.generation_id << " from " << rec.loaded_path << '\n';
+            return {};
+        }
+        const Status hc_st = bion::extract_horizon_contract_v15(
+            rec.bytes.data(), rec.bytes.size(), out_has_horizon, out_horizon );
+        if ( !hc_st.ok() )
+            return hc_st;
+        const Status imp_st = backend_.import_bion_v15( rec.bytes.data(), rec.bytes.size() );
+        if ( !imp_st.ok() )
+            return imp_st;
+        active_bion_format_ = bion::BionFormatTag::V15;
+        log_.info() << "bio: recovered .bion v15 generation " << rec.generation_id << " from " << rec.loaded_path << '\n';
+        return {};
+    }
+
+    Status BioRuntimeStage::arm_fresh_backend_state()
+    {
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = static_cast<uint16_t>( cfg_.neurons );
+        bcfg.active_compartments = static_cast<uint16_t>( cfg_.neurons * cfg_.comps_per_neuron );
+        bcfg.active_synapses = static_cast<uint16_t>( cfg_.synapses );
+        const Status init_st = backend_.init( bcfg );
+        if ( !init_st.ok() )
+            return init_st;
+        const Status arm_st = ab_writer_.arm_fresh_state();
+        if ( !arm_st.ok() )
+            return arm_st;
+        active_bion_format_ = bion::BionFormatTag::V15;
+        log_.info() << "bio: armed fresh state_dir=" << cfg_.state_dir << " neurons=" << bcfg.active_neurons << '\n';
+        return {};
     }
 
     Status BioRuntimeStage::init_backend_and_engine()
     {
         biocore::BionRecoveryResult rec {};
+        bool has_horizon = false;
+        bion::BionHorizonContract horizon_contract {};
         const Status rec_st = ab_writer_.recover_latest( rec );
         if ( rec_st.ok() )
         {
-            const Status imp_st = backend_.import_bion_v15( rec.bytes.data(), rec.bytes.size() );
-            if ( !imp_st.ok() )
-                return imp_st;
-            log_.info() << "bio: recovered .bion generation " << rec.generation_id << " from " << rec.loaded_path << '\n';
+            const Status load_st = recover_bion_snapshot( rec, has_horizon, horizon_contract );
+            if ( !load_st.ok() )
+                return load_st;
         }
         if ( !rec_st.ok() )
         {
             if ( rec_st.code() != Errc::Absent )
                 return rec_st;
-            biocore::BioBackendInitConfig bcfg {};
-            bcfg.active_neurons = static_cast<uint16_t>( cfg_.neurons );
-            bcfg.active_compartments = static_cast<uint16_t>( cfg_.neurons * cfg_.comps_per_neuron );
-            bcfg.active_synapses = static_cast<uint16_t>( cfg_.synapses );
-            const Status init_st = backend_.init( bcfg );
-            if ( !init_st.ok() )
-                return init_st;
-            const Status arm_st = ab_writer_.arm_fresh_state();
-            if ( !arm_st.ok() )
-                return arm_st;
-            log_.info() << "bio: armed fresh state_dir=" << cfg_.state_dir << " neurons=" << bcfg.active_neurons << '\n';
+            const Status fresh_st = arm_fresh_backend_state();
+            if ( !fresh_st.ok() )
+                return fresh_st;
         }
         const uint16_t cpn = std::max<uint16_t>( 1u, backend_.comps_per_neuron() );
         const uint16_t cap_by_comps = static_cast<uint16_t>( biocore::kBioEngineWorstComps / cpn );
         const uint16_t max_n = std::min<uint16_t>( biocore::kBioEngineWorstNeurons, cap_by_comps );
         const uint16_t max_c = static_cast<uint16_t>( max_n * cpn );
         const uint16_t max_s = biocore::kBioEngineWorstSynapses;
-        return engine_.init( backend_, max_n, max_c, max_s );
+        const Status eng_st = engine_.init( backend_, max_n, max_c, max_s );
+        if ( !eng_st.ok() )
+        {
+            active_bion_format_ = bion::BionFormatTag::Unknown;
+            for ( auto& sec : tier1_raw_sections_ )
+                sec.clear();
+            return eng_st;
+        }
+        if ( has_horizon )
+        {
+            const Status hz_st = engine_.configure_horizon( horizon_contract );
+            if ( !hz_st.ok() )
+            {
+                active_bion_format_ = bion::BionFormatTag::Unknown;
+                for ( auto& sec : tier1_raw_sections_ )
+                    sec.clear();
+                return hz_st;
+            }
+        }
+        return {};
     }
 
     Status BioRuntimeStage::init()
@@ -244,21 +314,33 @@ namespace light_ai::app
         std::filesystem::create_directories( cfg_.state_dir, ec );
         if ( ec )
             return errno_status( Errc::Failed, "bio_runtime: failed to create state_dir", ec.value() );
+
         const Status shm_st = open_telemetry_shm();
         if ( !shm_st.ok() )
             return shm_st;
+        if ( !cfg_.core_ipc_shm_name.empty() )
+        {
+            const Status ipc_st = core_ipc_.open( cfg_.core_ipc_shm_name, cfg_.unlink_shm_on_exit );
+            if ( !ipc_st.ok() )
+            {
+                close_telemetry_shm();
+                return ipc_st;
+            }
+        }
         try
         {
             bion_export_buf_.reserve( kExportReserveBytes );
             const Status eng_st = init_backend_and_engine();
             if ( !eng_st.ok() )
             {
+                core_ipc_.close();
                 close_telemetry_shm();
                 return eng_st;
             }
         }
         catch ( const std::exception& )
         {
+            core_ipc_.close();
             close_telemetry_shm();
             throw;
         }
@@ -268,7 +350,8 @@ namespace light_ai::app
         emergency_ckpt_req_.store( false, std::memory_order_release );
         emergency_ckpt_ack_.store( false, std::memory_order_release );
         local_stop_.store( false, std::memory_order_release );
-        publish_snapshot( now_mono_ns(), 0uLL, 0.0f );
+        const uint64_t t_init = now_mono_ns();
+        publish_snapshot( t_init, 0uLL, 0.0f, 1u );
         return {};
     }
 
@@ -321,9 +404,196 @@ namespace light_ai::app
         ipc::seqlock_write( vision_box_, in );
     }
 
+    void BioRuntimeStage::note_sensory_spikes( const uint64_t capture_mono_ns,
+                                               const uint16_t* const neuron_indices,
+                                               const float* const input_currents_na,
+                                               const std::size_t count ) noexcept
+    {
+        if ( !cfg_.enabled )
+            return;
+        SensorySpikePayload payload {};
+        payload.capture_mono_ns = capture_mono_ns;
+        if ( neuron_indices != nullptr && input_currents_na != nullptr )
+        {
+            uint32_t out_n = 0u;
+            for ( std::size_t i = 0u; i < count && out_n < kMaxSensorySpikes; ++i )
+            {
+                const uint16_t idx = neuron_indices[i];
+                const float cur = input_currents_na[i];
+                // Enforce strict BG motor-slice isolation: [208, 256) must remain 0.0f.
+                if ( idx >= kMaxSensorySpikes || !std::isfinite( cur ) || cur == 0.0f )
+                    continue;
+                payload.neuron_indices[out_n] = idx;
+                payload.input_currents_na[out_n] = cur;
+                ++out_n;
+            }
+            payload.count = out_n;
+        }
+        ipc::seqlock_write( spike_box_, payload );
+    }
+
+    void BioRuntimeStage::note_thermal_action( const core::ThermalAction& action,
+                                               const core::ThermalSample& sample ) noexcept
+    {
+        if ( !cfg_.enabled )
+            return;
+        ThermalRuntimeInput in {};
+        in.thermal_level = static_cast<uint8_t>( action.level );
+        in.freeze_biocore_idle = action.freeze_biocore_idle ? 1u : 0u;
+        in.pause_curiosity = action.ipc_update.pause_curiosity;
+        in.pause_voice = action.ipc_update.pause_voice;
+        in.temp_soc_c = finite_or_zero( sample.soc_c );
+        in.temp_bigcore0_c = finite_or_zero( sample.bigcore0_c );
+        in.temp_bigcore1_c = finite_or_zero( sample.bigcore1_c );
+        in.temp_gpu_c = finite_or_zero( sample.gpu_c );
+        in.temp_npu_c = finite_or_zero( sample.npu_c );
+        in.t_policy_c = finite_or_zero( action.t_policy_c );
+        ipc::seqlock_write( thermal_box_, in );
+        thermal_level_.store( in.thermal_level, std::memory_order_release );
+        thermal_freeze_idle_.store( action.freeze_biocore_idle, std::memory_order_release );
+    }
+
+    std::size_t BioRuntimeStage::read_sanitized_spikes( const uint16_t active_neurons,
+                                                        std::array<uint16_t, kMaxSensorySpikes>& out_idx,
+                                                        std::array<float, kMaxSensorySpikes>& out_cur ) noexcept
+    {
+        if ( active_neurons == 0u )
+            return 0u;
+        SensorySpikePayload raw {};
+        if ( !ipc::seqlock_read( spike_box_, raw, 3u ) )
+            return 0u;
+        if ( raw.capture_mono_ns == 0uLL || raw.capture_mono_ns <= last_consumed_spike_capture_ns_ )
+            return 0u;
+        last_consumed_spike_capture_ns_ = raw.capture_mono_ns;
+        if ( raw.count == 0u )
+            return 0u;
+        const uint32_t limit = std::min<uint32_t>( raw.count, kMaxSensorySpikes );
+        const uint16_t max_target = std::min<uint16_t>( active_neurons, static_cast<uint16_t>( kMaxSensorySpikes ) );
+        std::array<float, kMaxSensorySpikes> accum {};
+        for ( uint32_t i = 0u; i < limit; ++i )
+        {
+            const uint16_t idx = raw.neuron_indices[i];
+            const float cur = raw.input_currents_na[i];
+            if ( idx >= kMaxSensorySpikes || !std::isfinite( cur ) )
+                continue;
+            const uint16_t mapped = static_cast<uint16_t>( idx % max_target );
+            const float next_val = accum[mapped] + cur;
+            if ( std::isfinite( next_val ) )
+                accum[mapped] = next_val;
+        }
+        std::size_t out_n = 0u;
+        for ( uint16_t n = 0u; n < max_target; ++n )
+        {
+            if ( accum[n] != 0.0f && std::isfinite( accum[n] ) )
+            {
+                out_idx[out_n] = n;
+                out_cur[out_n] = accum[n];
+                ++out_n;
+            }
+        }
+        return out_n;
+    }
+
+    void BioRuntimeStage::record_rt_jitter_ms( const float wake_jitter_ms ) noexcept
+    {
+        if ( !std::isfinite( wake_jitter_ms ) || wake_jitter_ms < 0.0f )
+            return;
+        jitter_ring_[jitter_head_] = wake_jitter_ms;
+        jitter_head_ = ( jitter_head_ + 1u ) % kRtJitterWindow;
+        if ( jitter_count_ < kRtJitterWindow )
+            ++jitter_count_;
+        if ( jitter_count_ == 0u )
+            return;
+        std::copy_n( jitter_ring_.data(), jitter_count_, jitter_scratch_.data() );
+        const std::size_t p99_idx = std::min( jitter_count_ - 1u, ( jitter_count_ * 99u ) / 100u );
+        std::nth_element( jitter_scratch_.data(), jitter_scratch_.data() + p99_idx,
+                          jitter_scratch_.data() + jitter_count_ );
+        cached_p99_jitter_ms_ = jitter_scratch_[p99_idx];
+    }
+
+    void BioRuntimeStage::sync_core_ipc_tick( const uint64_t mono_ns ) noexcept
+    {
+        if ( !core_ipc_.is_open() )
+            return;
+        biocore::SocialRewardDrainStats stats {};
+        static_cast<void>( engine_.drain_voice_social_rewards( core_ipc_.shm()->voice_to_core, 16u, stats ) );
+        sr_popped_ += stats.popped;
+        sr_accepted_ += stats.accepted;
+        sr_clamped_ += stats.clamped;
+        sr_rejected_ += stats.rejected;
+
+        const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
+        const uint32_t bio_phase = frozen
+                                       ? static_cast<uint32_t>( ipc::BioPhase::DegradedFreeze )
+                                       : static_cast<uint32_t>( engine_.phase() );
+        const uint8_t tlevel = thermal_level_.load( std::memory_order_acquire );
+        core_ipc_.publish_core_state( mono_ns, bio_phase, 0u, static_cast<uint32_t>( tlevel ) );
+
+        const uint32_t v_epoch = ipc::atomic_load_acquire( core_ipc_.shm()->ctrl.voice_epoch );
+        if ( tlevel != last_pushed_thermal_level_ || v_epoch != last_seen_voice_epoch_ )
+        {
+            ThermalRuntimeInput th {};
+            ipc::ThermalPolicyUpdate upd {};
+            upd.ts_mono_ns = mono_ns;
+            upd.thermal_level = tlevel;
+            if ( ipc::seqlock_read( thermal_box_, th, 2u ) )
+            {
+                upd.pause_curiosity = th.pause_curiosity;
+                upd.pause_voice = th.pause_voice;
+            }
+            if ( upd.thermal_level != 0u )
+                upd.pause_curiosity = 1u;
+            if ( upd.thermal_level >= 3u )
+                upd.pause_voice = 1u;
+            if ( core_ipc_.push_thermal_policy( upd ) )
+            {
+                last_pushed_thermal_level_ = tlevel;
+                last_seen_voice_epoch_ = v_epoch;
+            }
+        }
+    }
+
+    void BioRuntimeStage::fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
+                                                        const uint64_t brain_inject_ns,
+                                                        const uint32_t da_stdp_gate,
+                                                        uint32_t& ext_flags ) const noexcept
+    {
+        if ( core_ipc_.is_open() )
+        {
+            uint32_t dialog_fsm = 0u;
+            uint32_t curio_en = 0u;
+            uint32_t curio_facts = 0u;
+            uint32_t barge_seq = 0u;
+            uint32_t kws_seq = 0u;
+            core_ipc_.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
+            snap.dialog_fsm = static_cast<uint8_t>( std::min<uint32_t>( dialog_fsm, 255u ) );
+            snap.curiosity_enabled = curio_en;
+            snap.curiosity_facts_today = curio_facts;
+            snap.sr_popped = sr_popped_;
+            snap.sr_accepted = sr_accepted_;
+            snap.sr_clamped = sr_clamped_;
+            snap.sr_rejected = sr_rejected_;
+            snap.da_stdp_gate_active = da_stdp_gate;
+            ext_flags |= ipc::kTelemExtSocialReward;
+        }
+
+        VisionTelemetryInput vis {};
+        if ( ipc::seqlock_read( vision_box_, vis ) )
+        {
+            snap.vision_fps = vis.vision_fps;
+            snap.vision_dropped_frames = vis.dropped_frames;
+            snap.vision_stale_frames = vis.stale_frames;
+            snap.vision_to_brain_p99_ms = vis.vision_to_brain_p99_ms;
+            snap.foa_clamp_events = vis.foa_clamp_events;
+            snap.vision_capture_mono_ns = vis.capture_mono_ns;
+            snap.vision_brain_inject_mono_ns = ( vis.capture_mono_ns > 0uLL ) ? std::max( brain_inject_ns, vis.capture_mono_ns ) : 0uLL;
+        }
+    }
+
     void BioRuntimeStage::publish_snapshot( const uint64_t mono_ns,
                                             const uint64_t brain_inject_ns,
-                                            const float step_wall_ms ) noexcept
+                                            const float step_wall_ms,
+                                            const uint32_t da_stdp_gate ) noexcept
     {
         if ( shm_map_ == nullptr )
             return;
@@ -340,15 +610,30 @@ namespace light_ai::app
         snap.adenosine_level = finite_or_zero( mods.adenosine );
         snap.melatonin_level = finite_or_zero( mods.melatonin );
 
+        const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
         const biocore::BioEngineCounts counts = engine_.active_counts();
-        snap.bio_phase = static_cast<uint8_t>( engine_.phase() );
+        snap.bio_phase = frozen ? static_cast<uint8_t>( ipc::BioPhase::DegradedFreeze )
+                                : static_cast<uint8_t>( engine_.phase() );
         snap.active_neurons = counts.neurons;
         snap.active_compartments = counts.comps;
         snap.active_synapses = counts.active_synapses;
         snap.w_hot_bytes = clamp_u32( engine_.last_w_hot_bytes() );
         snap.gpu_wall_ms = std::isfinite( step_wall_ms ) ? step_wall_ms : 0.0f;
-        snap.biocore_time_scale = engine_.faulted() ? 0.0f : 1.0f;
+        snap.rt_p99_jitter_ms = cached_p99_jitter_ms_;
+        snap.rss_core_kib = rss_kib_.load( std::memory_order_acquire );
+        snap.biocore_time_scale = ( engine_.faulted() || frozen ) ? 0.0f : 1.0f;
         snap.bion_generation_id = ab_writer_.active_generation_id();
+        fill_cluster_spike_rates( backend_, counts.neurons, snap.cluster_spike_hz );
+
+        ThermalRuntimeInput th {};
+        if ( ipc::seqlock_read( thermal_box_, th, 2u ) )
+            last_thermal_input_ = th;
+        const uint8_t atomic_tlevel = thermal_level_.load( std::memory_order_acquire );
+        const uint8_t eff_tlevel = std::max( last_thermal_input_.thermal_level, atomic_tlevel );
+        snap.thermal_level = eff_tlevel;
+        snap.gov_state = eff_tlevel;
+        snap.temp_soc_c = last_thermal_input_.temp_soc_c;
+        snap.temp_gpu_c = last_thermal_input_.temp_gpu_c;
 
         const biocore::BioInvariantTelemetry inv = engine_.last_invariant_telemetry();
         snap.inv_flags = inv.flags;
@@ -358,24 +643,65 @@ namespace light_ai::app
         snap.inv_max_abs_dv_dt = inv.max_abs_dv_dt;
         snap.inv_min_ion_conc = inv.min_ion_conc;
 
+        fill_bg_and_curator_telemetry( backend_, snap );
+
         snap.bion_active_slot = static_cast<uint8_t>( ab_writer_.active_slot() );
+        if ( engine_.horizon_configured() )
+            snap.bion_horizon_reason = static_cast<uint8_t>( std::min<uint32_t>( engine_.horizon_contract().snapshot_reason, 255u ) );
 
-        VisionTelemetryInput vis {};
-        if ( ipc::seqlock_read( vision_box_, vis ) )
-        {
-            snap.vision_fps = vis.vision_fps;
-            snap.vision_dropped_frames = vis.dropped_frames;
-            snap.vision_stale_frames = vis.stale_frames;
-            snap.vision_to_brain_p99_ms = vis.vision_to_brain_p99_ms;
-            snap.foa_clamp_events = vis.foa_clamp_events;
-            snap.vision_capture_mono_ns = vis.capture_mono_ns;
-            snap.vision_brain_inject_mono_ns = ( vis.capture_mono_ns > 0uLL ) ? std::max( brain_inject_ns, vis.capture_mono_ns ) : 0uLL;
-        }
-
-        snap.ext_flags = ipc::kTelemExtInvariants | ipc::kTelemExtBionSlot | ipc::kTelemExtVision;
+        uint32_t ext_flags = ipc::kTelemExtInvariants | ipc::kTelemExtBg | ipc::kTelemExtCurator |
+                             ipc::kTelemExtBionSlot | ipc::kTelemExtVision;
+        fill_ipc_and_vision_snapshot( snap, brain_inject_ns, da_stdp_gate, ext_flags );
+        snap.ext_flags = ext_flags;
         auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm_map_ );
         ipc::seqlock_write( *box, snap );
         snapshots_published_.fetch_add( 1uLL, std::memory_order_release );
+    }
+
+    float BioRuntimeStage::step_bio_once( const biocore::FastStepConfig& step_cfg,
+                                          std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
+                                          std::array<float, kMaxSensorySpikes>& cur_buf ) noexcept
+    {
+        float step_wall_ms = 0.0f;
+        const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
+        if ( !engine_.faulted() && !frozen )
+        {
+            const std::size_t n_spikes =
+                read_sanitized_spikes( engine_.active_counts().neurons, idx_buf, cur_buf );
+            const bool has_spikes = ( n_spikes > 0u );
+            const biocore::SensorySpikeBatch batch {
+                has_spikes ? idx_buf.data() : nullptr,
+                n_spikes,
+                has_spikes ? cur_buf.data() : nullptr,
+                n_spikes,
+            };
+            biocore::FastStepMetrics metrics {};
+            const Status st = engine_.step_fused( step_cfg, batch, metrics );
+            step_wall_ms = metrics.wall_time_ms;
+            if ( st.ok() )
+                ticks_completed_.fetch_add( 1uLL, std::memory_order_release );
+        }
+        if ( engine_.faulted() )
+            faulted_.store( true, std::memory_order_release );
+        if ( emergency_ckpt_req_.exchange( false, std::memory_order_acq_rel ) && write_final_checkpoint().ok() )
+            emergency_ckpt_ack_.store( true, std::memory_order_release );
+        return step_wall_ms;
+    }
+
+    void BioRuntimeStage::sleep_until_monotonic_ns( const uint64_t target_ns ) noexcept
+    {
+        const uint64_t chunk_ns = kMaxSleepChunkMs * kNsPerMs;
+        while ( !stop_requested() )
+        {
+            const uint64_t now_ns = now_mono_ns();
+            if ( now_ns >= target_ns )
+                return;
+            const uint64_t wake_ns = std::min( target_ns, now_ns + chunk_ns );
+            timespec ts {};
+            ts.tv_sec = static_cast<time_t>( wake_ns / kNsPerSec );
+            ts.tv_nsec = static_cast<long>( wake_ns % kNsPerSec );
+            static_cast<void>( ::clock_nanosleep( CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr ) );
+        }
     }
 
     void BioRuntimeStage::run_rt_loop() noexcept
@@ -385,16 +711,22 @@ namespace light_ai::app
 
         const uint64_t period_ns = static_cast<uint64_t>( std::max( 1, cfg_.step_ms ) ) * kNsPerMs;
         const biocore::FastStepConfig step_cfg {};
-        const biocore::SensorySpikeBatch empty_spikes {};
+        std::array<uint16_t, kMaxSensorySpikes> spike_idx_buf {};
+        std::array<float, kMaxSensorySpikes> spike_cur_buf {};
         uint64_t last_seen_capture_ns = 0uLL;
         uint64_t last_inject_ns = 0uLL;
+        uint64_t expected_tick_ns = now_mono_ns();
 
         while ( !stop_requested() )
         {
             const uint64_t tick_start_ns = now_mono_ns();
-            const float step_wall_ms = run_engine_tick( engine_, step_cfg, empty_spikes, ticks_completed_, faulted_ );
-            if ( emergency_ckpt_req_.exchange( false, std::memory_order_acq_rel ) && write_final_checkpoint().ok() )
-                emergency_ckpt_ack_.store( true, std::memory_order_release );
+            const uint64_t jitter_ns = ( tick_start_ns >= expected_tick_ns )
+                                           ? ( tick_start_ns - expected_tick_ns )
+                                           : ( expected_tick_ns - tick_start_ns );
+            record_rt_jitter_ms( static_cast<float>( jitter_ns ) / static_cast<float>( kNsPerMs ) );
+            sync_core_ipc_tick( tick_start_ns );
+            const float step_wall_ms = step_bio_once( step_cfg, spike_idx_buf, spike_cur_buf );
+
             const uint64_t tick_done_ns = now_mono_ns();
             VisionTelemetryInput vis {};
             if ( ipc::seqlock_read( vision_box_, vis ) && vis.capture_mono_ns > last_seen_capture_ns )
@@ -404,9 +736,12 @@ namespace light_ai::app
             }
             last_inject_ns_ = last_inject_ns;
             last_step_wall_ms_ = step_wall_ms;
-            publish_snapshot( tick_done_ns, last_inject_ns, step_wall_ms );
-
-            sleep_tick_remainder( tick_start_ns, tick_done_ns, period_ns, local_stop_, stop_ );
+            last_da_stdp_gate_ = step_cfg.da_stdp_gate;
+            publish_snapshot( tick_done_ns, last_inject_ns, step_wall_ms, step_cfg.da_stdp_gate );
+            expected_tick_ns += period_ns;
+            if ( tick_done_ns > expected_tick_ns + period_ns )
+                expected_tick_ns = tick_done_ns + period_ns;
+            sleep_until_monotonic_ns( expected_tick_ns );
         }
         running_.store( false, std::memory_order_release );
     }
@@ -419,10 +754,33 @@ namespace light_ai::app
         biocore::BionSlotId written_slot = biocore::BionSlotId::None;
         try
         {
-            const Status exp_st = backend_.export_bion_v15( next_gen, now_utc_ns(), bion_export_buf_ );
+            const Status exp_st =
+                engine_.horizon_configured()
+                    ? backend_.export_bion_v15_with_horizon(
+                          next_gen, now_utc_ns(), engine_.horizon_contract(), bion_export_buf_ )
+                    : backend_.export_bion_v15( next_gen, now_utc_ns(), bion_export_buf_ );
             if ( !exp_st.ok() )
                 return exp_st;
-            const Status wr_st = ab_writer_.write_next_slot( bion_export_buf_.data(), bion_export_buf_.size(), written_slot );
+            const uint8_t* write_ptr = bion_export_buf_.data();
+            std::size_t write_len = bion_export_buf_.size();
+            if ( active_bion_format_ == bion::BionFormatTag::V16 )
+            {
+                bion::Tier1SectionBlobs blobs {};
+                blobs.csr_data = tier1_raw_sections_[0].empty() ? nullptr : tier1_raw_sections_[0].data();
+                blobs.csr_bytes = tier1_raw_sections_[0].size();
+                blobs.adex_data = tier1_raw_sections_[1].empty() ? nullptr : tier1_raw_sections_[1].data();
+                blobs.adex_bytes = tier1_raw_sections_[1].size();
+                blobs.shadow_data = tier1_raw_sections_[2].empty() ? nullptr : tier1_raw_sections_[2].data();
+                blobs.shadow_bytes = tier1_raw_sections_[2].size();
+                const Status rw_st = bion::rewrap_v15_to_v16_preserving_flags_noalloc(
+                    bion_export_buf_.data(), bion_export_buf_.size(), blobs, tier1_section_flags_, v16_scratch_buf_,
+                    v16_reexport_buf_ );
+                if ( !rw_st.ok() )
+                    return rw_st;
+                write_ptr = v16_reexport_buf_.data();
+                write_len = v16_reexport_buf_.size();
+            }
+            const Status wr_st = ab_writer_.write_next_slot( write_ptr, write_len, written_slot );
             if ( !wr_st.ok() )
                 return wr_st;
         }
@@ -430,11 +788,11 @@ namespace light_ai::app
         {
             return make_status( Errc::NoMemory, "bio_runtime: exception during final .bion export" );
         }
-        publish_snapshot( now_mono_ns(), last_inject_ns_, last_step_wall_ms_ );
+        publish_snapshot( now_mono_ns(), last_inject_ns_, last_step_wall_ms_, last_da_stdp_gate_ );
         try
         {
-            log_.info() << "bio: checkpointed .bion generation " << next_gen << " to slot "
-                        << static_cast<unsigned>( written_slot ) << '\n';
+            log_.info() << "bio: checkpointed .bion v" << static_cast<unsigned>( active_bion_format_ ) << " generation "
+                        << next_gen << " to slot " << static_cast<unsigned>( written_slot ) << '\n';
         }
         catch ( const std::exception& )
         {
@@ -479,7 +837,8 @@ namespace light_ai::app
         if ( !ckpt_st.ok() && final_st.ok() )
             final_st = ckpt_st;
 
-        // 4. Close telemetry SHM after final snapshot publish.
+        // 4. Close CoreIpcShm and telemetry SHM after final snapshot publish.
+        core_ipc_.close();
         close_telemetry_shm();
         initialized_ = false;
         return final_st;
