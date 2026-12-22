@@ -25,6 +25,7 @@ constexpr std::size_t kAudioRingMaxBytes = 65536u;
 constexpr uint8_t kAudioFlagClipped = 1u << 0u;
 constexpr uint8_t kAudioFlagRecoveredXrun = 1u << 1u;
 constexpr uint8_t kAudioFlagDownmixed = 1u << 2u;
+constexpr uint8_t kAudioFlagSelfVoice = 1u << 3u;
 
 struct AudioFrame
 {

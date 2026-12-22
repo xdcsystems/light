@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: MIT
+// tests/test_companion_s2s.cpp
+// Unit and TSan concurrency tests for PR-W6-01: Companion S2S wire protocol, SipHash-2-4,
+// replay window, zero-heap jitter buffer, VoiceProducerArbiter (A > B priority, barge-in,
+// thermal/sleep suppression, self-voice masking), and non-blocking UDP receiver.
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#include "audio/alsa_playback.hpp"
+#include "audio/companion_s2s_arbiter.hpp"
+#include "audio/companion_s2s_jitter.hpp"
+#include "audio/companion_s2s_wire.hpp"
+#include "check.hpp"
+#include "core/audio_ring.hpp"
+#include "core/ipc_contracts.hpp"
+#include "platform/pi_mutex.hpp"
+#include "platform/unique_fd.hpp"
+#include "suites.hpp"
+
+namespace
+{
+
+struct MockPcmDevice
+{
+    int open_calls = 0;
+    int close_calls = 0;
+    int prepare_calls = 0;
+    int drop_calls = 0;
+    int drain_calls = 0;
+    std::atomic<uint64_t> writei_calls { 0uLL };
+    std::atomic<uint64_t> total_frames_written { 0uLL };
+    MockPcmDevice* self = nullptr;
+};
+
+int mock_pcm_open( const void* const ctx, void** const pcm_out, const char* const name, const int stream, const int mode )
+{
+    (void)name;
+    (void)stream;
+    (void)mode;
+    if ( ctx == nullptr || pcm_out == nullptr )
+    {
+        return -22;
+    }
+    MockPcmDevice* const dev = static_cast<const MockPcmDevice*>( ctx )->self;
+    if ( dev == nullptr )
+    {
+        return -22;
+    }
+    ++dev->open_calls;
+    *pcm_out = dev;
+    return 0;
+}
+
+int mock_pcm_close( const void* const ctx, void* const pcm )
+{
+    (void)ctx;
+    auto* const dev = static_cast<MockPcmDevice*>( pcm );
+    if ( dev != nullptr )
+    {
+        ++dev->close_calls;
+    }
+    return 0;
+}
+
+int mock_pcm_set_params( const void* const ctx,
+                         void* const pcm,
+                         const int format,
+                         const int access,
+                         const unsigned int channels,
+                         const unsigned int rate,
+                         const int soft_resample,
+                         const unsigned int latency_us )
+{
+    (void)ctx;
+    (void)pcm;
+    (void)format;
+    (void)access;
+    (void)channels;
+    (void)rate;
+    (void)soft_resample;
+    (void)latency_us;
+    return 0;
+}
+
+int mock_pcm_prepare( const void* const ctx, void* const pcm )
+{
+    (void)ctx;
+    auto* const dev = static_cast<MockPcmDevice*>( pcm );
+    if ( dev != nullptr )
+    {
+        ++dev->prepare_calls;
+    }
+    return 0;
+}
+
+long mock_pcm_writei( const void* const ctx, void* const pcm, const void* const buffer, const unsigned long size )
+{
+    (void)ctx;
+    (void)buffer;
+    auto* const dev = static_cast<MockPcmDevice*>( pcm );
+    if ( dev == nullptr )
+    {
+        return -22;
+    }
+    dev->writei_calls.fetch_add( 1uLL, std::memory_order_relaxed );
+    dev->total_frames_written.fetch_add( static_cast<uint64_t>( size ), std::memory_order_relaxed );
+    return static_cast<long>( size );
+}
+
+int mock_pcm_drop( const void* const ctx, void* const pcm )
+{
+    (void)ctx;
+    auto* const dev = static_cast<MockPcmDevice*>( pcm );
+    if ( dev != nullptr )
+    {
+        ++dev->drop_calls;
+    }
+    return 0;
+}
+
+int mock_pcm_drain( const void* const ctx, void* const pcm )
+{
+    (void)ctx;
+    auto* const dev = static_cast<MockPcmDevice*>( pcm );
+    if ( dev != nullptr )
+    {
+        ++dev->drain_calls;
+    }
+    return 0;
+}
+
+light_ai::audio::PlaybackPcmOps make_mock_ops( MockPcmDevice& dev ) noexcept
+{
+    dev.self = &dev;
+    light_ai::audio::PlaybackPcmOps ops {};
+    ops.ctx = &dev;
+    ops.open = &mock_pcm_open;
+    ops.close = &mock_pcm_close;
+    ops.set_params = &mock_pcm_set_params;
+    ops.prepare = &mock_pcm_prepare;
+    ops.writei = &mock_pcm_writei;
+    ops.drop = &mock_pcm_drop;
+    ops.drain = &mock_pcm_drain;
+    return ops;
+}
+
+light_ai::audio::CompanionS2sAuthKey make_test_key() noexcept
+{
+    light_ai::audio::CompanionS2sAuthKey key {};
+    for ( std::size_t i = 0u; i < key.bytes.size(); ++i )
+    {
+        key.bytes[i] = static_cast<uint8_t>( i );
+    }
+    key.configured = true;
+    return key;
+}
+
+void test_siphash_and_wire( TestRun& t )
+{
+    using namespace light_ai::audio;
+    const CompanionS2sAuthKey key = make_test_key();
+
+    // Official Aumasson-Bernstein SipHash-2-4 test vector for 15-byte message 0x00..0x0e.
+    std::array<uint8_t, 15u> msg {};
+    for ( std::size_t i = 0u; i < msg.size(); ++i )
+    {
+        msg[i] = static_cast<uint8_t>( i );
+    }
+    const uint64_t digest = companion_s2s_siphash24( key.bytes, msg.data(), msg.size() );
+    CHECK( t, digest == 0xa129ca6149be45e5uLL );
+    CHECK( t, companion_s2s_ct_equal_u64( digest, 0xa129ca6149be45e5uLL ) );
+    CHECK( t, !companion_s2s_ct_equal_u64( digest, digest ^ 1uLL ) );
+    CHECK( t, companion_s2s_siphash24( key.bytes, nullptr, 16u ) == 0uLL );
+
+    std::array<int16_t, 160u> pcm {};
+    for ( std::size_t i = 0u; i < pcm.size(); ++i )
+    {
+        pcm[i] = static_cast<int16_t>( ( static_cast<int>( i ) - 80 ) * 100 );
+    }
+
+    CompanionS2sHeader hdr {};
+    hdr.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::AudioPcm16 );
+    hdr.stream_id = 42u;
+    hdr.seq_num = 7u;
+
+    std::array<uint8_t, kCompanionS2sMaxPacketBytes + 4u> unaligned_buf {};
+    std::size_t wire_len = 999u;
+    // Zero error-path mutation on encode_packet when capacity is too small.
+    CHECK( t, !companion_s2s_encode_packet( hdr, pcm.data(), pcm.size(), key, unaligned_buf.data(), 10u, wire_len ).ok() );
+    CHECK( t, wire_len == 999u );
+
+    // Encode into odd-aligned offset (+1) to verify zero alignment/strict-aliasing UB.
+    const Status enc_st = companion_s2s_encode_packet(
+        hdr, pcm.data(), pcm.size(), key, unaligned_buf.data() + 1u, kCompanionS2sMaxPacketBytes, wire_len );
+    CHECK( t, enc_st.ok() );
+    CHECK( t, wire_len == kCompanionS2sHeaderBytes + pcm.size() * sizeof( int16_t ) );
+
+    CompanionS2sPacketView decoded {};
+    const Status dec_st = companion_s2s_decode_packet( unaligned_buf.data() + 1u, wire_len, key, true, decoded );
+    CHECK( t, dec_st.ok() );
+    CHECK( t, decoded.header.stream_id == 42u );
+    CHECK( t, decoded.header.seq_num == 7u );
+    CHECK( t, decoded.sample_count == pcm.size() );
+    CHECK( t, decoded.pcm_bytes != nullptr );
+    CHECK( t, std::memcmp( decoded.pcm_bytes, pcm.data(), pcm.size() * sizeof( int16_t ) ) == 0 );
+
+    // Tampering payload fails CRC32C and must NOT mutate caller output.
+    std::array<uint8_t, kCompanionS2sMaxPacketBytes> bad_wire {};
+    std::memcpy( bad_wire.data(), unaligned_buf.data() + 1u, wire_len );
+    bad_wire[kCompanionS2sHeaderBytes + 4u] ^= 0x01u;
+    CompanionS2sPacketView untouched = decoded;
+    CHECK( t, !companion_s2s_decode_packet( bad_wire.data(), wire_len, key, true, untouched ).ok() );
+    CHECK( t, untouched.header.seq_num == 7u );
+
+    // Wrong key & unconfigured key fail auth check.
+    CompanionS2sAuthKey wrong_key = key;
+    wrong_key.bytes[0] ^= 0xFFu;
+    CHECK( t, !companion_s2s_decode_packet( unaligned_buf.data() + 1u, wire_len, wrong_key, true, untouched ).ok() );
+    const CompanionS2sAuthKey empty_key {};
+    CHECK( t, !companion_s2s_decode_packet( unaligned_buf.data() + 1u, wire_len, empty_key, false, untouched ).ok() );
+
+    // Auth flag without configured key fails encode_packet.
+    CompanionS2sHeader bad_auth_hdr = hdr;
+    bad_auth_hdr.flags = kCompanionFlagAuthPresent;
+    CHECK( t,
+           !companion_s2s_encode_packet( bad_auth_hdr, pcm.data(), pcm.size(), empty_key, bad_wire.data(), bad_wire.size(), wire_len )
+                .ok() );
+}
+
+void test_wire_malformed_headers( TestRun& t )
+{
+    using namespace light_ai::audio;
+    const CompanionS2sAuthKey empty_key {};
+    std::array<uint8_t, kCompanionS2sMaxPacketBytes> wire {};
+    std::size_t wire_len = 0u;
+    CompanionS2sPacketView view {};
+
+    CHECK( t, !companion_s2s_decode_packet( nullptr, kCompanionS2sHeaderBytes, empty_key, false, view ).ok() );
+    CHECK( t, !companion_s2s_decode_packet( wire.data(), kCompanionS2sHeaderBytes - 1u, empty_key, false, view ).ok() );
+    CHECK( t, !companion_s2s_decode_packet( wire.data(), kCompanionS2sMaxPacketBytes + 1u, empty_key, false, view ).ok() );
+
+    // Valid unauthenticated Heartbeat, then verify require_auth rejects it.
+    CompanionS2sHeader hb {};
+    hb.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::Heartbeat );
+    CHECK( t, companion_s2s_encode_packet( hb, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    CHECK( t, companion_s2s_decode_packet( wire.data(), wire_len, empty_key, false, view ).ok() );
+    CHECK( t, !companion_s2s_decode_packet( wire.data(), wire_len, make_test_key(), true, view ).ok() );
+
+    // Malformed header invariants fail closed on encode.
+    CompanionS2sHeader bad = hb;
+    bad.magic = 0x12345678u;
+    CHECK( t, !companion_s2s_encode_packet( bad, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    bad = hb;
+    bad.version = 2u;
+    CHECK( t, !companion_s2s_encode_packet( bad, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    bad = hb;
+    bad.msg_type = 99u;
+    CHECK( t, !companion_s2s_encode_packet( bad, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    bad = hb;
+    bad.sample_rate_hz = 16000u;
+    CHECK( t, !companion_s2s_encode_packet( bad, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    bad = hb;
+    bad.flags = 1u << 8u;
+    CHECK( t, !companion_s2s_encode_packet( bad, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    bad = hb;
+    bad.reserved = 1u;
+    CHECK( t, !companion_s2s_encode_packet( bad, nullptr, 0u, empty_key, wire.data(), wire.size(), wire_len ).ok() );
+    std::array<int16_t, 4u> tiny {};
+    CHECK( t, !companion_s2s_encode_packet( hb, tiny.data(), tiny.size(), empty_key, wire.data(), wire.size(), wire_len ).ok() );
+}
+
+void test_replay_window( TestRun& t )
+{
+    using namespace light_ai::audio;
+    CompanionS2sReplayWindow win {};
+    CHECK( t, win.check_and_accept( 10u, 100u ) );
+    CHECK( t, !win.check_and_accept( 10u, 100u ) );  // duplicate
+    CHECK( t, win.check_and_accept( 10u, 105u ) );
+    CHECK( t, win.check_and_accept( 10u, 102u ) );   // in-window out-of-order
+    CHECK( t, !win.check_and_accept( 10u, 102u ) );  // duplicate out-of-order
+    CHECK( t, win.check_and_accept( 10u, 42u ) );    // exact 63 behind max_seq (105 - 42 == 63)
+    CHECK( t, !win.check_and_accept( 10u, 41u ) );   // 64 behind max_seq -> rejected
+    CHECK( t, win.check_and_accept( 10u, 200u ) );   // forward jump >= 64
+    CHECK( t, !win.check_and_accept( 10u, 136u ) );  // 64 behind 200 -> rejected
+    CHECK( t, !win.check_and_accept( 11u, 201u ) );  // wrong stream_id
+
+    // uint32_t sequence wrap-around (0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1).
+    win.reset_stream( 11u );
+    CHECK( t, win.check_and_accept( 11u, 0xFFFFFFFEu ) );
+    CHECK( t, win.check_and_accept( 11u, 1u ) );
+    CHECK( t, win.check_and_accept( 11u, 0u ) );
+    CHECK( t, !win.check_and_accept( 11u, 0u ) );
+}
+
+void test_jitter_buffer( TestRun& t )
+{
+    using namespace light_ai::audio;
+    CompanionS2sJitterBuffer jitter {};
+    CHECK( t, !jitter.configure( 0u, 200000000LL ).ok() );
+    CHECK( t, !jitter.configure( 9u, 200000000LL ).ok() );
+    CHECK( t, !jitter.configure( 2u, 0LL ).ok() );
+    CHECK( t, jitter.configure( 2u, 200000000LL ).ok() );
+
+    std::array<int16_t, 240u> f0 {};
+    std::array<int16_t, 240u> f1 {};
+    std::array<int16_t, 240u> f2 {};
+    f0.fill( 1000 );
+    f1.fill( 2000 );
+    f2.fill( 3000 );
+
+    CHECK( t, !jitter.push_pcm16( 5u, 0u, nullptr, 240u, 0u, 1000000LL ).ok() );
+    CHECK( t, !jitter.push_pcm16( 5u, 0u, f0.data(), 0u, 0u, 1000000LL ).ok() );
+
+    // Out-of-order arrival: seq 1 then seq 0, plus duplicate seq 1 & mismatched stream.
+    CHECK( t, jitter.push_pcm16( 5u, 1u, f1.data(), f1.size(), 0u, 1000000LL ).ok() );
+    CHECK( t, jitter.push_pcm16( 5u, 1u, f1.data(), f1.size(), 0u, 1500000LL ).ok() );
+    CHECK( t, jitter.stats().duplicate_dropped == 1uLL );
+    CHECK( t, !jitter.push_pcm16( 99u, 0u, f0.data(), f0.size(), 0u, 1600000LL ).ok() );
+
+    std::array<float, 480u> out {};
+    std::size_t out_n = 0u;
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 2000000LL ) == CompanionPopResult::Buffering );
+
+    CHECK( t, jitter.push_pcm16( 5u, 0u, f0.data(), f0.size(), 0u, 3000000LL ).ok() );
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 4000000LL ) == CompanionPopResult::AudioFrame );
+    CHECK( t, out_n == 240u );
+    CHECK( t, std::fabs( out[0] - ( 1000.0f / 32768.0f ) ) < 1e-5f );
+
+    // Late packet arrival after playing seq 0 must be dropped.
+    CHECK( t, jitter.push_pcm16( 5u, 0u, f0.data(), f0.size(), 0u, 4500000LL ).ok() );
+    CHECK( t, jitter.stats().late_dropped == 1uLL );
+
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 5000000LL ) == CompanionPopResult::AudioFrame );
+    CHECK( t, std::fabs( out[0] - ( 2000.0f / 32768.0f ) ) < 1e-5f );
+
+    // Underrun produces linear fade-out to 0.
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 6000000LL ) == CompanionPopResult::UnderrunFade );
+    CHECK( t, out_n == kCompanionS2sMaxSamples );
+    CHECK( t, std::fabs( out[out_n - 1u] ) < 1e-6f );
+
+    // Idle timeout > 200 ms resets stream cleanly.
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 250000000LL ) == CompanionPopResult::IdleTimeout );
+    CHECK( t, !jitter.active() );
+
+    // Overrun (> 16 slots) evicts oldest and tracks overrun_dropped.
+    for ( uint32_t seq = 0u; seq < 18u; ++seq )
+    {
+        CHECK( t, jitter.push_pcm16( 8u, seq, f2.data(), f2.size(), 0u, 300000000LL + static_cast<int64_t>( seq ) ).ok() );
+    }
+    CHECK( t, jitter.queued_frames() == kCompanionJitterSlots );
+    CHECK( t, jitter.stats().overrun_dropped == 2uLL );
+    jitter.reset();
+
+    // EOS draining.
+    CHECK( t, jitter.push_pcm16( 6u, 10u, f2.data(), f2.size(), kCompanionFlagEos, 400000000LL ).ok() );
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 401000000LL ) == CompanionPopResult::AudioFrame );
+    CHECK( t, jitter.pop_24k_float( out.data(), out.size(), out_n, 402000000LL ) == CompanionPopResult::EndOfStream );
+}
+
+void test_arbiter_priority_and_suppression( TestRun& t )
+{
+    using namespace light_ai::audio;
+    MockPcmDevice dev {};
+    AudioRing aec_ring {};
+    light_ai::platform::PiMutex aec_mu {};
+    AlsaPlaybackSink sink {};
+    const AlsaPlaybackConfig cfg {};
+    CHECK( t, sink.open( cfg, make_mock_ops( dev ), &aec_ring, &aec_mu ).ok() );
+
+    VoiceProducerArbiter arbiter {};
+    CHECK( t, !arbiter.attach_sink( nullptr ).ok() );
+    CHECK( t, arbiter.attach_sink( &sink ).ok() );
+
+    std::array<float, 480u> tone_b {};
+    std::array<float, 256u> tone_a {};
+    tone_b.fill( 0.25f );
+    tone_a.fill( -0.4f );
+
+    // Producer B plays when Idle and populates AEC efference copy ring.
+    CHECK( t, arbiter.write_producer_b( tone_b.data(), tone_b.size(), 100000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::PlayingB );
+    CHECK( t, aec_ring.pushed_count() > 0uLL );
+    CHECK( t, arbiter.is_self_voice_active( 100000000LL ) );
+
+    AudioFrame cap_frame {};
+    arbiter.tag_capture_frame( cap_frame, 100000000LL );
+    CHECK( t, ( cap_frame.flags & kAudioFlagSelfVoice ) != 0u );
+
+    // Producer A immediately preempts Producer B.
+    const uint64_t epoch_before = arbiter.b_epoch();
+    CHECK( t, arbiter.write_producer_a( tone_a.data(), tone_a.size(), 110000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::PlayingA );
+    CHECK( t, arbiter.b_epoch() == epoch_before + 1uLL );
+    CHECK( t, arbiter.stats().b_preempted_by_a == 1uLL );
+
+    // Producer B is rejected while Producer A owns the sink.
+    const Status busy_b = arbiter.write_producer_b( tone_b.data(), tone_b.size(), 115000000LL );
+    CHECK( t, busy_b.code() == Errc::Busy );
+    CHECK( t, arbiter.stats().b_rejected_busy == 1uLL );
+
+    // Barge-in during PlayingA blocks Producer A until cleared.
+    CHECK( t, arbiter.trigger_barge_in( 116000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::BargeInCooldown );
+    CHECK( t, arbiter.write_producer_a( tone_a.data(), tone_a.size(), 117000000LL ).code() == Errc::Busy );
+    arbiter.clear_barge_in();
+    CHECK( t, arbiter.state() == ArbiterState::Idle );
+
+    CHECK( t, arbiter.write_producer_a( tone_a.data(), tone_a.size(), 118000000LL ).ok() );
+    CHECK( t, arbiter.finish_producer_a( 120000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::Idle );
+    CHECK( t, arbiter.is_self_voice_active( 190000000LL ) );
+    CHECK( t, !arbiter.is_self_voice_active( 210000000LL ) );
+
+    // Thermal level 3, pause_voice, SleepConsolidation, and DegradedFreeze suppress B.
+    CHECK( t, arbiter.write_producer_b( tone_b.data(), tone_b.size(), 230000000LL ).ok() );
+    VoiceSuppressionPolicy thermal_hot {};
+    thermal_hot.thermal_level = 3u;
+    CHECK( t, arbiter.update_suppression( thermal_hot, 235000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::Suppressed );
+    CHECK( t, arbiter.write_producer_b( tone_b.data(), tone_b.size(), 240000000LL ).code() == Errc::Busy );
+
+    VoiceSuppressionPolicy pause_pol {};
+    pause_pol.pause_voice = 1u;
+    CHECK( t, is_companion_suppressed( pause_pol ) );
+
+    VoiceSuppressionPolicy freeze_pol {};
+    freeze_pol.bio_phase = ipc::BioPhase::DegradedFreeze;
+    CHECK( t, is_companion_suppressed( freeze_pol ) );
+
+    VoiceSuppressionPolicy sleep_policy {};
+    sleep_policy.bio_phase = ipc::BioPhase::SleepConsolidation;
+    CHECK( t, arbiter.update_suppression( sleep_policy, 245000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::Suppressed );
+
+    const VoiceSuppressionPolicy normal_policy {};
+    CHECK( t, arbiter.update_suppression( normal_policy, 250000000LL ).ok() );
+    CHECK( t, arbiter.state() == ArbiterState::Idle );
+
+    arbiter.detach_sink();
+    CHECK( t, arbiter.write_producer_a( tone_a.data(), tone_a.size(), 260000000LL ).code() == Errc::Absent );
+    CHECK( t, arbiter.write_producer_b( tone_b.data(), tone_b.size(), 260000000LL ).code() == Errc::Absent );
+    sink.close();
+}
+
+void test_udp_receiver_loopback_and_security( TestRun& t )
+{
+    using namespace light_ai::audio;
+    CompanionS2sReceiver rx {};
+
+    // Non-loopback bind without auth key MUST fail closed.
+    CompanionS2sReceiverConfig bad_cfg {};
+    bad_cfg.bind_ip = "0.0.0.0";
+    bad_cfg.port = 0u;
+    bad_cfg.auth_key.configured = false;
+    CHECK( t, !rx.open( bad_cfg ).ok() );
+
+    // Loopback bind with ephemeral port, auth key, and rate limit of 5 pkt/s succeeds.
+    CompanionS2sReceiverConfig ok_cfg {};
+    ok_cfg.bind_ip = "127.0.0.1";
+    ok_cfg.port = 0u;
+    ok_cfg.auth_key = make_test_key();
+    ok_cfg.require_auth = true;
+    ok_cfg.max_packets_per_sec = 5u;
+    CHECK( t, rx.open( ok_cfg ).ok() );
+    const uint16_t orig_port = rx.bound_port();
+    CHECK( t, orig_port > 0u );
+
+    // Zero error-path mutation: failed open() on already-open receiver keeps existing socket intact.
+    CHECK( t, !rx.open( bad_cfg ).ok() );
+    CHECK( t, rx.is_open() );
+    CHECK( t, rx.bound_port() == orig_port );
+
+    light_ai::platform::UniqueFd tx( ::socket( AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0 ) );
+    CHECK( t, tx.valid() );
+
+    struct sockaddr_in dst {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons( orig_port );
+    CHECK( t, ::inet_pton( AF_INET, "127.0.0.1", &dst.sin_addr ) == 1 );
+
+    std::array<int16_t, 240u> pcm {};
+    pcm.fill( 4096 );
+    std::array<uint8_t, kCompanionS2sMaxPacketBytes> wire {};
+    std::size_t wire_len = 0u;
+
+    CompanionS2sHeader start_hdr {};
+    start_hdr.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::StreamStart );
+    start_hdr.stream_id = 77u;
+    start_hdr.seq_num = 1u;
+    CHECK( t, companion_s2s_encode_packet( start_hdr, nullptr, 0u, ok_cfg.auth_key, wire.data(), wire.size(), wire_len ).ok() );
+    CHECK( t, ::sendto( tx.get(), wire.data(), wire_len, 0, reinterpret_cast<const struct sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+    // Replayed StreamStart must be rejected and must NOT reset replay window.
+    CHECK( t, ::sendto( tx.get(), wire.data(), wire_len, 0, reinterpret_cast<const struct sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+
+    CompanionS2sHeader audio_hdr {};
+    audio_hdr.msg_type = static_cast<uint16_t>( CompanionS2sMsgType::AudioPcm16 );
+    audio_hdr.stream_id = 77u;
+    audio_hdr.seq_num = 2u;
+    CHECK( t, companion_s2s_encode_packet( audio_hdr, pcm.data(), pcm.size(), ok_cfg.auth_key, wire.data(), wire.size(), wire_len ).ok() );
+    CHECK( t, ::sendto( tx.get(), wire.data(), wire_len, 0, reinterpret_cast<const struct sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+
+    // Oversized truncated datagram (> 1000 B) and malformed short datagram.
+    const std::array<uint8_t, kCompanionS2sMaxPacketBytes + 64u> big_dgram {};
+    const ssize_t big_rc = ::sendto(
+        tx.get(), big_dgram.data(), big_dgram.size(), 0, reinterpret_cast<const struct sockaddr*>( &dst ), sizeof( dst ) );
+    CHECK( t, big_rc > 0 );
+    const std::array<uint8_t, 8u> junk {};
+    CHECK( t, ::sendto( tx.get(), junk.data(), junk.size(), 0, reinterpret_cast<const struct sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+    // 6th packet in same second triggers rate limiter.
+    CHECK( t, ::sendto( tx.get(), junk.data(), junk.size(), 0, reinterpret_cast<const struct sockaddr*>( &dst ), sizeof( dst ) ) > 0 );
+
+    CompanionS2sJitterBuffer jitter {};
+    CHECK( t, jitter.configure( 1u, 200000000LL ).ok() );
+    CHECK( t, rx.poll_receive( jitter, 10000000LL, 16u ).ok() );
+    CHECK( t, rx.stats().rx_control == 1uLL );
+    CHECK( t, rx.stats().rx_valid_audio == 1uLL );
+    CHECK( t, rx.stats().rx_replay_dropped == 1uLL );
+    CHECK( t, rx.stats().rx_truncated == 1uLL );
+    CHECK( t, rx.stats().rx_invalid == 1uLL );
+    CHECK( t, rx.stats().rx_rate_limited == 1uLL );
+    CHECK( t, jitter.queued_frames() == 1u );
+    rx.close();
+}
+
+}  // namespace
+
+void test_companion_s2s( TestRun& t )
+{
+    test_siphash_and_wire( t );
+    test_wire_malformed_headers( t );
+    test_replay_window( t );
+    test_jitter_buffer( t );
+    test_arbiter_priority_and_suppression( t );
+    test_udp_receiver_loopback_and_security( t );
+}
+
+void test_companion_s2s_threads( TestRun& t )
+{
+    using namespace light_ai::audio;
+    MockPcmDevice dev {};
+    AudioRing aec_ring {};
+    light_ai::platform::PiMutex aec_mu {};
+    AlsaPlaybackSink sink {};
+    const AlsaPlaybackConfig cfg {};
+    CHECK( t, sink.open( cfg, make_mock_ops( dev ), &aec_ring, &aec_mu ).ok() );
+
+    VoiceProducerArbiter arbiter {};
+    CHECK( t, arbiter.attach_sink( &sink ).ok() );
+
+    std::atomic<bool> stop { false };
+    std::atomic<uint64_t> unexpected_errors { 0uLL };
+    std::array<float, 768u> buf_b {};
+    std::array<float, 256u> buf_a {};
+    buf_b.fill( 0.1f );
+    buf_a.fill( -0.2f );
+
+    std::thread thread_b( [&]() {
+        int64_t ts = 10000000LL;
+        for ( int i = 0; i < 120 && !stop.load( std::memory_order_acquire ); ++i )
+        {
+            const Status st = arbiter.write_producer_b( buf_b.data(), buf_b.size(), ts );
+            if ( !st.ok() && st.code() != Errc::Busy )
+            {
+                unexpected_errors.fetch_add( 1uLL, std::memory_order_relaxed );
+            }
+            ts += 5000000LL;
+        }
+        (void)arbiter.finish_producer_b( ts );
+    } );
+
+    std::thread thread_a( [&]() {
+        int64_t ts = 12000000LL;
+        for ( int i = 0; i < 40; ++i )
+        {
+            const Status st = arbiter.write_producer_a( buf_a.data(), buf_a.size(), ts );
+            if ( !st.ok() && st.code() != Errc::Busy )
+            {
+                unexpected_errors.fetch_add( 1uLL, std::memory_order_relaxed );
+            }
+            (void)arbiter.finish_producer_a( ts + 1000000LL );
+            ts += 15000000LL;
+        }
+    } );
+
+    std::thread thread_ctrl( [&]() {
+        int64_t ts = 15000000LL;
+        for ( int i = 0; i < 30; ++i )
+        {
+            if ( ( i % 3 ) == 0 )
+            {
+                (void)arbiter.trigger_barge_in( ts );
+                arbiter.clear_barge_in();
+            }
+            VoiceSuppressionPolicy pol {};
+            pol.thermal_level = ( ( i % 4 ) == 0 ) ? 3u : 0u;
+            (void)arbiter.update_suppression( pol, ts + 500000LL );
+            AudioFrame frame {};
+            arbiter.tag_capture_frame( frame, ts + 600000LL );
+            ts += 10000000LL;
+        }
+        const VoiceSuppressionPolicy clear_pol {};
+        (void)arbiter.update_suppression( clear_pol, ts );
+    } );
+
+    thread_a.join();
+    thread_ctrl.join();
+    stop.store( true, std::memory_order_release );
+    thread_b.join();
+
+    const VoiceArbiterStats st = arbiter.stats();
+    CHECK( t, unexpected_errors.load( std::memory_order_relaxed ) == 0uLL );
+    CHECK( t, dev.writei_calls.load( std::memory_order_relaxed ) > 0uLL );
+    CHECK( t, st.a_chunks_written > 0uLL );
+    CHECK( t, st.barge_in_aborts > 0uLL );
+    arbiter.detach_sink();
+    CHECK( t, arbiter.state() == ArbiterState::Idle );
+    sink.close();
+}
