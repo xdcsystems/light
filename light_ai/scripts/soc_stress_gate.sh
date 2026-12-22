@@ -609,14 +609,6 @@ if [[ -n "$MOCK_SYSFS" ]]; then
 fi
 
 # --- Live RK3588 Fail-Closed Preflight ---
-if [[ -f "$PROJ_ROOT/scripts/storage_guard.sh" ]]; then
-    command -v findmnt >/dev/null 2>&1 || { echo "ERROR: findmnt is required for storage_guard preflight" >&2; exit 2; }
-    # shellcheck source=/dev/null
-    source "$PROJ_ROOT/scripts/storage_guard.sh"
-    storage_guard "soc_stress_nvme" "$NVME_DIR" || exit 2
-    storage_guard "soc_stress_logs" "$LOG_DIR" || exit 2
-fi
-
 [[ -x "$LIGHT_AI_BIN" ]] || { echo "ERROR: missing executable $LIGHT_AI_BIN" >&2; exit 2; }
 [[ -x "$VOICE_BIN" ]] || { echo "ERROR: missing executable $VOICE_BIN" >&2; exit 2; }
 [[ -x "$MALI_BIN" ]] || { echo "ERROR: missing executable $MALI_BIN" >&2; exit 2; }
@@ -624,7 +616,16 @@ fi
 [[ -r /proc/meminfo ]] || { echo "ERROR: /proc/meminfo is not readable" >&2; exit 2; }
 command -v taskset >/dev/null 2>&1 || { echo "ERROR: taskset is required for pinned A76 Mali execution" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required for telemetry and gate evaluation" >&2; exit 2; }
+
+if [[ -f "$PROJ_ROOT/scripts/storage_guard.sh" ]]; then
+    command -v findmnt >/dev/null 2>&1 || { echo "ERROR: findmnt is required for storage_guard preflight" >&2; exit 2; }
+    # shellcheck source=/dev/null
+    source "$PROJ_ROOT/scripts/storage_guard.sh"
+    STORAGE_GUARD_STRICT=1 storage_guard "soc_stress_nvme" "$NVME_DIR" || exit 2
+    STORAGE_GUARD_STRICT=1 storage_guard "soc_stress_logs" "$LOG_DIR" || exit 2
+fi
 require_non_emmc_non_tmpfs_dir "soc_stress_nvme" "$NVME_DIR"
+require_non_emmc_non_tmpfs_dir "soc_stress_logs" "$LOG_DIR"
 
 if [[ "$SET_GOVERNORS" -eq 1 ]]; then
     [[ -x "$PROJ_ROOT/scripts/set_governors.sh" ]] || {

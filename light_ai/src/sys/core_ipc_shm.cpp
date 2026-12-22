@@ -3,9 +3,11 @@
 // Cross-process POSIX SHM host/client wrapper for ipc::CoreIpcShm (32 KiB, ABI v2).
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -19,12 +21,6 @@ namespace light_ai::sys
     {
         constexpr std::size_t kCoreIpcBytes = sizeof( ipc::CoreIpcShm );
         constexpr uint64_t kInodeCheckPeriodNs = 1000000000uLL;
-
-        void unlink_if_needed( const std::string& shm_name, const bool unlink_on_exit ) noexcept
-        {
-            if ( unlink_on_exit )
-                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
-        }
 
         void init_core_ipc_layout( ipc::CoreIpcShm& shm ) noexcept
         {
@@ -45,13 +41,169 @@ namespace light_ai::sys
             return magic == ipc::kIpcMagic && ver == ipc::kIpcAbiVersion &&
                    bytes == static_cast<uint32_t>( kCoreIpcBytes );
         }
+
+        void set_cloexec( const int fd ) noexcept
+        {
+            const int flags = ::fcntl( fd, F_GETFD );
+            if ( flags >= 0 )
+                static_cast<void>( ::fcntl( fd, F_SETFD, flags | FD_CLOEXEC ) );
+        }
+
+        Status ftruncate_exact( const int fd, const std::size_t bytes ) noexcept
+        {
+            for ( int attempt = 0; attempt < 16; ++attempt )
+            {
+                if ( ::ftruncate( fd, static_cast<off_t>( bytes ) ) == 0 )
+                    return {};
+                const int err = errno;
+                if ( err != EINTR )
+                    return errno_status( Errc::Failed, "core_ipc_shm: ftruncate failed", err );
+            }
+            return make_status( Errc::Failed, "core_ipc_shm: ftruncate interrupted repeatedly" );
+        }
+
+        Status validate_shm_stat( const struct stat& st,
+                                  const std::size_t expected_bytes,
+                                  const bool require_exact_size,
+                                  const bool require_owner ) noexcept
+        {
+            if ( !S_ISREG( st.st_mode ) )
+                return make_status( Errc::Invalid, "core_ipc_shm: SHM object is not a regular file" );
+            if ( ( st.st_mode & 0002u ) != 0u )
+                return make_status( Errc::Invalid, "core_ipc_shm: SHM object is world-writable" );
+            if ( require_owner && ( st.st_uid != ::geteuid() ) )
+                return make_status( Errc::Invalid, "core_ipc_shm: SHM owner UID mismatch" );
+            if ( require_exact_size &&
+                 ( st.st_size < 0 || static_cast<std::size_t>( st.st_size ) != expected_bytes ) )
+            {
+                return make_status( Errc::Invalid, "core_ipc_shm: SHM size mismatch" );
+            }
+            return {};
+        }
+
+        Status open_shm_fd_rw( const std::string& shm_name,
+                               const std::size_t expected_bytes,
+                               const uint32_t mode,
+                               int& out_fd,
+                               bool& out_created ) noexcept
+        {
+            const int created_fd = ::shm_open( shm_name.c_str(),
+                                               O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                               static_cast<mode_t>( mode ) );
+            if ( created_fd >= 0 )
+            {
+                set_cloexec( created_fd );
+                struct stat st {};
+                if ( ::fstat( created_fd, &st ) != 0 )
+                {
+                    const int err = errno;
+                    ::close( created_fd );
+                    ::shm_unlink( shm_name.c_str() );
+                    return errno_status( Errc::Failed, "core_ipc_shm: fstat failed", err );
+                }
+                const Status st_chk = validate_shm_stat( st, expected_bytes, false, true );
+                if ( !st_chk.ok() )
+                {
+                    ::close( created_fd );
+                    ::shm_unlink( shm_name.c_str() );
+                    return st_chk;
+                }
+                const Status tr_st = ftruncate_exact( created_fd, expected_bytes );
+                if ( !tr_st.ok() )
+                {
+                    ::close( created_fd );
+                    ::shm_unlink( shm_name.c_str() );
+                    return tr_st;
+                }
+                out_fd = created_fd;
+                out_created = true;
+                return {};
+            }
+
+            const int create_err = errno;
+            if ( create_err != EEXIST )
+                return errno_status( Errc::Failed, "core_ipc_shm: shm_open create failed", create_err );
+
+            const int exist_fd = ::shm_open( shm_name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0 );
+            if ( exist_fd < 0 )
+                return errno_status( Errc::Failed, "core_ipc_shm: shm_open existing failed", errno );
+            set_cloexec( exist_fd );
+            struct stat st {};
+            if ( ::fstat( exist_fd, &st ) != 0 )
+            {
+                const int err = errno;
+                ::close( exist_fd );
+                return errno_status( Errc::Failed, "core_ipc_shm: fstat existing failed", err );
+            }
+            const Status st_chk = validate_shm_stat( st, expected_bytes, true, true );
+            if ( !st_chk.ok() )
+            {
+                ::close( exist_fd );
+                return st_chk;
+            }
+            out_fd = exist_fd;
+            out_created = false;
+            return {};
+        }
     }  // namespace
 
     bool is_valid_posix_shm_name( const std::string_view name ) noexcept
     {
         if ( name.size() < 2u || name[0] != '/' )
             return false;
-        return name.find( '/', 1u ) == std::string_view::npos;
+        if ( ( name.size() - 1u ) > static_cast<std::size_t>( NAME_MAX ) )
+            return false;
+        if ( name.find( '/', 1u ) != std::string_view::npos )
+            return false;
+        if ( name.find( '\0' ) != std::string_view::npos )
+            return false;
+        return name != "/." && name != "/..";
+    }
+
+    Status open_or_create_shm_rw( const std::string& shm_name,
+                                  const std::size_t expected_bytes,
+                                  const uint32_t mode,
+                                  void*& out_ptr,
+                                  bool& out_created ) noexcept
+    {
+        if ( !is_valid_posix_shm_name( shm_name ) || expected_bytes == 0u ||
+             expected_bytes > static_cast<std::size_t>( std::numeric_limits<off_t>::max() ) )
+            return make_status( Errc::Invalid, "core_ipc_shm: invalid POSIX SHM name or size" );
+
+        int fd = -1;
+        bool created = false;
+        const Status fd_st = open_shm_fd_rw( shm_name, expected_bytes, mode, fd, created );
+        if ( !fd_st.ok() )
+            return fd_st;
+
+        void* const ptr = ::mmap( nullptr, expected_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+        const int mmap_err = errno;
+        ::close( fd );
+        if ( ptr == reinterpret_cast<void*>( -1 ) || ptr == nullptr )
+        {
+            if ( created )
+                ::shm_unlink( shm_name.c_str() );
+            return errno_status( Errc::NoMemory, "core_ipc_shm: mmap failed", mmap_err );
+        }
+        out_ptr = ptr;
+        out_created = created;
+        return {};
+    }
+
+    void close_shm_mapping( void*& ptr,
+                            std::size_t& bytes,
+                            const std::string& shm_name,
+                            const bool unlink_on_exit ) noexcept
+    {
+        const bool was_mapped = ( ptr != nullptr );
+        if ( was_mapped )
+        {
+            static_cast<void>( ::munmap( ptr, bytes ) );
+            ptr = nullptr;
+            bytes = 0u;
+        }
+        if ( was_mapped && unlink_on_exit && is_valid_posix_shm_name( shm_name ) )
+            static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
     }
 
     CoreIpcShmHost::~CoreIpcShmHost()
@@ -63,45 +215,14 @@ namespace light_ai::sys
     {
         if ( shm_ != nullptr )
             return make_status( Errc::Busy, "core_ipc_shm: host already open" );
-        if ( !is_valid_posix_shm_name( shm_name ) )
-            return make_status( Errc::Invalid, "core_ipc_shm: invalid POSIX SHM name" );
-
-        const int fd = ::shm_open( shm_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0660 );
-        if ( fd < 0 )
-            return errno_status( Errc::Failed, "core_ipc_shm: shm_open failed", errno );
-        const int flags = ::fcntl( fd, F_GETFD );
-        if ( flags >= 0 )
-            static_cast<void>( ::fcntl( fd, F_SETFD, flags | FD_CLOEXEC ) );
-
-        struct stat st {};
-        const int fstat_rc = ::fstat( fd, &st );
-        if ( fstat_rc != 0 || !S_ISREG( st.st_mode ) )
-        {
-            const int err = ( fstat_rc != 0 ) ? errno : EINVAL;
-            ::close( fd );
-            unlink_if_needed( shm_name, unlink_on_exit );
-            return errno_status( Errc::Failed, "core_ipc_shm: fstat regular-file check failed", err );
-        }
-
-        if ( ::ftruncate( fd, static_cast<off_t>( kCoreIpcBytes ) ) != 0 )
-        {
-            const int err = errno;
-            ::close( fd );
-            unlink_if_needed( shm_name, unlink_on_exit );
-            return errno_status( Errc::Failed, "core_ipc_shm: ftruncate failed", err );
-        }
-
-        void* const ptr = ::mmap( nullptr, kCoreIpcBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
-        const int mmap_err = errno;
-        ::close( fd );
-        if ( ptr == reinterpret_cast<void*>( -1 ) || ptr == nullptr )
-        {
-            unlink_if_needed( shm_name, unlink_on_exit );
-            return errno_status( Errc::NoMemory, "core_ipc_shm: mmap failed", mmap_err );
-        }
+        void* ptr = nullptr;
+        bool created = false;
+        const Status st = open_or_create_shm_rw( shm_name, kCoreIpcBytes, 0660u, ptr, created );
+        if ( !st.ok() )
+            return st;
 
         auto* const mapped = static_cast<ipc::CoreIpcShm*>( ptr );
-        if ( !is_initialized_header( *mapped ) )
+        if ( created || !is_initialized_header( *mapped ) )
             init_core_ipc_layout( *mapped );
 
         ipc::atomic_store_relaxed( mapped->ctrl.core_pid, static_cast<uint32_t>( ::getpid() ) );
@@ -115,13 +236,10 @@ namespace light_ai::sys
 
     void CoreIpcShmHost::close() noexcept
     {
-        if ( shm_ != nullptr )
-        {
-            static_cast<void>( ::munmap( shm_, kCoreIpcBytes ) );
-            shm_ = nullptr;
-        }
-        if ( unlink_on_exit_ && is_valid_posix_shm_name( shm_name_ ) )
-            static_cast<void>( ::shm_unlink( shm_name_.c_str() ) );
+        void* ptr = shm_;
+        std::size_t bytes = ( shm_ != nullptr ) ? kCoreIpcBytes : 0u;
+        close_shm_mapping( ptr, bytes, shm_name_, unlink_on_exit_ );
+        shm_ = nullptr;
         unlink_on_exit_ = false;
     }
 
@@ -183,17 +301,13 @@ namespace light_ai::sys
         if ( !is_valid_posix_shm_name( shm_name ) )
             return false;
 
-        const int fd = ::shm_open( shm_name.c_str(), O_RDWR | O_CLOEXEC, 0 );
+        const int fd = ::shm_open( shm_name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0 );
         if ( fd < 0 )
             return false;
-        const int flags = ::fcntl( fd, F_GETFD );
-        if ( flags >= 0 )
-            static_cast<void>( ::fcntl( fd, F_SETFD, flags | FD_CLOEXEC ) );
+        set_cloexec( fd );
 
         struct stat st {};
-        const int fstat_rc = ::fstat( fd, &st );
-        if ( fstat_rc != 0 || !S_ISREG( st.st_mode ) ||
-             st.st_size < static_cast<off_t>( kCoreIpcBytes ) )
+        if ( ::fstat( fd, &st ) != 0 || !validate_shm_stat( st, kCoreIpcBytes, true, false ).ok() )
         {
             ::close( fd );
             return false;
@@ -249,7 +363,7 @@ namespace light_ai::sys
         }
         last_inode_check_ns_ = mono_ns;
 
-        const int fd = ::shm_open( shm_name_.c_str(), O_RDONLY | O_CLOEXEC, 0 );
+        const int fd = ::shm_open( shm_name_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0 );
         if ( fd < 0 )
         {
             if ( errno == ENOENT )
