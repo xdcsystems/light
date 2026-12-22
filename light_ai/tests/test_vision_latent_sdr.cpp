@@ -132,26 +132,26 @@ void test_phase_a_projection_and_calibration( TestRun& t )
     CHECK( t, enc.configured() );
 
     // 2-scene separability calibration gate: intra_cos >= 0.90, inter_cos <= 0.50, gap >= 0.40.
-    constexpr std::size_t kSamplesPerScene = 12u;
-    constexpr std::size_t kTotal = 2u * kSamplesPerScene;
-    std::array<std::array<float, light_ai::vision::kVisionSdrDim>, kTotal> latents {};
-    std::array<uint32_t, kTotal> scene_ids {};
+    constexpr std::size_t samples_per_scene = 12u;
+    constexpr std::size_t total = 2u * samples_per_scene;
+    std::array<std::array<float, light_ai::vision::kVisionSdrDim>, total> latents {};
+    std::array<uint32_t, total> scene_ids {};
 
     const auto t0 = PerfClock::now();
-    for ( std::size_t i = 0u; i < kTotal; ++i )
+    for ( std::size_t i = 0u; i < total; ++i )
     {
-        const uint32_t sid = ( i < kSamplesPerScene ) ? 0u : 1u;
+        const uint32_t sid = ( i < samples_per_scene ) ? 0u : 1u;
         const auto emb = make_scene_embedding( 256u, sid, static_cast<uint32_t>( i ) );
         CHECK( t, enc.project_fp32( emb.data(), 256u, latents[i] ).ok() );
         scene_ids[i] = sid;
     }
     const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>( PerfClock::now() - t0 ).count();
-    const double per_frame_ms = static_cast<double>( elapsed_ns ) / ( static_cast<double>( kTotal ) * 1e6 );
+    const double per_frame_ms = static_cast<double>( elapsed_ns ) / ( static_cast<double>( total ) * 1e6 );
     CHECK( t, per_frame_ms < 5.0 );
 
     VisionCalibrationReport report {};
     CHECK( t, light_ai::vision::evaluate_two_scene_separability(
-                  latents.data(), scene_ids.data(), kTotal, light_ai::vision::kCalibMinIntraCos,
+                  latents.data(), scene_ids.data(), total, light_ai::vision::kCalibMinIntraCos,
                   light_ai::vision::kCalibMaxInterCos, light_ai::vision::kCalibMinGap, report )
                   .ok() );
     CHECK( t, report.passed );
@@ -280,7 +280,7 @@ void test_risk17_cross_modal_isolation( TestRun& t )
     }
 
     // Baseline voice-only SDRs vs concurrent voice + vision SDRs: delta Jaccard == 0.0 <= 0.05, FA == 0% <= 1%.
-    constexpr uint32_t kTrials = 200u;
+    constexpr uint32_t trials = 200u;
     std::array<float, light_ai::audio::kMelBins> mel {};
     for ( uint32_t b = 0u; b < light_ai::audio::kMelBins; ++b )
     {
@@ -292,7 +292,7 @@ void test_risk17_cross_modal_isolation( TestRun& t )
 
     uint32_t cross_modal_fa = 0u;
     double max_delta_jaccard = 0.0;
-    for ( uint32_t i = 0u; i < kTrials; ++i )
+    for ( uint32_t i = 0u; i < trials; ++i )
     {
         const auto v_emb = make_scene_embedding( 256u, i & 1u, i );
         TaggedSdrCode v_sdr {};

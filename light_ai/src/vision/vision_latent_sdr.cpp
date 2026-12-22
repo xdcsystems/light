@@ -138,8 +138,8 @@ uint32_t compute_mailbox_crc32c( const VisionEmbeddingMailbox& mb ) noexcept
 {
     std::array<uint8_t, sizeof( VisionEmbeddingMailbox )> raw {};
     std::memcpy( raw.data(), &mb, sizeof( VisionEmbeddingMailbox ) );
-    constexpr std::size_t kCrcOffset = offsetof( VisionEmbeddingMailbox, frame_id );
-    return core::crc32c( raw.data() + kCrcOffset, sizeof( VisionEmbeddingMailbox ) - kCrcOffset );
+    constexpr std::size_t crc_offset = offsetof( VisionEmbeddingMailbox, frame_id );
+    return core::crc32c( raw.data() + crc_offset, sizeof( VisionEmbeddingMailbox ) - crc_offset );
 }
 
 bool is_monotonic_publish_chain( const uint64_t t_capture_ns,
@@ -373,8 +373,8 @@ bool VisionLatentChannel::try_read_latest( VisionEmbeddingMailbox& out_dst,
                                            uint32_t& out_retries,
                                            const uint32_t max_retries ) noexcept
 {
-    constexpr std::size_t kWordCount = sizeof( VisionEmbeddingMailbox ) / sizeof( uint32_t );
-    std::array<uint32_t, kWordCount> tmp {};
+    constexpr std::size_t word_count = sizeof( VisionEmbeddingMailbox ) / sizeof( uint32_t );
+    std::array<uint32_t, word_count> tmp {};
     const uint32_t limit = ( max_retries == 0u ) ? 1u : max_retries;
 
     for ( uint32_t attempt = 0u; attempt < limit; ++attempt )
@@ -386,7 +386,7 @@ bool VisionLatentChannel::try_read_latest( VisionEmbeddingMailbox& out_dst,
             continue;
         }
         tmp[0] = s1;
-        for ( std::size_t i = 1u; i < kWordCount; ++i )
+        for ( std::size_t i = 1u; i < word_count; ++i )
         {
             tmp[i] = ipc::atomic_load_relaxed( mailbox_.words[i] );
         }
