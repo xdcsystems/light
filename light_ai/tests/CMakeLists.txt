@@ -147,6 +147,7 @@ add_executable(light_ai_tests
     test_voice_sdr_zipformer.cpp
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp
+    test_vision_foa_loop.cpp
     test_hybrid_bridge.cpp
     test_grn68.cpp
     test_bio_engine_sleep.cpp
@@ -193,6 +194,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/audio/ec_index_calib_sprt.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp
+    ${LIGHT_AI_ROOT}/src/vision/vision_foa_loop.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
