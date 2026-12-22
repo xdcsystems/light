@@ -38,6 +38,10 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_SYS_NICE
 AmbientCapabilities=CAP_IPC_LOCK CAP_SYS_NICE
+# Default stays AF_UNIX-only. To enable Companion S2S UDP (PR-W6-01), install drop-in
+# /etc/systemd/system/light-ai-voice.service.d/20-companion-s2s.conf with:
+#   [Service]
+#   RestrictAddressFamilies=AF_UNIX AF_INET
 RestrictAddressFamilies=AF_UNIX
 ReadWritePaths=/var/lib/light_ai /dev/shm /run/light_ai_curiosity
 Restart=on-failure

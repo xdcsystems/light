@@ -31,6 +31,8 @@ each layer enforces a strict licensing boundary audited by `scripts/audit_licens
 | `librknnrt`, `libmali` | **Proprietary** (Rockchip / ARM) | No (preinstalled OS drivers) | Proprietary NPU/GPU runtime libraries on RK3588; dynamically linked only, never redistributed in Git |
 | `libEGL`, `libGLESv2`, `libgbm`, `libdrm` | **System display / DRM libraries** (MIT / Apache-2.0 / OS distro) | No (preinstalled OS libs) | Standard dynamic display/DRM libraries on RK3588; never redistributed in Git |
 | `include/npu/coco_names.hpp` | **CC BY 4.0** | Yes | Standard 80 COCO class names |
+| `include/audio/companion_s2s_*.hpp`, `src/audio/companion_s2s_*.cpp` (PR-W6-01 Companion S2S Producer B client & arbiter) | **MIT** | Yes | First-party clean-room MIT UDP wire protocol, SipHash-2-4, jitter buffer, and priority arbiter |
+| External Companion S2S peers / neural audio codecs (e.g., `Moshi` / `Mimi` by Kyutai, https://github.com/kyutai-labs/moshi, CC-BY-4.0 / Apache-2.0; `Qwen2.5-Omni` by Alibaba Cloud / Qwen Team, https://github.com/QwenLM/Qwen2.5-Omni, Apache-2.0) | **CC-BY-4.0** / **Apache-2.0** / **Non-Commercial R&D** | **No** (out-of-tree remote/external peer) | Isolated across UDP wire boundary (`companion_s2s_wire.hpp`); zero linking or weight bundling inside `light_ai` MIT core |
 
 ## 2. Non-Commercial R&D Licensing & Attribution Policy
 

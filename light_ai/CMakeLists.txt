@@ -443,6 +443,9 @@ add_executable(light-ai-voice
     src/app/memory_index_bridge.cpp
     src/audio/vad_trigger.cpp
     src/audio/curiosity_client.cpp
+    src/audio/companion_s2s_wire.cpp
+    src/audio/companion_s2s_jitter.cpp
+    src/audio/companion_s2s_arbiter.cpp
     src/sys/core_ipc_shm.cpp
     src/npu/rknn_engine.cpp
     src/core/status.cpp

@@ -158,6 +158,7 @@ add_executable(light_ai_tests
     test_audio_ring_vad.cpp
     test_mel_frontend.cpp
     test_voice_sink_vocos_aec.cpp
+    test_companion_s2s.cpp
     test_voice_latent_bank.cpp
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
@@ -195,6 +196,9 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
     ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
+    ${LIGHT_AI_ROOT}/src/audio/companion_s2s_wire.cpp
+    ${LIGHT_AI_ROOT}/src/audio/companion_s2s_jitter.cpp
+    ${LIGHT_AI_ROOT}/src/audio/companion_s2s_arbiter.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/audio/ec_index_calib_sprt.cpp
@@ -295,6 +299,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_bio_engine_threads.cpp
     test_audio_ring_vad.cpp
     test_voice_sink_vocos_aec.cpp
+    test_companion_s2s.cpp
     test_vision_latent_sdr.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
@@ -306,6 +311,9 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
     ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
+    ${LIGHT_AI_ROOT}/src/audio/companion_s2s_wire.cpp
+    ${LIGHT_AI_ROOT}/src/audio/companion_s2s_jitter.cpp
+    ${LIGHT_AI_ROOT}/src/audio/companion_s2s_arbiter.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp

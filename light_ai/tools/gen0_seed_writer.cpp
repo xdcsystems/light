@@ -24,7 +24,6 @@
 namespace
 {
     using gen0_cli::CliArgs;
-    using gen0_cli::kExitBadCli;
     using gen0_cli::kExitError;
     using gen0_cli::kExitOk;
     constexpr int kMaxEintrRetries = 16;
