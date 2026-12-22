@@ -374,9 +374,22 @@ namespace
         CHECK_EQ( t, p0.phase, 0u );
         CHECK_EQ( t, p0.da_stdp_gate, 0u );
         CHECK( t, p0.target_ticks >= 20000u );
+        CHECK_EQ( t, p0.rss_limit_bytes, training::kHardRssCeilingBytes );
         CHECK( t, training::load_training_ini_file( cfg_dir + "phase1_retina.ini", p1 ).ok() );
         CHECK_EQ( t, p1.phase, 1u );
         CHECK_EQ( t, p1.da_stdp_gate, 1u );
+        CHECK_EQ( t, p1.rss_limit_bytes, training::kHardRssCeilingBytes );
+        CHECK( t, p1.bias_current_na < 8.0 );
+
+        training::TrainingConfig bad_p1 = p1;
+        bad_p1.da_stdp_gate = 0u;
+        CHECK_EQ( t, training::validate_training_config( bad_p1 ).code(), Errc::Invalid );
+        bad_p1 = p1;
+        bad_p1.run_sleep_cycles = 0u;
+        CHECK_EQ( t, training::validate_training_config( bad_p1 ).code(), Errc::Invalid );
+        bad_p1 = p1;
+        bad_p1.rss_limit_bytes = 3435973836uLL;
+        CHECK_EQ( t, training::validate_training_config( bad_p1 ).code(), Errc::Invalid );
 
         const std::array<const char*, 8> bad_inis { {
             "",
@@ -400,6 +413,42 @@ namespace
             CHECK_EQ( t, probe.target_ticks, p0.target_ticks );
         }
     }
+    void test_w_curr_saturation_and_checked_export( TestRun& t )
+    {
+        const biocore::Gen0SeedConfig gcfg {};
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
+
+        biocore::CpuNeonFp64Backend backend;
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        CHECK_EQ( t, training::compute_saturated_synapse_fraction( backend ), 0.0 );
+
+        // Mutate w_curr directly (w_late stays 0.5): 1.0 must NOT saturate on [0.0, 4.0] scale,
+        // while 0.02, 3.8, and NaN MUST be counted as saturated.
+        const uint32_t total = backend.active_synapses();
+        CHECK( t, total >= 4u );
+        backend.debug_set_synapse_weight_raw( 0u, 1.0 );
+        CHECK_EQ( t, training::compute_saturated_synapse_fraction( backend ), 0.0 );
+        backend.debug_set_synapse_weight_raw( 1u, training::kSynapseSatLow );
+        backend.debug_set_synapse_weight_raw( 2u, training::kSynapseSatHigh );
+        backend.debug_set_synapse_weight_raw( 3u, std::numeric_limits<double>::quiet_NaN() );
+        const double expected_frac = 3.0 / static_cast<double>( total );
+        CHECK( t, std::abs( training::compute_saturated_synapse_fraction( backend ) - expected_frac ) < 1.0e-12 );
+
+        // Clean backend exports OK; perturbed ion_drift_max fails closed with empty out_bytes.
+        biocore::CpuNeonFp64Backend clean_be;
+        CHECK( t, clean_be.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        std::vector<uint8_t> out_bytes( 16u, 0xAAu );
+        CHECK( t, training::export_bion_v15_checked( clean_be, training::kHardIonDriftCeiling, 1uLL, 1000uLL, out_bytes ).ok() );
+        CHECK( t, out_bytes.size() >= bion::kHeaderBytes );
+
+        clean_be.debug_perturb_ion( 0u, 0u, 1.0e-5 );
+        const Status bad_exp =
+            training::export_bion_v15_checked( clean_be, training::kHardIonDriftCeiling, 2uLL, 2000uLL, out_bytes );
+        CHECK_EQ( t, bad_exp.code(), Errc::BlowUpDetected );
+        CHECK( t, out_bytes.empty() );
+    }
 }  // namespace
 
 void test_training_p0_p1( TestRun& t )
@@ -408,6 +457,7 @@ void test_training_p0_p1( TestRun& t )
     test_retina_temporal_diff_motion_and_errors( t );
     test_sync_fd_negative_and_zero_ticks( t );
     test_phase1_dastdp_invariants( t );
+    test_w_curr_saturation_and_checked_export( t );
     test_governor_and_hard_abort_matrix( t );
     test_phase0_session_and_rollback( t );
     test_phase1_session_with_retina_preflight( t );

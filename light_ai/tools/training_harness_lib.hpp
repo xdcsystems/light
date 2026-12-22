@@ -44,10 +44,11 @@ namespace training
     inline constexpr double kHardSatFracCeiling = 0.10;
     inline constexpr double kHardRtJitterCeilingMs = 2.0;
     inline constexpr uint32_t kHardThermalAbortLevel = 3u;
-    inline constexpr uint64_t kHardRssCeilingBytes = 3435973836uLL;  // 3.2 GiB
+    inline constexpr uint64_t kHardRssCeilingBytes = 2736783360uLL;  // 2610 MiB (< MemoryMax=2800M)
     inline constexpr double kSynapseWeightMin = 0.0;
-    inline constexpr double kSynapseWeightMax = 1.0;
-    inline constexpr double kSynapseSatEps = 1.0e-3;
+    inline constexpr double kSynapseWeightMax = 4.0;
+    inline constexpr double kSynapseSatLow = 0.02;
+    inline constexpr double kSynapseSatHigh = 3.8;
     inline constexpr uint64_t kMaxBionFileBytes = 64uLL * 1024uLL * 1024uLL;
     inline constexpr std::size_t kMaxIniFileBytes = 65536u;
     inline constexpr uint32_t kPhase1FrameWidth = 160u;
@@ -505,6 +506,10 @@ namespace training
             {
                 return make_status( Errc::Invalid, "training config: Phase 0 requires da_stdp_gate == 0 and sleep >= 1" );
             }
+            if ( ( c.phase == 1u ) && ( ( c.da_stdp_gate != 1u ) || ( c.run_sleep_cycles == 0u ) ) )
+            {
+                return make_status( Errc::Invalid, "training config: Phase 1 requires da_stdp_gate == 1 and sleep >= 1" );
+            }
             if ( ( c.phase == 2u ) && ( ( c.da_stdp_gate != 1u ) || ( c.run_sleep_cycles == 0u ) ) )
             {
                 return make_status( Errc::Invalid, "training config: Phase 2 requires da_stdp_gate == 1 and sleep >= 1" );
@@ -732,8 +737,7 @@ namespace training
         {
             return 0.0;
         }
-        const std::vector<double>& w_late = backend.w_late_view();
-        if ( w_late.size() < total )
+        if ( !backend.initialized() )
         {
             return 1.0;
         }
@@ -746,9 +750,8 @@ namespace training
                 continue;
             }
             ++active_cnt;
-            const double w = w_late[i];
-            const bool is_sat = !std::isfinite( w ) || ( w >= ( kSynapseWeightMax - kSynapseSatEps ) ) ||
-                                ( w <= ( kSynapseWeightMin + kSynapseSatEps ) );
+            const double w = backend.synapse_weight( i );
+            const bool is_sat = !std::isfinite( w ) || ( w >= kSynapseSatHigh ) || ( w <= kSynapseSatLow );
             if ( is_sat )
             {
                 ++sat_cnt;
@@ -1240,7 +1243,38 @@ namespace training
                                                                    out_summary.abort_reason, audit_log ).ok();
             return make_status( Errc::Invalid, "GRN matrix bounds check failed" );
         }
+        const double post_sleep_drift = backend.compute_live_ion_drift_max();
+        if ( std::isfinite( post_sleep_drift ) )
+        {
+            out_summary.max_ion_drift = std::max( out_summary.max_ion_drift, post_sleep_drift );
+        }
+        if ( !std::isfinite( post_sleep_drift ) || ( post_sleep_drift > cfg.ion_drift_limit ) )
+        {
+            out_summary.abort_reason = std::isfinite( post_sleep_drift ) ? AbortReason::IonDrift : AbortReason::NanOrInvariant;
+            out_summary.rolled_back = execute_hard_abort_rollback( backend, writer, state_dir,
+                                                                   out_summary.abort_reason, audit_log ).ok();
+            return make_status( Errc::BlowUpDetected, abort_reason_name( out_summary.abort_reason ) );
+        }
         return {};
+    }
+
+    inline Status export_bion_v15_checked( const biocore::CpuNeonFp64Backend& backend,
+                                           const double ion_drift_limit,
+                                           const uint64_t next_gen,
+                                           const uint64_t now_ns,
+                                           std::vector<uint8_t>& out_bytes )
+    {
+        out_bytes.clear();
+        if ( !std::isfinite( ion_drift_limit ) || ( ion_drift_limit <= 0.0 ) || ( ion_drift_limit > kHardIonDriftCeiling ) )
+        {
+            return make_status( Errc::Invalid, "export refused: invalid ion_drift_limit" );
+        }
+        const double live_drift = backend.compute_live_ion_drift_max();
+        if ( !std::isfinite( live_drift ) || ( live_drift > ion_drift_limit ) )
+        {
+            return make_status( Errc::BlowUpDetected, "export refused: post-sleep ion_drift_max exceeds limit" );
+        }
+        return backend.export_bion_v15( next_gen, now_ns, out_bytes );
     }
 
     inline bool verify_post_session_gates( const TrainingConfig& cfg,
