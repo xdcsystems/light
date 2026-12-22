@@ -220,6 +220,14 @@ Status validate_vision_sdr_config( const VisionSdrConfig& cfg ) noexcept
     {
         return make_status( Errc::Invalid, "vision_sdr_invalid_clamp" );
     }
+    const std::array<uint64_t, kVisionSdrWords> cortical = make_cortical_mask();
+    for ( std::size_t i = 0u; i < kVisionSdrWords; ++i )
+    {
+        if ( ( cfg.active_unit_mask[i] & ~cortical[i] ) != 0uLL )
+        {
+            return make_status( Errc::Invalid, "vision_sdr_mask_touches_bg_motor_slice" );
+        }
+    }
     const std::array<uint64_t, kVisionSdrWords> eff_mask = resolve_effective_mask( cfg.active_unit_mask );
     const uint32_t avail_units = mask_popcount( eff_mask );
     if ( cfg.k_active == 0u || cfg.k_active > avail_units )

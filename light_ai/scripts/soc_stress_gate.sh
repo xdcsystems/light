@@ -610,10 +610,11 @@ fi
 
 # --- Live RK3588 Fail-Closed Preflight ---
 if [[ -f "$PROJ_ROOT/scripts/storage_guard.sh" ]]; then
+    command -v findmnt >/dev/null 2>&1 || { echo "ERROR: findmnt is required for storage_guard preflight" >&2; exit 2; }
     # shellcheck source=/dev/null
     source "$PROJ_ROOT/scripts/storage_guard.sh"
-    storage_guard "soc_stress_nvme" "$NVME_DIR"
-    storage_guard "soc_stress_logs" "$LOG_DIR"
+    storage_guard "soc_stress_nvme" "$NVME_DIR" || exit 2
+    storage_guard "soc_stress_logs" "$LOG_DIR" || exit 2
 fi
 
 [[ -x "$LIGHT_AI_BIN" ]] || { echo "ERROR: missing executable $LIGHT_AI_BIN" >&2; exit 2; }

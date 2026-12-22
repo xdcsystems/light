@@ -202,8 +202,43 @@ void test_phase_a_projection_and_calibration( TestRun& t )
     CHECK( t, std::fabs( pca_out[8u] ) < 1e-6f );
 }
 
+void check_bg_mask_fail_closed( TestRun& t )
+{
+    VisionSdrEncoder enc {};
+    VisionSdrConfig valid_cfg {};
+    valid_cfg.active_unit_mask = light_ai::vision::make_disjoint_vision_mask();
+    CHECK( t, enc.configure( valid_cfg ).ok() );
+    const auto saved_mask = enc.effective_unit_mask();
+
+    // Mixed cortical + BG motor bit [208] must fail closed with zero state mutation.
+    VisionSdrConfig mixed_cfg = valid_cfg;
+    mixed_cfg.active_unit_mask[3u] |= ( 1uLL << 16u );
+    CHECK_EQ( t, static_cast<int>( validate_vision_sdr_config( mixed_cfg ).code() ),
+              static_cast<int>( Errc::Invalid ) );
+    CHECK_EQ( t, static_cast<int>( enc.configure( mixed_cfg ).code() ), static_cast<int>( Errc::Invalid ) );
+    CHECK( t, enc.configured() );
+    CHECK( t, enc.effective_unit_mask() == saved_mask );
+
+    // Full BG motor slice [208, 256) and top bit [255] must fail closed on both configure paths.
+    VisionSdrConfig bg_only_cfg = valid_cfg;
+    bg_only_cfg.active_unit_mask = { { 0uLL, 0uLL, 0uLL, 0xFFFFFFFFFFFF0000uLL } };
+    CHECK_EQ( t, static_cast<int>( validate_vision_sdr_config( bg_only_cfg ).code() ),
+              static_cast<int>( Errc::Invalid ) );
+    CHECK_EQ( t, static_cast<int>( enc.configure( bg_only_cfg ).code() ), static_cast<int>( Errc::Invalid ) );
+    const std::array<float, 1u> dummy_w { { 1.0f } };
+    CHECK_EQ( t, static_cast<int>( enc.configure_with_matrix( bg_only_cfg, dummy_w.data(), dummy_w.size() ).code() ),
+              static_cast<int>( Errc::Invalid ) );
+    CHECK( t, enc.effective_unit_mask() == saved_mask );
+
+    // All-zero mask still resolves to make_cortical_mask().
+    const VisionSdrConfig default_cfg {};
+    CHECK( t, enc.configure( default_cfg ).ok() );
+    CHECK( t, enc.effective_unit_mask() == light_ai::vision::make_cortical_mask() );
+}
+
 void test_phase_b_sdr_and_bg_motor_isolation( TestRun& t )
 {
+    check_bg_mask_fail_closed( t );
     VisionSdrEncoder enc;
     VisionSdrConfig cfg {};
     cfg.input_dim = 256u;

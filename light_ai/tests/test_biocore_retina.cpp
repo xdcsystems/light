@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
+#include <iostream>
 #include <vector>
 
 #include "biocore/basal_ganglia.hpp"
@@ -185,6 +187,12 @@ namespace
         biocore::RetinaGeometry g{};
         CHECK( t, biocore::make_retina_geometry( kW, kH, kStride, kN, g ).ok() );
         const int buf = dma::alloc_dma_heap_fd( "/dev/dma_heap/system", g.min_bytes );
+        const int alloc_err = errno;
+        if ( buf < 0 && ( alloc_err == EACCES || alloc_err == ENOENT || alloc_err == ENODEV ) )
+        {
+            std::cerr << "test_biocore_retina: skipping /dev/dma_heap/system subtest (errno=" << alloc_err << ")\n";
+            return;
+        }
         CHECK( t, buf >= 0 );
         if ( buf < 0 )
         {
