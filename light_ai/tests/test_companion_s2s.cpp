@@ -36,6 +36,7 @@ struct MockPcmDevice
 {
     int open_calls = 0;
     int close_calls = 0;
+    int set_params_calls = 0;
     int prepare_calls = 0;
     int drop_calls = 0;
     int drain_calls = 0;
@@ -84,7 +85,11 @@ int mock_pcm_set_params( const void* const ctx,
                          const unsigned int latency_us )
 {
     (void)ctx;
-    (void)pcm;
+    auto* const dev = static_cast<MockPcmDevice*>( pcm );
+    if ( dev != nullptr )
+    {
+        ++dev->set_params_calls;
+    }
     (void)format;
     (void)access;
     (void)channels;
@@ -214,7 +219,10 @@ void test_siphash_and_wire( TestRun& t )
     CHECK( t, decoded.header.seq_num == 7u );
     CHECK( t, decoded.sample_count == pcm.size() );
     CHECK( t, decoded.pcm_bytes != nullptr );
-    CHECK( t, std::memcmp( decoded.pcm_bytes, pcm.data(), pcm.size() * sizeof( int16_t ) ) == 0 );
+    if ( decoded.pcm_bytes != nullptr )
+    {
+        CHECK( t, std::memcmp( decoded.pcm_bytes, pcm.data(), pcm.size() * sizeof( int16_t ) ) == 0 );
+    }
 
     // Tampering payload fails CRC32C and must NOT mutate caller output.
     std::array<uint8_t, kCompanionS2sMaxPacketBytes> bad_wire {};
@@ -482,7 +490,7 @@ void test_udp_receiver_loopback_and_security( TestRun& t )
     CHECK( t, rx.is_open() );
     CHECK( t, rx.bound_port() == orig_port );
 
-    light_ai::platform::UniqueFd tx( ::socket( AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0 ) );
+    const light_ai::platform::UniqueFd tx( ::socket( AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0 ) );
     CHECK( t, tx.valid() );
 
     struct sockaddr_in dst {};
@@ -532,6 +540,28 @@ void test_udp_receiver_loopback_and_security( TestRun& t )
     CHECK( t, rx.stats().rx_rate_limited == 1uLL );
     CHECK( t, jitter.queued_frames() == 1u );
     rx.close();
+}
+
+void run_arbiter_ctrl_stress( light_ai::audio::VoiceProducerArbiter& arbiter )
+{
+    using namespace light_ai::audio;
+    int64_t ts = 15000000LL;
+    for ( int i = 0; i < 30; ++i )
+    {
+        if ( ( i % 3 ) == 0 )
+        {
+            (void)arbiter.trigger_barge_in( ts );
+            arbiter.clear_barge_in();
+        }
+        VoiceSuppressionPolicy pol {};
+        pol.thermal_level = ( ( i % 4 ) == 0 ) ? 3u : 0u;
+        (void)arbiter.update_suppression( pol, ts + 500000LL );
+        AudioFrame frame {};
+        arbiter.tag_capture_frame( frame, ts + 600000LL );
+        ts += 10000000LL;
+    }
+    const VoiceSuppressionPolicy clear_pol {};
+    (void)arbiter.update_suppression( clear_pol, ts );
 }
 
 }  // namespace
@@ -594,25 +624,7 @@ void test_companion_s2s_threads( TestRun& t )
         }
     } );
 
-    std::thread thread_ctrl( [&]() {
-        int64_t ts = 15000000LL;
-        for ( int i = 0; i < 30; ++i )
-        {
-            if ( ( i % 3 ) == 0 )
-            {
-                (void)arbiter.trigger_barge_in( ts );
-                arbiter.clear_barge_in();
-            }
-            VoiceSuppressionPolicy pol {};
-            pol.thermal_level = ( ( i % 4 ) == 0 ) ? 3u : 0u;
-            (void)arbiter.update_suppression( pol, ts + 500000LL );
-            AudioFrame frame {};
-            arbiter.tag_capture_frame( frame, ts + 600000LL );
-            ts += 10000000LL;
-        }
-        const VoiceSuppressionPolicy clear_pol {};
-        (void)arbiter.update_suppression( clear_pol, ts );
-    } );
+    std::thread thread_ctrl( [&]() { run_arbiter_ctrl_stress( arbiter ); } );
 
     thread_a.join();
     thread_ctrl.join();

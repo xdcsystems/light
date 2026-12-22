@@ -35,6 +35,10 @@ uint64_t rotl64( const uint64_t val, const unsigned int shift ) noexcept
 
 uint64_t load_le64( const uint8_t* const p ) noexcept
 {
+    if ( p == nullptr )
+    {
+        return 0uLL;
+    }
     uint64_t val = 0uLL;
     std::memcpy( &val, p, sizeof( val ) );
     return val;

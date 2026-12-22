@@ -97,10 +97,13 @@ void VoiceProducerArbiter::record_voice_activity( const int64_t now_ns ) noexcep
         return;
     }
     int64_t prev = last_voice_ns_.load( std::memory_order_acquire );
-    while ( now_ns > prev &&
-            !last_voice_ns_.compare_exchange_weak(
-                prev, now_ns, std::memory_order_acq_rel, std::memory_order_acquire ) )
+    while ( now_ns > prev )
     {
+        if ( last_voice_ns_.compare_exchange_weak(
+                 prev, now_ns, std::memory_order_acq_rel, std::memory_order_acquire ) )
+        {
+            break;
+        }
     }
 }
 

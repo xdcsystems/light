@@ -83,6 +83,21 @@ namespace
                ( after_sil.max_c_sil_drift <= 0.05f );
     }
 
+    bool encode_single_utterance( SdrEncoder& enc, const uint32_t cls, const uint32_t utt, SdrCode& out_pooled )
+    {
+        std::array<SdrCode, kGateFramesPerUtt> frame_codes {};
+        std::array<float, kMelBins> mel {};
+        for ( uint32_t f = 0u; f < kGateFramesPerUtt; ++f )
+        {
+            fill_synthetic_mel( cls, utt, f, mel );
+            if ( !enc.encode_frame( mel, SdrMode::Discovery, frame_codes[f] ).ok() )
+            {
+                return false;
+            }
+        }
+        return light_ai::audio::pool_utterance_sdr( frame_codes.data(), kGateFramesPerUtt, kSdrDefaultK, out_pooled ).ok();
+    }
+
     bool run_utterance_jaccard_check( SdrEncoder& enc, SdrJaccardReport& out_rep )
     {
         std::vector<SdrCode> utt_codes;
@@ -90,22 +105,12 @@ namespace
         utt_codes.reserve( static_cast<std::size_t>( kGateNumClasses ) * kGateUttsPerClass );
         class_ids.reserve( static_cast<std::size_t>( kGateNumClasses ) * kGateUttsPerClass );
 
-        std::array<SdrCode, kGateFramesPerUtt> frame_codes {};
-        std::array<float, kMelBins> mel {};
         for ( uint32_t c = 0u; c < kGateNumClasses; ++c )
         {
             for ( uint32_t u = 0u; u < kGateUttsPerClass; ++u )
             {
-                for ( uint32_t f = 0u; f < kGateFramesPerUtt; ++f )
-                {
-                    fill_synthetic_mel( c, u, f, mel );
-                    if ( !enc.encode_frame( mel, SdrMode::Discovery, frame_codes[f] ).ok() )
-                    {
-                        return false;
-                    }
-                }
                 SdrCode pooled {};
-                if ( !light_ai::audio::pool_utterance_sdr( frame_codes.data(), kGateFramesPerUtt, kSdrDefaultK, pooled ).ok() )
+                if ( !encode_single_utterance( enc, c, u, pooled ) )
                 {
                     return false;
                 }
