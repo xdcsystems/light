@@ -206,6 +206,7 @@ add_executable(light_ai
     src/sys/rpath_verify.cpp
     src/sys/meminfo_preflight.cpp
     src/sys/thermal_sysfs.cpp
+    src/sys/core_ipc_shm.cpp
     src/audio/vad_trigger.cpp
     src/audio/alsa_capture.cpp
     src/vision/vision_latent_sdr.cpp
@@ -441,6 +442,8 @@ add_executable(light-ai-voice
     src/speech/emmc_backup.cpp
     src/app/memory_index_bridge.cpp
     src/audio/vad_trigger.cpp
+    src/audio/curiosity_client.cpp
+    src/sys/core_ipc_shm.cpp
     src/npu/rknn_engine.cpp
     src/core/status.cpp
     src/core/crc32c.cpp

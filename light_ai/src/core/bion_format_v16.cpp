@@ -241,6 +241,90 @@ namespace
         out_hdr = dst_hdr;
         return {};
     }
+
+    Status build_v15_tier0_header( const bion::HeaderV16& src_hdr, bion::HeaderV15& out_hdr ) noexcept
+    {
+        bion::HeaderV15 dst_hdr {};
+        std::copy_n( bion::kMagic.data(), bion::kMagic.size(), dst_hdr.magic );
+        dst_hdr.format_version = bion::kFormatVersion;
+        dst_hdr.endian_marker = bion::kEndianMarker;
+        dst_hdr.header_bytes = bion::kHeaderBytes;
+        dst_hdr.generation_id = src_hdr.generation_id;
+        dst_hdr.timestamp_utc_ns = src_hdr.timestamp_utc_ns;
+        dst_hdr.struct_schema_hash = src_hdr.struct_schema_hash;
+        dst_hdr.active_neurons = src_hdr.active_neurons;
+        dst_hdr.active_compartments = src_hdr.active_compartments;
+        dst_hdr.active_synapses = src_hdr.active_synapses;
+        dst_hdr.min_axonal_delay_ticks = src_hdr.min_axonal_delay_ticks;
+        std::copy_n( src_hdr.m_total_ref_mol, 4u, dst_hdr.m_total_ref_mol );
+
+        uint64_t cursor = bion::kHeaderBytes;
+        for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+        {
+            dst_hdr.sections[i].section_id = i;
+            dst_hdr.sections[i].flags = src_hdr.sections[i].flags;
+            dst_hdr.sections[i].offset_bytes = cursor;
+            dst_hdr.sections[i].length_bytes = src_hdr.sections[i].length_bytes;
+            dst_hdr.sections[i].reserved = 0u;
+            if ( !checked_add_aligned_section( cursor, src_hdr.sections[i].length_bytes ) )
+            {
+                return make_status( Errc::Invalid, "bion v16 tier0 extraction exceeds 64 MiB cap" );
+            }
+        }
+        dst_hdr.total_file_bytes = cursor;
+        out_hdr = dst_hdr;
+        return {};
+    }
+
+    Status stage_v15_tier0_sections( const uint8_t* const src_v16,
+                                     const bion::HeaderV16& src_hdr,
+                                     const bion::HeaderV15& dst_hdr,
+                                     std::vector<uint8_t>& staged_v15 ) noexcept
+    {
+        try
+        {
+            staged_v15.assign( static_cast<size_t>( dst_hdr.total_file_bytes ), 0u );
+            for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+            {
+                const uint64_t len = src_hdr.sections[i].length_bytes;
+                if ( len > 0uLL )
+                {
+                    std::copy_n( src_v16 + src_hdr.sections[i].offset_bytes, static_cast<size_t>( len ),
+                                 staged_v15.data() + dst_hdr.sections[i].offset_bytes );
+                }
+            }
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "bion v16 tier0 extraction out of memory" );
+        }
+        return {};
+    }
+
+    Status stage_v16_tier1_sections( const uint8_t* const src_v16,
+                                     const bion::HeaderV16& src_hdr,
+                                     std::array<std::vector<uint8_t>, 3>& staged_t1,
+                                     std::array<uint32_t, 3>& staged_flags ) noexcept
+    {
+        try
+        {
+            for ( uint32_t j = 0u; j < 3u; ++j )
+            {
+                const bion::SectionEntry& sec = src_hdr.sections[bion::kSecTier1CsrTopology + j];
+                staged_flags[j] = sec.flags;
+                if ( sec.length_bytes > 0uLL )
+                {
+                    const uint8_t* const ptr = src_v16 + sec.offset_bytes;
+                    staged_t1[j].assign( ptr, ptr + static_cast<size_t>( sec.length_bytes ) );
+                }
+            }
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "bion v16 tier0 extraction out of memory" );
+        }
+        return {};
+    }
 }  // namespace
 
 namespace bion
@@ -720,6 +804,205 @@ namespace bion
         }
         std::memcpy( staged.data(), &dst_hdr, sizeof( dst_hdr ) );
         out_v16.swap( staged );
+        return {};
+    }
+
+    Status extract_v16_tier0_as_v15( const uint8_t* const src_v16,
+                                     const uint64_t src_len,
+                                     std::vector<uint8_t>& out_v15,
+                                     std::array<std::vector<uint8_t>, 3>& out_tier1_sections,
+                                     std::array<uint32_t, 3>& out_tier1_flags ) noexcept
+    {
+        const Status val_st = validate_file_v16( src_v16, src_len );
+        if ( !val_st.ok() )
+        {
+            return val_st;
+        }
+
+        HeaderV16 src_hdr {};
+        std::memcpy( &src_hdr, src_v16, sizeof( src_hdr ) );
+
+        HeaderV15 dst_hdr {};
+        const Status hdr_st = build_v15_tier0_header( src_hdr, dst_hdr );
+        if ( !hdr_st.ok() )
+        {
+            return hdr_st;
+        }
+
+        std::vector<uint8_t> staged_v15;
+        const Status t0_st = stage_v15_tier0_sections( src_v16, src_hdr, dst_hdr, staged_v15 );
+        if ( !t0_st.ok() )
+        {
+            return t0_st;
+        }
+
+        std::array<std::vector<uint8_t>, 3> staged_t1 {};
+        std::array<uint32_t, 3> staged_flags {};
+        const Status t1_st = stage_v16_tier1_sections( src_v16, src_hdr, staged_t1, staged_flags );
+        if ( !t1_st.ok() )
+        {
+            return t1_st;
+        }
+
+        const Status fin_st = finalize_header_v15( dst_hdr, staged_v15.data(), dst_hdr.total_file_bytes );
+        if ( !fin_st.ok() )
+        {
+            return fin_st;
+        }
+        std::memcpy( staged_v15.data(), &dst_hdr, sizeof( dst_hdr ) );
+        const Status check_st = validate_file_v15( staged_v15.data(), staged_v15.size() );
+        if ( !check_st.ok() )
+        {
+            return check_st;
+        }
+
+        out_v15.swap( staged_v15 );
+        for ( uint32_t j = 0u; j < 3u; ++j )
+        {
+            out_tier1_sections[j].swap( staged_t1[j] );
+        }
+        out_tier1_flags = staged_flags;
+        return {};
+    }
+
+    namespace
+    {
+        bool buffers_alias( const uint8_t* const src, const uint64_t src_len, const std::vector<uint8_t>& buf ) noexcept
+        {
+            if ( buf.capacity() == 0u || buf.data() == nullptr )
+                return false;
+            const auto out_begin = reinterpret_cast<std::uintptr_t>( buf.data() );
+            const auto out_end = out_begin + buf.capacity();
+            const auto src_begin = reinterpret_cast<std::uintptr_t>( src );
+            const auto src_end = src_begin + static_cast<std::uintptr_t>( src_len );
+            return ( src_begin < out_end && out_begin < src_end );
+        }
+
+        Status prepare_v16_rewrap_plan( const uint8_t* const src_v15,
+                                        const uint64_t src_len,
+                                        const Tier1SectionBlobs& tier1,
+                                        const std::array<uint32_t, 3>& tier1_flags,
+                                        HeaderV16& out_dst_hdr,
+                                        std::array<const uint8_t*, kSecCountV16>& out_src_ptrs,
+                                        uint64_t& out_total_bytes ) noexcept
+        {
+            const Status down_st = reject_v16_to_v15_downgrade( src_v15, src_len );
+            if ( !down_st.ok() )
+                return down_st;
+            const Status src_st = validate_file_v15( src_v15, src_len );
+            if ( !src_st.ok() )
+                return src_st;
+            if ( !validate_tier1_blob_ptrs( tier1 ) )
+                return make_status( Errc::Invalid, "bion v16 rewrap tier1 payload pointer is null for non-zero length" );
+
+            HeaderV15 src_hdr {};
+            std::memcpy( &src_hdr, src_v15, sizeof( src_hdr ) );
+            out_src_ptrs = { {
+                src_v15 + src_hdr.sections[0].offset_bytes,
+                src_v15 + src_hdr.sections[1].offset_bytes,
+                src_v15 + src_hdr.sections[2].offset_bytes,
+                src_v15 + src_hdr.sections[3].offset_bytes,
+                src_v15 + src_hdr.sections[4].offset_bytes,
+                tier1.csr_data,
+                tier1.adex_data,
+                tier1.shadow_data,
+            } };
+            const std::array<uint64_t, kSecCountV16> sec_lens = { {
+                src_hdr.sections[0].length_bytes,
+                src_hdr.sections[1].length_bytes,
+                src_hdr.sections[2].length_bytes,
+                src_hdr.sections[3].length_bytes,
+                src_hdr.sections[4].length_bytes,
+                tier1.csr_bytes,
+                tier1.adex_bytes,
+                tier1.shadow_bytes,
+            } };
+            const Status hdr_st = build_v16_migration_header( src_hdr, sec_lens, out_total_bytes, out_dst_hdr );
+            if ( !hdr_st.ok() )
+                return hdr_st;
+            for ( uint32_t j = 0u; j < 3u; ++j )
+                out_dst_hdr.sections[kSecTier1CsrTopology + j].flags = tier1_flags[j];
+            return {};
+        }
+
+        Status populate_and_validate_v16( HeaderV16& dst_hdr,
+                                          const std::array<const uint8_t*, kSecCountV16>& src_ptrs,
+                                          const uint64_t total_bytes,
+                                          std::vector<uint8_t>& buf ) noexcept
+        {
+            std::fill( buf.begin(), buf.end(), uint8_t { 0u } );
+            for ( uint32_t i = 0u; i < kSecCountV16; ++i )
+            {
+                const uint64_t len = dst_hdr.sections[i].length_bytes;
+                if ( len > 0uLL )
+                {
+                    std::copy_n( src_ptrs[i], static_cast<size_t>( len ), buf.data() + dst_hdr.sections[i].offset_bytes );
+                }
+            }
+            const Status fin_st = finalize_header_v16( dst_hdr, buf.data(), total_bytes );
+            if ( !fin_st.ok() )
+                return fin_st;
+            std::memcpy( buf.data(), &dst_hdr, sizeof( dst_hdr ) );
+            return validate_file_v16( buf.data(), buf.size() );
+        }
+    }  // namespace
+
+    Status rewrap_v15_to_v16_preserving_flags( const uint8_t* const src_v15,
+                                               const uint64_t src_len,
+                                               const Tier1SectionBlobs& tier1,
+                                               const std::array<uint32_t, 3>& tier1_flags,
+                                               std::vector<uint8_t>& out_v16 ) noexcept
+    {
+        HeaderV16 dst_hdr {};
+        std::array<const uint8_t*, kSecCountV16> src_ptrs {};
+        uint64_t total_bytes = 0uLL;
+        const Status prep_st = prepare_v16_rewrap_plan( src_v15, src_len, tier1, tier1_flags, dst_hdr, src_ptrs, total_bytes );
+        if ( !prep_st.ok() )
+            return prep_st;
+        if ( buffers_alias( src_v15, src_len, out_v16 ) )
+            return make_status( Errc::Invalid, "bion v16 rewrap: aliased input and output buffers" );
+
+        std::vector<uint8_t> staged;
+        try
+        {
+            staged.resize( static_cast<size_t>( total_bytes ) );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "bion v16 rewrap out of memory" );
+        }
+        const Status val_st = populate_and_validate_v16( dst_hdr, src_ptrs, total_bytes, staged );
+        if ( !val_st.ok() )
+            return val_st;
+        out_v16.swap( staged );
+        return {};
+    }
+
+    Status rewrap_v15_to_v16_preserving_flags_noalloc( const uint8_t* const src_v15,
+                                                       const uint64_t src_len,
+                                                       const Tier1SectionBlobs& tier1,
+                                                       const std::array<uint32_t, 3>& tier1_flags,
+                                                       std::vector<uint8_t>& scratch_v16,
+                                                       std::vector<uint8_t>& out_v16 ) noexcept
+    {
+        if ( &scratch_v16 == &out_v16 )
+            return make_status( Errc::Invalid, "bion v16 rewrap: scratch and output buffers must be distinct" );
+        HeaderV16 dst_hdr {};
+        std::array<const uint8_t*, kSecCountV16> src_ptrs {};
+        uint64_t total_bytes = 0uLL;
+        const Status prep_st = prepare_v16_rewrap_plan( src_v15, src_len, tier1, tier1_flags, dst_hdr, src_ptrs, total_bytes );
+        if ( !prep_st.ok() )
+            return prep_st;
+        if ( buffers_alias( src_v15, src_len, out_v16 ) || buffers_alias( src_v15, src_len, scratch_v16 ) )
+            return make_status( Errc::Invalid, "bion v16 rewrap: aliased input and output buffers" );
+        if ( scratch_v16.capacity() < static_cast<size_t>( total_bytes ) )
+            return make_status( Errc::NoMemory, "bion v16 rewrap: pre-allocated scratch capacity insufficient" );
+
+        scratch_v16.resize( static_cast<size_t>( total_bytes ) );
+        const Status val_st = populate_and_validate_v16( dst_hdr, src_ptrs, total_bytes, scratch_v16 );
+        if ( !val_st.ok() )
+            return val_st;
+        out_v16.swap( scratch_v16 );
         return {};
     }
 }  // namespace bion

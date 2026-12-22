@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+// include/sys/core_ipc_shm.hpp
+// Cross-process POSIX SHM host/client wrapper for ipc::CoreIpcShm (32 KiB, ABI v2).
+// Enforces cache-line write ownership: CoreIpcShmHost writes ONLY CL2 (light_ai),
+// CoreIpcShmClient writes ONLY CL1 (light-ai-voice), zero post-init heap allocations.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "core/ipc_contracts.hpp"
+#include "core/non_copyable.hpp"
+#include "core/status.hpp"
+
+namespace light_ai::sys
+{
+    inline constexpr const char* kDefaultCoreIpcShmName = "/light_ai_core_ipc_v1";
+
+    bool is_valid_posix_shm_name( std::string_view name ) noexcept;
+
+    class CoreIpcShmHost : private NonMovable<CoreIpcShmHost>
+    {
+    public:
+        CoreIpcShmHost() noexcept = default;
+        ~CoreIpcShmHost();
+
+        // Creates/opens and maps the 32 KiB CoreIpcShm segment, initializes CL0 + rings if uninitialized,
+        // bumps core_epoch, and records core_pid.
+        Status open( const std::string& shm_name, bool unlink_on_exit ) noexcept;
+        void close() noexcept;
+
+        // Writes ONLY CL2 (light-ai-core cache line) with release ordering and acks voice_epoch.
+        void publish_core_state( uint64_t mono_ns,
+                                 uint32_t bio_phase,
+                                 uint32_t circadian_phase,
+                                 uint32_t thermal_level ) noexcept;
+
+        // Enqueues a ThermalPolicyUpdate message into the lock-free core_to_voice ring.
+        bool push_thermal_policy( const ipc::ThermalPolicyUpdate& upd ) noexcept;
+
+        // Acquire-loads CL1 fields owned by light-ai-voice.
+        void read_voice_state( uint32_t& out_dialog_fsm,
+                               uint32_t& out_curiosity_enabled,
+                               uint32_t& out_curiosity_facts_today,
+                               uint32_t& out_barge_in_seq,
+                               uint32_t& out_kws_wake_seq ) const noexcept;
+
+        bool is_open() const noexcept { return shm_ != nullptr; }
+        ipc::CoreIpcShm* shm() noexcept { return shm_; }
+        const ipc::CoreIpcShm* shm() const noexcept { return shm_; }
+
+    private:
+        std::string shm_name_ {};
+        ipc::CoreIpcShm* shm_ = nullptr;
+        bool unlink_on_exit_ = false;
+    };
+
+    class CoreIpcShmClient : private NonMovable<CoreIpcShmClient>
+    {
+    public:
+        CoreIpcShmClient() noexcept = default;
+        ~CoreIpcShmClient();
+
+        // Non-fatal attach (no O_CREAT): returns false if segment is absent or ABI-mismatched.
+        bool try_attach( const std::string& shm_name ) noexcept;
+        void detach() noexcept;
+
+        // Periodically verifies the backing POSIX SHM inode matches our mapping.
+        // If light_ai restarted (unlinked/recreated SHM), detaches and re-attaches automatically.
+        bool verify_or_reattach( uint64_t mono_ns ) noexcept;
+
+        // Writes ONLY CL1 (light-ai-voice cache line) with release ordering and acks core_epoch.
+        void publish_voice_state( uint64_t mono_ns,
+                                  uint32_t dialog_fsm,
+                                  bool barge_in_event,
+                                  bool kws_wake_event ) noexcept;
+
+        // Acquire-loads CL2 state, drains ThermalPolicyUpdate messages from core_to_voice,
+        // resets cached policy on core_epoch change, and applies fail-closed thermal gating.
+        void poll_core_state( uint32_t& out_bio_phase,
+                              uint32_t& out_thermal_level,
+                              bool& out_pause_curiosity,
+                              bool& out_pause_voice ) noexcept;
+
+        bool is_attached() const noexcept { return shm_ != nullptr; }
+        ipc::CoreIpcShm* shm() noexcept { return shm_; }
+        const ipc::CoreIpcShm* shm() const noexcept { return shm_; }
+
+    private:
+        std::string shm_name_ {};
+        ipc::CoreIpcShm* shm_ = nullptr;
+        uint64_t shm_dev_ = 0uLL;
+        uint64_t shm_ino_ = 0uLL;
+        uint64_t last_inode_check_ns_ = 0uLL;
+        uint32_t last_core_epoch_ = 0u;
+        bool last_pause_curiosity_ = false;
+        bool last_pause_voice_ = false;
+        bool have_policy_update_ = false;
+    };
+}  // namespace light_ai::sys

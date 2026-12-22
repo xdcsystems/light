@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // include/app/bio_runtime_stage.hpp
 // BioEngine A76 RT runtime stage: runs BioEngine on a dedicated SCHED_FIFO | SCHED_RESET_ON_FORK
-// A76 thread with 128 KiB stack prefault, publishes ABI v3 TelemetrySnapshotShm via POSIX SHM
-// seqlock, tracks lock-free vision->brain telemetry, and executes deterministic shutdown
-// (stop RT bio loop -> drain pm_slot_state_ -> final .bion A/B checkpoint -> unmap SHM).
+// A76 thread with 128 KiB stack prefault, consumes lock-free sensory spikes & thermal policy,
+// hosts CoreIpcShm (light_ai <-> light-ai-voice), publishes ABI v3 TelemetrySnapshotShm via
+// POSIX SHM seqlock, supports .bion v15 & v16 recovery/export without downgrade, and executes
+// deterministic shutdown (stop RT bio loop -> drain pm_slot_state_ -> final .bion A/B checkpoint -> unmap SHM).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -17,15 +19,21 @@
 #include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "config/config.hpp"
+#include "core/bion_format_v16.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
+#include "core/thermal_policy.hpp"
 #include "platform/joining_thread.hpp"
+#include "sys/core_ipc_shm.hpp"
 
 namespace light_ai::app
 {
+    inline constexpr uint32_t kMaxSensorySpikes = 208u;  // Strictly < BG motor slice [208, 256)
+    inline constexpr std::size_t kRtJitterWindow = 256u;
+
     // Lock-free seqlock payload for vision->brain telemetry handoff (32 B, 0 PII).
     struct alignas( 8 ) VisionTelemetryInput
     {
@@ -41,14 +49,48 @@ namespace light_ai::app
     static_assert( offsetof( VisionTelemetryInput, seq ) == 0u );
     static_assert( std::is_trivially_copyable_v<VisionTelemetryInput> );
 
+    // Lock-free seqlock payload for vision->brain sensory spike handoff (1264 B, 0 PII).
+    // Indices are strictly in [0, kMaxSensorySpikes) so BG motor slice [208, 256) stays 0.0f.
+    struct alignas( 8 ) SensorySpikePayload
+    {
+        uint32_t seq;
+        uint32_t count;
+        uint64_t capture_mono_ns;
+        uint16_t neuron_indices[kMaxSensorySpikes];
+        float input_currents_na[kMaxSensorySpikes];
+    };
+    static_assert( sizeof( SensorySpikePayload ) == 1264u );
+    static_assert( offsetof( SensorySpikePayload, seq ) == 0u );
+    static_assert( ( sizeof( SensorySpikePayload ) % sizeof( uint32_t ) ) == 0u );
+    static_assert( std::is_trivially_copyable_v<SensorySpikePayload> );
+
+    // Lock-free seqlock payload for thermal policy + zone temperatures handoff (32 B, 0 PII).
+    struct alignas( 8 ) ThermalRuntimeInput
+    {
+        uint32_t seq;
+        uint8_t thermal_level;
+        uint8_t freeze_biocore_idle;
+        uint8_t pause_curiosity;
+        uint8_t pause_voice;
+        float temp_soc_c;
+        float temp_bigcore0_c;
+        float temp_bigcore1_c;
+        float temp_gpu_c;
+        float temp_npu_c;
+        float t_policy_c;
+    };
+    static_assert( sizeof( ThermalRuntimeInput ) == 32u );
+    static_assert( offsetof( ThermalRuntimeInput, seq ) == 0u );
+    static_assert( std::is_trivially_copyable_v<ThermalRuntimeInput> );
+
     class BioRuntimeStage : private NonMovable<BioRuntimeStage>
     {
     public:
         BioRuntimeStage( const BioConfig& cfg, const StopFlag& stop, const Log& log );
         ~BioRuntimeStage();
 
-        // Startup: opens/maps POSIX SHM, runs BionAbWriter Recovery Ladder (or arms fresh state),
-        // initializes CpuNeonFp64Backend + BioEngine, and publishes an initial ABI v3 snapshot.
+        // Startup: opens/maps POSIX SHM (telemetry + CoreIpcShm), runs BionAbWriter Recovery Ladder
+        // (.bion v15 or v16), initializes CpuNeonFp64Backend + BioEngine, and publishes initial ABI v3 snapshot.
         // No-op returning Ok when cfg.enabled == false.
         Status init();
 
@@ -56,11 +98,11 @@ namespace light_ai::app
         Status start();
 
         // Deterministic shutdown order: stop RT bio loop -> drain pm_slot_state_ ->
-        // final .bion A/B checkpoint -> publish final snapshot -> unmap (and optional unlink) SHM.
+        // final .bion A/B checkpoint -> publish final snapshot -> unmap SHM.
         // Idempotent and safe to invoke before destructor runs.
         Status shutdown() noexcept;
 
-        // Lock-free, zero-heap, single-producer vision->brain handoff from the pipeline main thread.
+        // Lock-free, zero-heap, single-producer vision->brain telemetry handoff.
         void note_vision_frame( uint64_t capture_mono_ns,
                                 uint32_t dropped_frames,
                                 uint32_t stale_frames,
@@ -68,15 +110,31 @@ namespace light_ai::app
                                 uint32_t foa_clamp_events,
                                 float vision_fps ) noexcept;
 
+        // Lock-free, zero-heap, single-producer sensory spike handoff.
+        // Enforces idx < kMaxSensorySpikes (BG [208, 256) == 0.0f) and finite currents.
+        void note_sensory_spikes( uint64_t capture_mono_ns,
+                                  const uint16_t* neuron_indices,
+                                  const float* input_currents_na,
+                                  std::size_t count ) noexcept;
+
+        // Lock-free, zero-heap thermal governor handoff from Pipeline::poll_thermal_if_due().
+        void note_thermal_action( const core::ThermalAction& action,
+                                  const core::ThermalSample& sample ) noexcept;
+
+        // Lock-free RSS handoff sampled off the RT thread (e.g. Pipeline::poll_thermal_if_due).
+        void set_rss_kib( uint32_t kib ) noexcept { rss_kib_.store( kib, std::memory_order_release ); }
+
         bool enabled() const noexcept { return cfg_.enabled; }
         bool initialized() const noexcept { return initialized_; }
         bool running() const noexcept { return running_.load( std::memory_order_acquire ); }
         bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }
+        bool thermal_frozen() const noexcept { return thermal_freeze_idle_.load( std::memory_order_acquire ); }
         void request_emergency_checkpoint() noexcept { emergency_ckpt_req_.store( true, std::memory_order_release ); }
         bool consume_emergency_checkpoint_ack() noexcept { return emergency_ckpt_ack_.exchange( false, std::memory_order_acq_rel ); }
         bool shutdown_completed() const noexcept { return shutdown_done_; }
         uint64_t ticks_completed() const noexcept { return ticks_completed_.load( std::memory_order_acquire ); }
         uint64_t snapshots_published() const noexcept { return snapshots_published_.load( std::memory_order_acquire ); }
+        bion::BionFormatTag active_bion_format() const noexcept { return active_bion_format_; }
         // Control-thread / post-shutdown read-only accessors (never mutated by the RT loop).
         biocore::BionSlotId active_bion_slot() const noexcept { return ab_writer_.active_slot(); }
         uint64_t active_bion_generation() const noexcept { return ab_writer_.active_generation_id(); }
@@ -85,9 +143,26 @@ namespace light_ai::app
     private:
         Status open_telemetry_shm() noexcept;
         void close_telemetry_shm() noexcept;
+        Status recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
+                                      bool& out_has_horizon,
+                                      bion::BionHorizonContract& out_horizon );
+        Status arm_fresh_backend_state();
         Status init_backend_and_engine();
+        float step_bio_once( const biocore::FastStepConfig& step_cfg,
+                             std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
+                             std::array<float, kMaxSensorySpikes>& cur_buf ) noexcept;
+        void sleep_until_monotonic_ns( uint64_t target_ns ) noexcept;
         void run_rt_loop() noexcept;
-        void publish_snapshot( uint64_t mono_ns, uint64_t brain_inject_ns, float step_wall_ms ) noexcept;
+        std::size_t read_sanitized_spikes( uint16_t active_neurons,
+                                           std::array<uint16_t, kMaxSensorySpikes>& out_idx,
+                                           std::array<float, kMaxSensorySpikes>& out_cur ) noexcept;
+        void record_rt_jitter_ms( float wake_jitter_ms ) noexcept;
+        void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
+        void fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
+                                           uint64_t brain_inject_ns,
+                                           uint32_t da_stdp_gate,
+                                           uint32_t& ext_flags ) const noexcept;
+        void publish_snapshot( uint64_t mono_ns, uint64_t brain_inject_ns, float step_wall_ms, uint32_t da_stdp_gate ) noexcept;
         Status write_final_checkpoint() noexcept;
         bool stop_requested() const noexcept;
 
@@ -97,22 +172,47 @@ namespace light_ai::app
         biocore::CpuNeonFp64Backend backend_ {};
         biocore::BioEngine engine_ {};
         biocore::BionAbWriter ab_writer_;
+        bion::BionFormatTag active_bion_format_ = bion::BionFormatTag::Unknown;
         std::vector<uint8_t> bion_export_buf_ {};
+        std::vector<uint8_t> v16_reexport_buf_ {};
+        std::vector<uint8_t> v16_scratch_buf_ {};
+        std::array<std::vector<uint8_t>, 3> tier1_raw_sections_ {};
+        std::array<uint32_t, 3> tier1_section_flags_ {};
         ipc::SeqlockBox<VisionTelemetryInput> vision_box_ {};
+        ipc::SeqlockBox<SensorySpikePayload> spike_box_ {};
+        ipc::SeqlockBox<ThermalRuntimeInput> thermal_box_ {};
+        sys::CoreIpcShmHost core_ipc_ {};
         void* shm_map_ = nullptr;
         std::size_t shm_bytes_ = 0u;
         JoiningThread rt_thread_ {};
         std::atomic<bool> local_stop_ { false };
         std::atomic<bool> running_ { false };
         std::atomic<bool> faulted_ { false };
+        std::atomic<uint8_t> thermal_level_ { 0u };
+        std::atomic<bool> thermal_freeze_idle_ { false };
         std::atomic<bool> emergency_ckpt_req_ { false };
         std::atomic<bool> emergency_ckpt_ack_ { false };
         std::atomic<uint64_t> ticks_completed_ { 0uLL };
         std::atomic<uint64_t> snapshots_published_ { 0uLL };
+        std::array<float, kRtJitterWindow> jitter_ring_ {};
+        std::array<float, kRtJitterWindow> jitter_scratch_ {};
+        std::size_t jitter_head_ = 0u;
+        std::size_t jitter_count_ = 0u;
+        float cached_p99_jitter_ms_ = 0.0f;
+        std::atomic<uint32_t> rss_kib_ { 0u };
+        ThermalRuntimeInput last_thermal_input_ {};
+        uint64_t last_consumed_spike_capture_ns_ = 0uLL;
+        uint32_t last_seen_voice_epoch_ = 0u;
+        uint32_t sr_popped_ = 0u;
+        uint32_t sr_accepted_ = 0u;
+        uint32_t sr_clamped_ = 0u;
+        uint32_t sr_rejected_ = 0u;
+        uint8_t last_pushed_thermal_level_ = 255u;
         uint64_t last_vision_capture_ns_ = 0uLL;
         uint32_t local_stale_frames_ = 0u;
         uint64_t last_inject_ns_ = 0uLL;
         float last_step_wall_ms_ = 0.0f;
+        uint32_t last_da_stdp_gate_ = 1u;
         std::string last_pm_path_ {};
         bool initialized_ = false;
         bool shutdown_done_ = false;

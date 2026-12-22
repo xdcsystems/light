@@ -353,6 +353,7 @@ namespace light_ai::sys
     {
         core::ThermalSample sample {};
         (void)read_sample( ts_mono_ns, sample );
+        last_sample_ = sample;
         const core::ThermalAction action = policy_.update( sample );
         const Status st = apply_action( action );
         if ( apply_st != nullptr )

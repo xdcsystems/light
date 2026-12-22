@@ -59,6 +59,7 @@ namespace light_ai::sys
         void ack_emergency_checkpoint() noexcept { policy_.ack_emergency_checkpoint(); }
         bool pending_emergency_checkpoint() const noexcept { return policy_.pending_emergency_checkpoint(); }
         core::ThermalLevel level() const noexcept { return policy_.level(); }
+        const core::ThermalSample& last_sample() const noexcept { return last_sample_; }
         bool initialized() const noexcept { return initialized_; }
         bool zone_discovered( ThermalZoneSlot slot ) const noexcept;
         uint32_t cached_policy_max_khz( std::size_t policy_idx ) const noexcept;
@@ -71,6 +72,7 @@ namespace light_ai::sys
         void setup_pwm_path( std::string_view sysfs_root ) noexcept;
 
         core::ThermalPolicy policy_ {};
+        core::ThermalSample last_sample_ {};
         std::array<PathBuf, kThermalZoneCount> zone_temp_paths_ {};
         std::array<bool, kThermalZoneCount> zone_found_ {};
         std::array<PathBuf, kA76PolicyCount> a76_max_freq_paths_ {};
