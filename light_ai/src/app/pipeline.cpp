@@ -11,6 +11,7 @@
 #include "core/geometry.hpp"
 #include "core/perf_clock.hpp"
 #include "core/status.hpp"
+#include "core/throw_on.hpp"
 #include "core/timings.hpp"
 #include "npu/yolo_postprocess.hpp"
 #include "sys/cpu_affinity.hpp"
@@ -80,6 +81,7 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
   , stop_( stop )
   , log_( log )
   , perf_( cfg.stream.enabled, log )
+  , bio_( cfg_.bio, stop_, log_ )
 {
     t_.set_pool( pool_.size() );
 
@@ -114,6 +116,7 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
     }
     const LbGeom enc_lb = initial_enc_band( enc_src_w, enc_src_h, model_w, model_h, enc_rot_auto );
     output_.init( cfg_.stream, tensors, model_w, model_h, enc_lb, sources_.size() );
+    throw_on( bio_.init(), "bio_runtime_init" );
 }
 
 int64_t Pipeline::now_us() const noexcept
@@ -294,6 +297,7 @@ Status Pipeline::run()
                                            SourceSupervisor::SourceProber::kPeriodMs, true );
     prober.start();
     analytics_.init_box_logs( cfg_.box_log, sources_.size(), cfg_.box_log_ts );
+    throw_on( bio_.start(), "bio_runtime_start" );
     prefault_current_thread_stack();
     pin_current_thread_rt( "pipeline main", 4, 80, log_ );
 
@@ -335,6 +339,8 @@ Status Pipeline::run()
     while ( !pool_.empty() )
         ok += publish_oldest();
     output_.drain();
+    if ( const Status bio_st = bio_.shutdown(); !bio_st.ok() )
+        log_.warn() << "bio: shutdown warning: " << bio_st.what() << '\n';
     t_.report_total();
     output_.summary( ok, std::chrono::duration<double>( clk::now() - t0_ ).count(), sources_.reconnects() );
     return fatal_st;
@@ -367,6 +373,11 @@ int Pipeline::publish_oldest() noexcept
             perf_.publish_latency( res_.job.src_idx, static_cast<double>( pub_now_us - res_.job.dq_us ) / 1000.0 );
         enc_ms = output_.publish_frame( res_.job.frame, view, analytics_.dets(), analytics_.trajs(),
                                         analytics_.tracker( res_.job.src_idx ), sources_.size(), defer_enc );
+        if ( bio_.enabled() && view.cap_us > 0 )
+        {
+            const uint64_t cap_ns = static_cast<uint64_t>( view.cap_us ) * 1000uLL;
+            bio_.note_vision_frame( cap_ns, 0u, 0u, 0.0f, 0u, 0.0f );
+        }
     }
 
     res_.job.tr.enc = enc_ms;

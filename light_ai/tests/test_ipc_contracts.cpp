@@ -97,6 +97,13 @@ namespace
         src.ts_mono_ns = 424242uLL;
         src.active_neurons = 256u;
         src.biocore_time_scale = 1.0f;
+        src.ext_flags = ipc::kTelemExtVision;
+        src.vision_dropped_frames = 7u;
+        src.vision_stale_frames = 2u;
+        src.vision_to_brain_p99_ms = 8.5f;
+        src.foa_clamp_events = 4u;
+        src.vision_capture_mono_ns = 111111uLL;
+        src.vision_brain_inject_mono_ns = 222222uLL;
 
         ipc::seqlock_write( box, src );
         CHECK_EQ( t, box.words[0], 2u );
@@ -108,6 +115,11 @@ namespace
         CHECK_EQ( t, dst.abi_magic, ipc::kTelemetryMagic );
         CHECK_EQ( t, dst.ts_mono_ns, 424242uLL );
         CHECK_EQ( t, dst.active_neurons, 256u );
+        CHECK_EQ( t, dst.vision_dropped_frames, 7u );
+        CHECK_EQ( t, dst.vision_stale_frames, 2u );
+        CHECK_EQ( t, dst.foa_clamp_events, 4u );
+        CHECK_EQ( t, dst.vision_capture_mono_ns, 111111uLL );
+        CHECK_EQ( t, dst.vision_brain_inject_mono_ns, 222222uLL );
 
         // Odd sequence (writer active or prior SIGKILL mid-write) must cause seqlock_read to return false cleanly
         box.words[0] = 3u;

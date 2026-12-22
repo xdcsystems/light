@@ -130,6 +130,7 @@ int main( int argc, char** argv )
         { "sqlite", &test_sqlite },
         { "backup", &test_backup },
         { "curiosity", &test_curiosity },
+        { "bio_runtime_stage", &test_bio_runtime_stage },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

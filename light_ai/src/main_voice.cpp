@@ -271,7 +271,7 @@ int main( int argc, char* const* argv )
         light_ai::audio::AlsaCapture capture;
         throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd ), "alsa_capture_start" );
 
-        lock_process_memory( log );
+        static_cast<void>( lock_process_memory( log, true ) );
         const SignalWaiter::Armed armed( waiter );
         const Status rst = run_voice_loop( capture, mel, npu, vad_wake_efd, stop, log );
         capture.stop();

@@ -46,9 +46,9 @@ void prefault_current_thread_stack( std::size_t bytes = kRtStackPrefaultBytes ) 
 // Configures glibc allocator (M_TRIM_THRESHOLD=-1, M_MMAP_MAX=0) before mlockall to prevent heap trim/mmap faults.
 void configure_rt_allocator( const Log& log ) noexcept;
 
-// Locks current and future process pages in RAM (mlockall) to prevent RT page faults.
-// Best-effort and noexcept (logs a warning on EPERM/ENOMEM).
-void lock_process_memory( const Log& log ) noexcept;
+// Locks currently mapped process pages in RAM via mlockall(MCL_CURRENT) (without MCL_FUTURE) after full init.
+// Fails closed (returns false and logs error) on failure unless allow_unlocked is true (logs warning, returns true).
+[[nodiscard]] bool lock_process_memory( const Log& log, bool allow_unlocked = false ) noexcept;
 
 // Reads cumulative minor and major page faults for the calling thread via getrusage(RUSAGE_THREAD).
 void read_thread_page_faults( uint64_t& minflt, uint64_t& majflt ) noexcept;

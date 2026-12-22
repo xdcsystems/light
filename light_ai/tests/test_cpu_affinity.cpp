@@ -74,4 +74,12 @@ void test_cpu_affinity( TestRun& t )
     rt_worker.join();
     const std::string want = "rt: rt clamp -> SCHED_FIFO prio " + std::to_string( sched_get_priority_max( SCHED_FIFO ) );
     CHECK( t, rt_log_text.str().find( want ) != std::string::npos );
+
+    // lock_process_memory uses mlockall(MCL_CURRENT) and succeeds when allow_unlocked == true.
+    static_assert( noexcept( lock_process_memory( rt_log, true ) ), "lock_process_memory must be noexcept" );
+    std::ostringstream mem_log_text;
+    const Log mem_log( mem_log_text, mem_log_text );
+    CHECK( t, lock_process_memory( mem_log, true ) );
+    const std::string mem_out = mem_log_text.str();
+    CHECK( t, mem_out.find( "mlockall(MCL_CURRENT)" ) != std::string::npos );
 }

@@ -96,6 +96,22 @@ struct StreamConfig
     int label_scale = 1;                  // --label-scale: callout text size 1..4 (11 px steps on the output tile)
 };
 
+struct BioConfig
+{
+    bool enabled = false;                             // --bio: enable BioEngine A76 RT runtime stage
+    std::string state_dir = "/var/lib/light_ai/bion"; // --bio-state-dir: .bion A/B slots and post-mortems
+    std::string emmc_backup_dir;                      // --bio-backup-dir: optional eMMC backup recovery dir
+    std::string seed_genome_path;                     // --bio-seed-genome: optional read-only Gen-0 seed .bion
+    std::string shm_name = "/light_ai_telemetry_v1";  // --bio-shm-name: POSIX SHM telemetry segment name
+    int cpu = 5;                                      // --bio-cpu: A76 core 4..7 (pipeline main uses 4)
+    int rt_prio = 75;                                 // --bio-rt-prio: SCHED_FIFO 0..99 (0 = SCHED_OTHER)
+    int step_ms = 20;                                 // --bio-step-ms: RT tick period 1..1000 ms (50 Hz default)
+    int neurons = 16;                                 // --bio-neurons: initial fresh connectome size 1..384
+    int comps_per_neuron = 3;                         // compartments per neuron (matches kDefaultCompsPerNeuron)
+    int synapses = 64;                                // initial fresh synapse count
+    bool unlink_shm_on_exit = false;                  // internal/test opt-in: unlink SHM on clean shutdown
+};
+
 struct Config
 {
     // The jitter buffer CliOptions::parse() enables for an rtsp:// source when no layer set --rtsp-jitter-ms.
@@ -112,6 +128,9 @@ struct Config
     InferConfig infer;
     CalConfig cal;
     StreamConfig stream;
+    BioConfig bio;
+    // --allow-unlocked-mem: allow RT start without mlockall(MCL_CURRENT) (tests / non-CAP_IPC_LOCK).
+    bool allow_unlocked_mem = false;
     // --rtsp-transport, one value for every rtsp:// source (copied into each SourceEndpoint).
     RtspTransport rtsp_transport = RtspTransport::Tcp;
     // --rtsp-jitter-ms, copied the same way. Not set by either layer: kDefaultRtspJitterMs with an rtsp:// source, else 0.

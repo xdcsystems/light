@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "app/analytics_stage.hpp"
+#include "app/bio_runtime_stage.hpp"
 #include "app/preprocessor.hpp"
 #include "app/source_supervisor.hpp"
 #include "app/stream_output.hpp"
@@ -93,4 +94,5 @@ private:
     int64_t t0_cap_us_ = 0;
     PerfReporter perf_;
     SdWatchdog watchdog_;
+    light_ai::app::BioRuntimeStage bio_;
 };

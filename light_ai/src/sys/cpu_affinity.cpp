@@ -140,22 +140,30 @@ void pin_current_thread_to_little_cores( const char* who, const Log& log ) noexc
     }
 }
 
-void lock_process_memory( const Log& log ) noexcept
+bool lock_process_memory( const Log& log, const bool allow_unlocked ) noexcept
 {
-    const bool locked = ::mlockall( MCL_CURRENT | MCL_FUTURE ) == 0;
+    const bool locked = ::mlockall( MCL_CURRENT ) == 0;
     const int err = errno;
     try
     {
         if ( locked )
         {
-            log.info() << "rt: mlockall(MCL_CURRENT|MCL_FUTURE) OK\n";
-            return;
+            log.info() << "rt: mlockall(MCL_CURRENT) OK\n";
+            return true;
         }
-        log.warn() << "rt: mlockall failed (" << ErrnoText { err } << "), continuing unlocked\n";
+        if ( allow_unlocked )
+        {
+            log.warn() << "rt: mlockall(MCL_CURRENT) failed (" << ErrnoText { err }
+                       << "), continuing unlocked (--allow-unlocked-mem)\n";
+            return true;
+        }
+        log.error() << "rt: mlockall(MCL_CURRENT) failed (" << ErrnoText { err }
+                    << "); refusing unlocked RT start (pass --allow-unlocked-mem to override)\n";
     }
     catch ( const std::exception& )
     {
     }
+    return locked || allow_unlocked;
 }
 
 

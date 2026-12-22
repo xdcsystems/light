@@ -31,5 +31,17 @@ net_bitrate = 2000
 net_gop = 75
 label_lang = ru
 
+# Bio-AI Runtime (PR-W5-01; opt-in via bio = true)
+# bio = true
+# bio_state_dir = /var/lib/light_ai/bion
+# bio_backup_dir = /var/backups/light_ai/bion
+# bio_seed_genome = /opt/light_ai/seed/gen0_seed.bion
+# bio_shm_name = /light_ai_telemetry_v1
+# bio_cpu = 5
+# bio_rt_prio = 75
+# bio_step_ms = 20
+# bio_neurons = 16
+# allow_unlocked_mem = true
+
 # Diagnostics (debug | info | warn | error | off)
 log_level = info
