@@ -94,6 +94,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         bool allow_p2 = false;
         bool allow_p3 = false;
         bool overrun = false;
+        bool human_floor_applied = false;
     };
 
     struct SpectralGateConfig
@@ -134,6 +135,12 @@ inline namespace BIOCORE_FLAVOUR_NS
     Status compute_gpu_qos_schedule( const GpuQosBudget& budget, double p0_elapsed_ms, double p1_est_edge_ms,
                                      uint32_t p1_pending_edges, bool idle_replay_requested,
                                      GpuQosDecision& out ) noexcept;
+
+    // Extended GPU QoS cascade slicer with guaranteed P1 edge floor when human_addressed && p1_pending_edges > 0.
+    Status compute_gpu_qos_schedule_ex( const GpuQosBudget& budget, double p0_elapsed_ms, double p1_est_edge_ms,
+                                        uint32_t p1_pending_edges, bool idle_replay_requested,
+                                        bool human_addressed, uint32_t p1_human_floor_edges,
+                                        GpuQosDecision& out ) noexcept;
 
     // Event-driven Tier 1 dispatcher wrapping AdexTier1SoaCore (zero post-init heap allocations).
     class AdexTier1EventState

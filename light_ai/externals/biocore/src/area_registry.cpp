@@ -196,6 +196,47 @@ inline namespace BIOCORE_FLAVOUR_NS
             remaining_budget = 0u;
         }
 
+        bool map_sdr_modality_columns( const SdrModality modality, uint8_t& out_primary,
+                                       uint8_t& out_secondary ) noexcept
+        {
+            switch ( modality )
+            {
+            case SdrModality::Vision:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::V1Ret );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::V2It );
+                return true;
+            case SdrModality::Audio:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::A1Aud );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::WernLx );
+                return true;
+            case SdrModality::SpeechLexicon:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::WernLx );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::VlpfcE );
+                return true;
+            case SdrModality::MultimodalBind:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::StsBind );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::AtlSem );
+                return true;
+            case SdrModality::SpatialFoa:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::ParAtt );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::V1Ret );
+                return true;
+            case SdrModality::SalienceControl:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::InsSal );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::AccCon );
+                return true;
+            case SdrModality::ExecutiveWm:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::DlpfcW );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::VlpfcE );
+                return true;
+            case SdrModality::MemoryEpisodic:
+                out_primary = static_cast<uint8_t>( CorticalAreaId::EcMem );
+                out_secondary = static_cast<uint8_t>( CorticalAreaId::Ca3Ca1 );
+                return true;
+            }
+            return false;
+        }
+
     }  // namespace
 
     std::array<AreaSpec, kAreaRegistryCount> make_profile_a1_specs() noexcept
@@ -350,6 +391,30 @@ inline namespace BIOCORE_FLAVOUR_NS
                                 remaining, res, res.p3_dropped );
 
         out_result = res;
+        return Status{};
+    }
+
+    Status AreaRegistry::route_sdr_by_modality( const SdrModality modality,
+                                                AreaSdrRoute& out_route ) const noexcept
+    {
+        if ( !initialized_ )
+        {
+            return Status( Errc::Invalid, "AreaRegistry not initialized" );
+        }
+        uint8_t primary_col = 0u;
+        uint8_t secondary_col = 0u;
+        if ( !map_sdr_modality_columns( modality, primary_col, secondary_col ) )
+        {
+            return Status( Errc::Invalid, "unknown SdrModality" );
+        }
+        const AreaSpec& primary = areas_[ primary_col ];
+        AreaSdrRoute route{};
+        route.primary_col = primary_col;
+        route.secondary_col = secondary_col;
+        route.t0_slice_begin = primary.t0_slice_begin;
+        route.t0_slice_end = primary.t0_slice_end;
+        route.priority = primary.priority;
+        out_route = route;
         return Status{};
     }
 

@@ -52,6 +52,28 @@ inline namespace BIOCORE_FLAVOUR_NS
         P3SensoryFoa = 3u,
     };
 
+    // Modality identifier for deterministic AreaRegistry SDR column routing.
+    enum class SdrModality : uint8_t
+    {
+        Vision = 0u,
+        Audio = 1u,
+        SpeechLexicon = 2u,
+        MultimodalBind = 3u,
+        SpatialFoa = 4u,
+        SalienceControl = 5u,
+        ExecutiveWm = 6u,
+        MemoryEpisodic = 7u,
+    };
+
+    struct AreaSdrRoute
+    {
+        uint8_t primary_col = 0u;
+        uint8_t secondary_col = 0u;
+        uint16_t t0_slice_begin = 0u;
+        uint16_t t0_slice_end = 0u;
+        AreaPriorityClass priority = AreaPriorityClass::P3SensoryFoa;
+    };
+
     struct AreaSpec
     {
         uint8_t col_id = 0u;
@@ -125,6 +147,10 @@ inline namespace BIOCORE_FLAVOUR_NS
         Status clamp_active_set_by_priority(
             const std::array<uint32_t, kAreaRegistryCount>& requested_active,
             uint32_t max_total_active_neurons, PriorityClampResult& out_result ) const noexcept;
+
+        // Routes an SDR modality to its primary/secondary cortical columns and Tier 0 slice.
+        Status route_sdr_by_modality( SdrModality modality,
+                                      AreaSdrRoute& out_route ) const noexcept;
 
     private:
         bool initialized_ = false;

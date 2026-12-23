@@ -39,6 +39,7 @@ inline constexpr uint32_t kFoaOscBgLowMaxHz = 7u;
 inline constexpr uint32_t kFoaOscBgHighMinHz = 16u;
 inline constexpr uint32_t kFoaOscBgHighMaxHz = 40u;
 inline constexpr uint32_t kFoaLatencyHistoryCapacity = 128u;
+inline constexpr uint64_t kFoaMinOverrideIntervalUs = 100000u;
 
 enum class FoaRgaCore : uint8_t
 {
@@ -130,6 +131,9 @@ struct FoaConfig
     double osc_threshold_db = kFoaOscDefaultThresholdDb;
     double osc_amp_floor = kFoaOscDefaultAmpFloor;
     double max_cycle_latency_ms = kFoaMaxCycleLatencyMs;
+    float override_soft_salience = 0.75f;
+    float override_hard_salience = 0.92f;
+    uint64_t override_min_interval_us = kFoaMinOverrideIntervalUs;
 };
 
 struct FoaStepInput
@@ -142,6 +146,7 @@ struct FoaStepInput
     bool npu_overloaded = false;
     bool has_cycle_latency = false;
     double cycle_latency_ms = 0.0;
+    float target_salience = 0.0f;
 };
 
 struct FoaStepOutput
@@ -156,6 +161,7 @@ struct FoaStepOutput
     bool saccade_triggered = false;
     bool corollary_discharge_fired = false;
     bool latency_budget_ok = true;
+    bool override_triggered = false;
 };
 
 // Candidate state snapshot used inside FoaController::step() to guarantee transactional commit.
@@ -168,6 +174,9 @@ struct FoaStepCandidate
     uint64_t last_valid_target_us = 0u;
     uint64_t saccade_count = 0u;
     uint64_t fallback_count = 0u;
+    uint64_t last_override_us = 0u;
+    bool has_override = false;
+    bool override_triggered = false;
     bool reset_osc = false;
 };
 
@@ -248,10 +257,28 @@ private:
     Status validate_step_input( const FoaStepInput& in ) const noexcept;
     double compute_latency_percentile_with( double q, bool has_extra, double extra_ms ) const noexcept;
     FoaFallbackReason check_fallback_triggers( const FoaStepInput& in, bool osc_detected ) const noexcept;
+    bool is_hard_override_eligible( const FoaStepInput& in, bool override_ready ) const noexcept;
+    bool try_enter_fixate_saccade( uint64_t now_us,
+                                   float dist,
+                                   bool can_soft,
+                                   bool can_hard,
+                                   FoaStepCandidate& cand ) const noexcept;
+    bool advance_state_to_saccade( const FoaStepInput& in,
+                                   float dist,
+                                   bool soft_override,
+                                   bool hard_override,
+                                   FoaStepCandidate& cand ) const noexcept;
     void compute_active_motion( const FoaStepInput& in,
                                 double dt_sec,
                                 double eff_gain,
+                                bool soft_override,
+                                bool hard_override,
                                 FoaStepCandidate& cand ) const noexcept;
+    void evaluate_step_candidate( const FoaStepInput& in,
+                                  double dt_sec,
+                                  double eff_gain,
+                                  bool osc_detected,
+                                  FoaStepCandidate& cand ) const noexcept;
     bool advance_osc_detector( const FoaStepInput& in,
                                double dt_sec,
                                FoaOscillationDetector& det,
@@ -278,6 +305,8 @@ private:
     uint64_t saccade_count_ = 0u;
     uint64_t cd_reset_count_ = 0u;
     uint64_t fallback_count_ = 0u;
+    uint64_t last_override_us_ = 0u;
+    bool has_override_ = false;
     bool has_stepped_ = false;
     bool initialized_ = false;
 };
