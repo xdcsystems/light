@@ -99,6 +99,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint32_t n_neurons = 0u;
         float dt_ms = kAdexDt05Ms;  // 0.5f (default per AC-05-N1) or 1.0f
         bool enable_weyl_phase = true;
+        bool enable_oracle = true;
     };
 
     struct AdexSoaStepMetrics
@@ -216,6 +217,7 @@ inline namespace BIOCORE_FLAVOUR_NS
 
         float read_oracle_v_mv( uint32_t neuron_idx ) const noexcept;
         const std::vector<uint32_t>& oracle_spike_list() const noexcept { return oracle_spike_list_; }
+        uint64_t oracle_memory_bytes() const noexcept;
 
     private:
         void init_neuron_states() noexcept;
@@ -237,6 +239,7 @@ inline namespace BIOCORE_FLAVOUR_NS
 
         bool initialized_ = false;
         bool enable_weyl_phase_ = true;
+        bool enable_oracle_ = true;
         bool elig_dirty_ = false;
         uint32_t n_neurons_ = 0u;
         uint32_t n_edges_ = 0u;

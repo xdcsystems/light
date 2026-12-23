@@ -278,6 +278,8 @@ inline namespace BIOCORE_FLAVOUR_NS
                                 const std::vector<uint32_t>& ec_row_ptr,
                                 const std::vector<uint64_t>& ec_entries ) noexcept;
         Status validate_step_preconditions( const AdexTier1StepConfig& step_cfg ) const noexcept;
+        Status deliver_delayed_ec_word( uint32_t col_id, size_t ring_base, size_t word_idx,
+                                        uint64_t word, uint32_t& delivered ) noexcept;
         Status deliver_delayed_ec_for_column( uint32_t col_id, uint32_t& out_delivered ) noexcept;
         Status propagate_compact_intra_column( uint32_t col_id ) noexcept;
         Status enqueue_single_ec_route( uint64_t raw_entry, uint32_t& out_dirty_marked,
@@ -301,6 +303,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         std::vector<uint32_t> ec_row_ptr_;
         std::vector<uint64_t> ec_entries_;
         std::vector<std::vector<float>> delay_rings_;
+        std::vector<std::vector<uint64_t>> delay_ring_nonzero_bits_;
         std::vector<float> scratch_post_currents_;
         DirtyModuleTracker dirty_tracker_;
     };

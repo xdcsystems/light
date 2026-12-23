@@ -532,9 +532,12 @@ inline namespace BIOCORE_FLAVOUR_NS
             const uint8_t phi = enable_weyl_phase_ ? compute_weyl_phase_u8( i ) : 0u;
             ft_[i] = pack_soa_ft( 0u, phi, 0u );
             i_ext_q8_[i] = 0;
-            oracle_v_[i] = v0;
-            oracle_w_[i] = 0.0f;
-            oracle_i_net_[i] = 0.0f;
+            if ( !oracle_v_.empty() )
+            {
+                oracle_v_[i] = v0;
+                oracle_w_[i] = 0.0f;
+                oracle_i_net_[i] = 0.0f;
+            }
 #ifdef SNN_REF_FP32
             ref_v_[i] = v0;
             ref_w_[i] = 0.0f;
@@ -590,10 +593,13 @@ inline namespace BIOCORE_FLAVOUR_NS
             staged.se_.assign( e, 0u );
             staged.i_ext_q8_.assign( n, 0 );
             staged.spike_list_.reserve( n );
-            staged.oracle_v_.assign( n, 0.0f );
-            staged.oracle_w_.assign( n, 0.0f );
-            staged.oracle_i_net_.assign( n, 0.0f );
-            staged.oracle_spike_list_.reserve( n );
+            if ( cfg.enable_oracle )
+            {
+                staged.oracle_v_.assign( n, 0.0f );
+                staged.oracle_w_.assign( n, 0.0f );
+                staged.oracle_i_net_.assign( n, 0.0f );
+                staged.oracle_spike_list_.reserve( n );
+            }
 #ifdef SNN_REF_FP32
             staged.ref_v_.assign( n, 0.0f );
             staged.ref_w_.assign( n, 0.0f );
@@ -608,6 +614,7 @@ inline namespace BIOCORE_FLAVOUR_NS
 
         staged.initialized_ = true;
         staged.enable_weyl_phase_ = cfg.enable_weyl_phase;
+        staged.enable_oracle_ = cfg.enable_oracle;
         staged.n_neurons_ = n;
         staged.n_edges_ = e;
         staged.tick_ = 0u;
@@ -883,6 +890,10 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return make_status( Errc::Invalid, "soa tier1 oracle not initialized" );
         }
+        if ( !enable_oracle_ || oracle_v_.empty() )
+        {
+            return Status( Errc::Invalid, "fp32 oracle disabled in compact mode" );
+        }
         if ( !std::isfinite( step_cfg.da_delta ) )
         {
             return make_status( Errc::Invalid, "soa tier1 oracle non-finite da_delta" );
@@ -1125,11 +1136,21 @@ inline namespace BIOCORE_FLAVOUR_NS
 
     float AdexTier1SoaCore::read_oracle_v_mv( const uint32_t neuron_idx ) const noexcept
     {
-        if ( neuron_idx >= n_neurons_ )
+        if ( neuron_idx >= oracle_v_.size() )
         {
             return 0.0f;
         }
         return oracle_v_[neuron_idx];
+    }
+
+    uint64_t AdexTier1SoaCore::oracle_memory_bytes() const noexcept
+    {
+        const uint64_t float_elems = static_cast<uint64_t>( oracle_v_.capacity() ) +
+                                     static_cast<uint64_t>( oracle_w_.capacity() ) +
+                                     static_cast<uint64_t>( oracle_i_net_.capacity() );
+        const uint64_t spike_bytes =
+            static_cast<uint64_t>( oracle_spike_list_.capacity() ) * sizeof( uint32_t );
+        return ( float_elems * sizeof( float ) ) + spike_bytes;
     }
 }  // namespace BIOCORE_FLAVOUR_NS
 }  // namespace biocore

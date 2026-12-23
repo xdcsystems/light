@@ -308,6 +308,65 @@ namespace
         bc::AdexSoaStepMetrics metrics{};
         CHECK( t, !core.step( bad_step, metrics ).ok() );
     }
+
+    void check_lazy_oracle_allocation( TestRun& t )
+    {
+        bc::AdexTier1Topology topo{};
+        CHECK( t, bc::build_balanced_kwta_topology( 32u, 4u, 0.0f, topo ) );
+
+        // Compact mode (enable_oracle = false): 0 bytes allocated, oracle step fails closed.
+        bc::AdexTier1SoaCore compact_core;
+        bc::AdexSoaConfig compact_cfg{};
+        compact_cfg.n_neurons = 32u;
+        compact_cfg.dt_ms = bc::kAdexDt05Ms;
+        compact_cfg.enable_oracle = false;
+        CHECK( t, compact_core.init( compact_cfg, topo ).ok() );
+        CHECK_EQ( t, compact_core.oracle_memory_bytes(), 0uLL );
+        CHECK_EQ( t, compact_core.read_oracle_v_mv( 0u ), 0.0f );
+        CHECK( t, compact_core.oracle_spike_list().empty() );
+
+        const bc::AdexTier1StepConfig scfg{};
+        bc::AdexSoaStepMetrics sentinel{};
+        sentinel.spike_count = 123u;
+        sentinel.sat_flag = 7u;
+        const Status oracle_st = compact_core.step_fp32_oracle( scfg, sentinel );
+        CHECK( t, oracle_st.code() == Errc::Invalid );
+        CHECK_EQ( t, sentinel.spike_count, 123u );
+        CHECK_EQ( t, sentinel.sat_flag, 7u );
+
+        // Default mode (enable_oracle = true): allocates oracle buffers and preserves full parity.
+        bc::AdexTier1SoaCore oracle_core;
+        bc::AdexSoaConfig oracle_cfg{};
+        oracle_cfg.n_neurons = 32u;
+        oracle_cfg.dt_ms = bc::kAdexDt05Ms;
+        CHECK( t, oracle_cfg.enable_oracle );
+        CHECK( t, oracle_core.init( oracle_cfg, topo ).ok() );
+        const uint64_t min_oracle_bytes =
+            32uLL * ( ( 3uLL * sizeof( float ) ) + sizeof( uint32_t ) );
+        CHECK( t, oracle_core.oracle_memory_bytes() >= min_oracle_bytes );
+
+        CHECK( t, compact_core.inject_ext_current_pa( 0u, 150.0f ).ok() );
+        CHECK( t, oracle_core.inject_ext_current_pa( 0u, 150.0f ).ok() );
+        for ( uint32_t step_idx = 0u; step_idx < 10u; ++step_idx )
+        {
+            bc::AdexSoaStepMetrics m_compact{};
+            bc::AdexSoaStepMetrics m_oracle_soa{};
+            bc::AdexSoaStepMetrics m_oracle_ref{};
+            CHECK( t, compact_core.step( scfg, m_compact ).ok() );
+            CHECK( t, oracle_core.step( scfg, m_oracle_soa ).ok() );
+            CHECK( t, oracle_core.step_fp32_oracle( scfg, m_oracle_ref ).ok() );
+            CHECK_EQ( t, m_compact.spike_count, m_oracle_soa.spike_count );
+            CHECK_EQ( t, m_compact.sat_flag, 0u );
+        }
+        CHECK( t, compact_core.hot_vw() == oracle_core.hot_vw() );
+        const double dv = std::fabs( static_cast<double>( oracle_core.read_v_mv( 0u ) ) -
+                                     static_cast<double>( oracle_core.read_oracle_v_mv( 0u ) ) );
+        CHECK( t, dv <= bc::kSoaGronwallMaxDvMvAtDt1Ms );
+
+        compact_core.reset();
+        CHECK_EQ( t, compact_core.oracle_memory_bytes(), 0uLL );
+        CHECK_EQ( t, compact_core.read_oracle_v_mv( 0u ), 0.0f );
+    }
 }  // namespace
 
 void test_adex_tier1_soa( TestRun& t )
@@ -318,4 +377,5 @@ void test_adex_tier1_soa( TestRun& t )
     check_lockstep_wasserstein_determinism_and_elig_calib( t );
     check_ac05_n1_bottleneck_parity( t );
     check_fail_closed_and_no_mutation( t );
+    check_lazy_oracle_allocation( t );
 }
