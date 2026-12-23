@@ -312,6 +312,10 @@ namespace
 
         biocore::ModularCortexEngine engine{};
         CHECK( t, engine.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+        for ( uint32_t c = 0u; c < cols; ++c )
+        {
+            CHECK_EQ( t, engine.column_core( c )->oracle_memory_bytes(), 0uLL );
+        }
 
         // Transactional init failure must preserve initialized engine.
         biocore::ModularCortexConfig bad_cfg = cfg;
@@ -492,7 +496,6 @@ namespace
         CHECK( t, eng.is_initialized() && !eng.is_faulted() && eng.tick_index() == 0uLL );
     }
 
-
     void check_heterogeneous_columns_engine( TestRun& t )
     {
         biocore::ModularCortexConfig cfg{};
@@ -561,6 +564,190 @@ namespace
         CHECK( t, delivered > 0u );
     }
 
+    void check_sparse_ec_bitset_delivery_and_reset( TestRun& t )
+    {
+        // 3 columns x 70 neurons (2 bitset words/slot) testing multi-word sparse EC delivery,
+        // duplicate routes onto the same (col, slot, local_post), and reset() bitset cleanup.
+        constexpr uint32_t cols = 3u;
+        constexpr uint32_t n_col = 70u;
+        biocore::ModularCortexConfig cfg{};
+        cfg.num_columns = cols;
+        cfg.neurons_per_col = n_col;
+        cfg.fanout_per_neuron = 1u;
+        cfg.ec_modules = 16u;
+        cfg.ec_fanout = 4u;
+        cfg.compact_weight_scale_pa = 10.0f;
+
+        const std::vector<biocore::AdexTier1Topology> topos = {
+            make_chain_topology( n_col, 0.0f, false ),
+            make_chain_topology( n_col, 0.0f, false ),
+            make_chain_topology( n_col, 0.0f, false ),
+        };
+
+        // Four routes from col 0 neuron 0 (global 0): two duplicate onto (col 1, delay 1, n 5),
+        // one onto (col 2, delay 2, n 69), and one onto (col 1, delay 3, n 67).
+        const size_t total_n = static_cast<size_t>( cols ) * static_cast<size_t>( n_col );
+        std::vector<uint32_t> ec_row_ptr( total_n + 1u, 4u );
+        ec_row_ptr[ 0 ] = 0u;
+        const std::vector<uint64_t> ec_entries = {
+            biocore::pack_ec_route64( biocore::EcRouteFields{
+                5u, 1u, 1u, biocore::kEcRouteFlagActive, static_cast<int16_t>( 40 * 128 ), 0u } ),
+            biocore::pack_ec_route64( biocore::EcRouteFields{
+                5u, 1u, 1u, biocore::kEcRouteFlagActive, static_cast<int16_t>( 60 * 128 ), 0u } ),
+            biocore::pack_ec_route64( biocore::EcRouteFields{
+                69u, 2u, 2u, biocore::kEcRouteFlagActive, static_cast<int16_t>( 80 * 128 ), 0u } ),
+            biocore::pack_ec_route64( biocore::EcRouteFields{
+                67u, 1u, 3u, biocore::kEcRouteFlagActive, static_cast<int16_t>( 50 * 128 ), 0u } ),
+        };
+
+        biocore::ModularCortexEngine eng{};
+        CHECK( t, eng.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+        for ( uint32_t c = 0u; c < cols; ++c )
+        {
+            CHECK_EQ( t, eng.column_core( c )->oracle_memory_bytes(), 0uLL );
+        }
+
+        const biocore::AdexTier1StepConfig scfg{};
+        bool dispatched_once = false;
+        for ( uint32_t tick = 0u; tick < 16u; ++tick )
+        {
+            CHECK( t, eng.inject_column_current_pa( 0u, 0u, 2500.0f ).ok() );
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            if ( m.ec_routes_dispatched > 0u )
+            {
+                CHECK_EQ( t, m.ec_routes_dispatched, 4u );
+                dispatched_once = true;
+                CHECK( t, eng.inject_column_current_pa( 0u, 0u, 0.0f ).ok() );
+                break;
+            }
+        }
+        CHECK( t, dispatched_once );
+
+        // Delay +1: deduplicated delivery to (col 1, neuron 5) with summed +100 pA.
+        biocore::ModularCortexStepMetrics m1{};
+        CHECK( t, eng.step( scfg, m1 ).ok() );
+        CHECK_EQ( t, m1.ec_routes_delivered, 1u );
+        CHECK( t, eng.column_core( 1u )->hot_i()[ 5u ] > 20000 );
+
+        // Delay +2: delivery to (col 2, neuron 69) in bitset word 1.
+        biocore::ModularCortexStepMetrics m2{};
+        CHECK( t, eng.step( scfg, m2 ).ok() );
+        CHECK_EQ( t, m2.ec_routes_delivered, 1u );
+        CHECK( t, eng.column_core( 2u )->hot_i()[ 69u ] > 15000 );
+
+        // Delay +3: delivery to (col 1, neuron 67) in bitset word 1.
+        biocore::ModularCortexStepMetrics m3{};
+        CHECK( t, eng.step( scfg, m3 ).ok() );
+        CHECK_EQ( t, m3.ec_routes_delivered, 1u );
+        CHECK( t, eng.column_core( 1u )->hot_i()[ 67u ] > 10000 );
+
+        // Delay +4: all set bits cleared, zero deliveries.
+        biocore::ModularCortexStepMetrics m4{};
+        CHECK( t, eng.step( scfg, m4 ).ok() );
+        CHECK_EQ( t, m4.ec_routes_delivered, 0u );
+
+        // Enqueue pending delayed routes and call reset() before delivery; verify full ring is clean.
+        bool dispatched_before_reset = false;
+        for ( uint32_t tick = 0u; tick < 16u; ++tick )
+        {
+            CHECK( t, eng.inject_column_current_pa( 0u, 0u, 2500.0f ).ok() );
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            if ( m.ec_routes_dispatched > 0u )
+            {
+                dispatched_before_reset = true;
+                break;
+            }
+        }
+        CHECK( t, dispatched_before_reset );
+
+        eng.reset();
+        for ( uint32_t tick = 0u; tick < biocore::kEcDelayRingSlots; ++tick )
+        {
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            CHECK_EQ( t, m.ec_routes_delivered, 0u );
+        }
+        CHECK_EQ( t, eng.column_core( 1u )->hot_i()[ 5u ], 0 );
+        CHECK_EQ( t, eng.column_core( 1u )->hot_i()[ 67u ], 0 );
+        CHECK_EQ( t, eng.column_core( 2u )->hot_i()[ 69u ], 0 );
+    }
+
+    void check_per_column_format_override_and_fallback( TestRun& t )
+    {
+        // All columns overridden to Int4U16Col while cfg.syn_format = Bin1bU16Col,
+        // plus mixed col_neurons[c] == 0 fallback to neurons_per_col and out-of-range col_id guard.
+        biocore::ModularCortexConfig cfg{};
+        cfg.num_columns = 3u;
+        cfg.neurons_per_col = 16u;
+        cfg.fanout_per_neuron = 1u;
+        cfg.ec_modules = 8u;
+        cfg.ec_fanout = 2u;
+        cfg.compact_weight_scale_pa = 10.0f;
+        cfg.syn_format = biocore::SynapseStorageFormat::Bin1bU16Col;
+        cfg.use_per_column_formats = true;
+        cfg.col_formats[ 0 ] = biocore::SynapseStorageFormat::Int4U16Col;
+        cfg.col_formats[ 1 ] = biocore::SynapseStorageFormat::Int4U16Col;
+        cfg.col_formats[ 2 ] = biocore::SynapseStorageFormat::Int4U16Col;
+        cfg.col_formats[ 3 ] = biocore::SynapseStorageFormat::Int8U16Col;
+        cfg.col_neurons[ 0 ] = 10u;
+        cfg.col_neurons[ 1 ] = 0u;   // Falls back to neurons_per_col (16).
+        cfg.col_neurons[ 2 ] = 20u;
+
+        CHECK_EQ( t, biocore::resolve_column_neurons( cfg, 0u ), 10u );
+        CHECK_EQ( t, biocore::resolve_column_neurons( cfg, 1u ), 16u );
+        CHECK_EQ( t, biocore::resolve_column_neurons( cfg, 2u ), 20u );
+        CHECK_EQ( t, biocore::resolve_column_neurons( cfg, 3u ), 0u );
+        CHECK( t, biocore::resolve_column_format( cfg, 0u ) ==
+                      biocore::SynapseStorageFormat::Int4U16Col );
+        CHECK( t, biocore::resolve_column_format( cfg, 3u ) ==
+                      biocore::SynapseStorageFormat::Bin1bU16Col );
+
+        biocore::ModularCortexMemoryBudget b{};
+        CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b ).ok() );
+        CHECK_EQ( t, b.total_neurons, 46uLL );
+        CHECK_EQ( t, b.syn_weight_bytes, 23uLL );
+
+        const std::vector<biocore::AdexTier1Topology> topos = {
+            make_chain_topology( 10u, 30.0f, false ),
+            make_chain_topology( 16u, 30.0f, false ),
+            make_chain_topology( 20u, 30.0f, false ),
+        };
+        biocore::ModularCortexEngine eng{};
+        CHECK( t, eng.init( cfg, topos, {}, {}, nullptr ).ok() );
+        CHECK_EQ( t, eng.column_neurons( 0u ), 10u );
+        CHECK_EQ( t, eng.column_neurons( 1u ), 16u );
+        CHECK_EQ( t, eng.column_neurons( 2u ), 20u );
+        CHECK_EQ( t, eng.column_global_offset( 0u ), 0u );
+        CHECK_EQ( t, eng.column_global_offset( 1u ), 10u );
+        CHECK_EQ( t, eng.column_global_offset( 2u ), 26u );
+        for ( uint32_t c = 0u; c < 3u; ++c )
+        {
+            CHECK( t, eng.column_format( c ) == biocore::SynapseStorageFormat::Int4U16Col );
+            CHECK_EQ( t, eng.column_core( c )->oracle_memory_bytes(), 0uLL );
+        }
+
+        // Verify Int4U16Col (+30 pA = 7680 Q8) is active on the fallback-sized column 1 (not Bin1b +10 pA).
+        const biocore::AdexTier1StepConfig scfg{};
+        int32_t col1_n1_peak_i = 0;
+        for ( uint32_t tick = 0u; tick < 12u; ++tick )
+        {
+            if ( tick < 4u )
+            {
+                CHECK( t, eng.inject_column_current_pa( 1u, 0u, 2500.0f ).ok() );
+            }
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            const int32_t cur_i = eng.column_core( 1u )->hot_i()[ 1u ];
+            if ( cur_i > col1_n1_peak_i )
+            {
+                col1_n1_peak_i = cur_i;
+            }
+        }
+        CHECK( t, col1_n1_peak_i > 5000 );
+    }
+
 }  // namespace
 
 void test_modular_cortex_scale( TestRun& t )
@@ -574,4 +761,6 @@ void test_modular_cortex_scale( TestRun& t )
     check_bin1b_and_syn_edges( t );
     check_ec_ring_saturation_and_reset( t );
     check_heterogeneous_columns_engine( t );
+    check_sparse_ec_bitset_delivery_and_reset( t );
+    check_per_column_format_override_and_fallback( t );
 }

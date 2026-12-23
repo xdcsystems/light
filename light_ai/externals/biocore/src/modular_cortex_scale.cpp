@@ -173,6 +173,37 @@ inline namespace BIOCORE_FLAVOUR_NS
                    fmt == SynapseStorageFormat::Int4U16Col;
         }
 
+        size_t delay_ring_words_per_slot( const uint32_t col_n ) noexcept
+        {
+            return ( static_cast<size_t>( col_n ) + 63u ) / 64u;
+        }
+
+        bool verify_delay_slot_finite( const std::vector<float>& ring,
+                                       const std::vector<uint64_t>& bits,
+                                       const uint32_t col_n,
+                                       const uint32_t slot ) noexcept
+        {
+            const size_t n_col = static_cast<size_t>( col_n );
+            const size_t base = static_cast<size_t>( slot ) * n_col;
+            const size_t words_per_slot = delay_ring_words_per_slot( col_n );
+            const size_t bit_base = static_cast<size_t>( slot ) * words_per_slot;
+            for ( size_t w = 0u; w < words_per_slot; ++w )
+            {
+                uint64_t word = bits[ bit_base + w ];
+                while ( word != 0uLL )
+                {
+                    const uint32_t bit = static_cast<uint32_t>( __builtin_ctzll( word ) );
+                    word &= ( word - 1uLL );
+                    const uint32_t n = static_cast<uint32_t>( w << 6u ) + bit;
+                    if ( n < col_n && !std::isfinite( ring[ base + static_cast<size_t>( n ) ] ) )
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         bool accumulate_column_budget( uint32_t col_n, uint64_t fanout,
                                        SynapseStorageFormat col_fmt,
                                        ModularCortexMemoryBudget& b ) noexcept
@@ -269,7 +300,7 @@ inline namespace BIOCORE_FLAVOUR_NS
     SynapseStorageFormat resolve_column_format( const ModularCortexConfig& cfg,
                                                 uint32_t col_id ) noexcept
     {
-        if ( cfg.use_per_column_formats && col_id < kModularMaxColumns )
+        if ( cfg.use_per_column_formats && col_id < cfg.num_columns && col_id < kModularMaxColumns )
         {
             return cfg.col_formats[ col_id ];
         }
@@ -840,6 +871,7 @@ inline namespace BIOCORE_FLAVOUR_NS
             soa_cfg.n_neurons = col_neurons_[ c ];
             soa_cfg.dt_ms = cfg.dt_ms;
             soa_cfg.enable_weyl_phase = cfg.enable_weyl_phase;
+            soa_cfg.enable_oracle = false;
             const Status st = init_single_column( c, cfg, soa_cfg, ev_cfg, col_topologies[ c ] );
             if ( !st.ok() )
             {
@@ -944,11 +976,15 @@ inline namespace BIOCORE_FLAVOUR_NS
         try
         {
             staged.delay_rings_.resize( cfg.num_columns );
+            staged.delay_ring_nonzero_bits_.resize( cfg.num_columns );
             for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
             {
                 const size_t ring_len = static_cast<size_t>( kEcDelayRingSlots ) *
                                         static_cast<size_t>( staged.col_neurons_[ c ] );
                 staged.delay_rings_[ c ].assign( ring_len, 0.0f );
+                const size_t bits_len = static_cast<size_t>( kEcDelayRingSlots ) *
+                                        delay_ring_words_per_slot( staged.col_neurons_[ c ] );
+                staged.delay_ring_nonzero_bits_[ c ].assign( bits_len, 0uLL );
             }
             staged.scratch_post_currents_.assign( max_col_n, 0.0f );
         }
@@ -1007,6 +1043,7 @@ inline namespace BIOCORE_FLAVOUR_NS
             return Status( Errc::Invalid, "step_cfg.da_delta must be finite" );
         }
         if ( columns_.size() != cfg_.num_columns || delay_rings_.size() != cfg_.num_columns ||
+             delay_ring_nonzero_bits_.size() != cfg_.num_columns ||
              event_states_.size() != cfg_.num_columns )
         {
             return Status( Errc::Invalid, "ModularCortexEngine container size mismatch" );
@@ -1015,36 +1052,42 @@ inline namespace BIOCORE_FLAVOUR_NS
         for ( uint32_t c = 0u; c < cfg_.num_columns; ++c )
         {
             const uint32_t col_n_u32 = col_neurons_[ c ];
-            const size_t n_col = static_cast<size_t>( col_n_u32 );
-            const size_t base = static_cast<size_t>( slot ) * n_col;
-            const size_t req_ring = static_cast<size_t>( kEcDelayRingSlots ) * n_col;
-            if ( !columns_[ c ].initialized() || delay_rings_[ c ].size() != req_ring )
+            const size_t req_ring =
+                static_cast<size_t>( kEcDelayRingSlots ) * static_cast<size_t>( col_n_u32 );
+            const size_t req_bits = static_cast<size_t>( kEcDelayRingSlots ) *
+                                    delay_ring_words_per_slot( col_n_u32 );
+            if ( !columns_[ c ].initialized() || delay_rings_[ c ].size() != req_ring ||
+                 delay_ring_nonzero_bits_[ c ].size() != req_bits )
             {
                 return Status( Errc::Invalid, "ModularCortexEngine column state corrupted" );
             }
-            for ( uint32_t n = 0u; n < col_n_u32; ++n )
+            if ( !verify_delay_slot_finite(
+                     delay_rings_[ c ], delay_ring_nonzero_bits_[ c ], col_n_u32, slot ) )
             {
-                if ( !std::isfinite( delay_rings_[ c ][ base + n ] ) )
-                {
-                    return Status( Errc::Invalid, "non-finite current in EC delay ring" );
-                }
+                return Status( Errc::Invalid, "non-finite current in EC delay ring" );
             }
         }
         return Status{};
     }
 
-    Status ModularCortexEngine::deliver_delayed_ec_for_column(
-        const uint32_t col_id, uint32_t& out_delivered ) noexcept
+    Status ModularCortexEngine::deliver_delayed_ec_word( const uint32_t col_id,
+                                                         const size_t ring_base,
+                                                         const size_t word_idx,
+                                                         uint64_t word,
+                                                         uint32_t& delivered ) noexcept
     {
-        const uint32_t slot = static_cast<uint32_t>( tick_index_ & ( kEcDelayRingSlots - 1u ) );
         const uint32_t col_n_u32 = col_neurons_[ col_id ];
-        const size_t n_col = static_cast<size_t>( col_n_u32 );
-        const size_t base = static_cast<size_t>( slot ) * n_col;
         std::vector<float>& ring = delay_rings_[ col_id ];
-        uint32_t delivered = 0u;
-        for ( uint32_t n = 0u; n < col_n_u32; ++n )
+        while ( word != 0uLL )
         {
-            const float cur = ring[ base + n ];
+            const uint32_t bit = static_cast<uint32_t>( __builtin_ctzll( word ) );
+            word &= ( word - 1uLL );
+            const uint32_t n = static_cast<uint32_t>( word_idx << 6u ) + bit;
+            if ( n >= col_n_u32 )
+            {
+                continue;
+            }
+            const float cur = ring[ ring_base + static_cast<size_t>( n ) ];
             if ( cur == 0.0f )
             {
                 continue;
@@ -1058,9 +1101,36 @@ inline namespace BIOCORE_FLAVOUR_NS
             {
                 return st;
             }
-            ring[ base + n ] = 0.0f;
+            ring[ ring_base + static_cast<size_t>( n ) ] = 0.0f;
             event_states_[ col_id ].mark_active( n );
             ++delivered;
+        }
+        return Status{};
+    }
+
+    Status ModularCortexEngine::deliver_delayed_ec_for_column(
+        const uint32_t col_id, uint32_t& out_delivered ) noexcept
+    {
+        const uint32_t slot = static_cast<uint32_t>( tick_index_ & ( kEcDelayRingSlots - 1u ) );
+        const uint32_t col_n_u32 = col_neurons_[ col_id ];
+        const size_t base = static_cast<size_t>( slot ) * static_cast<size_t>( col_n_u32 );
+        const size_t words_per_slot = delay_ring_words_per_slot( col_n_u32 );
+        const size_t bit_base = static_cast<size_t>( slot ) * words_per_slot;
+        std::vector<uint64_t>& bits = delay_ring_nonzero_bits_[ col_id ];
+        uint32_t delivered = 0u;
+        for ( size_t w = 0u; w < words_per_slot; ++w )
+        {
+            const uint64_t word = bits[ bit_base + w ];
+            if ( word == 0uLL )
+            {
+                continue;
+            }
+            bits[ bit_base + w ] = 0uLL;
+            const Status st = deliver_delayed_ec_word( col_id, base, w, word, delivered );
+            if ( !st.ok() )
+            {
+                return st;
+            }
         }
         out_delivered = delivered;
         return Status{};
@@ -1126,14 +1196,20 @@ inline namespace BIOCORE_FLAVOUR_NS
         const uint32_t eff_delay = ( f.delay_ticks == 0u ) ? 1u : f.delay_ticks;
         const uint32_t target_slot =
             static_cast<uint32_t>( ( tick_index_ + eff_delay ) & ( kEcDelayRingSlots - 1u ) );
+        const uint32_t dst_col_n = col_neurons_[ f.column_id ];
+        const uint32_t local_post = static_cast<uint32_t>( f.local_post );
         const size_t ring_idx = ( static_cast<size_t>( target_slot ) *
-                                  static_cast<size_t>( col_neurons_[ f.column_id ] ) ) +
-                                static_cast<size_t>( f.local_post );
+                                  static_cast<size_t>( dst_col_n ) ) +
+                                static_cast<size_t>( local_post );
         const float w_pa = static_cast<float>( f.weight_q ) / kAdexQScale;
         if ( !accum_ring_current_sat( delay_rings_[ f.column_id ][ ring_idx ], w_pa, out_sat_flag ) )
         {
             return Status( Errc::Invalid, "non-finite EC delay ring accumulation" );
         }
+        const size_t words_per_slot = delay_ring_words_per_slot( dst_col_n );
+        const size_t word_idx = ( static_cast<size_t>( target_slot ) * words_per_slot ) +
+                                static_cast<size_t>( local_post >> 6u );
+        delay_ring_nonzero_bits_[ f.column_id ][ word_idx ] |= ( 1uLL << ( local_post & 63u ) );
 
         const bool track_dirty =
             ( cfg_.plasticity_mode == PlasticityStorageMode::NvmeDirtyModulePaging ) &&
@@ -1257,6 +1333,8 @@ inline namespace BIOCORE_FLAVOUR_NS
             columns_[ c ].reset();
             event_states_[ c ].reset();
             std::fill( delay_rings_[ c ].begin(), delay_rings_[ c ].end(), 0.0f );
+            std::fill( delay_ring_nonzero_bits_[ c ].begin(),
+                       delay_ring_nonzero_bits_[ c ].end(), 0uLL );
         }
         std::fill( scratch_post_currents_.begin(), scratch_post_currents_.end(), 0.0f );
         dirty_tracker_.reset();
