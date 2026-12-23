@@ -61,6 +61,7 @@ struct VoiceNpuConfig
     int input_slots = kVoiceMaxInputSlots;
     bool require_dma32 = true;
     uint32_t barge_in_hard_gate_ms = kVoiceBargeInHardGateMs;
+    bool vocos_priority_enabled = false;
 };
 
 struct VoiceNpuStats
@@ -70,6 +71,7 @@ struct VoiceNpuStats
     uint64_t tts_chunks = 0;
     uint64_t barge_in_aborts = 0;
     uint64_t lazy_load_denials = 0;
+    uint64_t deferred_by_vocos_priority = 0;
     uint64_t barge_in_last_us = 0;
     uint64_t barge_in_max_us = 0;
     uint64_t last_mem_available_kib = 0;
@@ -141,6 +143,10 @@ public:
     void clear_barge_in() noexcept;
     bool barge_in_requested() const noexcept { return abort_req_.load( std::memory_order_acquire ); }
 
+    // Lock-free CORE_2 Vocos/TTS priority hint: defers ASR while Vocos synthesis is active.
+    void set_vocos_priority_active( bool active ) noexcept;
+    bool vocos_priority_active() const noexcept;
+
     // Explicitly releases lazy slots to reclaim RAM on memory pressure or utterance end.
     void unload_tts() noexcept;
     void unload_asr() noexcept;
@@ -166,6 +172,9 @@ private:
     std::atomic<bool> abort_req_ { false };
     std::atomic<int64_t> abort_req_us_ { 0 };
     std::atomic<VoiceState> state_ { VoiceState::Stopped };
+    std::atomic<bool> vocos_priority_enabled_ { false };
+    std::atomic<bool> vocos_priority_active_ { false };
+    std::atomic<uint64_t> deferred_by_vocos_priority_ { 0u };
 
     VoiceNpuStats stats_ {};
     bool started_ = false;

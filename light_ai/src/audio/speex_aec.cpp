@@ -3,7 +3,9 @@
 // Mockable dlopen("libspeexdsp.so.1") wrapper for SpeexDSP acoustic echo cancellation.
 
 #include <cstring>
+#include <cmath>
 #include <dlfcn.h>
+#include <numeric>
 #include <utility>
 
 #include "audio/speex_aec.hpp"
@@ -235,6 +237,9 @@ void SpeexAec::destroy_state() noexcept
     ops_ = {};
     frame_size_ = 0u;
     filter_length_ = 0u;
+    erle_collapsed_streak_ = 0u;
+    erle_reset_count_ = 0u;
+    double_talk_frames_ = 0u;
 }
 
 void SpeexAec::shutdown() noexcept
@@ -249,6 +254,7 @@ void SpeexAec::reset() noexcept
     {
         ops_.state_reset( ops_.ctx, state_ );
     }
+    erle_collapsed_streak_ = 0u;
 }
 
 Status SpeexAec::cancel( const int16_t* const mic_in,
@@ -269,6 +275,80 @@ Status SpeexAec::cancel( const int16_t* const mic_in,
         return make_status( Errc::Invalid, "speex_aec: sample count must equal frame_size" );
     }
     ops_.cancellation( ops_.ctx, state_, mic_in, ref_in, clean_out );
+    return {};
+}
+
+Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
+                                   const int16_t* const ref_in,
+                                   int16_t* const clean_out,
+                                   const std::size_t samples,
+                                   const AecErleMonitorConfig& cfg,
+                                   AecErleStats& out_stats ) noexcept
+{
+    if ( !std::isfinite( cfg.min_erle_db ) || cfg.min_erle_db < 0.0f || cfg.debounce_frames == 0u ||
+         !std::isfinite( cfg.min_ref_rms ) || cfg.min_ref_rms <= 0.0f ||
+         !std::isfinite( cfg.double_talk_ratio_max ) || cfg.double_talk_ratio_max <= 0.0f )
+    {
+        return make_status( Errc::Invalid, "speex_aec: invalid ERLE monitor config" );
+    }
+    const Status st = cancel( mic_in, ref_in, clean_out, samples );
+    if ( !st.ok() )
+    {
+        return st;
+    }
+    const auto energy_sum = []( const double acc, const int16_t s ) noexcept -> double {
+        const double v = static_cast<double>( s );
+        return acc + ( v * v );
+    };
+    const double mic_e = std::accumulate( mic_in, mic_in + samples, 0.0, energy_sum );
+    const double ref_e = std::accumulate( ref_in, ref_in + samples, 0.0, energy_sum );
+    const double clean_e = std::accumulate( clean_out, clean_out + samples, 0.0, energy_sum );
+    const double inv_n = 1.0 / static_cast<double>( samples );
+    const double ref_rms = std::sqrt( ref_e * inv_n );
+    const double mic_rms = std::sqrt( mic_e * inv_n );
+
+    AecErleStats stats {};
+    if ( ref_rms < static_cast<double>( cfg.min_ref_rms ) )
+    {
+        erle_collapsed_streak_ = 0u;
+        stats.reset_count = erle_reset_count_;
+        stats.double_talk_frames = double_talk_frames_;
+        out_stats = stats;
+        return {};
+    }
+
+    constexpr double k_energy_eps = 1e-6;
+    const double erle_db = 10.0 * std::log10( ( mic_e + k_energy_eps ) / ( clean_e + k_energy_eps ) );
+    stats.last_erle_db = static_cast<float>( erle_db );
+    const bool is_double_talk = ( mic_rms > ( ref_rms * static_cast<double>( cfg.double_talk_ratio_max ) ) );
+    if ( is_double_talk )
+    {
+        ++double_talk_frames_;
+        stats.collapsed_streak = erle_collapsed_streak_;
+        stats.reset_count = erle_reset_count_;
+        stats.double_talk_frames = double_talk_frames_;
+        out_stats = stats;
+        return {};
+    }
+
+    if ( erle_db < static_cast<double>( cfg.min_erle_db ) )
+    {
+        ++erle_collapsed_streak_;
+        if ( erle_collapsed_streak_ >= cfg.debounce_frames )
+        {
+            reset();
+            ++erle_reset_count_;
+            stats.reset_triggered = true;
+        }
+    }
+    else
+    {
+        erle_collapsed_streak_ = 0u;
+    }
+    stats.collapsed_streak = erle_collapsed_streak_;
+    stats.reset_count = erle_reset_count_;
+    stats.double_talk_frames = double_talk_frames_;
+    out_stats = stats;
     return {};
 }
 

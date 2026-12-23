@@ -161,6 +161,7 @@ struct LatentBankStats
     uint64_t gate_denials { 0u };
     uint64_t leak_blocked_count { 0u };
     uint64_t global_cooldown_until_ns { 0u };
+    uint64_t stdp_blocked_self_voice { 0u };
 };
 
 // Callback mapping one 100-bin FP16 Mel frame + gain scale into Vocos 513-bin FP16 log-mag and phase.
@@ -221,6 +222,15 @@ public:
     // Convenience overload targeting the most recently started utterance slot.
     Status apply_social_reward_last( const ipc::EventSocialReward& reward ) noexcept;
 
+    // Corollary-discharge guarded social reward: blocks STDP mutation when is_self_voice is true.
+    Status apply_social_reward_checked( const ipc::EventSocialReward& reward,
+                                        uint32_t slot_id,
+                                        bool is_self_voice ) noexcept;
+
+    // Corollary-discharge guarded overload targeting the most recently started utterance slot.
+    Status apply_social_reward_last_checked( const ipc::EventSocialReward& reward,
+                                             bool is_self_voice ) noexcept;
+
     // Explicitly quarantines or un-quarantines a slot (zero mutation on error).
     Status set_slot_quarantined( uint32_t slot_id, bool quarantined ) noexcept;
 
@@ -256,6 +266,7 @@ private:
     uint64_t gate_denials_ { 0u };
     uint64_t leak_blocked_count_ { 0u };
     uint64_t global_cooldown_until_ns_ { 0u };
+    uint64_t stdp_blocked_self_voice_ { 0u };
 };
 
 // Zero-heap end-to-end step: VoiceLatentBank -> Vocos frame synth callback -> VocosIstft 256-sample hop.
