@@ -29,7 +29,7 @@ ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-ProtectClock=yes
+ProtectClock=no
 ProtectKernelLogs=yes
 ProtectHostname=yes
 RestrictNamespaces=yes
@@ -43,7 +43,7 @@ AmbientCapabilities=CAP_IPC_LOCK CAP_SYS_NICE
 #   [Service]
 #   RestrictAddressFamilies=AF_UNIX AF_INET
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/var/lib/light_ai /dev/shm /run/light_ai_curiosity
+ReadWritePaths=/var/lib/light_ai /dev/shm -/run/light_ai_curiosity
 Restart=on-failure
 RestartSec=3s
 

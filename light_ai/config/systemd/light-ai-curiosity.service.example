@@ -11,6 +11,7 @@ User=light-ai-curiosity
 Group=light-ai-curiosity
 RuntimeDirectory=light_ai_curiosity
 RuntimeDirectoryMode=2750
+RuntimeDirectoryPreserve=yes
 UMask=0007
 # SO_PEERCRED fail-closed peer authentication (numeric UID/GID resolved at install time;
 # light-ai-voice.service runs as User=light-ai-voice, Group=light-ai):

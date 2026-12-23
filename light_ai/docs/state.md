@@ -20,6 +20,13 @@ every PR.
   `2026-08-31`; CoolPi stays LAN-only (no inbound internet) pending separate OS migration.
 - **Kernel & RT isolation:** `5.10.226-preempt`, `isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7 irqaffinity=0-3`. RT services must set
   `Slice=light-ai-rt.slice` under cgroup v2 when `isolate_rt.sh on` restricts `system.slice` to `0-3`.
+- **Memory caps not enforced yet:** on current kernel `5.10.226-preempt`, `CONFIG_MEMCG` and `CONFIG_BPF_SYSCALL` are disabled
+  (`memory.max` absent in cgroup v2), so systemd `MemoryMax` (`1150M/1600M/64M/24M/32M`) and `MemorySwapMax=0` are not enforced until
+  `PR-OPS-KERNEL` Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `CONFIG_MEMCG_SWAP=y`,
+  `CONFIG_LOCALVERSION="-preempt-memcg"`) is installed.
+- **Active runtime memory guards today:** `preflight_meminfo` (`include/sys/meminfo_preflight.hpp`) runs only in `light_ai`
+  (`src/main.cpp:77`); `check_lazy_load_budget()` (`src/audio/voice_npu_stage.cpp:134,245`) runs in `light-ai-voice` only for lazy
+  ASR/TTS load; `light-ai-curiosity` and `light-ai-telemetry` currently have no memory preflight checks.
 - **GPU / OpenCL:** Mali-G610 MC4 r0p0 @ 1.0 GHz, OpenCL 3.0 (`libmali g13p0-01eac0` / `libmali.so.1.9.0`).
 - **Media / NPU SDK:** `rknpu v0.9.8` (3x NPU cores, 6 TOPS), `librknnrt 2.5.0`, `librga 1.10.6`, `HermanChen/mpp`,
   `ffmpeg-rockchip 8.1.3`.
@@ -116,6 +123,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-23 | `PR-FIX-01` | systemd `ProtectClock=no` (core/voice), `RuntimeDirectoryPreserve=yes` (curiosity), MEMCG/BPF kernel facts |
 | 2026-12-23 | `PR-W7-06c` | Stage-2/3 training INIs (`phase3a..phase7`), Risk #22 cleanup, Profile A1 & Wave 7 SSOT sync |
 | 2026-12-23 | `PR-W7-06a/06b` | `cognitive_kpi_bench` (AX-12/DMS/Monsell) & `sleep_retention_gate` (`>= 0.70`, `n >= 200`) |
 | 2026-12-23 | `PR-SEC-01` | `scripts/nvme_retention_cleanup.sh` runtime NVMe TTL/quota timer (separate from `storage_guard.sh`) |
