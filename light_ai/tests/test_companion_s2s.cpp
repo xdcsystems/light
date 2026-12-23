@@ -5,8 +5,10 @@
 // thermal/sleep suppression, self-voice masking), and non-blocking UDP receiver.
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -15,8 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -877,6 +882,307 @@ void test_voice_drain_backlog_and_kws_failure_cap( TestRun& t )
     CHECK( t, drained_zero == 6u && zero_kws == 0u && zero_skip == 6u );
 }
 
+bool write_s2s_key_test_file( const std::filesystem::path& path, const std::string_view content, const mode_t mode )
+{
+    std::ofstream ofs( path, std::ios::binary | std::ios::trunc );
+    if ( !ofs.is_open() )
+        return false;
+    ofs.write( content.data(), static_cast<std::streamsize>( content.size() ) );
+    ofs.close();
+    if ( !ofs )
+        return false;
+    return ::chmod( path.c_str(), mode ) == 0;
+}
+
+void test_voice_s2s_cadence_drift_and_resync( TestRun& t )
+{
+    using namespace light_ai::audio;
+    // Direct unit checks on advance_s2s_playout_ns saturation and boundary behavior.
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    CHECK( t, advance_s2s_playout_ns( 0LL, kMaxI64 ) == kMaxI64 );
+    CHECK( t, advance_s2s_playout_ns( kMaxI64, kMaxI64 ) == kMaxI64 );
+    CHECK( t, advance_s2s_playout_ns( 1000000000LL, 0LL ) == 0LL );
+    CHECK( t, advance_s2s_playout_ns( 0LL, -kVoiceS2sFrameIntervalNs ) == 0LL );
+    CHECK( t, advance_s2s_playout_ns( 1040000000LL, 1020000000LL ) == 1040000000LL );
+
+    MockPcmDevice dev {};
+    const PlaybackPcmOps ops = make_mock_ops( dev );
+    std::ostringstream out {};
+    std::ostringstream err {};
+    const Log log( out, err );
+
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    cfg.s2s_jitter_depth = 1u;
+
+    VoiceS2sContext ctx {};
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &ops ).ok() );
+
+    std::array<int16_t, kCompanionS2sMaxSamples> pcm {};
+    pcm.fill( 1000 );
+    for ( uint32_t seq = 1u; seq <= 14u; ++seq )
+        CHECK( t, ctx.jitter.push_pcm16( 100u, seq, pcm.data(), pcm.size(), 0u, 1000000000LL ).ok() );
+
+    CoreIpcVoiceTickState ipc_st {};
+    ipc_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+
+    // Frame 1 at 1000 ms initializes next_playout_ns = 1020 ms.
+    step_companion_s2s( ctx, ipc_st, false, 1000000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 1uLL );
+    CHECK( t, ctx.next_playout_ns == 1020000000LL );
+
+    // +4 ms overshoot on each frame must NOT drift the 20 ms playout grid.
+    const std::array<int64_t, 4> jittered_ns { 1024000000LL, 1044000000LL, 1064000000LL, 1084000000LL };
+    for ( std::size_t i = 0u; i < jittered_ns.size(); ++i )
+    {
+        step_companion_s2s( ctx, ipc_st, false, jittered_ns[i], log );
+        CHECK( t, ctx.next_playout_ns == ( 1040000000LL + ( static_cast<int64_t>( i ) * kVoiceS2sFrameIntervalNs ) ) );
+    }
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 5uLL );
+    // Frame 6 fires right on 1100 ms (not drifted to 1104 ms).
+    step_companion_s2s( ctx, ipc_st, false, 1100000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 6uLL );
+    CHECK( t, ctx.next_playout_ns == 1120000000LL );
+
+    // Exact 60 ms lag boundary preserves grid and catches up 1 frame per 10 ms tick.
+    step_companion_s2s( ctx, ipc_st, false, 1180000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 7uLL );
+    CHECK( t, ctx.next_playout_ns == 1140000000LL );
+    step_companion_s2s( ctx, ipc_st, false, 1190000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 8uLL );
+    CHECK( t, ctx.next_playout_ns == 1160000000LL );
+
+    // Stall > 60 ms resyncs cleanly to now_ns + 20 ms without firing a burst 10 ms later.
+    // Refresh jitter arrival timestamp so idle timeout (200 ms) does not preempt the stall test.
+    CHECK( t, ctx.jitter.push_pcm16( 100u, 15u, pcm.data(), pcm.size(), 0u, 1190000000LL ).ok() );
+    const int64_t stall_now = ctx.next_playout_ns + kVoiceS2sMaxCatchupLagNs + 1000000LL;
+    step_companion_s2s( ctx, ipc_st, false, stall_now, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 9uLL );
+    CHECK( t, ctx.next_playout_ns == ( stall_now + kVoiceS2sFrameIntervalNs ) );
+    step_companion_s2s( ctx, ipc_st, false, stall_now + 10000000LL, log );
+    CHECK( t, ctx.arbiter.stats().b_chunks_written == 9uLL );
+
+    // Producer A preemption resets next_playout_ns to 0.
+    std::array<float, 256> a_pcm {};
+    a_pcm.fill( 0.1f );
+    CHECK( t, ctx.arbiter.write_producer_a( a_pcm.data(), a_pcm.size(), stall_now + 25000000LL ).ok() );
+    step_companion_s2s( ctx, ipc_st, false, stall_now + 26000000LL, log );
+    CHECK( t, ctx.next_playout_ns == 0LL );
+    CHECK( t, ctx.arbiter.finish_producer_a( stall_now + 27000000LL ).ok() );
+
+    // pause_voice and barge-in both clear next_playout_ns.
+    CHECK( t, ctx.jitter.push_pcm16( 100u, 16u, pcm.data(), pcm.size(), 0u, stall_now + 30000000LL ).ok() );
+    step_companion_s2s( ctx, ipc_st, false, stall_now + 30000000LL, log );
+    CHECK( t, ctx.next_playout_ns > 0LL );
+    ipc_st.pause_voice = true;
+    step_companion_s2s( ctx, ipc_st, false, stall_now + 50000000LL, log );
+    CHECK( t, ctx.next_playout_ns == 0LL );
+
+    ipc_st.pause_voice = false;
+    CHECK( t, ctx.jitter.push_pcm16( 102u, 1u, pcm.data(), pcm.size(), 0u, stall_now + 60000000LL ).ok() );
+    step_companion_s2s( ctx, ipc_st, false, stall_now + 60000000LL, log );
+    CHECK( t, ctx.next_playout_ns > 0LL );
+    step_companion_s2s( ctx, ipc_st, true, stall_now + 70000000LL, log );
+    CHECK( t, ctx.next_playout_ns == 0LL );
+
+    shutdown_voice_s2s_context( ctx );
+}
+
+void test_voice_s2s_key_file_permissions_and_types( TestRun& t, const std::filesystem::path& dir )
+{
+    using namespace light_ai::audio;
+    constexpr std::string_view kHexLower = "00112233445566778899aabbccddeeff";
+    constexpr std::string_view kHexUpper = "00112233445566778899AABBCCDDEEFF";
+    const std::array<uint8_t, kCompanionS2sKeyBytes> expected {
+        0x00u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u,
+        0x88u, 0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu,
+    };
+
+    const auto f0600 = dir / "key_0600.hex";
+    const auto f0400 = dir / "key_0400.hex";
+    const auto fcrlf = dir / "key_crlf.hex";
+    CHECK( t, write_s2s_key_test_file( f0600, std::string( kHexLower ) + "\n", 0600 ) );
+    CHECK( t, write_s2s_key_test_file( f0400, kHexUpper, 0400 ) );
+    CHECK( t, write_s2s_key_test_file( fcrlf, "  " + std::string( kHexLower ) + "\r\n", 0600 ) );
+
+    CompanionS2sAuthKey key {};
+    CHECK( t, load_companion_s2s_key_file( f0600.string(), key ).ok() );
+    CHECK( t, key.configured && key.bytes == expected );
+    scrub_companion_s2s_auth_key( key );
+    const std::array<uint8_t, kCompanionS2sKeyBytes> zeros {};
+    CHECK( t, !key.configured && key.bytes == zeros );
+
+    CHECK( t, load_companion_s2s_key_file( f0400.string(), key ).ok() );
+    CHECK( t, key.configured && key.bytes == expected );
+    CHECK( t, load_companion_s2s_key_file( fcrlf.string(), key ).ok() );
+    CHECK( t, key.configured && key.bytes == expected );
+
+    // Sentinel key must remain untouched across every error path.
+    CompanionS2sAuthKey sentinel {};
+    sentinel.bytes.fill( 0xA5u );
+    sentinel.configured = true;
+    const CompanionS2sAuthKey sentinel_copy = sentinel;
+
+    const std::array<mode_t, 6> bad_modes { 0644, 0640, 0604, 0660, 0700, 0444 };
+    for ( std::size_t i = 0u; i < bad_modes.size(); ++i )
+    {
+        const auto bad_file = dir / ( "bad_mode_" + std::to_string( i ) + ".hex" );
+        CHECK( t, write_s2s_key_test_file( bad_file, kHexLower, bad_modes[i] ) );
+        const Status st = load_companion_s2s_key_file( bad_file.string(), sentinel );
+        CHECK( t, !st.ok() && sentinel.configured == sentinel_copy.configured && sentinel.bytes == sentinel_copy.bytes );
+    }
+
+    // Symlink, directory, FIFO, missing file, empty path, embedded NUL path must fail closed.
+    const auto sym = dir / "key_symlink.hex";
+    std::error_code ec {};
+    std::filesystem::create_symlink( f0600, sym, ec );
+    CHECK( t, !ec );
+    CHECK( t, !load_companion_s2s_key_file( sym.string(), sentinel ).ok() );
+    CHECK( t, !load_companion_s2s_key_file( dir.string(), sentinel ).ok() );
+
+    const auto fifo_path = dir / "key_fifo";
+    CHECK( t, ::mkfifo( fifo_path.c_str(), 0600 ) == 0 );
+    CHECK( t, !load_companion_s2s_key_file( fifo_path.string(), sentinel ).ok() );
+
+    CHECK( t, !load_companion_s2s_key_file( ( dir / "does_not_exist.hex" ).string(), sentinel ).ok() );
+    CHECK( t, !load_companion_s2s_key_file( "", sentinel ).ok() );
+    CHECK( t, !load_companion_s2s_key_file( std::string_view( "a\0b", 3u ), sentinel ).ok() );
+    CHECK( t, sentinel.configured == sentinel_copy.configured && sentinel.bytes == sentinel_copy.bytes );
+}
+
+void test_voice_s2s_key_content_and_auth_policy( TestRun& t, const std::filesystem::path& dir )
+{
+    using namespace light_ai::audio;
+    constexpr std::string_view kSecretHex = "deadbeefcafebabe0123456789abcdef";
+
+    CompanionS2sAuthKey sentinel {};
+    sentinel.bytes.fill( 0x5Au );
+    sentinel.configured = true;
+    const CompanionS2sAuthKey sentinel_copy = sentinel;
+
+    const std::array<std::string, 7> bad_payloads {
+        "",
+        "   \n\t  ",
+        "00112233445566778899aabbccddee",
+        "00112233445566778899aabbccddeef",
+        "00112233445566778899aabbccddeeff00",
+        "00112233445566778899aabbccddeefg",
+        "0011223344556677\n8899aabbccddeeff\n",
+    };
+    for ( std::size_t i = 0u; i < bad_payloads.size(); ++i )
+    {
+        const auto fp = dir / ( "bad_content_" + std::to_string( i ) + ".hex" );
+        CHECK( t, write_s2s_key_test_file( fp, bad_payloads[i], 0600 ) );
+        const Status st = load_companion_s2s_key_file( fp.string(), sentinel );
+        CHECK( t, !st.ok() );
+        CHECK( t, std::string_view( st.what() ).find( "00112233" ) == std::string_view::npos );
+        CHECK( t, sentinel.configured == sentinel_copy.configured && sentinel.bytes == sentinel_copy.bytes );
+    }
+
+    // Exact 256 B boundary must pass; 257 B and oversized (> 256 B) must fail without mutating sentinel.
+    const auto exact_256_fp = dir / "exact_256.hex";
+    CHECK( t, write_s2s_key_test_file( exact_256_fp, std::string( 224u, ' ' ) + std::string( kSecretHex ), 0600 ) );
+    CompanionS2sAuthKey boundary_key {};
+    CHECK( t, load_companion_s2s_key_file( exact_256_fp.string(), boundary_key ).ok() && boundary_key.configured );
+    scrub_companion_s2s_auth_key( boundary_key );
+
+    const auto over_257_fp = dir / "over_257.hex";
+    CHECK( t, write_s2s_key_test_file( over_257_fp, std::string( 225u, ' ' ) + std::string( kSecretHex ), 0600 ) );
+    CHECK( t, !load_companion_s2s_key_file( over_257_fp.string(), sentinel ).ok() );
+
+    const auto huge_fp = dir / "huge.hex";
+    CHECK( t, write_s2s_key_test_file( huge_fp, std::string( 300u, 'a' ), 0600 ) );
+    CHECK( t, !load_companion_s2s_key_file( huge_fp.string(), sentinel ).ok() );
+    const std::string nul_raw( "deadbeef\0cafebabe0123456789abcd", 32u );
+    const Status nul_st = parse_companion_s2s_key_hex( nul_raw, sentinel );
+    CHECK( t, !nul_st.ok() && std::string_view( nul_st.what() ).find( "deadbeef" ) == std::string_view::npos );
+    CHECK( t, sentinel.configured == sentinel_copy.configured && sentinel.bytes == sentinel_copy.bytes );
+
+    // Loopback IPv4 predicate boundaries.
+    CHECK( t, is_s2s_ipv4_loopback( "127.0.0.1" ) );
+    CHECK( t, is_s2s_ipv4_loopback( "127.255.255.254" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "0.0.0.0" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "128.0.0.1" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "localhost" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "::1" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "invalid" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( " 127.0.0.1" ) );
+    CHECK( t, !is_s2s_ipv4_loopback( "127.0.0.1 " ) );
+
+    // configure_voice_s2s_auth policy checks.
+    const auto good_fp = dir / "valid_auth.hex";
+    CHECK( t, write_s2s_key_test_file( good_fp, std::string( kSecretHex ) + "\n", 0600 ) );
+
+    VoiceDaemonConfig cfg_nonloop_nokey {};
+    cfg_nonloop_nokey.enable_companion_s2s = true;
+    cfg_nonloop_nokey.companion_rx.bind_ip = "0.0.0.0";
+    CHECK( t, !configure_voice_s2s_auth( cfg_nonloop_nokey ).ok() );
+    CHECK( t, !cfg_nonloop_nokey.companion_rx.auth_key.configured );
+
+    VoiceDaemonConfig cfg_testnet_nokey {};
+    cfg_testnet_nokey.enable_companion_s2s = true;
+    cfg_testnet_nokey.companion_rx.bind_ip = "203.0.113.10";
+    CHECK( t, !configure_voice_s2s_auth( cfg_testnet_nokey ).ok() );
+
+    VoiceDaemonConfig cfg_nonloop_ok {};
+    cfg_nonloop_ok.enable_companion_s2s = true;
+    cfg_nonloop_ok.companion_rx.bind_ip = "0.0.0.0";
+    cfg_nonloop_ok.s2s_key_file = good_fp.string();
+    CHECK( t, configure_voice_s2s_auth( cfg_nonloop_ok ).ok() );
+    CHECK( t, cfg_nonloop_ok.companion_rx.auth_key.configured && cfg_nonloop_ok.companion_rx.require_auth );
+
+    VoiceDaemonConfig cfg_loop_nokey {};
+    cfg_loop_nokey.enable_companion_s2s = true;
+    cfg_loop_nokey.companion_rx.bind_ip = "127.0.0.1";
+    CHECK( t, configure_voice_s2s_auth( cfg_loop_nokey ).ok() );
+    CHECK( t, !cfg_loop_nokey.companion_rx.auth_key.configured && !cfg_loop_nokey.companion_rx.require_auth );
+
+    VoiceDaemonConfig cfg_loop_key {};
+    cfg_loop_key.enable_companion_s2s = true;
+    cfg_loop_key.companion_rx.bind_ip = "127.0.0.1";
+    cfg_loop_key.s2s_key_file = good_fp.string();
+    CHECK( t, configure_voice_s2s_auth( cfg_loop_key ).ok() );
+    CHECK( t, cfg_loop_key.companion_rx.auth_key.configured && cfg_loop_key.companion_rx.require_auth );
+
+    VoiceDaemonConfig cfg_bad_ip {};
+    cfg_bad_ip.enable_companion_s2s = true;
+    cfg_bad_ip.companion_rx.bind_ip = "not_an_ip";
+    CHECK( t, !configure_voice_s2s_auth( cfg_bad_ip ).ok() );
+
+    VoiceDaemonConfig cfg_disabled_badkey {};
+    cfg_disabled_badkey.enable_companion_s2s = false;
+    cfg_disabled_badkey.s2s_key_file = ( dir / "missing.hex" ).string();
+    CHECK( t, !configure_voice_s2s_auth( cfg_disabled_badkey ).ok() );
+}
+
+struct ScopedTempDir final
+{
+    std::filesystem::path path {};
+    ~ScopedTempDir() noexcept
+    {
+        if ( !path.empty() )
+        {
+            std::error_code ec {};
+            std::filesystem::remove_all( path, ec );
+        }
+    }
+};
+
+void test_voice_s2s_key_file_and_auth( TestRun& t )
+{
+    std::string tmpl = ( std::filesystem::temp_directory_path() / "light_ai_s2s_key_test_XXXXXX" ).string();
+    char* const created = ::mkdtemp( tmpl.data() );
+    CHECK( t, created != nullptr );
+    if ( created == nullptr )
+        return;
+    const ScopedTempDir temp_dir { std::filesystem::path( created ) };
+    test_voice_s2s_key_file_permissions_and_types( t, temp_dir.path );
+    test_voice_s2s_key_content_and_auth_policy( t, temp_dir.path );
+}
+
 }  // namespace
 
 void test_companion_s2s( TestRun& t )
@@ -892,6 +1198,8 @@ void test_companion_s2s( TestRun& t )
     test_voice_s2s_suppression_barge_in_and_busy( t );
     test_voice_drain_steady_and_pause( t );
     test_voice_drain_backlog_and_kws_failure_cap( t );
+    test_voice_s2s_cadence_drift_and_resync( t );
+    test_voice_s2s_key_file_and_auth( t );
 }
 
 void test_companion_s2s_threads( TestRun& t )

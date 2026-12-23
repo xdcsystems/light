@@ -2,9 +2,18 @@
 // src/audio/voice_daemon_helpers.cpp
 // SDK-free helpers for KWS wake threshold/debounce (Audit C-05) and Companion S2S wiring (Audit C-03).
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +24,7 @@
 
 #include "audio/voice_daemon_helpers.hpp"
 #include "core/ipc_contracts.hpp"
+#include "platform/unique_fd.hpp"
 
 namespace light_ai::audio
 {
@@ -23,6 +33,11 @@ namespace
 {
 
 constexpr std::size_t kMaxFloatTextBytes = 63u;
+constexpr std::size_t kCompanionS2sKeyHexChars = kCompanionS2sKeyBytes * 2u;
+constexpr std::size_t kMaxS2sKeyFileBytes = 256u;
+constexpr unsigned int kS2sKeyDisallowedModeMask = 07177u;
+constexpr uint32_t kS2sKeyMaxEintrRetries = 64u;
+constexpr std::size_t kMaxIpv4TextBytes = 15u;
 
 int64_t saturating_add_i64( const int64_t base, const int64_t delta ) noexcept
 {
@@ -67,10 +82,104 @@ bool can_play_producer_b( const ArbiterState st ) noexcept
     return st == ArbiterState::Idle || st == ArbiterState::PlayingB;
 }
 
+bool is_ascii_space( const char ch ) noexcept
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+}
+
+std::string_view trim_ascii_whitespace( std::string_view sv ) noexcept
+{
+    while ( !sv.empty() && is_ascii_space( sv.front() ) )
+        sv.remove_prefix( 1u );
+    while ( !sv.empty() && is_ascii_space( sv.back() ) )
+        sv.remove_suffix( 1u );
+    return sv;
+}
+
+bool decode_hex_nibble( const char ch, uint8_t& out ) noexcept
+{
+    if ( ch >= '0' && ch <= '9' )
+    {
+        out = static_cast<uint8_t>( ch - '0' );
+        return true;
+    }
+    if ( ch >= 'a' && ch <= 'f' )
+    {
+        out = static_cast<uint8_t>( 10 + ( ch - 'a' ) );
+        return true;
+    }
+    if ( ch >= 'A' && ch <= 'F' )
+    {
+        out = static_cast<uint8_t>( 10 + ( ch - 'A' ) );
+        return true;
+    }
+    return false;
+}
+
+bool read_fd_bounded_s2s( const int fd,
+                          char* const dst,
+                          const std::size_t cap,
+                          std::size_t& out_read,
+                          int& out_err ) noexcept
+{
+    out_read = 0u;
+    out_err = 0;
+    uint32_t eintr_count = 0u;
+    while ( out_read < cap )
+    {
+        const ssize_t n = ::read( fd, dst + out_read, cap - out_read );
+        if ( n > 0 )
+        {
+            out_read += static_cast<std::size_t>( n );
+            eintr_count = 0u;
+            continue;
+        }
+        if ( n == 0 )
+            return true;
+        if ( errno == EINTR && eintr_count < kS2sKeyMaxEintrRetries )
+        {
+            ++eintr_count;
+            continue;
+        }
+        out_err = errno;
+        return false;
+    }
+    return true;
+}
+
+Status validate_key_file_stat( const struct stat& st ) noexcept
+{
+    if ( !S_ISREG( st.st_mode ) )
+        return make_status( Errc::Invalid, "s2s_key_file: must be a regular file" );
+    if ( st.st_uid != ::geteuid() )
+        return make_status( Errc::Invalid, "s2s_key_file: must be owned by current user" );
+    if ( ( static_cast<unsigned int>( st.st_mode ) & kS2sKeyDisallowedModeMask ) != 0u )
+        return make_status( Errc::Invalid, "s2s_key_file: mode must be 0600 or 0400" );
+    if ( st.st_size <= 0 || st.st_size > static_cast<off_t>( kMaxS2sKeyFileBytes ) )
+        return make_status( Errc::Invalid, "s2s_key_file: invalid file size" );
+    return {};
+}
+
+bool parse_strict_ipv4( const std::string_view bind_ip, struct in_addr& out_addr ) noexcept
+{
+    if ( bind_ip.empty() || bind_ip.size() > kMaxIpv4TextBytes ||
+         bind_ip.find( '\0' ) != std::string_view::npos )
+    {
+        return false;
+    }
+    std::array<char, kMaxIpv4TextBytes + 1u> ip_buf {};
+    std::memcpy( ip_buf.data(), bind_ip.data(), bind_ip.size() );
+    ip_buf[bind_ip.size()] = '\0';
+    return ::inet_pton( AF_INET, ip_buf.data(), &out_addr ) == 1;
+}
+
 void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& log ) noexcept
 {
     if ( !can_play_producer_b( ctx.arbiter.state() ) )
+    {
+        ctx.next_playout_ns = 0LL;
         return;
+    }
     if ( ctx.next_playout_ns != 0LL && now_ns < ctx.next_playout_ns )
         return;
 
@@ -91,7 +200,7 @@ void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& 
                     return;
                 }
             }
-            ctx.next_playout_ns = saturating_add_i64( now_ns, kVoiceS2sFrameIntervalNs );
+            ctx.next_playout_ns = advance_s2s_playout_ns( ctx.next_playout_ns, now_ns );
             return;
         case CompanionPopResult::EndOfStream:
         case CompanionPopResult::IdleTimeout:
@@ -99,11 +208,152 @@ void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& 
             ctx.next_playout_ns = 0LL;
             return;
         case CompanionPopResult::Buffering:
+            ctx.next_playout_ns = 0LL;
             return;
     }
 }
 
 }  // namespace
+
+int64_t advance_s2s_playout_ns( const int64_t prev_next_ns, const int64_t now_ns ) noexcept
+{
+    if ( now_ns <= 0LL )
+        return 0LL;
+    if ( prev_next_ns <= 0LL )
+        return saturating_add_i64( now_ns, kVoiceS2sFrameIntervalNs );
+    if ( now_ns < prev_next_ns )
+        return prev_next_ns;
+    if ( ( now_ns - prev_next_ns ) > kVoiceS2sMaxCatchupLagNs )
+        return saturating_add_i64( now_ns, kVoiceS2sFrameIntervalNs );
+    return saturating_add_i64( prev_next_ns, kVoiceS2sFrameIntervalNs );
+}
+
+void scrub_companion_s2s_auth_key( CompanionS2sAuthKey& key ) noexcept
+{
+    ::explicit_bzero( key.bytes.data(), key.bytes.size() );
+    key.configured = false;
+}
+
+bool is_s2s_ipv4_loopback( const std::string_view bind_ip ) noexcept
+{
+    struct in_addr addr {};
+    if ( !parse_strict_ipv4( bind_ip, addr ) )
+        return false;
+    return ( ::ntohl( addr.s_addr ) & 0xFF000000u ) == 0x7F000000u;
+}
+
+Status parse_companion_s2s_key_hex( const std::string_view raw, CompanionS2sAuthKey& out_key ) noexcept
+{
+    if ( raw.find( '\0' ) != std::string_view::npos )
+        return make_status( Errc::Invalid, "s2s_key_file: key contains NUL byte" );
+
+    const std::string_view trimmed = trim_ascii_whitespace( raw );
+    if ( trimmed.size() != kCompanionS2sKeyHexChars )
+        return make_status( Errc::Invalid, "s2s_key_file: key must be exactly 32 hex characters" );
+
+    CompanionS2sAuthKey tmp {};
+    for ( std::size_t i = 0u; i < kCompanionS2sKeyBytes; ++i )
+    {
+        uint8_t hi = 0u;
+        uint8_t lo = 0u;
+        if ( !decode_hex_nibble( trimmed[2u * i], hi ) || !decode_hex_nibble( trimmed[( 2u * i ) + 1u], lo ) )
+        {
+            scrub_companion_s2s_auth_key( tmp );
+            return make_status( Errc::Invalid, "s2s_key_file: key contains non-hex character" );
+        }
+        tmp.bytes[i] = static_cast<uint8_t>( ( static_cast<unsigned int>( hi ) << 4u ) |
+                                             static_cast<unsigned int>( lo ) );
+    }
+    tmp.configured = true;
+    out_key = tmp;
+    scrub_companion_s2s_auth_key( tmp );
+    return {};
+}
+
+Status load_companion_s2s_key_file( const std::string_view path, CompanionS2sAuthKey& out_key ) noexcept
+{
+    if ( path.empty() || path.size() >= static_cast<std::size_t>( PATH_MAX ) ||
+         path.find( '\0' ) != std::string_view::npos )
+    {
+        return make_status( Errc::Invalid, "s2s_key_file: invalid file path" );
+    }
+
+    std::array<char, PATH_MAX> path_buf {};
+    std::memcpy( path_buf.data(), path.data(), path.size() );
+    path_buf[path.size()] = '\0';
+
+    const platform::UniqueFd fd( ::open( path_buf.data(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK ) );
+    if ( !fd.valid() )
+    {
+        const int err = errno;
+        const Errc code = ( err == ELOOP || err == EISDIR ) ? Errc::Invalid : Errc::Absent;
+        return errno_status( code, "s2s_key_file: open failed", err );
+    }
+
+    struct stat st {};
+    if ( ::fstat( fd.get(), &st ) != 0 )
+        return errno_status( Errc::Failed, "s2s_key_file: fstat failed", errno );
+
+    const Status vst = validate_key_file_stat( st );
+    if ( !vst.ok() )
+        return vst;
+
+    std::array<char, kMaxS2sKeyFileBytes + 1u> buf {};
+    std::size_t nread = 0u;
+    int read_err = 0;
+    if ( !read_fd_bounded_s2s( fd.get(), buf.data(), buf.size(), nread, read_err ) )
+    {
+        ::explicit_bzero( buf.data(), buf.size() );
+        return errno_status( Errc::Failed, "s2s_key_file: read failed", read_err );
+    }
+    if ( nread == 0u || nread > kMaxS2sKeyFileBytes )
+    {
+        ::explicit_bzero( buf.data(), buf.size() );
+        return make_status( Errc::Invalid, "s2s_key_file: invalid key payload length" );
+    }
+
+    const Status pst = parse_companion_s2s_key_hex( std::string_view( buf.data(), nread ), out_key );
+    ::explicit_bzero( buf.data(), buf.size() );
+    return pst;
+}
+
+Status configure_voice_s2s_auth( VoiceDaemonConfig& cfg ) noexcept
+{
+    if ( !cfg.s2s_key_file.empty() )
+    {
+        CompanionS2sAuthKey tmp {};
+        const Status kst = load_companion_s2s_key_file( cfg.s2s_key_file, tmp );
+        if ( !kst.ok() )
+        {
+            scrub_companion_s2s_auth_key( tmp );
+            return kst;
+        }
+        if ( cfg.enable_companion_s2s )
+        {
+            struct in_addr addr {};
+            if ( !parse_strict_ipv4( cfg.companion_rx.bind_ip, addr ) )
+            {
+                scrub_companion_s2s_auth_key( tmp );
+                return make_status( Errc::Invalid, "s2s_bind: invalid IPv4 address" );
+            }
+        }
+        cfg.companion_rx.auth_key = tmp;
+        cfg.companion_rx.require_auth = true;
+        scrub_companion_s2s_auth_key( tmp );
+        return {};
+    }
+
+    if ( !cfg.enable_companion_s2s )
+        return {};
+
+    struct in_addr addr {};
+    if ( !parse_strict_ipv4( cfg.companion_rx.bind_ip, addr ) )
+        return make_status( Errc::Invalid, "s2s_bind: invalid IPv4 address" );
+
+    if ( !is_s2s_ipv4_loopback( cfg.companion_rx.bind_ip ) && !cfg.companion_rx.auth_key.configured )
+        return make_status( Errc::Invalid, "non-loopback --s2s-bind requires --s2s-key-file" );
+    return {};
+}
 
 bool parse_voice_float_threshold( const std::string_view text, float& out ) noexcept
 {

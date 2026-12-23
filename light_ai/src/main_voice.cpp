@@ -101,6 +101,7 @@ void print_usage( std::ostream& os )
        << "  --playback-device <dev>   ALSA playback device for Companion S2S (default: plughw:2,0)\n"
        << "  --s2s-bind <ipv4>         Companion S2S UDP bind IPv4 (default: 127.0.0.1)\n"
        << "  --s2s-port <port>         Companion S2S UDP port 1..65535 (default: 18424)\n"
+       << "  --s2s-key-file <path>     Companion S2S 32-hex key file (0600/0400; required if non-loopback)\n"
        << "  --allow-unlocked-mem      Allow startup without mlockall(MCL_CURRENT) (dev/non-CAP_IPC_LOCK)\n"
        << "  --log-level <level>       debug|info|warn|error (default: info)\n"
        << "  --help                    Show this help message\n";
@@ -169,6 +170,13 @@ bool parse_s2s_kws_option( std::string_view arg, std::string_view value, VoiceDa
         cfg.companion_rx.port = static_cast<uint16_t>( port );
         return true;
     }
+    if ( arg == "--s2s-key-file" )
+    {
+        if ( value.empty() )
+            return false;
+        cfg.s2s_key_file = std::string( value );
+        return true;
+    }
     return false;
 }
 
@@ -218,6 +226,11 @@ bool parse_value_option( std::string_view arg, std::string_view value, VoiceDaem
     return parse_s2s_kws_option( arg, value, cfg );
 }
 
+bool is_disallowed_s2s_key_arg( const std::string_view arg ) noexcept
+{
+    return arg == "--s2s-key" || arg.rfind( "--s2s-key=", 0u ) == 0u;
+}
+
 VoiceCliStatus parse_cli( int argc, const char* const* argv, VoiceDaemonConfig& cfg, const Log& log )
 {
     for ( int i = 1; i < argc; ++i )
@@ -234,6 +247,11 @@ VoiceCliStatus parse_cli( int argc, const char* const* argv, VoiceDaemonConfig& 
         {
             cfg.enable_companion_s2s = true;
             continue;
+        }
+        if ( is_disallowed_s2s_key_arg( arg ) )
+        {
+            log.error() << "light-ai-voice: --s2s-key is not supported; use --s2s-key-file <0600 path>\n";
+            return VoiceCliStatus::Error;
         }
         if ( i + 1 >= argc )
         {
@@ -257,6 +275,12 @@ VoiceCliStatus parse_cli( int argc, const char* const* argv, VoiceDaemonConfig& 
     if ( !alsa_st.ok() )
     {
         log.error() << "light-ai-voice: " << alsa_st << '\n';
+        return VoiceCliStatus::Error;
+    }
+    const Status s2s_st = light_ai::audio::configure_voice_s2s_auth( cfg );
+    if ( !s2s_st.ok() )
+    {
+        log.error() << "light-ai-voice: " << s2s_st << '\n';
         return VoiceCliStatus::Error;
     }
     return VoiceCliStatus::Run;
@@ -531,7 +555,9 @@ int main( int argc, char* const* argv )
         throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
 
         VoiceS2sContext s2s;
-        if ( !start_voice_s2s_if_enabled( cfg, s2s, log ) || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
+        const bool s2s_ok = start_voice_s2s_if_enabled( cfg, s2s, log );
+        light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
+        if ( !s2s_ok || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
         {
             shutdown_voice_runtime( s2s, capture, npu, core_ipc );
             return 3;
@@ -543,6 +569,7 @@ int main( int argc, char* const* argv )
     }
     catch ( const std::exception& e )
     {
+        light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
         cli_log.error() << "Fatal: " << e.what() << '\n';
         return 3;
     }
