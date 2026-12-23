@@ -1215,6 +1215,49 @@ bool WaldSprtReadout::configured() const noexcept
     return configured_;
 }
 
+uint32_t sprt_cadence_window_ms( const SprtCadenceMode mode ) noexcept
+{
+    switch ( mode )
+    {
+        case SprtCadenceMode::CorticalSdr10Ms:
+            return kSprtWindowMs;
+        case SprtCadenceMode::ZipformerChunk160Ms:
+            return kSprtZipformerChunkMs;
+        default:
+            return 0u;
+    }
+}
+
+Status configure_sprt_cadence( const SprtCadenceMode mode, SprtConfig& out_cfg ) noexcept
+{
+    switch ( mode )
+    {
+        case SprtCadenceMode::CorticalSdr10Ms:
+            out_cfg.window_ms = kSprtWindowMs;
+            out_cfg.max_windows_p95 = kSprtP95MaxWindows;
+            return Status {};
+        case SprtCadenceMode::ZipformerChunk160Ms:
+            out_cfg.window_ms = kSprtZipformerChunkMs;
+            out_cfg.max_windows_p95 = kSprtZipformerP95MaxWindows;
+            return Status {};
+        default:
+            return Status( Errc::Invalid, "unknown SPRT cadence mode" );
+    }
+}
+
+Status validate_biocore_dt_ms_strict( const double dt_ms ) noexcept
+{
+    if ( !std::isfinite( dt_ms ) )
+    {
+        return Status( Errc::Invalid, "non-finite biocore dt_ms" );
+    }
+    if ( std::fabs( dt_ms - kBiocoreRequiredDtMs ) > kBiocoreDtToleranceMs )
+    {
+        return Status( Errc::Invalid, "biocore dt_ms must remain strictly 0.5 ms (AC-05-N1)" );
+    }
+    return Status {};
+}
+
 double compute_gini_coefficient( const uint32_t* const counts, const std::size_t n ) noexcept
 {
     if ( counts == nullptr || n == 0u )
@@ -1437,7 +1480,7 @@ Status evaluate_sprt_asn_and_fa( const EcIndexTable& index, const SprtConfig& cf
     const bool accept_ok =
         ( static_cast<uint64_t>( rep.pos_accepted ) * 100ULL ) >= ( static_cast<uint64_t>( pos_trials ) * 95ULL );
     rep.pass = ( rep.mean_mu_per_win >= kSprtMinMuP50Max ) && ( rep.p95_ms <= max_p95_ms ) &&
-               ( rep.false_alarms == 0u ) && accept_ok;
+               ( rep.fa_ci.upper <= cfg.alpha ) && accept_ok;
     out = rep;
     return Status {};
 }

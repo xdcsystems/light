@@ -326,17 +326,9 @@ LatentGateReason check_hard_gates( const LatentSteerRequest& req,
     {
         return LatentGateReason::BargeInLatched;
     }
-    if ( req.now_ns < global_cooldown_until_ns )
-    {
-        return LatentGateReason::GlobalCooldown;
-    }
     if ( req.bio_phase != ipc::BioPhase::Awake && req.bio_phase != ipc::BioPhase::WakeOnDemand )
     {
         return LatentGateReason::BioPhaseBlocked;
-    }
-    if ( req.bg_directive == core::BgActionDirective::kQuietWatch )
-    {
-        return LatentGateReason::BgQuietWatch;
     }
     if ( !std::isfinite( req.bg_channel_margin ) )
     {
@@ -348,6 +340,14 @@ LatentGateReason check_hard_gates( const LatentSteerRequest& req,
     if ( !is_respond && !is_initiate )
     {
         return LatentGateReason::NonSpeakingDirective;
+    }
+    if ( is_initiate && req.now_ns < global_cooldown_until_ns )
+    {
+        return LatentGateReason::GlobalCooldown;
+    }
+    if ( is_initiate && req.bg_directive == core::BgActionDirective::kQuietWatch )
+    {
+        return LatentGateReason::BgQuietWatch;
     }
     if ( is_initiate && req.directive.proactive_allowed != 1u )
     {
@@ -486,6 +486,7 @@ Status VoiceLatentBank::load_from_memory( const uint8_t* const data, const std::
     last_played_slot_ = kLatentInvalidSlot;
     consecutive_neg_rewards_ = 0u;
     global_cooldown_until_ns_ = 0u;
+    stdp_blocked_self_voice_ = 0u;
     return {};
 }
 
@@ -818,6 +819,36 @@ Status VoiceLatentBank::apply_social_reward_last( const ipc::EventSocialReward& 
     return apply_social_reward( reward, last_played_slot_ );
 }
 
+Status VoiceLatentBank::apply_social_reward_checked( const ipc::EventSocialReward& reward,
+                                                     const uint32_t slot_id,
+                                                     const bool is_self_voice ) noexcept
+{
+    if ( !loaded_ || slot_id >= slot_count_ )
+    {
+        return make_status( Errc::Invalid, "voice latent bank invalid slot_id for reward" );
+    }
+    if ( reward.episode_id == 0ULL )
+    {
+        return make_status( Errc::Invalid, "voice latent bank reward episode_id zero" );
+    }
+    if ( is_self_voice )
+    {
+        ++stdp_blocked_self_voice_;
+        return {};
+    }
+    return apply_social_reward( reward, slot_id );
+}
+
+Status VoiceLatentBank::apply_social_reward_last_checked( const ipc::EventSocialReward& reward,
+                                                          const bool is_self_voice ) noexcept
+{
+    if ( last_played_slot_ == kLatentInvalidSlot )
+    {
+        return make_status( Errc::Absent, "no previous utterance slot for social reward" );
+    }
+    return apply_social_reward_checked( reward, last_played_slot_, is_self_voice );
+}
+
 Status VoiceLatentBank::set_slot_quarantined( const uint32_t slot_id, const bool quarantined ) noexcept
 {
     if ( !loaded_ || slot_id >= slot_count_ )
@@ -838,6 +869,7 @@ void VoiceLatentBank::reset_plasticity() noexcept
     std::fill( plasticity_.begin(), plasticity_.end(), LatentSlotPlasticity {} );
     consecutive_neg_rewards_ = 0u;
     global_cooldown_until_ns_ = 0u;
+    stdp_blocked_self_voice_ = 0u;
 }
 
 bool VoiceLatentBank::loaded() const noexcept
@@ -901,6 +933,7 @@ LatentBankStats VoiceLatentBank::stats() const noexcept
     st.gate_denials = gate_denials_;
     st.leak_blocked_count = leak_blocked_count_;
     st.global_cooldown_until_ns = global_cooldown_until_ns_;
+    st.stdp_blocked_self_voice = stdp_blocked_self_voice_;
     return st;
 }
 

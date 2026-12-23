@@ -18,6 +18,27 @@ constexpr uint32_t kSpeexAecFrameSamples = 160u;
 constexpr uint32_t kSpeexAecMinFilterLen = 160u;
 constexpr uint32_t kSpeexAecMaxFilterLen = 4800u;
 constexpr int kSpeexEchoSetSamplingRate = 24;
+constexpr float kAecDefaultMinErleDb = 6.0f;
+constexpr uint32_t kAecDefaultErleDebounceFrames = 15u;
+constexpr float kAecDefaultMinRefRms = 250.0f;
+constexpr float kAecDefaultDoubleTalkRatioMax = 1.5f;
+
+struct AecErleMonitorConfig
+{
+    float min_erle_db = kAecDefaultMinErleDb;
+    uint32_t debounce_frames = kAecDefaultErleDebounceFrames;
+    float min_ref_rms = kAecDefaultMinRefRms;
+    float double_talk_ratio_max = kAecDefaultDoubleTalkRatioMax;
+};
+
+struct AecErleStats
+{
+    float last_erle_db = 0.0f;
+    uint32_t collapsed_streak = 0u;
+    uint32_t reset_count = 0u;
+    uint32_t double_talk_frames = 0u;
+    bool reset_triggered = false;
+};
 
 // C-style function pointer table for SpeexDSP echo canceller (backed by dlopen or unit-test mock).
 struct SpeexAecOps
@@ -88,6 +109,15 @@ public:
                    int16_t* clean_out,
                    std::size_t samples ) noexcept;
 
+    // Cancels acoustic echo and monitors ERLE with double-talk protection and debounced reset
+    // (Risk #30e: guards against +-50..100 ppm clock drift without false resets during double-talk).
+    Status cancel_monitored( const int16_t* mic_in,
+                             const int16_t* ref_in,
+                             int16_t* clean_out,
+                             std::size_t samples,
+                             const AecErleMonitorConfig& cfg,
+                             AecErleStats& out_stats ) noexcept;
+
     bool initialized() const noexcept { return state_ != nullptr; }
     uint32_t frame_size() const noexcept { return frame_size_; }
     uint32_t filter_length() const noexcept { return filter_length_; }
@@ -101,6 +131,9 @@ private:
     void* state_ = nullptr;
     uint32_t frame_size_ = 0u;
     uint32_t filter_length_ = 0u;
+    uint32_t erle_collapsed_streak_ = 0u;
+    uint32_t erle_reset_count_ = 0u;
+    uint32_t double_talk_frames_ = 0u;
 };
 
 }  // namespace light_ai::audio

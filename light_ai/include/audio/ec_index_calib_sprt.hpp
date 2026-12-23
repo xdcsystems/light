@@ -50,8 +50,18 @@ constexpr double kSprtLnA = 4.584967478670572;          // ln((1 - beta) / alpha
 constexpr double kSprtLnB = -3.901972669574645;         // ln(beta / (1 - alpha)) = ln(2/99) ~ -3.9020
 constexpr double kSprtExpectedSnH1 = 4.415228675705668; // (1 - beta)*lnA + beta*lnB ~ 4.4152
 constexpr uint32_t kSprtWindowMs = 10u;
+constexpr uint32_t kSprtZipformerChunkMs = 160u;        // Zipformer streaming chunk cadence
 constexpr uint32_t kSprtP50FastMaxWindows = 15u;        // 150 ms
 constexpr uint32_t kSprtP95MaxWindows = 30u;            // 300 ms fail-closed gate
+constexpr uint32_t kSprtZipformerP95MaxWindows = 2u;    // 320 ms (2 x 160 ms Zipformer chunks)
+constexpr double kBiocoreRequiredDtMs = 0.5;
+constexpr double kBiocoreDtToleranceMs = 1e-9;
+
+enum class SprtCadenceMode : uint8_t
+{
+    CorticalSdr10Ms = 0u,
+    ZipformerChunk160Ms = 1u
+};
 constexpr double kSprtMinMuP50Fast = 0.294348578380378; // 4.415229 / 15 >= 0.2943 / window
 constexpr double kSprtMinMuP50Max = 0.147174289190189;  // 4.415229 / 30 >= 0.1472 / window
 constexpr uint32_t kSprtMinNegWindows = 10000u;
@@ -236,6 +246,10 @@ private:
 
 SdrCode synthesize_intent_sdr( uint32_t intent_id, uint32_t num_intents, uint32_t day,
                                double dropout_rate, uint64_t& rng ) noexcept;
+
+uint32_t sprt_cadence_window_ms( SprtCadenceMode mode ) noexcept;
+Status configure_sprt_cadence( SprtCadenceMode mode, SprtConfig& out_cfg ) noexcept;
+Status validate_biocore_dt_ms_strict( double dt_ms ) noexcept;
 
 double compute_gini_coefficient( const uint32_t* counts, std::size_t n ) noexcept;
 WilsonCi compute_wilson_95_ci( uint32_t successes, uint32_t trials ) noexcept;

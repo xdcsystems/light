@@ -169,6 +169,9 @@ Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, 
     abort_req_us_.store( 0, std::memory_order_release );
     stats_ = VoiceNpuStats {};
     stats_.kws_loaded = true;
+    vocos_priority_enabled_.store( cfg_.vocos_priority_enabled, std::memory_order_release );
+    vocos_priority_active_.store( false, std::memory_order_release );
+    deferred_by_vocos_priority_.store( 0u, std::memory_order_release );
     set_state_locked( VoiceState::IdleListening );
     started_ = true;
 
@@ -204,6 +207,8 @@ void VoiceNpuStage::stop() noexcept
         stats_.kws_loaded = false;
     }
 
+    vocos_priority_active_.store( false, std::memory_order_release );
+    vocos_priority_enabled_.store( false, std::memory_order_release );
     set_state_locked( VoiceState::Stopped );
     started_ = false;
     active_barge_in_efd_.store( nullptr, std::memory_order_release );
@@ -297,6 +302,14 @@ Status VoiceNpuStage::run_asr( const void* mel_data, std::size_t mel_bytes,
 {
     if ( mel_data == nullptr || mel_bytes == 0u || out_data == nullptr || out_cap == 0u )
         return make_status( Errc::Invalid, "run_asr requires valid input and output buffers" );
+
+    if ( vocos_priority_enabled_.load( std::memory_order_acquire ) &&
+         vocos_priority_active_.load( std::memory_order_acquire ) &&
+         !abort_req_.load( std::memory_order_acquire ) )
+    {
+        deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
+        return make_status( Errc::Busy, "run_asr deferred by active Vocos priority on CORE_2" );
+    }
 
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
     const Status load_st = ensure_lazy_slot_locked( VoiceModelSlot::Asr, cfg_.asr_model_path, stats_.asr_loaded );
@@ -414,6 +427,16 @@ void VoiceNpuStage::clear_barge_in() noexcept
     abort_req_.store( false, std::memory_order_release );
 }
 
+void VoiceNpuStage::set_vocos_priority_active( const bool active ) noexcept
+{
+    vocos_priority_active_.store( active, std::memory_order_release );
+}
+
+bool VoiceNpuStage::vocos_priority_active() const noexcept
+{
+    return vocos_priority_active_.load( std::memory_order_acquire );
+}
+
 void VoiceNpuStage::unload_tts() noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
@@ -441,7 +464,9 @@ void VoiceNpuStage::unload_asr() noexcept
 VoiceNpuStats VoiceNpuStage::stats() const noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
-    return stats_;
+    VoiceNpuStats out = stats_;
+    out.deferred_by_vocos_priority = deferred_by_vocos_priority_.load( std::memory_order_relaxed );
+    return out;
 }
 
 VoiceState VoiceNpuStage::state() const noexcept

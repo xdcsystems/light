@@ -267,10 +267,15 @@ void check_steering_and_anti_leakage_gate( TestRun& t )
     CHECK_EQ( t, bank.steer_and_begin( r_qw, dec ).code(), Errc::Busy );
     CHECK_EQ( t, dec.reason, LatentGateReason::BioPhaseBlocked );
 
-    LatentSteerRequest r_bg = make_valid_request( t0, 4u, ipc::ActionDirective::SpeakRespond, 1u, 1u, 1u, 0ULL );
+    LatentSteerRequest r_bg = make_valid_request( t0, 4u, ipc::ActionDirective::SpeakInitiate, 1u, 1u, 1u, 0ULL );
     r_bg.bg_directive = core::BgActionDirective::kQuietWatch;
     CHECK_EQ( t, bank.steer_and_begin( r_bg, dec ).code(), Errc::Busy );
     CHECK_EQ( t, dec.reason, LatentGateReason::BgQuietWatch );
+    LatentSteerRequest r_bg_resp = make_valid_request( t0, 40u, ipc::ActionDirective::SpeakRespond, 1u, 1u, 0u, 0ULL );
+    r_bg_resp.bg_directive = core::BgActionDirective::kQuietWatch;
+    CHECK( t, bank.steer_and_begin( r_bg_resp, dec ).ok() );
+    CHECK_EQ( t, dec.reason, LatentGateReason::Allowed );
+    bank.abort_utterance( t0 );
 
     LatentSteerRequest r_th = make_valid_request( t0, 5u, ipc::ActionDirective::SpeakRespond, 1u, 1u, 1u, 0ULL );
     r_th.thermal_pause_voice = 1u;
@@ -377,9 +382,14 @@ void check_negative_training_quarantine_and_hysteresis( TestRun& t )
     CHECK( t, bank.slot_plasticity( 3u, p ).ok() );
     CHECK_EQ( t, p.weight_q16, kLatentMinWeightQ16 );
     const LatentSteerRequest r_cool =
-        make_valid_request( t0 + 800000001000ULL, 12u, ipc::ActionDirective::SpeakRespond, 1u, 1u, 0u, 0ULL );
+        make_valid_request( t0 + 800000001000ULL, 12u, ipc::ActionDirective::SpeakInitiate, 1u, 1u, 1u, 0ULL );
     CHECK_EQ( t, bank.steer_and_begin( r_cool, dec ).code(), Errc::Busy );
     CHECK_EQ( t, dec.reason, LatentGateReason::GlobalCooldown );
+    const LatentSteerRequest r_cool_resp =
+        make_valid_request( t0 + 800000001000ULL, 13u, ipc::ActionDirective::SpeakRespond, 1u, 1u, 0u, 0ULL );
+    CHECK( t, bank.steer_and_begin( r_cool_resp, dec ).ok() );
+    CHECK_EQ( t, dec.reason, LatentGateReason::Allowed );
+    bank.abort_utterance( t0 + 800000001000ULL );
 
     bank.reset_plasticity();
     const LatentBankStats st = bank.stats();
