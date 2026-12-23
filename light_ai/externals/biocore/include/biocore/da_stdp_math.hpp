@@ -114,6 +114,42 @@ namespace biocore
             }
             return std::clamp( next_w, w_min, w_max );
         }
+
+        // Maps tonic 5-HT (sht in [0, 1], baseline 0.5) monotonically to eligibility decay gamma in
+        // [min_gamma, max_gamma] subset (0, 1). Higher 5-HT slows decay (longer temporal horizon).
+        // Exact baseline match at sht == 0.5; fail-closed on non-finite or inverted bounds.
+        inline double compute_sht_eligibility_gamma( const double sht, const double base_gamma,
+                                                     const double min_gamma,
+                                                     const double max_gamma ) noexcept
+        {
+            constexpr double fallback_gamma = 0.999;
+            const bool bounds_ok = std::isfinite( min_gamma ) && std::isfinite( base_gamma ) &&
+                                   std::isfinite( max_gamma ) && ( min_gamma > 0.0 ) &&
+                                   ( min_gamma <= base_gamma ) && ( base_gamma <= max_gamma ) &&
+                                   ( max_gamma < 1.0 );
+            if ( !bounds_ok )
+            {
+                return fallback_gamma;
+            }
+            if ( !std::isfinite( sht ) )
+            {
+                return base_gamma;
+            }
+            const double clamped_sht = std::clamp( sht, 0.0, 1.0 );
+            if ( clamped_sht == 0.5 )
+            {
+                return base_gamma;
+            }
+            if ( clamped_sht < 0.5 )
+            {
+                const double t = ( 0.5 - clamped_sht ) * 2.0;
+                return std::clamp( base_gamma - ( t * ( base_gamma - min_gamma ) ), min_gamma,
+                                   base_gamma );
+            }
+            const double t = ( clamped_sht - 0.5 ) * 2.0;
+            return std::clamp( base_gamma + ( t * ( max_gamma - base_gamma ) ), base_gamma,
+                               max_gamma );
+        }
     }  // namespace BIOCORE_FLAVOUR_NS
 
     // ODR marker: placed in the outer namespace so mangling is BIOCORE_FLAVOUR_NS-independent. A double-link of

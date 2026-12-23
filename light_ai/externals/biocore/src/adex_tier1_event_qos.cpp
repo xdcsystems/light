@@ -10,6 +10,7 @@
 #include <new>
 
 #include "biocore/adex_tier1_event_qos.hpp"
+#include "biocore/modular_cortex_scale.hpp"
 
 namespace biocore
 {
@@ -522,6 +523,249 @@ inline namespace BIOCORE_FLAVOUR_NS
         return {};
     }
 
+    namespace
+    {
+        bool validate_intra_csr( const CompactCsrView& view ) noexcept
+        {
+            if ( view.row_ptr[ 0u ] != 0u )
+            {
+                return false;
+            }
+            for ( uint32_t i = 0u; i < view.n_neurons; ++i )
+            {
+                if ( view.row_ptr[ i + 1u ] < view.row_ptr[ i ] )
+                {
+                    return false;
+                }
+            }
+            const uint32_t n_edges = view.row_ptr[ view.n_neurons ];
+            if ( ( n_edges > 0u ) &&
+                 ( ( view.dst_local == nullptr ) || ( view.weights_packed == nullptr ) ) )
+            {
+                return false;
+            }
+            for ( uint32_t e = 0u; e < n_edges; ++e )
+            {
+                if ( static_cast<uint32_t>( view.dst_local[ e ] ) >= view.n_neurons )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool validate_ec_row_ptr( const CompactCsrView& view ) noexcept
+        {
+            const bool has_ec_row = ( view.ec_row_ptr != nullptr );
+            const bool has_ec_ent = ( view.ec_entries != nullptr );
+            if ( has_ec_row != has_ec_ent )
+            {
+                return false;
+            }
+            if ( !has_ec_row )
+            {
+                return true;
+            }
+            const uint64_t end_row_idx =
+                static_cast<uint64_t>( view.ec_col_offset ) + static_cast<uint64_t>( view.n_neurons );
+            if ( ( view.ec_col_id >= kModularMaxColumns ) ||
+                 ( end_row_idx >= static_cast<uint64_t>( view.ec_row_ptr_count ) ) )
+            {
+                return false;
+            }
+            for ( uint32_t i = 0u; i < view.n_neurons; ++i )
+            {
+                const uint32_t g = view.ec_col_offset + i;
+                const uint32_t beg = view.ec_row_ptr[ g ];
+                const uint32_t end = view.ec_row_ptr[ g + 1u ];
+                if ( ( end < beg ) || ( end > view.ec_entries_count ) )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool validate_compact_csr_view( const CompactCsrView& view,
+                                        const uint32_t expected_n ) noexcept
+        {
+            if ( ( view.n_neurons != expected_n ) || ( view.row_ptr == nullptr ) )
+            {
+                return false;
+            }
+            const bool fmt_ok = ( view.format == CompactCsrFormat::Bin1bU16Col ) ||
+                                ( view.format == CompactCsrFormat::Int4U16Col );
+            if ( !fmt_ok || !std::isfinite( view.scale_pa ) || ( view.scale_pa <= 0.0f ) )
+            {
+                return false;
+            }
+            return validate_intra_csr( view ) && validate_ec_row_ptr( view );
+        }
+
+        double unpack_compact_weight_pa( const CompactCsrView& view,
+                                         const uint32_t edge_idx ) noexcept
+        {
+            if ( view.format == CompactCsrFormat::Bin1bU16Col )
+            {
+                const uint8_t byte_val = view.weights_packed[ edge_idx >> 3u ];
+                const uint8_t bit = static_cast<uint8_t>( ( byte_val >> ( edge_idx & 7u ) ) & 1u );
+                return static_cast<double>( unpack_bin1b_weight_pa( bit, view.scale_pa ) );
+            }
+            const uint8_t byte_val = view.weights_packed[ edge_idx >> 1u ];
+            const int8_t q_val = unpack_int4_nibble( byte_val, ( edge_idx & 1u ) != 0u );
+            return static_cast<double>( dequantize_int4_weight_pa( q_val, view.scale_pa ) );
+        }
+
+        void accumulate_compact_intra_row( const CompactCsrView& view, const uint32_t src,
+                                           const double x, const double gain,
+                                           const bool signed_mode,
+                                           std::vector<double>& y_out ) noexcept
+        {
+            const uint32_t row_beg = view.row_ptr[ src ];
+            const uint32_t row_end = view.row_ptr[ src + 1u ];
+            for ( uint32_t e = row_beg; e < row_end; ++e )
+            {
+                const double w_pa = unpack_compact_weight_pa( view, e );
+                if ( !signed_mode && ( w_pa < 0.0 ) )
+                {
+                    continue;
+                }
+                const uint32_t dst = static_cast<uint32_t>( view.dst_local[ e ] );
+                y_out[ dst ] += ( w_pa * gain ) * x;
+            }
+        }
+
+        void accumulate_compact_ec_row( const CompactCsrView& view, const uint32_t src,
+                                        const uint32_t n_neurons, const double x,
+                                        const double gain, const bool signed_mode,
+                                        std::vector<double>& y_out ) noexcept
+        {
+            const uint32_t g_src = view.ec_col_offset + src;
+            const uint32_t ec_beg = view.ec_row_ptr[ g_src ];
+            const uint32_t ec_end = view.ec_row_ptr[ g_src + 1u ];
+            for ( uint32_t e = ec_beg; e < ec_end; ++e )
+            {
+                const EcRouteFields f = unpack_ec_route64( view.ec_entries[ e ] );
+                const bool active = ( ( f.tag_flags & kEcRouteFlagActive ) != 0u );
+                const bool same_col = ( static_cast<uint32_t>( f.column_id ) == view.ec_col_id );
+                if ( !active || !same_col || ( static_cast<uint32_t>( f.local_post ) >= n_neurons ) )
+                {
+                    continue;
+                }
+                const double w_pa = static_cast<double>( f.weight_q ) *
+                                    static_cast<double>( kAdexInvQScale );
+                if ( !signed_mode && ( w_pa < 0.0 ) )
+                {
+                    continue;
+                }
+                y_out[ f.local_post ] += ( w_pa * gain ) * x;
+            }
+        }
+
+        template <typename SpMvFn>
+        bool check_complex_pair_2d_generic( const uint32_t n_neurons, const SpectralGateConfig& cfg,
+                                            const std::vector<double>& v_cur,
+                                            std::vector<double>& v_next, std::vector<double>& v_aux,
+                                            const SpMvFn& spmv, double& rho_est,
+                                            double& residual ) noexcept
+        {
+            spmv( v_cur, v_next );
+            const double h11 = vector_dot( v_cur, v_next );
+            for ( uint32_t i = 0u; i < n_neurons; ++i )
+            {
+                v_aux[ i ] = v_next[ i ] - ( h11 * v_cur[ i ] );
+            }
+            const double h21 = vector_l2_norm( v_aux );
+            if ( !std::isfinite( h21 ) || ( h21 <= 1.0e-12 ) )
+            {
+                return false;
+            }
+            for ( uint32_t i = 0u; i < n_neurons; ++i )
+            {
+                v_aux[ i ] /= h21;
+            }
+            spmv( v_aux, v_next );
+            const double h12 = vector_dot( v_cur, v_next );
+            const double h22 = vector_dot( v_aux, v_next );
+            const double disc = ( ( h11 - h22 ) * ( h11 - h22 ) ) + ( 4.0 * h12 * h21 );
+            if ( !std::isfinite( disc ) || ( disc >= 0.0 ) )
+            {
+                return false;
+            }
+            const double det = ( h11 * h22 ) - ( h12 * h21 );
+            if ( !std::isfinite( det ) )
+            {
+                return false;
+            }
+            const double rho_2d = std::sqrt( std::max( 0.0, det ) );
+            double err_sq = 0.0;
+            for ( uint32_t i = 0u; i < n_neurons; ++i )
+            {
+                const double d = v_next[ i ] - ( h12 * v_cur[ i ] ) - ( h22 * v_aux[ i ] );
+                err_sq += d * d;
+            }
+            const double res_2d = std::sqrt( err_sq ) / ( rho_2d + 1.0e-12 );
+            if ( std::isfinite( res_2d ) && ( res_2d <= cfg.residual_tol ) )
+            {
+                rho_est = rho_2d;
+                residual = res_2d;
+                return true;
+            }
+            return false;
+        }
+
+        template <typename SpMvFn>
+        bool run_power_iteration_generic( const uint32_t n_neurons, const SpectralGateConfig& cfg,
+                                          std::vector<double>& v_cur, std::vector<double>& v_next,
+                                          std::vector<double>& v_aux, const SpMvFn& spmv,
+                                          double& rho_est, double& residual,
+                                          uint32_t& iters_run ) noexcept
+        {
+            rho_est = 0.0;
+            residual = 0.0;
+            iters_run = 0u;
+            double last_y_norm = 0.0;
+
+            for ( uint32_t k = 1u; k <= cfg.max_iters; ++k )
+            {
+                iters_run = k;
+                spmv( v_cur, v_next );
+                const double y_norm = vector_l2_norm( v_next );
+                if ( !std::isfinite( y_norm ) )
+                {
+                    rho_est = std::numeric_limits<double>::quiet_NaN();
+                    return false;
+                }
+                if ( y_norm == 0.0 )
+                {
+                    rho_est = 0.0;
+                    residual = 0.0;
+                    return true;
+                }
+                last_y_norm = y_norm;
+                const double lambda = vector_dot( v_cur, v_next );
+                residual = compute_relative_residual( v_cur, v_next, lambda );
+                rho_est = std::fabs( lambda );
+                const double inv_norm = 1.0 / y_norm;
+                for ( uint32_t i = 0u; i < n_neurons; ++i )
+                {
+                    v_cur[ i ] = v_next[ i ] * inv_norm;
+                }
+                if ( std::isfinite( residual ) && ( residual <= cfg.residual_tol ) )
+                {
+                    return true;
+                }
+            }
+            if ( check_complex_pair_2d_generic( n_neurons, cfg, v_cur, v_next, v_aux, spmv,
+                                                rho_est, residual ) )
+            {
+                return true;
+            }
+            rho_est = std::max( rho_est, last_y_norm );
+            return false;
+        }
+    }  // namespace
+
     Status SpectralRadiusGate::init( const uint32_t n_neurons ) noexcept
     {
         if ( ( n_neurons == 0u ) || ( n_neurons > kAdexMaxNeurons ) )
@@ -639,101 +883,31 @@ inline namespace BIOCORE_FLAVOUR_NS
         }
     }
 
-    bool SpectralRadiusGate::check_complex_pair_2d( const uint32_t* const row_ptr, const uint32_t* const syn_packed,
+    bool SpectralRadiusGate::check_complex_pair_2d( const uint32_t* const row_ptr,
+                                                    const uint32_t* const syn_packed,
                                                     const SpectralGateConfig& cfg, double& rho_est,
                                                     double& residual ) noexcept
     {
-        spmv_csr( row_ptr, syn_packed, cfg, v_cur_, v_next_ );
-        const double h11 = vector_dot( v_cur_, v_next_ );
-        for ( uint32_t i = 0u; i < n_neurons_; ++i )
-        {
-            v_aux_[i] = v_next_[i] - ( h11 * v_cur_[i] );
-        }
-        const double h21 = vector_l2_norm( v_aux_ );
-        if ( !std::isfinite( h21 ) || ( h21 <= 1.0e-12 ) )
-        {
-            return false;
-        }
-        for ( uint32_t i = 0u; i < n_neurons_; ++i )
-        {
-            v_aux_[i] /= h21;
-        }
-        spmv_csr( row_ptr, syn_packed, cfg, v_aux_, v_next_ );
-        const double h12 = vector_dot( v_cur_, v_next_ );
-        const double h22 = vector_dot( v_aux_, v_next_ );
-        const double disc = ( ( h11 - h22 ) * ( h11 - h22 ) ) + ( 4.0 * h12 * h21 );
-        if ( !std::isfinite( disc ) || ( disc >= 0.0 ) )
-        {
-            return false;
-        }
-        const double det = ( h11 * h22 ) - ( h12 * h21 );
-        if ( !std::isfinite( det ) )
-        {
-            return false;
-        }
-        const double rho_2d = std::sqrt( std::max( 0.0, det ) );
-        double err_sq = 0.0;
-        for ( uint32_t i = 0u; i < n_neurons_; ++i )
-        {
-            const double d = v_next_[i] - ( h12 * v_cur_[i] ) - ( h22 * v_aux_[i] );
-            err_sq += d * d;
-        }
-        const double res_2d = std::sqrt( err_sq ) / ( rho_2d + 1.0e-12 );
-        if ( std::isfinite( res_2d ) && ( res_2d <= cfg.residual_tol ) )
-        {
-            rho_est = rho_2d;
-            residual = res_2d;
-            return true;
-        }
-        return false;
+        const auto spmv = [this, row_ptr, syn_packed, &cfg]( const std::vector<double>& x_in,
+                                                             std::vector<double>& y_out ) noexcept {
+            this->spmv_csr( row_ptr, syn_packed, cfg, x_in, y_out );
+        };
+        return check_complex_pair_2d_generic( n_neurons_, cfg, v_cur_, v_next_, v_aux_, spmv,
+                                              rho_est, residual );
     }
 
-    bool SpectralRadiusGate::run_power_iteration( const uint32_t* const row_ptr, const uint32_t* const syn_packed,
-                                                  const SpectralGateConfig& cfg, double& rho_est, double& residual,
-                                                  uint32_t& iters_run ) noexcept
+    bool SpectralRadiusGate::run_power_iteration( const uint32_t* const row_ptr,
+                                                  const uint32_t* const syn_packed,
+                                                  const SpectralGateConfig& cfg, double& rho_est,
+                                                  double& residual, uint32_t& iters_run ) noexcept
     {
         init_power_vector( cfg.mode );
-        rho_est = 0.0;
-        residual = 0.0;
-        iters_run = 0u;
-        double last_y_norm = 0.0;
-
-        for ( uint32_t k = 1u; k <= cfg.max_iters; ++k )
-        {
-            iters_run = k;
-            spmv_csr( row_ptr, syn_packed, cfg, v_cur_, v_next_ );
-            const double y_norm = vector_l2_norm( v_next_ );
-            if ( !std::isfinite( y_norm ) )
-            {
-                rho_est = std::numeric_limits<double>::quiet_NaN();
-                return false;
-            }
-            if ( y_norm == 0.0 )
-            {
-                rho_est = 0.0;
-                residual = 0.0;
-                return true;
-            }
-            last_y_norm = y_norm;
-            const double lambda = vector_dot( v_cur_, v_next_ );
-            residual = compute_relative_residual( v_cur_, v_next_, lambda );
-            rho_est = std::fabs( lambda );
-            const double inv_norm = 1.0 / y_norm;
-            for ( uint32_t i = 0u; i < n_neurons_; ++i )
-            {
-                v_cur_[i] = v_next_[i] * inv_norm;
-            }
-            if ( std::isfinite( residual ) && ( residual <= cfg.residual_tol ) )
-            {
-                return true;
-            }
-        }
-        if ( check_complex_pair_2d( row_ptr, syn_packed, cfg, rho_est, residual ) )
-        {
-            return true;
-        }
-        rho_est = std::max( rho_est, last_y_norm );
-        return false;
+        const auto spmv = [this, row_ptr, syn_packed, &cfg]( const std::vector<double>& x_in,
+                                                             std::vector<double>& y_out ) noexcept {
+            this->spmv_csr( row_ptr, syn_packed, cfg, x_in, y_out );
+        };
+        return run_power_iteration_generic( n_neurons_, cfg, v_cur_, v_next_, v_aux_, spmv,
+                                            rho_est, residual, iters_run );
     }
 
     Status SpectralRadiusGate::evaluate_csr( const uint32_t* const row_ptr, const uint32_t* const syn_packed,
@@ -755,6 +929,70 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint32_t iters_run = 0u;
         const bool converged = run_power_iteration( row_ptr, syn_packed, cfg, rho_est, residual, iters_run );
         const bool violated = !converged || !std::isfinite( rho_est ) || ( rho_est > cfg.sigma_max_threshold );
+        record_outcome( cfg, violated, rho_est, iters_run, audit_log, ts_mono_ns );
+
+        SpectralGateResult res {};
+        res.rho_est = rho_est;
+        res.residual = residual;
+        res.iters_run = iters_run;
+        res.converged = converged;
+        res.violated = violated;
+        res.plasticity_frozen = frozen_;
+        res.consecutive_violations = consecutive_violations_;
+        out = res;
+        return {};
+    }
+
+    void SpectralRadiusGate::spmv_compact_csr( const CompactCsrView& view,
+                                               const SpectralGateConfig& cfg,
+                                               const std::vector<double>& x_in,
+                                               std::vector<double>& y_out ) const noexcept
+    {
+        std::fill( y_out.begin(), y_out.end(), 0.0 );
+        const double gain = cfg.weight_scale * cfg.homeo_scale;
+        const bool signed_mode = ( cfg.mode == SpectralMatrixMode::EffectiveSigned );
+        const bool has_ec = ( view.ec_row_ptr != nullptr );
+
+        for ( uint32_t src = 0u; src < n_neurons_; ++src )
+        {
+            const double x = x_in[ src ];
+            if ( x == 0.0 )
+            {
+                continue;
+            }
+            accumulate_compact_intra_row( view, src, x, gain, signed_mode, y_out );
+            if ( has_ec )
+            {
+                accumulate_compact_ec_row( view, src, n_neurons_, x, gain, signed_mode, y_out );
+            }
+        }
+    }
+
+    Status SpectralRadiusGate::evaluate_compact_csr( const CompactCsrView& view,
+                                                     const SpectralGateConfig& cfg,
+                                                     SpectralGateResult& out,
+                                                     core::AuditLog* const audit_log,
+                                                     const uint64_t ts_mono_ns ) noexcept
+    {
+        if ( !initialized_ || !valid_spectral_cfg( cfg ) ||
+             !validate_compact_csr_view( view, n_neurons_ ) )
+        {
+            return make_status( Errc::Invalid, "invalid compact CSR spectral gate call or view" );
+        }
+
+        init_power_vector( cfg.mode );
+        double rho_est = 0.0;
+        double residual = 0.0;
+        uint32_t iters_run = 0u;
+        const auto spmv = [this, &view, &cfg]( const std::vector<double>& x_in,
+                                               std::vector<double>& y_out ) noexcept {
+            this->spmv_compact_csr( view, cfg, x_in, y_out );
+        };
+        const bool converged = run_power_iteration_generic( n_neurons_, cfg, v_cur_, v_next_,
+                                                            v_aux_, spmv, rho_est, residual,
+                                                            iters_run );
+        const bool violated = !converged || !std::isfinite( rho_est ) ||
+                              ( rho_est > cfg.sigma_max_threshold );
         record_outcome( cfg, violated, rho_est, iters_run, audit_log, ts_mono_ns );
 
         SpectralGateResult res {};

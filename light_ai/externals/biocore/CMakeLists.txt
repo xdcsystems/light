@@ -62,6 +62,7 @@ set(BIOCORE_MIT_SOURCES
     src/gen0_seed.cpp
     src/modular_cortex_scale.cpp
     src/area_registry.cpp
+    src/sparse_elig_table.cpp
 )
 
 # PosixMutex (include/platform/posix_mutex.hpp) in BioEngine uses pthread directly.
