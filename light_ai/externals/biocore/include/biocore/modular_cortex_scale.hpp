@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -16,17 +17,18 @@ namespace biocore
 {
 inline namespace BIOCORE_FLAVOUR_NS
 {
-    // Modular cortex scaling constants (PR-W6-02 / Master Plan v1.8 SSOT).
+    // Modular cortex scaling constants (PR-W7-01a / Unified Architecture v2.1.2 SSOT).
     inline constexpr uint32_t kModularMaxColumns = 16u;
-    inline constexpr uint32_t kModularDefaultColumns300k = 5u;
-    inline constexpr uint32_t kModularDefaultNeuronsPerCol300k = 60000u;
-    inline constexpr uint32_t kModularDefaultFanout = 2000u;
+    inline constexpr uint32_t kModularDefaultColumns300k = 16u;
+    inline constexpr uint32_t kModularDefaultNeuronsPerCol300k = 18750u;
+    inline constexpr uint32_t kModularDefaultFanout = 1000u;
 
-    // CoolPi RK3588 4 GB LPDDR4X memory envelopes (Master Plan v1.8 Section 2 & 5).
-    inline constexpr uint64_t kCoolPiUsableRamBytes = 4080009216uLL;            // 3,891.00 MiB
-    inline constexpr uint64_t kCoolPiMaxAppRssBytes = 3006477107uLL;            // 2.8 GiB (2,867.20 MiB)
-    inline constexpr uint64_t kCoolPiConservativeCortexCapBytes = 1675258675uLL;  // 1,597.65 MiB (~1.56 GiB)
-    inline constexpr uint64_t kCoolPiMinMemAvailableBytes = 629145600uLL;       // 600 MiB
+    // CoolPi RK3588 4 GB LPDDR4X memory envelopes (Unified Architecture v2.1.2).
+    inline constexpr uint64_t kCoolPiUsableRamBytes = 4080009216uLL;           // 3,891.00 MiB
+    inline constexpr uint64_t kCoolPiMaxAppRssBytes = 3006477107uLL;           // 2.8 GiB (2,867.20 MiB)
+    inline constexpr uint64_t kCoolPiConservativeCortexCapBytes = 933232640uLL;  // 890.00 MiB (fits light_ai 1150M)
+    inline constexpr uint64_t kCoolPiMinMemAvailableBytes = 629145600uLL;      // 600.00 MiB
+    inline constexpr uint64_t kCoolPiMinCmaFreeBytes = 157286400uLL;           // 150.00 MiB
 
     // 64-bit EC inter-column routing index defaults (30,000 * 400 * 8 B = 91.552734 MiB).
     inline constexpr uint32_t kEcScaleDefaultModules = 30000u;
@@ -88,12 +90,17 @@ inline namespace BIOCORE_FLAVOUR_NS
         float dt_ms = kAdexDt05Ms;
         float compact_weight_scale_pa = 1.0f;
         bool enable_weyl_phase = true;
+        // Per-column heterogeneous overrides (PR-W7-01a): col_neurons[c] == 0 falls back to neurons_per_col.
+        std::array<uint32_t, kModularMaxColumns> col_neurons{};
+        std::array<SynapseStorageFormat, kModularMaxColumns> col_formats{};
+        bool use_per_column_formats = false;
     };
 
     struct RuntimeMemorySnapshot
     {
         uint64_t mem_available_bytes = 0uLL;
         uint64_t current_rss_bytes = 0uLL;
+        uint64_t cma_free_bytes = 0uLL;
     };
 
     struct ModularCortexMemoryBudget
@@ -132,6 +139,11 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint32_t sat_flag_or = 0u;
         uint64_t max_col_hot_active_bytes = 0uLL;
     };
+
+    // Per-column dimension & format resolution helpers (PR-W7-01a).
+    uint32_t resolve_column_neurons( const ModularCortexConfig& cfg, uint32_t col_id ) noexcept;
+    SynapseStorageFormat resolve_column_format( const ModularCortexConfig& cfg,
+                                                uint32_t col_id ) noexcept;
 
     // Checked 64-bit budget computation & fail-closed profile validation.
     Status compute_modular_cortex_budget( const ModularCortexConfig& cfg,
@@ -245,6 +257,9 @@ inline namespace BIOCORE_FLAVOUR_NS
         bool is_faulted() const noexcept { return faulted_; }
         uint32_t num_columns() const noexcept { return cfg_.num_columns; }
         uint32_t neurons_per_col() const noexcept { return cfg_.neurons_per_col; }
+        uint32_t column_neurons( uint32_t col_id ) const noexcept;
+        SynapseStorageFormat column_format( uint32_t col_id ) const noexcept;
+        size_t column_global_offset( uint32_t col_id ) const noexcept;
         const ModularCortexConfig& config() const noexcept { return cfg_; }
         const ModularCortexMemoryBudget& budget() const noexcept { return budget_; }
         const DirtyModuleTracker& dirty_tracker() const noexcept { return dirty_tracker_; }
@@ -276,6 +291,9 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint64_t tick_index_ = 0uLL;
         ModularCortexConfig cfg_{};
         ModularCortexMemoryBudget budget_{};
+        std::array<uint32_t, kModularMaxColumns> col_neurons_{};
+        std::array<SynapseStorageFormat, kModularMaxColumns> col_formats_{};
+        std::array<size_t, kModularMaxColumns> col_offsets_{};
         std::vector<AdexTier1SoaCore> columns_;
         std::deque<AdexTier1EventState> event_states_;
         std::vector<CompactBin1bCsr> bin1b_csrs_;

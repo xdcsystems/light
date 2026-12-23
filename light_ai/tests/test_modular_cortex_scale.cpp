@@ -36,72 +36,92 @@ namespace
 
     void check_300k_budget_tables( TestRun& t )
     {
+        // Default 16-column 300K F=1000 CoolPi 4 GB envelope (v2.1.2 <= 890 MiB).
         biocore::ModularCortexConfig cfg{};
-        cfg.profile = biocore::CortexScaleProfile::CoolPi4GbCompact;
-        cfg.num_columns = 5u;
-        cfg.neurons_per_col = 60000u;
-        cfg.fanout_per_neuron = 2000u;
-        cfg.ec_modules = 30000u;
-        cfg.ec_fanout = 400u;
+        CHECK( t, cfg.num_columns == 16u );
+        CHECK( t, cfg.neurons_per_col == 18750u );
+        CHECK( t, cfg.fanout_per_neuron == 1000u );
 
-        // 1. bin_1b + u16_col (1.1919 GiB)
+        // 1. bin_1b + u16_col (F=1000, total_with_ec <= 890 MiB)
         cfg.syn_format = biocore::SynapseStorageFormat::Bin1bU16Col;
         cfg.plasticity_mode = biocore::PlasticityStorageMode::Disabled;
         biocore::ModularCortexMemoryBudget b_bin{};
         CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b_bin ).ok() );
         CHECK( t, b_bin.total_neurons == 300000uLL );
-        CHECK( t, b_bin.total_edges == 600000000uLL );
-        CHECK( t, b_bin.per_col_hot_bytes == 720000uLL );
+        CHECK( t, b_bin.total_edges == 300000000uLL );
+        CHECK( t, b_bin.per_col_hot_bytes == 225000uLL );
         CHECK( t, b_bin.per_col_hot_bytes <= biocore::kSoaMaxHotL2Bytes );
         CHECK( t, b_bin.ec_index_bytes == 96000000uLL );
-        CHECK( t, b_bin.total_cortex_bytes == 1279800020uLL );
-        CHECK( t, b_bin.total_cortex_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
+        CHECK( t, b_bin.total_with_ec_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
 
-        // 2. INT4 + u16_col (1.4015 GiB)
+        // 2. INT4 + u16_col + NVMe dirty-module paging (F=1000, <= 890 MiB)
         cfg.syn_format = biocore::SynapseStorageFormat::Int4U16Col;
-        biocore::ModularCortexMemoryBudget b_int4{};
-        CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b_int4 ).ok() );
-        CHECK( t, b_int4.total_cortex_bytes == 1504800020uLL );
-        CHECK( t, b_int4.total_cortex_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
-
-        // 3. INT4 + NVMe dirty-module paging (+4.58 MiB ping-pong, still <= 1.56 GiB)
         cfg.plasticity_mode = biocore::PlasticityStorageMode::NvmeDirtyModulePaging;
         biocore::ModularCortexMemoryBudget b_paged{};
         CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b_paged ).ok() );
         CHECK( t, b_paged.dirty_ping_pong_bytes == biocore::kDirtyModulePingPongBytes );
-        CHECK( t, b_paged.total_cortex_bytes == 1509600020uLL );
+        CHECK( t, b_paged.total_with_ec_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
+
+        // 3. Synthetic heterogeneous 16-column config (300,000 N, mixed Bin1b/Int4, F=1000 <= 890 MiB).
+        biocore::ModularCortexConfig a1{};
+        a1.num_columns = 16u;
+        a1.fanout_per_neuron = 1000u;
+        a1.plasticity_mode = biocore::PlasticityStorageMode::NvmeDirtyModulePaging;
+        a1.use_per_column_formats = true;
+        a1.col_neurons = { 24000u, 22000u, 20000u, 18000u, 24000u, 22000u, 20000u, 18000u,
+                           16000u, 16000u, 20000u, 16000u, 16000u, 16000u, 16000u, 16000u };
+        for ( uint32_t c = 0u; c < 16u; ++c )
+        {
+            a1.col_formats[ c ] = ( c < 8u ) ? biocore::SynapseStorageFormat::Bin1bU16Col
+                                             : biocore::SynapseStorageFormat::Int4U16Col;
+        }
+        biocore::ModularCortexMemoryBudget b_a1{};
+        CHECK( t, biocore::validate_modular_cortex_config( a1, nullptr, b_a1 ).ok() );
+        CHECK( t, b_a1.total_neurons == 300000uLL );
+        CHECK( t, b_a1.per_col_hot_bytes == ( 24000uLL * biocore::kSoaHotBytesPerNeuron ) );
+        CHECK( t, b_a1.total_with_ec_bytes < b_paged.total_with_ec_bytes );
+        CHECK( t, b_a1.total_with_ec_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
     }
 
     void check_fail_closed_compact( TestRun& t )
     {
-        // INT8 300K (1.68 GiB) MUST fail closed on CoolPi 4 GB without mutating out_budget.
-        biocore::ModularCortexConfig cfg{};
-        cfg.profile = biocore::CortexScaleProfile::CoolPi4GbCompact;
-        cfg.syn_format = biocore::SynapseStorageFormat::Int8U16Col;
-        cfg.plasticity_mode = biocore::PlasticityStorageMode::Disabled;
-        cfg.num_columns = 5u;
-        cfg.neurons_per_col = 60000u;
-        cfg.fanout_per_neuron = 2000u;
+        // Legacy 5 x 60,000 F=2000 (1,220+ MiB) MUST fail closed (> 890 MiB) without mutating out_budget.
+        biocore::ModularCortexConfig over_cap{};
+        over_cap.num_columns = 5u;
+        over_cap.neurons_per_col = 60000u;
+        over_cap.fanout_per_neuron = 2000u;
+        over_cap.syn_format = biocore::SynapseStorageFormat::Bin1bU16Col;
 
-        biocore::ModularCortexMemoryBudget raw_i8{};
-        CHECK( t, biocore::compute_modular_cortex_budget( cfg, raw_i8 ).ok() );
-        CHECK( t, raw_i8.total_cortex_bytes == 1804800020uLL );
+        biocore::ModularCortexMemoryBudget raw_over{};
+        CHECK( t, biocore::compute_modular_cortex_budget( over_cap, raw_over ).ok() );
+        CHECK( t, raw_over.total_with_ec_bytes > biocore::kCoolPiConservativeCortexCapBytes );
 
         biocore::ModularCortexMemoryBudget sentinel{};
         sentinel.total_cortex_bytes = 42uLL;
-        const Status st_i8 = biocore::validate_modular_cortex_config( cfg, nullptr, sentinel );
-        CHECK( t, st_i8.code() == Errc::NoMemory );
+        CHECK( t, biocore::validate_modular_cortex_config( over_cap, nullptr, sentinel ).code() ==
+                      Errc::NoMemory );
         CHECK( t, sentinel.total_cortex_bytes == 42uLL );
 
-        // CoolPi max u16 scaling in Bin1bU16Col: 5 x 65,535 = 327,675 N (W_hot = 786,420 B <= 768 KiB).
-        cfg.syn_format = biocore::SynapseStorageFormat::Bin1bU16Col;
-        cfg.neurons_per_col = 65535u;
-        biocore::ModularCortexMemoryBudget b_max{};
-        CHECK( t, biocore::validate_modular_cortex_config( cfg, nullptr, b_max ).ok() );
-        CHECK( t, b_max.total_neurons == 327675uLL );
-        CHECK( t, b_max.per_col_hot_bytes == 786420uLL );
-        CHECK( t, b_max.per_col_hot_bytes <= biocore::kSoaMaxHotL2Bytes );
-        CHECK( t, b_max.total_cortex_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
+        // Per-column Int8U16Col (even under 890 MiB) MUST fail closed with Errc::Invalid.
+        biocore::ModularCortexConfig bad_fmt{};
+        bad_fmt.num_columns = 2u;
+        bad_fmt.neurons_per_col = 1000u;
+        bad_fmt.fanout_per_neuron = 100u;
+        bad_fmt.use_per_column_formats = true;
+        bad_fmt.col_formats[ 0 ] = biocore::SynapseStorageFormat::Int4U16Col;
+        bad_fmt.col_formats[ 1 ] = biocore::SynapseStorageFormat::Int8U16Col;
+        CHECK( t, biocore::validate_modular_cortex_config( bad_fmt, nullptr, sentinel ).code() ==
+                      Errc::Invalid );
+        CHECK( t, sentinel.total_cortex_bytes == 42uLL );
+
+        // Non-zero col_neurons beyond num_columns MUST fail closed with Errc::Invalid.
+        biocore::ModularCortexConfig trailing{};
+        trailing.num_columns = 2u;
+        trailing.neurons_per_col = 1000u;
+        trailing.col_neurons[ 3 ] = 500u;
+        CHECK( t, biocore::validate_modular_cortex_config( trailing, nullptr, sentinel ).code() ==
+                      Errc::Invalid );
+        CHECK( t, sentinel.total_cortex_bytes == 42uLL );
     }
 
     void check_runtime_memory_and_bounds( TestRun& t )
@@ -110,14 +130,15 @@ namespace
         cfg.profile = biocore::CortexScaleProfile::CoolPi4GbCompact;
         cfg.syn_format = biocore::SynapseStorageFormat::Int4U16Col;
         cfg.plasticity_mode = biocore::PlasticityStorageMode::Disabled;
-        cfg.num_columns = 5u;
-        cfg.neurons_per_col = 60000u;
-        cfg.fanout_per_neuron = 2000u;
+        cfg.num_columns = 16u;
+        cfg.neurons_per_col = 18750u;
+        cfg.fanout_per_neuron = 1000u;
 
         biocore::ModularCortexMemoryBudget out{};
         biocore::RuntimeMemorySnapshot snap_ok{};
         snap_ok.mem_available_bytes = 700uLL * 1024uLL * 1024uLL;
-        snap_ok.current_rss_bytes = 1200uLL * 1024uLL * 1024uLL;
+        snap_ok.current_rss_bytes = 1800uLL * 1024uLL * 1024uLL;
+        snap_ok.cma_free_bytes = 200uLL * 1024uLL * 1024uLL;
         CHECK( t, biocore::validate_modular_cortex_config( cfg, &snap_ok, out ).ok() );
 
         biocore::RuntimeMemorySnapshot snap_low = snap_ok;
@@ -125,8 +146,17 @@ namespace
         CHECK( t, biocore::validate_modular_cortex_config( cfg, &snap_low, out ).code() ==
                       Errc::NoMemory );
 
+        // CmaFree < 150 MiB MUST fail closed without mutating out_budget.
+        biocore::RuntimeMemorySnapshot snap_cma = snap_ok;
+        snap_cma.cma_free_bytes = 149uLL * 1024uLL * 1024uLL;
+        biocore::ModularCortexMemoryBudget cma_sentinel{};
+        cma_sentinel.total_cortex_bytes = 99uLL;
+        CHECK( t, biocore::validate_modular_cortex_config( cfg, &snap_cma, cma_sentinel ).code() ==
+                      Errc::NoMemory );
+        CHECK( t, cma_sentinel.total_cortex_bytes == 99uLL );
+
         biocore::RuntimeMemorySnapshot snap_rss = snap_ok;
-        snap_rss.current_rss_bytes = 1600uLL * 1024uLL * 1024uLL;
+        snap_rss.current_rss_bytes = 2200uLL * 1024uLL * 1024uLL;
         CHECK( t, biocore::validate_modular_cortex_config( cfg, &snap_rss, out ).code() ==
                       Errc::NoMemory );
 
@@ -462,6 +492,75 @@ namespace
         CHECK( t, eng.is_initialized() && !eng.is_faulted() && eng.tick_index() == 0uLL );
     }
 
+
+    void check_heterogeneous_columns_engine( TestRun& t )
+    {
+        biocore::ModularCortexConfig cfg{};
+        cfg.num_columns = 4u;
+        cfg.neurons_per_col = 16u;
+        cfg.fanout_per_neuron = 1u;
+        cfg.ec_modules = 16u;
+        cfg.ec_fanout = 2u;
+        cfg.compact_weight_scale_pa = 20.0f;
+        cfg.use_per_column_formats = true;
+        cfg.col_neurons[ 0 ] = 8u;
+        cfg.col_neurons[ 1 ] = 24u;
+        cfg.col_neurons[ 2 ] = 12u;
+        cfg.col_neurons[ 3 ] = 16u;
+        cfg.col_formats[ 0 ] = biocore::SynapseStorageFormat::Bin1bU16Col;
+        cfg.col_formats[ 1 ] = biocore::SynapseStorageFormat::Int4U16Col;
+        cfg.col_formats[ 2 ] = biocore::SynapseStorageFormat::Bin1bU16Col;
+        cfg.col_formats[ 3 ] = biocore::SynapseStorageFormat::Int4U16Col;
+
+        const std::vector<biocore::AdexTier1Topology> topos = {
+            make_chain_topology( 8u, 40.0f, false ),
+            make_chain_topology( 24u, 80.0f, false ),
+            make_chain_topology( 12u, 40.0f, false ),
+            make_chain_topology( 16u, 80.0f, false ),
+        };
+
+        // Total neurons = 8 + 24 + 12 + 16 = 60. Route col 1 neuron 0 (global idx 8) -> col 3 neuron 14.
+        std::vector<uint32_t> ec_row_ptr( 61u, 0u );
+        for ( size_t i = 9u; i <= 60u; ++i )
+        {
+            ec_row_ptr[ i ] = 1u;
+        }
+        biocore::EcRouteFields rf{};
+        rf.local_post = 14u;
+        rf.column_id = 3u;
+        rf.delay_ticks = 1u;
+        rf.tag_flags = biocore::kEcRouteFlagActive;
+        rf.weight_q = static_cast<int16_t>( 200 * 128 );
+        rf.src_module = 1u;
+        const std::vector<uint64_t> ec_entries = { biocore::pack_ec_route64( rf ) };
+
+        biocore::ModularCortexEngine eng{};
+        CHECK( t, eng.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+        CHECK( t, eng.column_neurons( 0u ) == 8u && eng.column_neurons( 1u ) == 24u );
+        CHECK( t, eng.column_neurons( 2u ) == 12u && eng.column_neurons( 3u ) == 16u );
+        CHECK( t, eng.column_global_offset( 0u ) == 0u && eng.column_global_offset( 1u ) == 8u );
+        CHECK( t, eng.column_global_offset( 2u ) == 32u && eng.column_global_offset( 3u ) == 44u );
+        CHECK( t, eng.column_format( 0u ) == biocore::SynapseStorageFormat::Bin1bU16Col );
+        CHECK( t, eng.column_format( 1u ) == biocore::SynapseStorageFormat::Int4U16Col );
+
+        // Out-of-bounds local_neuron for smaller column 0 (size 8) MUST fail closed.
+        CHECK( t, eng.inject_column_current_pa( 0u, 8u, 100.0f ).code() == Errc::Invalid );
+
+        const biocore::AdexTier1StepConfig scfg{};
+        uint32_t delivered = 0u;
+        for ( uint32_t tick = 0u; tick < 16u; ++tick )
+        {
+            if ( tick < 4u )
+            {
+                CHECK( t, eng.inject_column_current_pa( 1u, 0u, 1500.0f ).ok() );
+            }
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            delivered += m.ec_routes_delivered;
+        }
+        CHECK( t, delivered > 0u );
+    }
+
 }  // namespace
 
 void test_modular_cortex_scale( TestRun& t )
@@ -474,4 +573,5 @@ void test_modular_cortex_scale( TestRun& t )
     check_modular_engine_end_to_end( t );
     check_bin1b_and_syn_edges( t );
     check_ec_ring_saturation_and_reset( t );
+    check_heterogeneous_columns_engine( t );
 }

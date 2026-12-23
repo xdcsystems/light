@@ -167,6 +167,64 @@ inline namespace BIOCORE_FLAVOUR_NS
             return std::isfinite( slot );
         }
 
+        bool is_compact_synapse_format( SynapseStorageFormat fmt ) noexcept
+        {
+            return fmt == SynapseStorageFormat::Bin1bU16Col ||
+                   fmt == SynapseStorageFormat::Int4U16Col;
+        }
+
+        bool accumulate_column_budget( uint32_t col_n, uint64_t fanout,
+                                       SynapseStorageFormat col_fmt,
+                                       ModularCortexMemoryBudget& b ) noexcept
+        {
+            const uint64_t n_u64 = static_cast<uint64_t>( col_n );
+            uint64_t col_edges = 0uLL;
+            uint64_t col_hot = 0uLL;
+            uint64_t col_row_ptr = 0uLL;
+            uint64_t col_idx_b = 0uLL;
+            uint64_t col_w_b = 0uLL;
+
+            bool ok = checked_add_u64( b.total_neurons, n_u64, b.total_neurons );
+            ok = ok && checked_mul_u64( n_u64, fanout, col_edges );
+            ok = ok && checked_add_u64( b.total_edges, col_edges, b.total_edges );
+            ok = ok && checked_mul_u64( n_u64, kSoaHotBytesPerNeuron, col_hot );
+            ok = ok && checked_add_u64( b.total_hot_bytes, col_hot, b.total_hot_bytes );
+            ok = ok && checked_mul_u64( n_u64 + 1uLL, 4uLL, col_row_ptr );
+            ok = ok && checked_add_u64( b.total_row_ptr_bytes, col_row_ptr, b.total_row_ptr_bytes );
+            ok = ok && compute_synapse_format_bytes( col_fmt, col_edges, col_idx_b, col_w_b );
+            ok = ok && checked_add_u64( b.syn_index_bytes, col_idx_b, b.syn_index_bytes );
+            ok = ok && checked_add_u64( b.syn_weight_bytes, col_w_b, b.syn_weight_bytes );
+            if ( ok )
+            {
+                b.per_col_hot_bytes = std::max( b.per_col_hot_bytes, col_hot );
+            }
+            return ok;
+        }
+
+        Status validate_runtime_snapshot( const RuntimeMemorySnapshot& snap,
+                                          const ModularCortexMemoryBudget& budget ) noexcept
+        {
+            if ( snap.mem_available_bytes < kCoolPiMinMemAvailableBytes )
+            {
+                return Status( Errc::NoMemory,
+                               "MemAvailable below 600 MiB soc_stress_gate floor" );
+            }
+            if ( snap.cma_free_bytes < kCoolPiMinCmaFreeBytes )
+            {
+                return Status( Errc::NoMemory,
+                               "CmaFree below 150 MiB CoolPi RK3588 floor" );
+            }
+            uint64_t projected_rss = 0uLL;
+            if ( !checked_add_u64( snap.current_rss_bytes, budget.total_with_ec_bytes,
+                                   projected_rss ) ||
+                 projected_rss > kCoolPiMaxAppRssBytes )
+            {
+                return Status( Errc::NoMemory,
+                               "projected app RSS exceeds CoolPi 2.8 GiB hard gate" );
+            }
+            return Status{};
+        }
+
         Status validate_compact_profile( const ModularCortexConfig& cfg,
                                          const RuntimeMemorySnapshot* mem_snap,
                                          const ModularCortexMemoryBudget& budget ) noexcept
@@ -176,37 +234,47 @@ inline namespace BIOCORE_FLAVOUR_NS
             {
                 return Status( Errc::Invalid, "unsupported PlasticityStorageMode for CoolPi 4 GB" );
             }
-            if ( budget.total_cortex_bytes > kCoolPiConservativeCortexCapBytes )
+            if ( budget.total_with_ec_bytes > kCoolPiConservativeCortexCapBytes )
             {
                 return Status( Errc::NoMemory,
-                               "cortex footprint exceeds CoolPi 1.56 GiB conservative cap" );
+                               "cortex + EC footprint exceeds CoolPi 890 MiB conservative cap" );
             }
-            if ( cfg.syn_format != SynapseStorageFormat::Bin1bU16Col &&
-                 cfg.syn_format != SynapseStorageFormat::Int4U16Col )
+            for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
             {
-                return Status( Errc::Invalid,
-                               "CoolPi4GbCompact allows only bin_1b or INT4 synapse formats" );
+                if ( !is_compact_synapse_format( resolve_column_format( cfg, c ) ) )
+                {
+                    return Status( Errc::Invalid,
+                                   "CoolPi4GbCompact allows only bin_1b or INT4 synapse formats" );
+                }
             }
             if ( mem_snap != nullptr )
             {
-                if ( mem_snap->mem_available_bytes < kCoolPiMinMemAvailableBytes )
-                {
-                    return Status( Errc::NoMemory,
-                                   "MemAvailable below 600 MiB soc_stress_gate floor" );
-                }
-                uint64_t projected_rss = 0uLL;
-                if ( !checked_add_u64( mem_snap->current_rss_bytes, budget.total_cortex_bytes,
-                                       projected_rss ) ||
-                     projected_rss > kCoolPiMaxAppRssBytes )
-                {
-                    return Status( Errc::NoMemory,
-                                   "projected app RSS exceeds CoolPi 2.8 GiB hard gate" );
-                }
+                return validate_runtime_snapshot( *mem_snap, budget );
             }
             return Status{};
         }
 
     }  // namespace
+
+    uint32_t resolve_column_neurons( const ModularCortexConfig& cfg, uint32_t col_id ) noexcept
+    {
+        if ( col_id >= cfg.num_columns || col_id >= kModularMaxColumns )
+        {
+            return 0u;
+        }
+        const uint32_t per_col = cfg.col_neurons[ col_id ];
+        return ( per_col > 0u ) ? per_col : cfg.neurons_per_col;
+    }
+
+    SynapseStorageFormat resolve_column_format( const ModularCortexConfig& cfg,
+                                                uint32_t col_id ) noexcept
+    {
+        if ( cfg.use_per_column_formats && col_id < kModularMaxColumns )
+        {
+            return cfg.col_formats[ col_id ];
+        }
+        return cfg.syn_format;
+    }
 
     Status compute_modular_cortex_budget( const ModularCortexConfig& cfg,
                                           ModularCortexMemoryBudget& out_budget ) noexcept
@@ -215,28 +283,27 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return Status( Errc::Invalid, "num_columns must be in [1, 16]" );
         }
-        if ( cfg.neurons_per_col == 0u || cfg.neurons_per_col > kAdexMaxNeurons )
+        for ( uint32_t c = cfg.num_columns; c < kModularMaxColumns; ++c )
         {
-            return Status( Errc::Invalid, "neurons_per_col must be in [1, 65535]" );
+            if ( cfg.col_neurons[ c ] != 0u )
+            {
+                return Status( Errc::Invalid, "non-zero col_neurons entry beyond num_columns" );
+            }
         }
         ModularCortexMemoryBudget b{};
-        const uint64_t cols = static_cast<uint64_t>( cfg.num_columns );
-        const uint64_t n_col = static_cast<uint64_t>( cfg.neurons_per_col );
         const uint64_t fanout = static_cast<uint64_t>( cfg.fanout_per_neuron );
-
-        bool ok = checked_mul_u64( cols, n_col, b.total_neurons );
-        ok = ok && checked_mul_u64( b.total_neurons, fanout, b.total_edges );
-        ok = ok && checked_mul_u64( n_col, kSoaHotBytesPerNeuron, b.per_col_hot_bytes );
-        ok = ok && checked_mul_u64( cols, b.per_col_hot_bytes, b.total_hot_bytes );
-
-        uint64_t row_ptr_per_col = 0uLL;
-        ok = ok && checked_mul_u64( n_col + 1uLL, 4uLL, row_ptr_per_col );
-        ok = ok && checked_mul_u64( cols, row_ptr_per_col, b.total_row_ptr_bytes );
-        ok = ok && compute_synapse_format_bytes( cfg.syn_format, b.total_edges, b.syn_index_bytes,
-                                                 b.syn_weight_bytes );
-        if ( !ok )
+        for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
         {
-            return Status( Errc::Invalid, "uint64 overflow computing modular cortex budget" );
+            const uint32_t col_n = resolve_column_neurons( cfg, c );
+            if ( col_n == 0u || col_n > kAdexMaxNeurons )
+            {
+                return Status( Errc::Invalid, "column neuron count must be in [1, 65535]" );
+            }
+            const SynapseStorageFormat col_fmt = resolve_column_format( cfg, c );
+            if ( !accumulate_column_budget( col_n, fanout, col_fmt, b ) )
+            {
+                return Status( Errc::Invalid, "uint64 overflow computing modular cortex budget" );
+            }
         }
 
         if ( cfg.plasticity_mode == PlasticityStorageMode::NvmeDirtyModulePaging )
@@ -458,11 +525,11 @@ inline namespace BIOCORE_FLAVOUR_NS
                                                    std::vector<float>& out_post_currents ) const
         noexcept
     {
-        if ( n_neurons_ == 0u || out_post_currents.size() != static_cast<size_t>( n_neurons_ ) )
+        if ( n_neurons_ == 0u || out_post_currents.size() < static_cast<size_t>( n_neurons_ ) )
         {
             return Status( Errc::Invalid, "CompactBin1bCsr output buffer size mismatch" );
         }
-        std::fill( out_post_currents.begin(), out_post_currents.end(), 0.0f );
+        std::fill_n( out_post_currents.begin(), static_cast<size_t>( n_neurons_ ), 0.0f );
         for ( const uint32_t pre : spikes )
         {
             if ( pre >= n_neurons_ )
@@ -561,11 +628,11 @@ inline namespace BIOCORE_FLAVOUR_NS
                                                   std::vector<float>& out_post_currents ) const
         noexcept
     {
-        if ( n_neurons_ == 0u || out_post_currents.size() != static_cast<size_t>( n_neurons_ ) )
+        if ( n_neurons_ == 0u || out_post_currents.size() < static_cast<size_t>( n_neurons_ ) )
         {
             return Status( Errc::Invalid, "CompactInt4Csr output buffer size mismatch" );
         }
-        std::fill( out_post_currents.begin(), out_post_currents.end(), 0.0f );
+        std::fill_n( out_post_currents.begin(), static_cast<size_t>( n_neurons_ ), 0.0f );
         for ( const uint32_t pre : spikes )
         {
             if ( pre >= n_neurons_ )
@@ -686,12 +753,14 @@ inline namespace BIOCORE_FLAVOUR_NS
                                                     const EventTickConfig& ev_cfg,
                                                     const AdexTier1Topology& topo ) noexcept
     {
-        if ( topo.n_neurons != cfg.neurons_per_col )
+        const uint32_t col_n = col_neurons_[ col_id ];
+        const SynapseStorageFormat col_fmt = col_formats_[ col_id ];
+        if ( topo.n_neurons != col_n )
         {
             return Status( Errc::Invalid, "column topology n_neurons mismatch" );
         }
         AdexTier1Topology empty_topo{};
-        const Status empty_st = make_empty_topology( cfg.neurons_per_col, empty_topo );
+        const Status empty_st = make_empty_topology( col_n, empty_topo );
         if ( !empty_st.ok() )
         {
             return empty_st;
@@ -701,35 +770,43 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return st;
         }
-        st = event_states_[ col_id ].init( cfg.neurons_per_col, ev_cfg );
+        st = event_states_[ col_id ].init( col_n, ev_cfg );
         if ( !st.ok() )
         {
             return st;
         }
-        if ( cfg.syn_format == SynapseStorageFormat::Bin1bU16Col )
+        if ( col_fmt == SynapseStorageFormat::Bin1bU16Col )
         {
             return bin1b_csrs_[ col_id ].init_from_topology( topo, cfg.compact_weight_scale_pa );
         }
-        if ( cfg.syn_format == SynapseStorageFormat::Int4U16Col )
+        if ( col_fmt == SynapseStorageFormat::Int4U16Col )
         {
             return int4_csrs_[ col_id ].init_from_topology( topo, cfg.compact_weight_scale_pa );
         }
-        return Status{};
+        return Status( Errc::Invalid, "unsupported column synapse format" );
     }
 
     Status ModularCortexEngine::init_columns(
         const ModularCortexConfig& cfg,
         const std::vector<AdexTier1Topology>& col_topologies ) noexcept
     {
-        if ( cfg.syn_format != SynapseStorageFormat::Bin1bU16Col &&
-             cfg.syn_format != SynapseStorageFormat::Int4U16Col )
-        {
-            return Status( Errc::Invalid,
-                           "runtime engine supports only Bin1bU16Col or Int4U16Col on CoolPi 4 GB" );
-        }
         if ( col_topologies.size() != static_cast<size_t>( cfg.num_columns ) )
         {
             return Status( Errc::Invalid, "col_topologies size must match num_columns" );
+        }
+        bool has_bin1b = false;
+        bool has_int4 = false;
+        for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+        {
+            const SynapseStorageFormat col_fmt = col_formats_[ c ];
+            if ( !is_compact_synapse_format( col_fmt ) )
+            {
+                return Status(
+                    Errc::Invalid,
+                    "runtime engine supports only Bin1bU16Col or Int4U16Col on CoolPi 4 GB" );
+            }
+            has_bin1b = has_bin1b || ( col_fmt == SynapseStorageFormat::Bin1bU16Col );
+            has_int4 = has_int4 || ( col_fmt == SynapseStorageFormat::Int4U16Col );
         }
 
         try
@@ -740,11 +817,11 @@ inline namespace BIOCORE_FLAVOUR_NS
             {
                 event_states_.emplace_back();
             }
-            if ( cfg.syn_format == SynapseStorageFormat::Bin1bU16Col )
+            if ( has_bin1b )
             {
                 bin1b_csrs_.resize( cfg.num_columns );
             }
-            if ( cfg.syn_format == SynapseStorageFormat::Int4U16Col )
+            if ( has_int4 )
             {
                 int4_csrs_.resize( cfg.num_columns );
             }
@@ -754,16 +831,15 @@ inline namespace BIOCORE_FLAVOUR_NS
             return Status( Errc::NoMemory, "out of memory allocating modular columns" );
         }
 
-        AdexSoaConfig soa_cfg{};
-        soa_cfg.n_neurons = cfg.neurons_per_col;
-        soa_cfg.dt_ms = cfg.dt_ms;
-        soa_cfg.enable_weyl_phase = cfg.enable_weyl_phase;
-
         EventTickConfig ev_cfg{};
         ev_cfg.dt_ms = cfg.dt_ms;
 
         for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
         {
+            AdexSoaConfig soa_cfg{};
+            soa_cfg.n_neurons = col_neurons_[ c ];
+            soa_cfg.dt_ms = cfg.dt_ms;
+            soa_cfg.enable_weyl_phase = cfg.enable_weyl_phase;
             const Status st = init_single_column( c, cfg, soa_cfg, ev_cfg, col_topologies[ c ] );
             if ( !st.ok() )
             {
@@ -777,8 +853,7 @@ inline namespace BIOCORE_FLAVOUR_NS
                                                  const std::vector<uint32_t>& ec_row_ptr,
                                                  const std::vector<uint64_t>& ec_entries ) noexcept
     {
-        const size_t total_n =
-            static_cast<size_t>( cfg.num_columns ) * static_cast<size_t>( cfg.neurons_per_col );
+        const size_t total_n = static_cast<size_t>( budget_.total_neurons );
         if ( ec_row_ptr.empty() && ec_entries.empty() )
         {
             try
@@ -805,7 +880,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         for ( const uint64_t raw : ec_entries )
         {
             const EcRouteFields f = unpack_ec_route64( raw );
-            if ( f.column_id >= cfg.num_columns || f.local_post >= cfg.neurons_per_col )
+            if ( f.column_id >= cfg.num_columns || f.local_post >= col_neurons_[ f.column_id ] )
             {
                 return Status( Errc::Invalid, "EC route target column or local_post out of range" );
             }
@@ -843,6 +918,18 @@ inline namespace BIOCORE_FLAVOUR_NS
         staged.cfg_ = cfg;
         staged.budget_ = validated_budget;
 
+        size_t running_offset = 0u;
+        uint32_t max_col_n = 0u;
+        for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+        {
+            const uint32_t col_n = resolve_column_neurons( cfg, c );
+            staged.col_neurons_[ c ] = col_n;
+            staged.col_formats_[ c ] = resolve_column_format( cfg, c );
+            staged.col_offsets_[ c ] = running_offset;
+            running_offset += static_cast<size_t>( col_n );
+            max_col_n = std::max( max_col_n, col_n );
+        }
+
         st = staged.init_columns( cfg, col_topologies );
         if ( !st.ok() )
         {
@@ -854,16 +941,16 @@ inline namespace BIOCORE_FLAVOUR_NS
             return st;
         }
 
-        const size_t ring_len =
-            static_cast<size_t>( kEcDelayRingSlots ) * static_cast<size_t>( cfg.neurons_per_col );
         try
         {
             staged.delay_rings_.resize( cfg.num_columns );
             for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
             {
+                const size_t ring_len = static_cast<size_t>( kEcDelayRingSlots ) *
+                                        static_cast<size_t>( staged.col_neurons_[ c ] );
                 staged.delay_rings_[ c ].assign( ring_len, 0.0f );
             }
-            staged.scratch_post_currents_.assign( cfg.neurons_per_col, 0.0f );
+            staged.scratch_post_currents_.assign( max_col_n, 0.0f );
         }
         catch ( const std::bad_alloc& )
         {
@@ -891,7 +978,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return Status( Errc::Invalid, "ModularCortexEngine not ready; init or reset required" );
         }
-        if ( col_id >= cfg_.num_columns || local_neuron >= cfg_.neurons_per_col )
+        if ( col_id >= cfg_.num_columns || local_neuron >= col_neurons_[ col_id ] )
         {
             return Status( Errc::Invalid, "column or local_neuron out of range" );
         }
@@ -925,16 +1012,17 @@ inline namespace BIOCORE_FLAVOUR_NS
             return Status( Errc::Invalid, "ModularCortexEngine container size mismatch" );
         }
         const uint32_t slot = static_cast<uint32_t>( tick_index_ & ( kEcDelayRingSlots - 1u ) );
-        const size_t n_col = static_cast<size_t>( cfg_.neurons_per_col );
-        const size_t base = static_cast<size_t>( slot ) * n_col;
-        const size_t req_ring = static_cast<size_t>( kEcDelayRingSlots ) * n_col;
         for ( uint32_t c = 0u; c < cfg_.num_columns; ++c )
         {
+            const uint32_t col_n_u32 = col_neurons_[ c ];
+            const size_t n_col = static_cast<size_t>( col_n_u32 );
+            const size_t base = static_cast<size_t>( slot ) * n_col;
+            const size_t req_ring = static_cast<size_t>( kEcDelayRingSlots ) * n_col;
             if ( !columns_[ c ].initialized() || delay_rings_[ c ].size() != req_ring )
             {
                 return Status( Errc::Invalid, "ModularCortexEngine column state corrupted" );
             }
-            for ( uint32_t n = 0u; n < cfg_.neurons_per_col; ++n )
+            for ( uint32_t n = 0u; n < col_n_u32; ++n )
             {
                 if ( !std::isfinite( delay_rings_[ c ][ base + n ] ) )
                 {
@@ -949,11 +1037,12 @@ inline namespace BIOCORE_FLAVOUR_NS
         const uint32_t col_id, uint32_t& out_delivered ) noexcept
     {
         const uint32_t slot = static_cast<uint32_t>( tick_index_ & ( kEcDelayRingSlots - 1u ) );
-        const size_t n_col = static_cast<size_t>( cfg_.neurons_per_col );
+        const uint32_t col_n_u32 = col_neurons_[ col_id ];
+        const size_t n_col = static_cast<size_t>( col_n_u32 );
         const size_t base = static_cast<size_t>( slot ) * n_col;
         std::vector<float>& ring = delay_rings_[ col_id ];
         uint32_t delivered = 0u;
-        for ( uint32_t n = 0u; n < cfg_.neurons_per_col; ++n )
+        for ( uint32_t n = 0u; n < col_n_u32; ++n )
         {
             const float cur = ring[ base + n ];
             if ( cur == 0.0f )
@@ -984,12 +1073,18 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return Status{};
         }
+        const uint32_t col_n_u32 = col_neurons_[ col_id ];
+        const SynapseStorageFormat col_fmt = col_formats_[ col_id ];
+        if ( !is_compact_synapse_format( col_fmt ) )
+        {
+            return Status( Errc::Invalid, "unsupported column synapse format" );
+        }
         Status st = Status{};
-        if ( cfg_.syn_format == SynapseStorageFormat::Bin1bU16Col )
+        if ( col_fmt == SynapseStorageFormat::Bin1bU16Col )
         {
             st = bin1b_csrs_[ col_id ].accumulate_for_spikes( spikes, scratch_post_currents_ );
         }
-        if ( cfg_.syn_format == SynapseStorageFormat::Int4U16Col )
+        if ( col_fmt == SynapseStorageFormat::Int4U16Col )
         {
             st = int4_csrs_[ col_id ].accumulate_for_spikes( spikes, scratch_post_currents_ );
         }
@@ -997,7 +1092,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return st;
         }
-        for ( uint32_t n = 0u; n < cfg_.neurons_per_col; ++n )
+        for ( uint32_t n = 0u; n < col_n_u32; ++n )
         {
             const float cur = scratch_post_currents_[ n ];
             if ( cur != 0.0f )
@@ -1024,7 +1119,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return Status{};
         }
-        if ( f.column_id >= cfg_.num_columns || f.local_post >= cfg_.neurons_per_col )
+        if ( f.column_id >= cfg_.num_columns || f.local_post >= col_neurons_[ f.column_id ] )
         {
             return Status( Errc::Invalid, "EC route target out of bounds" );
         }
@@ -1032,7 +1127,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         const uint32_t target_slot =
             static_cast<uint32_t>( ( tick_index_ + eff_delay ) & ( kEcDelayRingSlots - 1u ) );
         const size_t ring_idx = ( static_cast<size_t>( target_slot ) *
-                                  static_cast<size_t>( cfg_.neurons_per_col ) ) +
+                                  static_cast<size_t>( col_neurons_[ f.column_id ] ) ) +
                                 static_cast<size_t>( f.local_post );
         const float w_pa = static_cast<float>( f.weight_q ) / kAdexQScale;
         if ( !accum_ring_current_sat( delay_rings_[ f.column_id ][ ring_idx ], w_pa, out_sat_flag ) )
@@ -1062,13 +1157,13 @@ inline namespace BIOCORE_FLAVOUR_NS
         {
             return Status{};
         }
-        const size_t col_offset =
-            static_cast<size_t>( col_id ) * static_cast<size_t>( cfg_.neurons_per_col );
+        const uint32_t col_n_u32 = col_neurons_[ col_id ];
+        const size_t col_offset = col_offsets_[ col_id ];
         uint32_t dispatched = 0u;
 
         for ( const uint32_t local_pre : spikes )
         {
-            if ( local_pre >= cfg_.neurons_per_col )
+            if ( local_pre >= col_n_u32 )
             {
                 continue;
             }
@@ -1167,6 +1262,33 @@ inline namespace BIOCORE_FLAVOUR_NS
         dirty_tracker_.reset();
         tick_index_ = 0uLL;
         faulted_ = false;
+    }
+
+    uint32_t ModularCortexEngine::column_neurons( uint32_t col_id ) const noexcept
+    {
+        if ( !initialized_ || col_id >= cfg_.num_columns || col_id >= kModularMaxColumns )
+        {
+            return 0u;
+        }
+        return col_neurons_[ col_id ];
+    }
+
+    SynapseStorageFormat ModularCortexEngine::column_format( uint32_t col_id ) const noexcept
+    {
+        if ( !initialized_ || col_id >= cfg_.num_columns || col_id >= kModularMaxColumns )
+        {
+            return cfg_.syn_format;
+        }
+        return col_formats_[ col_id ];
+    }
+
+    size_t ModularCortexEngine::column_global_offset( uint32_t col_id ) const noexcept
+    {
+        if ( !initialized_ || col_id >= cfg_.num_columns || col_id >= kModularMaxColumns )
+        {
+            return 0u;
+        }
+        return col_offsets_[ col_id ];
     }
 
     const AdexTier1SoaCore* ModularCortexEngine::column_core( uint32_t col_id ) const noexcept
