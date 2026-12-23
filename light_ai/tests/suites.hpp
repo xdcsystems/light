@@ -101,6 +101,7 @@ void test_rtsp_jitter_threads( TestRun& t );
 void test_telemetry( TestRun& t );
 void test_da_stdp_math( TestRun& t );
 void test_basal_ganglia( TestRun& t );
+void test_bg_arbiter_stn_sbf( TestRun& t );
 void test_adex_tier1( TestRun& t );
 void test_adex_tier1_soa( TestRun& t );
 void test_adex_tier1_event_qos( TestRun& t );

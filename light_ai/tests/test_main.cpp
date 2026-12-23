@@ -105,6 +105,7 @@ int main( int argc, char** argv )
         { "biocore_ion_soak_2h", &test_biocore_ion_soak_2h },
         { "da_stdp_math", &test_da_stdp_math },
         { "basal_ganglia", &test_basal_ganglia },
+        { "bg_arbiter_stn_sbf", &test_bg_arbiter_stn_sbf },
         { "adex_tier1", &test_adex_tier1 },
         { "adex_tier1_soa", &test_adex_tier1_soa },
         { "adex_tier1_event_qos", &test_adex_tier1_event_qos },
