@@ -358,7 +358,6 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
         src/core/bion_format.cpp
         src/core/bion_format_v16.cpp
         src/core/bion_sidecar.cpp
-    src/core/bion_sidecar.cpp
         src/core/crc32c.cpp
         src/core/audit_log.cpp
     )
@@ -371,7 +370,6 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
         src/core/bion_format.cpp
         src/core/bion_format_v16.cpp
         src/core/bion_sidecar.cpp
-    src/core/bion_sidecar.cpp
         src/core/crc32c.cpp
         src/core/audit_log.cpp
     )

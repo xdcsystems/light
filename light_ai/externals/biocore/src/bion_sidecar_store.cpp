@@ -11,8 +11,10 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
@@ -29,7 +31,9 @@ namespace
 {
     constexpr uint32_t kMaxEintrRetries = 64u;
     constexpr size_t kSidecarPathBufBytes = 1024u;
+    constexpr std::string_view kWorstCaseShardTmpName = "shard_509_g18446744073709551615.bin.tmp";
     using PathBuf = std::array<char, kSidecarPathBufBytes>;
+    using RealPathBuf = std::array<char, PATH_MAX>;
 
     bool has_nul( const std::string_view sv ) noexcept
     {
@@ -66,6 +70,176 @@ namespace
              ( b == "/" || a[b.size()] == '/' ) )
         {
             return true;
+        }
+        return false;
+    }
+
+    bool append_path_component( RealPathBuf& out, size_t& out_len, const std::string_view comp ) noexcept
+    {
+        if ( comp.empty() || comp == "." )
+        {
+            return true;
+        }
+        if ( comp == ".." )
+        {
+            while ( out_len > 1u && out[out_len - 1u] != '/' )
+            {
+                --out_len;
+            }
+            if ( out_len > 1u )
+            {
+                --out_len;
+            }
+            out[out_len] = '\0';
+            return true;
+        }
+        const size_t need_sep = ( out_len > 1u ) ? 1u : 0u;
+        if ( comp.size() + need_sep >= out.size() - out_len )
+        {
+            return false;
+        }
+        if ( need_sep != 0u )
+        {
+            out[out_len] = '/';
+            ++out_len;
+        }
+        std::memcpy( out.data() + out_len, comp.data(), comp.size() );
+        out_len += comp.size();
+        out[out_len] = '\0';
+        return true;
+    }
+
+    bool normalize_tail_into( const std::string_view base_real,
+                              const std::string_view tail,
+                              RealPathBuf& out ) noexcept
+    {
+        if ( base_real.empty() || base_real.size() >= out.size() )
+        {
+            return false;
+        }
+        const std::string_view clean_base = strip_trailing_slashes( base_real );
+        std::memcpy( out.data(), clean_base.data(), clean_base.size() );
+        size_t out_len = clean_base.size();
+        out[out_len] = '\0';
+        size_t pos = 0u;
+        while ( pos < tail.size() )
+        {
+            while ( pos < tail.size() && tail[pos] == '/' )
+            {
+                ++pos;
+            }
+            const size_t start = pos;
+            while ( pos < tail.size() && tail[pos] != '/' )
+            {
+                ++pos;
+            }
+            if ( pos > start && !append_path_component( out, out_len, tail.substr( start, pos - start ) ) )
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool make_abs_path( const std::string_view raw, RealPathBuf& out, size_t& out_len ) noexcept
+    {
+        if ( raw.empty() || has_nul( raw ) )
+        {
+            return false;
+        }
+        if ( raw.front() == '/' )
+        {
+            if ( raw.size() >= out.size() )
+            {
+                return false;
+            }
+            std::memcpy( out.data(), raw.data(), raw.size() );
+            out[raw.size()] = '\0';
+            out_len = raw.size();
+            return true;
+        }
+        if ( ::getcwd( out.data(), out.size() ) == nullptr )
+        {
+            return false;
+        }
+        const size_t cwd_len = std::strlen( out.data() );
+        const size_t need_sep = ( cwd_len > 0u && out[cwd_len - 1u] != '/' ) ? 1u : 0u;
+        if ( raw.size() + need_sep >= out.size() - cwd_len )
+        {
+            return false;
+        }
+        size_t pos = cwd_len;
+        if ( need_sep != 0u )
+        {
+            out[pos] = '/';
+            ++pos;
+        }
+        std::memcpy( out.data() + pos, raw.data(), raw.size() );
+        pos += raw.size();
+        out[pos] = '\0';
+        out_len = pos;
+        return true;
+    }
+
+    int try_resolve_prefix( RealPathBuf& work,
+                            const size_t abs_len,
+                            const size_t prefix_len,
+                            RealPathBuf& out ) noexcept
+    {
+        RealPathBuf ancestor_real {};
+        const char saved = work[prefix_len];
+        work[prefix_len] = '\0';
+        const bool resolved = ( ::realpath( work.data(), ancestor_real.data() ) != nullptr );
+        const int err = errno;
+        work[prefix_len] = saved;
+        if ( !resolved )
+        {
+            return ( err == ENOENT || err == ENOTDIR ) ? 0 : -1;
+        }
+        const std::string_view tail( work.data() + prefix_len, abs_len - prefix_len );
+        if ( !normalize_tail_into( ancestor_real.data(), tail, out ) )
+        {
+            return -1;
+        }
+        if ( ::realpath( out.data(), ancestor_real.data() ) != nullptr )
+        {
+            out = ancestor_real;
+            return 1;
+        }
+        return ( errno == ENOENT || errno == ENOTDIR ) ? 1 : -1;
+    }
+
+    bool resolve_ancestor_and_normalize( const std::string_view raw, RealPathBuf& out ) noexcept
+    {
+        RealPathBuf work {};
+        size_t abs_len = 0u;
+        if ( !make_abs_path( raw, work, abs_len ) )
+        {
+            return false;
+        }
+        if ( ::realpath( work.data(), out.data() ) != nullptr )
+        {
+            return true;
+        }
+        if ( errno != ENOENT && errno != ENOTDIR )
+        {
+            return false;
+        }
+        size_t split = abs_len;
+        while ( split > 0u )
+        {
+            const size_t slash = std::string_view( work.data(), split ).rfind( '/' );
+            if ( slash == std::string_view::npos )
+            {
+                return false;
+            }
+            const size_t prefix_len = ( slash == 0u ) ? 1u : slash;
+            const int rc = try_resolve_prefix( work, abs_len, prefix_len, out );
+            if ( rc != 0 )
+            {
+                return rc > 0;
+            }
+            split = slash;
         }
         return false;
     }
@@ -259,7 +433,7 @@ namespace
 
     Status fsync_dir( const char* const dir_path ) noexcept
     {
-        const light_ai::platform::UniqueFd dir_fd( open_retry( dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0 ) );
+        const light_ai::platform::UniqueFd dir_fd( open_retry( dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0 ) );
         if ( !dir_fd.valid() )
         {
             return errno_status( Errc::Failed, "bion_sidecar_store open dir failed", errno );
@@ -390,26 +564,67 @@ namespace biocore
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store invalid directory path" );
             }
-            if ( !cfg.emmc_backup_dir.empty() && paths_overlap( cfg.nvme_sidecar_dir, cfg.emmc_backup_dir ) )
-            {
-                return make_status( Errc::Invalid, "bion_sidecar_store forbids sidecar writes inside emmc_backup_dir" );
-            }
-            PathBuf probe {};
-            if ( !join_path_buf( cfg.nvme_sidecar_dir, "manifest_B.bin.tmp", probe ) )
+            const std::string_view lstat_sv = strip_trailing_slashes( cfg.nvme_sidecar_dir );
+            RealPathBuf lstat_buf {};
+            if ( lstat_sv.size() >= lstat_buf.size() )
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir path too long" );
             }
-            struct stat st {};
-            if ( ::stat( cfg.nvme_sidecar_dir.c_str(), &st ) != 0 || !S_ISDIR( st.st_mode ) )
+            std::memcpy( lstat_buf.data(), lstat_sv.data(), lstat_sv.size() );
+            lstat_buf[lstat_sv.size()] = '\0';
+            struct stat lst {};
+            if ( ::lstat( lstat_buf.data(), &lst ) != 0 )
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir does not exist" );
+            }
+            if ( S_ISLNK( lst.st_mode ) )
+            {
+                return make_status( Errc::Invalid, "bion_sidecar_store forbids symlink nvme_sidecar_dir" );
+            }
+            if ( !S_ISDIR( lst.st_mode ) )
+            {
+                return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir is not a directory" );
+            }
+            RealPathBuf canon_nvme {};
+            if ( ::realpath( cfg.nvme_sidecar_dir.c_str(), canon_nvme.data() ) == nullptr )
+            {
+                return errno_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir realpath failed", errno );
+            }
+            if ( !cfg.emmc_backup_dir.empty() )
+            {
+                RealPathBuf canon_emmc {};
+                if ( !resolve_ancestor_and_normalize( cfg.emmc_backup_dir, canon_emmc ) )
+                {
+                    return make_status( Errc::Invalid, "bion_sidecar_store emmc_backup_dir canonicalize failed" );
+                }
+                if ( paths_overlap( canon_nvme.data(), canon_emmc.data() ) )
+                {
+                    return make_status( Errc::Invalid,
+                                        "bion_sidecar_store forbids sidecar writes inside emmc_backup_dir" );
+                }
+            }
+            PathBuf probe {};
+            if ( !join_path_buf( canon_nvme.data(), kWorstCaseShardTmpName, probe ) )
+            {
+                return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir path too long" );
+            }
+            BionSidecarStoreConfig next_cfg {};
+            try
+            {
+                next_cfg.nvme_sidecar_dir.assign( canon_nvme.data() );
+                next_cfg.emmc_backup_dir = cfg.emmc_backup_dir;
+                next_cfg.ping_pong_half_bytes = cfg.ping_pong_half_bytes;
+            }
+            catch ( const std::bad_alloc& )
+            {
+                return make_status( Errc::NoMemory, "bion_sidecar_store config allocation failed" );
             }
             const Status pp_st = ping_pong_.init( cfg.ping_pong_half_bytes );
             if ( !pp_st.ok() )
             {
                 return pp_st;
             }
-            config_ = cfg;
+            config_ = std::move( next_cfg );
             dirty_shards_written_ = 0uLL;
             dirty_bytes_written_ = 0uLL;
             initialized_ = true;
@@ -484,7 +699,7 @@ namespace biocore
 
         Status BionSidecarStore::commit_manifest_slot_atomic( const BionSlotId slot,
                                                               const bion::SidecarManifest& manifest,
-                                                              uint32_t& out_manifest_crc32c ) noexcept
+                                                              uint32_t& out_manifest_crc32c ) const noexcept
         {
             if ( !initialized_ )
             {
@@ -494,9 +709,11 @@ namespace biocore
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store manifest slot must be SlotA or SlotB" );
             }
-            std::vector<uint8_t> wire_bytes;
+            std::array<uint8_t, bion::kSidecarMaxManifestBytes> wire_buf {};
+            size_t wire_len = 0u;
             uint32_t manifest_crc = 0u;
-            const Status ser_st = bion::serialize_sidecar_manifest( manifest, wire_bytes, manifest_crc );
+            const Status ser_st = bion::serialize_sidecar_manifest_into(
+                manifest, wire_buf.data(), wire_buf.size(), wire_len, manifest_crc );
             if ( !ser_st.ok() )
             {
                 return ser_st;
@@ -508,34 +725,14 @@ namespace biocore
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store manifest path too long" );
             }
-            const uint8_t* write_ptr = wire_bytes.data();
-            size_t write_len = wire_bytes.size();
-            bool staged_in_ping_pong = false;
-            if ( wire_bytes.size() <= ping_pong_.half_capacity() )
-            {
-                uint32_t staged_idx = 0u;
-                const Status stage_st = ping_pong_.stage_dirty_payload(
-                    wire_bytes.data(), static_cast<uint32_t>( wire_bytes.size() ), staged_idx );
-                if ( !stage_st.ok() )
-                {
-                    return stage_st;
-                }
-                write_ptr = ping_pong_.staging_data();
-                write_len = ping_pong_.staging_size();
-                staged_in_ping_pong = true;
-            }
             const Status wst = atomic_write_file( config_.nvme_sidecar_dir.c_str(),
                                                   tmp_path.data(),
                                                   final_path.data(),
-                                                  write_ptr,
-                                                  write_len );
+                                                  wire_buf.data(),
+                                                  wire_len );
             if ( !wst.ok() )
             {
                 return wst;
-            }
-            if ( staged_in_ping_pong )
-            {
-                ping_pong_.flip_active();
             }
             out_manifest_crc32c = manifest_crc;
             return {};
@@ -633,7 +830,8 @@ namespace biocore
                 return pin_st;
             }
             if ( parsed.header.shard_count != meta_r3.shard_count ||
-                 parsed.header.total_neurons != meta_r3.total_neurons )
+                 parsed.header.total_neurons != meta_r3.total_neurons ||
+                 parsed.header.max_neurons_per_shard != static_cast<uint32_t>( meta_r3.max_neurons_per_shard ) )
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store manifest topology mismatch with r3 meta" );
             }
@@ -673,6 +871,12 @@ namespace biocore
             if ( primary_bion.source != RecoverySource::SlotA && primary_bion.source != RecoverySource::SlotB )
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store invalid primary recovery source" );
+            }
+            const BionSlotId expected_slot =
+                ( primary_bion.source == RecoverySource::SlotA ) ? BionSlotId::SlotA : BionSlotId::SlotB;
+            if ( primary_bion.active_slot != expected_slot )
+            {
+                return make_status( Errc::Invalid, "bion_sidecar_store primary active_slot mismatches source" );
             }
             bion::Tier1SchemaKind kind = bion::Tier1SchemaKind::Unknown;
             if ( primary_bion.format_tag == bion::BionFormatTag::V16 )
@@ -726,11 +930,18 @@ namespace biocore
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store not initialized" );
             }
-            const light_ai::platform::UniqueDir dir( ::opendir( config_.nvme_sidecar_dir.c_str() ) );
+            light_ai::platform::UniqueFd dir_fd(
+                open_retry( config_.nvme_sidecar_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0 ) );
+            if ( !dir_fd.valid() )
+            {
+                return errno_status( Errc::Failed, "bion_sidecar_store open dir failed", errno );
+            }
+            const light_ai::platform::UniqueDir dir( ::fdopendir( dir_fd.get() ) );
             if ( !dir.valid() )
             {
-                return errno_status( Errc::Failed, "bion_sidecar_store opendir failed", errno );
+                return errno_status( Errc::Failed, "bion_sidecar_store fdopendir failed", errno );
             }
+            static_cast<void>( dir_fd.release() );
             uint32_t removed = 0u;
             const dirent* ent = ::readdir( dir.get() );
             while ( ent != nullptr )

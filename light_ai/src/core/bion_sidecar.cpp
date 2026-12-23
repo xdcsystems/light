@@ -275,10 +275,16 @@ namespace bion
         return {};
     }
 
-    Status serialize_sidecar_manifest( const SidecarManifest& manifest,
-                                       std::vector<uint8_t>& out_bytes,
-                                       uint32_t& out_manifest_crc32c ) noexcept
+    Status serialize_sidecar_manifest_into( const SidecarManifest& manifest,
+                                            uint8_t* const out_buf,
+                                            const size_t out_cap,
+                                            size_t& out_size,
+                                            uint32_t& out_manifest_crc32c ) noexcept
     {
+        if ( out_buf == nullptr )
+        {
+            return make_status( Errc::Invalid, "sidecar manifest output buffer is null" );
+        }
         const Status vst = validate_sidecar_manifest( manifest );
         if ( !vst.ok() )
         {
@@ -286,31 +292,60 @@ namespace bion
         }
         const size_t total_len =
             kSidecarManifestHeaderBytes + ( manifest.entries.size() * kSidecarShardEntryBytes );
+        if ( total_len > out_cap )
+        {
+            return make_status( Errc::Invalid, "sidecar manifest output buffer too small" );
+        }
+        for ( size_t i = 0u; i < manifest.entries.size(); ++i )
+        {
+            const size_t off = kSidecarManifestHeaderBytes + ( i * kSidecarShardEntryBytes );
+            encode_shard_entry_le( manifest.entries[i], out_buf + off );
+        }
+        SidecarManifestHeader hdr = manifest.header;
+        const size_t entries_bytes = manifest.entries.size() * kSidecarShardEntryBytes;
+        hdr.entries_crc32c =
+            ( entries_bytes > 0u ) ? core::crc32c( out_buf + kSidecarManifestHeaderBytes, entries_bytes ) : 0u;
+        hdr.manifest_crc32c = 0u;
+        encode_manifest_header_le( hdr, out_buf );
+        hdr.manifest_crc32c = compute_manifest_crc32c_from_wire( out_buf, total_len );
+        write_le32( out_buf + 44, hdr.manifest_crc32c );
+
+        out_size = total_len;
+        out_manifest_crc32c = hdr.manifest_crc32c;
+        return {};
+    }
+
+    Status serialize_sidecar_manifest( const SidecarManifest& manifest,
+                                       std::vector<uint8_t>& out_bytes,
+                                       uint32_t& out_manifest_crc32c ) noexcept
+    {
+        if ( manifest.entries.size() > kSidecarMaxShards ||
+             manifest.header.shard_count != manifest.entries.size() )
+        {
+            return validate_sidecar_manifest( manifest );
+        }
+        const size_t total_len =
+            kSidecarManifestHeaderBytes + ( manifest.entries.size() * kSidecarShardEntryBytes );
         std::vector<uint8_t> staged;
         try
         {
-            staged.assign( total_len, uint8_t { 0u } );
+            staged.resize( total_len );
         }
         catch ( const std::bad_alloc& )
         {
             return make_status( Errc::NoMemory, "sidecar manifest serialization out of memory" );
         }
-        for ( size_t i = 0u; i < manifest.entries.size(); ++i )
+        size_t written = 0u;
+        uint32_t manifest_crc = 0u;
+        const Status st = serialize_sidecar_manifest_into(
+            manifest, staged.data(), staged.size(), written, manifest_crc );
+        if ( !st.ok() )
         {
-            const size_t off = kSidecarManifestHeaderBytes + ( i * kSidecarShardEntryBytes );
-            encode_shard_entry_le( manifest.entries[i], staged.data() + off );
+            return st;
         }
-        SidecarManifestHeader hdr = manifest.header;
-        const size_t entries_bytes = manifest.entries.size() * kSidecarShardEntryBytes;
-        hdr.entries_crc32c =
-            ( entries_bytes > 0u ) ? core::crc32c( staged.data() + kSidecarManifestHeaderBytes, entries_bytes ) : 0u;
-        hdr.manifest_crc32c = 0u;
-        encode_manifest_header_le( hdr, staged.data() );
-        hdr.manifest_crc32c = compute_manifest_crc32c_from_wire( staged.data(), staged.size() );
-        write_le32( staged.data() + 44, hdr.manifest_crc32c );
-
+        staged.resize( written );
         out_bytes.swap( staged );
-        out_manifest_crc32c = hdr.manifest_crc32c;
+        out_manifest_crc32c = manifest_crc;
         return {};
     }
 

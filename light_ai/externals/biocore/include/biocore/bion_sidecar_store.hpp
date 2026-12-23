@@ -65,7 +65,7 @@ namespace biocore
             // Atomically commits manifest_A.bin or manifest_B.bin pinned to bion_generation_id.
             Status commit_manifest_slot_atomic( BionSlotId slot,
                                                 const bion::SidecarManifest& manifest,
-                                                uint32_t& out_manifest_crc32c ) noexcept;
+                                                uint32_t& out_manifest_crc32c ) const noexcept;
 
             // Reads and CRC32C-verifies a single shard into caller's buffer (zero error-path mutation).
             Status read_and_verify_shard( const bion::SidecarShardEntry& entry,

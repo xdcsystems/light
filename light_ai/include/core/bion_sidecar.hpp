@@ -101,6 +101,11 @@ namespace bion
                                          uint64_t manifest_generation_id,
                                          uint32_t max_neurons_per_shard ) noexcept;
     Status validate_sidecar_manifest( const SidecarManifest& manifest ) noexcept;
+    Status serialize_sidecar_manifest_into( const SidecarManifest& manifest,
+                                            uint8_t* out_buf,
+                                            size_t out_cap,
+                                            size_t& out_size,
+                                            uint32_t& out_manifest_crc32c ) noexcept;
     Status serialize_sidecar_manifest( const SidecarManifest& manifest,
                                        std::vector<uint8_t>& out_bytes,
                                        uint32_t& out_manifest_crc32c ) noexcept;

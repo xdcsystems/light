@@ -462,6 +462,132 @@ namespace
         CHECK( t, rejected_bion > 70000u );
         CHECK( t, rejected_manifest > 20000u );
     }
+    void test_emmc_guard_canonical_and_symlinks( TestRun& t )
+    {
+        namespace fs = std::filesystem;
+        const std::string base = "/tmp/light_ai_bion_v16_r3_guard_" + std::to_string( ::getpid() );
+        std::error_code ec;
+        fs::remove_all( base, ec );
+        const std::string nvme_dir = base + "/nvme_sidecar";
+        const std::string emmc_dir = base + "/emmc_backup";
+        const std::string sub_dir = nvme_dir + "/sub";
+        fs::create_directories( sub_dir, ec );
+        fs::create_directories( emmc_dir, ec );
+        CHECK( t, !ec );
+
+        biocore::BionSidecarStore store;
+        // (a) '..' traversal into emmc_backup_dir rejected
+        CHECK( t, !store.init( { nvme_dir + "/../emmc_backup", emmc_dir, 4096u } ).ok() );
+        CHECK( t, !store.init( { nvme_dir, emmc_dir + "/../nvme_sidecar", 4096u } ).ok() );
+
+        // (b) '//' duplicate slashes and '.' segments resolving into emmc_backup_dir rejected
+        CHECK( t, !store.init( { base + "//./emmc_backup//.", emmc_dir, 4096u } ).ok() );
+        CHECK( t, !store.init( { nvme_dir + "/./", nvme_dir, 4096u } ).ok() );
+
+        // (c) Symlink nvme_sidecar_dir pointing into emmc_backup_dir (and symlink parent) rejected
+        const std::string link_emmc = base + "/link_to_emmc";
+        const std::string link_escape = nvme_dir + "/escape";
+        fs::create_directory_symlink( emmc_dir, link_emmc, ec );
+        CHECK( t, !ec );
+        fs::create_directory_symlink( emmc_dir, link_escape, ec );
+        CHECK( t, !ec );
+        CHECK( t, !store.init( { link_emmc, emmc_dir, 4096u } ).ok() );
+        CHECK( t, !store.init( { link_emmc + "/", emmc_dir, 4096u } ).ok() );
+        CHECK( t, !store.init( { link_escape, emmc_dir, 4096u } ).ok() );
+        const std::string emmc_child = emmc_dir + "/nested";
+        fs::create_directories( emmc_child, ec );
+        CHECK( t, !ec );
+        CHECK( t, !store.init( { link_emmc + "/nested", emmc_dir, 4096u } ).ok() );
+
+        // (d) Non-existent emmc_backup_dir whose ancestor/canonical path overlaps nvme_sidecar_dir rejected
+        CHECK( t, !store.init( { nvme_dir, nvme_dir + "/future_emmc/sub", 4096u } ).ok() );
+        CHECK( t, !store.init( { sub_dir, nvme_dir + "/nonexistent/../sub", 4096u } ).ok() );
+
+        // (h) Near-1024-byte directory path rejected eagerly in init() (39-byte worst-case shard tmp probe)
+        std::string long_dir = base;
+        while ( long_dir.size() < 988u )
+        {
+            long_dir += "/d0123456789abcdef0123456789abcdef";
+        }
+        fs::create_directories( long_dir, ec );
+        CHECK( t, !ec );
+        CHECK( t, !store.init( { long_dir, emmc_dir, 4096u } ).ok() );
+
+        fs::remove_all( base, ec );
+    }
+
+    void test_fix1_manifest_into_and_consistency( TestRun& t )
+    {
+        namespace fs = std::filesystem;
+        const std::string base = "/tmp/light_ai_bion_v16_r3_consist_" + std::to_string( ::getpid() );
+        std::error_code ec;
+        fs::remove_all( base, ec );
+        const std::string nvme_dir = base + "/nvme_sidecar";
+        const std::string emmc_dir = base + "/emmc_backup";
+        fs::create_directories( nvme_dir, ec );
+        fs::create_directories( emmc_dir, ec );
+        CHECK( t, !ec );
+
+        biocore::BionSidecarStore store;
+        CHECK( t, store.init( { nvme_dir, emmc_dir, 4096u } ).ok() );
+
+        const std::vector<uint8_t> payload( 128u, uint8_t { 0x5Au } );
+        bion::SidecarShardEntry entry {};
+        CHECK( t, store.write_dirty_shard_atomic( 0u, 1u, 400u, 33uLL, payload.data(),
+                                                  static_cast<uint32_t>( payload.size() ), entry ).ok() );
+
+        bion::SidecarManifest man {};
+        man.header.shard_count = 1u;
+        man.header.bion_generation_id = 33uLL;
+        man.header.struct_schema_hash = kTestSchemaHash;
+        man.header.total_neurons = 400u;
+        man.header.max_neurons_per_shard = 512u;
+        man.entries.push_back( entry );
+
+        // (g) serialize_sidecar_manifest_into roundtrip + buffer-too-small fail-closed
+        std::array<uint8_t, bion::kSidecarMaxManifestBytes> fixed_buf {};
+        size_t written = 0u;
+        uint32_t fixed_crc = 0u;
+        CHECK( t, bion::serialize_sidecar_manifest_into(
+                      man, fixed_buf.data(), fixed_buf.size(), written, fixed_crc ).ok() );
+        CHECK( t, written == bion::kSidecarManifestHeaderBytes + bion::kSidecarShardEntryBytes );
+        std::vector<uint8_t> vec_wire;
+        uint32_t vec_crc = 0u;
+        CHECK( t, bion::serialize_sidecar_manifest( man, vec_wire, vec_crc ).ok() );
+        CHECK( t, fixed_crc == vec_crc );
+        CHECK( t, vec_wire.size() == written );
+        CHECK( t, std::memcmp( fixed_buf.data(), vec_wire.data(), written ) == 0 );
+        size_t untouched_len = 777u;
+        uint32_t untouched_crc = 0x12345678u;
+        CHECK( t, !bion::serialize_sidecar_manifest_into(
+                      man, fixed_buf.data(), written - 1u, untouched_len, untouched_crc ).ok() );
+        CHECK( t, untouched_len == 777u );
+        CHECK( t, untouched_crc == 0x12345678u );
+
+        // (e) max_neurons_per_shard mismatch (manifest=512 vs r3 meta=600) rejected fail-closed
+        uint32_t commit_crc = 0u;
+        CHECK( t, store.commit_manifest_slot_atomic( biocore::BionSlotId::SlotA, man, commit_crc ).ok() );
+        const std::vector<uint8_t> bion_mismatch = build_v16_r3_image( 33uLL, 1u, 400u, commit_crc );
+        biocore::BionRecoveryResult primary {};
+        primary.source = biocore::RecoverySource::SlotA;
+        primary.active_slot = biocore::BionSlotId::SlotA;
+        primary.format_tag = bion::BionFormatTag::V16;
+        primary.generation_id = 33uLL;
+        primary.bytes = bion_mismatch;
+        biocore::BionSidecarRecoveryResult rec {};
+        CHECK( t, store.recover_paired_with_bion( primary, biocore::BionSlotId::None, nullptr, 0uLL, rec ).ok() );
+        CHECK( t, rec.action == biocore::SidecarRecoveryAction::ColdReinitFromSeed );
+
+        // (f) active_slot vs source mismatch rejected by recover_paired_with_bion
+        primary.source = biocore::RecoverySource::SlotA;
+        primary.active_slot = biocore::BionSlotId::SlotB;
+        CHECK( t, !store.recover_paired_with_bion( primary, biocore::BionSlotId::None, nullptr, 0uLL, rec ).ok() );
+        primary.source = biocore::RecoverySource::SlotB;
+        primary.active_slot = biocore::BionSlotId::SlotA;
+        CHECK( t, !store.recover_paired_with_bion( primary, biocore::BionSlotId::None, nullptr, 0uLL, rec ).ok() );
+
+        fs::remove_all( base, ec );
+    }
 }  // namespace
 
 void test_bion_v16_r3_sidecar( TestRun& t )
@@ -469,5 +595,7 @@ void test_bion_v16_r3_sidecar( TestRun& t )
     test_dual_read_r1_r2_r3( t );
     test_ping_pong_and_manifest_codec( t );
     test_sidecar_store_ab_rollback_and_emmc_contract( t );
+    test_emmc_guard_canonical_and_symlinks( t );
+    test_fix1_manifest_into_and_consistency( t );
     test_fast_fuzzer_100k_v16_r1_r2_r3_and_sidecar( t );
 }
