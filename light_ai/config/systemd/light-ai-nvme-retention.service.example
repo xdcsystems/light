@@ -1,0 +1,46 @@
+# config/systemd/light-ai-nvme-retention.service.example
+# Install to /etc/systemd/system/light-ai-nvme-retention.service alongside
+# light-ai-nvme-retention.timer. Runs A55 housekeeping only (never RT slice).
+[Unit]
+Description=light_ai Bio-AI NVMe Retention Cleanup (A55 Housekeeping)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=light-ai-core
+Group=light-ai
+UMask=0007
+ExecStart=/opt/light_ai/scripts/nvme_retention_cleanup.sh \
+  --target-dir /var/lib/light_ai/clips \
+  --ttl-hours 168 --max-usage-pct 80 --target-usage-pct 70
+AllowedCPUs=0-3
+CPUAffinity=0 1 2 3
+CPUQuota=10%
+IOSchedulingClass=idle
+Nice=19
+MemoryMax=32M
+MemorySwapMax=0
+TasksMax=16
+OOMScoreAdjust=900
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=
+ReadWritePaths=/var/lib/light_ai/clips

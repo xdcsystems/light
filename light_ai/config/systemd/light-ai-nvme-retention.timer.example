@@ -1,0 +1,15 @@
+# config/systemd/light-ai-nvme-retention.timer.example
+# Install to /etc/systemd/system/light-ai-nvme-retention.timer and enable via:
+#   systemctl enable --now light-ai-nvme-retention.timer
+[Unit]
+Description=light_ai Bio-AI NVMe Retention Cleanup Timer
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+Unit=light-ai-nvme-retention.service
+
+[Install]
+WantedBy=timers.target
