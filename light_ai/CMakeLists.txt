@@ -311,6 +311,20 @@ target_include_directories(vision_closed_loop_bench PRIVATE include)
 target_link_libraries(vision_closed_loop_bench PRIVATE light_ai::biocore_cpu)
 target_compile_options(vision_closed_loop_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(cognitive_kpi_bench
+    tools/cognitive_kpi_bench.cpp
+    src/vision/vision_microbench.cpp
+    src/vision/vision_latent_sdr.cpp
+    src/vision/vision_foa_loop.cpp
+    src/audio/voice_sdr_zipformer.cpp
+    src/core/audit_log.cpp
+    src/core/crc32c.cpp
+    src/core/status.cpp
+)
+target_include_directories(cognitive_kpi_bench PRIVATE include)
+target_link_libraries(cognitive_kpi_bench PRIVATE light_ai::biocore_cpu)
+target_compile_options(cognitive_kpi_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp
