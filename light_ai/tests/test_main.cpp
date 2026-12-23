@@ -113,6 +113,7 @@ int main( int argc, char** argv )
         { "modular_cortex_scale", &test_modular_cortex_scale },
         { "area_registry", &test_area_registry },
         { "ec_flags_online_elig", &test_ec_flags_online_elig },
+        { "ec_gini_allocator", &test_ec_gini_allocator },
         { "voice_sdr_zipformer", &test_voice_sdr_zipformer },
         { "ec_calib_sprt", &test_ec_index_calib_sprt },
         { "vision_latent_sdr", &test_vision_latent_sdr },

@@ -149,6 +149,7 @@ add_executable(light_ai_tests
     test_modular_cortex_scale.cpp
     test_area_registry.cpp
     test_ec_flags_online_elig.cpp
+    test_ec_gini_allocator.cpp
     test_voice_sdr_zipformer.cpp
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp

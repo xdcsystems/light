@@ -109,6 +109,7 @@ void test_adex_tier1_event_qos( TestRun& t );
 void test_modular_cortex_scale( TestRun& t );
 void test_area_registry( TestRun& t );
 void test_ec_flags_online_elig( TestRun& t );
+void test_ec_gini_allocator( TestRun& t );
 void test_voice_sdr_zipformer( TestRun& t );
 void test_ec_index_calib_sprt( TestRun& t );
 void test_vision_latent_sdr( TestRun& t );
