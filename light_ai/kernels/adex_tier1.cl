@@ -450,3 +450,145 @@ __kernel void adex_bridge_t1_to_t0(
         out_t0_fb_na[n] = fmin( cur, max_fb_na );
     }
 }
+
+#define ADEX_BRIDGE_MAX_COLS 16U
+#define ADEX_BRIDGE_DESC_OFF 0U
+#define ADEX_BRIDGE_DESC_LEN 16U
+#define ADEX_BRIDGE_DESC_SB  32U
+#define ADEX_BRIDGE_DESC_SE  48U
+
+// Kernel 7 (10 args; gws=total_neurons_padded, lws=64): zero-copy Tier 0 delay-ring ->
+// 300K modular slab i_exc_q bridge. Reads strictly from Tier 0 cortical [0, 208);
+// 48N Basal Ganglia slice [208, 256) is never read.
+__kernel void adex_bridge_t0_to_modular(
+    __global const ushort* t0_d_ring,
+    __global const uint* desc_u32,
+    __global adex_acc_t* mod_i_exc_q,
+    __global uint* mod_sat_flag,
+    const uint base_cursor,
+    const uint tick_count,
+    const uint ring_depth,
+    const uint gain_q,
+    const uint total_neurons,
+    const uint num_columns )
+{
+    const uint idx = (uint)get_global_id( 0 );
+    if ( ( idx >= total_neurons ) || ( ring_depth == 0U ) || ( gain_q == 0U ) ||
+         ( tick_count == 0U ) || ( num_columns == 0U ) || ( num_columns > ADEX_BRIDGE_MAX_COLS ) )
+    {
+        return;
+    }
+
+    uint col = ADEX_BRIDGE_MAX_COLS;
+    uint col_off = 0U;
+    for ( uint c = 0U; c < num_columns; ++c )
+    {
+        const uint off = desc_u32[ADEX_BRIDGE_DESC_OFF + c];
+        const uint len = desc_u32[ADEX_BRIDGE_DESC_LEN + c];
+        if ( ( idx >= off ) && ( ( idx - off ) < len ) )
+        {
+            col = c;
+            col_off = off;
+            break;
+        }
+    }
+    if ( col >= num_columns )
+    {
+        return;
+    }
+
+    const uint sb = desc_u32[ADEX_BRIDGE_DESC_SB + col];
+    const uint se = desc_u32[ADEX_BRIDGE_DESC_SE + col];
+    if ( ( sb >= se ) || ( se > ADEX_BRIDGE_T0_CORTICAL ) )
+    {
+        return;
+    }
+
+    const uint t0_n = sb + ( ( idx - col_off ) % ( se - sb ) );
+    const uint tile = t0_n >> 4U;
+    const uint bit = t0_n & 15U;
+    const uint ring_mask = ring_depth - 1U;
+
+    uint spk_sum = 0U;
+    for ( uint t = 0U; t < tick_count; ++t )
+    {
+        const uint slot = ( base_cursor + t ) & ring_mask;
+        const uint word = (uint)t0_d_ring[( slot * ADEX_BRIDGE_T0_RING_TILES ) + tile];
+        spk_sum += ( word >> bit ) & 1U;
+    }
+    if ( spk_sum == 0U )
+    {
+        return;
+    }
+
+    const ulong delta_u64 = (ulong)spk_sum * (ulong)gain_q;
+    const adex_acc_t cur = mod_i_exc_q[idx];
+    const ulong max_u64 = (ulong)ADEX_ACC_MAX;
+    if ( ( delta_u64 > max_u64 ) || ( (ulong)cur > ( max_u64 - delta_u64 ) ) )
+    {
+        mod_i_exc_q[idx] = ADEX_ACC_MAX;
+        atomic_or( mod_sat_flag, 1U );
+    }
+    else
+    {
+        mod_i_exc_q[idx] = (adex_acc_t)( (ulong)cur + delta_u64 );
+    }
+}
+
+// Kernel 8 (8 args; gws=64, lws=64): zero-copy 300K modular spike_list -> Tier 0 cortical [0, 208)
+// feedback reduction. Uses 832 B local histogram (zero global atomics); BG [208, 256) never written.
+__kernel void adex_bridge_modular_to_t0(
+    __global const uint* mod_spike_list,
+    __global const uint* mod_spike_count,
+    __global const uint* desc_u32,
+    __global float* out_t0_fb_na,
+    const float fb_gain_na,
+    const float max_fb_na,
+    const uint total_neurons,
+    const uint num_columns )
+{
+    __local uint l_counts[ADEX_BRIDGE_T0_CORTICAL];
+    const uint lid = (uint)get_local_id( 0 );
+    const uint lsz = (uint)get_local_size( 0 );
+
+    for ( uint i = lid; i < ADEX_BRIDGE_T0_CORTICAL; i += lsz )
+    {
+        l_counts[i] = 0U;
+    }
+    barrier( CLK_LOCAL_MEM_FENCE );
+
+    const uint valid_cols = ( num_columns <= ADEX_BRIDGE_MAX_COLS ) ? num_columns : 0U;
+    const uint raw_cnt = mod_spike_count[0];
+    const uint cnt = ( raw_cnt < total_neurons ) ? raw_cnt : total_neurons;
+    for ( uint i = lid; i < cnt; i += lsz )
+    {
+        const uint id = mod_spike_list[i];
+        if ( id >= total_neurons )
+        {
+            continue;
+        }
+        for ( uint c = 0U; c < valid_cols; ++c )
+        {
+            const uint off = desc_u32[ADEX_BRIDGE_DESC_OFF + c];
+            const uint len = desc_u32[ADEX_BRIDGE_DESC_LEN + c];
+            if ( ( id >= off ) && ( ( id - off ) < len ) )
+            {
+                const uint sb = desc_u32[ADEX_BRIDGE_DESC_SB + c];
+                const uint se = desc_u32[ADEX_BRIDGE_DESC_SE + c];
+                if ( ( sb < se ) && ( se <= ADEX_BRIDGE_T0_CORTICAL ) )
+                {
+                    const uint t0_n = sb + ( ( id - off ) % ( se - sb ) );
+                    atomic_inc( &l_counts[t0_n] );
+                }
+                break;
+            }
+        }
+    }
+    barrier( CLK_LOCAL_MEM_FENCE );
+
+    for ( uint n = lid; n < ADEX_BRIDGE_T0_CORTICAL; n += lsz )
+    {
+        const float cur = (float)l_counts[n] * fb_gain_na;
+        out_t0_fb_na[n] = fmin( cur, max_fb_na );
+    }
+}

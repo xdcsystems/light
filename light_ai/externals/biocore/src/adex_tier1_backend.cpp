@@ -398,6 +398,7 @@ namespace biocore
             sat_flag_ = 0u;
             last_spike_count_ = 0u;
             total_device_bytes_ = 0u;
+            ocl_da_delta_staging_ = 0.0f;
             device_name_.clear();
             v_.clear();
             w_.clear();
@@ -444,6 +445,7 @@ namespace biocore
             csr_syn_packed_.swap( other.csr_syn_packed_ );
             e_ij_.swap( other.e_ij_ );
             shadow_w_.swap( other.shadow_w_ );
+            std::swap( ocl_da_delta_staging_, other.ocl_da_delta_staging_ );
             std::swap( ocl_, other.ocl_ );
         }
 
@@ -1071,10 +1073,11 @@ namespace biocore
             const uint32_t gates_mask = build_gates_mask( step_cfg );
             const float da = std::clamp( step_cfg.da_delta, -kAdexDaClamp, kAdexDaClamp );
 
-            if ( clEnqueueWriteBuffer( q, static_cast<cl_mem>( ocl_.b_da_delta ), CL_TRUE, 0u, sizeof( float ), &da, 0u,
-                                       nullptr, nullptr ) != CL_SUCCESS )
+            ocl_da_delta_staging_ = da;
+            if ( clEnqueueWriteBuffer( q, static_cast<cl_mem>( ocl_.b_da_delta ), CL_FALSE, 0u, sizeof( float ),
+                                       &ocl_da_delta_staging_, 0u, nullptr, nullptr ) != CL_SUCCESS )
             {
-                return make_status( Errc::Failed, "AdexTier1Backend: da_delta upload failed" );
+                return fail_ocl_step( "AdexTier1Backend: da_delta async upload failed" );
             }
             if ( !set_arg( ocl_.k_step, 16u, gates_mask ) )
             {
