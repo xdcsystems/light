@@ -66,6 +66,7 @@ using light_ai::audio::kSlotFlagActive;
 using light_ai::audio::kSpeexAecFrameSamples;
 using light_ai::audio::kSpeexAecMinFilterLen;
 using light_ai::audio::kSpeexAecSampleRateHz;
+using light_ai::audio::kSpeexEchoSetSamplingRate;
 using light_ai::audio::kSprtAlpha;
 using light_ai::audio::kSprtP95MaxWindows;
 using light_ai::audio::kSprtWindowMs;
@@ -79,8 +80,10 @@ using light_ai::audio::validate_biocore_dt_ms_strict;
 struct MockAecState
 {
     double atten = 0.1;
+    uint32_t destroy_calls = 0u;
     uint32_t reset_calls = 0u;
     uint32_t cancel_calls = 0u;
+    int ctl_rate = 0;
 };
 
 struct MockAecCtx
@@ -90,23 +93,32 @@ struct MockAecCtx
 
 void* mock_aec_init( const void* const ctx, const int frame_size, const int filter_length )
 {
-    (void)frame_size;
-    (void)filter_length;
+    if ( ctx == nullptr || frame_size <= 0 || filter_length <= 0 )
+    {
+        return nullptr;
+    }
     const auto* const c = static_cast<const MockAecCtx*>( ctx );
     return c->state;
 }
 
 void mock_aec_destroy( const void* const ctx, void* const state )
 {
-    (void)ctx;
-    (void)state;
+    const auto* const c = static_cast<const MockAecCtx*>( ctx );
+    auto* const st = static_cast<MockAecState*>( state );
+    if ( c != nullptr && st != nullptr && st == c->state )
+    {
+        ++st->destroy_calls;
+    }
 }
 
 void mock_aec_reset( const void* const ctx, void* const state )
 {
-    (void)ctx;
+    const auto* const c = static_cast<const MockAecCtx*>( ctx );
     auto* const st = static_cast<MockAecState*>( state );
-    ++st->reset_calls;
+    if ( c != nullptr && st != nullptr && st == c->state )
+    {
+        ++st->reset_calls;
+    }
 }
 
 void mock_aec_cancel( const void* const ctx,
@@ -115,9 +127,12 @@ void mock_aec_cancel( const void* const ctx,
                       const int16_t* const play,
                       int16_t* const out )
 {
-    (void)ctx;
-    (void)play;
+    const auto* const c = static_cast<const MockAecCtx*>( ctx );
     auto* const st = static_cast<MockAecState*>( state );
+    if ( c == nullptr || st == nullptr || st != c->state || rec == nullptr || play == nullptr || out == nullptr )
+    {
+        return;
+    }
     ++st->cancel_calls;
     for ( uint32_t i = 0u; i < kSpeexAecFrameSamples; ++i )
     {
@@ -128,11 +143,20 @@ void mock_aec_cancel( const void* const ctx,
 
 int mock_aec_ctl( const void* const ctx, void* const state, const int request, void* const ptr )
 {
-    (void)ctx;
-    (void)state;
-    (void)request;
-    (void)ptr;
-    return 0;
+    const auto* const c = static_cast<const MockAecCtx*>( ctx );
+    auto* const st = static_cast<MockAecState*>( state );
+    if ( c == nullptr || st == nullptr || st != c->state )
+    {
+        return -1;
+    }
+    if ( request == kSpeexEchoSetSamplingRate && ptr != nullptr )
+    {
+        auto* const rate_ptr = static_cast<int*>( ptr );
+        st->ctl_rate = *rate_ptr;
+        *rate_ptr = st->ctl_rate;
+        return 0;
+    }
+    return -1;
 }
 
 std::vector<uint8_t> build_minimal_latent_bank( const uint32_t slot_count, const uint16_t frames_per_slot )
@@ -206,9 +230,13 @@ LatentSteerRequest make_steer_req( const uint64_t now_ns,
 
 struct MockVoiceNpuCtx
 {
+    uint32_t load_calls = 0u;
+    uint32_t unload_calls = 0u;
     uint32_t kws_calls = 0u;
     uint32_t asr_calls = 0u;
     uint32_t tts_calls = 0u;
+    VoiceModelSlot last_slot = VoiceModelSlot::Kws;
+    bool last_require_dma32 = false;
     uint64_t mem_kib = kVoiceLazyLoadMinMemAvailableKiB + 256u * 1024u;
 };
 
@@ -219,19 +247,25 @@ Status mock_npu_load( void* const ctx,
                       const int input_slots,
                       const bool require_dma32 ) noexcept
 {
-    (void)ctx;
-    (void)slot;
-    (void)path;
-    (void)core_mask;
-    (void)input_slots;
-    (void)require_dma32;
+    auto* const m = static_cast<MockVoiceNpuCtx*>( ctx );
+    if ( m == nullptr || path == nullptr || path[0] == '\0' || core_mask == 0u || input_slots <= 0 )
+    {
+        return make_status( Errc::Invalid, "mock_npu_load: invalid args" );
+    }
+    m->last_slot = slot;
+    m->last_require_dma32 = require_dma32;
+    ++m->load_calls;
     return {};
 }
 
 void mock_npu_unload( void* const ctx, const VoiceModelSlot slot ) noexcept
 {
-    (void)ctx;
-    (void)slot;
+    auto* const m = static_cast<MockVoiceNpuCtx*>( ctx );
+    if ( m != nullptr )
+    {
+        m->last_slot = slot;
+        ++m->unload_calls;
+    }
 }
 
 Status mock_npu_infer( void* const ctx,
@@ -243,10 +277,11 @@ Status mock_npu_infer( void* const ctx,
                        const std::size_t out_cap,
                        std::size_t& out_bytes ) noexcept
 {
-    (void)in_slot;
-    (void)in_data;
-    (void)in_bytes;
     auto* const m = static_cast<MockVoiceNpuCtx*>( ctx );
+    if ( m == nullptr || in_slot < 0 || in_data == nullptr || in_bytes == 0u || out_data == nullptr )
+    {
+        return make_status( Errc::Invalid, "mock_npu_infer: invalid args" );
+    }
     if ( slot == VoiceModelSlot::Kws )
     {
         ++m->kws_calls;
