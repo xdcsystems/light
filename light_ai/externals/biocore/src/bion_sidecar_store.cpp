@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string>
 #include <string_view>
@@ -551,6 +552,77 @@ namespace
         }
         return ::unlink( full_path.data() ) == 0;
     }
+
+    Status validate_waf_config( const biocore::BionSidecarStoreConfig& cfg ) noexcept
+    {
+        if ( cfg.max_dirty_shards_per_cycle == 0u || cfg.max_dirty_shards_per_day == 0u ||
+             cfg.max_daily_logical_delta_bytes == 0uLL || cfg.max_daily_physical_waf_bytes == 0uLL ||
+             cfg.waf_multiplier == 0u )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store zero WAF or shard cap" );
+        }
+        if ( cfg.max_dirty_shards_per_cycle >= bion::kSidecarMaxShards && !cfg.allow_cold_reinit_full_sweep )
+        {
+            return make_status( Errc::Invalid,
+                                "bion_sidecar_store full-sweep cycle cap requires allow_cold_reinit_full_sweep" );
+        }
+        return {};
+    }
+
+    Status resolve_and_validate_sidecar_dirs( const biocore::BionSidecarStoreConfig& cfg,
+                                              RealPathBuf& out_canon_nvme ) noexcept
+    {
+        if ( cfg.nvme_sidecar_dir.empty() || has_nul( cfg.nvme_sidecar_dir ) || has_nul( cfg.emmc_backup_dir ) )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store invalid directory path" );
+        }
+        const std::string_view lstat_sv = strip_trailing_slashes( cfg.nvme_sidecar_dir );
+        RealPathBuf lstat_buf {};
+        if ( lstat_sv.size() >= lstat_buf.size() )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir path too long" );
+        }
+        std::memcpy( lstat_buf.data(), lstat_sv.data(), lstat_sv.size() );
+        lstat_buf[lstat_sv.size()] = '\0';
+        struct stat lst {};
+        if ( ::lstat( lstat_buf.data(), &lst ) != 0 )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir does not exist" );
+        }
+        if ( S_ISLNK( lst.st_mode ) )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store forbids symlink nvme_sidecar_dir" );
+        }
+        if ( !S_ISDIR( lst.st_mode ) )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir is not a directory" );
+        }
+        RealPathBuf canon_nvme {};
+        if ( ::realpath( cfg.nvme_sidecar_dir.c_str(), canon_nvme.data() ) == nullptr )
+        {
+            return errno_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir realpath failed", errno );
+        }
+        if ( !cfg.emmc_backup_dir.empty() )
+        {
+            RealPathBuf canon_emmc {};
+            if ( !resolve_ancestor_and_normalize( cfg.emmc_backup_dir, canon_emmc ) )
+            {
+                return make_status( Errc::Invalid, "bion_sidecar_store emmc_backup_dir canonicalize failed" );
+            }
+            if ( paths_overlap( canon_nvme.data(), canon_emmc.data() ) )
+            {
+                return make_status( Errc::Invalid,
+                                    "bion_sidecar_store forbids sidecar writes inside emmc_backup_dir" );
+            }
+        }
+        PathBuf probe {};
+        if ( !join_path_buf( canon_nvme.data(), kWorstCaseShardTmpName, probe ) )
+        {
+            return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir path too long" );
+        }
+        out_canon_nvme = canon_nvme;
+        return {};
+    }
 }  // namespace
 
 namespace biocore
@@ -559,54 +631,16 @@ namespace biocore
     {
         Status BionSidecarStore::init( const BionSidecarStoreConfig& cfg ) noexcept
         {
-            if ( cfg.nvme_sidecar_dir.empty() || has_nul( cfg.nvme_sidecar_dir ) ||
-                 has_nul( cfg.emmc_backup_dir ) )
+            const Status waf_st = validate_waf_config( cfg );
+            if ( !waf_st.ok() )
             {
-                return make_status( Errc::Invalid, "bion_sidecar_store invalid directory path" );
-            }
-            const std::string_view lstat_sv = strip_trailing_slashes( cfg.nvme_sidecar_dir );
-            RealPathBuf lstat_buf {};
-            if ( lstat_sv.size() >= lstat_buf.size() )
-            {
-                return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir path too long" );
-            }
-            std::memcpy( lstat_buf.data(), lstat_sv.data(), lstat_sv.size() );
-            lstat_buf[lstat_sv.size()] = '\0';
-            struct stat lst {};
-            if ( ::lstat( lstat_buf.data(), &lst ) != 0 )
-            {
-                return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir does not exist" );
-            }
-            if ( S_ISLNK( lst.st_mode ) )
-            {
-                return make_status( Errc::Invalid, "bion_sidecar_store forbids symlink nvme_sidecar_dir" );
-            }
-            if ( !S_ISDIR( lst.st_mode ) )
-            {
-                return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir is not a directory" );
+                return waf_st;
             }
             RealPathBuf canon_nvme {};
-            if ( ::realpath( cfg.nvme_sidecar_dir.c_str(), canon_nvme.data() ) == nullptr )
+            const Status dir_st = resolve_and_validate_sidecar_dirs( cfg, canon_nvme );
+            if ( !dir_st.ok() )
             {
-                return errno_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir realpath failed", errno );
-            }
-            if ( !cfg.emmc_backup_dir.empty() )
-            {
-                RealPathBuf canon_emmc {};
-                if ( !resolve_ancestor_and_normalize( cfg.emmc_backup_dir, canon_emmc ) )
-                {
-                    return make_status( Errc::Invalid, "bion_sidecar_store emmc_backup_dir canonicalize failed" );
-                }
-                if ( paths_overlap( canon_nvme.data(), canon_emmc.data() ) )
-                {
-                    return make_status( Errc::Invalid,
-                                        "bion_sidecar_store forbids sidecar writes inside emmc_backup_dir" );
-                }
-            }
-            PathBuf probe {};
-            if ( !join_path_buf( canon_nvme.data(), kWorstCaseShardTmpName, probe ) )
-            {
-                return make_status( Errc::Invalid, "bion_sidecar_store nvme_sidecar_dir path too long" );
+                return dir_st;
             }
             BionSidecarStoreConfig next_cfg {};
             try
@@ -614,6 +648,12 @@ namespace biocore
                 next_cfg.nvme_sidecar_dir.assign( canon_nvme.data() );
                 next_cfg.emmc_backup_dir = cfg.emmc_backup_dir;
                 next_cfg.ping_pong_half_bytes = cfg.ping_pong_half_bytes;
+                next_cfg.max_dirty_shards_per_cycle = cfg.max_dirty_shards_per_cycle;
+                next_cfg.max_dirty_shards_per_day = cfg.max_dirty_shards_per_day;
+                next_cfg.max_daily_logical_delta_bytes = cfg.max_daily_logical_delta_bytes;
+                next_cfg.max_daily_physical_waf_bytes = cfg.max_daily_physical_waf_bytes;
+                next_cfg.waf_multiplier = cfg.waf_multiplier;
+                next_cfg.allow_cold_reinit_full_sweep = cfg.allow_cold_reinit_full_sweep;
             }
             catch ( const std::bad_alloc& )
             {
@@ -627,7 +667,44 @@ namespace biocore
             config_ = std::move( next_cfg );
             dirty_shards_written_ = 0uLL;
             dirty_bytes_written_ = 0uLL;
+            cycle_dirty_shards_ = 0u;
+            daily_dirty_shards_ = 0u;
+            daily_logical_delta_bytes_ = 0uLL;
+            daily_physical_waf_bytes_ = 0uLL;
+            cold_reinit_mode_ = false;
             initialized_ = true;
+            return {};
+        }
+
+        Status BionSidecarStore::check_dirty_shard_budget( const uint64_t payload_bytes,
+                                                           uint64_t& out_delta_waf ) const noexcept
+        {
+            const uint64_t mult = static_cast<uint64_t>( config_.waf_multiplier );
+            if ( payload_bytes > std::numeric_limits<uint64_t>::max() / mult )
+            {
+                return make_status( Errc::NoMemory, "bion_sidecar_store physical WAF byte overflow" );
+            }
+            const uint64_t delta_waf = payload_bytes * mult;
+            if ( !cold_reinit_mode_ &&
+                 ( cycle_dirty_shards_ >= config_.max_dirty_shards_per_cycle ||
+                   cycle_dirty_shards_ >= ( bion::kSidecarMaxShards - 1u ) ) )
+            {
+                return make_status( Errc::Invalid,
+                                    "bion_sidecar_store cycle dirty shard or full-sweep cap exceeded" );
+            }
+            if ( !cold_reinit_mode_ && daily_dirty_shards_ >= config_.max_dirty_shards_per_day )
+            {
+                return make_status( Errc::NoMemory, "bion_sidecar_store daily dirty shard cap exceeded" );
+            }
+            if ( payload_bytes > config_.max_daily_logical_delta_bytes - daily_logical_delta_bytes_ )
+            {
+                return make_status( Errc::NoMemory, "bion_sidecar_store daily logical delta cap exceeded" );
+            }
+            if ( delta_waf > config_.max_daily_physical_waf_bytes - daily_physical_waf_bytes_ )
+            {
+                return make_status( Errc::NoMemory, "bion_sidecar_store daily physical WAF cap exceeded" );
+            }
+            out_delta_waf = delta_waf;
             return {};
         }
 
@@ -659,6 +736,12 @@ namespace biocore
             if ( !vst.ok() )
             {
                 return vst;
+            }
+            uint64_t delta_waf = 0uLL;
+            const Status budget_st = check_dirty_shard_budget( static_cast<uint64_t>( payload_len ), delta_waf );
+            if ( !budget_st.ok() )
+            {
+                return budget_st;
             }
 
             uint32_t staged_idx = 0u;
@@ -693,6 +776,10 @@ namespace biocore
             ping_pong_.flip_active();
             ++dirty_shards_written_;
             dirty_bytes_written_ += payload_len;
+            ++cycle_dirty_shards_;
+            ++daily_dirty_shards_;
+            daily_logical_delta_bytes_ += static_cast<uint64_t>( payload_len );
+            daily_physical_waf_bytes_ += delta_waf;
             out_entry = candidate;
             return {};
         }
@@ -961,6 +1048,46 @@ namespace biocore
                 }
             }
             out_removed = removed;
+            return {};
+        }
+
+        void BionSidecarStore::begin_flush_cycle() noexcept
+        {
+            cycle_dirty_shards_ = 0u;
+        }
+
+        void BionSidecarStore::reset_daily_waf_budget() noexcept
+        {
+            cycle_dirty_shards_ = 0u;
+            daily_dirty_shards_ = 0u;
+            daily_logical_delta_bytes_ = 0uLL;
+            daily_physical_waf_bytes_ = 0uLL;
+        }
+
+        void BionSidecarStore::set_cold_reinit_mode( const bool enabled ) noexcept
+        {
+            cold_reinit_mode_ = enabled;
+        }
+
+        Status BionSidecarStore::record_external_nvme_write( const uint64_t logical_bytes,
+                                                             const uint64_t physical_bytes ) noexcept
+        {
+            if ( !initialized_ )
+            {
+                return make_status( Errc::Invalid, "bion_sidecar_store not initialized" );
+            }
+            if ( logical_bytes > config_.max_daily_logical_delta_bytes - daily_logical_delta_bytes_ )
+            {
+                return make_status( Errc::NoMemory,
+                                    "bion_sidecar_store external write exceeds daily logical delta cap" );
+            }
+            if ( physical_bytes > config_.max_daily_physical_waf_bytes - daily_physical_waf_bytes_ )
+            {
+                return make_status( Errc::NoMemory,
+                                    "bion_sidecar_store external write exceeds daily physical WAF cap" );
+            }
+            daily_logical_delta_bytes_ += logical_bytes;
+            daily_physical_waf_bytes_ += physical_bytes;
             return {};
         }
     }  // namespace BIOCORE_FLAVOUR_NS

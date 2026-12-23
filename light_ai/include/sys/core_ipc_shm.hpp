@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // include/sys/core_ipc_shm.hpp
-// Cross-process POSIX SHM host/client wrapper for ipc::CoreIpcShm (32 KiB, ABI v2).
+// Cross-process POSIX SHM host/client wrapper for ipc::CoreIpcShm (40 KiB, ABI v3).
 // Enforces cache-line write ownership: CoreIpcShmHost writes ONLY CL2 (light_ai),
 // CoreIpcShmClient writes ONLY CL1 (light-ai-voice), zero post-init heap allocations.
 #pragma once
@@ -39,7 +39,7 @@ namespace light_ai::sys
         CoreIpcShmHost() noexcept = default;
         ~CoreIpcShmHost();
 
-        // Creates/opens and maps the 32 KiB CoreIpcShm segment, initializes CL0 + rings if uninitialized,
+        // Creates/opens and maps the 40 KiB CoreIpcShm segment, initializes CL0 + rings if uninitialized,
         // bumps core_epoch, and records core_pid.
         Status open( const std::string& shm_name, bool unlink_on_exit ) noexcept;
         void close() noexcept;
@@ -53,12 +53,24 @@ namespace light_ai::sys
         // Enqueues a ThermalPolicyUpdate message into the lock-free core_to_voice ring.
         bool push_thermal_policy( const ipc::ThermalPolicyUpdate& upd ) noexcept;
 
+        // Publishes a versioned Tier 1 remap batch via SeqlockBox + CL2 generation/seq + MemoryRemapReady event.
+        Status publish_remap_batch( uint64_t mono_ns,
+                                    uint64_t bion_generation_id,
+                                    const ipc::MemoryRemapEntry* entries,
+                                    uint32_t count ) noexcept;
+
         // Acquire-loads CL1 fields owned by light-ai-voice.
         void read_voice_state( uint32_t& out_dialog_fsm,
                                uint32_t& out_curiosity_enabled,
                                uint32_t& out_curiosity_facts_today,
                                uint32_t& out_barge_in_seq,
                                uint32_t& out_kws_wake_seq ) const noexcept;
+
+        // Acquire-loads voice remap ack fields from CL1.
+        void read_remap_ack( uint64_t& out_acked_gen_id, uint64_t& out_ack_epoch ) const noexcept;
+
+        // True when core has published a remap generation that voice has not acknowledged for core_epoch.
+        bool needs_remap_resync() const noexcept;
 
         bool is_open() const noexcept { return shm_ != nullptr; }
         ipc::CoreIpcShm* shm() noexcept { return shm_; }
@@ -97,6 +109,13 @@ namespace light_ai::sys
                               bool& out_pause_curiosity,
                               bool& out_pause_voice ) noexcept;
 
+        // Polls MemoryRemapMailbox via seqlock_read, verifies CRC32C, detects core_epoch resync,
+        // and idempotently ignores stale/duplicate bion_generation_id without mutating out_batch.
+        bool try_poll_remap_batch( ipc::MemoryRemapMailbox& out_batch, bool& out_resync_needed ) noexcept;
+
+        // Records remap ack in CL1 and pushes VoiceToCoreType::RemapAck into voice_to_core ring.
+        Status ack_remap_batch( uint64_t mono_ns, uint64_t acked_gen_id, uint32_t status_code ) noexcept;
+
         bool is_attached() const noexcept { return shm_ != nullptr; }
         ipc::CoreIpcShm* shm() noexcept { return shm_; }
         const ipc::CoreIpcShm* shm() const noexcept { return shm_; }
@@ -108,6 +127,8 @@ namespace light_ai::sys
         uint64_t shm_ino_ = 0uLL;
         uint64_t last_inode_check_ns_ = 0uLL;
         uint32_t last_core_epoch_ = 0u;
+        uint64_t last_applied_bion_gen_id_ = 0uLL;
+        uint64_t last_seen_core_epoch_ = 0uLL;
         bool last_pause_curiosity_ = false;
         bool last_pause_voice_ = false;
         bool have_policy_update_ = false;

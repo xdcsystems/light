@@ -17,7 +17,8 @@
 namespace ipc
 {
     inline constexpr uint32_t kIpcMagic = 0x4C414931u;             // "LAI1"
-    inline constexpr uint32_t kIpcAbiVersion = 2u;
+    inline constexpr uint32_t kIpcAbiVersion = 3u;
+    inline constexpr uint32_t kMemoryRemapMaxEntries = 1024u;
     inline constexpr uint32_t kTelemetryMagic = 0x4C544531u;       // "LTE1"
     inline constexpr uint32_t kTelemetryAbiVersion = 3u;
     inline constexpr uint32_t kTelemExtInvariants = 1u << 0u;
@@ -131,6 +132,7 @@ namespace ipc
         EventCuriosityNovelty = 5,  // {novelty_q16, topic_hash}, DA_curiosity <= 0.25 * DA_social, no STDP
         EpisodePodReady = 6,        // notification -> EpisodePodMailbox (seqlock <= 4 KiB)
         KwsWakeTrigger = 7,         // exit SleepConsolidation -> WakeOnDemand (< 200 ms)
+        RemapAck = 8,               // ack for CoreToVoiceType::MemoryRemapReady
     };
 
     enum class CoreToVoiceType : uint16_t
@@ -139,6 +141,7 @@ namespace ipc
         CmdConsolidateEpisodes = 2,
         SceneContextUpdate = 3,
         ThermalPolicyUpdate = 4,
+        MemoryRemapReady = 5,       // notification -> MemoryRemapMailbox (seqlock)
     };
 
     enum class CurioMsgType : uint16_t
@@ -285,7 +288,73 @@ namespace ipc
     static_assert( sizeof( ThermalPolicyUpdate ) <= kRingPayloadMaxBytes &&
                    std::is_trivially_copyable_v<ThermalPolicyUpdate> );
 
-    // Seqlock mailboxes (`seq` at offset 0 is the even/odd seqlock counter).
+    struct alignas( 8 ) RemapAckPayload
+    {
+        uint64_t acked_bion_gen_id;
+        uint64_t ack_core_epoch;
+        uint32_t status_code;
+        uint32_t reserved;
+    };
+    static_assert( sizeof( RemapAckPayload ) == 24 && alignof( RemapAckPayload ) <= 8 );
+    static_assert( sizeof( RemapAckPayload ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<RemapAckPayload> );
+
+    struct alignas( 8 ) MemoryRemapReadyPayload
+    {
+        uint64_t bion_generation_id;
+        uint64_t core_epoch;
+        uint32_t entry_count;
+        uint32_t flags;
+    };
+    static_assert( sizeof( MemoryRemapReadyPayload ) == 24 && alignof( MemoryRemapReadyPayload ) <= 8 );
+    static_assert( sizeof( MemoryRemapReadyPayload ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<MemoryRemapReadyPayload> );
+
+    struct alignas( 8 ) MemoryRemapEntry
+    {
+        uint32_t old_attr_id = 0u;
+        uint32_t new_attr_id = 0u;
+    };
+    static_assert( sizeof( MemoryRemapEntry ) == 8 && alignof( MemoryRemapEntry ) <= 8 );
+    static_assert( std::is_trivially_copyable_v<MemoryRemapEntry> );
+
+    // Seqlock mailboxes (`seq` or `seqlock_seq` at offset 0 is the even/odd seqlock counter).
+    struct alignas( 64 ) MemoryRemapMailbox
+    {
+        uint32_t seqlock_seq = 0u;  // seqlock even/odd counter (words[0])
+        uint32_t seqlock_pad = 0u;
+        uint64_t seq = 0uLL;
+        uint64_t core_epoch = 0uLL;
+        uint64_t bion_generation_id = 0uLL;
+        uint32_t entry_count = 0u;
+        uint32_t flags = 0u;
+        uint32_t payload_crc32c = 0u;
+        uint32_t reserved = 0u;
+        MemoryRemapEntry entries[kMemoryRemapMaxEntries] {};
+        uint32_t tail_pad[4] {};
+    };
+    static_assert( sizeof( MemoryRemapMailbox ) == 8256 );
+    static_assert( offsetof( MemoryRemapMailbox, seqlock_seq ) == 0 );
+    static_assert( offsetof( MemoryRemapMailbox, seq ) == 8 );
+    static_assert( offsetof( MemoryRemapMailbox, payload_crc32c ) == 40 );
+    static_assert( offsetof( MemoryRemapMailbox, entries ) == 48 );
+    static_assert( std::is_trivially_copyable_v<MemoryRemapMailbox> );
+
+    inline uint32_t memory_remap_crc32c( const MemoryRemapMailbox& box ) noexcept
+    {
+        uint32_t crc = core::crc32c( &box.seq, sizeof( box.seq ) );
+        crc = core::crc32c_update( crc, &box.core_epoch, sizeof( box.core_epoch ) );
+        crc = core::crc32c_update( crc, &box.bion_generation_id, sizeof( box.bion_generation_id ) );
+        crc = core::crc32c_update( crc, &box.entry_count, sizeof( box.entry_count ) );
+        crc = core::crc32c_update( crc, &box.flags, sizeof( box.flags ) );
+        const uint32_t count = std::min( box.entry_count, kMemoryRemapMaxEntries );
+        if ( count > 0u )
+        {
+            crc = core::crc32c_update( crc, box.entries, static_cast<size_t>( count ) * sizeof( MemoryRemapEntry ) );
+        }
+        return crc;
+    }
+
     struct alignas( 64 ) VoiceIdMailbox
     {
         uint32_t seq;
@@ -529,7 +598,8 @@ namespace ipc
         uint32_t kws_wake_seq;           // monotonic priority counter (never dropped)
         uint32_t curiosity_enabled;      // mirrored into TelemetrySnapshotShm by core
         uint32_t curiosity_facts_today;  // mirrored into TelemetrySnapshotShm by core
-        uint32_t pad_voice[3];
+        uint32_t voice_remap_ack_epoch;  // core_epoch acknowledged by voice remap apply
+        uint64_t voice_remap_acked_gen;  // latest bion_generation_id acknowledged by voice
 
         // Cache line 2 (bytes 128..191): written ONLY by light-ai-core, read by light-ai-voice
         alignas( 64 ) uint64_t core_heartbeat_ns;
@@ -540,11 +610,18 @@ namespace ipc
         uint32_t circadian_phase;
         uint32_t person_absent_sec;
         uint32_t thermal_level;
-        uint32_t pad_core[7];
+        uint32_t pad_core0;
+        uint64_t core_remap_seq;
+        uint64_t core_bion_generation_id;
+        uint32_t pad_core[2];
     };
     static_assert( sizeof( SharedControlBlock ) == 192 );
     static_assert( offsetof( SharedControlBlock, voice_heartbeat_ns ) == 64 );
+    static_assert( offsetof( SharedControlBlock, voice_remap_ack_epoch ) == 116 );
+    static_assert( offsetof( SharedControlBlock, voice_remap_acked_gen ) == 120 );
     static_assert( offsetof( SharedControlBlock, core_heartbeat_ns ) == 128 );
+    static_assert( offsetof( SharedControlBlock, core_remap_seq ) == 168 );
+    static_assert( offsetof( SharedControlBlock, core_bion_generation_id ) == 176 );
     static_assert( std::is_trivially_copyable_v<SharedControlBlock> );
 
     struct alignas( 4096 ) CoreIpcShm
@@ -554,8 +631,9 @@ namespace ipc
         MpmcRing256<32> core_to_voice{};
         SeqlockBox<VoiceIdMailbox> voice_id_box;
         SeqlockBox<EpisodePodMailbox> episode_pod_box;
+        SeqlockBox<MemoryRemapMailbox> memory_remap_box{};
     };
-    static_assert( sizeof( CoreIpcShm ) == 32768 );
+    static_assert( sizeof( CoreIpcShm ) == 40960 );
     static_assert( std::is_trivially_copyable_v<CoreIpcShm> );
 
     // 4 KiB read-only seqlock SHM for modules/telemetry (strictly 0 PII)

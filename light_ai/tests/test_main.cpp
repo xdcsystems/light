@@ -143,6 +143,7 @@ int main( int argc, char** argv )
         { "thermal_sysfs", &test_thermal_sysfs },
         { "meminfo_preflight", &test_meminfo_preflight },
         { "vision_telemetry_tracker", &test_vision_telemetry_tracker },
+        { "memory_bridge_reindex_waf", &test_memory_bridge_reindex_waf },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }
