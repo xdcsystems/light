@@ -1,14 +1,18 @@
-# `light_ai` — Architecture, Modules & Platform Constraints
+# `light_ai` -- Architecture, Modules & Platform Constraints
 
-Deep technical reference for [`light_ai`](../README.md): module/header layout, error & exit-code contract, and verified RK3588 hardware/SDK constraints.
+Deep technical reference for [`light_ai`](../README.md): module/header layout, error & exit-code contract, and verified RK3588
+hardware/SDK constraints.
 
 ## Modules & Headers
 
-The codebase contains **133 headers** under [`include/`](../include/) and **70 translation units** (69 under [`src/`](../src/) + [`externals/inih/ini.c`](../externals/inih/ini.c)).
+The codebase contains **133 headers** under [`include/`](../include/) and **70 translation units** (69 under [`src/`](../src/) +
+[`externals/inih/ini.c`](../externals/inih/ini.c)).
 
 ### Pipeline & Hardware Modules (`include/<folder>/`, `src/<folder>/`)
 
-Every header lives in a domain folder (Stage E, #112); a header's `.cpp` sits in the same folder under `src/`, and only `src/main.cpp` stays at the `src/` root. Includes spell the path from `include/` (`#include "media/rga_resizer.hpp"`). Folder dependencies point one way:
+Every header lives in a domain folder (Stage E, #112); a header's `.cpp` sits in the same folder under `src/`, and only `src/main.cpp`
+stays at the `src/` root. Includes spell the path from `include/` (`#include "media/rga_resizer.hpp"`). Folder dependencies point one
+way:
 
 ```
 core  <-  platform, config, media  <-  sys  <-  source, npu, net  <-  render  <-  app  <-  main
@@ -17,69 +21,143 @@ core  <-  platform, config, media  <-  sys  <-  source, npu, net  <-  render  <-
 | Folder | Header | Responsibility |
 |---|---|---|
 | `app/` | `pipeline.hpp` | Top-level orchestration (`next_frame`, `step`, `publish_oldest`, A76 pinning, `mlockall`) |
-| `app/` | `source_supervisor.hpp`, `preprocessor.hpp`, `analytics_stage.hpp`, `stream_output.hpp` | Stage owners extracted from `Pipeline` (capture/prober, RGA+NPU dispatch, tracker/Re-ID, overlay/net publish) |
-| `app/` | `console_reporter.hpp` | Throttled detection/track reporter (`id=G(L...)` when Re-ID remaps) |
-| `source/` | `sources.hpp` | Umbrella convenience include for `source/` headers |
-| `source/` | `media_source.hpp` | Concrete `std::variant` owner of `CameraV4L2`, `NetMjpegSource` and `NetRtspSource` (static dispatch, including the pre-decoded dma-buf contract: the first two are packet sources, `NetRtspSource` is pre-decoded) |
-| `source/` | `camera_v4l2.hpp` | USB MJPEG V4L2 capture (`S_FMT`/`G_FMT`, mmap `DQBUF`/`QBUF`, hot-replug recovery) |
-| `source/` | `net_mjpeg_source.hpp` | HTTP `multipart/x-mixed-replace` MJPEG pull client |
-| `source/` | `net_rtsp_source.hpp` | RTSP H.264 pull source: `libavformat` as the RTSP/RTP demuxer only (transport by `RtspTransport`: `tcp`, the default, or `udp` alone; `auto` = UDP, then TCP), `MppH264Decoder` (one access unit per packet) on an A55 `SCHED_OTHER` worker, a latest-frame `dma-buf` hand-off (PI mutex + own `eventfd`), key-frame resync. FFmpeg's H.264 parser adds one frame interval inside `av_read_frame()`; it stays, because it is what assembles the FU-A fragments, and the RTP marker bit does not reach `AVPacket`. `CliOptions::parse()` sets `--rtsp-jitter-ms` to `150` when an `rtsp://` source is configured and neither layer gave a value, and logs a `config:` warning; the `NetRtspSource` constructor's own default stays `0`. With `--rtsp-jitter-ms` > 0 a second A55 thread (the pacer) owns the decoder: the worker only reads and queues compressed units in `RtspJitterPacer`, each due at its `RtpClock` time + the delay. The pacer thread is a `StackThread` with a `512 KiB` stack (instead of the default `8 MiB`, a saving that does not depend on the unit sizes). Its `25` unit buffers (`24` slots + the pacer's) reserve `64 KiB` each; one that receives a larger unit grows to `512 KiB` once and never shrinks while the source lives: at most `25 x 512 KiB = 12.5 MiB` per source, reachable in a long 24/7 run. The session summary's `net_jitter_hist` has six bins of `recv_us - cap_us` in ms, in this order: `[0, 30)`, `[30, 60)`, `[60, 90)`, `[90, 120)`, `[120, 150)`, `150` and over; a negative difference counts as `0`. |
-| `media/` | `mpp_decoder.hpp`, `rkmpp_drm_pool.hpp` | Rockchip MPP MJPEG → YUV422SP/YUV420SP decoder and external DRM `dma-buf` pool |
-| `media/` | `mpp_h264_decoder.hpp` | Rockchip MPP H.264 (Annex-B) decoder over `decode_put_packet` / `decode_get_frame`: NV12 `dma-buf` pictures from a DRM DPB group, each held by a movable `DecodedFrame` until its release. Used by `NetRtspSource` without MPP's parser split mode |
-| `media/` | `rga_resizer.hpp`, `rga_status.hpp`, `dma_sync.hpp`, `dma_heap.hpp` | RGA3 `im2d` letterbox/rotation (`--src-rot`), `crop_resize` (RGB888 Re-ID crops: RGA3 core 0 within its size limits, the RGA2 fallback only for small crops), `resize_to_y8` (RGA2-only RGB888 -> `RK_FORMAT_YCbCr_400` retina Y8 with DMA32 + 64-byte stride), `DMA_BUF_IOCTL_SYNC` guard, and the shared dma-heap allocation (`dma::alloc_dma_heap_fd`); `rga_check` is the `im2d` status check shared by the RGA users (`RgaResizer`, `FrameComposer`) |
-| `npu/` | `rknn_engine.hpp`, `rknn_tensor_attr.hpp`, `dup_context_tag.hpp` | RKNN zero-copy NPU engine (multi-slot `setup_io`/`setup_io_shared` supporting `InputLayout::Rgb888Image` and 1D-4D `GenericTensor`, fail-closed `require_dma32=true` and `RKNN_NPU_CORE_AUTO` rejection, `bind_input_slot`, `sync_input_from_device` / `sync_input_to_device`, `sync_output`, native or INT8→FP16 outputs, move-only; `DupContextTag` selects `rknn_dup_context`) |
-| `npu/` | `inference_pool.hpp`, `infer_slot.hpp` | Multi-core NPU worker pool (`--pool 0` / `1` / `2` / `3`; `--pool 2` pins 2 engines / 4 slots to cores 0+1 leaving core 2 untouched), ordered FIFO, bounded `5 s` wait & `Abandoned` slot handoff; `shared_reid_mutex()` serializes `rknn_run()` on NPU core 2 with Re-ID (`--pool 3`; `--pool 0` / `1` with `--core 7`) |
+| `app/` | `source_supervisor.hpp`, `preprocessor.hpp` | Capture/prober and RGA+NPU dispatch stage owners extracted from `Pipeline` |
+| `app/` | `analytics_stage.hpp`, `bio_runtime_stage.hpp` | Tracker/analytics and Bio-AI runtime stage owners extracted from `Pipeline` |
+| `app/` | `stream_output.hpp`, `console_reporter.hpp` | Overlay/network publish stage and throttled detection/track reporter (`id=G(L...)`) |
+| `source/` | `sources.hpp`, `media_source.hpp` | Umbrella include and `std::variant` owner of `CameraV4L2`, `NetMjpegSource`, `NetRtspSource` |
+| `source/` | `camera_v4l2.hpp`, `net_mjpeg_source.hpp` | USB MJPEG V4L2 capture (hot-replug) and HTTP multipart MJPEG client |
+| `source/` | `net_rtsp_source.hpp` | RTSP H.264 pull via `libavformat` + `MppH264Decoder` + `RtspJitterPacer` (see notes) |
+| `media/` | `mpp_decoder.hpp`, `rkmpp_drm_pool.hpp` | Rockchip MPP MJPEG -> YUV422SP/YUV420SP decoder and external DRM `dma-buf` pool |
+| `media/` | `mpp_h264_decoder.hpp` | Rockchip MPP H.264 Annex-B decoder (`decode_put_packet`/`decode_get_frame`) -> NV12 DRM |
+| `media/` | `rga_resizer.hpp`, `rga_status.hpp` | RGA3 letterbox/rot, RGB888 `crop_resize`, RGA2 `resize_to_y8` (DMA32), `rga_check` |
+| `media/` | `dma_sync.hpp`, `dma_heap.hpp` | `DMA_BUF_IOCTL_SYNC` guard and shared dma-heap allocation (`dma::alloc_dma_heap_fd`) |
+| `npu/` | `rknn_engine.hpp`, `rknn_tensor_attr.hpp` | RKNN zero-copy engine (DMA32 fail-closed, `DupContextTag`, no `CORE_AUTO`) |
+| `npu/` | `inference_pool.hpp`, `infer_slot.hpp` | NPU pool (`--pool 2` pins `CORE_0/1`, 2 engines / 4 slots; `CORE_2` for voice) |
 | `npu/` | `yolo_postprocess.hpp`, `coco_names.hpp` | Worker-local `YoloDecode` wrapper and 80-class COCO label lookup table |
 | `npu/` | `cal_dumper.hpp` | `--dump-cal` / `--cal` PPM writer |
-| `render/` | `box_smoother.hpp` | 32-slot matcher / coaster for non-person boxes (`cls != 0`, display-filtered by `BoxFilter`) |
-| `render/` | `box_mapper.hpp`, `overlay_sink.hpp` | Maps tracks, trails, EN/RU callouts, and non-person boxes; owns GPU/CPU draw parity + network output |
-| `render/` | `gpu_box_drawer.hpp` | Mali G610 EGL/GBM + GLES2/3 batched box, trail & `GL_LUMINANCE_ALPHA` callout label renderer (outline + fill pass; CPU fallback in `core/overlay_raster.hpp`); extensions matched as whole names, `EGL_KHR_fence_sync` preferred |
+| `render/` | `box_smoother.hpp`, `box_mapper.hpp` | 32-slot non-person box smoother/coaster and track/trail/EN-RU callout mapper |
+| `render/` | `overlay_sink.hpp`, `gpu_box_drawer.hpp` | Draw parity + net out; Mali-G610 EGL/GBM renderer (`EGL_KHR_fence_sync`) |
 | `net/` | `net_encoder.hpp`, `net_preview.hpp` | `h264_rkmpp` MPEG-TS encoder facade (`= default` dtor) and raw RGB24 NUT preview server |
-| `net/` | `tcp_avio.hpp`, `av_common.hpp`, `muxer_teardown.hpp` | FFmpeg AVIO binding over `TcpPullServer`, FFmpeg helpers, RAII muxer teardown |
-| `platform/` | `joining_thread.hpp`, `buffered_socket.hpp`, `tcp_pull_server.hpp`, `log_sink.hpp`, `pi_mutex.hpp`, `rtsp_jitter_wait.hpp`, `stack_thread.hpp`, `cpu_pin.hpp`, `unique_fd.hpp`, `event_fd.hpp`, `audit_file_sink.hpp` | POSIX/C++17 OS helpers: RAII thread, non-blocking buffered socket, single-viewer TCP pull transport (`TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, `SO_SNDBUF`, `POLLOUT` send loop in `src/platform/tcp_send.cpp`), lock-free `AsyncLogSink`, `PiMutex` / `PiCondVar`, the hand-off on the RTSP jitter ring (`push_paced_unit`, `wait_paced_unit`), a joining thread with a chosen stack size (`StackThread`), thread CPU pinning (`pin_current_thread_cores`), move-only POSIX fd RAII (`UniqueFd`), non-movable Linux eventfd RAII (`EventFd`), append-only durable POSIX audit sink (`AuditFileSink`) |
-| `sys/` | `cpu_affinity.hpp`, `process_env.hpp`, `signal_waiter.hpp`, `sd_watchdog.hpp` | Cortex-A76 affinity pinning & RT setup, signal mask + `SIGPIPE` setup, `signalfd` + `eventfd` → `StopFlag` bridge, systemd `NOTIFY_SOCKET` watchdog client |
+| `net/` | `tcp_avio.hpp`, `av_common.hpp`, `muxer_teardown.hpp` | FFmpeg AVIO over `TcpPullServer`, helpers, RAII muxer teardown |
+| `platform/` | `joining_thread.hpp`, `stack_thread.hpp` | RAII threads and custom-stack `StackThread` |
+| `platform/` | `cpu_pin.hpp`, `buffered_socket.hpp` | Thread CPU pinning (`pin_current_thread_cores`) and non-blocking buffered socket |
+| `platform/` | `tcp_pull_server.hpp`, `log_sink.hpp` | Single-viewer TCP pull (`tcp_send.cpp`) and lock-free `AsyncLogSink` |
+| `platform/` | `pi_mutex.hpp`, `rtsp_jitter_wait.hpp` | `PiMutex`/`PiCondVar` and RTSP jitter ring hand-off helpers |
+| `platform/` | `unique_fd.hpp`, `event_fd.hpp`, `audit_file_sink.hpp` | POSIX fd RAII, `EventFd` RAII, durable `AuditFileSink` |
+| `sys/` | `cpu_affinity.hpp`, `process_env.hpp` | Cortex-A76 affinity pinning & RT setup, signal mask + `SIGPIPE` setup |
+| `sys/` | `signal_waiter.hpp`, `sd_watchdog.hpp` | `signalfd` + `eventfd` -> `StopFlag` bridge, systemd `NOTIFY_SOCKET` watchdog |
+
+- **`NetRtspSource` (`source/net_rtsp_source.hpp`) notes:** Uses `libavformat` strictly as RTSP/RTP demuxer (`RtspTransport`: `tcp`
+  default, `udp`, or `auto` = UDP then TCP) and `MppH264Decoder` (one access unit per packet) on an A55 `SCHED_OTHER` worker with
+  latest-frame `dma-buf` hand-off (`PiMutex` + `eventfd`) and key-frame resync. FFmpeg's H.264 parser adds one frame interval inside
+  `av_read_frame()` to reassemble FU-A fragments. `CliOptions::parse()` sets `--rtsp-jitter-ms` to `150` when an `rtsp://` source is
+  configured without an explicit value (`NetRtspSource` constructor default stays `0`). With `--rtsp-jitter-ms > 0`, a second A55
+  pacer `StackThread` (`512 KiB` stack) owns the decoder and drains `RtspJitterPacer` on `RtpClock` + delay (`25` buffers, `64 KiB`
+  initial, growing up to `512 KiB` once: `<= 12.5 MiB` per source). Session summary `net_jitter_hist` bins `recv_us - cap_us` in ms:
+  `[0, 30)`, `[30, 60)`, `[60, 90)`, `[90, 120)`, `[120, 150)`, `>= 150` (negative counts as `0`).
+- **`RknnEngine` & `InferencePool` notes:** `RknnEngine` (`npu/rknn_engine.hpp`, `dup_context_tag.hpp`) supports `InputLayout::Rgb888Image`
+  and 1D-4D `GenericTensor`, fails closed on `require_dma32=true` and `RKNN_NPU_CORE_AUTO`, provides `bind_input_slot`,
+  `sync_input_from_device` / `sync_input_to_device`, `sync_output`, native or INT8->FP16 outputs, and `DupContextTag` for
+  `rknn_dup_context`. `InferencePool` provides ordered FIFO dispatch with bounded `5 s` wait and `Abandoned` slot handoff; production
+  `--pool 2` pins 2 engines / 4 slots to `CORE_0/1` leaving `CORE_2` exclusively for `light-ai-voice`.
 
 ### SDK-Free Pure-Logic Core (`include/core/`, `src/core/`)
 
-`core/` depends only on the C++17 standard library (and `core/*`), allowing all pure logic to build and run on any host without Rockchip or FFmpeg headers:
+`core/` depends only on the C++17 standard library (and `core/*`), allowing all pure logic to build and run on any host without
+Rockchip or FFmpeg headers:
 
-- **Primitives & Errors:** `status.hpp` (`Status`, `Errc`, `Sys`, `ErrnoText`), `log.hpp` (`Log`, thread-safe RAII `Line`), `stop_flag.hpp` (`StopFlag`, `sleep_interruptible`), `non_copyable.hpp` (`NonCopyable`, `NonMovable`: the only base classes the project allows), `source_failure.hpp` (`SourceFailure`, `classify_source_failure`: the disconnect policy of `SourceSupervisor::handle_failure()`), `fixed_fmt.hpp`, `line_scan.hpp`, `perf_clock.hpp` (`ms_between`, `steady_us`, `MaxMs`, `CounterDelta`, `Lap`), `perf_reporter.hpp` (`PerfReporter`: the source-side window and the `[perf] src`, `[perf] enc`, `[perf] rt`, and `[perf] reid` lines; byte-pinned format), `net_perf.hpp` (`LatencyStat`, `SourcePerfWindow`, `EncPerfWindow`, `ReidPerfWindow`: the zero-heap 5 s windows behind those lines).
-- **Geometry & Detection:** `geometry.hpp` (`LbGeom`, `band_geom`), `rga_limits.hpp` (the RK3588 RGA limits as pure functions: 68 px minimum side, 8× per pass, 16-aligned RGB888 stride, 64-byte-aligned Y8 stride and `plan_y8_blit`; `needs_two_pass` and the aux sizing shared by `RgaResizer`, `SourceChannel`, `Pipeline` and `RknnEngine`), `detection.hpp` (`Detection`, `DetList`), `frame_view.hpp` (`TensorRef` with `stride_bytes`, `TensorSet`, `FrameView`), `fp16.hpp` (`fp16_to_float`), `box_math.hpp` (`box_iou`, `box_iou_corners`, `greedy_iou_match`), `yolo_decoder.hpp` (`YoloDecoder`, `yolo_head_shape`, `Box::seq` NMS ordering).
-- **Tracking, Re-ID & Overlay:** `track.hpp` (`TrackLife`, `TrajPoint`, `TrackState`, `TrajList`), `kalman_axis.hpp`, `associator.hpp`, `trail_window.hpp`, `box_filter.hpp` (`BoxFilter` One-Euro + backlash dead zone, `TrackBoxFilters`: the one display filter of every drawn box; in `kTrackBoxParams` the size axes `w, h` have a calmer profile of their own, `size_*`: cutoff `0.6 Hz`, `beta 0.01`, speed cutoff `1.0 Hz`, dead zone `max(2.5 px, 2 %)`, while `cx, cy` keep theirs; an unset `size_*` field falls back to the position one, as in all of `kRawBoxParams`), `gpu_box.hpp` (`GpuBox`, `GpuBoxList`), `glyph_font.hpp` (proportional DejaVu Sans, 147 glyphs: digits, Latin, Cyrillic, label punctuation; a `256×296` atlas of two 8-bit planes, fill and the baked 2 px dark outline (`151,552` bytes), baked at 22 px by `tools/gen_glyph_font.py`, sampled bilinearly; `for_each_glyph` / `raster_text`: the one glyph walk of every renderer; zero-heap UTF-8), `glyph_font_table.hpp` (the atlas and glyph table behind `glyph_font.hpp`, generated by `tools/gen_glyph_font.py`: do not edit), `callout.hpp` (`compute_callouts` with per-camera `CalloutHistory` hysteresis; plate-free white labels with a dark outline; `callout_text_scale` gives every source the same letter size on its output tile), `overlay_raster.hpp` (`draw_boxes_cpu`, `draw_callouts_cpu`: the CPU twin of `GpuBoxDrawer`, the `--cpu-draw` / no-GPU fallback), `auto_orient.hpp` (`AutoOrient` EXIF + 4-angle scoring), `global_track.hpp` (`GlobalTrackTable`, crop scheduler; `ReidDecision` / `ReidDecisionKind`, the POD record of one `apply_result()` that `AnalyticsStage` writes to the `--reid-log` CSV).
-- **Re-ID gallery (`GlobalTrackTable`):** `64` global ids with a `45 s` TTL, zero heap (`538,376 B`), pipeline thread only. *Crop quality gate:* `select_crops()` refuses a crop under `40×112` tensor pixels (or under `1/8` of the Re-ID input, if that is larger) or with height / width outside `1.0..4.5`, besides clipped and occluded tracks. *New-id confirmation & retry backoff:* allocating a new global id (`unbound_new`) requires `kNewConfirmHits = 2` consecutive unmatched crops; the first unmatched hit leaves the track unbound and emits `unbound_pending` (`pending_new_hits` resets on `unbound_ambiguous`, `unbound_match`, `unbound_full`, or `unbound_new`). Unbound retries back off `5 -> 10 -> 15` frames after dispatch, staying at `5` frames while `pending_new_hits > 0`. *Per-camera prototypes:* each id holds up to `4` L2-normalized prototypes, normally `2` per camera, and scores a feature by its best one; a view under `0.85` similarity to the camera's first gets the second, any other updates the nearest (EMA `0.20`). With all `4` taken, a camera without one replaces the least-sampled prototype of a camera that holds two, else it updates the nearest. *`cannot-link`:* a `uint64_t` mask per id marks the ids that one camera showed at the same time; it is cleared with the slot (expiry, reuse, merge). *Clone merge:* a bound track merges into an **older** id after `2` confirmations in a row when the best other candidate reaches `max(thr + 0.08, 0.70)` with margin `0.06`, the two ids are not linked, its own id is bound on no other camera and the track still resembles its own id (current similarity `>= thr − 0.05`); this holds even while its own id scores higher. A weaker binding never merges and is left to *Switch*. Prototypes and links move over and the clone's slot is cleared (`bound_merge`). *Switch:* a weak binding (under `thr − 0.05`) moves to another id after `2` confirmations with margin `0.07` over it, linked or not, and only if the candidate also clears `thr + 0.07` (`kSwitchExtra`). *Cross-camera first match:* when the best id has no prototype of this camera, the threshold drops by `0.08` (`0.10` with a single candidate), to no lower than `0.45` (never above `thr`), and the margin to `0.05`.
-- **Containers, Tracker & Timing:** `pod_list.hpp`, `pod_ring.hpp` (zero-heap fixed-capacity `PodList<T, N>`, `PodRing<T, N>`), `throw_on.hpp` (startup `Status` → exception bridge), `tracker.hpp` (16-slot Kalman + greedy IoU tracker: `kMaxTracks = 16`, `kMaxMiss = 6`, `global_id`, `gen`; with `associator.cpp` and `trail_window.cpp` the `light_ai_tracker` `OBJECT` library, linked into `light_ai` and the offline `person_jitter` probe), `timings.hpp`, `frame_trace.hpp` (per-stage `avg/60` + `TOTAL` timing accumulator).
-- **HTTP/MJPEG Parsing:** `byte_window.hpp`, `http_url.hpp`, `http_head.hpp`, `multipart_reader.hpp`, `jpeg_probe.hpp` (JPEG `SOFn` + EXIF `Orientation` probe), `rtp_clock.hpp` (`RtpClock`: RTP media time to `CLOCK_MONOTONIC`, drift / jitter filter, a rise of `1/128` of the difference per unit, `100 us` at most, and resync), `rtsp_jitter_pacer.hpp` (`RtspJitterPacer`: SDK-free playout ring of compressed access units for `--rtsp-jitter-ms`).
-- **Encoder/Stream State:** `encoder_config.hpp`, `param_set_cache.hpp`, `pts_clock.hpp` (`PtsClock`, `SessionPtsFilter`), `encode_pacer.hpp` (4-level transport backpressure hysteresis, Stage 10; `next_tick_us()`, the grid tick at which `BasicStreamOutput`'s worker wakes to encode a deferred multi-view canvas, only with a live viewer), `session_warmup.hpp`, `idle_plate.hpp`, `packet_queue.hpp`, `session_gate.hpp`, `preview_ring.hpp` (`PreviewRing`: the 2-slot drop-oldest hand-off from the pipeline thread to the preview serve thread, sized once at startup).
+- **Primitives & Errors:** `status.hpp` (`Status`, `Errc`, `Sys`, `ErrnoText`), `log.hpp` (`Log`, thread-safe RAII `Line`),
+  `stop_flag.hpp` (`StopFlag`, `sleep_interruptible`), `non_copyable.hpp` (`NonCopyable`, `NonMovable`: the only base classes allowed),
+  `source_failure.hpp` (`SourceFailure`, `classify_source_failure`), `fixed_fmt.hpp`, `line_scan.hpp`, `perf_clock.hpp` (`ms_between`,
+  `steady_us`, `MaxMs`, `CounterDelta`, `Lap`), `perf_reporter.hpp` (`[perf] src/enc/rt/reid` byte-pinned lines), `net_perf.hpp`
+  (`LatencyStat`, `SourcePerfWindow`, `EncPerfWindow`, `ReidPerfWindow` zero-heap 5 s windows).
+- **Geometry & Detection:** `geometry.hpp` (`LbGeom`, `band_geom`), `rga_limits.hpp` (RK3588 RGA pure limits: 68 px min side, 8x per
+  pass, 16-aligned RGB888 stride, 64-byte-aligned Y8 stride, `plan_y8_blit`, `needs_two_pass`), `detection.hpp` (`Detection`, `DetList`),
+  `frame_view.hpp` (`TensorRef` with `stride_bytes`, `TensorSet`, `FrameView`), `fp16.hpp` (`fp16_to_float`), `box_math.hpp` (`box_iou`,
+  `box_iou_corners`, `greedy_iou_match`), `yolo_decoder.hpp` (`YoloDecoder`, `yolo_head_shape`, `Box::seq` NMS ordering).
+- **Tracking, Re-ID & Overlay:** `track.hpp` (`TrackLife`, `TrajPoint`, `TrackState`, `TrajList`), `kalman_axis.hpp`, `associator.hpp`,
+  `trail_window.hpp`, `box_filter.hpp` (`BoxFilter` One-Euro + backlash dead zone; `kTrackBoxParams` gives size axes `w, h` calmer
+  `size_*` defaults: cutoff `0.6 Hz`, `beta 0.01`, speed cutoff `1.0 Hz`, dead zone `max(2.5 px, 2 %)`; unset `size_*` falls back to
+  position), `gpu_box.hpp`, `glyph_font.hpp` + `glyph_font_table.hpp` (DejaVu Sans 147 glyphs, `256x296` 2-plane atlas `151,552 B`,
+  zero-heap UTF-8, generated by `tools/gen_glyph_font.py`), `callout.hpp` (`compute_callouts`, `CalloutHistory`, `callout_text_scale`),
+  `overlay_raster.hpp` (`draw_boxes_cpu`, `draw_callouts_cpu`), `auto_orient.hpp` (`AutoOrient`), `global_track.hpp`
+  (`GlobalTrackTable`, `ReidDecision`, `ReidDecisionKind`).
+- **Re-ID gallery (`GlobalTrackTable`):** `64` global ids, `45 s` TTL, zero heap (`538,376 B`), pipeline thread only. *Crop gate:*
+  refuses crops `< 40x112` tensor px (or `< 1/8` Re-ID input) or H/W outside `1.0..4.5`, clipped, or occluded. *New-id confirmation:*
+  `kNewConfirmHits = 2` consecutive unmatched crops (`unbound_pending` -> `unbound_new`); unbound retries back off `5 -> 10 -> 15`
+  frames (holding `5` while `pending_new_hits > 0`). *Per-camera prototypes:* up to `4` L2-normalized prototypes (`2` per camera; `< 0.85`
+  adds second, else EMA `0.20`). *`cannot-link`:* `uint64_t` mask per id cleared with slot. *Clone merge:* bound track merges into older
+  id after `2` confirmations when candidate reaches `max(thr + 0.08, 0.70)` with margin `0.06`, unlinked, not bound on another camera,
+  and own similarity `>= thr - 0.05` (`bound_merge`). *Switch:* weak binding (`< thr - 0.05`) switches after `2` confirmations with
+  margin `0.07` and score `>= thr + 0.07` (`kSwitchExtra`). *Cross-camera first match:* threshold drops `0.08` (`0.10` single candidate,
+  floor `0.45`), margin `0.05`.
+- **Containers, Tracker & Timing:** `pod_list.hpp`, `pod_ring.hpp`, `throw_on.hpp` (startup `Status` -> exception bridge),
+  `tracker.hpp` (16-slot Kalman + greedy IoU tracker: `kMaxTracks = 16`, `kMaxMiss = 6`; `light_ai_tracker` `OBJECT` library shared with
+  `person_jitter`), `timings.hpp`, `frame_trace.hpp` (`avg/60` + `TOTAL`).
+- **HTTP/MJPEG Parsing:** `byte_window.hpp`, `http_url.hpp`, `http_head.hpp`, `multipart_reader.hpp`, `jpeg_probe.hpp` (`SOFn` + EXIF
+  `Orientation`), `rtp_clock.hpp` (`RtpClock`: `1/128` rise, `<= 100 us`, resync), `rtsp_jitter_pacer.hpp`.
+- **Encoder/Stream State:** `encoder_config.hpp`, `param_set_cache.hpp`, `pts_clock.hpp` (`PtsClock`, `SessionPtsFilter`),
+  `encode_pacer.hpp` (4-level transport backpressure hysteresis, `next_tick_us()`), `session_warmup.hpp`, `idle_plate.hpp`,
+  `packet_queue.hpp`, `session_gate.hpp`, `preview_ring.hpp` (2-slot drop-oldest preview hand-off).
 
 ### Configuration, Source & Network Building Blocks
 
-- **`include/config/`, `src/config/`:** `config.hpp` (`Config`, `InferConfig`, `CalConfig`, `StreamConfig`, `LabelLang`, `RtspTransport`), `option_registry.hpp` (32-entry `std::array` registry), `cli.hpp`, `config_file.hpp` (`inih`-backed INI loader).
-- **`include/source/`, `src/source/`:** `source_types.hpp` (`SourceKind`, `SourceEndpoint` with `rot_deg`/`rot_auto`, `SourceGeom`), `source_channel.hpp` (`NeverAttached` / `Detached` / `Live`, `quarter_turn`, `needs_aux`), `source_set.hpp` (round-robin + `::poll(2)` `wait_any()` + `2 s` stall detection), `source_prober.hpp` (`2 s` background re-attach), `usb_node_locator.hpp` (USB + `device_caps` capture filtering), `mjpeg_slot_pool.hpp`.
-- **`include/net/`, `src/net/`:** `stream_color.hpp` (header only: the one colour description of the encoded stream, limited-range BT.709, for the codec context / SPS VUI, the `AVFrame`s and `codecpar`), `network_init.hpp` (`OverlaySink` holds one for `NetEncoder` and `NetPreview`; each `NetRtspSource` holds its own, so `avformat_network_deinit()` follows its teardown), `encoder_frame_pool.hpp` (4-slot NV12 DRM ring), `frame_composer.hpp` (RGA tile/band compositor), `h264_encoder.hpp` (`h264_rkmpp` wrapper), `av_packet.hpp`, `av_packet_queue.hpp`, `mux_session.hpp`.
+- **`include/config/`, `src/config/`:** `config.hpp` (`Config`, `InferConfig`, `CalConfig`, `StreamConfig`, `LabelLang`,
+  `RtspTransport`), `option_registry.hpp` (32-entry `std::array` registry), `cli.hpp`, `config_file.hpp` (`inih`-backed INI loader).
+- **`include/source/`, `src/source/`:** `source_types.hpp` (`SourceKind`, `SourceEndpoint`, `SourceGeom`), `source_channel.hpp`
+  (`NeverAttached`/`Detached`/`Live`, `quarter_turn`, `needs_aux`), `source_set.hpp` (round-robin + `::poll(2)` + `2 s` stall),
+  `source_prober.hpp` (`2 s` background re-attach), `usb_node_locator.hpp`, `mjpeg_slot_pool.hpp`.
+- **`include/net/`, `src/net/`:** `stream_color.hpp` (limited-range BT.709 colorimetry), `network_init.hpp` (scoped FFmpeg network init
+  for `OverlaySink` and `NetRtspSource`), `encoder_frame_pool.hpp` (4-slot NV12 DRM ring), `frame_composer.hpp`, `h264_encoder.hpp`,
+  `av_packet.hpp`, `av_packet_queue.hpp`, `mux_session.hpp`.
 
 ## Error Model & Exit Codes
 
-- **Recoverable errors (`Status`):** Modules return [`Status`](../include/core/status.hpp) (`Errc`: `Ok`, `Absent`, `Lost`, `Busy`, `Timeout`, `Unsupported`, `NoMemory`, `Invalid`, `Failed`, plus string-literal reason and optional `errno`/SDK code) and write outputs to reference parameters. Multi-branch outcomes (`FrameStatus`, `SourceChannel::Attach`, `HttpHead::Parse`) embed `Status` in their failure variant.
-- **Startup-only exceptions:** [`throw_on`](../include/core/throw_on.hpp) converts non-OK `Status` into `std::runtime_error` only during initialization (constructors and `Pipeline` setup).
-- **`noexcept` frame path & thread bodies:** No exceptions are thrown on the frame path (`bugprone-exception-escape` clean); its only `catch` clauses are the typed `std::bad_variant_access` guards of the `MediaSource` dispatchers, unreachable after a successful startup (all typed `catch` sites: [`CONTRIBUTING.md`](../CONTRIBUTING.md#error--exception-model)).
-- **Thread-safe logging (`Log`):** `const Log&` is injected from `main.cpp` (info → `stdout`, warn/error → `stderr`); in production each line is formatted into a fixed stack buffer and passed lock-free to `AsyncLogSink` (zero heap, zero mutex on the frame path), with `std::recursive_mutex` used only in tests and early CLI parsing.
+- **Recoverable errors (`Status`):** Modules return [`Status`](../include/core/status.hpp) (`Errc`: `Ok`, `Absent`, `Lost`, `Busy`,
+  `Timeout`, `Unsupported`, `NoMemory`, `Invalid`, `Failed`, plus literal reason and optional `errno`/SDK code). Multi-branch outcomes
+  (`FrameStatus`, `SourceChannel::Attach`, `HttpHead::Parse`) embed `Status` in their failure variant.
+- **Startup-only exceptions:** [`throw_on`](../include/core/throw_on.hpp) converts non-OK `Status` into `std::runtime_error` only during
+  initialization (constructors and `Pipeline` setup).
+- **`noexcept` frame path & thread bodies:** No exceptions are thrown on the frame path (`bugprone-exception-escape` clean); its only
+  `catch` clauses are typed `std::bad_variant_access` guards in `MediaSource` dispatchers
+  ([`CONTRIBUTING.md`](../CONTRIBUTING.md#error--exception-model)).
+- **Thread-safe logging (`Log`):** `const Log&` is injected from `main.cpp` (info -> `stdout`, warn/error -> `stderr`); production
+  formats into a fixed stack buffer and pushes lock-free to `AsyncLogSink` (zero heap, zero mutex on frame path).
 
 | Exit Code | Meaning | Source |
 |---|---|---|
 | `0` | Clean exit (`--help`/`-h`, completed `--frames N`, or `SIGINT`/`SIGTERM` graceful drain) | [`src/main.cpp`](../src/main.cpp) |
 | `1` | Runtime fatal error (`Pipeline::run()` returned a non-OK `Status`) | [`src/main.cpp`](../src/main.cpp) |
-| `2` | Invalid CLI flag, config file error, or bad test-runner option | [`src/main.cpp`](../src/main.cpp), [`tests/suite_runner.hpp`](../tests/suite_runner.hpp) |
-| `3` | Startup failure (`std::exception` caught in `main()`: missing model, bad YOLOv5 head shape, hardware init failure) | [`src/main.cpp`](../src/main.cpp) |
+| `2` | Invalid CLI flag, config file error, or bad test-runner option | [`src/main.cpp`](../src/main.cpp) |
+| `3` | Startup failure (`std::exception` in `main()`: missing model, bad YOLOv5 head, HW init) | [`src/main.cpp`](../src/main.cpp) |
 
 ## Verified Hardware & SDK Constraints
 
-- **VFR encoder pitfall:** Passing `framerate = 0/1` to `h264_rkmpp` triggers MPP's `65535` auto marker and collapses CBR bit allocation (`~83 kbps`). Follow-source (`--net-fps 0`) keeps nominal `30` fps on the encoder rate controller while stamping per-dequeue `pts` (`1/90000` ticks).
-- **MPP alignment & logging:** Decoder output buffer heights must be aligned to `16` (`1080 -> 1088`), and `mpp_buffer_group_get` must receive a non-null caller string (`__FUNCTION__`).
-- **RGA3 vs. RGA2 & >4 GB DMA-heap:** On `>= 8 GB` boards, DMA allocations use `/dev/dma_heap/system-dma32` because RGA2 cannot map physical addresses above 4 GB (`"RGA_MMU unsupported memory larger than 4G!"`). RGA3 scales at most `1/8` per axis (checked by multiplication; `1920×1080 -> 224×224` and `90°`/`270°` rotated portrait sources downscaled along a diagonal axis use 2-pass via `aux_fd`). Decoder NV12/letterbox/rotation jobs alternate across both RGA3 cores (`IM_SCHEDULER_RGA3_CORE0` / `IM_SCHEDULER_RGA3_CORE1` via `RgaResizer::next_rga3_core()`). By contrast, `RgaResizer::crop_resize()` (RGB888 NPU tensor sub-rect → `128×256` Re-ID tensor) uses `IM_SCHEDULER_RGA3_CORE0` when within RGA3 size limits (`can_use_rga3`) and falls back to `IM_SCHEDULER_RGA2_CORE0` for small crops. A detector input over `8×` and up to `64×` the Re-ID input on a side (e.g. `1280×1280` → `128×256`) uses the two-pass RGB888 path of `crop_resize()` through a dedicated aux dma-buf (not the NV12 `SourceGeom::aux_fd`): `AnalyticsStage::start_reid` allocates `rga_limits::reid_aux_bytes()` once, never maps it, and tries `/dev/dma_heap/system-dma32` first. The RGA2 route (a crop or aux side under `68 px`) needs `dma32` on source, destination and, for two passes, aux; with only the `system` heap those two-pass crops fail and count as drops, while RGA3 two-pass crops (every side `>= 68 px`) keep running. Per axis the aux side is the crop side within `8×`, else half of it rounded up to even and capped at `8×` the Re-ID side (`reid_aux_side`). Over `64×`, or with no aux buffer, Re-ID stays off.
-- **RGA fill prohibited:** RGA hardware rectangle fill is unsupported on RGA3/RGA2E RGB888 and an `imfill` probe crashed the kernel (`Oops: 96000005`). Box/trail drawing uses Mali G610 (`GpuBoxDrawer`) or CPU fallback (`--cpu-draw` / invalid tensor pitch `0x3003` fallback).
-- **USB2 camera firmware pacing:** Tested Canyon CNS-CWC5 (`1bcf:2283`, USB2 `480M`) delivers discrete `{20, 25, 30}` FPS firmware states unaffected by `get-parm`. Treat `20 FPS` as the reliable baseline under auto exposure: the camera exposes no `exposure_auto_priority` / `exposure_dynamic_framerate` control, and an `exposure_absolute` written before stream start is ignored. In the board measurement of 2026-11-27, switching to manual exposure with `exposure_absolute <= 300` (30 ms) **while streaming** moved the camera to `30 FPS`, at the cost of a darker image in low light.
-- **NPU multi-core behavior:** A single RKNN context does not parallelize layers across NPU cores (`--core 7` vs `1` buys `<= 2.5 ms`). Multi-core throughput comes from parallel contexts via `--pool 3` (one engine per core).
-- **`rknpu v0.9.8` concurrent submits:** two or more concurrent `rknpu_submit_ioctl()` calls on one NPU core caused a Kernel Oops (`rknpu_job_next.part.0+0x84`, NULL write into `todo_list`; [rockchip-linux/kernel#329](https://github.com/rockchip-linux/kernel/issues/329)). `RKNN_NPU_CORE_AUTO` (`--core 0`) therefore fails closed in `RknnEngine::set_core_mask`, `InferencePool` (via `set_core_mask`), and CLI/INI parsing; where Re-ID can share core 2 with a YOLO engine (`--pool 3`; `--pool 0`/`1` with `--core 7`), both `rknn_run()` calls take one `PiMutex`, held around the run alone. With `--pool 2` (cores 0+1 only) and `--pool 3` engines on cores 0 and 1, core 2 is untouched / unlocked.
-- **RKNN input cache sync & DMA32:** `RknnEngine` input slots are cacheable `system-dma32` buffers; `require_dma32 = true` is the default and fails closed with `Errc::NoMemory` (or `Errc::Invalid` on non-`dma32` shared slots) without silent fallback (`rknn_create_mem` is opt-in only when `require_dma32 = false`). RGA-written slots call `sync_input_from_device()` (`DMA_BUF_IOCTL_SYNC` read + `DC CIVAC`), and CPU-written `GenericTensor` slots call `sync_input_to_device()` (`DMA_BUF_IOCTL_SYNC` write + `DC CVAC`, [dma-buf docs](https://docs.kernel.org/driver-api/dma-buf.html)). The bound UINT8 attribute carries `size_with_stride` equal to `size`.
-- **YOLOv5s RKNN semantics:** `yolov5s_relu` outputs (`255` channels across `80×80`, `40×40`, `20×20` heads) are already post-sigmoid (`0..1`). INT8 models (`v2`–`v5`) rewrite output `attr` to `FLOAT16` via `rknn_set_io_mem` for runtime per-channel dequantization.
-- **Zero-copy H.264 input:** `h264_rkmpp` must receive `DRM_PRIME` descriptors with `16`-aligned vertical stride in both RGA destination and descriptor; system-memory frames force `av_hwframe_transfer_data` copies and cause `enc` latency drift (`1.8 -> 15 ms`).
+- **VFR encoder pitfall:** Passing `framerate = 0/1` to `h264_rkmpp` triggers MPP's `65535` auto marker and collapses CBR bit allocation
+  (`~83 kbps`). Follow-source (`--net-fps 0`) keeps nominal `30` fps on the rate controller while stamping per-dequeue `pts` (`1/90000`).
+- **MPP alignment & logging:** Decoder output buffer heights must align to `16` (`1080 -> 1088`), and `mpp_buffer_group_get` must receive
+  a non-null caller string (`__FUNCTION__`).
+- **RGA3 vs. RGA2 & DMA32:** DMA allocations prefer `/dev/dma_heap/system-dma32` because RGA2 cannot map physical addresses above 4 GB.
+  RGA3 scales at most `1/8` per axis (`1920x1080 -> 224x224` and `90 deg`/`270 deg` portrait downscales use 2-pass via `aux_fd`).
+  Decoder NV12/letterbox/rotation jobs alternate `IM_SCHEDULER_RGA3_CORE0` / `IM_SCHEDULER_RGA3_CORE1` (`RgaResizer::next_rga3_core()`).
+  `RgaResizer::crop_resize()` uses `IM_SCHEDULER_RGA3_CORE0` within RGA3 size limits (`can_use_rga3`) and falls back to
+  `IM_SCHEDULER_RGA2_CORE0` for crops `< 68 px`; ratios over `8x` up to `64x` use two-pass RGB888 through a dedicated `dma32` aux buffer
+  (`reid_aux_bytes()`, `reid_aux_side`).
+- **RGA fill prohibited:** RGA hardware rectangle fill is unsupported on RGA3/RGA2E RGB888 (`imfill` crashed kernel: `Oops: 96000005`).
+  Box/trail drawing uses Mali-G610 (`GpuBoxDrawer`) or CPU fallback (`--cpu-draw` / invalid tensor pitch `0x3003`).
+- **USB2 camera firmware pacing:** Tested Canyon CNS-CWC5 (`1bcf:2283`, USB2 `480M`) delivers discrete `{20, 25, 30}` FPS states. Treat
+  `20 FPS` as reliable under auto exposure; manual exposure with `exposure_absolute <= 300` (30 ms) set while streaming achieves `30 FPS`.
+- **NPU multi-core behavior:** A single RKNN context does not parallelize layers across NPU cores. Multi-core throughput comes from
+  parallel contexts; in production `light_ai --pool 2` pins 2 engines / 4 slots to `CORE_0/1` leaving `CORE_2` exclusively for
+  `light-ai-voice`.
+- **`rknpu v0.9.8` concurrent submits:** Two or more concurrent `rknpu_submit_ioctl()` calls on one NPU core cause a Kernel Oops
+  (`rknpu_job_next.part.0+0x84`, [rockchip-linux/kernel#329](https://github.com/rockchip-linux/kernel/issues/329)). `RKNN_NPU_CORE_AUTO`
+  (`--core 0`) fails closed in `RknnEngine::set_core_mask`, `InferencePool`, and CLI/INI parsing. Production split pins `light_ai` to
+  `--pool 2` (`CORE_0/1` only) and reserves `CORE_2` exclusively for `light-ai-voice`, eliminating cross-process and same-core sharing.
+- **RKNN input cache sync & DMA32:** `RknnEngine` input slots are cacheable `system-dma32` buffers (`require_dma32 = true` default,
+  fail-closed with `Errc::NoMemory` / `Errc::Invalid`). RGA-written slots call `sync_input_from_device()` (`DC CIVAC`); CPU-written
+  `GenericTensor` slots call `sync_input_to_device()` (`DC CVAC`). Bound UINT8 attributes carry `size_with_stride == size`.
+- **YOLOv5s RKNN semantics:** `yolov5s_relu` outputs (`255` channels across `80x80`, `40x40`, `20x20` heads) are post-sigmoid (`0..1`).
+  INT8 models (`v2`-`v5`) rewrite output `attr` to `FLOAT16` via `rknn_set_io_mem` for runtime per-channel dequantization.
+- **Zero-copy H.264 input:** `h264_rkmpp` must receive `DRM_PRIME` descriptors with `16`-aligned vertical stride in both RGA destination
+  and descriptor; system-memory frames force `av_hwframe_transfer_data` copies and cause `enc` latency drift (`1.8 -> 15 ms`).
