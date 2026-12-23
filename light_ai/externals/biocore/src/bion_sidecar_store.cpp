@@ -454,13 +454,19 @@ namespace
         }
     }
 
+    bool is_hard_io_fault( const Status& st ) noexcept
+    {
+        return !st.ok() && st.kind() == Status::Sys::Errno &&
+               ( st.sys() == EIO || st.sys() == EROFS || st.sys() == EACCES || st.sys() == EPERM );
+    }
+
     Status atomic_write_file( const char* const dir_path,
                               const char* const tmp_path,
                               const char* const final_path,
                               const uint8_t* const data,
                               const size_t len ) noexcept
     {
-        const light_ai::platform::UniqueFd fd(
+        light_ai::platform::UniqueFd fd(
             open_retry( tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644 ) );
         if ( !fd.valid() )
         {
@@ -477,6 +483,12 @@ namespace
             const int err = errno;
             remove_tmp_best_effort( tmp_path );
             return errno_status( Errc::Failed, "bion_sidecar_store fdatasync failed", err );
+        }
+        if ( fd.close_checked() != 0 )
+        {
+            const int err = errno;
+            remove_tmp_best_effort( tmp_path );
+            return errno_status( Errc::Failed, "bion_sidecar_store close failed", err );
         }
         if ( ::rename( tmp_path, final_path ) != 0 )
         {
@@ -672,6 +684,7 @@ namespace biocore
             daily_logical_delta_bytes_ = 0uLL;
             daily_physical_waf_bytes_ = 0uLL;
             cold_reinit_mode_ = false;
+            read_only_ = false;
             initialized_ = true;
             return {};
         }
@@ -719,6 +732,10 @@ namespace biocore
             if ( !initialized_ )
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store not initialized" );
+            }
+            if ( read_only_ )
+            {
+                return make_status( Errc::Failed, "bion_sidecar_store latched read-only after storage I/O fault" );
             }
             if ( payload == nullptr || payload_len == 0u || payload_len > ping_pong_.half_capacity() )
             {
@@ -771,6 +788,10 @@ namespace biocore
                                                   ping_pong_.staging_size() );
             if ( !wst.ok() )
             {
+                if ( is_hard_io_fault( wst ) )
+                {
+                    read_only_ = true;
+                }
                 return wst;
             }
             ping_pong_.flip_active();
@@ -786,11 +807,15 @@ namespace biocore
 
         Status BionSidecarStore::commit_manifest_slot_atomic( const BionSlotId slot,
                                                               const bion::SidecarManifest& manifest,
-                                                              uint32_t& out_manifest_crc32c ) const noexcept
+                                                              uint32_t& out_manifest_crc32c ) noexcept
         {
             if ( !initialized_ )
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store not initialized" );
+            }
+            if ( read_only_ )
+            {
+                return make_status( Errc::Failed, "bion_sidecar_store latched read-only after storage I/O fault" );
             }
             if ( slot != BionSlotId::SlotA && slot != BionSlotId::SlotB )
             {
@@ -819,6 +844,10 @@ namespace biocore
                                                   wire_len );
             if ( !wst.ok() )
             {
+                if ( is_hard_io_fault( wst ) )
+                {
+                    read_only_ = true;
+                }
                 return wst;
             }
             out_manifest_crc32c = manifest_crc;

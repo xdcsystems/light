@@ -33,6 +33,14 @@ namespace light_ai::app
 {
     inline constexpr uint32_t kMaxSensorySpikes = 208u;  // Strictly < BG motor slice [208, 256)
     inline constexpr std::size_t kRtJitterWindow = 256u;
+    inline constexpr int64_t kMinValidEpochSec = 1767225600LL;  // 2026-01-01T00:00:00Z
+    inline constexpr uint64_t kVoiceHeartbeatStaleNs = 3000000000uLL;  // 3 s OOM/stale voice cutoff
+    inline constexpr uint32_t kMaxConsecutiveStepFailures = 3u;  // Risk #26 bounded step retry
+
+    // Fail-closed cold-boot RTC/NTP validation helpers (year < 2026 defers nightly SWS/REM).
+    bool is_wall_clock_synced( int64_t epoch_sec ) noexcept;
+    bool allow_nightly_sleep_consolidation( int64_t epoch_sec ) noexcept;
+    uint64_t validated_wall_clock_ns( int64_t tv_sec, int64_t tv_nsec ) noexcept;
 
     // Lock-free seqlock payload for vision->brain telemetry handoff (32 B, 0 PII).
     struct alignas( 8 ) VisionTelemetryInput
@@ -128,6 +136,12 @@ namespace light_ai::app
         bool initialized() const noexcept { return initialized_; }
         bool running() const noexcept { return running_.load( std::memory_order_acquire ); }
         bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }
+        bool wall_clock_synced() const noexcept { return wall_clock_synced_.load( std::memory_order_acquire ); }
+        bool sleep_deferred_rtc() const noexcept { return sleep_deferred_rtc_.load( std::memory_order_acquire ); }
+
+        // Risk #25b: fail-closed nightly SWS/REM entry points gated on RTC/NTP year >= 2026.
+        Status run_nightly_sleep_consolidation_at( int64_t epoch_sec ) noexcept;
+        Status run_nightly_sleep_consolidation() noexcept;
         bool thermal_frozen() const noexcept { return thermal_freeze_idle_.load( std::memory_order_acquire ); }
         void request_emergency_checkpoint() noexcept { emergency_ckpt_req_.store( true, std::memory_order_release ); }
         bool consume_emergency_checkpoint_ack() noexcept { return emergency_ckpt_ack_.exchange( false, std::memory_order_acq_rel ); }
@@ -159,10 +173,12 @@ namespace light_ai::app
         void record_rt_jitter_ms( float wake_jitter_ms ) noexcept;
         void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
         void fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
+                                           uint64_t mono_ns,
                                            uint64_t brain_inject_ns,
                                            uint32_t da_stdp_gate,
                                            uint32_t& ext_flags ) const noexcept;
         void publish_snapshot( uint64_t mono_ns, uint64_t brain_inject_ns, float step_wall_ms, uint32_t da_stdp_gate ) noexcept;
+        bool refresh_wall_clock_gate() noexcept;
         Status write_final_checkpoint() noexcept;
         bool stop_requested() const noexcept;
 
@@ -188,6 +204,8 @@ namespace light_ai::app
         std::atomic<bool> local_stop_ { false };
         std::atomic<bool> running_ { false };
         std::atomic<bool> faulted_ { false };
+        std::atomic<bool> wall_clock_synced_ { false };
+        std::atomic<bool> sleep_deferred_rtc_ { true };
         std::atomic<uint8_t> thermal_level_ { 0u };
         std::atomic<bool> thermal_freeze_idle_ { false };
         std::atomic<bool> emergency_ckpt_req_ { false };
@@ -213,6 +231,7 @@ namespace light_ai::app
         uint64_t last_inject_ns_ = 0uLL;
         float last_step_wall_ms_ = 0.0f;
         uint32_t last_da_stdp_gate_ = 1u;
+        uint32_t consecutive_step_failures_ = 0u;
         std::string last_pm_path_ {};
         bool initialized_ = false;
         bool shutdown_done_ = false;

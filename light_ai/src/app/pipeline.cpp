@@ -505,8 +505,7 @@ bool Pipeline::should_pace_thermal( const PerfClock::time_point now, int& ok ) n
 PerfClock::time_point Pipeline::common_perf() noexcept
 {
     const auto now = clk::now();
-    if ( !bio_.faulted() )
-        watchdog_.ping_if_due( now );
+    watchdog_.ping_if_healthy( !bio_.faulted(), now );
     poll_thermal_if_due( now );
     sample_rt_faults_if_due( perf_, now );
     return now;

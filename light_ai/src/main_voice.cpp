@@ -526,7 +526,7 @@ int main( int argc, char* const* argv )
         throw_on( npu.start( cfg.npu, rknn_backend.make_ops(), &log, &barge_in_efd ), "voice_npu_start" );
 
         light_ai::audio::AlsaCapture capture;
-        throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd ), "alsa_capture_start" );
+        throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
 
         VoiceS2sContext s2s;
         if ( !start_voice_s2s_if_enabled( cfg, s2s, log ) || !lock_process_memory( log, cfg.allow_unlocked_mem ) )

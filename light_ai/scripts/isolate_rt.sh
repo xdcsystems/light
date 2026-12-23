@@ -2,15 +2,39 @@
 set -euo pipefail
 
 MODE="${1:-on}"
-STATE_FILE="/run/light_ai_rt.state"
+STATE_FILE="${STATE_FILE:-/run/light_ai_rt.state}"
 DMA_UNIT="light_ai-dma-latency.service"
+RT_SLICE="${RT_SLICE:-light-ai-rt.slice}"
 THP_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
+PROC_INTERRUPTS="${PROC_INTERRUPTS:-/proc/interrupts}"
+PROC_IRQ_DIR="${PROC_IRQ_DIR:-/proc/irq}"
+CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
+
+rt_slice_cpuset_path() {
+    local slice="$1"
+    local base="${slice%.slice}"
+    local path="$CGROUP_ROOT"
+    local prefix="" part
+    local -a parts=()
+    IFS='-' read -r -a parts <<< "$base"
+    for part in "${parts[@]}"; do
+        [ -z "$part" ] && continue
+        if [ -z "$prefix" ]; then
+            prefix="$part"
+        else
+            prefix="${prefix}-${part}"
+        fi
+        path="${path}/${prefix}.slice"
+    done
+    printf '%s/cpuset.cpus.effective\n' "$path"
+}
 
 pin_irq() {
     local pattern="$1" cpus="$2"
-    awk -v pat="$pattern" '$0 ~ pat {gsub(/:/, "", $1); print $1}' /proc/interrupts | while read -r irq; do
-        if [ -w "/proc/irq/$irq/smp_affinity_list" ]; then
-            echo "$cpus" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+    [ -r "$PROC_INTERRUPTS" ] || return 0
+    awk -v pat="$pattern" '$0 ~ pat {gsub(/:/, "", $1); print $1}' "$PROC_INTERRUPTS" | while read -r irq; do
+        if [ -w "$PROC_IRQ_DIR/$irq/smp_affinity_list" ]; then
+            echo "$cpus" > "$PROC_IRQ_DIR/$irq/smp_affinity_list" 2>/dev/null || true
         fi
     done
 }
@@ -22,6 +46,9 @@ case "$MODE" in
         for u in init.scope system.slice user.slice; do
             systemctl set-property --runtime "$u" AllowedCPUs=0-3
         done
+
+        # Keep dedicated RT slice outside system.slice so A76 cores remain usable
+        systemctl set-property --runtime "$RT_SLICE" AllowedCPUs=0-7 2>/dev/null || true
 
         # Save original VM/THP values once (repeated "on" will not overwrite them)
         if [ ! -f "$STATE_FILE" ]; then
@@ -74,18 +101,22 @@ case "$MODE" in
         pin_irq 'fb000000\.gpu' '0-3'
         pin_irq 'rkvenc-core'   '0-3'
 
-        # RGA and JPEG IRQs -> CPU 4
-        pin_irq 'rga3'          '4'
-        pin_irq 'rga2'          '4'
-        pin_irq 'jpegd'         '4'
+        # RGA and JPEG IRQs -> A55 (0-3) to avoid colliding with CPU 4 (pipeline main / Mali bench)
+        pin_irq 'rga3'          '0-3'
+        pin_irq 'rga2'          '0-3'
+        pin_irq 'jpegd'         '0-3'
 
         # Three NPU cores -> dedicated A76 cores 5, 6, 7
         npu_cores=(5 6 7)
         idx=0
-        awk '/fdab0000\.npu/ {gsub(/:/, "", $1); print $1}' /proc/interrupts | while read -r irq; do
-            echo "${npu_cores[$idx]}" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
-            idx=$(( (idx + 1) % 3 ))
-        done
+        if [ -r "$PROC_INTERRUPTS" ]; then
+            awk '/fdab0000\.npu/ {gsub(/:/, "", $1); print $1}' "$PROC_INTERRUPTS" | while read -r irq; do
+                if [ -w "$PROC_IRQ_DIR/$irq/smp_affinity_list" ]; then
+                    echo "${npu_cores[$idx]}" > "$PROC_IRQ_DIR/$irq/smp_affinity_list" 2>/dev/null || true
+                fi
+                idx=$(( (idx + 1) % 3 ))
+            done
+        fi
         ;;
 
     off)
@@ -119,8 +150,16 @@ case "$MODE" in
         ;;
 
     status)
-        echo "system.slice:     $(cat /sys/fs/cgroup/system.slice/cpuset.cpus.effective 2>/dev/null || echo n/a)"
-        echo "user.slice:       $(cat /sys/fs/cgroup/user.slice/cpuset.cpus.effective 2>/dev/null || echo n/a)"
+        rt_cpuset_file="$(rt_slice_cpuset_path "$RT_SLICE")"
+        if [ -r "$rt_cpuset_file" ]; then
+            rt_cpuset="$(cat "$rt_cpuset_file" 2>/dev/null || echo n/a)"
+        else
+            rt_cpuset="$(systemctl show -p AllowedCPUs --value "$RT_SLICE" 2>/dev/null || echo n/a)"
+            if [ -z "$rt_cpuset" ]; then rt_cpuset="n/a"; fi
+        fi
+        echo "system.slice:     $(cat "$CGROUP_ROOT/system.slice/cpuset.cpus.effective" 2>/dev/null || echo n/a)"
+        echo "user.slice:       $(cat "$CGROUP_ROOT/user.slice/cpuset.cpus.effective" 2>/dev/null || echo n/a)"
+        echo "${RT_SLICE}: ${rt_cpuset}"
         echo "irqbalance:       $(systemctl is-active irqbalance 2>/dev/null || true)"
         dma_state="$(systemctl is-active "$DMA_UNIT" 2>/dev/null || true)"
         if [ -r /dev/cpu_dma_latency ]; then
@@ -133,9 +172,12 @@ case "$MODE" in
         echo "vm.stat_interval: $(cat /proc/sys/vm/stat_interval 2>/dev/null || echo n/a)"
         echo "sched_rt_runtime: $(cat /proc/sys/kernel/sched_rt_runtime_us 2>/dev/null || echo n/a)"
         [ -r "$THP_FILE" ] && echo "thp:              $(cat "$THP_FILE")"
-        for irq in $(awk '/fdab0000\.npu|fb000000\.gpu|rga3|rga2|jpegd|rkvenc-core|xhci-hcd|eth0-0$/ {gsub(/:/, "", $1); print $1}' /proc/interrupts); do
-            printf "IRQ %-4s -> CPU %s\n" "$irq" "$(cat "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || echo n/a)"
-        done
+        if [ -r "$PROC_INTERRUPTS" ]; then
+            irq_pat='fdab0000\.npu|fb000000\.gpu|rga3|rga2|jpegd|rkvenc-core|xhci-hcd|eth0-0$'
+            for irq in $(IRQ_PAT="$irq_pat" awk '$0 ~ ENVIRON["IRQ_PAT"] {gsub(/:/, "", $1); print $1}' "$PROC_INTERRUPTS"); do
+                printf "IRQ %-4s -> CPU %s\n" "$irq" "$(cat "$PROC_IRQ_DIR/$irq/smp_affinity_list" 2>/dev/null || echo n/a)"
+            done
+        fi
         ;;
 
     *)

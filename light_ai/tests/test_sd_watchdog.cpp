@@ -163,5 +163,32 @@ void test_sd_watchdog( TestRun& t )
     }
 
     check_keepalive_gating( t );
+
+    // Risk #26 regression: WATCHDOG=1 keep-alive stops immediately once bio_.faulted() is latched.
+    {
+        const std::string fault_name = "@light_ai_wd_fault_" + std::to_string( ::getpid() );
+        const int srv = ::socket( AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0 );
+        CHECK( t, srv >= 0 );
+        sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::memcpy( addr.sun_path, fault_name.data(), fault_name.size() );
+        addr.sun_path[0] = '\0';
+        const socklen_t len = static_cast<socklen_t>( offsetof( sockaddr_un, sun_path ) + fault_name.size() );
+        CHECK_EQ( t, ::bind( srv, reinterpret_cast<const sockaddr*>( &addr ), len ), 0 );
+
+        SdWatchdog wd( fault_name.c_str(), "2000000", nullptr );
+        CHECK( t, wd.pinging() );
+        const PerfClock::time_point t0 = PerfClock::now();
+        wd.ping_if_healthy( true, t0 );
+        char buf[32] {};
+        CHECK_EQ( t, ::recv( srv, buf, sizeof( buf ) - 1, 0 ), static_cast<ssize_t>( 10 ) );
+        CHECK_STR_EQ( t, std::string( buf ), "WATCHDOG=1" );
+
+        wd.ping_if_healthy( false, t0 + std::chrono::milliseconds( 2000 ) );
+        CHECK_EQ( t, ::recv( srv, buf, sizeof( buf ) - 1, 0 ), static_cast<ssize_t>( -1 ) );
+        wd.ping_if_healthy( false, t0 + std::chrono::milliseconds( 5000 ) );
+        CHECK_EQ( t, ::recv( srv, buf, sizeof( buf ) - 1, 0 ), static_cast<ssize_t>( -1 ) );
+        ::close( srv );
+    }
 }
 

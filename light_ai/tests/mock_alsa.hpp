@@ -31,6 +31,9 @@ struct MockAlsaState
     mutable std::atomic<int> inject_xrun_at { -1 };
     mutable std::atomic<int> inject_suspend_at { -1 };
     mutable std::atomic<int> inject_disconnect_at { -1 };
+    mutable std::atomic<int> inject_disconnect_once { 0 };
+    mutable std::atomic<int> inject_eio_at { -1 };
+    mutable std::atomic<int> fail_open_remaining { 0 };
     mutable std::atomic<int> speech_start_frame { 0 };
     mutable std::atomic<int> max_read_chunk { 160 };
     mutable std::atomic<int> frame_delay_ms { 1 };
@@ -43,6 +46,15 @@ inline int mock_alsa_open( const void* ctx, void** pcm_out, const char* name, in
     const auto* st = static_cast<const MockAlsaState*>( ctx );
     if ( stream != light_ai::audio::kSndPcmStreamCapture )
         return -EINVAL;
+    if ( st->open_calls.load( std::memory_order_acquire ) > 0 )
+    {
+        int rem = st->fail_open_remaining.load( std::memory_order_acquire );
+        while ( rem > 0 )
+        {
+            if ( st->fail_open_remaining.compare_exchange_weak( rem, rem - 1, std::memory_order_acq_rel ) )
+                return -ENODEV;
+        }
+    }
     st->opened_device = ( name != nullptr ) ? name : "";
     st->last_open_mode.store( mode, std::memory_order_release );
     st->running.store( false, std::memory_order_release );
@@ -124,9 +136,16 @@ inline long mock_alsa_readi( const void* ctx, void* /*pcm*/, void* buffer, unsig
         st->running.store( false, std::memory_order_release );
         return -ESTRPIPE;
     }
+    const int eio_at = st->inject_eio_at.load( std::memory_order_acquire );
+    if ( eio_at >= 0 && idx == eio_at )
+        return -EIO;
     const int disc = st->inject_disconnect_at.load( std::memory_order_acquire );
-    if ( disc >= 0 && idx >= disc )
-        return -ENODEV;
+    if ( disc >= 0 )
+    {
+        const bool once = st->inject_disconnect_once.load( std::memory_order_acquire ) != 0;
+        if ( ( once && idx == disc ) || ( !once && idx >= disc ) )
+            return -ENODEV;
+    }
 
     const unsigned long cap = static_cast<unsigned long>( std::max( 1, st->max_read_chunk.load( std::memory_order_acquire ) ) );
     const unsigned long emit = std::min( size, cap );
