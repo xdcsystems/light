@@ -41,7 +41,10 @@ namespace
         const biocore::AreaSpec* vlpfc = reg.area_ptr(
             static_cast<uint32_t>( biocore::CorticalAreaId::VlpfcE ) );
         CHECK( t, vlpfc != nullptr );
-        CHECK_EQ( t, vlpfc->extra_hot_bytes, biocore::kVlpfcIntentReadoutHotBytes );
+        if ( vlpfc != nullptr )
+        {
+            CHECK_EQ( t, vlpfc->extra_hot_bytes, biocore::kVlpfcIntentReadoutHotBytes );
+        }
         CHECK_EQ( t, b.col_hot_sdr2_bytes[ 14u ],
                   b.col_hot_sdr2_bytes[ 11u ] + biocore::kVlpfcIntentReadoutHotBytes );
 
@@ -132,7 +135,12 @@ namespace
         bg_intrusion[ 15u ].t0_slice_end = 209u;
         CHECK( t, reg.init_custom( bg_intrusion, 1000u, 30000u, 400u ).code() == Errc::Invalid );
         CHECK( t, reg.is_initialized() );
-        CHECK_EQ( t, reg.area_ptr( 15u )->t0_slice_end, 208u );
+        const biocore::AreaSpec* fpc = reg.area_ptr( 15u );
+        CHECK( t, fpc != nullptr );
+        if ( fpc != nullptr )
+        {
+            CHECK_EQ( t, fpc->t0_slice_end, 208u );
+        }
 
         // 2. Non-multiple-of-16 neuron count MUST fail closed.
         auto bad_align = biocore::make_profile_a1_specs();

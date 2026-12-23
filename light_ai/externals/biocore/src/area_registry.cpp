@@ -200,30 +200,30 @@ inline namespace BIOCORE_FLAVOUR_NS
 
     std::array<AreaSpec, kAreaRegistryCount> make_profile_a1_specs() noexcept
     {
-        constexpr SynapseStorageFormat kBin1b = SynapseStorageFormat::Bin1bU16Col;
-        constexpr SynapseStorageFormat kInt4 = SynapseStorageFormat::Int4U16Col;
-        constexpr AreaPriorityClass kP1 = AreaPriorityClass::P1PfcSalience;
-        constexpr AreaPriorityClass kP2 = AreaPriorityClass::P2AssocMemory;
-        constexpr AreaPriorityClass kP3 = AreaPriorityClass::P3SensoryFoa;
+        constexpr SynapseStorageFormat bin1b = SynapseStorageFormat::Bin1bU16Col;
+        constexpr SynapseStorageFormat int4 = SynapseStorageFormat::Int4U16Col;
+        constexpr AreaPriorityClass p1 = AreaPriorityClass::P1PfcSalience;
+        constexpr AreaPriorityClass p2 = AreaPriorityClass::P2AssocMemory;
+        constexpr AreaPriorityClass p3 = AreaPriorityClass::P3SensoryFoa;
 
         return { {
-            { 0u, "V1_RET", kP3, 24576u, 41u, kBin1b, 19661u, 4915u, 0u, 24u, 0uLL, false },
-            { 1u, "V2_IT", kP3, 20480u, 35u, kBin1b, 16384u, 4096u, 24u, 44u, 0uLL, false },
-            { 2u, "A1_AUD", kP3, 20480u, 35u, kBin1b, 16384u, 4096u, 44u, 60u, 0uLL, false },
-            { 3u, "WERN_LX", kP3, 18432u, 31u, kBin1b, 14746u, 3686u, 60u, 76u, 0uLL, false },
-            { 4u, "STS_BIND", kP2, 18432u, 31u, kInt4, 14746u, 3686u, 76u, 92u, 0uLL, true },
-            { 5u, "PAR_ATT", kP3, 18432u, 31u, kBin1b, 14746u, 3686u, 92u, 108u, 0uLL, false },
-            { 6u, "ATL_SEM", kP2, 20480u, 35u, kInt4, 16384u, 4096u, 108u, 124u, 0uLL, true },
-            { 7u, "DMN_PCC", kP2, 16384u, 28u, kBin1b, 13107u, 3277u, 124u, 136u, 0uLL, false },
-            { 8u, "EC_MEM", kP2, 20480u, 35u, kInt4, 16794u, 3686u, 136u, 150u, 0uLL, true },
-            { 9u, "CA3_CA1", kP2, 20480u, 35u, kInt4, 17408u, 3072u, 150u, 164u, 0uLL, true },
-            { 10u, "INS_SAL", kP1, 16384u, 28u, kBin1b, 13107u, 3277u, 164u, 174u, 0uLL, false },
-            { 11u, "ACC_CON", kP1, 16384u, 28u, kBin1b, 13107u, 3277u, 174u, 184u, 0uLL, false },
-            { 12u, "OFC_VAL", kP1, 16384u, 28u, kBin1b, 13107u, 3277u, 184u, 192u, 0uLL, false },
-            { 13u, "DLPFC_W", kP1, 20480u, 35u, kInt4, 16384u, 4096u, 192u, 200u, 0uLL, true },
-            { 14u, "VLPFC_E", kP1, 16384u, 28u, kInt4, 13107u, 3277u, 200u, 204u,
+            { 0u, "V1_RET", p3, 24576u, 41u, bin1b, 19661u, 4915u, 0u, 24u, 0uLL, false },
+            { 1u, "V2_IT", p3, 20480u, 35u, bin1b, 16384u, 4096u, 24u, 44u, 0uLL, false },
+            { 2u, "A1_AUD", p3, 20480u, 35u, bin1b, 16384u, 4096u, 44u, 60u, 0uLL, false },
+            { 3u, "WERN_LX", p3, 18432u, 31u, bin1b, 14746u, 3686u, 60u, 76u, 0uLL, false },
+            { 4u, "STS_BIND", p2, 18432u, 31u, int4, 14746u, 3686u, 76u, 92u, 0uLL, true },
+            { 5u, "PAR_ATT", p3, 18432u, 31u, bin1b, 14746u, 3686u, 92u, 108u, 0uLL, false },
+            { 6u, "ATL_SEM", p2, 20480u, 35u, int4, 16384u, 4096u, 108u, 124u, 0uLL, true },
+            { 7u, "DMN_PCC", p2, 16384u, 28u, bin1b, 13107u, 3277u, 124u, 136u, 0uLL, false },
+            { 8u, "EC_MEM", p2, 20480u, 35u, int4, 16794u, 3686u, 136u, 150u, 0uLL, true },
+            { 9u, "CA3_CA1", p2, 20480u, 35u, int4, 17408u, 3072u, 150u, 164u, 0uLL, true },
+            { 10u, "INS_SAL", p1, 16384u, 28u, bin1b, 13107u, 3277u, 164u, 174u, 0uLL, false },
+            { 11u, "ACC_CON", p1, 16384u, 28u, bin1b, 13107u, 3277u, 174u, 184u, 0uLL, false },
+            { 12u, "OFC_VAL", p1, 16384u, 28u, bin1b, 13107u, 3277u, 184u, 192u, 0uLL, false },
+            { 13u, "DLPFC_W", p1, 20480u, 35u, int4, 16384u, 4096u, 192u, 200u, 0uLL, true },
+            { 14u, "VLPFC_E", p1, 16384u, 28u, int4, 13107u, 3277u, 200u, 204u,
               kVlpfcIntentReadoutHotBytes, true },
-            { 15u, "FPC_MET", kP1, 15328u, 26u, kBin1b, 12262u, 3066u, 204u, 208u, 0uLL, false },
+            { 15u, "FPC_MET", p1, 15328u, 26u, bin1b, 12262u, 3066u, 204u, 208u, 0uLL, false },
         } };
     }
 
