@@ -23,6 +23,7 @@ LimitMEMLOCK=infinity
 LimitRTPRIO=95
 # scripts/isolate_rt.sh on restricts system.slice to Cortex-A55 cores 0-3 (cgroup v2); root light-ai-rt.slice retains Cortex-A76 cores 4-7.
 Slice=light-ai-rt.slice
+AllowedCPUs=0-7
 # CoolPi RK3588 4 GB budget: 1150M + 1600M (voice) + 64M (curiosity) + 24M (telemetry) = 2838M <= 2.8 GiB.
 MemoryMax=1150M
 MemorySwapMax=0

@@ -1,0 +1,9 @@
+# config/systemd/light-ai-rt.slice.example
+# Install to /etc/systemd/system/light-ai-rt.slice before enabling light_ai.service.
+# Places light_ai outside system.slice under cgroup v2 so isolate_rt.sh restricting
+# system.slice to AllowedCPUs=0-3 never blocks light_ai from Cortex-A76 cores 4-7.
+[Unit]
+Description=light_ai Real-Time Slice (RK3588 A55 housekeeping + A76 RT cores)
+
+[Slice]
+AllowedCPUs=0-7

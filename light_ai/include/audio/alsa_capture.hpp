@@ -16,6 +16,7 @@
 #include "core/audio_ring.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
+#include "core/stop_flag.hpp"
 #include "platform/event_fd.hpp"
 #include "platform/pi_mutex.hpp"
 #include "platform/stack_thread.hpp"
@@ -32,6 +33,35 @@ constexpr std::size_t kAlsaMaxDmaBufferBytes = 65536u;
 constexpr int kAlsaMinWaitTimeoutMs = 1;
 constexpr int kAlsaMaxWaitTimeoutMs = 200;
 constexpr std::size_t kAlsaDefaultThreadStackBytes = 512u * 1024u;
+constexpr int kAlsaReconnectBudgetMs = 2000;
+constexpr int kAlsaReconnectInitialBackoffMs = 50;
+constexpr int kAlsaReconnectMaxBackoffMs = 400;
+constexpr int kAlsaReconnectSliceMs = 25;
+constexpr uint32_t kAlsaMaxReconnectAttempts = 12u;
+
+enum class ReconnectAction : uint8_t
+{
+    Retry = 0,
+    Exhausted = 1,
+    StopRequested = 2,
+};
+
+struct AlsaReconnectPolicy
+{
+    int budget_ms = kAlsaReconnectBudgetMs;
+    int initial_backoff_ms = kAlsaReconnectInitialBackoffMs;
+    int max_backoff_ms = kAlsaReconnectMaxBackoffMs;
+    int slice_ms = kAlsaReconnectSliceMs;
+    uint32_t max_attempts = kAlsaMaxReconnectAttempts;
+};
+
+struct AlsaReconnectState
+{
+    uint64_t deadline_ns = 0uLL;
+    uint32_t attempts = 0u;
+    int next_backoff_ms = kAlsaReconnectInitialBackoffMs;
+    bool active = false;
+};
 
 // ALSA ABI constants matching libasound2 (alsa-lib 1.2.x).
 constexpr int kSndPcmStreamCapture = 1;
@@ -104,6 +134,7 @@ struct AlsaCaptureConfig
     int wait_timeout_ms = 50;
     std::size_t thread_stack_bytes = kAlsaDefaultThreadStackBytes;
     VadConfig vad {};
+    AlsaReconnectPolicy reconnect {};
 };
 
 struct AlsaCaptureStats
@@ -113,9 +144,12 @@ struct AlsaCaptureStats
     uint64_t xrun_recoveries = 0;
     uint64_t wake_triggers = 0;
     uint64_t silence_ns = 0;
+    uint64_t reconnect_attempts = 0;
+    uint64_t reconnect_successes = 0;
     uint32_t active_channels = 0;
     Errc last_error = Errc::Ok;
     bool speech_active = false;
+    bool reconnecting = false;
     bool running = false;
 };
 
@@ -126,6 +160,16 @@ Status select_usb_card_from_text( std::string_view cards_text, std::string& out_
 
 // Reads proc_cards_path (bounded to 16 KiB) and resolves a USB-Audio ALSA device string.
 Status detect_usb_capture_device( std::string& out_device, const char* proc_cards_path = "/proc/asound/cards" );
+
+// Validates bounded USB mic reconnect policy fail-closed (<= 2 s total recovery budget).
+Status validate_reconnect_policy( const AlsaReconnectPolicy& policy ) noexcept;
+
+// Resets reconnect state machine to idle before or after a reconnect sequence.
+void reset_reconnect_state( AlsaReconnectState& state, const AlsaReconnectPolicy& policy ) noexcept;
+
+// Deterministic reconnect step planner (zero OS/ALSA calls, zero error-path mutation of out_sleep_ms).
+ReconnectAction plan_reconnect_step( AlsaReconnectState& state, const AlsaReconnectPolicy& policy,
+                                     uint64_t now_ns, bool stop_requested, int& out_sleep_ms ) noexcept;
 
 // Validates AlsaCaptureConfig fail-closed against sample rate, channel, period, DMA, and VAD budgets.
 Status validate_alsa_capture_config( const AlsaCaptureConfig& cfg ) noexcept;
@@ -144,10 +188,11 @@ public:
     ~AlsaCapture() { stop(); }
 
     // Starts ALSA capture thread on A55 (0-3). Fail-closed: leaves object stopped on error.
-    // external_wake_efd (optional, caller-owned) must outlive stop().
+    // external_wake_efd and external_stop (optional, caller-owned) must outlive stop().
     Status start( const AlsaCaptureConfig& cfg, const Log* log = nullptr,
                   light_ai::platform::EventFd* external_wake_efd = nullptr,
-                  const PcmOps* ops_override = nullptr ) noexcept;
+                  const PcmOps* ops_override = nullptr,
+                  const StopFlag* external_stop = nullptr ) noexcept;
 
     // Idempotent, safe to call multiple times or when not started.
     void stop() noexcept;
@@ -165,12 +210,20 @@ private:
                                    void*& out_pcm, uint32_t& out_channels ) noexcept;
     Status commit_and_launch_worker( AlsaCaptureConfig&& cfg_copy, std::string&& device, const PcmOps& ops,
                                      void* pcm, uint32_t chosen_ch, const VadTrigger& new_vad, const Log* log,
-                                     light_ai::platform::EventFd* external_wake_efd ) noexcept;
+                                     light_ai::platform::EventFd* external_wake_efd,
+                                     const StopFlag* external_stop ) noexcept;
     void rollback_start_failure() noexcept;
+    bool stop_requested() const noexcept;
+    bool sleep_backoff_interruptible( int sleep_ms ) const noexcept;
+    bool resolve_reconnect_device( const std::string& fallback_device, std::string& out_device ) const noexcept;
+    bool attempt_usb_reconnect( AlsaReconnectState& rec_state, std::string& active_device,
+                                bool& pending_xrun_flag ) noexcept;
     void capture_loop() noexcept;
-    bool poll_and_read_step( uint32_t& staged_frames, bool& pending_xrun ) noexcept;
+    bool poll_and_read_step( uint32_t& staged_frames, bool& pending_xrun,
+                             AlsaReconnectState& rec_state, std::string& active_device ) noexcept;
     bool recover_suspend() noexcept;
-    bool handle_read_error( long rc, bool& pending_xrun_flag ) noexcept;
+    bool handle_read_error( long rc, bool& pending_xrun_flag,
+                            AlsaReconnectState& rec_state, std::string& active_device ) noexcept;
     void publish_frame( uint32_t sample_count, bool xrun_recovered ) noexcept;
     void close_pcm() noexcept;
 
@@ -189,6 +242,7 @@ private:
     VadTrigger vad_;
     light_ai::platform::EventFd wake_efd_;
     light_ai::platform::EventFd* external_wake_efd_ = nullptr;
+    const StopFlag* external_stop_ = nullptr;
     const Log* log_ = nullptr;
 
     std::atomic<bool> stop_req_ { false };

@@ -588,6 +588,50 @@ namespace
 
         fs::remove_all( base, ec );
     }
+    void test_sidecar_readonly_latch_on_io_fault( TestRun& t )
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() /
+                              ( "light_ai_sidecar_ro_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        fs::remove_all( base, ec );
+        const fs::path nvme_dir = base / "nvme";
+        const fs::path emmc_dir = base / "emmc";
+        fs::create_directories( nvme_dir, ec );
+        fs::create_directories( emmc_dir, ec );
+
+        biocore::BionSidecarStoreConfig cfg {};
+        cfg.nvme_sidecar_dir = nvme_dir.string();
+        cfg.emmc_backup_dir = emmc_dir.string();
+        cfg.ping_pong_half_bytes = 64u * 1024u;
+
+        biocore::BionSidecarStore store;
+        CHECK( t, store.init( cfg ).ok() );
+        CHECK( t, !store.read_only() );
+
+        const std::vector<uint8_t> payload( 128u, static_cast<uint8_t>( 0x5Au ) );
+        bion::SidecarShardEntry ok_entry {};
+        CHECK( t, store.write_dirty_shard_atomic( 0u, 1u, 100u, 1uLL, payload.data(),
+                                                  static_cast<uint32_t>( payload.size() ), ok_entry ).ok() );
+
+        // Make sidecar directory read-only (EACCES) if running non-root.
+        if ( ::geteuid() != 0 )
+        {
+            CHECK_EQ( t, ::chmod( nvme_dir.c_str(), 0555 ), 0 );
+            bion::SidecarShardEntry fail_entry {};
+            const Status fail_st = store.write_dirty_shard_atomic(
+                1u, 1u, 100u, 2uLL, payload.data(), static_cast<uint32_t>( payload.size() ), fail_entry );
+            CHECK( t, !fail_st.ok() );
+            CHECK( t, store.read_only() );
+
+            // Even after restoring directory permissions, latched read-only store refuses writes fail-closed.
+            CHECK_EQ( t, ::chmod( nvme_dir.c_str(), 0755 ), 0 );
+            const Status latched_st = store.write_dirty_shard_atomic(
+                1u, 1u, 100u, 2uLL, payload.data(), static_cast<uint32_t>( payload.size() ), fail_entry );
+            CHECK( t, !latched_st.ok() );
+        }
+        fs::remove_all( base, ec );
+    }
 }  // namespace
 
 void test_bion_v16_r3_sidecar( TestRun& t )
@@ -598,4 +642,5 @@ void test_bion_v16_r3_sidecar( TestRun& t )
     test_emmc_guard_canonical_and_symlinks( t );
     test_fix1_manifest_into_and_consistency( t );
     test_fast_fuzzer_100k_v16_r1_r2_r3_and_sidecar( t );
+    test_sidecar_readonly_latch_on_io_fault( t );
 }

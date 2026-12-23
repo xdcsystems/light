@@ -59,6 +59,9 @@ namespace light_ai::sys
                                     const ipc::MemoryRemapEntry* entries,
                                     uint32_t count ) noexcept;
 
+        // True when light-ai-voice has published a fresh heartbeat within max_stale_ns.
+        bool is_voice_alive( uint64_t mono_ns, uint64_t max_stale_ns ) const noexcept;
+
         // Acquire-loads CL1 fields owned by light-ai-voice.
         void read_voice_state( uint32_t& out_dialog_fsm,
                                uint32_t& out_curiosity_enabled,

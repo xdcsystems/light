@@ -664,6 +664,71 @@ namespace
         if ( after_unlink_fd >= 0 )
             ::close( after_unlink_fd );
     }
+    void check_cold_boot_rtc_and_voice_stale_guard( TestRun& t )
+    {
+        // Risk #25b: Cold-boot year < 2026 defers nightly SWS/REM fail-closed.
+        CHECK( t, !light_ai::app::is_wall_clock_synced( 0LL ) );
+        CHECK( t, !light_ai::app::allow_nightly_sleep_consolidation( 0LL ) );
+        CHECK_EQ( t, light_ai::app::validated_wall_clock_ns( 0LL, 0LL ), 0uLL );
+
+        CHECK( t, !light_ai::app::is_wall_clock_synced( -1LL ) );
+        CHECK( t, !light_ai::app::is_wall_clock_synced( 1767225599LL ) );
+        CHECK( t, !light_ai::app::allow_nightly_sleep_consolidation( 1767225599LL ) );
+        CHECK_EQ( t, light_ai::app::validated_wall_clock_ns( 1767225599LL, 999999999LL ), 0uLL );
+
+        // Invalid tv_nsec and int64 overflow rejected even when tv_sec >= 2026-01-01T00:00:00Z.
+        CHECK_EQ( t, light_ai::app::validated_wall_clock_ns( 1767225600LL, -1LL ), 0uLL );
+        CHECK_EQ( t, light_ai::app::validated_wall_clock_ns( 1767225600LL, 1000000000LL ), 0uLL );
+        CHECK_EQ( t, light_ai::app::validated_wall_clock_ns( std::numeric_limits<int64_t>::max(), 0LL ), 0uLL );
+
+        // Exact threshold 2026-01-01T00:00:00Z and valid 2026+ timestamp accepted.
+        CHECK( t, light_ai::app::is_wall_clock_synced( 1767225600LL ) );
+        CHECK( t, light_ai::app::allow_nightly_sleep_consolidation( 1767225600LL ) );
+        CHECK_EQ( t, light_ai::app::validated_wall_clock_ns( 1767225600LL, 123LL ),
+                  1767225600000000123uLL );
+        CHECK( t, light_ai::app::is_wall_clock_synced( 1798033485LL ) );
+        CHECK( t, light_ai::app::allow_nightly_sleep_consolidation( 1798033485LL ) );
+
+        // Risk #25c(a): light-ai-voice OOM-kill / stale heartbeat degrades safely to zeros.
+        const std::string shm_name = "/light_ai_ipc_stale_" + std::to_string( ::getpid() );
+        light_ai::sys::CoreIpcShmHost host;
+        light_ai::sys::CoreIpcShmClient client;
+        CHECK( t, host.open( shm_name, true ).ok() );
+        CHECK( t, client.try_attach( shm_name ) );
+        CHECK( t, !host.is_voice_alive( 2000000000uLL, light_ai::app::kVoiceHeartbeatStaleNs ) );
+
+        client.publish_voice_state( 1000000000uLL, 2u, false, true );
+        CHECK( t, host.is_voice_alive( 2500000000uLL, light_ai::app::kVoiceHeartbeatStaleNs ) );
+        CHECK( t, host.is_voice_alive( 4000000000uLL, light_ai::app::kVoiceHeartbeatStaleNs ) );
+        CHECK( t, !host.is_voice_alive( 4000000001uLL, light_ai::app::kVoiceHeartbeatStaleNs ) );
+
+        client.detach();
+        host.close();
+
+        // Stage-level nightly SWS/REM RTC/NTP gate: deferred for year < 2026, allowed once synced >= 2026.
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = make_temp_state_dir( "rtc_gate" );
+        cfg.shm_name = "/light_ai_bio_rtc_gate_" + std::to_string( ::getpid() );
+        cfg.core_ipc_shm_name.clear();
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        const Status deferred = stage.run_nightly_sleep_consolidation_at( 0LL );
+        CHECK_EQ( t, static_cast<int>( deferred.code() ), static_cast<int>( Errc::Busy ) );
+        CHECK( t, stage.sleep_deferred_rtc() );
+        CHECK( t, !stage.wall_clock_synced() );
+        const Status synced = stage.run_nightly_sleep_consolidation_at( 1767225600LL );
+        CHECK( t, synced.ok() );
+        CHECK( t, !stage.sleep_deferred_rtc() );
+        CHECK( t, stage.wall_clock_synced() );
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( cfg.state_dir, ec );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -674,5 +739,6 @@ void test_bio_runtime_stage( TestRun& t )
     check_core_ipc_shm_and_curiosity_client( t );
     check_noalloc_rewrap_and_client_hardening( t );
     check_shm_size_and_safety( t );
+    check_cold_boot_rtc_and_voice_stale_guard( t );
 }
 

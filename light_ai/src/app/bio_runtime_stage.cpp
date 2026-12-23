@@ -42,9 +42,10 @@ namespace light_ai::app
         uint64_t now_utc_ns() noexcept
         {
             struct timespec ts {};
-            if ( ::clock_gettime( CLOCK_REALTIME, &ts ) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 )
+            if ( ::clock_gettime( CLOCK_REALTIME, &ts ) != 0 )
                 return 0uLL;
-            return static_cast<uint64_t>( ts.tv_sec ) * kNsPerSec + static_cast<uint64_t>( ts.tv_nsec );
+            return light_ai::app::validated_wall_clock_ns(
+                static_cast<int64_t>( ts.tv_sec ), static_cast<int64_t>( ts.tv_nsec ) );
         }
 
         biocore::BionAbConfig make_ab_config( const BioConfig& cfg )
@@ -120,6 +121,28 @@ namespace light_ai::app
             snap.curator_cooldown_rem_ms = clamp_u32( cs.cooldown_remaining_ns / kNsPerMs );
         }
     }  // namespace
+
+    bool is_wall_clock_synced( const int64_t epoch_sec ) noexcept
+    {
+        return epoch_sec >= kMinValidEpochSec;
+    }
+
+    bool allow_nightly_sleep_consolidation( const int64_t epoch_sec ) noexcept
+    {
+        return is_wall_clock_synced( epoch_sec );
+    }
+
+    uint64_t validated_wall_clock_ns( const int64_t tv_sec, const int64_t tv_nsec ) noexcept
+    {
+        if ( !is_wall_clock_synced( tv_sec ) || tv_nsec < 0 || tv_nsec >= static_cast<int64_t>( kNsPerSec ) )
+            return 0uLL;
+        const uint64_t sec_u64 = static_cast<uint64_t>( tv_sec );
+        const uint64_t nsec_u64 = static_cast<uint64_t>( tv_nsec );
+        const uint64_t max_sec = ( std::numeric_limits<uint64_t>::max() - nsec_u64 ) / kNsPerSec;
+        if ( sec_u64 > max_sec )
+            return 0uLL;
+        return sec_u64 * kNsPerSec + nsec_u64;
+    }
 
     BioRuntimeStage::BioRuntimeStage( const BioConfig& cfg, const StopFlag& stop, const Log& log )
       : cfg_( cfg ), stop_( stop ), log_( log ), ab_writer_( make_ab_config( cfg ) )
@@ -304,8 +327,10 @@ namespace light_ai::app
             close_telemetry_shm();
             throw;
         }
+        static_cast<void>( refresh_wall_clock_gate() );
         initialized_ = true;
         shutdown_done_ = false;
+        consecutive_step_failures_ = 0u;
         faulted_.store( engine_.faulted(), std::memory_order_release );
         emergency_ckpt_req_.store( false, std::memory_order_release );
         emergency_ckpt_ack_.store( false, std::memory_order_release );
@@ -475,12 +500,15 @@ namespace light_ai::app
     {
         if ( !core_ipc_.is_open() )
             return;
-        biocore::SocialRewardDrainStats stats {};
-        static_cast<void>( engine_.drain_voice_social_rewards( core_ipc_.shm()->voice_to_core, 16u, stats ) );
-        sr_popped_ += stats.popped;
-        sr_accepted_ += stats.accepted;
-        sr_clamped_ += stats.clamped;
-        sr_rejected_ += stats.rejected;
+        if ( core_ipc_.is_voice_alive( mono_ns, kVoiceHeartbeatStaleNs ) )
+        {
+            biocore::SocialRewardDrainStats stats {};
+            static_cast<void>( engine_.drain_voice_social_rewards( core_ipc_.shm()->voice_to_core, 16u, stats ) );
+            sr_popped_ += stats.popped;
+            sr_accepted_ += stats.accepted;
+            sr_clamped_ += stats.clamped;
+            sr_rejected_ += stats.rejected;
+        }
 
         const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
         const uint32_t bio_phase = frozen
@@ -514,6 +542,7 @@ namespace light_ai::app
     }
 
     void BioRuntimeStage::fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
+                                                        const uint64_t mono_ns,
                                                         const uint64_t brain_inject_ns,
                                                         const uint32_t da_stdp_gate,
                                                         uint32_t& ext_flags ) const noexcept
@@ -525,7 +554,8 @@ namespace light_ai::app
             uint32_t curio_facts = 0u;
             uint32_t barge_seq = 0u;
             uint32_t kws_seq = 0u;
-            core_ipc_.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
+            if ( core_ipc_.is_voice_alive( mono_ns, kVoiceHeartbeatStaleNs ) )
+                core_ipc_.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
             snap.dialog_fsm = static_cast<uint8_t>( std::min<uint32_t>( dialog_fsm, 255u ) );
             snap.curiosity_enabled = curio_en;
             snap.curiosity_facts_today = curio_facts;
@@ -611,7 +641,7 @@ namespace light_ai::app
 
         uint32_t ext_flags = ipc::kTelemExtInvariants | ipc::kTelemExtBg | ipc::kTelemExtCurator |
                              ipc::kTelemExtBionSlot | ipc::kTelemExtVision;
-        fill_ipc_and_vision_snapshot( snap, brain_inject_ns, da_stdp_gate, ext_flags );
+        fill_ipc_and_vision_snapshot( snap, mono_ns, brain_inject_ns, da_stdp_gate, ext_flags );
         snap.ext_flags = ext_flags;
         auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm_map_ );
         ipc::seqlock_write( *box, snap );
@@ -624,7 +654,7 @@ namespace light_ai::app
     {
         float step_wall_ms = 0.0f;
         const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
-        if ( !engine_.faulted() && !frozen )
+        if ( !faulted() && !engine_.faulted() && !frozen )
         {
             const std::size_t n_spikes =
                 read_sanitized_spikes( engine_.active_counts().neurons, idx_buf, cur_buf );
@@ -639,7 +669,16 @@ namespace light_ai::app
             const Status st = engine_.step_fused( step_cfg, batch, metrics );
             step_wall_ms = metrics.wall_time_ms;
             if ( st.ok() )
+            {
+                consecutive_step_failures_ = 0u;
                 ticks_completed_.fetch_add( 1uLL, std::memory_order_release );
+            }
+            if ( !st.ok() && !engine_.faulted() )
+            {
+                ++consecutive_step_failures_;
+                if ( consecutive_step_failures_ >= kMaxConsecutiveStepFailures )
+                    faulted_.store( true, std::memory_order_release );
+            }
         }
         if ( engine_.faulted() )
             faulted_.store( true, std::memory_order_release );
@@ -676,10 +715,14 @@ namespace light_ai::app
         uint64_t last_seen_capture_ns = 0uLL;
         uint64_t last_inject_ns = 0uLL;
         uint64_t expected_tick_ns = now_mono_ns();
+        uint64_t rtc_check_tick = 0uLL;
 
         while ( !stop_requested() )
         {
             const uint64_t tick_start_ns = now_mono_ns();
+            if ( !wall_clock_synced_.load( std::memory_order_acquire ) && ( ( rtc_check_tick % 100uLL ) == 0uLL ) )
+                static_cast<void>( refresh_wall_clock_gate() );
+            ++rtc_check_tick;
             const uint64_t jitter_ns = ( tick_start_ns >= expected_tick_ns )
                                            ? ( tick_start_ns - expected_tick_ns )
                                            : ( expected_tick_ns - tick_start_ns );
@@ -706,9 +749,44 @@ namespace light_ai::app
         running_.store( false, std::memory_order_release );
     }
 
+    bool BioRuntimeStage::refresh_wall_clock_gate() noexcept
+    {
+        struct timespec ts {};
+        const bool synced = ( ::clock_gettime( CLOCK_REALTIME, &ts ) == 0 ) &&
+                            ( validated_wall_clock_ns(
+                                  static_cast<int64_t>( ts.tv_sec ), static_cast<int64_t>( ts.tv_nsec ) ) != 0uLL );
+        wall_clock_synced_.store( synced, std::memory_order_release );
+        sleep_deferred_rtc_.store( !synced, std::memory_order_release );
+        return synced;
+    }
+
+    Status BioRuntimeStage::run_nightly_sleep_consolidation_at( const int64_t epoch_sec ) noexcept
+    {
+        if ( !initialized_ )
+            return make_status( Errc::Invalid, "bio_runtime: not initialized" );
+        if ( faulted() || engine_.faulted() )
+            return make_status( Errc::Failed, "bio_runtime: faulted; nightly sleep refused" );
+        if ( !allow_nightly_sleep_consolidation( epoch_sec ) )
+        {
+            wall_clock_synced_.store( false, std::memory_order_release );
+            sleep_deferred_rtc_.store( true, std::memory_order_release );
+            return make_status( Errc::Busy, "bio_runtime: nightly sleep deferred until RTC/NTP >= 2026" );
+        }
+        wall_clock_synced_.store( true, std::memory_order_release );
+        sleep_deferred_rtc_.store( false, std::memory_order_release );
+        return engine_.run_sleep_consolidation();
+    }
+
+    Status BioRuntimeStage::run_nightly_sleep_consolidation() noexcept
+    {
+        struct timespec ts {};
+        const int64_t sec = ( ::clock_gettime( CLOCK_REALTIME, &ts ) == 0 ) ? static_cast<int64_t>( ts.tv_sec ) : 0LL;
+        return run_nightly_sleep_consolidation_at( sec );
+    }
+
     Status BioRuntimeStage::write_final_checkpoint() noexcept
     {
-        if ( engine_.faulted() || !ab_writer_.ready_for_writes() )
+        if ( faulted() || engine_.faulted() || !ab_writer_.ready_for_writes() )
             return {};
         const uint64_t next_gen = ab_writer_.active_generation_id() + 1uLL;
         biocore::BionSlotId written_slot = biocore::BionSlotId::None;

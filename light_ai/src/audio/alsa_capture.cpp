@@ -264,6 +264,55 @@ Status detect_usb_capture_device( std::string& out_device, const char* proc_card
     return select_usb_card_from_text( content, out_device );
 }
 
+Status validate_reconnect_policy( const AlsaReconnectPolicy& policy ) noexcept
+{
+    if ( policy.budget_ms <= 0 || policy.budget_ms > kAlsaReconnectBudgetMs )
+        return make_status( Errc::Invalid, "alsa reconnect budget_ms out of range" );
+    if ( policy.initial_backoff_ms <= 0 || policy.initial_backoff_ms > policy.budget_ms ||
+         policy.max_backoff_ms < policy.initial_backoff_ms || policy.max_backoff_ms > policy.budget_ms )
+        return make_status( Errc::Invalid, "alsa reconnect backoff out of range" );
+    if ( policy.slice_ms <= 0 || policy.slice_ms > policy.budget_ms )
+        return make_status( Errc::Invalid, "alsa reconnect slice_ms out of range" );
+    if ( policy.max_attempts == 0u || policy.max_attempts > 64u )
+        return make_status( Errc::Invalid, "alsa reconnect max_attempts out of range" );
+    return {};
+}
+
+void reset_reconnect_state( AlsaReconnectState& state, const AlsaReconnectPolicy& policy ) noexcept
+{
+    state.deadline_ns = 0uLL;
+    state.attempts = 0u;
+    state.next_backoff_ms = policy.initial_backoff_ms;
+    state.active = false;
+}
+
+ReconnectAction plan_reconnect_step( AlsaReconnectState& state, const AlsaReconnectPolicy& policy,
+                                     const uint64_t now_ns, const bool stop_requested, int& out_sleep_ms ) noexcept
+{
+    if ( stop_requested )
+        return ReconnectAction::StopRequested;
+    if ( !state.active )
+    {
+        state.active = true;
+        state.attempts = 0u;
+        state.next_backoff_ms = policy.initial_backoff_ms;
+        const uint64_t budget_ns = static_cast<uint64_t>( policy.budget_ms ) * 1000000uLL;
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        state.deadline_ns = ( now_ns > max_u64 - budget_ns ) ? max_u64 : ( now_ns + budget_ns );
+    }
+    if ( state.attempts >= policy.max_attempts || now_ns >= state.deadline_ns )
+        return ReconnectAction::Exhausted;
+    const uint64_t remain_ns = state.deadline_ns - now_ns;
+    const uint64_t remain_ms = ( remain_ns / 1000000uLL ) + ( ( ( remain_ns % 1000000uLL ) != 0uLL ) ? 1uLL : 0uLL );
+    const int capped_remain = static_cast<int>( std::min<uint64_t>( remain_ms, static_cast<uint64_t>( policy.budget_ms ) ) );
+    const int sleep_ms = std::min( state.next_backoff_ms, std::max( 1, capped_remain ) );
+    ++state.attempts;
+    const int64_t doubled_ms = static_cast<int64_t>( state.next_backoff_ms ) * 2LL;
+    state.next_backoff_ms = static_cast<int>( std::min<int64_t>( doubled_ms, static_cast<int64_t>( policy.max_backoff_ms ) ) );
+    out_sleep_ms = sleep_ms;
+    return ReconnectAction::Retry;
+}
+
 Status validate_alsa_capture_config( const AlsaCaptureConfig& cfg ) noexcept
 {
     if ( cfg.device_name.empty() )
@@ -284,6 +333,9 @@ Status validate_alsa_capture_config( const AlsaCaptureConfig& cfg ) noexcept
         return make_status( Errc::Invalid, "alsa DMA buffer exceeds 64 KiB budget" );
     if ( cfg.wait_timeout_ms < kAlsaMinWaitTimeoutMs || cfg.wait_timeout_ms > kAlsaMaxWaitTimeoutMs )
         return make_status( Errc::Invalid, "alsa wait_timeout_ms out of range" );
+    const Status rec_st = validate_reconnect_policy( cfg.reconnect );
+    if ( !rec_st.ok() )
+        return rec_st;
     return validate_vad_config( cfg.vad );
 }
 
@@ -389,11 +441,13 @@ void AlsaCapture::rollback_start_failure() noexcept
     cfg_ = AlsaCaptureConfig {};
     active_channels_ = 1u;
     external_wake_efd_ = nullptr;
+    external_stop_ = nullptr;
     log_ = nullptr;
 }
 
 Status AlsaCapture::start( const AlsaCaptureConfig& cfg, const Log* log,
-                           light_ai::platform::EventFd* external_wake_efd, const PcmOps* ops_override ) noexcept
+                           light_ai::platform::EventFd* external_wake_efd, const PcmOps* ops_override,
+                           const StopFlag* external_stop ) noexcept
 {
     if ( started_ )
         return make_status( Errc::Busy, "alsa capture already running" );
@@ -446,12 +500,13 @@ Status AlsaCapture::start( const AlsaCaptureConfig& cfg, const Log* log,
     }
 
     return commit_and_launch_worker( std::move( cfg_copy ), std::move( device ), ops, pcm, chosen_ch, new_vad, log,
-                                     external_wake_efd );
+                                     external_wake_efd, external_stop );
 }
 
 Status AlsaCapture::commit_and_launch_worker( AlsaCaptureConfig&& cfg_copy, std::string&& device, const PcmOps& ops,
                                               void* pcm, uint32_t chosen_ch, const VadTrigger& new_vad, const Log* log,
-                                              light_ai::platform::EventFd* external_wake_efd ) noexcept
+                                              light_ai::platform::EventFd* external_wake_efd,
+                                              const StopFlag* external_stop ) noexcept
 {
     cfg_ = std::move( cfg_copy );
     resolved_device_ = std::move( device );
@@ -461,6 +516,7 @@ Status AlsaCapture::commit_and_launch_worker( AlsaCaptureConfig&& cfg_copy, std:
     vad_ = new_vad;
     log_ = log;
     external_wake_efd_ = external_wake_efd;
+    external_stop_ = external_stop;
     stop_req_.store( false, std::memory_order_release );
 
     {
@@ -496,6 +552,7 @@ void AlsaCapture::stop() noexcept
     lib_.unload();
     ops_ = PcmOps {};
     external_wake_efd_ = nullptr;
+    external_stop_ = nullptr;
     started_ = false;
     {
         const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
@@ -514,30 +571,131 @@ void AlsaCapture::close_pcm() noexcept
     }
 }
 
+bool AlsaCapture::stop_requested() const noexcept
+{
+    return stop_req_.load( std::memory_order_acquire ) ||
+           ( external_stop_ != nullptr && external_stop_->requested() );
+}
+
+bool AlsaCapture::sleep_backoff_interruptible( const int sleep_ms ) const noexcept
+{
+    int remaining = sleep_ms;
+    const int slice = std::max( 1, cfg_.reconnect.slice_ms );
+    while ( remaining > 0 )
+    {
+        if ( stop_requested() )
+            return false;
+        const int step = std::min( remaining, slice );
+        std::this_thread::sleep_for( std::chrono::milliseconds( step ) );
+        remaining -= step;
+    }
+    return !stop_requested();
+}
+
+bool AlsaCapture::resolve_reconnect_device( const std::string& fallback_device, std::string& out_device ) const noexcept
+{
+    try
+    {
+        if ( cfg_.device_name == "auto" )
+            return detect_usb_capture_device( out_device, cfg_.proc_cards_path.c_str() ).ok();
+        out_device = fallback_device;
+        return !out_device.empty();
+    }
+    catch ( const std::exception& )
+    {
+        return false;
+    }
+}
+
+bool AlsaCapture::attempt_usb_reconnect( AlsaReconnectState& rec_state, std::string& active_device,
+                                         bool& pending_xrun_flag ) noexcept
+{
+    close_pcm();
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+        stats_.reconnecting = true;
+    }
+    int sleep_ms = 0;
+    ReconnectAction action = ReconnectAction::Exhausted;
+    const uint32_t max_iters = cfg_.reconnect.max_attempts + 1u;
+    for ( uint32_t iter = 0u; iter < max_iters; ++iter )
+    {
+        action = plan_reconnect_step(
+            rec_state, cfg_.reconnect, static_cast<uint64_t>( steady_now_ns() ), stop_requested(), sleep_ms );
+        if ( action != ReconnectAction::Retry )
+            break;
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+            ++stats_.reconnect_attempts;
+        }
+        if ( !sleep_backoff_interruptible( sleep_ms ) )
+        {
+            action = ReconnectAction::StopRequested;
+            break;
+        }
+        std::string candidate;
+        if ( !resolve_reconnect_device( active_device, candidate ) )
+            continue;
+        void* new_pcm = nullptr;
+        uint32_t new_ch = cfg_.channels;
+        if ( !open_and_configure_pcm( cfg_, candidate, ops_, new_pcm, new_ch ).ok() )
+            continue;
+        const std::size_t required_samples =
+            static_cast<std::size_t>( cfg_.period_frames ) * static_cast<std::size_t>( new_ch );
+        if ( new_ch == 0u || new_ch > kAlsaMaxChannels || required_samples > raw_pcm_.size() )
+        {
+            ops_.close( ops_.ctx, new_pcm );
+            continue;
+        }
+        pcm_ = new_pcm;
+        active_channels_ = new_ch;
+        active_device = std::move( candidate );
+        pending_xrun_flag = true;
+        reset_reconnect_state( rec_state, cfg_.reconnect );
+        const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+        stats_.active_channels = new_ch;
+        stats_.reconnecting = false;
+        ++stats_.reconnect_successes;
+        stats_.last_error = Errc::Ok;
+        return true;
+    }
+    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+    stats_.reconnecting = false;
+    if ( action == ReconnectAction::Exhausted )
+    {
+        stats_.last_error = Errc::Lost;
+        stats_.running = false;
+    }
+    return false;
+}
+
 bool AlsaCapture::recover_suspend() noexcept
 {
     constexpr int max_resume_polls = 50;
     constexpr int poll_sleep_ms = 10;
     int rc = -EAGAIN;
-    for ( int attempt = 0; attempt < max_resume_polls && !stop_req_.load( std::memory_order_acquire ); ++attempt )
+    for ( int attempt = 0; attempt < max_resume_polls && !stop_requested(); ++attempt )
     {
         rc = ops_.resume( ops_.ctx, pcm_ );
         if ( rc != -EAGAIN )
             break;
         std::this_thread::sleep_for( std::chrono::milliseconds( poll_sleep_ms ) );
     }
-    if ( stop_req_.load( std::memory_order_acquire ) )
+    if ( stop_requested() )
         return false;
     if ( rc == 0 )
         return true;
     return ops_.prepare( ops_.ctx, pcm_ ) == 0 && ops_.start( ops_.ctx, pcm_ ) == 0;
 }
 
-bool AlsaCapture::handle_read_error( long rc, bool& pending_xrun_flag ) noexcept
+bool AlsaCapture::handle_read_error( long rc, bool& pending_xrun_flag,
+                                     AlsaReconnectState& rec_state, std::string& active_device ) noexcept
 {
     const int err = static_cast<int>( rc );
     if ( err == -EAGAIN || err == -EINTR )
         return true;
+    if ( err == -ENODEV || err == -EIO )
+        return attempt_usb_reconnect( rec_state, active_device, pending_xrun_flag );
 
     bool recovered = false;
     if ( err == -EPIPE )
@@ -553,12 +711,9 @@ bool AlsaCapture::handle_read_error( long rc, bool& pending_xrun_flag ) noexcept
         return true;
     }
 
-    const Errc fail_code = ( err == -ENODEV || err == -EIO ) ? Errc::Lost : Errc::Failed;
-    {
-        const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-        stats_.last_error = fail_code;
-        stats_.running = false;
-    }
+    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+    stats_.last_error = Errc::Failed;
+    stats_.running = false;
     return false;
 }
 
@@ -608,27 +763,30 @@ void AlsaCapture::publish_frame( uint32_t sample_count, bool xrun_recovered ) no
     }
 }
 
-bool AlsaCapture::poll_and_read_step( uint32_t& staged_frames, bool& pending_xrun ) noexcept
+bool AlsaCapture::poll_and_read_step( uint32_t& staged_frames, bool& pending_xrun,
+                                      AlsaReconnectState& rec_state, std::string& active_device ) noexcept
 {
     const int wait_rc = ops_.wait( ops_.ctx, pcm_, cfg_.wait_timeout_ms );
-    if ( stop_req_.load( std::memory_order_acquire ) )
+    if ( stop_requested() )
         return false;
     if ( wait_rc == 0 )
         return true;
     if ( wait_rc < 0 )
     {
         staged_frames = 0u;
-        return handle_read_error( wait_rc, pending_xrun );
+        return handle_read_error( wait_rc, pending_xrun, rec_state, active_device );
     }
 
     const uint32_t remain = cfg_.period_frames - staged_frames;
     int16_t* const write_ptr = raw_pcm_.data() + ( static_cast<std::size_t>( staged_frames ) * active_channels_ );
     const long got = ops_.readi( ops_.ctx, pcm_, write_ptr, remain );
+    if ( stop_requested() )
+        return false;
     if ( got < 0 )
     {
         if ( got != -EAGAIN && got != -EINTR )
             staged_frames = 0u;
-        return handle_read_error( got, pending_xrun );
+        return handle_read_error( got, pending_xrun, rec_state, active_device );
     }
     if ( got == 0 )
         return true;
@@ -650,9 +808,19 @@ void AlsaCapture::capture_loop() noexcept
 
     bool pending_xrun = false;
     uint32_t staged_frames = 0u;
-    while ( !stop_req_.load( std::memory_order_acquire ) )
+    AlsaReconnectState rec_state {};
+    reset_reconnect_state( rec_state, cfg_.reconnect );
+    std::string active_device;
+    try
     {
-        if ( !poll_and_read_step( staged_frames, pending_xrun ) )
+        active_device = resolved_device_;
+    }
+    catch ( const std::exception& )
+    {
+    }
+    while ( !stop_requested() )
+    {
+        if ( !poll_and_read_step( staged_frames, pending_xrun, rec_state, active_device ) )
             break;
     }
 

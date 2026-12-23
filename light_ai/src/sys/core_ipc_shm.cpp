@@ -313,6 +313,18 @@ namespace light_ai::sys
         return {};
     }
 
+    bool CoreIpcShmHost::is_voice_alive( const uint64_t mono_ns, const uint64_t max_stale_ns ) const noexcept
+    {
+        if ( shm_ == nullptr || max_stale_ns == 0uLL )
+            return false;
+        const uint64_t hb = ipc::atomic_load_acquire( shm_->ctrl.voice_heartbeat_ns );
+        if ( hb == 0uLL )
+            return false;
+        if ( mono_ns <= hb )
+            return true;
+        return ( mono_ns - hb ) <= max_stale_ns;
+    }
+
     void CoreIpcShmHost::read_voice_state( uint32_t& out_dialog_fsm,
                                            uint32_t& out_curiosity_enabled,
                                            uint32_t& out_curiosity_facts_today,

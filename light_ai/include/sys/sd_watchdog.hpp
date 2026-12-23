@@ -120,6 +120,12 @@ public:
             ping_now( now );
     }
 
+    void ping_if_healthy( const bool healthy, const PerfClock::time_point now ) noexcept
+    {
+        if ( healthy )
+            ping_if_due( now );
+    }
+
 private:
     bool notify_active() const noexcept { return fd_.valid(); }
 

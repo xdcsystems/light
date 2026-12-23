@@ -803,7 +803,9 @@ namespace biocore
         bool dir_sync_failed = false;
         const Status st =
             write_file_atomic( config_.state_dir, tmp_path.data(), dst_path.data(), file_bytes, file_len, dir_sync_failed );
-        if ( dir_sync_failed )
+        const bool hard_io_fault = ( !st.ok() && st.kind() == Status::Sys::Errno &&
+                                     ( st.sys() == EIO || st.sys() == EROFS || st.sys() == EACCES || st.sys() == EPERM ) );
+        if ( dir_sync_failed || hard_io_fault )
         {
             ready_for_writes_ = false;
         }
