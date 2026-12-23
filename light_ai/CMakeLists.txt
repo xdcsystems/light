@@ -293,9 +293,12 @@ add_executable(ec_calib_bench
     src/audio/ec_index_calib_sprt.cpp
     src/audio/voice_sdr_zipformer.cpp
     src/app/memory_index_bridge.cpp
+    src/core/audit_log.cpp
+    src/core/crc32c.cpp
     src/core/status.cpp
 )
 target_include_directories(ec_calib_bench PRIVATE include)
+target_link_libraries(ec_calib_bench PRIVATE light_ai::biocore_cpu)
 target_compile_options(ec_calib_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
 add_executable(vision_closed_loop_bench

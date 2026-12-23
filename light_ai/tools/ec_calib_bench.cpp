@@ -14,6 +14,8 @@
 
 #include "app/memory_index_bridge.hpp"
 #include "audio/ec_index_calib_sprt.hpp"
+#include "biocore/area_registry.hpp"
+#include "biocore/ec_gini_allocator.hpp"
 
 namespace
 {
@@ -108,9 +110,8 @@ void print_bench_summary( const bool all_ok, const std::size_t est_bytes,
               << " t3_ok=" << dlg.turn3_recalls_ok << " t3_p95_ms=" << dlg.turn3_p95_ms << "\n";
 }
 
-}  // namespace
-
-int main()
+bool run_w4_index_and_cv( EcIndexTable& learnable, EcCalibMetrics& m_learn, EcCalibMetrics& m_rand,
+                          CvParityReport& cv_learn, CvParityReport& cv_rand, std::size_t& out_est_bytes )
 {
     std::vector<SdrCode> train_x;
     std::vector<uint32_t> train_y;
@@ -119,16 +120,10 @@ int main()
     build_split_dataset( kEcProtocolDays, 0u, 0xA05A04082026ULL, train_x, train_y );
     build_split_dataset( kBenchTestDays, kEcProtocolDays, 0xB16B05093137ULL, test_x, test_y );
 
-    EcIndexTable learnable;
     EcIndexTable random_idx;
-    EcCalibMetrics m_learn {};
-    EcCalibMetrics m_rand {};
     const bool idx_ok =
         train_and_eval_index( true, 0x1001ULL, train_x, train_y, test_x, test_y, learnable, m_learn ) &&
         train_and_eval_index( false, 0x2002ULL, train_x, train_y, test_x, test_y, random_idx, m_rand );
-
-    CvParityReport cv_learn {};
-    CvParityReport cv_rand {};
     const bool cv_ok =
         light_ai::audio::run_5fold_stratified_cv( train_x.data(), train_y.data(), train_x.size(),
                                                   kBenchIntents, true, 0x3003ULL, cv_learn )
@@ -136,30 +131,78 @@ int main()
         light_ai::audio::run_5fold_stratified_cv( train_x.data(), train_y.data(), train_x.size(),
                                                   kBenchIntents, false, 0x3004ULL, cv_rand )
             .ok();
+    out_est_bytes = learnable.interface_bytes() + random_idx.interface_bytes() +
+                    ( ( train_x.size() + test_x.size() ) * ( sizeof( SdrCode ) + sizeof( uint32_t ) ) );
+    return idx_ok && cv_ok;
+}
 
+bool run_sprt_stages( const EcIndexTable& learnable, SprtEvalReport& sprt_rep, RivalryReport& riv,
+                      ThreeTurnDialogueReport& dlg ) noexcept
+{
     const SprtConfig sprt_cfg {};
+    MemoryIndexBridge bridge;
+    return light_ai::audio::evaluate_sprt_asn_and_fa( learnable, sprt_cfg, kBenchPosTrials, kBenchNegWindows,
+                                                      0.18, 0x4004ULL, sprt_rep )
+               .ok() &&
+           light_ai::audio::evaluate_rivalry( learnable, sprt_cfg, kBenchRivalryPerAlpha, 0x5005ULL, riv ).ok() &&
+           light_ai::audio::run_three_turn_recall_dialogue( learnable, bridge, sprt_cfg, kBenchDialogueEpisodes,
+                                                            0x6006ULL, dlg )
+               .ok();
+}
+
+bool run_w7_gini_calibration( biocore::EcCalibResult& out_res ) noexcept
+{
+    biocore::AreaRegistry reg {};
+    if ( !reg.init_profile_a1().ok() )
+    {
+        return false;
+    }
+    const Status st = biocore::calibrate_ec_gini_params( reg, biocore::EcCalibSearchSpec {}, out_res );
+    return st.ok() && out_res.converged && out_res.allocation.gini_in_corridor &&
+           ( out_res.allocation.total_edges_assigned == biocore::kEcGiniTotalEdgesDefault ) &&
+           out_res.recall.pass;
+}
+
+void print_w7_gini_summary( const biocore::EcCalibResult& w7_res )
+{
+    std::cout << "w7_ec_gini: lambda=" << w7_res.calibrated_lambda
+              << " c_rc=" << w7_res.calibrated_c_rc
+              << " gini=" << w7_res.allocation.gini
+              << " rc_share=" << w7_res.allocation.rich_club_share
+              << " rho_eff=" << w7_res.recall.rho_eff
+              << " cascade_steps=" << w7_res.recall.cascade_steps
+              << " rivalry=" << ( w7_res.recall.rivalry_resolved ? "PASS" : "FAIL" )
+              << " total_edges=" << w7_res.allocation.total_edges_assigned << "\n";
+}
+
+}  // namespace
+
+int main()
+{
+    EcIndexTable learnable;
+    EcCalibMetrics m_learn {};
+    EcCalibMetrics m_rand {};
+    CvParityReport cv_learn {};
+    CvParityReport cv_rand {};
+    std::size_t est_bytes = 0u;
+    const bool w4_idx_cv_ok = run_w4_index_and_cv( learnable, m_learn, m_rand, cv_learn, cv_rand, est_bytes );
+
     SprtEvalReport sprt_rep {};
     RivalryReport riv {};
-    MemoryIndexBridge bridge;
     ThreeTurnDialogueReport dlg {};
-    const bool sprt_ok =
-        light_ai::audio::evaluate_sprt_asn_and_fa( learnable, sprt_cfg, kBenchPosTrials, kBenchNegWindows,
-                                                   0.18, 0x4004ULL, sprt_rep )
-            .ok() &&
-        light_ai::audio::evaluate_rivalry( learnable, sprt_cfg, kBenchRivalryPerAlpha, 0x5005ULL, riv ).ok() &&
-        light_ai::audio::run_three_turn_recall_dialogue( learnable, bridge, sprt_cfg, kBenchDialogueEpisodes,
-                                                         0x6006ULL, dlg )
-            .ok();
+    const bool sprt_ok = run_sprt_stages( learnable, sprt_rep, riv, dlg );
 
-    const std::size_t est_bytes =
-        learnable.interface_bytes() + random_idx.interface_bytes() +
-        ( ( train_x.size() + test_x.size() ) * ( sizeof( SdrCode ) + sizeof( uint32_t ) ) );
-    const bool all_ok = idx_ok && cv_ok && sprt_ok && m_learn.budget_ok && ( est_bytes <= kEcBenchBudgetBytes ) &&
-                        ( m_learn.c_rc > m_rand.c_rc ) && ( cv_learn.int8_acc > cv_rand.int8_acc ) &&
+    biocore::EcCalibResult w7_res {};
+    const bool w7_ok = run_w7_gini_calibration( w7_res );
+
+    const bool all_ok = w4_idx_cv_ok && sprt_ok && w7_ok && m_learn.budget_ok &&
+                        ( est_bytes <= kEcBenchBudgetBytes ) && ( m_learn.c_rc > m_rand.c_rc ) &&
+                        ( cv_learn.int8_acc > cv_rand.int8_acc ) &&
                         ( m_learn.gini_overall <= learnable.config().max_gini ) && cv_learn.cv_pass &&
                         cv_learn.parity_pass && sprt_rep.pass &&
                         ( sprt_rep.neg_windows_tested >= kSprtMinNegWindows ) && riv.pass && dlg.pass;
 
     print_bench_summary( all_ok, est_bytes, m_learn, m_rand, cv_learn, cv_rand, sprt_rep, riv, dlg );
+    print_w7_gini_summary( w7_res );
     return all_ok ? 0 : 1;
 }
