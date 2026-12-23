@@ -141,6 +141,7 @@ add_executable(light_ai_tests
     test_biocore_retina.cpp
     test_da_stdp_math.cpp
     test_basal_ganglia.cpp
+    test_bg_arbiter_stn_sbf.cpp
     test_adex_tier1.cpp
     test_adex_tier1_soa.cpp
     test_adex_tier1_event_qos.cpp
