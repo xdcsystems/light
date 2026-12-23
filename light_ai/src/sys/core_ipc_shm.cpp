@@ -342,8 +342,19 @@ namespace light_ai::sys
         out_ack_epoch = 0uLL;
         if ( shm_ == nullptr )
             return;
-        out_acked_gen_id = ipc::atomic_load_acquire( shm_->ctrl.voice_remap_acked_gen );
-        out_ack_epoch = static_cast<uint64_t>( ipc::atomic_load_acquire( shm_->ctrl.voice_remap_ack_epoch ) );
+        for ( uint32_t attempt = 0u; attempt < 5u; ++attempt )
+        {
+            const uint32_t e1 = ipc::atomic_load_acquire( shm_->ctrl.voice_remap_ack_epoch );
+            const uint64_t g1 = ipc::atomic_load_acquire( shm_->ctrl.voice_remap_acked_gen );
+            const uint32_t e2 = ipc::atomic_load_acquire( shm_->ctrl.voice_remap_ack_epoch );
+            const uint64_t g2 = ipc::atomic_load_acquire( shm_->ctrl.voice_remap_acked_gen );
+            if ( e1 == e2 && g1 == g2 )
+            {
+                out_acked_gen_id = g1;
+                out_ack_epoch = static_cast<uint64_t>( e1 );
+                return;
+            }
+        }
     }
 
     bool CoreIpcShmHost::needs_remap_resync() const noexcept
@@ -354,9 +365,10 @@ namespace light_ai::sys
         if ( core_gen == 0uLL )
             return false;
         const uint64_t core_epoch = static_cast<uint64_t>( ipc::atomic_load_acquire( shm_->ctrl.core_epoch ) );
-        const uint64_t acked_gen = ipc::atomic_load_acquire( shm_->ctrl.voice_remap_acked_gen );
-        const uint64_t ack_epoch = static_cast<uint64_t>( ipc::atomic_load_acquire( shm_->ctrl.voice_remap_ack_epoch ) );
-        return ( ack_epoch != core_epoch ) || ( acked_gen < core_gen );
+        uint64_t acked_gen = 0uLL;
+        uint64_t ack_epoch = 0uLL;
+        read_remap_ack( acked_gen, ack_epoch );
+        return ( ack_epoch != core_epoch ) || ( acked_gen != core_gen );
     }
 
     CoreIpcShmClient::~CoreIpcShmClient()
@@ -566,8 +578,10 @@ namespace light_ai::sys
             return make_status( Errc::Invalid, "core_ipc_shm: client not attached" );
         if ( acked_gen_id == 0uLL )
             return make_status( Errc::Invalid, "core_ipc_shm: invalid acked_gen_id" );
+        if ( last_seen_core_epoch_ == 0uLL )
+            return make_status( Errc::Invalid, "core_ipc_shm: no remap batch polled for ack" );
 
-        const uint32_t c_epoch = ipc::atomic_load_acquire( shm_->ctrl.core_epoch );
+        const uint32_t c_epoch = static_cast<uint32_t>( last_seen_core_epoch_ );
         ipc::atomic_store_relaxed( shm_->ctrl.voice_remap_ack_epoch, c_epoch );
         ipc::atomic_store_release( shm_->ctrl.voice_remap_acked_gen, acked_gen_id );
         if ( mono_ns > 0uLL )

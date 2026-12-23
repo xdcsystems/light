@@ -312,32 +312,34 @@ namespace ipc
 
     struct alignas( 8 ) MemoryRemapEntry
     {
-        uint32_t old_attr_id = 0u;
-        uint32_t new_attr_id = 0u;
+        uint32_t old_attr_id;
+        uint32_t new_attr_id;
     };
     static_assert( sizeof( MemoryRemapEntry ) == 8 && alignof( MemoryRemapEntry ) <= 8 );
+    static_assert( std::is_trivial_v<MemoryRemapEntry> );
     static_assert( std::is_trivially_copyable_v<MemoryRemapEntry> );
 
     // Seqlock mailboxes (`seq` or `seqlock_seq` at offset 0 is the even/odd seqlock counter).
     struct alignas( 64 ) MemoryRemapMailbox
     {
-        uint32_t seqlock_seq = 0u;  // seqlock even/odd counter (words[0])
-        uint32_t seqlock_pad = 0u;
-        uint64_t seq = 0uLL;
-        uint64_t core_epoch = 0uLL;
-        uint64_t bion_generation_id = 0uLL;
-        uint32_t entry_count = 0u;
-        uint32_t flags = 0u;
-        uint32_t payload_crc32c = 0u;
-        uint32_t reserved = 0u;
-        MemoryRemapEntry entries[kMemoryRemapMaxEntries] {};
-        uint32_t tail_pad[4] {};
+        uint32_t seqlock_seq;  // seqlock even/odd counter (words[0])
+        uint32_t seqlock_pad;
+        uint64_t seq;
+        uint64_t core_epoch;
+        uint64_t bion_generation_id;
+        uint32_t entry_count;
+        uint32_t flags;
+        uint32_t payload_crc32c;
+        uint32_t reserved;
+        MemoryRemapEntry entries[kMemoryRemapMaxEntries];
+        uint32_t tail_pad[4];
     };
     static_assert( sizeof( MemoryRemapMailbox ) == 8256 );
     static_assert( offsetof( MemoryRemapMailbox, seqlock_seq ) == 0 );
     static_assert( offsetof( MemoryRemapMailbox, seq ) == 8 );
     static_assert( offsetof( MemoryRemapMailbox, payload_crc32c ) == 40 );
     static_assert( offsetof( MemoryRemapMailbox, entries ) == 48 );
+    static_assert( std::is_trivial_v<MemoryRemapMailbox> );
     static_assert( std::is_trivially_copyable_v<MemoryRemapMailbox> );
 
     inline uint32_t memory_remap_crc32c( const MemoryRemapMailbox& box ) noexcept
