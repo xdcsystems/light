@@ -141,3 +141,4 @@ void test_bio_runtime_stage( TestRun& t );
 void test_thermal_sysfs( TestRun& t );
 void test_meminfo_preflight( TestRun& t );
 void test_vision_telemetry_tracker( TestRun& t );
+void test_memory_bridge_reindex_waf( TestRun& t );

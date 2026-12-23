@@ -178,6 +178,7 @@ add_executable(light_ai_tests
     test_mpp_clip_encoder.cpp
     test_sqlite.cpp
     test_backup.cpp
+    test_memory_bridge_reindex_waf.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp

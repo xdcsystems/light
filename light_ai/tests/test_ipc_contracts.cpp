@@ -204,6 +204,45 @@ namespace
         }
         CHECK_EQ( t, ipc::ring_used_approx( ring ), 0u );
     }
+
+    void check_abi_v3_and_remap_mailbox( TestRun& t )
+    {
+        CHECK_EQ( t, ipc::kIpcAbiVersion, 3u );
+        CHECK_EQ( t, sizeof( ipc::SharedControlBlock ), static_cast<size_t>( 192u ) );
+        CHECK_EQ( t, sizeof( ipc::CoreIpcShm ), static_cast<size_t>( 40960u ) );
+        CHECK_EQ( t, sizeof( ipc::MemoryRemapEntry ), static_cast<size_t>( 8u ) );
+        CHECK_EQ( t, sizeof( ipc::MemoryRemapMailbox ), static_cast<size_t>( 8256u ) );
+        CHECK_EQ( t, sizeof( ipc::RemapAckPayload ), static_cast<size_t>( 24u ) );
+        CHECK_EQ( t, sizeof( ipc::MemoryRemapReadyPayload ), static_cast<size_t>( 24u ) );
+
+        ipc::SeqlockBox<ipc::MemoryRemapMailbox> box {};
+        ipc::MemoryRemapMailbox src {};
+        src.seq = 5uLL;
+        src.core_epoch = 2uLL;
+        src.bion_generation_id = 42uLL;
+        src.entry_count = 2u;
+        src.flags = 0u;
+        src.entries[0] = ipc::MemoryRemapEntry { 10u, 20u };
+        src.entries[1] = ipc::MemoryRemapEntry { 20u, 10u };
+        src.payload_crc32c = ipc::memory_remap_crc32c( src );
+        ipc::seqlock_write( box, src );
+
+        ipc::MemoryRemapMailbox dst {};
+        const ipc::SeqlockBox<ipc::MemoryRemapMailbox>& ro_box = box;
+        CHECK( t, ipc::seqlock_read( ro_box, dst ) );
+        CHECK_EQ( t, dst.seq, 5uLL );
+        CHECK_EQ( t, dst.core_epoch, 2uLL );
+        CHECK_EQ( t, dst.bion_generation_id, 42uLL );
+        CHECK_EQ( t, dst.entry_count, 2u );
+        CHECK_EQ( t, dst.entries[0].old_attr_id, 10u );
+        CHECK_EQ( t, dst.entries[0].new_attr_id, 20u );
+        CHECK_EQ( t, dst.entries[1].old_attr_id, 20u );
+        CHECK_EQ( t, dst.entries[1].new_attr_id, 10u );
+        CHECK_EQ( t, ipc::memory_remap_crc32c( dst ), dst.payload_crc32c );
+
+        dst.entries[1].new_attr_id = 99u;
+        CHECK( t, ipc::memory_remap_crc32c( dst ) != dst.payload_crc32c );
+    }
 }  // namespace
 
 void test_ipc_contracts( TestRun& t )
@@ -212,4 +251,5 @@ void test_ipc_contracts( TestRun& t )
     check_prosody_waterline( t );
     check_seqlock_and_curio_crc( t );
     check_ring_oversized_payload_recovers( t );
+    check_abi_v3_and_remap_mailbox( t );
 }
