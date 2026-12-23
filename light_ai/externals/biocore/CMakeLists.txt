@@ -47,6 +47,7 @@ set(BIOCORE_MIT_SOURCES
     src/curator_voice.cpp
     src/cpu_neon_fp64_backend.cpp
     src/bion_ab_writer.cpp
+    src/bion_sidecar_store.cpp
     src/bio_backend.cpp
     src/da_stdp_math.cpp
     src/basal_ganglia.cpp

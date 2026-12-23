@@ -141,6 +141,7 @@ add_executable(light_ai
     src/core/crc32c.cpp
     src/core/bion_format.cpp
     src/core/bion_format_v16.cpp
+    src/core/bion_sidecar.cpp
     src/core/audit_log.cpp
     src/core/thermal_policy.cpp
     src/core/geometry.cpp
@@ -251,6 +252,7 @@ add_executable(bion_inspect
     tools/bion_inspect.cpp
     src/core/bion_format.cpp
     src/core/bion_format_v16.cpp
+    src/core/bion_sidecar.cpp
     src/core/crc32c.cpp
 )
 target_include_directories(bion_inspect PRIVATE include)
@@ -260,6 +262,7 @@ add_executable(gen0_seed_writer
     tools/gen0_seed_writer.cpp
     src/core/bion_format.cpp
     src/core/bion_format_v16.cpp
+    src/core/bion_sidecar.cpp
     src/core/crc32c.cpp
     src/core/audit_log.cpp
     src/core/status.cpp
@@ -312,6 +315,7 @@ add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp
     src/core/bion_format_v16.cpp
+    src/core/bion_sidecar.cpp
     src/core/crc32c.cpp
     src/core/audit_log.cpp
     src/core/thermal_policy.cpp
@@ -353,6 +357,8 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
         tools/biocore_mali_bench.cpp
         src/core/bion_format.cpp
         src/core/bion_format_v16.cpp
+        src/core/bion_sidecar.cpp
+    src/core/bion_sidecar.cpp
         src/core/crc32c.cpp
         src/core/audit_log.cpp
     )
@@ -364,6 +370,8 @@ if(BIOCORE_BUILD_OPENCL_TARGET)
         tools/adex_tier1_bench.cpp
         src/core/bion_format.cpp
         src/core/bion_format_v16.cpp
+        src/core/bion_sidecar.cpp
+    src/core/bion_sidecar.cpp
         src/core/crc32c.cpp
         src/core/audit_log.cpp
     )
