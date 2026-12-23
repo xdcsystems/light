@@ -21,6 +21,7 @@
 
 #include "audio/alsa_capture.hpp"
 #include "audio/curiosity_client.hpp"
+#include "audio/kws_mel_window.hpp"
 #include "audio/mel_frontend.hpp"
 #include "audio/voice_daemon_config.hpp"
 #include "audio/voice_daemon_helpers.hpp"
@@ -371,6 +372,9 @@ void handle_vad_wake_event( light_ai::audio::VoiceNpuStage& npu,
 void process_audio_frames( const VoiceDaemonConfig& cfg,
                            light_ai::audio::AlsaCapture& capture,
                            light_ai::audio::MelFrontend& mel,
+                           light_ai::audio::KwsMelWindowRing& kws_window,
+                           const rknn_tensor::TensorDType kws_out_dtype,
+                           std::array<uint8_t, light_ai::audio::kMaxKwsPackedBytes>& kws_in_buf,
                            light_ai::audio::VoiceNpuStage& npu,
                            VoiceS2sContext& s2s,
                            CuriosityClient& curio,
@@ -390,24 +394,37 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
         if ( !events.barge_in && frame.vad_active != 0u && is_voice_speaking( npu, s2s ) )
             trigger_voice_barge_in( npu, s2s, curio, frame_ns, events );
     };
-    const auto on_kws = [&cfg, &npu, &kws_state, &events, &out_buf, &frame_ns, &log](
-                            const light_ai::audio::AudioFrame&, const light_ai::audio::MelFrame& mel_frame ) noexcept
+    const auto on_mel = [&npu, &kws_window]( const light_ai::audio::AudioFrame&,
+                                             const light_ai::audio::MelFrame& mel_frame ) noexcept
     {
+        if ( npu.kws_disabled() )
+            return false;
+        return kws_window.push( mel_frame.bins.data(), mel_frame.bins.size() ) && kws_window.ready();
+    };
+    const auto on_kws = [&cfg, &kws_window, kws_out_dtype, &kws_in_buf, &npu, &kws_state, &events, &out_buf, &frame_ns,
+                         &log]( const light_ai::audio::AudioFrame&, const light_ai::audio::MelFrame& ) noexcept
+    {
+        if ( npu.kws_disabled() )
+            return;
+        const std::size_t in_bytes = kws_window.expected_in_bytes();
+        if ( !kws_window.pack( kws_in_buf.data(), kws_in_buf.size() ) )
+            return;
         std::size_t out_bytes = 0u;
-        const Status st = npu.run_kws( mel_frame.bins.data(),
-                                       mel_frame.bins.size() * sizeof( float ),
-                                       out_buf.data(), out_buf.size(), out_bytes );
+        const Status st = npu.run_kws( kws_in_buf.data(), in_bytes, out_buf.data(), out_buf.size(), out_bytes );
         if ( !st.ok() )
         {
             log.warn() << "light-ai-voice: KWS inference failed: " << st << '\n';
             return;
         }
-        if ( light_ai::audio::evaluate_kws_wake( out_buf.data(), out_bytes, cfg.kws_wake, frame_ns, kws_state ) )
+        if ( light_ai::audio::evaluate_kws_wake(
+                 out_buf.data(), out_bytes, kws_out_dtype, cfg.kws_wake, frame_ns, kws_state ) )
             events.kws_wake = true;
     };
+    if ( pause_voice )
+        kws_window.reset();
     std::size_t kws_skipped = 0u;
     static_cast<void>( light_ai::audio::drain_voice_capture_frames(
-        pop_fn, mel, pause_voice, on_frame, on_kws, &kws_skipped ) );
+        pop_fn, mel, pause_voice, on_frame, on_mel, on_kws, &kws_skipped ) );
     if ( kws_skipped > 0u )
         log.debug() << "light-ai-voice: skipped " << kws_skipped << " KWS frames during backlog drain\n";
 }
@@ -415,6 +432,9 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
 Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        light_ai::audio::AlsaCapture& capture,
                        light_ai::audio::MelFrontend& mel,
+                       light_ai::audio::KwsMelWindowRing& kws_window,
+                       const rknn_tensor::TensorDType kws_out_dtype,
+                       std::array<uint8_t, light_ai::audio::kMaxKwsPackedBytes>& kws_in_buf,
                        light_ai::audio::VoiceNpuStage& npu,
                        VoiceS2sContext& s2s,
                        light_ai::sys::CoreIpcShmClient& core_ipc,
@@ -462,7 +482,8 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         if ( ( fds[0].revents & POLLIN ) != 0 )
             handle_vad_wake_event( npu, s2s, curio, vad_wake_efd, mono_ns, events );
 
-        process_audio_frames( cfg, capture, mel, npu, s2s, curio, ipc_st.pause_voice, kws_state, events, log );
+        process_audio_frames( cfg, capture, mel, kws_window, kws_out_dtype, kws_in_buf,
+                              npu, s2s, curio, ipc_st.pause_voice, kws_state, events, log );
         const uint64_t step_ns = now_mono_ns();
         light_ai::audio::step_companion_s2s( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log );
         if ( core_ipc.is_attached() )
@@ -518,6 +539,18 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
     light_ai::audio::VoiceRknnBackend rknn_backend( log );
     light_ai::audio::VoiceNpuStage npu;
     throw_on( npu.start( cfg.npu, rknn_backend.make_ops(), &log, &barge_in_efd ), "voice_npu_start" );
+    light_ai::audio::KwsIoContract kws_contract {};
+    light_ai::audio::KwsMelWindowRing kws_window;
+    if ( npu.kws_disabled() )
+    {
+        log.warn() << "light-ai-voice: running without always-on KWS (disabled at startup)\n";
+    }
+    else
+    {
+        throw_on( npu.kws_io_contract( kws_contract ), "kws_io_contract" );
+        throw_on( kws_window.configure( kws_contract.window_frames, kws_contract.in_dtype ), "kws_window_configure" );
+    }
+    std::array<uint8_t, light_ai::audio::kMaxKwsPackedBytes> kws_in_buf {};
 
     light_ai::audio::AlsaCapture capture;
     throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
@@ -531,7 +564,8 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
         return 3;
     }
     const SignalWaiter::Armed armed( waiter );
-    const Status rst = run_voice_loop( cfg, capture, mel, npu, s2s, core_ipc, curio, vad_wake_efd, stop, log );
+    const Status rst = run_voice_loop( cfg, capture, mel, kws_window, kws_contract.out_dtype, kws_in_buf,
+                                       npu, s2s, core_ipc, curio, vad_wake_efd, stop, log );
     shutdown_voice_runtime( s2s, capture, npu, core_ipc );
     return rst.ok() ? 0 : 1;
 }

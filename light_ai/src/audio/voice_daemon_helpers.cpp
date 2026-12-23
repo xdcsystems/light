@@ -23,6 +23,7 @@
 #include <string_view>
 
 #include "audio/voice_daemon_helpers.hpp"
+#include "core/fp16.hpp"
 #include "core/ipc_contracts.hpp"
 #include "platform/unique_fd.hpp"
 
@@ -376,19 +377,61 @@ bool parse_voice_float_threshold( const std::string_view text, float& out ) noex
     return true;
 }
 
+bool decode_kws_score( const uint8_t* const out_data,
+                       const std::size_t out_bytes,
+                       const rknn_tensor::TensorDType out_dtype,
+                       float& out_score ) noexcept
+{
+    if ( out_data == nullptr )
+        return false;
+    switch ( out_dtype )
+    {
+        case rknn_tensor::TensorDType::Fp32:
+        {
+            if ( out_bytes != sizeof( float ) )
+                return false;
+            float score = 0.0f;
+            std::memcpy( &score, out_data, sizeof( float ) );
+            if ( !std::isfinite( score ) )
+                return false;
+            out_score = score;
+            return true;
+        }
+        case rknn_tensor::TensorDType::Fp16:
+        {
+            if ( out_bytes != sizeof( uint16_t ) )
+                return false;
+            uint16_t raw = 0u;
+            std::memcpy( &raw, out_data, sizeof( raw ) );
+            const float score = fp16_to_float( raw );
+            if ( !std::isfinite( score ) )
+                return false;
+            out_score = score;
+            return true;
+        }
+        case rknn_tensor::TensorDType::Int8:
+        case rknn_tensor::TensorDType::Uint8:
+        case rknn_tensor::TensorDType::Unknown:
+        default:
+            return false;
+    }
+}
+
 bool evaluate_kws_wake( const uint8_t* const out_data,
                         const std::size_t out_bytes,
+                        const rknn_tensor::TensorDType out_dtype,
                         const KwsWakeConfig& cfg,
                         const uint64_t mono_ns,
                         KwsWakeState& state ) noexcept
 {
-    if ( out_data == nullptr || out_bytes < sizeof( float ) || mono_ns == 0uLL )
+    if ( mono_ns == 0uLL )
         return false;
     if ( !std::isfinite( cfg.threshold ) || cfg.threshold <= 0.0f || cfg.threshold > 1.0f )
         return false;
 
     float score = 0.0f;
-    std::memcpy( &score, out_data, sizeof( float ) );
+    if ( !decode_kws_score( out_data, out_bytes, out_dtype, score ) )
+        return false;
     if ( !std::isfinite( score ) || score < 0.0f || score > 1.0f || score < cfg.threshold )
         return false;
 

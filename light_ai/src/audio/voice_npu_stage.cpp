@@ -67,6 +67,25 @@ bool ops_valid( const VoiceNpuOps& ops ) noexcept
     return ops.load != nullptr && ops.unload != nullptr && ops.infer != nullptr;
 }
 
+Status check_kws_contract( const VoiceNpuOps& ops, KwsIoContract& out_contract, bool& out_mismatch ) noexcept
+{
+    out_mismatch = false;
+    if ( ops.query_slot_io == nullptr )
+        return {};
+    rknn_tensor::TensorAttrDesc in_desc {};
+    rknn_tensor::TensorAttrDesc out_desc {};
+    const Status qst = ops.query_slot_io( ops.ctx, VoiceModelSlot::Kws, in_desc, out_desc );
+    if ( !qst.ok() )
+        return qst;
+    const Status cst = validate_kws_io_contract( in_desc, out_desc, out_contract );
+    if ( !cst.ok() )
+    {
+        out_mismatch = true;
+        return cst;
+    }
+    return {};
+}
+
 }  // namespace
 
 Status validate_voice_npu_config( const VoiceNpuConfig& cfg ) noexcept
@@ -160,22 +179,37 @@ Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, 
     if ( !load_st.ok() )
         return load_st;
 
+    KwsIoContract contract {};
+    bool kws_mismatch = false;
+    const Status contract_st = check_kws_contract( ops, contract, kws_mismatch );
+    if ( !contract_st.ok() && !kws_mismatch )
+    {
+        ops.unload( ops.ctx, VoiceModelSlot::Kws );
+        return contract_st;
+    }
+    if ( kws_mismatch )
+        ops.unload( ops.ctx, VoiceModelSlot::Kws );
+
     cfg_ = cfg;
     ops_ = ops;
     log_ = log;
+    kws_contract_ = kws_mismatch ? KwsIoContract {} : contract;
     active_barge_in_efd_.store( external_barge_in_efd != nullptr ? external_barge_in_efd : &own_barge_in_efd_,
                                 std::memory_order_release );
     abort_req_.store( false, std::memory_order_release );
     abort_req_us_.store( 0, std::memory_order_release );
     stats_ = VoiceNpuStats {};
-    stats_.kws_loaded = true;
+    stats_.kws_loaded = !kws_mismatch;
+    kws_disabled_ = kws_mismatch;
     vocos_priority_enabled_.store( cfg_.vocos_priority_enabled, std::memory_order_release );
     vocos_priority_active_.store( false, std::memory_order_release );
     deferred_by_vocos_priority_.store( 0u, std::memory_order_release );
     set_state_locked( VoiceState::IdleListening );
     started_ = true;
 
-    if ( log_ != nullptr )
+    if ( log_ != nullptr && kws_mismatch )
+        log_->warn() << "voice_npu: KWS disabled due to incompatible tensor contract: " << contract_st << '\n';
+    if ( log_ != nullptr && !kws_mismatch )
         log_->info() << "voice_npu: KWS loaded strictly on RKNN_NPU_CORE_2\n";
     return {};
 }
@@ -211,6 +245,8 @@ void VoiceNpuStage::stop() noexcept
     vocos_priority_enabled_.store( false, std::memory_order_release );
     set_state_locked( VoiceState::Stopped );
     started_ = false;
+    kws_disabled_ = false;
+    kws_contract_ = KwsIoContract {};
     active_barge_in_efd_.store( nullptr, std::memory_order_release );
     ops_ = VoiceNpuOps {};
     log_ = nullptr;
@@ -273,8 +309,18 @@ Status VoiceNpuStage::run_kws( const void* mel_data, std::size_t mel_bytes,
         return make_status( Errc::Invalid, "run_kws requires valid input and output buffers" );
 
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
-    if ( !started_ || !stats_.kws_loaded )
+    if ( !started_ || kws_disabled_ || !stats_.kws_loaded )
         return make_status( Errc::Invalid, "KWS slot is not active" );
+    if ( kws_contract_.valid && mel_bytes != kws_contract_.expected_in_bytes )
+    {
+        stats_.last_error = Errc::Invalid;
+        return make_status( Errc::Invalid, "KWS input byte size does not match model contract" );
+    }
+    if ( kws_contract_.valid && out_cap < kws_contract_.expected_out_bytes )
+    {
+        stats_.last_error = Errc::NoMemory;
+        return make_status( Errc::NoMemory, "KWS output buffer smaller than model contract" );
+    }
 
     std::size_t produced = 0;
     const Status st = ops_.infer( ops_.ctx, VoiceModelSlot::Kws, 0,
@@ -284,10 +330,30 @@ Status VoiceNpuStage::run_kws( const void* mel_data, std::size_t mel_bytes,
         stats_.last_error = st.code();
         return st;
     }
+    if ( kws_contract_.valid && produced != kws_contract_.expected_out_bytes )
+    {
+        stats_.last_error = Errc::Failed;
+        return make_status( Errc::Failed, "KWS output byte size does not match model contract" );
+    }
     out_bytes = produced;
     ++stats_.kws_runs;
     if ( stats_.state == VoiceState::Stopped )
         set_state_locked( VoiceState::IdleListening );
+    return {};
+}
+
+bool VoiceNpuStage::kws_disabled() const noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    return kws_disabled_;
+}
+
+Status VoiceNpuStage::kws_io_contract( KwsIoContract& out_contract ) const noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ || !kws_contract_.valid )
+        return make_status( Errc::Absent, "KWS I/O contract is not available" );
+    out_contract = kws_contract_;
     return {};
 }
 

@@ -13,6 +13,7 @@
 #include "audio/voice_daemon_config.hpp"
 #include "core/log.hpp"
 #include "core/status.hpp"
+#include "npu/rknn_tensor_attr.hpp"
 
 namespace light_ai::audio
 {
@@ -20,12 +21,20 @@ namespace light_ai::audio
 // Parses a finite float threshold strictly within (0.0, 1.0]. Does not mutate `out` on error.
 bool parse_voice_float_threshold( std::string_view text, float& out ) noexcept;
 
-// Evaluates raw KWS inference output bytes (little-endian float32 probability in [0, 1]) against
-// `cfg.threshold` with a refractory `cfg.cooldown_ns`. Fails closed on null, short buffer,
-// non-finite/out-of-range score or threshold, zero timestamp, or non-monotonic clock regression.
+// Decodes a raw scalar KWS output tensor according to `out_dtype` (strict FP16 2 B or FP32 4 B).
+// Fails closed on null, byte-size mismatch, or unsupported dtype without mutating `out_score`.
+bool decode_kws_score( const uint8_t* out_data,
+                       std::size_t out_bytes,
+                       rknn_tensor::TensorDType out_dtype,
+                       float& out_score ) noexcept;
+
+// Evaluates raw KWS inference output bytes according to `out_dtype` (FP16 or FP32 probability in [0, 1])
+// against `cfg.threshold` with a refractory `cfg.cooldown_ns`. Fails closed on null, size mismatch,
+// unsupported dtype, non-finite/out-of-range score or threshold, zero timestamp, or clock regression.
 // Updates `state` only when returning true.
 bool evaluate_kws_wake( const uint8_t* out_data,
                         std::size_t out_bytes,
+                        rknn_tensor::TensorDType out_dtype,
                         const KwsWakeConfig& cfg,
                         uint64_t mono_ns,
                         KwsWakeState& state ) noexcept;
@@ -95,11 +104,12 @@ constexpr bool should_run_kws_this_tick( const std::size_t kws_runs_this_tick,
 // when `!pause_voice` to preserve 25 ms overlap continuity, and invoking `on_kws(frame, mel_frame)`
 // at most `max_kws_per_tick` times (oldest-first per tick to bound NPU CORE_2 latency).
 // Returns the number of drained frames; optionally records Mel frames skipped past the KWS cap.
-template <typename PopFn, typename FrameFn, typename KwsFn>
+template <typename PopFn, typename FrameFn, typename MelFn, typename KwsFn>
 std::size_t drain_voice_capture_frames( PopFn&& pop_frame,
                                         MelFrontend& mel,
                                         const bool pause_voice,
                                         FrameFn&& on_frame,
+                                        MelFn&& on_mel,
                                         KwsFn&& on_kws,
                                         std::size_t* kws_skipped_out = nullptr,
                                         const std::size_t max_kws_per_tick = kMaxKwsFramesPerTick ) noexcept
@@ -113,6 +123,8 @@ std::size_t drain_voice_capture_frames( PopFn&& pop_frame,
     {
         on_frame( frame );
         if ( pause_voice || !mel.push_frame( frame, mel_frame ) )
+            continue;
+        if ( !on_mel( frame, mel_frame ) )
             continue;
         if ( !should_run_kws_this_tick( kws_runs, max_kws_per_tick ) )
         {

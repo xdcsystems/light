@@ -25,7 +25,7 @@ every PR.
   `PR-OPS-KERNEL` Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `CONFIG_MEMCG_SWAP=y`,
   `CONFIG_LOCALVERSION="-preempt-memcg"`) is installed.
 - **Active runtime memory guards today:** `preflight_meminfo` (`include/sys/meminfo_preflight.hpp`) runs only in `light_ai`
-  (`src/main.cpp:77`); `check_lazy_load_budget()` (`src/audio/voice_npu_stage.cpp:134,245`) runs in `light-ai-voice` only for lazy
+  (`src/main.cpp:77`); `check_lazy_load_budget()` (`src/audio/voice_npu_stage.cpp:148,281`) runs in `light-ai-voice` only for lazy
   ASR/TTS load; `light-ai-curiosity` and `light-ai-telemetry` currently have no memory preflight checks.
 - **GPU / OpenCL:** Mali-G610 MC4 r0p0 @ 1.0 GHz, OpenCL 3.0 (`libmali g13p0-01eac0` / `libmali.so.1.9.0`).
 - **Media / NPU SDK:** `rknpu v0.9.8` (3x NPU cores, 6 TOPS), `librknnrt 2.5.0`, `librga 1.10.6`, `HermanChen/mpp`,
@@ -114,16 +114,21 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-W7-02c` (Next):** Clean reopen after `PR-W7-02b` quarantine for Gini EC allocator + `ec_calib_bench` calibration.
-2. **`PR-W5-03` (Soak Gate):** 72h CoolPi RK3588 soak (`AC-SOAK-300K`) under Profile A1 with board quiesced (`aurora-bridge.service`
-   paused/masked).
-3. **`PR-W5-04` (Release):** Signed Stage-2/3 300K release sign-off after verified 72h soak and KPI gates.
+1. **`PR-FIX-03a` (Next):** KWS tensor contract fail-closed guard, FP16/FP32 decode & Mel-80 window ring (followed by `03b`, `04a/b`).
+2. **`PR-OPS-02` & `PR-OPS-03` (Pre-Soak Ops):** Soak drop-in docs + NVMe retention deploy (`MemoryMax=24M`); isolated OpenSSL 3.5 LTS
+   (`/opt/light_ai/deps/lib`, `--openssldir=/etc/ssl`) unblocking `light-ai-curiosity` before `PR-FIX-05a` & `PR-W5-03`.
+3. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
+   restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
 
 ## Recent PR Log (Gate 0 & Wave 7 on `feat/bio-ai`)
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-23 | `PR-FIX-02b` | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
+| 2026-12-23 | `PR-OPS-KERNEL` | Phase 1 `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, GPU 10k PASS) accepted; Phase 2 BPF DEFERRED |
+| 2026-12-23 | `PR-FIX-02a` | Voice ALSA capture drain budget & poll cadence fix in `main_voice.cpp` |
 | 2026-12-23 | `PR-FIX-01` | systemd `ProtectClock=no` (core/voice), `RuntimeDirectoryPreserve=yes` (curiosity), MEMCG/BPF kernel facts |
+| 2026-12-23 | `PR-W7-02c` | Clean Gini EC allocator (`[0.22, 0.38]`, 6 Rich-Club hubs) + `ec_calib_bench` |
 | 2026-12-23 | `PR-W7-06c` | Stage-2/3 training INIs (`phase3a..phase7`), Risk #22 cleanup, Profile A1 & Wave 7 SSOT sync |
 | 2026-12-23 | `PR-W7-06a/06b` | `cognitive_kpi_bench` (AX-12/DMS/Monsell) & `sleep_retention_gate` (`>= 0.70`, `n >= 200`) |
 | 2026-12-23 | `PR-SEC-01` | `scripts/nvme_retention_cleanup.sh` runtime NVMe TTL/quota timer (separate from `storage_guard.sh`) |

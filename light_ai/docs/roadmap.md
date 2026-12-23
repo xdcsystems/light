@@ -47,6 +47,17 @@ file strictly under **150 lines**.
 | `PR-W7-06a` | Done | `cognitive_kpi_bench` (AX-12, DMS 10s/30s, Monsell switch-cost KPI verification) |
 | `PR-W7-06b` | Done | `sleep_retention_gate` (`abs_recall_floor >= 0.70`, `n >= 200` held-out episodes, `0`-ULP KWS abort) |
 | `PR-W7-06c` | Done | Stage-2/3 declarative training INIs (`phase3a..phase7`), Risk #22 cleanup & SSOT docs/diagram sync |
-| `PR-W7-02c` | **Next** | Clean reopen of Gini EC allocator + `ec_calib_bench` calibration under Profile A1 |
-| `PR-W5-03` | Queued | 72h CoolPi RK3588 soak (`AC-SOAK-300K`) with board quiesced (`aurora-bridge.service` paused/masked) |
+| `PR-W7-02c` | Done | Clean Gini EC allocator (`[0.22, 0.38]`, 6 Rich-Club hubs) + `ec_calib_bench` calibration |
+| `PR-FIX-01` | Done | systemd `ProtectClock=no` (core/voice), `-/run/light_ai_curiosity`, `RuntimeDirectoryPreserve=yes` |
+| `PR-FIX-02a` | Done | Voice ALSA capture drain budget & poll cadence fix in `main_voice.cpp` (~20% audio loss fix) |
+| `PR-OPS-KERNEL` | Done | Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `oom=0`) accepted; Phase 2 BPF DEFERRED |
+| `PR-FIX-02b` | Done | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
+| `PR-FIX-03a` | **Next** | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
+| `PR-FIX-03b` | Queued | Full-duplex `SpeexAec` wiring (`aec_ref_ring` from `AlsaPlaybackSink`) & ERLE check on CoolPi |
+| `PR-FIX-04a/b` | Queued | `da_delta`/`run_slow_stdp` + sleep `prune_streak`/eMMC backup (`04a`); `biocore_time_scale` (`04b`) |
+| `PR-OPS-02` | Queued | Drop-in `10-local-soak.conf` docs, `nvme_retention_cleanup.sh` + `clips` deploy, `MemoryMax=24M` |
+| `PR-OPS-03` | Queued | Isolated OpenSSL 3.5 LTS (Apache-2.0, EOL 2030-04) in `/opt/light_ai/deps/lib` (`--openssldir=/etc/ssl`) |
+| `PR-FIX-05a/b` | Queued | `curiosity` `html_sanitizer`/redirects (`05a`, prereq `PR-OPS-03`); `frame_luma`/FOA (`05b`) |
+| `PR-INT-01..N` | Queued | Production binary wiring of Wave 7 modules + `docs/state.md` wired/reserve matrix update |
+| `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |
 | `PR-W5-04` | Queued | Signed Stage-2/3 300K release & final acceptance metrics sign-off |
