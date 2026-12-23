@@ -177,11 +177,25 @@ inline namespace BIOCORE_FLAVOUR_NS
     struct EcRouteFields
     {
         uint16_t local_post = 0u;
-        uint8_t column_id : 4;    // 0..15 (C++17 bit-field; zero-initialized via EcRouteFields{}).
+        uint8_t column_id : 4;    // 0..15 (C++17 bit-field).
         uint8_t delay_ticks : 4;  // 0 maps to 1-tick causal delay in ring buffer (1..15).
         uint8_t tag_flags = 0u;
         int16_t weight_q = 0;
         uint16_t src_module = 0u;
+
+        constexpr EcRouteFields() noexcept : column_id( 0u ), delay_ticks( 0u ) {}
+
+        constexpr EcRouteFields( const uint16_t local_post_in, const uint8_t column_id_in,
+                                 const uint8_t delay_ticks_in, const uint8_t tag_flags_in,
+                                 const int16_t weight_q_in, const uint16_t src_module_in ) noexcept
+            : local_post( local_post_in ),
+              column_id( column_id_in ),
+              delay_ticks( delay_ticks_in ),
+              tag_flags( tag_flags_in ),
+              weight_q( weight_q_in ),
+              src_module( src_module_in )
+        {
+        }
     };
     static_assert( sizeof( EcRouteFields ) == 8u, "EcRouteFields must be exactly 8 bytes" );
 
