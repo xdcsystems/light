@@ -1807,8 +1807,12 @@ namespace
         {
             const auto u = static_cast<uint32_t>( i );
             const bool slow = ( ( i + 1U ) % kSlowStdpPeriod ) == 0U;
+            const bool pos_rpe = ( ( i / kSlowStdpPeriod ) % 2U ) == 0U;
             biocore::HybridStepConfig scfg {};
             scfg.t0_cfg = make_step_config( slow ? 1U : 0U );
+            // Alternate zero-mean RPE (+0.25 / -0.25) across plasticity windows so the 10k hybrid soak
+            // exercises balanced 3-factor DA-STDP instead of driving excitatory weights into saturation.
+            scfg.t0_cfg.da_delta = pos_rpe ? 0.25F : -0.25F;
             scfg.write_gate = true;
             scfg.recall_gate = true;
             scfg.replay_gate = false;
@@ -1909,6 +1913,12 @@ namespace
 
         std::vector<double> warm( kStage2WarmupSteps, 0.0 );
         std::vector<double> samples( steps, 0.0 );
+        std::fill( samples.begin(), samples.end(), -1.0 );
+        if ( enforce_soak_resources )
+        {
+            // Lock resident pages before warm-up so any one-time driver page fault settles prior to measurement.
+            static_cast<void>( ::mlockall( MCL_CURRENT ) );
+        }
         double warm_drift = 0.0;
         double drift_max = 0.0;
         uint32_t warm_sat = 0U;
@@ -1918,6 +1928,10 @@ namespace
         r.before = take_probe( true );
         r.loop_ok = warm_ok && run_hybrid_retina_loop( bridge, gpu_t0, rig, samples, drift_max, sat_max );
         r.after = take_probe( false );
+        if ( enforce_soak_resources )
+        {
+            static_cast<void>( ::munlockall() );
+        }
 
         double sum_ms = 0.0;
         for ( const double v : samples )
