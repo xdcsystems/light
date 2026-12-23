@@ -52,6 +52,30 @@ void step_companion_s2s( VoiceS2sContext& ctx,
                          int64_t now_ns,
                          const Log& log ) noexcept;
 
+// Advances the fixed 20 ms Companion S2S playout grid without accumulating poll jitter.
+// Resynchronizes to `now_ns + 20 ms` only when lag exceeds `kVoiceS2sMaxCatchupLagNs` (60 ms).
+int64_t advance_s2s_playout_ns( int64_t prev_next_ns, int64_t now_ns ) noexcept;
+
+// Securely zeroes a CompanionS2sAuthKey buffer and clears `configured`.
+void scrub_companion_s2s_auth_key( CompanionS2sAuthKey& key ) noexcept;
+
+// Returns true iff `bind_ip` parses as a strict IPv4 address in 127.0.0.0/8.
+bool is_s2s_ipv4_loopback( std::string_view bind_ip ) noexcept;
+
+// Parses a 32-char hex Companion S2S SipHash-2-4 key (optional outer ASCII whitespace).
+// Zero error-path mutation on `out_key`. Never includes key bytes in Status messages.
+Status parse_companion_s2s_key_hex( std::string_view raw, CompanionS2sAuthKey& out_key ) noexcept;
+
+// Loads and validates a 16-byte Companion S2S key from a regular file owned by geteuid()
+// with mode & 07177u == 0u (0600 or 0400), opened with O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK.
+// Zero error-path mutation on `out_key`; wipes stack buffers with explicit_bzero on all paths.
+Status load_companion_s2s_key_file( std::string_view path, CompanionS2sAuthKey& out_key ) noexcept;
+
+// Validates S2S CLI auth config: loads s2s_key_file when present, enforces non-loopback bind
+// requires a valid key, and sets companion_rx.require_auth = true when a key is loaded.
+// Zero error-path mutation on `cfg.companion_rx` when returning an error.
+Status configure_voice_s2s_auth( VoiceDaemonConfig& cfg ) noexcept;
+
 // Selects poll() timeout for light-ai-voice main loop: 10 ms when Companion S2S is active
 // and 20 ms in default capture/KWS mode (50 Hz, 2x 10 ms frames/tick nominal).
 constexpr int select_voice_poll_timeout_ms( const bool s2s_active ) noexcept
