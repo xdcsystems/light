@@ -24,6 +24,7 @@
 #include "audio/companion_s2s_arbiter.hpp"
 #include "audio/companion_s2s_jitter.hpp"
 #include "audio/companion_s2s_wire.hpp"
+#include "audio/mel_frontend.hpp"
 #include "audio/voice_daemon_helpers.hpp"
 #include "check.hpp"
 #include "core/log.hpp"
@@ -768,6 +769,114 @@ void test_voice_s2s_suppression_barge_in_and_busy( TestRun& t )
     shutdown_voice_s2s_context( ctx );
 }
 
+void test_voice_drain_steady_and_pause( TestRun& t )
+{
+    using namespace light_ai::audio;
+    CHECK( t, select_voice_poll_timeout_ms( false ) == kVoicePollTimeoutMs );
+    CHECK( t, select_voice_poll_timeout_ms( true ) == kVoicePollTimeoutS2sMs );
+    CHECK( t, should_run_kws_this_tick( 0u ) );
+    CHECK( t, should_run_kws_this_tick( kMaxKwsFramesPerTick - 1u ) );
+    CHECK( t, !should_run_kws_this_tick( kMaxKwsFramesPerTick ) );
+    CHECK( t, !should_run_kws_this_tick( 0u, 0u ) );
+    CHECK( t, !should_run_kws_this_tick( std::numeric_limits<std::size_t>::max() ) );
+
+    // Steady-state 10 s @ 100 frames/s drained at kVoicePollTimeoutMs (20 ms/tick -> 2 frames/tick).
+    AudioRing ring {};
+    MelFrontend mel {};
+    AudioFrame src {};
+    src.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    src.pcm.fill( 1000 );
+
+    std::size_t drained_steady = 0u;
+    std::size_t on_frame_steady = 0u;
+    std::size_t kws_steady = 0u;
+    std::size_t skipped_steady = 0u;
+    const auto pop_fn = [&ring]( AudioFrame& out ) noexcept { return ring.pop( out ); };
+    const auto frame_cb = [&on_frame_steady]( AudioFrame& ) noexcept { ++on_frame_steady; };
+    const auto kws_cb = [&kws_steady]( const AudioFrame&, const MelFrame& ) noexcept { ++kws_steady; };
+
+    for ( std::size_t tick = 0u; tick < 500u; ++tick )
+    {
+        src.seq = static_cast<uint64_t>( tick * 2u + 1u );
+        ring.push_overwrite( src );
+        src.seq = static_cast<uint64_t>( tick * 2u + 2u );
+        ring.push_overwrite( src );
+        std::size_t tick_skip = 0u;
+        drained_steady += drain_voice_capture_frames( pop_fn, mel, false, frame_cb, kws_cb, &tick_skip );
+        skipped_steady += tick_skip;
+    }
+    CHECK( t, ring.dropped_count() == 0uLL && ring.empty() );
+    CHECK( t, drained_steady == 1000u && on_frame_steady == 1000u );
+    CHECK( t, kws_steady == 998u && skipped_steady == 0u && mel.frames_emitted() == 998uLL );
+
+    // pause_voice=true still drains the ring and runs on_frame, with zero Mel/KWS invocations.
+    for ( std::size_t i = 0u; i < kMaxCaptureDrainPerTick; ++i )
+        ring.push_overwrite( src );
+    std::size_t paused_frames = 0u;
+    std::size_t paused_kws = 0u;
+    std::size_t paused_skip = 99u;
+    const auto paused_frame_cb = [&paused_frames]( AudioFrame& ) noexcept { ++paused_frames; };
+    const auto paused_kws_cb = [&paused_kws]( const AudioFrame&, const MelFrame& ) noexcept { ++paused_kws; };
+    const std::size_t drained_paused =
+        drain_voice_capture_frames( pop_fn, mel, true, paused_frame_cb, paused_kws_cb, &paused_skip );
+    CHECK( t, drained_paused == kMaxCaptureDrainPerTick && paused_frames == kMaxCaptureDrainPerTick );
+    CHECK( t, ring.empty() && paused_kws == 0u && paused_skip == 0u && mel.frames_emitted() == 998uLL );
+}
+
+void test_voice_drain_backlog_and_kws_failure_cap( TestRun& t )
+{
+    using namespace light_ai::audio;
+    AudioRing ring {};
+    MelFrontend mel {};
+    AudioFrame src {};
+    src.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    src.pcm.fill( 1000 );
+    const auto pop_fn = [&ring]( AudioFrame& out ) noexcept { return ring.pop( out ); };
+    const auto noop_frame = []( AudioFrame& ) noexcept {};
+
+    // Warm up MelFrontend (2 hops).
+    for ( std::size_t i = 0u; i < 2u; ++i )
+        ring.push_overwrite( src );
+    std::size_t warmup_kws = 0u;
+    const auto warmup_cb = [&warmup_kws]( const AudioFrame&, const MelFrame& ) noexcept { ++warmup_kws; };
+    static_cast<void>( drain_voice_capture_frames( pop_fn, mel, false, noop_frame, warmup_cb ) );
+    CHECK( t, warmup_kws == 0u );
+
+    // Full 128-frame ring + ongoing 2 frames/tick producer: net drain 14/tick clears within 10 ticks.
+    for ( int i = 0; i < kAudioRingCapacity; ++i )
+        ring.push_overwrite( src );
+    std::size_t kws_attempts = 0u;
+    std::size_t skipped_total = 0u;
+    // Simulate failing KWS callback: budget must still cap attempts at kMaxKwsFramesPerTick per tick.
+    const auto failing_kws_cb = [&kws_attempts]( const AudioFrame&, const MelFrame& ) noexcept { ++kws_attempts; };
+    for ( std::size_t tick = 0u; tick < 10u; ++tick )
+    {
+        const std::size_t before = kws_attempts;
+        std::size_t tick_skip = 0u;
+        static_cast<void>( drain_voice_capture_frames( pop_fn, mel, false, noop_frame, failing_kws_cb, &tick_skip ) );
+        CHECK( t, ( kws_attempts - before ) <= kMaxKwsFramesPerTick );
+        skipped_total += tick_skip;
+        if ( tick < 9u )
+        {
+            ring.push_overwrite( src );
+            ring.push_overwrite( src );
+        }
+    }
+    CHECK( t, ring.dropped_count() == 0uLL && ring.empty() );
+    CHECK( t, mel.frames_emitted() == 146uLL );
+    CHECK( t, kws_attempts == 38u && skipped_total == 108u );
+
+    // max_kws_per_tick == 0 drains all frames and skips KWS cleanly.
+    for ( std::size_t i = 0u; i < 6u; ++i )
+        ring.push_overwrite( src );
+    std::size_t zero_kws = 0u;
+    std::size_t zero_skip = 0u;
+    const auto zero_cb = [&zero_kws]( const AudioFrame&, const MelFrame& ) noexcept { ++zero_kws; };
+    const std::size_t drained_zero =
+        drain_voice_capture_frames( pop_fn, mel, false, noop_frame, zero_cb, &zero_skip, 0u );
+    CHECK( t, drained_zero == 6u && zero_kws == 0u && zero_skip == 6u );
+}
+
 }  // namespace
 
 void test_companion_s2s( TestRun& t )
@@ -781,6 +890,8 @@ void test_companion_s2s( TestRun& t )
     test_kws_wake_debounce_and_fail_closed( t );
     test_voice_s2s_lifecycle_and_pacing( t );
     test_voice_s2s_suppression_barge_in_and_busy( t );
+    test_voice_drain_steady_and_pause( t );
+    test_voice_drain_backlog_and_kws_failure_cap( t );
 }
 
 void test_companion_s2s_threads( TestRun& t )

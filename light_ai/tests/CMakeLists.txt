@@ -328,6 +328,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/companion_s2s_wire.cpp
     ${LIGHT_AI_ROOT}/src/audio/companion_s2s_jitter.cpp
     ${LIGHT_AI_ROOT}/src/audio/companion_s2s_arbiter.cpp
+    ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_daemon_helpers.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp

@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "audio/alsa_playback.hpp"
+#include "audio/mel_frontend.hpp"
 #include "audio/voice_daemon_config.hpp"
 #include "core/log.hpp"
 #include "core/status.hpp"
@@ -50,5 +51,56 @@ void step_companion_s2s( VoiceS2sContext& ctx,
                          bool barge_in_event,
                          int64_t now_ns,
                          const Log& log ) noexcept;
+
+// Selects poll() timeout for light-ai-voice main loop: 10 ms when Companion S2S is active
+// and 20 ms in default capture/KWS mode (50 Hz, 2x 10 ms frames/tick nominal).
+constexpr int select_voice_poll_timeout_ms( const bool s2s_active ) noexcept
+{
+    return s2s_active ? kVoicePollTimeoutS2sMs : kVoicePollTimeoutMs;
+}
+
+// Returns true while the per-tick KWS inference budget has not been exhausted.
+constexpr bool should_run_kws_this_tick( const std::size_t kws_runs_this_tick,
+                                         const std::size_t max_kws_per_tick = kMaxKwsFramesPerTick ) noexcept
+{
+    return kws_runs_this_tick < max_kws_per_tick;
+}
+
+// Drains up to kMaxCaptureDrainPerTick 10 ms capture frames in one poll tick, invoking
+// `on_frame(frame)` on every drained frame (for S2S tagging / barge-in), feeding MelFrontend
+// when `!pause_voice` to preserve 25 ms overlap continuity, and invoking `on_kws(frame, mel_frame)`
+// at most `max_kws_per_tick` times (oldest-first per tick to bound NPU CORE_2 latency).
+// Returns the number of drained frames; optionally records Mel frames skipped past the KWS cap.
+template <typename PopFn, typename FrameFn, typename KwsFn>
+std::size_t drain_voice_capture_frames( PopFn&& pop_frame,
+                                        MelFrontend& mel,
+                                        const bool pause_voice,
+                                        FrameFn&& on_frame,
+                                        KwsFn&& on_kws,
+                                        std::size_t* kws_skipped_out = nullptr,
+                                        const std::size_t max_kws_per_tick = kMaxKwsFramesPerTick ) noexcept
+{
+    AudioFrame frame {};
+    MelFrame mel_frame {};
+    std::size_t drained = 0u;
+    std::size_t kws_runs = 0u;
+    std::size_t kws_skipped = 0u;
+    for ( ; drained < kMaxCaptureDrainPerTick && pop_frame( frame ); ++drained )
+    {
+        on_frame( frame );
+        if ( pause_voice || !mel.push_frame( frame, mel_frame ) )
+            continue;
+        if ( !should_run_kws_this_tick( kws_runs, max_kws_per_tick ) )
+        {
+            ++kws_skipped;
+            continue;
+        }
+        ++kws_runs;
+        on_kws( frame, mel_frame );
+    }
+    if ( kws_skipped_out != nullptr )
+        *kws_skipped_out = kws_skipped;
+    return drained;
+}
 
 }  // namespace light_ai::audio

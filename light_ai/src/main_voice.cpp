@@ -41,9 +41,6 @@
 namespace
 {
 
-constexpr int kVoicePollTimeoutMs = 50;
-constexpr int kVoicePollTimeoutS2sMs = 10;
-constexpr std::size_t kMaxCaptureFramesPerTick = 4u;
 constexpr std::size_t kVoiceScratchOutBytes = 4096u;
 constexpr uint64_t kMiBToKiB = 1024u;
 constexpr uint64_t kNsPerSec = 1000000000uLL;
@@ -358,20 +355,20 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
                            VoiceTickEvents& events,
                            const Log& log ) noexcept
 {
-    light_ai::audio::AudioFrame frame {};
-    light_ai::audio::MelFrame mel_frame {};
     std::array<uint8_t, kVoiceScratchOutBytes> out_buf {};
-
-    for ( std::size_t n = 0u; n < kMaxCaptureFramesPerTick && capture.pop_frame( frame ); ++n )
+    uint64_t frame_ns = 0uLL;
+    const auto pop_fn = [&capture]( light_ai::audio::AudioFrame& out ) noexcept { return capture.pop_frame( out ); };
+    const auto on_frame = [&npu, &s2s, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
     {
-        const uint64_t frame_ns = now_mono_ns();
+        frame_ns = now_mono_ns();
         if ( s2s.active )
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
         if ( !events.barge_in && frame.vad_active != 0u && is_voice_speaking( npu, s2s ) )
             trigger_voice_barge_in( npu, s2s, curio, frame_ns, events );
-        if ( pause_voice || !mel.push_frame( frame, mel_frame ) )
-            continue;
-
+    };
+    const auto on_kws = [&cfg, &npu, &kws_state, &events, &out_buf, &frame_ns, &log](
+                            const light_ai::audio::AudioFrame&, const light_ai::audio::MelFrame& mel_frame ) noexcept
+    {
         std::size_t out_bytes = 0u;
         const Status st = npu.run_kws( mel_frame.bins.data(),
                                        mel_frame.bins.size() * sizeof( float ),
@@ -379,11 +376,16 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
         if ( !st.ok() )
         {
             log.warn() << "light-ai-voice: KWS inference failed: " << st << '\n';
-            continue;
+            return;
         }
         if ( light_ai::audio::evaluate_kws_wake( out_buf.data(), out_bytes, cfg.kws_wake, frame_ns, kws_state ) )
             events.kws_wake = true;
-    }
+    };
+    std::size_t kws_skipped = 0u;
+    static_cast<void>( light_ai::audio::drain_voice_capture_frames(
+        pop_fn, mel, pause_voice, on_frame, on_kws, &kws_skipped ) );
+    if ( kws_skipped > 0u )
+        log.debug() << "light-ai-voice: skipped " << kws_skipped << " KWS frames during backlog drain\n";
 }
 
 Status run_voice_loop( const VoiceDaemonConfig& cfg,
@@ -411,7 +413,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 
     while ( !stop.requested() )
     {
-        const int timeout_ms = s2s.active ? kVoicePollTimeoutS2sMs : kVoicePollTimeoutMs;
+        const int timeout_ms = light_ai::audio::select_voice_poll_timeout_ms( s2s.active );
         const int rc = ::poll( fds.data(), static_cast<nfds_t>( fds.size() ), timeout_ms );
         if ( rc < 0 )
         {
