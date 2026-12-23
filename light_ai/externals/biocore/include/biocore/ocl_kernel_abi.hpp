@@ -18,4 +18,6 @@ namespace biocore
     inline constexpr uint32_t kOclAdexPlasticityQuantizeArgs = 12u;
     inline constexpr uint32_t kOclAdexBridgeT0ToT1Args = 8u;
     inline constexpr uint32_t kOclAdexBridgeT1ToT0Args = 6u;
+    inline constexpr uint32_t kOclAdexBridgeT0ToModularArgs = 10u;
+    inline constexpr uint32_t kOclAdexBridgeModularToT0Args = 8u;
 }  // namespace biocore

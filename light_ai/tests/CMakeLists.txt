@@ -153,6 +153,7 @@ add_executable(light_ai_tests
     test_vision_foa_loop.cpp
     test_vision_microbench.cpp
     test_hybrid_bridge.cpp
+    test_hybrid_bridge_300k.cpp
     test_grn68.cpp
     test_bio_engine_sleep.cpp
     test_sleep.cpp

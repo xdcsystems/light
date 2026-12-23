@@ -258,6 +258,7 @@ namespace biocore
             std::vector<float> e_ij_;
             std::vector<float> shadow_w_;
 
+            float ocl_da_delta_staging_ = 0.0f;
             OclHandles ocl_ {};
         };
     }  // namespace BIOCORE_FLAVOUR_NS

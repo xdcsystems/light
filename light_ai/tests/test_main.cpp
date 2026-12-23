@@ -117,6 +117,7 @@ int main( int argc, char** argv )
         { "vision_foa_loop", &test_vision_foa_loop },
         { "vision_microbench", &test_vision_microbench },
         { "hybrid_bridge", &test_hybrid_bridge },
+        { "hybrid_bridge_300k", &test_hybrid_bridge_300k },
         { "grn68", &test_grn68 },
         { "bio_engine_sleep", &test_bio_engine_sleep },
         { "sleep", &test_sleep },

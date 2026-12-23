@@ -52,7 +52,7 @@ namespace
             { "biocore_retina_y8_inject", biocore::kOclRetinaY8InjectKernelArgs },
     } };
 
-    constexpr std::array<StepKernelSpec, 7> kAdexKernels = { {
+    constexpr std::array<StepKernelSpec, 9> kAdexKernels = { {
             { "adex_zero_spike_count", biocore::kOclAdexZeroSpikeCountArgs },
             { "adex_tier1_step", biocore::kOclAdexStepArgs },
             { "adex_tier1_scatter", biocore::kOclAdexScatterArgs },
@@ -60,6 +60,8 @@ namespace
             { "adex_tier1_plasticity_quantize", biocore::kOclAdexPlasticityQuantizeArgs },
             { "adex_bridge_t0_to_t1", biocore::kOclAdexBridgeT0ToT1Args },
             { "adex_bridge_t1_to_t0", biocore::kOclAdexBridgeT1ToT0Args },
+            { "adex_bridge_t0_to_modular", biocore::kOclAdexBridgeT0ToModularArgs },
+            { "adex_bridge_modular_to_t0", biocore::kOclAdexBridgeModularToT0Args },
     } };
 
     void print_usage()

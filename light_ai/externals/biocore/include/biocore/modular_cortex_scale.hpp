@@ -341,6 +341,8 @@ inline namespace BIOCORE_FLAVOUR_NS
 
         Status inject_column_current_pa( uint32_t col_id, uint32_t local_neuron,
                                          float current_pa ) noexcept;
+        Status inject_column_syn_current_pa( uint32_t col_id, uint32_t local_neuron,
+                                             float current_pa ) noexcept;
 
         Status step( const AdexTier1StepConfig& step_cfg,
                      ModularCortexStepMetrics& out_metrics ) noexcept;
@@ -360,6 +362,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         DirtyModuleTracker& dirty_tracker_mut() noexcept { return dirty_tracker_; }
 
         uint64_t tick_index() const noexcept { return tick_index_; }
+        uint64_t init_generation() const noexcept { return init_generation_; }
         const AdexTier1SoaCore* column_core( uint32_t col_id ) const noexcept;
 
     private:
@@ -385,6 +388,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         bool initialized_ = false;
         bool faulted_ = false;
         uint64_t tick_index_ = 0uLL;
+        uint64_t init_generation_ = 0uLL;
         ModularCortexConfig cfg_{};
         ModularCortexMemoryBudget budget_{};
         std::array<uint32_t, kModularMaxColumns> col_neurons_{};

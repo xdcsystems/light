@@ -1003,6 +1003,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         staged.initialized_ = true;
         staged.faulted_ = false;
         staged.tick_index_ = 0uLL;
+        staged.init_generation_ = init_generation_ + 1uLL;
         *this = std::move( staged );
         return Status{};
     }
@@ -1019,6 +1020,26 @@ inline namespace BIOCORE_FLAVOUR_NS
             return Status( Errc::Invalid, "column or local_neuron out of range" );
         }
         const Status st = columns_[ col_id ].inject_ext_current_pa( local_neuron, current_pa );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        event_states_[ col_id ].mark_active( local_neuron );
+        return Status{};
+    }
+
+    Status ModularCortexEngine::inject_column_syn_current_pa( const uint32_t col_id, const uint32_t local_neuron,
+                                                              const float current_pa ) noexcept
+    {
+        if ( !initialized_ || faulted_ )
+        {
+            return Status( Errc::Invalid, "ModularCortexEngine not ready; init or reset required" );
+        }
+        if ( col_id >= cfg_.num_columns || local_neuron >= col_neurons_[ col_id ] )
+        {
+            return Status( Errc::Invalid, "column or local_neuron out of range" );
+        }
+        const Status st = columns_[ col_id ].inject_syn_current_pa( local_neuron, current_pa );
         if ( !st.ok() )
         {
             return st;
@@ -1339,6 +1360,7 @@ inline namespace BIOCORE_FLAVOUR_NS
         std::fill( scratch_post_currents_.begin(), scratch_post_currents_.end(), 0.0f );
         dirty_tracker_.reset();
         tick_index_ = 0uLL;
+        ++init_generation_;
         faulted_ = false;
     }
 
