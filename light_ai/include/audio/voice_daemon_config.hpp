@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -25,6 +26,16 @@ constexpr float kDefaultKwsWakeThreshold = 0.5f;
 constexpr uint64_t kDefaultKwsCooldownNs = 1500000000uLL;  // 1.5 s refractory debounce
 constexpr int64_t kVoiceBargeInCooldownNs = 300000000LL;   // 300 ms barge-in recovery window
 constexpr int64_t kVoiceS2sFrameIntervalNs = 20000000LL;   // 20 ms Companion S2S playout cadence
+constexpr int kVoicePollTimeoutMs = 20;                    // 50 Hz default poll (2x 10 ms frames/tick nominal)
+constexpr int kVoicePollTimeoutS2sMs = 10;                 // 100 Hz Companion S2S poll cadence
+constexpr std::size_t kMaxCaptureDrainPerTick = 16u;       // 800 frames/s drain ceiling (8x nominal capture rate)
+constexpr std::size_t kMaxKwsFramesPerTick = 4u;           // Bounds peak NPU CORE_2 KWS calls per poll tick (<= 200/s burst)
+
+static_assert( kVoicePollTimeoutMs > 0, "Default voice poll timeout must be positive" );
+static_assert( kVoicePollTimeoutS2sMs > 0, "S2S voice poll timeout must be positive" );
+static_assert( kMaxKwsFramesPerTick > 0u, "Per-tick KWS budget must be positive" );
+static_assert( kMaxCaptureDrainPerTick >= kMaxKwsFramesPerTick,
+               "Capture drain cap must be at least the per-tick KWS cap" );
 
 enum class VoiceCliStatus : uint8_t
 {
