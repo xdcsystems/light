@@ -497,6 +497,45 @@ bool start_voice_s2s_if_enabled( const VoiceDaemonConfig& cfg, VoiceS2sContext& 
     return true;
 }
 
+int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopFlag& stop, const Log& log )
+{
+    light_ai::platform::EventFd vad_wake_efd;
+    if ( !vad_wake_efd.open() )
+        throw_on( make_status( Errc::Failed, "failed to open voice VAD wake eventfd" ), "eventfd" );
+    light_ai::platform::EventFd barge_in_efd;
+    if ( !barge_in_efd.open() )
+        throw_on( make_status( Errc::Failed, "failed to open voice barge-in eventfd" ), "eventfd" );
+
+    light_ai::sys::CoreIpcShmClient core_ipc;
+    if ( !cfg.core_ipc_shm.empty() && core_ipc.try_attach( cfg.core_ipc_shm ) )
+        log.info() << "light-ai-voice: attached CoreIpcShm " << cfg.core_ipc_shm << '\n';
+
+    CuriosityClient curio;
+    if ( !cfg.curiosity_sock.empty() && !curio.configure( cfg.curiosity_sock ) )
+        log.warn() << "light-ai-voice: invalid curiosity socket path: " << cfg.curiosity_sock << '\n';
+
+    light_ai::audio::MelFrontend mel;
+    light_ai::audio::VoiceRknnBackend rknn_backend( log );
+    light_ai::audio::VoiceNpuStage npu;
+    throw_on( npu.start( cfg.npu, rknn_backend.make_ops(), &log, &barge_in_efd ), "voice_npu_start" );
+
+    light_ai::audio::AlsaCapture capture;
+    throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
+
+    VoiceS2sContext s2s;
+    const bool s2s_ok = start_voice_s2s_if_enabled( cfg, s2s, log );
+    light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
+    if ( !s2s_ok || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
+    {
+        shutdown_voice_runtime( s2s, capture, npu, core_ipc );
+        return 3;
+    }
+    const SignalWaiter::Armed armed( waiter );
+    const Status rst = run_voice_loop( cfg, capture, mel, npu, s2s, core_ipc, curio, vad_wake_efd, stop, log );
+    shutdown_voice_runtime( s2s, capture, npu, core_ipc );
+    return rst.ok() ? 0 : 1;
+}
+
 }  // namespace
 
 int main( int argc, char* const* argv )
@@ -531,41 +570,7 @@ int main( int argc, char* const* argv )
 
         StopFlag stop;
         SignalWaiter waiter( env, stop );
-        light_ai::platform::EventFd vad_wake_efd;
-        if ( !vad_wake_efd.open() )
-            throw_on( make_status( Errc::Failed, "failed to open voice VAD wake eventfd" ), "eventfd" );
-        light_ai::platform::EventFd barge_in_efd;
-        if ( !barge_in_efd.open() )
-            throw_on( make_status( Errc::Failed, "failed to open voice barge-in eventfd" ), "eventfd" );
-
-        light_ai::sys::CoreIpcShmClient core_ipc;
-        if ( !cfg.core_ipc_shm.empty() && core_ipc.try_attach( cfg.core_ipc_shm ) )
-            log.info() << "light-ai-voice: attached CoreIpcShm " << cfg.core_ipc_shm << '\n';
-
-        CuriosityClient curio;
-        if ( !cfg.curiosity_sock.empty() && !curio.configure( cfg.curiosity_sock ) )
-            log.warn() << "light-ai-voice: invalid curiosity socket path: " << cfg.curiosity_sock << '\n';
-
-        light_ai::audio::MelFrontend mel;
-        light_ai::audio::VoiceRknnBackend rknn_backend( log );
-        light_ai::audio::VoiceNpuStage npu;
-        throw_on( npu.start( cfg.npu, rknn_backend.make_ops(), &log, &barge_in_efd ), "voice_npu_start" );
-
-        light_ai::audio::AlsaCapture capture;
-        throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
-
-        VoiceS2sContext s2s;
-        const bool s2s_ok = start_voice_s2s_if_enabled( cfg, s2s, log );
-        light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
-        if ( !s2s_ok || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
-        {
-            shutdown_voice_runtime( s2s, capture, npu, core_ipc );
-            return 3;
-        }
-        const SignalWaiter::Armed armed( waiter );
-        const Status rst = run_voice_loop( cfg, capture, mel, npu, s2s, core_ipc, curio, vad_wake_efd, stop, log );
-        shutdown_voice_runtime( s2s, capture, npu, core_ipc );
-        return rst.ok() ? 0 : 1;
+        return run_voice_runtime( cfg, waiter, stop, log );
     }
     catch ( const std::exception& e )
     {

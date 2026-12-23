@@ -898,9 +898,9 @@ void test_voice_s2s_cadence_drift_and_resync( TestRun& t )
 {
     using namespace light_ai::audio;
     // Direct unit checks on advance_s2s_playout_ns saturation and boundary behavior.
-    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
-    CHECK( t, advance_s2s_playout_ns( 0LL, kMaxI64 ) == kMaxI64 );
-    CHECK( t, advance_s2s_playout_ns( kMaxI64, kMaxI64 ) == kMaxI64 );
+    constexpr int64_t max_i64 = std::numeric_limits<int64_t>::max();
+    CHECK( t, advance_s2s_playout_ns( 0LL, max_i64 ) == max_i64 );
+    CHECK( t, advance_s2s_playout_ns( max_i64, max_i64 ) == max_i64 );
     CHECK( t, advance_s2s_playout_ns( 1000000000LL, 0LL ) == 0LL );
     CHECK( t, advance_s2s_playout_ns( 0LL, -kVoiceS2sFrameIntervalNs ) == 0LL );
     CHECK( t, advance_s2s_playout_ns( 1040000000LL, 1020000000LL ) == 1040000000LL );
@@ -993,8 +993,8 @@ void test_voice_s2s_cadence_drift_and_resync( TestRun& t )
 void test_voice_s2s_key_file_permissions_and_types( TestRun& t, const std::filesystem::path& dir )
 {
     using namespace light_ai::audio;
-    constexpr std::string_view kHexLower = "00112233445566778899aabbccddeeff";
-    constexpr std::string_view kHexUpper = "00112233445566778899AABBCCDDEEFF";
+    constexpr std::string_view hex_lower = "00112233445566778899aabbccddeeff";
+    constexpr std::string_view hex_upper = "00112233445566778899AABBCCDDEEFF";
     const std::array<uint8_t, kCompanionS2sKeyBytes> expected {
         0x00u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u,
         0x88u, 0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu,
@@ -1003,9 +1003,9 @@ void test_voice_s2s_key_file_permissions_and_types( TestRun& t, const std::files
     const auto f0600 = dir / "key_0600.hex";
     const auto f0400 = dir / "key_0400.hex";
     const auto fcrlf = dir / "key_crlf.hex";
-    CHECK( t, write_s2s_key_test_file( f0600, std::string( kHexLower ) + "\n", 0600 ) );
-    CHECK( t, write_s2s_key_test_file( f0400, kHexUpper, 0400 ) );
-    CHECK( t, write_s2s_key_test_file( fcrlf, "  " + std::string( kHexLower ) + "\r\n", 0600 ) );
+    CHECK( t, write_s2s_key_test_file( f0600, std::string( hex_lower ) + "\n", 0600 ) );
+    CHECK( t, write_s2s_key_test_file( f0400, hex_upper, 0400 ) );
+    CHECK( t, write_s2s_key_test_file( fcrlf, "  " + std::string( hex_lower ) + "\r\n", 0600 ) );
 
     CompanionS2sAuthKey key {};
     CHECK( t, load_companion_s2s_key_file( f0600.string(), key ).ok() );
@@ -1029,7 +1029,7 @@ void test_voice_s2s_key_file_permissions_and_types( TestRun& t, const std::files
     for ( std::size_t i = 0u; i < bad_modes.size(); ++i )
     {
         const auto bad_file = dir / ( "bad_mode_" + std::to_string( i ) + ".hex" );
-        CHECK( t, write_s2s_key_test_file( bad_file, kHexLower, bad_modes[i] ) );
+        CHECK( t, write_s2s_key_test_file( bad_file, hex_lower, bad_modes[i] ) );
         const Status st = load_companion_s2s_key_file( bad_file.string(), sentinel );
         CHECK( t, !st.ok() && sentinel.configured == sentinel_copy.configured && sentinel.bytes == sentinel_copy.bytes );
     }
@@ -1055,7 +1055,7 @@ void test_voice_s2s_key_file_permissions_and_types( TestRun& t, const std::files
 void test_voice_s2s_key_content_and_auth_policy( TestRun& t, const std::filesystem::path& dir )
 {
     using namespace light_ai::audio;
-    constexpr std::string_view kSecretHex = "deadbeefcafebabe0123456789abcdef";
+    constexpr std::string_view secret_hex = "deadbeefcafebabe0123456789abcdef";
 
     CompanionS2sAuthKey sentinel {};
     sentinel.bytes.fill( 0x5Au );
@@ -1083,19 +1083,19 @@ void test_voice_s2s_key_content_and_auth_policy( TestRun& t, const std::filesyst
 
     // Exact 256 B boundary must pass; 257 B and oversized (> 256 B) must fail without mutating sentinel.
     const auto exact_256_fp = dir / "exact_256.hex";
-    CHECK( t, write_s2s_key_test_file( exact_256_fp, std::string( 224u, ' ' ) + std::string( kSecretHex ), 0600 ) );
+    CHECK( t, write_s2s_key_test_file( exact_256_fp, std::string( 224u, ' ' ) + std::string( secret_hex ), 0600 ) );
     CompanionS2sAuthKey boundary_key {};
     CHECK( t, load_companion_s2s_key_file( exact_256_fp.string(), boundary_key ).ok() && boundary_key.configured );
     scrub_companion_s2s_auth_key( boundary_key );
 
     const auto over_257_fp = dir / "over_257.hex";
-    CHECK( t, write_s2s_key_test_file( over_257_fp, std::string( 225u, ' ' ) + std::string( kSecretHex ), 0600 ) );
+    CHECK( t, write_s2s_key_test_file( over_257_fp, std::string( 225u, ' ' ) + std::string( secret_hex ), 0600 ) );
     CHECK( t, !load_companion_s2s_key_file( over_257_fp.string(), sentinel ).ok() );
 
     const auto huge_fp = dir / "huge.hex";
     CHECK( t, write_s2s_key_test_file( huge_fp, std::string( 300u, 'a' ), 0600 ) );
     CHECK( t, !load_companion_s2s_key_file( huge_fp.string(), sentinel ).ok() );
-    const std::string nul_raw( "deadbeef\0cafebabe0123456789abcd", 32u );
+    constexpr std::string_view nul_raw( "deadbeef\0cafebabe0123456789abcde", 32u );
     const Status nul_st = parse_companion_s2s_key_hex( nul_raw, sentinel );
     CHECK( t, !nul_st.ok() && std::string_view( nul_st.what() ).find( "deadbeef" ) == std::string_view::npos );
     CHECK( t, sentinel.configured == sentinel_copy.configured && sentinel.bytes == sentinel_copy.bytes );
@@ -1114,7 +1114,7 @@ void test_voice_s2s_key_content_and_auth_policy( TestRun& t, const std::filesyst
 
     // configure_voice_s2s_auth policy checks.
     const auto good_fp = dir / "valid_auth.hex";
-    CHECK( t, write_s2s_key_test_file( good_fp, std::string( kSecretHex ) + "\n", 0600 ) );
+    CHECK( t, write_s2s_key_test_file( good_fp, std::string( secret_hex ) + "\n", 0600 ) );
 
     VoiceDaemonConfig cfg_nonloop_nokey {};
     cfg_nonloop_nokey.enable_companion_s2s = true;
