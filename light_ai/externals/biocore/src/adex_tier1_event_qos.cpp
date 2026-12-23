@@ -249,6 +249,32 @@ inline namespace BIOCORE_FLAVOUR_NS
         return {};
     }
 
+    Status compute_gpu_qos_schedule_ex( const GpuQosBudget& budget, const double p0_elapsed_ms,
+                                        const double p1_est_edge_ms, const uint32_t p1_pending_edges,
+                                        const bool idle_replay_requested, const bool human_addressed,
+                                        const uint32_t p1_human_floor_edges, GpuQosDecision& out ) noexcept
+    {
+        GpuQosDecision dec {};
+        const Status st = compute_gpu_qos_schedule( budget, p0_elapsed_ms, p1_est_edge_ms, p1_pending_edges,
+                                                    idle_replay_requested, dec );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        if ( human_addressed && ( p1_pending_edges > 0u ) && ( dec.p1_edge_budget == 0u ) )
+        {
+            const uint32_t floor_req = std::max<uint32_t>( 1u, p1_human_floor_edges );
+            dec.allow_p1 = true;
+            dec.p1_edge_budget = std::min<uint32_t>( p1_pending_edges, floor_req );
+            dec.p1_allocated_ms = ( p1_est_edge_ms > 0.0 )
+                                      ? ( static_cast<double>( dec.p1_edge_budget ) * p1_est_edge_ms )
+                                      : 0.0;
+            dec.human_floor_applied = true;
+        }
+        out = dec;
+        return {};
+    }
+
     Status AdexTier1EventState::init( const uint32_t n_neurons, const EventTickConfig& cfg ) noexcept
     {
         if ( ( n_neurons == 0u ) || ( n_neurons > kAdexMaxNeurons ) || !valid_dt_ms( cfg.dt_ms ) )

@@ -47,6 +47,17 @@ bool validate_config_geometry( const FoaConfig& cfg ) noexcept
     return foa_plan_rga_crop( min_pose, cfg.src_w, cfg.src_h, cfg.dst_w, cfg.dst_h, cfg.dst_is_y8, min_plan ).ok();
 }
 
+bool validate_config_override( const FoaConfig& cfg ) noexcept
+{
+    const bool soft_ok = std::isfinite( cfg.override_soft_salience ) && cfg.override_soft_salience > 0.0f &&
+                         cfg.override_soft_salience < 1.0f;
+    const bool hard_ok = std::isfinite( cfg.override_hard_salience ) &&
+                         cfg.override_hard_salience > cfg.override_soft_salience &&
+                         cfg.override_hard_salience <= 1.0f;
+    const bool interval_ok = cfg.override_min_interval_us >= kFoaMinOverrideIntervalUs;
+    return soft_ok && hard_ok && interval_ok;
+}
+
 bool validate_config_control( const FoaConfig& cfg ) noexcept
 {
     const bool timing_ok = std::isfinite( cfg.plant_tau_ms ) && cfg.plant_tau_ms > 0.0 &&
@@ -63,7 +74,19 @@ bool validate_config_control( const FoaConfig& cfg ) noexcept
                           cfg.occlusion_conf_min >= 0.0f && cfg.occlusion_conf_min <= 1.0f &&
                           std::isfinite( cfg.osc_threshold_db ) && cfg.osc_threshold_db > 0.0 &&
                           std::isfinite( cfg.osc_amp_floor ) && cfg.osc_amp_floor >= 0.0;
-    return timing_ok && gain_slew_ok && hyst_ok && guard_ok;
+    return timing_ok && gain_slew_ok && hyst_ok && guard_ok && validate_config_override( cfg );
+}
+
+void enter_override_saccade( uint64_t now_us, bool is_hard, FoaStepCandidate& cand ) noexcept
+{
+    cand.state = FoaState::Saccade;
+    cand.state_enter_us = now_us;
+    ++cand.saccade_count;
+    cand.last_override_us = now_us;
+    cand.has_override = true;
+    cand.override_triggered = true;
+    if ( is_hard )
+        cand.reset_osc = true;
 }
 
 double goertzel_power( const std::array<double, kFoaOscWindowSamples>& samples, uint32_t bin_k ) noexcept
@@ -359,6 +382,8 @@ void FoaController::reset() noexcept
     saccade_count_ = 0u;
     cd_reset_count_ = 0u;
     fallback_count_ = 0u;
+    last_override_us_ = 0u;
+    has_override_ = false;
     has_stepped_ = false;
 }
 
@@ -370,6 +395,8 @@ Status FoaController::validate_step_input( const FoaStepInput& in ) const noexce
         return make_status( Errc::Invalid, "FoaController::step: non-monotonic timestamp" );
     if ( !std::isfinite( in.frame_luma ) || !std::isfinite( in.target_confidence ) )
         return make_status( Errc::Invalid, "FoaController::step: non-finite telemetry" );
+    if ( !std::isfinite( in.target_salience ) || in.target_salience < 0.0f || in.target_salience > 1.0f )
+        return make_status( Errc::Invalid, "FoaController::step: invalid target salience" );
     if ( in.target_valid && !is_valid_pose( in.target_pose ) )
         return make_status( Errc::Invalid, "FoaController::step: invalid target pose" );
     if ( in.has_cycle_latency && ( !std::isfinite( in.cycle_latency_ms ) || in.cycle_latency_ms <= 0.0 ) )
@@ -445,40 +472,90 @@ bool FoaController::advance_osc_detector( const FoaStepInput& in,
     return det.evaluate( metrics ).ok() && metrics.oscillation_detected;
 }
 
+bool FoaController::is_hard_override_eligible( const FoaStepInput& in, bool override_ready ) const noexcept
+{
+    return in.target_valid && override_ready && ( in.target_salience >= cfg_.override_hard_salience ) &&
+           !in.npu_overloaded && ( in.frame_luma >= cfg_.dark_frame_luma_min ) &&
+           ( in.target_confidence >= cfg_.occlusion_conf_min );
+}
+
+bool FoaController::try_enter_fixate_saccade( uint64_t now_us,
+                                              float dist,
+                                              bool can_soft,
+                                              bool can_hard,
+                                              FoaStepCandidate& cand ) const noexcept
+{
+    const bool dwell_ok = !has_stepped_ || ( now_us - cand.state_enter_us ) >= cfg_.min_dwell_us;
+    if ( dwell_ok && dist >= cfg_.hysteresis_enter )
+    {
+        cand.state = FoaState::Saccade;
+        cand.state_enter_us = now_us;
+        ++cand.saccade_count;
+        return true;
+    }
+    if ( can_soft || can_hard )
+    {
+        enter_override_saccade( now_us, can_hard, cand );
+        return true;
+    }
+    return false;
+}
+
+bool FoaController::advance_state_to_saccade( const FoaStepInput& in,
+                                              float dist,
+                                              bool soft_override,
+                                              bool hard_override,
+                                              FoaStepCandidate& cand ) const noexcept
+{
+    const bool dist_ok = dist >= cfg_.hysteresis_exit;
+    const bool can_soft = soft_override && dist_ok;
+    const bool can_hard = hard_override && dist_ok;
+
+    switch ( cand.state )
+    {
+        case FoaState::Saccade:
+            return true;
+        case FoaState::Cooldown:
+            if ( can_soft || can_hard )
+            {
+                enter_override_saccade( in.now_us, can_hard, cand );
+                return true;
+            }
+            if ( ( in.now_us - cand.state_enter_us ) < cfg_.cooldown_us )
+                return false;
+            cand.state = FoaState::Fixate;
+            cand.state_enter_us = in.now_us;
+            return try_enter_fixate_saccade( in.now_us, dist, can_soft, can_hard, cand );
+        case FoaState::FallbackFull:
+            if ( can_hard )
+            {
+                enter_override_saccade( in.now_us, true, cand );
+                return true;
+            }
+            cand.state = FoaState::Fixate;
+            cand.state_enter_us = in.now_us;
+            return try_enter_fixate_saccade( in.now_us, dist, false, false, cand );
+        case FoaState::Fixate:
+            return try_enter_fixate_saccade( in.now_us, dist, can_soft, can_hard, cand );
+    }
+    return false;
+}
+
 void FoaController::compute_active_motion( const FoaStepInput& in,
                                            double dt_sec,
                                            double eff_gain,
+                                           bool soft_override,
+                                           bool hard_override,
                                            FoaStepCandidate& cand ) const noexcept
 {
     const FoaPose clamped_target = clamp_target_pose( in.target_pose, cfg_.min_scale, cfg_.max_scale );
     const float dist = pose_distance( cand.pose, clamped_target );
-
-    if ( cand.state == FoaState::Cooldown )
-    {
-        if ( ( in.now_us - cand.state_enter_us ) < cfg_.cooldown_us )
-            return;
-        cand.state = FoaState::Fixate;
-        cand.state_enter_us = in.now_us;
-    }
-
-    if ( cand.state == FoaState::FallbackFull )
-    {
-        cand.state = FoaState::Fixate;
-        cand.state_enter_us = in.now_us;
-    }
-
-    if ( cand.state == FoaState::Fixate )
-    {
-        const bool dwell_ok = !has_stepped_ || ( in.now_us - cand.state_enter_us ) >= cfg_.min_dwell_us;
-        if ( !dwell_ok || dist < cfg_.hysteresis_enter )
-            return;
-        cand.state = FoaState::Saccade;
-        cand.state_enter_us = in.now_us;
-        ++cand.saccade_count;
-    }
+    if ( !advance_state_to_saccade( in, dist, soft_override, hard_override, cand ) )
+        return;
 
     const float max_pos_step = static_cast<float>( static_cast<double>( cfg_.max_slew_per_sec ) * dt_sec * eff_gain );
-    const float max_scale_step = static_cast<float>( static_cast<double>( cfg_.max_scale_slew_per_sec ) * dt_sec * eff_gain );
+    const float max_scale_step =
+        static_cast<float>( static_cast<double>( cfg_.max_scale_slew_per_sec ) * dt_sec * eff_gain );
     cand.pose.cx = clamp_step_float( cand.pose.cx, clamped_target.cx, max_pos_step );
     cand.pose.cy = clamp_step_float( cand.pose.cy, clamped_target.cy, max_pos_step );
     cand.pose.scale = clamp_step_float( cand.pose.scale, clamped_target.scale, max_scale_step );
@@ -487,6 +564,48 @@ void FoaController::compute_active_motion( const FoaStepInput& in,
     {
         cand.state = FoaState::Cooldown;
         cand.state_enter_us = in.now_us;
+    }
+}
+
+void FoaController::evaluate_step_candidate( const FoaStepInput& in,
+                                             double dt_sec,
+                                             double eff_gain,
+                                             bool osc_detected,
+                                             FoaStepCandidate& cand ) const noexcept
+{
+    FoaFallbackReason fb_reason = check_fallback_triggers( in, osc_detected );
+    const bool override_ready =
+        !has_override_ || ( ( in.now_us - last_override_us_ ) >= cfg_.override_min_interval_us );
+    const bool hard_override = is_hard_override_eligible( in, override_ready );
+    const bool soft_override = in.target_valid && override_ready &&
+                               ( in.target_salience >= cfg_.override_soft_salience ) &&
+                               ( fb_reason == FoaFallbackReason::None );
+    const bool overridable_fb =
+        ( fb_reason == FoaFallbackReason::Oscillation ) || ( fb_reason == FoaFallbackReason::Timeout );
+    if ( hard_override && overridable_fb )
+    {
+        fb_reason = FoaFallbackReason::None;
+        cand.reset_osc = true;
+        cand.last_override_us = in.now_us;
+        cand.has_override = true;
+        cand.override_triggered = true;
+    }
+    if ( fb_reason != FoaFallbackReason::None )
+    {
+        if ( cand.state != FoaState::FallbackFull )
+            ++cand.fallback_count;
+        cand.state = FoaState::FallbackFull;
+        cand.fallback = fb_reason;
+        cand.state_enter_us = in.now_us;
+        cand.pose = FoaPose { 0.5f, 0.5f, 1.0f };
+        cand.reset_osc = true;
+        return;
+    }
+    if ( in.target_valid )
+    {
+        cand.fallback = FoaFallbackReason::None;
+        cand.last_valid_target_us = in.now_us;
+        compute_active_motion( in, dt_sec, eff_gain, soft_override, hard_override, cand );
     }
 }
 
@@ -504,14 +623,15 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
 
     const double tau_d_p95 = compute_latency_percentile_with( 0.95, in.has_cycle_latency, in.cycle_latency_ms );
     const bool has_any_latency = ( latency_count_ > 0u ) || in.has_cycle_latency;
-    const double p99_ms = has_any_latency ? compute_latency_percentile_with( 0.99, in.has_cycle_latency, in.cycle_latency_ms ) : 0.0;
+    const double p99_ms =
+        has_any_latency ? compute_latency_percentile_with( 0.99, in.has_cycle_latency, in.cycle_latency_ms ) : 0.0;
     const double eff_gain = foa_clamp_gain( cfg_.requested_gain, tau_d_p95, cfg_.plant_tau_ms );
-    const double dt_sec = has_stepped_ ? static_cast<double>( in.now_us - last_step_us_ ) * 1e-6 : ( 1.0 / kFoaOscSampleRateHz );
+    const double dt_sec =
+        has_stepped_ ? static_cast<double>( in.now_us - last_step_us_ ) * 1e-6 : ( 1.0 / kFoaOscSampleRateHz );
 
     FoaOscillationDetector next_osc = osc_detector_;
     double next_osc_accum = osc_accum_sec_;
     const bool osc_detected = advance_osc_detector( in, dt_sec, next_osc, next_osc_accum );
-    const FoaFallbackReason fb_reason = check_fallback_triggers( in, osc_detected );
 
     FoaStepCandidate cand { active_pose_,
                             state_,
@@ -520,27 +640,15 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
                             has_stepped_ ? last_valid_target_us_ : in.now_us,
                             saccade_count_,
                             fallback_count_,
+                            last_override_us_,
+                            has_override_,
+                            false,
                             false };
-
-    if ( fb_reason != FoaFallbackReason::None )
-    {
-        if ( cand.state != FoaState::FallbackFull )
-            ++cand.fallback_count;
-        cand.state = FoaState::FallbackFull;
-        cand.fallback = fb_reason;
-        cand.state_enter_us = in.now_us;
-        cand.pose = FoaPose { 0.5f, 0.5f, 1.0f };
-        cand.reset_osc = true;
-    }
-    if ( fb_reason == FoaFallbackReason::None && in.target_valid )
-    {
-        cand.fallback = FoaFallbackReason::None;
-        cand.last_valid_target_us = in.now_us;
-        compute_active_motion( in, dt_sec, eff_gain, cand );
-    }
+    evaluate_step_candidate( in, dt_sec, eff_gain, osc_detected, cand );
 
     FoaRgaCropPlan next_plan {};
-    if ( const Status plan_st = foa_plan_rga_crop( cand.pose, cfg_.src_w, cfg_.src_h, cfg_.dst_w, cfg_.dst_h, cfg_.dst_is_y8, next_plan );
+    if ( const Status plan_st = foa_plan_rga_crop(
+             cand.pose, cfg_.src_w, cfg_.src_h, cfg_.dst_w, cfg_.dst_h, cfg_.dst_is_y8, next_plan );
          !plan_st.ok() )
         return plan_st;
 
@@ -564,6 +672,8 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
     last_valid_target_us_ = cand.last_valid_target_us;
     saccade_count_ = cand.saccade_count;
     fallback_count_ = cand.fallback_count;
+    last_override_us_ = cand.last_override_us;
+    has_override_ = cand.has_override;
     last_step_us_ = in.now_us;
     has_stepped_ = true;
 
@@ -579,7 +689,8 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
                           p99_ms,
                           saccade_fired,
                           roi_changed,
-                          p99_ms <= cfg_.max_cycle_latency_ms };
+                          p99_ms <= cfg_.max_cycle_latency_ms,
+                          cand.override_triggered };
     return Status {};
 }
 

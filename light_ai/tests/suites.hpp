@@ -113,6 +113,7 @@ void test_ec_index_calib_sprt( TestRun& t );
 void test_vision_latent_sdr( TestRun& t );
 void test_vision_latent_sdr_threads( TestRun& t );
 void test_vision_foa_loop( TestRun& t );
+void test_qos_floor_foa_override( TestRun& t );
 void test_vision_microbench( TestRun& t );
 void test_hybrid_bridge( TestRun& t );
 void test_hybrid_bridge_300k( TestRun& t );

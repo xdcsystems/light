@@ -152,6 +152,7 @@ add_executable(light_ai_tests
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp
     test_vision_foa_loop.cpp
+    test_qos_floor_foa_override.cpp
     test_vision_microbench.cpp
     test_hybrid_bridge.cpp
     test_hybrid_bridge_300k.cpp
