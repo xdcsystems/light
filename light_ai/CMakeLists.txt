@@ -325,6 +325,17 @@ target_include_directories(cognitive_kpi_bench PRIVATE include)
 target_link_libraries(cognitive_kpi_bench PRIVATE light_ai::biocore_cpu)
 target_compile_options(cognitive_kpi_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(sleep_retention_gate
+    tools/sleep_retention_gate.cpp
+    src/app/memory_index_bridge.cpp
+    src/core/audit_log.cpp
+    src/core/crc32c.cpp
+    src/core/status.cpp
+)
+target_include_directories(sleep_retention_gate PRIVATE include)
+target_link_libraries(sleep_retention_gate PRIVATE light_ai::biocore_cpu)
+target_compile_options(sleep_retention_gate PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(training_harness
     tools/training_harness.cpp
     src/core/bion_format.cpp
