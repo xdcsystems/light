@@ -181,6 +181,29 @@ inline namespace BIOCORE_FLAVOUR_NS
         std::atomic<int32_t> sparse_out_count_ { 0 };
     };
 
+    enum class CompactCsrFormat : uint8_t
+    {
+        Bin1bU16Col = 0u,
+        Int4U16Col = 1u,
+    };
+
+    // Zero-copy view for compact intra-column CSR + optional inter-column EC routes (PR-W7-02).
+    struct CompactCsrView
+    {
+        CompactCsrFormat format = CompactCsrFormat::Int4U16Col;
+        uint32_t n_neurons = 0u;
+        float scale_pa = 1.0f;
+        const uint32_t* row_ptr = nullptr;
+        const uint16_t* dst_local = nullptr;
+        const uint8_t* weights_packed = nullptr;
+        const uint32_t* ec_row_ptr = nullptr;
+        const uint64_t* ec_entries = nullptr;
+        uint32_t ec_row_ptr_count = 0u;
+        uint32_t ec_entries_count = 0u;
+        uint32_t ec_col_offset = 0u;
+        uint32_t ec_col_id = 0u;
+    };
+
     // Offline sparse CSR spectral radius power-iteration gate (AC-06-N1, zero hot-loop heap allocs).
     class SpectralRadiusGate
     {
@@ -192,6 +215,10 @@ inline namespace BIOCORE_FLAVOUR_NS
                              const SpectralGateConfig& cfg, SpectralGateResult& out,
                              core::AuditLog* audit_log = nullptr, uint64_t ts_mono_ns = 0uLL ) noexcept;
 
+        Status evaluate_compact_csr( const CompactCsrView& view, const SpectralGateConfig& cfg,
+                                     SpectralGateResult& out, core::AuditLog* audit_log = nullptr,
+                                     uint64_t ts_mono_ns = 0uLL ) noexcept;
+
         bool initialized() const noexcept { return initialized_; }
         bool frozen() const noexcept { return frozen_; }
         uint32_t consecutive_violations() const noexcept { return consecutive_violations_; }
@@ -200,6 +227,9 @@ inline namespace BIOCORE_FLAVOUR_NS
         void init_power_vector( SpectralMatrixMode mode ) noexcept;
         void spmv_csr( const uint32_t* row_ptr, const uint32_t* syn_packed, const SpectralGateConfig& cfg,
                        const std::vector<double>& x_in, std::vector<double>& y_out ) const noexcept;
+        void spmv_compact_csr( const CompactCsrView& view, const SpectralGateConfig& cfg,
+                               const std::vector<double>& x_in,
+                               std::vector<double>& y_out ) const noexcept;
         bool check_complex_pair_2d( const uint32_t* row_ptr, const uint32_t* syn_packed, const SpectralGateConfig& cfg,
                                     double& rho_est, double& residual ) noexcept;
         bool run_power_iteration( const uint32_t* row_ptr, const uint32_t* syn_packed, const SpectralGateConfig& cfg,

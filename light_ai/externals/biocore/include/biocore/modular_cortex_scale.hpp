@@ -56,8 +56,63 @@ inline namespace BIOCORE_FLAVOUR_NS
     inline constexpr uint64_t kEcRouteSrcModMask = 0xFFFFuLL;
 
     // Sign of EC synaptic weight is carried directly in int16_t EcRouteFields::weight_q.
+    // 8-bit tag_flags layout (PR-W7-02, 0 B ABI growth):
+    //   bit 0: plasticity gate open | bit 1: active | bit 2: learnable
+    //   bits 3..4: EcRouteDirection (FF/FB/Lat) | bits 5..7: EcRouteTractClass
+    inline constexpr uint8_t kEcRouteFlagPlasticityGate = 0x01u;
     inline constexpr uint8_t kEcRouteFlagActive = 0x02u;
     inline constexpr uint8_t kEcRouteFlagLearnable = 0x04u;
+    inline constexpr uint32_t kEcRouteDirShift = 3u;
+    inline constexpr uint8_t kEcRouteDirMask = 0x03u;
+    inline constexpr uint32_t kEcRouteTractShift = 5u;
+    inline constexpr uint8_t kEcRouteTractMask = 0x07u;
+
+    enum class EcRouteDirection : uint8_t
+    {
+        Feedforward = 0u,
+        Feedback = 1u,
+        Lateral = 2u,
+        Reserved = 3u,
+    };
+
+    enum class EcRouteTractClass : uint8_t
+    {
+        Standard = 0u,
+        RichClub = 1u,
+        ThalamocorticalPulvinar = 2u,
+        Hippocampal = 3u,
+    };
+
+    inline constexpr uint8_t make_ec_tag_flags( const bool active, const bool learnable,
+                                                const bool plasticity_gate,
+                                                const EcRouteDirection dir,
+                                                const EcRouteTractClass tract ) noexcept
+    {
+        const uint8_t b0 = plasticity_gate ? kEcRouteFlagPlasticityGate : 0u;
+        const uint8_t b1 = active ? kEcRouteFlagActive : 0u;
+        const uint8_t b2 = learnable ? kEcRouteFlagLearnable : 0u;
+        const uint8_t d = static_cast<uint8_t>(
+            ( static_cast<uint8_t>( dir ) & kEcRouteDirMask ) << kEcRouteDirShift );
+        const uint8_t t = static_cast<uint8_t>(
+            ( static_cast<uint8_t>( tract ) & kEcRouteTractMask ) << kEcRouteTractShift );
+        return static_cast<uint8_t>( b0 | b1 | b2 | d | t );
+    }
+
+    inline constexpr EcRouteDirection unpack_ec_direction( const uint8_t tag_flags ) noexcept
+    {
+        return static_cast<EcRouteDirection>( ( tag_flags >> kEcRouteDirShift ) & kEcRouteDirMask );
+    }
+
+    inline constexpr EcRouteTractClass unpack_ec_tract_class( const uint8_t tag_flags ) noexcept
+    {
+        return static_cast<EcRouteTractClass>( ( tag_flags >> kEcRouteTractShift ) &
+                                               kEcRouteTractMask );
+    }
+
+    inline constexpr bool ec_plasticity_gate_open( const uint8_t tag_flags ) noexcept
+    {
+        return ( tag_flags & kEcRouteFlagPlasticityGate ) != 0u;
+    }
 
     enum class CortexScaleProfile : uint8_t
     {
@@ -122,12 +177,27 @@ inline namespace BIOCORE_FLAVOUR_NS
     struct EcRouteFields
     {
         uint16_t local_post = 0u;
-        uint8_t column_id = 0u;
-        uint8_t delay_ticks = 0u;  // 0 maps to 1-tick causal delay in ring buffer (1..15).
+        uint8_t column_id : 4;    // 0..15 (C++17 bit-field).
+        uint8_t delay_ticks : 4;  // 0 maps to 1-tick causal delay in ring buffer (1..15).
         uint8_t tag_flags = 0u;
         int16_t weight_q = 0;
         uint16_t src_module = 0u;
+
+        constexpr EcRouteFields() noexcept : column_id( 0u ), delay_ticks( 0u ) {}
+
+        constexpr EcRouteFields( const uint16_t local_post_in, const uint8_t column_id_in,
+                                 const uint8_t delay_ticks_in, const uint8_t tag_flags_in,
+                                 const int16_t weight_q_in, const uint16_t src_module_in ) noexcept
+            : local_post( local_post_in ),
+              column_id( column_id_in ),
+              delay_ticks( delay_ticks_in ),
+              tag_flags( tag_flags_in ),
+              weight_q( weight_q_in ),
+              src_module( src_module_in )
+        {
+        }
     };
+    static_assert( sizeof( EcRouteFields ) == 8u, "EcRouteFields must be exactly 8 bytes" );
 
     struct ModularCortexStepMetrics
     {
@@ -180,6 +250,18 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint32_t n_edges() const noexcept { return static_cast<uint32_t>( dst_local_.size() ); }
         float scale_pa() const noexcept { return scale_pa_; }
         uint64_t memory_bytes() const noexcept;
+        const uint32_t* row_ptr_data() const noexcept
+        {
+            return row_ptr_.empty() ? nullptr : row_ptr_.data();
+        }
+        const uint16_t* dst_local_data() const noexcept
+        {
+            return dst_local_.empty() ? nullptr : dst_local_.data();
+        }
+        const uint8_t* weight_bits_data() const noexcept
+        {
+            return weight_bits_.empty() ? nullptr : weight_bits_.data();
+        }
 
     private:
         uint32_t n_neurons_ = 0u;
@@ -203,6 +285,18 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint32_t n_edges() const noexcept { return static_cast<uint32_t>( dst_local_.size() ); }
         float scale_pa() const noexcept { return scale_pa_; }
         uint64_t memory_bytes() const noexcept;
+        const uint32_t* row_ptr_data() const noexcept
+        {
+            return row_ptr_.empty() ? nullptr : row_ptr_.data();
+        }
+        const uint16_t* dst_local_data() const noexcept
+        {
+            return dst_local_.empty() ? nullptr : dst_local_.data();
+        }
+        const uint8_t* weight_nibbles_data() const noexcept
+        {
+            return weight_nibbles_.empty() ? nullptr : weight_nibbles_.data();
+        }
 
     private:
         uint32_t n_neurons_ = 0u;
