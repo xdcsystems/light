@@ -363,6 +363,20 @@ namespace
         return name.size() > suffix.size() &&
                name.substr( name.size() - suffix.size() ) == suffix;
     }
+
+    bool try_unlink_orphan_tmp( const std::string_view dir_path, const std::string_view name ) noexcept
+    {
+        if ( !ends_with_tmp( name ) )
+        {
+            return false;
+        }
+        PathBuf full_path {};
+        if ( !join_path_buf( dir_path, name, full_path ) )
+        {
+            return false;
+        }
+        return ::unlink( full_path.data() ) == 0;
+    }
 }  // namespace
 
 namespace biocore
@@ -494,14 +508,34 @@ namespace biocore
             {
                 return make_status( Errc::Invalid, "bion_sidecar_store manifest path too long" );
             }
+            const uint8_t* write_ptr = wire_bytes.data();
+            size_t write_len = wire_bytes.size();
+            bool staged_in_ping_pong = false;
+            if ( wire_bytes.size() <= ping_pong_.half_capacity() )
+            {
+                uint32_t staged_idx = 0u;
+                const Status stage_st = ping_pong_.stage_dirty_payload(
+                    wire_bytes.data(), static_cast<uint32_t>( wire_bytes.size() ), staged_idx );
+                if ( !stage_st.ok() )
+                {
+                    return stage_st;
+                }
+                write_ptr = ping_pong_.staging_data();
+                write_len = ping_pong_.staging_size();
+                staged_in_ping_pong = true;
+            }
             const Status wst = atomic_write_file( config_.nvme_sidecar_dir.c_str(),
                                                   tmp_path.data(),
                                                   final_path.data(),
-                                                  wire_bytes.data(),
-                                                  wire_bytes.size() );
+                                                  write_ptr,
+                                                  write_len );
             if ( !wst.ok() )
             {
                 return wst;
+            }
+            if ( staged_in_ping_pong )
+            {
+                ping_pong_.flip_active();
             }
             out_manifest_crc32c = manifest_crc;
             return {};
@@ -701,17 +735,9 @@ namespace biocore
             const dirent* ent = ::readdir( dir.get() );
             while ( ent != nullptr )
             {
-                const std::string_view name( ent->d_name );
-                if ( ends_with_tmp( name ) )
+                if ( try_unlink_orphan_tmp( config_.nvme_sidecar_dir, ent->d_name ) )
                 {
-                    PathBuf full_path {};
-                    if ( join_path_buf( config_.nvme_sidecar_dir, name, full_path ) )
-                    {
-                        if ( ::unlink( full_path.data() ) == 0 )
-                        {
-                            ++removed;
-                        }
-                    }
+                    ++removed;
                 }
                 ent = ::readdir( dir.get() );
             }
