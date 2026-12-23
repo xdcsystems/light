@@ -30,6 +30,24 @@ namespace bion
     inline constexpr uint16_t kTier1SoaEligFracBits = 14u;
     inline constexpr uint32_t kTier1MetaR2Bytes = 32u;
 
+    // PR-W7-05a (.bion v16 r3): Compact modular 300K cortex metadata with NVMe sidecar manifest pin.
+    inline constexpr uint32_t kSecFlagTier1CompactModular = 1u << 1;
+    inline constexpr uint16_t kSchemaRevisionV16R3 = 3u;
+    inline constexpr uint32_t kTier1MetaR3Bytes = 48u;
+    inline constexpr uint32_t kTier1R3RequiredDtUs = 500u;  // strictly dt = 0.5 ms (AC-05-N1)
+    inline constexpr uint32_t kTier1R3MaxColumns = 16u;
+    inline constexpr uint32_t kTier1R3MaxShards = 510u;
+    inline constexpr uint32_t kTier1R3MaxNeuronsPerShard = 600u;
+    inline constexpr uint32_t kTier1R3MaxTotalNeurons = 300000u;
+
+    enum class Tier1SchemaKind : uint8_t
+    {
+        Unknown = 0,
+        V16R1 = 1,
+        V16R2 = 2,
+        V16R3 = 3,
+    };
+
     struct alignas( 8 ) Tier1SchemaMetaV16R2
     {
         uint16_t schema_revision = kSchemaRevisionV16R2;
@@ -45,6 +63,25 @@ namespace bion
     };
     static_assert( sizeof( Tier1SchemaMetaV16R2 ) == kTier1MetaR2Bytes, "Tier1SchemaMetaV16R2 must be 32 bytes" );
     static_assert( std::is_trivially_copyable_v<Tier1SchemaMetaV16R2>, "Tier1SchemaMetaV16R2 must be trivially copyable" );
+
+    struct alignas( 8 ) Tier1SchemaMetaV16R3
+    {
+        uint16_t schema_revision = kSchemaRevisionV16R3;
+        uint16_t integrator_mode = kIntegratorModeEuler;
+        uint32_t dt_us = kTier1R3RequiredDtUs;
+        uint16_t active_columns = 0u;
+        uint16_t shard_count = 0u;
+        uint16_t max_neurons_per_shard = kTier1R3MaxNeuronsPerShard;
+        uint16_t flags_zero = 0u;
+        uint32_t total_neurons = 0u;
+        uint32_t total_synapses = 0u;
+        uint32_t sidecar_manifest_crc32c = 0u;
+        uint32_t reserved_zero_u32 = 0u;
+        uint64_t bion_generation_id = 0uLL;
+        uint64_t reserved_zero_u64 = 0uLL;
+    };
+    static_assert( sizeof( Tier1SchemaMetaV16R3 ) == kTier1MetaR3Bytes, "Tier1SchemaMetaV16R3 must be 48 bytes" );
+    static_assert( std::is_trivially_copyable_v<Tier1SchemaMetaV16R3>, "Tier1SchemaMetaV16R3 must be trivially copyable" );
 
     enum SectionIdV16 : uint32_t
     {
@@ -135,6 +172,16 @@ namespace bion
                                    uint64_t actual_file_bytes,
                                    bool& out_present,
                                    Tier1SchemaMetaV16R2& out_meta ) noexcept;
+    void serialize_tier1_meta_r3_le( const Tier1SchemaMetaV16R3& meta, uint8_t* out_48b ) noexcept;
+    void deserialize_tier1_meta_r3_le( const uint8_t* in_48b, Tier1SchemaMetaV16R3& out_meta ) noexcept;
+    Status validate_tier1_meta_r3( const Tier1SchemaMetaV16R3& meta ) noexcept;
+    Status extract_tier1_meta_v16_r3( const uint8_t* file_bytes,
+                                      uint64_t actual_file_bytes,
+                                      bool& out_present,
+                                      Tier1SchemaMetaV16R3& out_meta ) noexcept;
+    Status detect_tier1_schema_kind_v16( const uint8_t* file_bytes,
+                                         uint64_t actual_file_bytes,
+                                         Tier1SchemaKind& out_kind ) noexcept;
     Status extract_horizon_contract_v16( const uint8_t* file_bytes,
                                          uint64_t actual_file_bytes,
                                          bool& out_present,

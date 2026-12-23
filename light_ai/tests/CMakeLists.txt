@@ -128,6 +128,7 @@ add_executable(light_ai_tests
     test_ipc_contracts.cpp
     test_bion_format.cpp
     test_bion_v16.cpp
+    test_bion_v16_r3_sidecar.cpp
     test_bion_horizon.cpp
     test_kls_coverage.cpp
     test_gronwall_horizon.cpp
@@ -194,6 +195,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
+    ${LIGHT_AI_ROOT}/src/core/bion_sidecar.cpp
     ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
     ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
@@ -313,6 +315,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
+    ${LIGHT_AI_ROOT}/src/core/bion_sidecar.cpp
     ${LIGHT_AI_ROOT}/src/core/audit_log.cpp
     ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp

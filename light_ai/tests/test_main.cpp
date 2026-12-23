@@ -92,6 +92,7 @@ int main( int argc, char** argv )
         { "ipc_contracts", &test_ipc_contracts },
         { "bion_format", &test_bion_format },
         { "bion_v16", &test_bion_v16 },
+        { "bion_v16_r3_sidecar", &test_bion_v16_r3_sidecar },
         { "bion_horizon", &test_bion_horizon },
         { "kls_coverage", &test_kls_coverage },
         { "gronwall_horizon", &test_gronwall_horizon },
