@@ -406,6 +406,21 @@ namespace light_ai::app
         ipc::seqlock_write( sbf_cmd_box_, SbfCommandInput {} );
         periodic_ckpt_req_.store( false, std::memory_order_release );
         periodic_ckpt_backup_req_.store( false, std::memory_order_release );
+        {
+            const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+            if ( !memory_bridge_.empty() )
+                memory_bridge_[0].clear();
+            staged_remap_count_ = 0u;
+            committed_remap_count_ = 0u;
+            committed_remap_gen_id_ = 0uLL;
+            memory_bridge_ready_ = !memory_bridge_.empty();
+            memory_remap_staged_ = false;
+        }
+        last_remap_voice_epoch_.store( 0u, std::memory_order_release );
+        remap_publish_pending_.store( false, std::memory_order_release );
+        remap_has_committed_.store( false, std::memory_order_release );
+        remap_commits_.store( 0uLL, std::memory_order_release );
+        remap_publishes_.store( 0uLL, std::memory_order_release );
         initialized_ = true;
     }
 
@@ -437,9 +452,11 @@ namespace light_ai::app
         try
         {
             bion_export_buf_.reserve( kExportReserveBytes );
+            init_memory_bridge();
             const Status eng_st = init_backend_and_engine();
             if ( !eng_st.ok() )
             {
+                clear_memory_bridge_buffers();
                 core_ipc_.close();
                 close_telemetry_shm();
                 return eng_st;
@@ -447,6 +464,7 @@ namespace light_ai::app
         }
         catch ( const std::exception& )
         {
+            clear_memory_bridge_buffers();
             core_ipc_.close();
             close_telemetry_shm();
             throw;
@@ -848,6 +866,7 @@ namespace light_ai::app
                 last_seen_voice_epoch_ = v_epoch;
             }
         }
+        poll_memory_remap_ipc( mono_ns, v_epoch );
     }
 
     void BioRuntimeStage::fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
@@ -967,6 +986,7 @@ namespace light_ai::app
         const bool want_backup = periodic_ckpt_backup_req_.exchange( false, std::memory_order_acq_rel );
         bool wrote = false;
         const Status ck_st = write_checkpoint_slot( wrote );
+        commit_or_discard_memory_remap( ck_st.ok(), wrote, ab_writer_.active_generation_id(), now_mono_ns() );
         if ( !ck_st.ok() || !wrote )
             return;
         periodic_ckpt_count_.fetch_add( 1uLL, std::memory_order_release );
@@ -1125,7 +1145,10 @@ namespace light_ai::app
         }
         wall_clock_synced_.store( true, std::memory_order_release );
         sleep_deferred_rtc_.store( false, std::memory_order_release );
-        return engine_.run_sleep_consolidation();
+        const Status st = engine_.run_sleep_consolidation();
+        if ( !st.ok() )
+            discard_memory_tier1_remap();
+        return st;
     }
 
     Status BioRuntimeStage::run_nightly_sleep_consolidation() noexcept
@@ -1273,10 +1296,236 @@ namespace light_ai::app
         if ( !ckpt_st.ok() && final_st.ok() )
             final_st = ckpt_st;
 
-        // 4. Close CoreIpcShm and telemetry SHM after final snapshot publish.
+        // 4. Atomically mark bridge not ready, discard/clear under single lock, and close IPC/SHM.
+        {
+            const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+            memory_bridge_ready_ = false;
+            if ( !memory_bridge_.empty() )
+            {
+                memory_bridge_[0].discard_tier1_remap();
+                memory_bridge_[0].clear();
+            }
+            staged_remap_count_ = 0u;
+            committed_remap_count_ = 0u;
+            committed_remap_gen_id_ = 0uLL;
+            memory_remap_staged_ = false;
+        }
+        remap_publish_pending_.store( false, std::memory_order_release );
+        remap_has_committed_.store( false, std::memory_order_release );
         core_ipc_.close();
         close_telemetry_shm();
         initialized_ = false;
         return final_st;
+    }
+
+    void BioRuntimeStage::init_memory_bridge()
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( memory_bridge_.empty() )
+        {
+            std::vector<MemoryIndexBridge> tmp( 1u );
+            memory_bridge_.swap( tmp );
+        }
+        staged_remap_ipc_buf_.assign( kMemoryBridgeCapacity, ipc::MemoryRemapEntry {} );
+        committed_remap_ipc_buf_.assign( kMemoryBridgeCapacity, ipc::MemoryRemapEntry {} );
+    }
+
+    void BioRuntimeStage::clear_memory_bridge_buffers() noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        std::vector<MemoryIndexBridge> empty_bridge {};
+        memory_bridge_.swap( empty_bridge );
+        std::vector<ipc::MemoryRemapEntry> empty_staged {};
+        staged_remap_ipc_buf_.swap( empty_staged );
+        std::vector<ipc::MemoryRemapEntry> empty_committed {};
+        committed_remap_ipc_buf_.swap( empty_committed );
+        memory_bridge_ready_ = false;
+        staged_remap_count_ = 0u;
+        committed_remap_count_ = 0u;
+        committed_remap_gen_id_ = 0uLL;
+        memory_remap_staged_ = false;
+    }
+
+    Status BioRuntimeStage::register_memory_episode( const MemoryBridgeEntry& entry,
+                                                     MemoryBridgeEntry& out_evicted,
+                                                     bool& out_did_evict ) noexcept
+    {
+        out_did_evict = false;
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_ready_ || memory_bridge_.empty() )
+            return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
+        return memory_bridge_[0].insert_or_evict( entry, out_evicted, out_did_evict );
+    }
+
+    Status BioRuntimeStage::find_memory_episode_by_tier0_key( const uint64_t tier0_key,
+                                                              MemoryBridgeEntry& out_entry ) const noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_ready_ || memory_bridge_.empty() )
+            return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
+        return memory_bridge_[0].find_by_tier0_key( tier0_key, out_entry );
+    }
+
+    Status BioRuntimeStage::find_trusted_memory_episode( const uint64_t tier0_key,
+                                                         MemoryBridgeEntry& out_entry ) const noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_ready_ || memory_bridge_.empty() )
+            return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
+        return memory_bridge_[0].find_trusted_by_tier0_key( tier0_key, out_entry );
+    }
+
+    Status BioRuntimeStage::find_trusted_memory_episode_for_modality( const uint64_t tier0_key,
+                                                                      const uint8_t modality,
+                                                                      MemoryBridgeEntry& out_entry ) const noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_ready_ || memory_bridge_.empty() )
+            return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
+        return memory_bridge_[0].find_trusted_by_tier0_key_for_modality( tier0_key, modality, out_entry );
+    }
+
+    Status BioRuntimeStage::find_memory_episode_by_tier1_attr( const uint32_t tier1_attr_id,
+                                                               MemoryBridgeEntry& out_entry ) const noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_ready_ || memory_bridge_.empty() )
+            return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
+        return memory_bridge_[0].find_by_tier1_attr( tier1_attr_id, out_entry );
+    }
+
+    Status BioRuntimeStage::stage_memory_tier1_remap( const Tier1RemapPair* const pairs,
+                                                      const std::size_t count,
+                                                      const uint64_t target_bion_gen_id,
+                                                      const double jaccard_score,
+                                                      const bool sleep_gate_passed ) noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_ready_ || memory_bridge_.empty() )
+            return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
+        if ( faulted() || engine_.faulted() )
+            return make_status( Errc::Failed, "bio_runtime: faulted; tier1 remap stage refused" );
+        if ( !sleep_gate_passed )
+            return make_status( Errc::Failed, "bio_runtime: sleep gate not passed" );
+        if ( target_bion_gen_id == 0uLL || ( count > 0u && pairs == nullptr ) )
+            return make_status( Errc::Invalid, "bio_runtime: invalid tier1 remap parameters" );
+        if ( !std::isfinite( jaccard_score ) || jaccard_score < kMemoryBridgeMinJaccard || jaccard_score > 1.0 )
+            return make_status( Errc::Invalid, "bio_runtime: tier1 remap jaccard below threshold" );
+        if ( count > kMemoryBridgeCapacity || count > staged_remap_ipc_buf_.size() )
+            return make_status( Errc::Invalid, "bio_runtime: tier1 remap count exceeds capacity" );
+        const Status st = memory_bridge_[0].stage_tier1_remap(
+            pairs, count, target_bion_gen_id, jaccard_score, sleep_gate_passed );
+        if ( !st.ok() )
+        {
+            memory_bridge_[0].discard_tier1_remap();
+            staged_remap_count_ = 0u;
+            memory_remap_staged_ = false;
+            return st;
+        }
+        for ( std::size_t i = 0u; i < count; ++i )
+        {
+            staged_remap_ipc_buf_[i].old_attr_id = pairs[i].old_attr_id;
+            staged_remap_ipc_buf_[i].new_attr_id = pairs[i].new_attr_id;
+        }
+        staged_remap_count_ = static_cast<uint32_t>( count );
+        memory_remap_staged_ = true;
+        return {};
+    }
+
+    void BioRuntimeStage::discard_memory_tier1_remap() noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( !memory_bridge_.empty() )
+            memory_bridge_[0].discard_tier1_remap();
+        staged_remap_count_ = 0u;
+        memory_remap_staged_ = false;
+    }
+
+    std::size_t BioRuntimeStage::memory_bridge_size() const noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        return memory_bridge_.empty() ? 0u : memory_bridge_[0].size();
+    }
+
+    uint64_t BioRuntimeStage::memory_bridge_last_committed_gen() const noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        return memory_bridge_.empty() ? 0uLL : memory_bridge_[0].last_committed_bion_gen_id();
+    }
+
+    bool BioRuntimeStage::publish_committed_memory_remap_locked( const uint64_t mono_ns ) noexcept
+    {
+        if ( !core_ipc_.is_open() || memory_bridge_.empty() )
+            return false;
+        if ( committed_remap_gen_id_ == 0uLL || committed_remap_count_ > committed_remap_ipc_buf_.size() )
+            return false;
+        const Status pub_st = core_ipc_.publish_remap_batch(
+            mono_ns, committed_remap_gen_id_, committed_remap_ipc_buf_.data(), committed_remap_count_ );
+        if ( !pub_st.ok() )
+            return false;
+        remap_publish_pending_.store( false, std::memory_order_release );
+        remap_publishes_.fetch_add( 1uLL, std::memory_order_release );
+        return true;
+    }
+
+    void BioRuntimeStage::commit_or_discard_memory_remap( const bool ckpt_ok,
+                                                          const bool wrote,
+                                                          const uint64_t gen_id,
+                                                          const uint64_t mono_ns ) noexcept
+    {
+        const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        if ( memory_bridge_.empty() )
+        {
+            staged_remap_count_ = 0u;
+            memory_remap_staged_ = false;
+            return;
+        }
+        if ( !memory_remap_staged_ )
+            return;
+        if ( !ckpt_ok || !wrote )
+        {
+            memory_bridge_[0].discard_tier1_remap();
+            staged_remap_count_ = 0u;
+            memory_remap_staged_ = false;
+            return;
+        }
+        bool notify_voice = false;
+        const Status st = memory_bridge_[0].commit_tier1_remap( gen_id, true, notify_voice );
+        if ( !st.ok() )
+        {
+            memory_bridge_[0].discard_tier1_remap();
+            staged_remap_count_ = 0u;
+            memory_remap_staged_ = false;
+            return;
+        }
+        const uint32_t batch_count = staged_remap_count_;
+        staged_remap_count_ = 0u;
+        memory_remap_staged_ = false;
+        remap_commits_.fetch_add( 1uLL, std::memory_order_release );
+        if ( notify_voice )
+        {
+            std::copy_n( staged_remap_ipc_buf_.cbegin(), batch_count, committed_remap_ipc_buf_.begin() );
+            committed_remap_count_ = batch_count;
+            committed_remap_gen_id_ = gen_id;
+            remap_has_committed_.store( true, std::memory_order_release );
+            remap_publish_pending_.store( true, std::memory_order_release );
+            if ( publish_committed_memory_remap_locked( mono_ns ) )
+                last_remap_voice_epoch_.store( last_seen_voice_epoch_, std::memory_order_release );
+        }
+    }
+
+    void BioRuntimeStage::poll_memory_remap_ipc( const uint64_t mono_ns, const uint32_t voice_epoch ) noexcept
+    {
+        const bool pending = remap_publish_pending_.load( std::memory_order_acquire );
+        const uint32_t prev_epoch = last_remap_voice_epoch_.load( std::memory_order_acquire );
+        const bool resync = remap_has_committed_.load( std::memory_order_acquire ) &&
+                            ( voice_epoch != prev_epoch ) && core_ipc_.needs_remap_resync();
+        if ( !pending && !resync )
+            return;
+        const std::unique_lock<std::mutex> lk( memory_bridge_mx_, std::try_to_lock );
+        if ( !lk.owns_lock() )
+            return;
+        if ( publish_committed_memory_remap_locked( mono_ns ) )
+            last_remap_voice_epoch_.store( voice_epoch, std::memory_order_release );
     }
 }  // namespace light_ai::app
