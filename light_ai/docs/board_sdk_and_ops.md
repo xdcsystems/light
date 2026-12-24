@@ -1,6 +1,7 @@
 # light_ai -- Board SDK & Operations Reference (On-Demand)
 
-Read this file only when working on board SDK libraries, `BUILD_ON_A76` internals, `clangd`, live camera/NPU/GPU hardware gates, or USB camera replug tests.
+Read this file only when working on board SDK libraries, `BUILD_ON_A76` internals, `clangd`,
+live camera/NPU/GPU hardware gates, USB camera replug tests, or systemd/NVMe ops.
 
 ## Board SDK & Isolated Dependencies
 Distro packages stay installed for baseline OS compatibility: `librockchip-mpp1` 1.5.0, `librga2` 2.2.0 (`.pc`: 1.3.8 / 2.1.0), FFmpeg 4.3 (`so.58`).
@@ -74,3 +75,34 @@ Read-only probe on `/proc/device-tree/model`: `Rockchip RK3588 CokePi Plus LP4 V
   - On RK3588 `RK_FORMAT_YCbCr_400` (`0x15 << 8`, `/usr/local/include/rga.h:75`) is **RGA2-only** (`IM_SCHEDULER_RGA2_CORE0`, all buffers `dma32`); RGA3 has no grayscale format, and `RK_FORMAT_Y8` (`0x34 << 8`, `/usr/local/include/rga.h:135`) is not listed for RK3588 (RGA2-Pro only). For RGB sources set a full-range CSC mode (default is BT.601 limited).
   - Platform RGA devices: `fdb60000.rga`, `fdb70000.rga`, `fdb80000.rga` (2x RGA3 + 1x RGA2).
   - MPP hardware & headers: `rkvdec-core0/1` (`mpp_rkvdec2`, VDPU381 lists HEVC in `mpp_soc.c`), `rkvenc-core0/1` (`mpp_rkvenc2`), headers expose `MPP_VIDEO_CodingHEVC` (`/usr/local/include/rockchip/rk_type.h:131`) and `MPP_FMT_YUV400` (`/usr/local/include/rockchip/mpp_frame.h:270`); runtime H.265 encode/decode not exercised in this probe.
+
+## Soak Drop-In & NVMe Retention Deploy (`PR-OPS-02`)
+- **Systemd local soak drop-in (`/etc/systemd/system/light_ai.service.d/10-local-soak.conf`):**
+  - Keep host-specific NVMe soak paths out of `light_ai.service` and tracked repo files; place overrides only in the drop-in.
+  - Copy [`config/systemd/10-local-soak.conf.example`](../config/systemd/10-local-soak.conf.example) to
+    `/etc/systemd/system/light_ai.service.d/10-local-soak.conf`, replace `<nvme_soak_dir>` with a verified NVMe directory
+    (never `/` or `/dev/mmcblk*`), create `<nvme_soak_dir>/tmp` (`0750`, `light-ai-core:light-ai`), and run
+    `sudo -n systemctl daemon-reload`.
+  - Sets `ReadWritePaths=<nvme_soak_dir> /var/lib/light_ai/clips`, `Environment="TMPDIR=<nvme_soak_dir>/tmp"`, and
+    `TimeoutStopSec=45s` for clean soak flush without writing temporary files to tmpfs RAM or eMMC.
+- **5-unit `MemoryMax` budget (CoolPi RK3588 4 GB):**
+  - `light_ai` (`1150M`) + `light-ai-voice` (`1600M`) + `light-ai-curiosity` (`64M`) + `light-ai-telemetry` (`24M`) +
+    `light-ai-nvme-retention` (`24M`) = `2,862 MiB <= 2,867.20 MiB` (`2.8 GiB`), all with `MemorySwapMax=0`.
+- **NVMe retention deploy runbook (`/var/lib/light_ai/clips` & `light-ai-nvme-retention.timer`):**
+  - Do **not** create `/var/lib/light_ai/clips` via `tmpfiles.d`: `systemd-tmpfiles` runs before NVMe mount guards and would
+    create the directory on eMMC `/` if NVMe is unmounted.
+  1. Verify `/var/lib/light_ai/clips` resolves to NVMe (refuses `/` and `/dev/mmcblk*`) by reusing `scripts/storage_guard.sh`:
+         sudo -n bash -c 'set -euo pipefail; source ./scripts/storage_guard.sh; \
+           STORAGE_GUARD_STRICT=1 storage_guard nvme-clips /var/lib/light_ai/clips'
+  2. Create the clips directory only after `storage_guard` succeeds:
+         sudo -n install -d -o light-ai-core -g light-ai -m 0750 /var/lib/light_ai/clips
+  3. Install the cleanup script (`0755`) and systemd units (`0644`):
+         sudo -n install -D -m 0755 scripts/nvme_retention_cleanup.sh /opt/light_ai/scripts/nvme_retention_cleanup.sh
+         sudo -n install -m 0644 config/systemd/light-ai-nvme-retention.service.example /etc/systemd/system/light-ai-nvme-retention.service
+         sudo -n install -m 0644 config/systemd/light-ai-nvme-retention.timer.example /etc/systemd/system/light-ai-nvme-retention.timer
+         sudo -n systemctl daemon-reload
+  4. Verify dry-run as `light-ai-core` before enabling the timer:
+         sudo -n -u light-ai-core /opt/light_ai/scripts/nvme_retention_cleanup.sh --target-dir /var/lib/light_ai/clips --dry-run
+  5. Enable and verify the hourly timer:
+         sudo -n systemctl enable --now light-ai-nvme-retention.timer
+         systemctl list-timers light-ai-nvme-retention.timer

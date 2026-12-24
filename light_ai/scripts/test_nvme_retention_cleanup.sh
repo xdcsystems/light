@@ -393,5 +393,46 @@ while IFS= read -r -d '' tmp_entry; do
 done < <(find /tmp -maxdepth 1 -mindepth 1 -print0 2>/dev/null || true)
 assert_eq "t5_tmp_zero_new_files" "0" "$new_tmp_count"
 
+# ---------------------------------------------------------------------------
+# Test 6: Systemd retention cap, soak drop-in template, and 5-unit RAM budget
+# ---------------------------------------------------------------------------
+SYSTEMD_DIR="${PROJ_ROOT}/config/systemd"
+RETENTION_UNIT="${SYSTEMD_DIR}/light-ai-nvme-retention.service.example"
+SOAK_DROPIN="${SYSTEMD_DIR}/10-local-soak.conf.example"
+
+retention_mem="$(awk -F= '/^MemoryMax=/{print $2}' "$RETENTION_UNIT")"
+assert_eq "t6_retention_memory_max" "24M" "$retention_mem"
+
+retention_swap="$(awk -F= '/^MemorySwapMax=/{print $2}' "$RETENTION_UNIT")"
+assert_eq "t6_retention_memory_swap_max" "0" "$retention_swap"
+
+if [[ -f "$SOAK_DROPIN" ]]; then
+    assert_eq "t6_soak_dropin_rw" "1" "$(grep -c '^ReadWritePaths=' "$SOAK_DROPIN" || true)"
+    assert_eq "t6_soak_dropin_tmpdir" "1" "$(grep -c '^Environment="TMPDIR=' "$SOAK_DROPIN" || true)"
+    assert_eq "t6_soak_dropin_stop" "1" "$(grep -c '^TimeoutStopSec=' "$SOAK_DROPIN" || true)"
+else
+    echo "FAIL [t6_soak_dropin_exists]: missing $SOAK_DROPIN" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+
+core_units=(
+    "${SYSTEMD_DIR}/light_ai.service.example"
+    "${SYSTEMD_DIR}/light-ai-voice.service.example"
+    "${SYSTEMD_DIR}/light-ai-curiosity.service.example"
+    "${SYSTEMD_DIR}/light-ai-telemetry.service.example"
+    "${RETENTION_UNIT}"
+)
+budget_sum=0
+for unit_file in "${core_units[@]}"; do
+    val="$(awk -F= '/^MemoryMax=/{sub(/M$/, "", $2); print $2; exit}' "$unit_file")"
+    if [[ "$val" =~ ^[0-9]+$ ]]; then
+        budget_sum=$((budget_sum + 10#$val))
+    else
+        echo "FAIL [t6_unit_memory_max_parse]: invalid MemoryMax='$val' in $unit_file" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    fi
+done
+assert_eq "t6_five_unit_budget_sum_mib" "2862" "$budget_sum"
+
 echo "test_nvme_retention_cleanup: $PASS_COUNT passed, $FAIL_COUNT failed"
 [[ "$FAIL_COUNT" -eq 0 ]]

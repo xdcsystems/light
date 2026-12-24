@@ -18,7 +18,8 @@ CPUAffinity=0 1 2 3
 CPUQuota=10%
 IOSchedulingClass=idle
 Nice=19
-MemoryMax=32M
+# CoolPi 4 GB 5-unit cap: 1150M + 1600M + 64M + 24M + 24M = 2862M <= 2867.20 MiB (sort -S 8M).
+MemoryMax=24M
 MemorySwapMax=0
 TasksMax=16
 OOMScoreAdjust=900
