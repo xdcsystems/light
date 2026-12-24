@@ -44,6 +44,7 @@ TMP_MD=""
 cleanup() {
     [ -n "$TMP_JSON" ] && rm -f "$TMP_JSON"
     [ -n "$TMP_MD" ] && rm -f "$TMP_MD"
+    return 0
 }
 trap cleanup EXIT
 
