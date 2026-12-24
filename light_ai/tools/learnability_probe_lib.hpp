@@ -32,6 +32,11 @@ inline constexpr double kDefaultDtMs = 0.05;
 inline constexpr double kDefaultInputCurrentNa = 15.0;
 inline constexpr double kDefaultJitterFrac = 0.15;
 inline constexpr double kDefaultP2BiasNa = 6.0;
+inline constexpr double kDefaultTauSynMs = 0.0;
+inline constexpr uint32_t kRunawayPostStimTicks = 1000u;
+inline constexpr uint32_t kRunawayTailTicks = 200u;
+inline constexpr const char* kDegenerateCiNote =
+    "zero-variance trials (sd == 0.0); 95% CI collapses to a single point and is degenerate";
 inline constexpr double kP3MaxPassingBiasNa = 8.0;
 inline constexpr uint32_t kP4UpdateCount = 500u;
 inline constexpr double kP4UpdateRpe = 0.25;
@@ -57,6 +62,7 @@ struct ProbeConfig
     double input_current_na { kDefaultInputCurrentNa };
     double jitter_frac { kDefaultJitterFrac };
     double p2_bias_na { kDefaultP2BiasNa };
+    double tau_syn_ms { kDefaultTauSynMs };
 };
 
 struct SampleStats
@@ -144,6 +150,31 @@ struct P4Report
     bool pass { false };
 };
 
+struct RunawayRegimeReport
+{
+    double weight { 0.0 };
+    uint32_t stim_ticks { 0u };
+    uint32_t post_stim_ticks { 0u };
+    uint32_t tail_ticks { 0u };
+    uint64_t stim_spikes { 0uLL };
+    uint64_t post_spikes { 0uLL };
+    uint64_t tail_spikes { 0uLL };
+    double peak_rate_hz_stim { 0.0 };
+    double peak_rate_hz_post { 0.0 };
+    uint32_t invariant_flags { 0u };
+    double max_abs_vm_mv { 0.0 };
+    bool runaway { false };
+};
+
+struct RunawayCheckReport
+{
+    double tau_syn_ms { 0.0 };
+    double charge_scale_factor { 1.0 };
+    RunawayRegimeReport default_weight {};
+    RunawayRegimeReport high_weight {};
+    bool any_runaway { false };
+};
+
 struct ProbeReport
 {
     uint16_t active_neurons { 0u };
@@ -153,6 +184,7 @@ struct ProbeReport
     P2Report p2 {};
     P3Report p3 {};
     P4Report p4 {};
+    RunawayCheckReport runaway {};
 };
 
 struct GroupLayout
@@ -407,6 +439,11 @@ inline Status prepare_warmed_backend( const std::vector<uint8_t>& gen0_bytes,
     if ( !imp.ok() )
     {
         return imp;
+    }
+    const Status tau_st = backend.set_synaptic_decay_tau_ms( cfg.tau_syn_ms );
+    if ( !tau_st.ok() )
+    {
+        return tau_st;
     }
     for ( const uint32_t syn_idx : layout.target_exc_synapses )
     {
@@ -738,6 +775,160 @@ inline Status run_p4_probe( const std::vector<uint8_t>& /*gen0_bytes*/,
     return {};
 }
 
+inline Status step_all_network_window( biocore::CpuNeonFp64Backend& backend,
+                                       const biocore::SensorySpikeBatch& batch,
+                                       biocore::FastStepConfig& fcfg,
+                                       const uint32_t fused_k,
+                                       const uint32_t total_ticks,
+                                       const uint32_t tail_ticks,
+                                       const std::vector<uint32_t>& all_neurons,
+                                       uint64_t& out_total_spikes,
+                                       uint64_t& out_tail_spikes,
+                                       double& out_peak_rate_hz,
+                                       uint32_t& out_flags,
+                                       double& out_max_abs_vm )
+{
+    if ( fused_k == 0u )
+    {
+        return make_status( Errc::Invalid, "learnability_probe_invalid_fused_k" );
+    }
+    out_total_spikes = 0uLL;
+    out_tail_spikes = 0uLL;
+    out_peak_rate_hz = 0.0;
+    const uint32_t tail_start = ( total_ticks > tail_ticks ) ? ( total_ticks - tail_ticks ) : 0u;
+    uint32_t done = 0u;
+    while ( done < total_ticks )
+    {
+        const uint32_t limit =
+            ( done < tail_start ) ? std::min( total_ticks - done, tail_start - done ) : ( total_ticks - done );
+        const uint32_t step_k = std::min( fused_k, limit );
+        fcfg.fused_k = step_k;
+        biocore::FastStepMetrics metrics {};
+        const Status st = backend.step_fused( fcfg, batch, -1, -1, metrics );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        const uint64_t step_spikes = count_group_spikes_in_window( backend, all_neurons, step_k );
+        out_total_spikes += step_spikes;
+        if ( done + step_k > tail_start )
+        {
+            out_tail_spikes += step_spikes;
+        }
+        const double window_sec = static_cast<double>( step_k ) * fcfg.dt_ms * 1e-3;
+        const double rate_hz =
+            ( !all_neurons.empty() && window_sec > 0.0 )
+                ? ( static_cast<double>( step_spikes ) / ( static_cast<double>( all_neurons.size() ) * window_sec ) )
+                : 0.0;
+        if ( rate_hz > out_peak_rate_hz )
+        {
+            out_peak_rate_hz = rate_hz;
+        }
+        const biocore::BioInvariantTelemetry& tel = backend.last_invariant_telemetry();
+        out_flags |= tel.flags;
+        if ( !std::isfinite( tel.max_abs_vm ) || tel.max_abs_vm > out_max_abs_vm )
+        {
+            out_max_abs_vm = tel.max_abs_vm;
+        }
+        done += step_k;
+    }
+    return {};
+}
+
+inline Status run_runaway_regime( const std::vector<uint8_t>& gen0_bytes,
+                                  const GroupLayout& layout,
+                                  const ProbeConfig& cfg,
+                                  const double weight,
+                                  const std::vector<uint32_t>& all_neurons,
+                                  RunawayRegimeReport& out )
+{
+    biocore::CpuNeonFp64Backend backend;
+    const Status wst = prepare_warmed_backend( gen0_bytes, layout, cfg, weight, 0.0, backend );
+    if ( !wst.ok() )
+    {
+        return wst;
+    }
+    std::vector<uint16_t> stim_idx;
+    std::vector<float> stim_cur;
+    build_stim_buffers( layout, true, cfg.input_current_na, 0.0, stim_idx, stim_cur );
+    const biocore::SensorySpikeBatch stim_batch {
+        stim_idx.empty() ? nullptr : stim_idx.data(),
+        stim_idx.size(),
+        stim_cur.empty() ? nullptr : stim_cur.data(),
+        stim_cur.size()
+    };
+    const biocore::SensorySpikeBatch silent_batch {};
+    biocore::FastStepConfig fcfg = make_readonly_step_config( cfg );
+
+    RunawayRegimeReport rep {};
+    rep.weight = weight;
+    rep.stim_ticks = cfg.ticks_per_trial;
+    rep.post_stim_ticks = kRunawayPostStimTicks;
+    rep.tail_ticks = kRunawayTailTicks;
+
+    uint64_t ignored_tail = 0uLL;
+    const Status st1 = step_all_network_window(
+        backend, stim_batch, fcfg, cfg.fused_k, rep.stim_ticks, 0u, all_neurons,
+        rep.stim_spikes, ignored_tail, rep.peak_rate_hz_stim, rep.invariant_flags, rep.max_abs_vm_mv );
+    if ( !st1.ok() )
+    {
+        return st1;
+    }
+    const Status st2 = step_all_network_window(
+        backend, silent_batch, fcfg, cfg.fused_k, rep.post_stim_ticks, rep.tail_ticks, all_neurons,
+        rep.post_spikes, rep.tail_spikes, rep.peak_rate_hz_post, rep.invariant_flags, rep.max_abs_vm_mv );
+    if ( !st2.ok() )
+    {
+        return st2;
+    }
+    rep.runaway = ( rep.invariant_flags != 0u ) || ( rep.tail_spikes > 0uLL );
+    out = rep;
+    return {};
+}
+
+inline Status run_runaway_check( const std::vector<uint8_t>& gen0_bytes,
+                                 const GroupLayout& layout,
+                                 const ProbeConfig& cfg,
+                                 const uint16_t active_neurons,
+                                 RunawayCheckReport& out )
+{
+    std::vector<uint32_t> all_neurons;
+    all_neurons.reserve( active_neurons );
+    for ( uint16_t n = 0u; n < active_neurons; ++n )
+    {
+        all_neurons.push_back( n );
+    }
+    RunawayCheckReport rep {};
+    rep.tau_syn_ms = cfg.tau_syn_ms;
+    rep.charge_scale_factor =
+        ( cfg.tau_syn_ms == 0.0 ) ? 1.0 : ( 1.0 / -std::expm1( -cfg.dt_ms / cfg.tau_syn_ms ) );
+    const Status st0 = run_runaway_regime( gen0_bytes, layout, cfg, kP1Weights[1], all_neurons, rep.default_weight );
+    if ( !st0.ok() )
+    {
+        return st0;
+    }
+    const Status st1 = run_runaway_regime( gen0_bytes, layout, cfg, kP1Weights[4], all_neurons, rep.high_weight );
+    if ( !st1.ok() )
+    {
+        return st1;
+    }
+    rep.any_runaway = rep.default_weight.runaway || rep.high_weight.runaway;
+    out = rep;
+    return {};
+}
+
+inline bool p1_has_degenerate_ci( const P1Report& p1 ) noexcept
+{
+    return std::any_of( p1.points.begin(), p1.points.end(), []( const P1WeightPoint& pt ) noexcept {
+        return pt.stats.stddev == 0.0;
+    } );
+}
+
+inline bool p2_has_degenerate_ci( const P2Report& p2 ) noexcept
+{
+    return ( p2.stats_045.stddev == 0.0 ) || ( p2.stats_049.stddev == 0.0 );
+}
+
 inline Status run_full_learnability_probe( const std::vector<uint8_t>& gen0_bytes,
                                            const ProbeConfig& cfg,
                                            ProbeReport& out )
@@ -746,7 +937,8 @@ inline Status run_full_learnability_probe( const std::vector<uint8_t>& gen0_byte
          !std::isfinite( cfg.dt_ms ) || cfg.dt_ms <= 0.0 ||
          !std::isfinite( cfg.input_current_na ) || cfg.input_current_na <= 0.0 ||
          !std::isfinite( cfg.jitter_frac ) || cfg.jitter_frac < 0.0 ||
-         !std::isfinite( cfg.p2_bias_na ) )
+         !std::isfinite( cfg.p2_bias_na ) ||
+         !std::isfinite( cfg.tau_syn_ms ) || cfg.tau_syn_ms < 0.0 )
     {
         return make_status( Errc::Invalid, "learnability_probe_invalid_cfg" );
     }
@@ -786,6 +978,11 @@ inline Status run_full_learnability_probe( const std::vector<uint8_t>& gen0_byte
     if ( !s4.ok() )
     {
         return s4;
+    }
+    const Status sr = run_runaway_check( gen0_bytes, layout, cfg, rep.active_neurons, rep.runaway );
+    if ( !sr.ok() )
+    {
+        return sr;
     }
     out = std::move( rep );
     return {};
@@ -965,33 +1162,48 @@ inline void write_stats_json( std::ostream& os, const SampleStats& st )
        << ",\"ci95_low\":" << st.ci95_low << ",\"ci95_high\":" << st.ci95_high << "}";
 }
 
-inline void write_p1_json( std::ostream& os, const P1Report& p1 )
+inline void write_p1_points_json( std::ostream& os, const P1Report& p1 )
 {
-    os << "  \"p1\": {\n"
-       << "    \"measured\": {\n"
-       << "      \"strictly_monotonic\": " << json_bool( p1.strictly_monotonic ) << ",\n"
-       << "      \"non_decreasing\": " << json_bool( p1.non_decreasing ) << ",\n"
-       << "      \"points\": [";
+    os << "[";
     for ( std::size_t i = 0u; i < p1.points.size(); ++i )
     {
         if ( i > 0u )
         {
             os << ",";
         }
-        os << "{\"weight\":" << p1.points[i].weight << ",\"stats\":";
+        os << R"({"weight":)" << p1.points[i].weight << R"(,"stats":)";
         write_stats_json( os, p1.points[i].stats );
-        os << ",\"input_stats\":";
+        os << R"(,"input_stats":)";
         write_stats_json( os, p1.points[i].input_stats );
         os << "}";
     }
-    os << "]\n    },\n"
-       << "    \"threshold\": \"strictly_monotonic == true\",\n"
-       << "    \"passed\": " << json_bool( p1.pass ) << "\n"
-       << "  },\n";
+    os << "]";
+}
+
+inline void write_p1_json( std::ostream& os, const P1Report& p1 )
+{
+    const bool degen = p1_has_degenerate_ci( p1 );
+    os << "  \"p1\": {\n"
+       << "    \"measured\": {\n"
+       << "      \"strictly_monotonic\": " << json_bool( p1.strictly_monotonic ) << ",\n"
+       << "      \"non_decreasing\": " << json_bool( p1.non_decreasing ) << ",\n"
+       << "      \"points\": ";
+    write_p1_points_json( os, p1 );
+    os << "\n    },\n"
+       << R"(    "threshold": "strictly_monotonic == true",)" << "\n"
+       << "    \"passed\": " << json_bool( p1.pass ) << ",\n"
+       << "    \"degenerate_ci\": " << json_bool( degen );
+    if ( degen )
+    {
+        os << ",\n    \"ci_note\": ";
+        write_json_escaped( os, kDegenerateCiNote );
+    }
+    os << "\n  },\n";
 }
 
 inline void write_p2_json( std::ostream& os, const P2Report& p2 )
 {
+    const bool degen = p2_has_degenerate_ci( p2 );
     os << "  \"p2\": {\n"
        << "    \"measured\": {\n"
        << "      \"bias_na\": " << p2.bias_na << ",\n"
@@ -1006,9 +1218,15 @@ inline void write_p2_json( std::ostream& os, const P2Report& p2 )
     os << ",\n      \"input_stats_049\": ";
     write_stats_json( os, p2.input_stats_049 );
     os << "\n    },\n"
-       << "    \"threshold\": \"ci_disjoint && mean_increased\",\n"
-       << "    \"passed\": " << json_bool( p2.pass ) << "\n"
-       << "  },\n";
+       << R"(    "threshold": "ci_disjoint && mean_increased",)" << "\n"
+       << "    \"passed\": " << json_bool( p2.pass ) << ",\n"
+       << "    \"degenerate_ci\": " << json_bool( degen );
+    if ( degen )
+    {
+        os << ",\n    \"ci_note\": ";
+        write_json_escaped( os, kDegenerateCiNote );
+    }
+    os << "\n  },\n";
 }
 
 inline void write_p3_json( std::ostream& os, const P3Report& p3 )
@@ -1024,31 +1242,34 @@ inline void write_p3_json( std::ostream& os, const P3Report& p3 )
         {
             os << ",";
         }
-        os << "{\"bias_na\":" << pt.bias_na
-           << ",\"informational_only\":" << json_bool( pt.informational_only )
-           << ",\"no_stim_spikes\":" << pt.no_stim_spikes
-           << ",\"no_stim_input_spikes\":" << pt.no_stim_input_spikes
-           << ",\"silent_without_stim\":" << json_bool( pt.silent_without_stim )
-           << ",\"p1_pass\":" << json_bool( pt.p1.pass )
-           << ",\"p1_non_decreasing\":" << json_bool( pt.p1.non_decreasing )
-           << ",\"p2_pass\":" << json_bool( pt.p2.pass )
-           << ",\"mean_045\":" << pt.p2.stats_045.mean
-           << ",\"mean_049\":" << pt.p2.stats_049.mean
-           << ",\"input_mean_045\":" << pt.p2.input_stats_045.mean
-           << ",\"input_mean_049\":" << pt.p2.input_stats_049.mean << "}";
+        os << R"({"bias_na":)" << pt.bias_na
+           << R"(,"informational_only":)" << json_bool( pt.informational_only )
+           << R"(,"no_stim_spikes":)" << pt.no_stim_spikes
+           << R"(,"no_stim_input_spikes":)" << pt.no_stim_input_spikes
+           << R"(,"silent_without_stim":)" << json_bool( pt.silent_without_stim )
+           << R"(,"p1_pass":)" << json_bool( pt.p1.pass )
+           << R"(,"p1_non_decreasing":)" << json_bool( pt.p1.non_decreasing )
+           << R"(,"p2_pass":)" << json_bool( pt.p2.pass )
+           << R"(,"mean_045":)" << pt.p2.stats_045.mean
+           << R"(,"mean_049":)" << pt.p2.stats_049.mean
+           << R"(,"input_mean_045":)" << pt.p2.input_stats_045.mean
+           << R"(,"input_mean_049":)" << pt.p2.input_stats_049.mean
+           << R"(,"p1_points":)";
+        write_p1_points_json( os, pt.p1 );
+        os << "}";
     }
     os << "]\n    },\n"
-       << "    \"threshold\": \"exists bias_na < 8.0 nA with silent_without_stim && p2.pass\",\n"
+       << R"(    "threshold": "exists bias_na < 8.0 nA with silent_without_stim && p2.pass",)" << "\n"
        << "    \"passed\": " << json_bool( p3.pass ) << "\n"
        << "  },\n";
 }
 
 inline void write_p4_sit_json( std::ostream& os, const P4SituationStats& sit )
 {
-    os << "{\"hits\":" << sit.hits << ",\"trials\":" << sit.trials
-       << ",\"rate\":" << sit.rate << ",\"wilson_low\":" << sit.wilson_low
-       << ",\"wilson_high\":" << sit.wilson_high
-       << ",\"mode_action\":" << static_cast<int>( sit.mode_action ) << "}";
+    os << R"({"hits":)" << sit.hits << R"(,"trials":)" << sit.trials
+       << R"(,"rate":)" << sit.rate << R"(,"wilson_low":)" << sit.wilson_low
+       << R"(,"wilson_high":)" << sit.wilson_high
+       << R"(,"mode_action":)" << static_cast<int>( sit.mode_action ) << "}";
 }
 
 inline void write_p4_json( std::ostream& os, const P4Report& p4 )
@@ -1071,6 +1292,50 @@ inline void write_p4_json( std::ostream& os, const P4Report& p4 )
        << "    \"passed\": " << json_bool( p4.pass ) << ",\n"
        << R"(    "wilson_note": "deterministic repeated evaluation (identical calls); )"
        << "Wilson 95% CI is degenerate and not a stochastic sampling interval\"\n"
+       << "  },\n";
+}
+
+inline void write_json_number( std::ostream& os, const double v )
+{
+    if ( !std::isfinite( v ) )
+    {
+        os << "null";
+        return;
+    }
+    os << v;
+}
+
+inline void write_runaway_regime_json( std::ostream& os, const RunawayRegimeReport& r )
+{
+    os << R"({"weight":)" << r.weight
+       << R"(,"stim_ticks":)" << r.stim_ticks
+       << R"(,"post_stim_ticks":)" << r.post_stim_ticks
+       << R"(,"tail_ticks":)" << r.tail_ticks
+       << R"(,"stim_spikes":)" << r.stim_spikes
+       << R"(,"post_spikes":)" << r.post_spikes
+       << R"(,"tail_spikes":)" << r.tail_spikes
+       << R"(,"peak_rate_hz_stim":)";
+    write_json_number( os, r.peak_rate_hz_stim );
+    os << R"(,"peak_rate_hz_post":)";
+    write_json_number( os, r.peak_rate_hz_post );
+    os << R"(,"invariant_flags":)" << r.invariant_flags
+       << R"(,"max_abs_vm_mv":)";
+    write_json_number( os, r.max_abs_vm_mv );
+    os << R"(,"runaway":)" << json_bool( r.runaway ) << "}";
+}
+
+inline void write_runaway_json( std::ostream& os, const RunawayCheckReport& r )
+{
+    os << "  \"runaway_check\": {\n"
+       << "    \"tau_syn_ms\": " << r.tau_syn_ms << ",\n"
+       << "    \"charge_scale_factor\": ";
+    write_json_number( os, r.charge_scale_factor );
+    os << ",\n"
+       << "    \"default_weight\": ";
+    write_runaway_regime_json( os, r.default_weight );
+    os << ",\n    \"high_weight\": ";
+    write_runaway_regime_json( os, r.high_weight );
+    os << ",\n    \"any_runaway\": " << json_bool( r.any_runaway ) << "\n"
        << "  }\n";
 }
 
@@ -1094,6 +1359,7 @@ inline void format_learnability_json( const ProbeReport& rep,
        << ",\n  \"trials\": " << cfg.trials
        << ",\n  \"fused_k\": " << cfg.fused_k
        << ",\n  \"dt_ms\": " << cfg.dt_ms
+       << ",\n  \"tau_syn_ms\": " << cfg.tau_syn_ms
        << ",\n  \"input_current_na\": " << cfg.input_current_na
        << ",\n  \"jitter_frac\": " << cfg.jitter_frac
        << ",\n  \"p2_bias_na\": " << cfg.p2_bias_na
@@ -1105,6 +1371,7 @@ inline void format_learnability_json( const ProbeReport& rep,
     write_p2_json( os, rep.p2 );
     write_p3_json( os, rep.p3 );
     write_p4_json( os, rep.p4 );
+    write_runaway_json( os, rep.runaway );
     os << "}\n";
 }
 

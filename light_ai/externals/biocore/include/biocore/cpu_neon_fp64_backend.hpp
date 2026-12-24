@@ -175,6 +175,7 @@ namespace biocore
         std::vector<double> pre_trace {};
         std::vector<uint64_t> d_ring {};
         std::vector<double> grn_matrix {};
+        std::vector<double> comp_i_syn {};
         NeuromodulatorState mods {};
         BgState bg_state {};
         uint32_t delay_ring_cursor = 0u;
@@ -262,6 +263,10 @@ namespace biocore
 
         // Sleep consolidation FP64 ion renormalization hook.
         void run_sleep_ion_renormalize( double out_delta_mol[kIonCount] ) noexcept;
+
+        // CPU-only opt-in exponential synaptic current decay (0.0 = OFF, bit-exact default).
+        Status set_synaptic_decay_tau_ms( double tau_ms ) noexcept;
+        double synaptic_decay_tau_ms() const noexcept { return tau_syn_ms_; }
 
         StateDigest compute_state_digest() const noexcept;
 
@@ -364,6 +369,7 @@ namespace biocore
         Status add_retina_currents( int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
         Status prepare_ext_currents( const SensorySpikeBatch& spikes, int retina_y8_dma_fd, int retina_release_fence_fd ) noexcept;
         void tally_faulted_compartments( BioInvariantTelemetry& tel ) const noexcept;
+        bool rollback_sizes_match( const CpuRollbackState& snap ) const noexcept;
 
     private:
         bool initialized_ = false;
@@ -378,6 +384,7 @@ namespace biocore
         uint64_t tick_count_ = 0uLL;
         uint64_t init_generation_ = 0uLL;
         double last_dt_ms_ = 0.05;
+        double tau_syn_ms_ = 0.0;
         uint32_t last_fused_k_ = 10u;
 
         std::array<double, kIonCount> m_total_ref_mol_{};

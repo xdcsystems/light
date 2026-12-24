@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # scripts/board_probes.sh
-# Runs read-only on-board measurement probes (PR-PROBE-01 learnability_probe)
+# Runs read-only on-board measurement probes (PR-PROBE-02 learnability_probe
+# with decaying synaptic current tau_syn_ms in {2, 5, 10} ms, CPU-only, opt-in)
 # via scripts/a76_slot.sh (BUILD_ON_A76=auto|1|0) and writes atomic
-# learnability.json + learnability_probe_gen0.md into BOARD_PROBE_OUT_DIR.
+# learnability_tau{2,5,10}ms.{json,md} into BOARD_PROBE_OUT_DIR.
 # Never opens, modifies, or writes production A/B slots.
 set -euo pipefail
 
@@ -33,9 +34,8 @@ GEN0_SEED="${PROBE_GEN0_SEED:-0x2026122400000001}"
 TRIALS="${PROBE_TRIALS:-100}"
 WARMUP_TICKS="${PROBE_WARMUP_TICKS:-1000}"
 TICKS_PER_TRIAL="${PROBE_TICKS_PER_TRIAL:-400}"
+TAU_LIST="${PROBE_TAU_SYN_LIST:-2 5 10}"
 
-OUT_JSON="$OUT_DIR/learnability.json"
-OUT_MD="$OUT_DIR/learnability_probe_gen0.md"
 TMP_JSON=""
 TMP_MD=""
 
@@ -44,33 +44,44 @@ cleanup() {
 }
 trap cleanup EXIT
 
-TMP_JSON="$(mktemp "$OUT_DIR/.learnability.json.XXXXXX")"
-TMP_MD="$(mktemp "$OUT_DIR/.learnability_probe_gen0.XXXXXX")"
-
 HEAD_SHA="$(git -C "$PROJ_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 RUN_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ARCH="$(uname -m)"
 
-{
-    printf '# PR-PROBE-01 On-Board Learnability Probe Report\n\n'
-    printf -- '- Timestamp (UTC): `%s`\n' "$RUN_UTC"
-    printf -- '- Architecture: `%s`\n' "$ARCH"
-    printf -- '- Git HEAD: `%s`\n' "$HEAD_SHA"
-    printf -- '- Seed: `%s` (in-memory gen-0 copy; A/B slots untouched)\n' "$GEN0_SEED"
-    printf -- '- Trials: `%s`, Warmup Ticks: `%s`, Measure Ticks/Trial: `%s`\n' \
-        "$TRIALS" "$WARMUP_TICKS" "$TICKS_PER_TRIAL"
-    printf -- '- A76 Pinning (`BUILD_ON_A76`): `%s`\n\n' "${BUILD_ON_A76:-0}"
-    printf '```text\n'
-    ${LAUNCH:+"$LAUNCH"} "$PROBE_BIN" \
-        --seed "$GEN0_SEED" \
-        --trials "$TRIALS" \
-        --warmup-ticks "$WARMUP_TICKS" \
-        --ticks-per-trial "$TICKS_PER_TRIAL" \
-        --commit "$HEAD_SHA" \
-        --json-out "$TMP_JSON"
-    printf '```\n'
-} > "$TMP_MD"
+for TAU in $TAU_LIST; do
+    TAU_TAG="${TAU//./p}"
+    OUT_JSON="$OUT_DIR/learnability_tau${TAU_TAG}ms.json"
+    OUT_MD="$OUT_DIR/learnability_tau${TAU_TAG}ms.md"
 
-mv -f "$TMP_JSON" "$OUT_JSON"
-mv -f "$TMP_MD" "$OUT_MD"
-echo "board_probes: wrote $OUT_JSON ($(wc -c < "$OUT_JSON") bytes) and $OUT_MD ($(wc -c < "$OUT_MD") bytes)"
+    TMP_JSON="$(mktemp "$OUT_DIR/.learnability_tau${TAU_TAG}ms.json.XXXXXX")"
+    TMP_MD="$(mktemp "$OUT_DIR/.learnability_tau${TAU_TAG}ms.md.XXXXXX")"
+
+    {
+        printf '# PR-PROBE-02 On-Board Learnability Probe Report (tau_syn_ms=%s ms)\n\n' "$TAU"
+        printf -- '- Timestamp (UTC): `%s`\n' "$RUN_UTC"
+        printf -- '- Architecture: `%s`\n' "$ARCH"
+        printf -- '- Git HEAD: `%s`\n' "$HEAD_SHA"
+        printf -- '- Synaptic Decay (`tau_syn_ms`): `%s` ms (CPU-only, opt-in; production default OFF)\n' "$TAU"
+        printf -- '- Seed: `%s` (in-memory gen-0 copy; A/B slots untouched)\n' "$GEN0_SEED"
+        printf -- '- Trials: `%s`, Warmup Ticks: `%s`, Measure Ticks/Trial: `%s`\n' \
+            "$TRIALS" "$WARMUP_TICKS" "$TICKS_PER_TRIAL"
+        printf -- '- A76 Pinning (`BUILD_ON_A76`): `%s`\n\n' "${BUILD_ON_A76:-0}"
+        printf '```text\n'
+        ${LAUNCH:+"$LAUNCH"} "$PROBE_BIN" \
+            --seed "$GEN0_SEED" \
+            --trials "$TRIALS" \
+            --warmup-ticks "$WARMUP_TICKS" \
+            --ticks-per-trial "$TICKS_PER_TRIAL" \
+            --tau-syn-ms "$TAU" \
+            --commit "$HEAD_SHA" \
+            --json-out "$TMP_JSON"
+        printf '```\n'
+    } > "$TMP_MD"
+
+    chmod 0644 "$TMP_JSON" "$TMP_MD"
+    mv -f "$TMP_JSON" "$OUT_JSON"
+    mv -f "$TMP_MD" "$OUT_MD"
+    TMP_JSON=""
+    TMP_MD=""
+    echo "board_probes: wrote $OUT_JSON ($(wc -c < "$OUT_JSON") bytes) and $OUT_MD ($(wc -c < "$OUT_MD") bytes)"
+done

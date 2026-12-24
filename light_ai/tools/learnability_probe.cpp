@@ -113,6 +113,16 @@ bool apply_value_opt( const std::string_view arg, const std::string_view val, Cl
     {
         return parse_double_opt( val, out.cfg.p2_bias_na );
     }
+    if ( arg == "--tau-syn-ms" )
+    {
+        double parsed = 0.0;
+        if ( !parse_double_opt( val, parsed ) || !std::isfinite( parsed ) || parsed < 0.0 )
+        {
+            return false;
+        }
+        out.cfg.tau_syn_ms = ( parsed == 0.0 ) ? 0.0 : parsed;
+        return true;
+    }
     if ( arg == "--input-na" )
     {
         return parse_double_opt( val, out.cfg.input_current_na );
@@ -162,7 +172,7 @@ void print_usage( std::ostream& os )
 {
     os << "Usage: learnability_probe [--bion <gen0_copy.bion> | --seed <u64>] "
        << "[--trials N] [--warmup-ticks W] [--ticks-per-trial T] "
-       << "[--bias-na X] [--input-na X] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
+       << "[--bias-na X] [--input-na X] [--tau-syn-ms X] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
 std::string format_seed_hex( const uint64_t seed )
@@ -211,6 +221,10 @@ void print_p1_section( std::ostream& os, const learnability_probe::ProbeReport& 
            << " ci95=[" << pt.stats.ci95_low << ", " << pt.stats.ci95_high
            << "] in_mean=" << pt.input_stats.mean << " n=" << pt.stats.n << "\n";
     }
+    if ( learnability_probe::p1_has_degenerate_ci( rep.p1 ) )
+    {
+        os << "  note: " << learnability_probe::kDegenerateCiNote << "\n";
+    }
     os << "  P1_VERDICT: " << pass_fail_label( rep.p1.pass )
        << " (strictly_monotonic=" << flag_bit( rep.p1.strictly_monotonic )
        << " non_decreasing=" << flag_bit( rep.p1.non_decreasing ) << ")\n\n";
@@ -225,6 +239,10 @@ void print_p2_section( std::ostream& os, const learnability_probe::P2Report& p2 
     os << "  w=0.49 -> mean=" << p2.stats_049.mean << " ci95=["
        << p2.stats_049.ci95_low << ", " << p2.stats_049.ci95_high
        << "] in_mean=" << p2.input_stats_049.mean << "\n";
+    if ( learnability_probe::p2_has_degenerate_ci( p2 ) )
+    {
+        os << "  note: " << learnability_probe::kDegenerateCiNote << "\n";
+    }
     os << "  P2_VERDICT: " << pass_fail_label( p2.pass )
        << " (ci_disjoint=" << flag_bit( p2.ci_disjoint )
        << " mean_increased=" << flag_bit( p2.mean_increased ) << ")\n\n";
@@ -245,6 +263,12 @@ void print_p3_section( std::ostream& os, const learnability_probe::P3Report& p3 
            << " p2_pass=" << flag_bit( pt.p2.pass )
            << " m045=" << pt.p2.stats_045.mean << " m049=" << pt.p2.stats_049.mean
            << " in045=" << pt.p2.input_stats_045.mean << " in049=" << pt.p2.input_stats_049.mean << "\n";
+        os << "    p1_means:";
+        for ( const auto& wp : pt.p1.points )
+        {
+            os << " w=" << wp.weight << ":" << wp.stats.mean << "(in=" << wp.input_stats.mean << ")";
+        }
+        os << "\n";
     }
     os << "  P3_VERDICT: " << pass_fail_label( p3.pass );
     if ( p3.pass )
@@ -274,15 +298,34 @@ void print_p4_section( std::ostream& os, const learnability_probe::P4Report& p4 
     os << "  P4_VERDICT: " << pass_fail_label( p4.pass ) << "\n";
 }
 
+void print_runaway_regime( std::ostream& os, const char* const label, const learnability_probe::RunawayRegimeReport& r )
+{
+    os << "  " << label << " (w=" << r.weight << "): stim_spikes=" << r.stim_spikes
+       << " post_spikes=" << r.post_spikes << " tail_10ms_spikes=" << r.tail_spikes
+       << " peak_hz_stim=" << r.peak_rate_hz_stim << " peak_hz_post=" << r.peak_rate_hz_post
+       << " flags=" << r.invariant_flags << " max_abs_vm=" << r.max_abs_vm_mv
+       << " runaway=" << flag_bit( r.runaway ) << "\n";
+}
+
+void print_runaway_section( std::ostream& os, const learnability_probe::RunawayCheckReport& r )
+{
+    os << "\n[RUNAWAY] Self-Excitation Stability Check (tau_syn_ms=" << r.tau_syn_ms
+       << " charge_scale=" << r.charge_scale_factor << "x, all neurons, bias=0.0 nA):\n";
+    print_runaway_regime( os, "default_w", r.default_weight );
+    print_runaway_regime( os, "high_w", r.high_weight );
+    os << "  RUNAWAY_VERDICT: " << ( r.any_runaway ? "RUNAWAY_DETECTED" : "STABLE" ) << "\n";
+}
+
 void print_report( std::ostream& os,
                    const learnability_probe::ProbeReport& rep,
                    const learnability_probe::ProbeConfig& cfg,
                    const learnability_probe::ProbeJsonMeta& meta )
 {
     os << std::fixed << std::setprecision( 4 );
-    os << "PR-PROBE-01 Learnability Probe (da_stdp_gate=0, A/B slots untouched)\n";
+    os << "PR-PROBE-02 Learnability Probe (da_stdp_gate=0, CPU-only, A/B slots untouched)\n";
     os << "Meta: commit=" << meta.commit << " seed=" << meta.seed
        << " gen0_sha256=" << meta.gen0_sha256
+       << " tau_syn_ms=" << cfg.tau_syn_ms
        << " warmup_ticks=" << cfg.warmup_ticks
        << " ticks_per_trial=" << cfg.ticks_per_trial
        << " duration_sec=" << meta.duration_sec << "\n";
@@ -292,6 +335,7 @@ void print_report( std::ostream& os,
     print_p2_section( os, rep.p2 );
     print_p3_section( os, rep.p3 );
     print_p4_section( os, rep.p4 );
+    print_runaway_section( os, rep.runaway );
 }
 
 bool write_json_file( const std::string& path,
@@ -324,6 +368,11 @@ int main( const int argc, char* const* const argv )
     {
         print_usage( std::cout );
         return kExitOk;
+    }
+    if ( !opts.json_out_path.empty() && learnability_probe::is_forbidden_ab_slot_path( opts.json_out_path ) )
+    {
+        std::cerr << "error: refusing to write json output to production A/B slot path\n";
+        return kExitBadCli;
     }
 
     const PerfClock::time_point t0 = PerfClock::now();

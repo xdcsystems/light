@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -199,6 +200,11 @@ void test_probe_runs_deterministically_and_formats_json( TestRun& t )
     CHECK( t, json.find( "\"input_stats\":" ) != std::string::npos );
     CHECK( t, json.find( "\"input_stats_045\":" ) != std::string::npos );
     CHECK( t, json.find( "\"no_stim_input_spikes\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"tau_syn_ms\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"degenerate_ci\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"p1_points\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"runaway_check\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"charge_scale_factor\":" ) != std::string::npos );
 
     // Reject invalid config fail-closed without mutating output.
     learnability_probe::ProbeConfig bad_cfg {};
@@ -235,10 +241,94 @@ void test_p4_quiet_watch_mode_action( TestRun& t )
 
 }  // namespace
 
+void test_synaptic_decay_invariance_and_rollback( TestRun& t )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000017uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    // 1. Fail-closed validation on negative / NaN / Inf tau_syn_ms; -0.0 normalizes to 0.0.
+    biocore::CpuNeonFp64Backend be_def;
+    biocore::CpuNeonFp64Backend be_zero;
+    CHECK( t, be_def.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    CHECK( t, be_zero.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    CHECK( t, !be_zero.set_synaptic_decay_tau_ms( -1.0 ).ok() );
+    CHECK( t, !be_zero.set_synaptic_decay_tau_ms( std::numeric_limits<double>::quiet_NaN() ).ok() );
+    CHECK( t, !be_zero.set_synaptic_decay_tau_ms( std::numeric_limits<double>::infinity() ).ok() );
+    CHECK( t, be_zero.synaptic_decay_tau_ms() == 0.0 );
+    CHECK( t, be_zero.set_synaptic_decay_tau_ms( -0.0 ).ok() );
+    CHECK( t, be_zero.synaptic_decay_tau_ms() == 0.0 );
+
+    // 2. tau_syn_ms == 0.0 is bit-exact with untouched default backend.
+    const learnability_probe::GroupLayout layout =
+        learnability_probe::build_canonical_group_layout( be_def.active_neurons(), be_def.active_synapses() );
+    std::vector<uint16_t> idx;
+    std::vector<float> cur;
+    learnability_probe::build_stim_buffers( layout, true, 15.0, 6.0, idx, cur );
+    const biocore::SensorySpikeBatch batch { idx.data(), idx.size(), cur.data(), cur.size() };
+    const learnability_probe::ProbeConfig pcfg {};
+    const biocore::FastStepConfig fcfg = learnability_probe::make_readonly_step_config( pcfg );
+    biocore::FastStepMetrics m_def {};
+    biocore::FastStepMetrics m_zero {};
+    for ( int k = 0; k < 20; ++k )
+    {
+        CHECK( t, be_def.step_fused( fcfg, batch, -1, -1, m_def ).ok() );
+        CHECK( t, be_zero.step_fused( fcfg, batch, -1, -1, m_zero ).ok() );
+    }
+    CHECK_EQ( t, be_def.compute_state_digest().fnv1a_64, be_zero.compute_state_digest().fnv1a_64 );
+
+    // 3. tau_syn_ms == 5.0 changes dynamics vs 0.0 and preserves bit-exact rollback snapshot parity.
+    biocore::CpuNeonFp64Backend be_tau;
+    CHECK( t, be_tau.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    CHECK( t, be_tau.set_synaptic_decay_tau_ms( 5.0 ).ok() );
+    for ( int k = 0; k < 20; ++k )
+    {
+        CHECK( t, be_tau.step_fused( fcfg, batch, -1, -1, m_zero ).ok() );
+    }
+    CHECK( t, be_tau.compute_state_digest().fnv1a_64 != be_def.compute_state_digest().fnv1a_64 );
+    biocore::CpuRollbackState rb {};
+    CHECK( t, be_tau.init_rollback_state( rb ).ok() );
+    be_tau.capture_rollback_state( rb );
+    const uint64_t digest_at_cap = be_tau.compute_state_digest().fnv1a_64;
+    for ( int k = 0; k < 10; ++k )
+    {
+        CHECK( t, be_tau.step_fused( fcfg, batch, -1, -1, m_zero ).ok() );
+    }
+    const uint64_t digest_after_10_a = be_tau.compute_state_digest().fnv1a_64;
+    CHECK( t, be_tau.restore_rollback_state( rb ).ok() );
+    CHECK_EQ( t, be_tau.compute_state_digest().fnv1a_64, digest_at_cap );
+    for ( int k = 0; k < 10; ++k )
+    {
+        CHECK( t, be_tau.step_fused( fcfg, batch, -1, -1, m_zero ).ok() );
+    }
+    CHECK_EQ( t, be_tau.compute_state_digest().fnv1a_64, digest_after_10_a );
+
+    // 4. ProbeConfig rejects negative tau_syn_ms fail-closed; runaway check computes ~100.5x charge scale at 5 ms.
+    learnability_probe::ProbeConfig bad_tau {};
+    bad_tau.tau_syn_ms = -0.5;
+    learnability_probe::ProbeReport untouched {};
+    untouched.active_neurons = 99u;
+    CHECK( t, !learnability_probe::run_full_learnability_probe( gen0_bytes, bad_tau, untouched ).ok() );
+    CHECK_EQ( t, untouched.active_neurons, 99u );
+
+    learnability_probe::ProbeConfig run_cfg {};
+    run_cfg.warmup_ticks = 20u;
+    run_cfg.ticks_per_trial = 40u;
+    run_cfg.tau_syn_ms = 5.0;
+    learnability_probe::RunawayCheckReport rrep {};
+    CHECK( t, learnability_probe::run_runaway_check( gen0_bytes, layout, run_cfg, 256u, rrep ).ok() );
+    CHECK( t, std::fabs( rrep.charge_scale_factor - 100.5008 ) < 0.01 );
+    CHECK_EQ( t, rrep.default_weight.invariant_flags, 0u );
+    CHECK_EQ( t, rrep.high_weight.invariant_flags, 0u );
+}
+
 void test_learnability_probe( TestRun& t )
 {
     test_slot_guard_and_stats_math( t );
     test_warmup_window_and_delay_ring_guards( t );
     test_p4_quiet_watch_mode_action( t );
     test_probe_runs_deterministically_and_formats_json( t );
+    test_synaptic_decay_invariance_and_rollback( t );
 }
