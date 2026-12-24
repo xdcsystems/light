@@ -387,7 +387,9 @@ namespace light_ai::curiosity
             }
             if ( is_redirect_status( reply.http_status ) )
             {
-                if ( hop == max_hops || reply.location_header.empty() )
+                core::ParsedCuriosityUrl next_url{};
+                if ( hop == max_hops || reply.location_header.empty() ||
+                     !core::resolve_curiosity_redirect_url( parsed, reply.location_header, next_url ).ok() )
                 {
                     return encode_rejected_frame(
                         req_id,
@@ -396,11 +398,12 @@ namespace light_ai::curiosity
                         reply.http_status,
                         out_resp_frame );
                 }
-                current_url = reply.location_header;
+                current_url = "https://" + next_url.host + next_url.path_query;
                 out_redirected = true;
                 return Status{};
             }
-            return finalize_clean_response( cfg, req_id, cmd, hop, current_url, reply, out_resp_frame );
+            const std::string canonical_final_url = "https://" + parsed.host + parsed.path_query;
+            return finalize_clean_response( cfg, req_id, cmd, hop, canonical_final_url, reply, out_resp_frame );
         }
 
         enum class RecvOutcome : uint8_t

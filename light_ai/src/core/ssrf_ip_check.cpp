@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "core/ssrf_ip_check.hpp"
 
@@ -36,6 +37,13 @@ namespace light_ai::core
             return ( ip & mask ) == ( net & mask );
         }
 
+        constexpr bool is_ascii_alpha( const char c ) noexcept
+        {
+            return ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' );
+        }
+
+        constexpr bool is_ascii_digit( const char c ) noexcept { return c >= '0' && c <= '9'; }
+
         constexpr bool is_ascii_upper( const char c ) noexcept { return c >= 'A' && c <= 'Z'; }
 
         constexpr char to_ascii_lower( const char c ) noexcept
@@ -45,10 +53,7 @@ namespace light_ai::core
 
         constexpr bool is_valid_host_char( const char c ) noexcept
         {
-            const bool is_lower = ( c >= 'a' && c <= 'z' );
-            const bool is_upper = ( c >= 'A' && c <= 'Z' );
-            const bool is_digit = ( c >= '0' && c <= '9' );
-            return is_lower || is_upper || is_digit || c == '-' || c == '.';
+            return is_ascii_alpha( c ) || is_ascii_digit( c ) || c == '-' || c == '.';
         }
 
         bool has_forbidden_url_char( const std::string_view raw_url ) noexcept
@@ -57,6 +62,141 @@ namespace light_ai::core
                 const auto u = static_cast<unsigned char>( ch );
                 return u <= 0x20u || u == 0x7Fu || ch == '\\';
             } );
+        }
+
+        bool has_scheme_prefix( const std::string_view ref ) noexcept
+        {
+            if ( ref.empty() || !is_ascii_alpha( ref.front() ) )
+            {
+                return false;
+            }
+            for ( std::size_t i = 1u; i < ref.size(); ++i )
+            {
+                const char c = ref[i];
+                if ( c == ':' )
+                {
+                    return true;
+                }
+                if ( !is_ascii_alpha( c ) && !is_ascii_digit( c ) && c != '+' && c != '-' && c != '.' )
+                {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        void apply_dot_segment(
+            const std::string_view seg,
+            const bool has_slash,
+            std::vector<std::string_view>& segments,
+            bool& trailing_slash ) noexcept
+        {
+            if ( seg == "." )
+            {
+                trailing_slash = !has_slash;
+                return;
+            }
+            if ( seg == ".." )
+            {
+                if ( !segments.empty() )
+                {
+                    segments.pop_back();
+                }
+                trailing_slash = !has_slash;
+                return;
+            }
+            segments.push_back( seg );
+            trailing_slash = false;
+        }
+
+        std::string join_path_segments(
+            const std::vector<std::string_view>& segments,
+            const bool trailing_slash,
+            const std::size_t reserve_hint ) noexcept
+        {
+            std::string out = "/";
+            out.reserve( reserve_hint + 1u );
+            for ( std::size_t i = 0u; i < segments.size(); ++i )
+            {
+                if ( i > 0u )
+                {
+                    out.push_back( '/' );
+                }
+                out.append( segments[i] );
+            }
+            if ( trailing_slash && !segments.empty() )
+            {
+                out.push_back( '/' );
+            }
+            return out;
+        }
+
+        std::string remove_dot_segments( const std::string_view raw_path ) noexcept
+        {
+            std::vector<std::string_view> segments;
+            bool trailing_slash = false;
+            std::size_t pos = ( !raw_path.empty() && raw_path.front() == '/' ) ? 1u : 0u;
+            while ( pos <= raw_path.size() )
+            {
+                if ( pos == raw_path.size() )
+                {
+                    trailing_slash = true;
+                    break;
+                }
+                const std::size_t slash = raw_path.find( '/', pos );
+                const bool has_slash = ( slash != std::string_view::npos );
+                const std::string_view seg = has_slash ? raw_path.substr( pos, slash - pos ) : raw_path.substr( pos );
+                apply_dot_segment( seg, has_slash, segments, trailing_slash );
+                if ( !has_slash )
+                {
+                    break;
+                }
+                pos = slash + 1u;
+            }
+            return join_path_segments( segments, trailing_slash, raw_path.size() );
+        }
+
+        std::string normalize_path_query( const std::string_view raw_pq ) noexcept
+        {
+            const std::size_t q_pos = raw_pq.find( '?' );
+            const std::string_view raw_path = ( q_pos == std::string_view::npos ) ? raw_pq : raw_pq.substr( 0u, q_pos );
+            const std::string_view raw_query = ( q_pos == std::string_view::npos ) ? std::string_view{} : raw_pq.substr( q_pos );
+            std::string normalized = remove_dot_segments( raw_path );
+            normalized.append( raw_query );
+            return normalized;
+        }
+
+        std::string_view extract_path_only( const std::string_view path_query ) noexcept
+        {
+            const std::size_t q_pos = path_query.find( '?' );
+            return ( q_pos == std::string_view::npos ) ? path_query : path_query.substr( 0u, q_pos );
+        }
+
+        std::string resolve_relative_path_query(
+            const std::string_view base_path_query,
+            const std::string_view ref_no_frag ) noexcept
+        {
+            if ( ref_no_frag.empty() )
+            {
+                return normalize_path_query( base_path_query );
+            }
+            if ( ref_no_frag.front() == '?' )
+            {
+                std::string merged( extract_path_only( base_path_query ) );
+                merged.append( ref_no_frag );
+                return normalize_path_query( merged );
+            }
+            if ( ref_no_frag.front() == '/' )
+            {
+                return normalize_path_query( ref_no_frag );
+            }
+            const std::string_view base_path = extract_path_only( base_path_query );
+            const std::size_t last_slash = base_path.rfind( '/' );
+            const std::string_view base_dir =
+                ( last_slash == std::string_view::npos ) ? std::string_view( "/" ) : base_path.substr( 0u, last_slash + 1u );
+            std::string merged( base_dir );
+            merged.append( ref_no_frag );
+            return normalize_path_query( merged );
         }
 
         bool parse_strict_ipv4( const std::string_view s, uint32_t& out_host_order ) noexcept
@@ -386,21 +526,75 @@ namespace light_ai::core
             return make_status( Errc::Invalid, "curiosity_url_authority_invalid" );
         }
 
-        std::string path_query = "/";
+        std::string raw_pq = "/";
         if ( delim_pos != std::string_view::npos )
         {
             if ( without_frag[delim_pos] == '/' )
             {
-                path_query.assign( without_frag.substr( delim_pos ) );
+                raw_pq.assign( without_frag.substr( delim_pos ) );
             }
             if ( without_frag[delim_pos] == '?' )
             {
-                path_query.append( without_frag.substr( delim_pos ) );
+                raw_pq.append( without_frag.substr( delim_pos ) );
             }
         }
         out_url.host = std::move( parsed_host );
-        out_url.path_query = std::move( path_query );
+        out_url.path_query = normalize_path_query( raw_pq );
         out_url.port = parsed_port;
+        return Status{};
+    }
+
+    Status resolve_curiosity_redirect_url(
+        const ParsedCuriosityUrl& base_url,
+        const std::string_view location,
+        ParsedCuriosityUrl& out_url ) noexcept
+    {
+        constexpr std::string_view https_prefix = "https://";
+        if ( base_url.host.empty() || base_url.port != kCuriosityHttpsPort || base_url.path_query.empty() ||
+             base_url.path_query.front() != '/' || has_forbidden_url_char( base_url.host ) ||
+             has_forbidden_url_char( base_url.path_query ) )
+        {
+            return make_status( Errc::Invalid, "curiosity_redirect_base_invalid" );
+        }
+        if ( location.empty() || location.size() > kCuriosityMaxUrlBytes || has_forbidden_url_char( location ) )
+        {
+            return make_status( Errc::Invalid, "curiosity_redirect_location_invalid" );
+        }
+        if ( location.size() >= https_prefix.size() && location.substr( 0u, https_prefix.size() ) == https_prefix )
+        {
+            return parse_curiosity_https_url( location, out_url );
+        }
+        if ( location.size() >= 2u && location[0] == '/' && location[1] == '/' )
+        {
+            if ( location.size() == 2u || location[2] == '/' )
+            {
+                return make_status( Errc::Invalid, "curiosity_redirect_empty_authority" );
+            }
+            constexpr std::string_view https_scheme = "https:";
+            if ( https_scheme.size() + location.size() > kCuriosityMaxUrlBytes )
+            {
+                return make_status( Errc::Invalid, "curiosity_redirect_url_too_long" );
+            }
+            std::string candidate( https_scheme );
+            candidate.append( location );
+            return parse_curiosity_https_url( candidate, out_url );
+        }
+        if ( has_scheme_prefix( location ) )
+        {
+            return make_status( Errc::Invalid, "curiosity_redirect_non_https_scheme" );
+        }
+
+        const std::size_t hash_pos = location.find( '#' );
+        const std::string_view ref = ( hash_pos == std::string_view::npos ) ? location : location.substr( 0u, hash_pos );
+        std::string resolved_pq = resolve_relative_path_query( base_url.path_query, ref );
+        if ( https_prefix.size() + base_url.host.size() + resolved_pq.size() > kCuriosityMaxUrlBytes )
+        {
+            return make_status( Errc::Invalid, "curiosity_redirect_url_too_long" );
+        }
+
+        out_url.host = base_url.host;
+        out_url.path_query = std::move( resolved_pq );
+        out_url.port = kCuriosityHttpsPort;
         return Status{};
     }
 

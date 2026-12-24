@@ -38,8 +38,18 @@ namespace light_ai::core
     // Strict HTTPS-only URL parser for curiosity web fetching.
     // Rejects non-https schemes, userinfo ('@'), backslashes, control chars, whitespace,
     // non-443 ports, IP-literal hosts, and URLs > kCuriosityMaxUrlBytes.
-    // Strips '#fragment'. Never mutates out_url on error.
+    // Normalizes RFC 3986 dot segments and strips '#fragment'. Never mutates out_url on error.
     [[nodiscard]] Status parse_curiosity_https_url( std::string_view raw_url, ParsedCuriosityUrl& out_url ) noexcept;
+
+    // Resolves an HTTP Location redirect reference against an already-validated HTTPS base_url
+    // per RFC 3986 Section 5.2 (absolute https://, protocol-relative //host/path, root-relative /path,
+    // path-relative sub/page, ./x, ../y, query-only ?q, fragment-only #frag) with Section 5.2.4
+    // dot-segment normalization. Enforces strict HTTPS-only (port 443, no IP literals, no userinfo,
+    // no backslashes/control chars/whitespace, <= kCuriosityMaxUrlBytes). Never mutates out_url on error.
+    [[nodiscard]] Status resolve_curiosity_redirect_url(
+        const ParsedCuriosityUrl& base_url,
+        std::string_view location,
+        ParsedCuriosityUrl& out_url ) noexcept;
 
     // Matches ASCII-lowercased host against an allowlist domain entry.
     // Exact match ("en.wikipedia.org") or strict subdomain boundary (".wikipedia.org").
