@@ -17,6 +17,8 @@
 #include "audio/curiosity_client.hpp"
 #include "audio/speex_aec.hpp"
 #include "audio/vad_trigger.hpp"
+#include "audio/vocos_istft.hpp"
+#include "audio/voice_latent_bank.hpp"
 #include "audio/voice_npu_stage.hpp"
 #include "core/audio_ring.hpp"
 #include "core/log.hpp"
@@ -90,6 +92,7 @@ struct VoiceDaemonConfig
     std::string bion_state_dir {};
     std::string emmc_backup_dir {};
     std::string episodic_db_path {};
+    std::string latent_bank_path {};
     Log::Level log_level = Log::Level::Info;
     uint32_t s2s_jitter_depth = kCompanionJitterDefaultDepth;
     KwsWakeConfig kws_wake {};
@@ -105,6 +108,8 @@ struct CoreIpcVoiceTickState
     uint32_t bio_phase = 0u;
     uint32_t thermal_level = 0u;
     bool pause_voice = false;
+    ipc::CuratorDirectivePayload curator_directive {};
+    bool has_curator_directive = false;
 };
 
 struct VoiceS2sContext
@@ -126,6 +131,18 @@ struct VoiceS2sContext
     uint32_t aec_consec_bypass_speaking = 0u;
     int64_t barge_in_until_ns = 0LL;
     int64_t next_playout_ns = 0LL;
+    bool s2s_rx_active = false;
+    bool active = false;
+};
+
+struct VoiceLatentContext
+{
+    VoiceLatentBank bank {};
+    VocosIstft istft {};
+    std::array<float, kVocosHopSize> hop_buf {};
+    VocosFrameSynthFn synth_fn = nullptr;
+    void* synth_ctx = nullptr;
+    uint32_t active_gen_id = 0u;
     bool active = false;
 };
 

@@ -73,6 +73,13 @@ bool should_trigger_post_aec_barge_in( VoiceS2sContext& ctx,
 // Immediately aborts active Companion S2S playout and resets jitter/AEC/clean_vad/playout cadence on barge-in.
 void abort_s2s_on_barge_in( VoiceS2sContext& ctx, int64_t now_ns ) noexcept;
 
+// Expires elapsed barge-in cooldown, updates arbiter suppression policy, and applies barge-in abort.
+void sync_voice_arbiter_policy( VoiceS2sContext& ctx,
+                                const CoreIpcVoiceTickState& ipc_st,
+                                bool barge_in_event,
+                                int64_t now_ns,
+                                const Log& log ) noexcept;
+
 // Advances Companion S2S UDP poll, barge-in cooldown, suppression dominance, and at most one
 // paced 20 ms playout frame. Zero post-init heap allocations.
 void step_companion_s2s( VoiceS2sContext& ctx,
@@ -80,6 +87,28 @@ void step_companion_s2s( VoiceS2sContext& ctx,
                          bool barge_in_event,
                          int64_t now_ns,
                          const Log& log ) noexcept;
+
+// Initializes Producer A (VoiceLatentBank + VocosIstft) from `cfg.latent_bank_path` when non-empty.
+// Returns Ok with `ctx.active == false` when omitted. Fails closed with zero mutation on load error.
+Status init_voice_latent_context( const VoiceDaemonConfig& cfg,
+                                  VoiceLatentContext& ctx,
+                                  const Log& log ) noexcept;
+
+// Immediately aborts any active Producer A utterance and resets VocosIstft overlap-add state.
+void abort_voice_latent_utterance( VoiceLatentContext& ctx, uint64_t now_ns ) noexcept;
+
+// Idempotent shutdown for Producer A context (aborts utterance, resets VocosIstft, clears hooks).
+void shutdown_voice_latent_context( VoiceLatentContext& ctx, uint64_t now_ns ) noexcept;
+
+// Advances Producer A (VoiceLatentBank -> VocosFrameSynthFn -> VocosIstft -> VoiceProducerArbiter)
+// by at most one 256-sample 24 kHz hop per tick. Fails closed without mutating state when synth_fn
+// is absent or fails. Zero post-init heap allocations.
+Status step_voice_latent_bank( VoiceLatentContext& ctx,
+                               VoiceS2sContext& s2s,
+                               const CoreIpcVoiceTickState& ipc_st,
+                               bool barge_in_event,
+                               uint64_t now_ns,
+                               const Log& log ) noexcept;
 
 // Advances the fixed 20 ms Companion S2S playout grid without accumulating poll jitter.
 // Resynchronizes to `now_ns + 20 ms` only when lag exceeds `kVoiceS2sMaxCatchupLagNs` (60 ms).

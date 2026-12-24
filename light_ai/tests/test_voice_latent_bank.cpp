@@ -9,19 +9,25 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "audio/vocos_istft.hpp"
+#include "audio/voice_daemon_config.hpp"
+#include "audio/voice_daemon_helpers.hpp"
 #include "audio/voice_latent_bank.hpp"
 #include "check.hpp"
 #include "core/crc32c.hpp"
 #include "core/fp16.hpp"
+#include "core/log.hpp"
 #include "suites.hpp"
+#include "sys/core_ipc_shm.hpp"
 
 namespace
 {
@@ -454,6 +460,345 @@ void check_vocos_pipeline_smoke_and_zero_mutation( TestRun& t )
     CHECK( t, !bank.utterance_active() );
 }
 
+
+struct VlbMockPcm
+{
+    int open_calls = 0;
+    int close_calls = 0;
+    int drop_calls = 0;
+    bool fail_write = false;
+    std::atomic<uint64_t> writei_calls { 0uLL };
+    VlbMockPcm* self = nullptr;
+};
+
+int vlb_mock_open( const void* const ctx, void** const out, const char*, int, int )
+{
+    if ( ctx == nullptr || out == nullptr )
+        return -22;
+    VlbMockPcm* const dev = static_cast<const VlbMockPcm*>( ctx )->self;
+    if ( dev == nullptr )
+        return -22;
+    ++dev->open_calls;
+    *out = dev;
+    return 0;
+}
+
+int vlb_mock_close( const void*, void* const pcm )
+{
+    auto* const dev = static_cast<VlbMockPcm*>( pcm );
+    if ( dev != nullptr )
+        ++dev->close_calls;
+    return 0;
+}
+
+int vlb_mock_set_params( const void*, void*, int, int, unsigned int, unsigned int, int, unsigned int )
+{
+    return 0;
+}
+
+int vlb_mock_prepare( const void*, void* )
+{
+    return 0;
+}
+
+long vlb_mock_writei( const void*, void* const pcm, const void*, const unsigned long size )
+{
+    auto* const dev = static_cast<VlbMockPcm*>( pcm );
+    if ( dev == nullptr || dev->fail_write )
+        return -5;
+    dev->writei_calls.fetch_add( 1uLL, std::memory_order_relaxed );
+    return static_cast<long>( size );
+}
+
+int vlb_mock_drop( const void*, void* const pcm )
+{
+    auto* const dev = static_cast<VlbMockPcm*>( pcm );
+    if ( dev != nullptr )
+        ++dev->drop_calls;
+    return 0;
+}
+
+int vlb_mock_drain( const void*, void* )
+{
+    return 0;
+}
+
+light_ai::audio::PlaybackPcmOps make_vlb_mock_ops( VlbMockPcm& dev ) noexcept
+{
+    dev.self = &dev;
+    light_ai::audio::PlaybackPcmOps ops {};
+    ops.ctx = &dev;
+    ops.open = &vlb_mock_open;
+    ops.close = &vlb_mock_close;
+    ops.set_params = &vlb_mock_set_params;
+    ops.prepare = &vlb_mock_prepare;
+    ops.writei = &vlb_mock_writei;
+    ops.drop = &vlb_mock_drop;
+    ops.drain = &vlb_mock_drain;
+    return ops;
+}
+
+light_ai::audio::CoreIpcVoiceTickState make_speak_tick_state( const uint64_t ts_ns, const uint32_t gen_id ) noexcept
+{
+    light_ai::audio::CoreIpcVoiceTickState st {};
+    st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+    st.has_curator_directive = true;
+    st.curator_directive.ts_mono_ns = ts_ns;
+    st.curator_directive.gen_id = gen_id;
+    st.curator_directive.directive = static_cast<uint8_t>( ipc::ActionDirective::SpeakRespond );
+    st.curator_directive.tone_tag = 1u;
+    st.curator_directive.scene_tag = 1u;
+    st.curator_directive.proactive_allowed = 0u;
+    st.curator_directive.topic_hash_hint = 0uLL;
+    return st;
+}
+
+void check_producer_a_init_and_fail_closed( TestRun& t )
+{
+    std::ostringstream out_ss;
+    std::ostringstream err_ss;
+    const Log log( out_ss, err_ss );
+
+    light_ai::audio::VoiceDaemonConfig cfg {};
+    cfg.enable_aec = false;
+    VlbMockPcm dev {};
+    const light_ai::audio::PlaybackPcmOps ops = make_vlb_mock_ops( dev );
+    light_ai::audio::VoiceLatentContext latent {};
+    light_ai::audio::VoiceS2sContext s2s {};
+
+    CHECK( t, light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, !latent.active );
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, s2s, log, &ops ).ok() );
+    CHECK( t, !s2s.active );
+    CHECK_EQ( t, dev.open_calls, 0 );
+
+    cfg.latent_bank_path = "/tmp/nonexistent_vlb_pr_int_03.vlb";
+    CHECK( t, !light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, !latent.active );
+    CHECK( t, !latent.bank.loaded() );
+
+    const std::string path = "/tmp/test_vlb_int03_" + std::to_string( static_cast<long long>( ::getpid() ) ) + ".vlb";
+    const std::vector<uint8_t> valid = build_valid_bank_bytes( kLatentBankMinSlots, 3u, true );
+    VoiceLatentBank writer;
+    CHECK( t, writer.load_from_memory( valid.data(), valid.size() ).ok() );
+    CHECK( t, writer.save_to_file( path ).ok() );
+
+    cfg.latent_bank_path = path;
+    CHECK( t, light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, latent.active );
+    CHECK( t, latent.bank.loaded() );
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, s2s, log, &ops ).ok() );
+    CHECK( t, s2s.active );
+    CHECK( t, !s2s.s2s_rx_active );
+    CHECK_EQ( t, dev.open_calls, 1 );
+
+    // Fail-closed when synth_fn is null (zero mutation of bank or arbiter)
+    const uint64_t t0 = 100000000000ULL;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st = make_speak_tick_state( t0, 7u );
+    CHECK_EQ( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, false, t0, log ).code(),
+              Errc::Absent );
+    CHECK( t, !latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::Idle );
+    CHECK_EQ( t, dev.writei_calls.load(), 0uLL );
+
+    light_ai::audio::shutdown_voice_latent_context( latent, t0 );
+    light_ai::audio::shutdown_voice_s2s_context( s2s );
+    static_cast<void>( ::unlink( path.c_str() ) );
+}
+
+void check_producer_a_step_and_preemption( TestRun& t )
+{
+    std::ostringstream out_ss;
+    std::ostringstream err_ss;
+    const Log log( out_ss, err_ss );
+
+    const std::string path =
+        "/tmp/test_vlb_int03_pre_" + std::to_string( static_cast<long long>( ::getpid() ) ) + ".vlb";
+    const std::vector<uint8_t> valid = build_valid_bank_bytes( kLatentBankMinSlots, 3u, true );
+    VoiceLatentBank writer;
+    CHECK( t, writer.load_from_memory( valid.data(), valid.size() ).ok() );
+    CHECK( t, writer.save_to_file( path ).ok() );
+
+    light_ai::audio::VoiceDaemonConfig cfg {};
+    cfg.enable_aec = false;
+    cfg.latent_bank_path = path;
+    VlbMockPcm dev {};
+    const light_ai::audio::PlaybackPcmOps ops = make_vlb_mock_ops( dev );
+    light_ai::audio::VoiceLatentContext latent {};
+    light_ai::audio::VoiceS2sContext s2s {};
+    CHECK( t, light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, s2s, log, &ops ).ok() );
+
+    uint32_t synth_calls = 0u;
+    latent.synth_fn = &mock_vocos_synth;
+    latent.synth_ctx = &synth_calls;
+
+    const uint64_t t0 = 200000000000ULL;
+    std::array<float, kVocosHopSize> b_pcm {};
+    b_pcm.fill( 0.1f );
+    CHECK( t, s2s.arbiter.write_producer_b( b_pcm.data(), b_pcm.size(), static_cast<int64_t>( t0 ) ).ok() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::PlayingB );
+
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st = make_speak_tick_state( t0 + 1000000ULL, 11u );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, false, t0 + 1000000ULL, log ).ok() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::PlayingA );
+    CHECK( t, s2s.arbiter.stats().b_preempted_by_a >= 1uLL );
+    CHECK( t, s2s.arbiter.is_self_voice_active( static_cast<int64_t>( t0 + 1000000ULL ) ) );
+    CHECK_EQ( t, synth_calls, 1u );
+
+    // Step companion S2S while s2s_rx_active == false (must not disturb Producer A)
+    light_ai::audio::CoreIpcVoiceTickState idle_st {};
+    idle_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+    light_ai::audio::step_companion_s2s( s2s, idle_st, false, static_cast<int64_t>( t0 + 11000000ULL ), log );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 11000000ULL, log ).ok() );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 21000000ULL, log ).ok() );
+    CHECK_EQ( t, synth_calls, 3u );
+    CHECK( t, !latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::Idle );
+    CHECK( t, s2s.arbiter.stats().a_chunks_written >= 3uLL );
+
+    light_ai::audio::shutdown_voice_latent_context( latent, t0 + 30000000ULL );
+    light_ai::audio::shutdown_voice_s2s_context( s2s );
+    static_cast<void>( ::unlink( path.c_str() ) );
+}
+
+void check_producer_a_barge_in_suppression_and_errors( TestRun& t )
+{
+    std::ostringstream out_ss;
+    std::ostringstream err_ss;
+    const Log log( out_ss, err_ss );
+
+    const std::string path =
+        "/tmp/test_vlb_int03_bi_" + std::to_string( static_cast<long long>( ::getpid() ) ) + ".vlb";
+    const std::vector<uint8_t> valid = build_valid_bank_bytes( kLatentBankMinSlots, 4u, true );
+    VoiceLatentBank writer;
+    CHECK( t, writer.load_from_memory( valid.data(), valid.size() ).ok() );
+    CHECK( t, writer.save_to_file( path ).ok() );
+
+    light_ai::audio::VoiceDaemonConfig cfg {};
+    cfg.enable_aec = false;
+    cfg.latent_bank_path = path;
+    VlbMockPcm dev {};
+    const light_ai::audio::PlaybackPcmOps ops = make_vlb_mock_ops( dev );
+    light_ai::audio::VoiceLatentContext latent {};
+    light_ai::audio::VoiceS2sContext s2s {};
+    CHECK( t, light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, s2s, log, &ops ).ok() );
+
+    uint32_t synth_calls = 0u;
+    latent.synth_fn = &mock_vocos_synth;
+    latent.synth_ctx = &synth_calls;
+
+    const uint64_t t0 = 300000000000ULL;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st = make_speak_tick_state( t0, 21u );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, false, t0, log ).ok() );
+    CHECK( t, latent.bank.utterance_active() );
+
+    // Phase-1 barge-in abort via step_voice_latent_bank(barge_in_event=true)
+    light_ai::audio::CoreIpcVoiceTickState awake_idle {};
+    awake_idle.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, awake_idle, true, t0 + 5000000ULL, log ).ok() );
+    CHECK( t, !latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::BargeInCooldown );
+    CHECK( t, s2s.arbiter.stats().barge_in_aborts >= 1uLL );
+
+    // Expire cooldown via sync_voice_arbiter_policy (exact daemon order) and start directive on same tick
+    const uint64_t t1 = t0 + 400000000ULL;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st2 = make_speak_tick_state( t1, 22u );
+    light_ai::audio::sync_voice_arbiter_policy( s2s, ipc_st2, false, static_cast<int64_t>( t1 ), log );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st2, false, t1, log ).ok() );
+    CHECK( t, latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::PlayingA );
+
+    // Failing synth_fn preserves committed frames/writes AND releases utterance + arbiter (no wedge)
+    const uint64_t emitted_before = latent.bank.stats().frames_emitted;
+    const uint64_t writes_before = dev.writei_calls.load();
+    latent.synth_fn = &failing_vocos_synth;
+    CHECK_EQ( t, light_ai::audio::step_voice_latent_bank( latent, s2s, awake_idle, false, t1 + 10000000ULL, log ).code(),
+              Errc::Failed );
+    CHECK_EQ( t, latent.bank.stats().frames_emitted, emitted_before );
+    CHECK_EQ( t, dev.writei_calls.load(), writes_before );
+    CHECK( t, !latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::Idle );
+
+    // Thermal/sleep suppression aborts active Producer A utterance
+    latent.synth_fn = &mock_vocos_synth;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st2b = make_speak_tick_state( t1 + 15000000ULL, 220u );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st2b, false, t1 + 15000000ULL, log ).ok() );
+    CHECK( t, latent.bank.utterance_active() );
+    light_ai::audio::CoreIpcVoiceTickState sleep_st {};
+    sleep_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::SleepConsolidation );
+    sleep_st.pause_voice = true;
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, sleep_st, false, t1 + 20000000ULL, log ).ok() );
+    CHECK( t, !latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::Idle );
+
+    // Failing playback write aborts cleanly without lockup; double shutdown is idempotent
+    latent.synth_fn = &mock_vocos_synth;
+    dev.fail_write = true;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st3 = make_speak_tick_state( t1 + 30000000ULL, 23u );
+    CHECK( t, !light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st3, false, t1 + 30000000ULL, log ).ok() );
+    CHECK( t, !latent.bank.utterance_active() );
+    CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::Idle );
+
+    light_ai::audio::shutdown_voice_latent_context( latent, t1 + 40000000ULL );
+    light_ai::audio::shutdown_voice_latent_context( latent, t1 + 40000000ULL );
+    light_ai::audio::shutdown_voice_s2s_context( s2s );
+    light_ai::audio::shutdown_voice_s2s_context( s2s );
+    CHECK( t, !latent.active );
+    CHECK( t, !s2s.active );
+    static_cast<void>( ::unlink( path.c_str() ) );
+}
+
+void check_core_ipc_curator_directive_roundtrip( TestRun& t )
+{
+    const std::string shm_name =
+        "/light_ai_test_cd_" + std::to_string( static_cast<long long>( ::getpid() ) );
+    light_ai::sys::CoreIpcShmHost host;
+    CHECK( t, host.open( shm_name, true ).ok() );
+    light_ai::sys::CoreIpcShmClient client;
+    CHECK( t, client.try_attach( shm_name ) );
+
+    ipc::CuratorDirectivePayload sent {};
+    sent.ts_mono_ns = 987654321ULL;
+    sent.gen_id = 42u;
+    sent.directive = static_cast<uint8_t>( ipc::ActionDirective::SpeakRespond );
+    sent.tone_tag = 2u;
+    sent.scene_tag = 1u;
+    sent.proactive_allowed = 1u;
+    sent.topic_hash_hint = 0x1234uLL;
+    CHECK( t, ipc::ring_try_push(
+                  host.shm()->core_to_voice,
+                  static_cast<uint16_t>( ipc::CoreToVoiceType::CuratorDirective ),
+                  sent ) );
+
+    uint32_t bio_phase = 0u;
+    uint32_t thermal_level = 0u;
+    bool pause_curio = false;
+    bool pause_voice = false;
+    client.poll_core_state( bio_phase, thermal_level, pause_curio, pause_voice );
+
+    ipc::CuratorDirectivePayload got {};
+    CHECK( t, client.take_curator_directive( got ) );
+    CHECK_EQ( t, got.ts_mono_ns, sent.ts_mono_ns );
+    CHECK_EQ( t, got.gen_id, sent.gen_id );
+    CHECK_EQ( t, got.directive, sent.directive );
+    CHECK_EQ( t, got.tone_tag, sent.tone_tag );
+    CHECK_EQ( t, got.scene_tag, sent.scene_tag );
+    CHECK_EQ( t, got.proactive_allowed, sent.proactive_allowed );
+    CHECK_EQ( t, got.topic_hash_hint, sent.topic_hash_hint );
+    CHECK( t, !client.take_curator_directive( got ) );
+
+    // Unread directive cleared on detach
+    CHECK( t, ipc::ring_try_push(
+                  host.shm()->core_to_voice,
+                  static_cast<uint16_t>( ipc::CoreToVoiceType::CuratorDirective ),
+                  sent ) );
+    client.poll_core_state( bio_phase, thermal_level, pause_curio, pause_voice );
+    client.detach();
+    CHECK( t, !client.take_curator_directive( got ) );
+    host.close();
+}
 }  // namespace
 
 void test_voice_latent_bank( TestRun& t )
@@ -463,4 +808,8 @@ void test_voice_latent_bank( TestRun& t )
     check_steering_and_anti_leakage_gate( t );
     check_negative_training_quarantine_and_hysteresis( t );
     check_vocos_pipeline_smoke_and_zero_mutation( t );
+    check_producer_a_init_and_fail_closed( t );
+    check_producer_a_step_and_preemption( t );
+    check_producer_a_barge_in_suppression_and_errors( t );
+    check_core_ipc_curator_directive_roundtrip( t );
 }

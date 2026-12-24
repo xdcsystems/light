@@ -458,6 +458,10 @@ namespace light_ai::sys
         last_pause_curiosity_ = false;
         last_pause_voice_ = false;
         have_policy_update_ = false;
+        pending_consolidate_ = ipc::CmdConsolidateEpisodes {};
+        has_pending_consolidate_ = false;
+        pending_curator_directive_ = ipc::CuratorDirectivePayload {};
+        has_pending_curator_directive_ = false;
     }
 
     bool CoreIpcShmClient::verify_or_reattach( const uint64_t mono_ns ) noexcept
@@ -534,6 +538,8 @@ namespace light_ai::sys
             have_policy_update_ = false;
             pending_consolidate_ = ipc::CmdConsolidateEpisodes {};
             has_pending_consolidate_ = false;
+            pending_curator_directive_ = ipc::CuratorDirectivePayload {};
+            has_pending_curator_directive_ = false;
         }
 
         static_cast<void>( ipc::atomic_load_acquire( shm_->ctrl.core_heartbeat_ns ) );
@@ -562,6 +568,12 @@ namespace light_ai::sys
                 std::memcpy( &pending_consolidate_, buf, sizeof( pending_consolidate_ ) );
                 has_pending_consolidate_ = true;
             }
+            if ( msg_type == static_cast<uint16_t>( ipc::CoreToVoiceType::CuratorDirective ) &&
+                 payload_len >= sizeof( ipc::CuratorDirectivePayload ) )
+            {
+                std::memcpy( &pending_curator_directive_, buf, sizeof( pending_curator_directive_ ) );
+                has_pending_curator_directive_ = true;
+            }
         }
 
         // Fail-closed thermal fallback: thermal_level != 0 always pauses curiosity; L3 pauses voice.
@@ -576,6 +588,16 @@ namespace light_ai::sys
         out = pending_consolidate_;
         pending_consolidate_ = ipc::CmdConsolidateEpisodes {};
         has_pending_consolidate_ = false;
+        return true;
+    }
+
+    bool CoreIpcShmClient::take_curator_directive( ipc::CuratorDirectivePayload& out ) noexcept
+    {
+        if ( !has_pending_curator_directive_ )
+            return false;
+        out = pending_curator_directive_;
+        pending_curator_directive_ = ipc::CuratorDirectivePayload {};
+        has_pending_curator_directive_ = false;
         return true;
     }
 

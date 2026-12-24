@@ -56,6 +56,7 @@ using light_ai::audio::CuriosityClient;
 using light_ai::audio::KwsWakeState;
 using light_ai::audio::VoiceCliStatus;
 using light_ai::audio::VoiceDaemonConfig;
+using light_ai::audio::VoiceLatentContext;
 using light_ai::audio::VoiceS2sContext;
 using light_ai::audio::VoiceTickEvents;
 
@@ -116,6 +117,7 @@ void print_usage( std::ostream& os )
        << "  --bio-state-dir <dir>     BioEngine .bion A/B slot directory for paired eMMC backup\n"
        << "  --bio-backup-dir <dir>    eMMC backup root directory for CmdConsolidateEpisodes\n"
        << "  --episodic-db <path>      SQLite WAL episodic DB path for paired eMMC backup\n"
+       << "  --latent-bank <path>      Optional VLB1 VoiceLatentBank file for Producer A synthesis\n"
        << "  --allow-unlocked-mem      Allow startup without mlockall(MCL_CURRENT) (dev/non-CAP_IPC_LOCK)\n"
        << "  --log-level <level>       debug|info|warn|error (default: info)\n"
        << "  --help                    Show this help message\n";
@@ -179,6 +181,13 @@ bool parse_backup_option( std::string_view arg, std::string_view value, VoiceDae
         if ( value.empty() )
             return false;
         cfg.episodic_db_path = std::string( value );
+        return true;
+    }
+    if ( arg == "--latent-bank" )
+    {
+        if ( value.empty() )
+            return false;
+        cfg.latent_bank_path = std::string( value );
         return true;
     }
     return false;
@@ -355,6 +364,7 @@ CoreIpcVoiceTickState sync_core_ipc_voice_tick( const VoiceDaemonConfig& cfg,
 
     bool pause_curiosity = false;
     core_ipc.poll_core_state( tick_st.bio_phase, tick_st.thermal_level, pause_curiosity, tick_st.pause_voice );
+    tick_st.has_curator_directive = core_ipc.take_curator_directive( tick_st.curator_directive );
     if ( !pause_curiosity )
         prev_pause_curiosity = false;
     if ( pause_curiosity && !prev_pause_curiosity )
@@ -365,28 +375,38 @@ CoreIpcVoiceTickState sync_core_ipc_voice_tick( const VoiceDaemonConfig& cfg,
     return tick_st;
 }
 
-bool is_voice_speaking( const light_ai::audio::VoiceNpuStage& npu, const VoiceS2sContext& s2s ) noexcept
+bool is_voice_speaking( const light_ai::audio::VoiceNpuStage& npu,
+                        const VoiceS2sContext& s2s,
+                        const VoiceLatentContext& latent ) noexcept
 {
-    if ( npu.state() == light_ai::audio::VoiceState::TtsSynthesizing )
+    if ( npu.state() == light_ai::audio::VoiceState::TtsSynthesizing || latent.bank.utterance_active() )
         return true;
-    return s2s.active && s2s.arbiter.state() == ArbiterState::PlayingB;
+    if ( !s2s.active )
+        return false;
+    const ArbiterState st = s2s.arbiter.state();
+    return st == ArbiterState::PlayingA || st == ArbiterState::PlayingB;
 }
 
-uint32_t resolve_dialog_fsm( const light_ai::audio::VoiceNpuStage& npu, const VoiceS2sContext& s2s ) noexcept
+uint32_t resolve_dialog_fsm( const light_ai::audio::VoiceNpuStage& npu,
+                             const VoiceS2sContext& s2s,
+                             const VoiceLatentContext& latent ) noexcept
 {
-    if ( is_voice_speaking( npu, s2s ) )
+    if ( is_voice_speaking( npu, s2s, latent ) )
         return static_cast<uint32_t>( ipc::DialogFsmState::Speaking );
     return map_dialog_fsm( npu.state() );
 }
 
 void trigger_voice_barge_in( light_ai::audio::VoiceNpuStage& npu,
                              VoiceS2sContext& s2s,
+                             VoiceLatentContext& latent,
                              CuriosityClient& curio,
                              const uint64_t mono_ns,
                              VoiceTickEvents& events ) noexcept
 {
     if ( npu.state() == light_ai::audio::VoiceState::TtsSynthesizing )
         npu.request_barge_in();
+    light_ai::audio::abort_voice_latent_utterance( latent, mono_ns );
+    npu.set_vocos_priority_active( false );
     light_ai::audio::abort_s2s_on_barge_in( s2s, to_i64_ns( mono_ns ) );
     events.barge_in = true;
     static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::BargeIn ) );
@@ -394,18 +414,19 @@ void trigger_voice_barge_in( light_ai::audio::VoiceNpuStage& npu,
 
 void handle_vad_wake_event( light_ai::audio::VoiceNpuStage& npu,
                             VoiceS2sContext& s2s,
+                            VoiceLatentContext& latent,
                             CuriosityClient& curio,
                             const light_ai::platform::EventFd& vad_wake_efd,
                             const uint64_t mono_ns,
                             VoiceTickEvents& events ) noexcept
 {
     vad_wake_efd.drain();
-    if ( is_voice_speaking( npu, s2s ) )
+    if ( is_voice_speaking( npu, s2s, latent ) )
     {
         // When full-duplex SpeexAec is active, defer barge-in to post-AEC clean_vad in process_audio_frames().
         if ( s2s.active && s2s.aec.initialized() )
             return;
-        trigger_voice_barge_in( npu, s2s, curio, mono_ns, events );
+        trigger_voice_barge_in( npu, s2s, latent, curio, mono_ns, events );
         return;
     }
     static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::VadSpeech ) );
@@ -419,6 +440,7 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
                            std::array<uint8_t, light_ai::audio::kMaxKwsPackedBytes>& kws_in_buf,
                            light_ai::audio::VoiceNpuStage& npu,
                            VoiceS2sContext& s2s,
+                           VoiceLatentContext& latent,
                            CuriosityClient& curio,
                            const bool pause_voice,
                            KwsWakeState& kws_state,
@@ -428,7 +450,8 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
     std::array<uint8_t, kVoiceScratchOutBytes> out_buf {};
     uint64_t frame_ns = 0uLL;
     const auto pop_fn = [&capture]( light_ai::audio::AudioFrame& out ) noexcept { return capture.pop_frame( out ); };
-    const auto on_frame = [&cfg, &npu, &s2s, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
+    const auto on_frame =
+        [&cfg, &npu, &s2s, &latent, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
     {
         frame_ns = now_mono_ns();
         bool clean_vad_active = ( frame.vad_active != 0u );
@@ -438,11 +461,11 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
             aec_processed = light_ai::audio::process_voice_aec_frame( s2s, cfg, frame, clean_vad_active );
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
         }
-        const bool speaking = is_voice_speaking( npu, s2s );
+        const bool speaking = is_voice_speaking( npu, s2s, latent );
         const bool want_barge_in =
             light_ai::audio::should_trigger_post_aec_barge_in( s2s, speaking, aec_processed, clean_vad_active );
         if ( !events.barge_in && want_barge_in )
-            trigger_voice_barge_in( npu, s2s, curio, frame_ns, events );
+            trigger_voice_barge_in( npu, s2s, latent, curio, frame_ns, events );
     };
     const auto on_mel = [&npu, &kws_window]( const light_ai::audio::AudioFrame&,
                                              const light_ai::audio::MelFrame& mel_frame ) noexcept
@@ -543,6 +566,26 @@ void drain_and_run_backup_cmd( const VoiceDaemonConfig& cfg,
     }
 }
 
+void handle_s2s_rx_poll_error( pollfd& s2s_fd,
+                               VoiceS2sContext& s2s,
+                               const VoiceLatentContext& latent,
+                               const Log& log ) noexcept
+{
+    if ( s2s_fd.fd < 0 || ( s2s_fd.revents & ( POLLERR | POLLNVAL ) ) == 0 )
+        return;
+    log.warn() << "light-ai-voice: Companion S2S UDP fd error; closing S2S UDP receiver\n";
+    s2s.rx.close();
+    s2s.jitter.reset();
+    s2s.next_playout_ns = 0LL;
+    s2s.s2s_rx_active = false;
+    const Status finish_st = s2s.arbiter.finish_producer_b( to_i64_ns( now_mono_ns() ) );
+    if ( !finish_st.ok() )
+        log.debug() << "light-ai-voice: S2S producer B finish on fd error: " << finish_st << '\n';
+    if ( !latent.active )
+        light_ai::audio::shutdown_voice_s2s_context( s2s );
+    s2s_fd.fd = -1;
+}
+
 Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        light_ai::audio::AlsaCapture& capture,
                        light_ai::audio::MelFrontend& mel,
@@ -551,6 +594,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        std::array<uint8_t, light_ai::audio::kMaxKwsPackedBytes>& kws_in_buf,
                        light_ai::audio::VoiceNpuStage& npu,
                        VoiceS2sContext& s2s,
+                       VoiceLatentContext& latent,
                        light_ai::sys::CoreIpcShmClient& core_ipc,
                        light_ai::speech::SqliteWalStore& episodic_store,
                        CuriosityClient& curio,
@@ -563,7 +607,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
     fds[0].events = POLLIN;
     fds[1].fd = stop.wake_fd();
     fds[1].events = POLLIN;
-    fds[2].fd = s2s.active ? s2s.rx.fd() : -1;
+    fds[2].fd = s2s.s2s_rx_active ? s2s.rx.fd() : -1;
     fds[2].events = POLLIN;
 
     uint64_t last_attach_try_ns = 0uLL;
@@ -582,12 +626,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         }
         if ( stop.requested() )
             break;
-        if ( fds[2].fd >= 0 && ( fds[2].revents & ( POLLERR | POLLNVAL ) ) != 0 )
-        {
-            log.warn() << "light-ai-voice: Companion S2S UDP fd error; shutting down S2S context\n";
-            light_ai::audio::shutdown_voice_s2s_context( s2s );
-            fds[2].fd = -1;
-        }
+        handle_s2s_rx_poll_error( fds[2], s2s, latent, log );
 
         const uint64_t mono_ns = now_mono_ns();
         const CoreIpcVoiceTickState ipc_st = sync_core_ipc_voice_tick(
@@ -596,14 +635,19 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 
         VoiceTickEvents events {};
         if ( ( fds[0].revents & POLLIN ) != 0 )
-            handle_vad_wake_event( npu, s2s, curio, vad_wake_efd, mono_ns, events );
+            handle_vad_wake_event( npu, s2s, latent, curio, vad_wake_efd, mono_ns, events );
 
         process_audio_frames( cfg, capture, mel, kws_window, kws_out_dtype, kws_in_buf,
-                              npu, s2s, curio, ipc_st.pause_voice, kws_state, events, log );
+                              npu, s2s, latent, curio, ipc_st.pause_voice, kws_state, events, log );
         const uint64_t step_ns = now_mono_ns();
+        light_ai::audio::sync_voice_arbiter_policy( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log );
+        static_cast<void>(
+            light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, events.barge_in, step_ns, log ) );
+        npu.set_vocos_priority_active( latent.bank.utterance_active() );
         light_ai::audio::step_companion_s2s( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log );
         if ( core_ipc.is_attached() )
-            core_ipc.publish_voice_state( step_ns, resolve_dialog_fsm( npu, s2s ), events.barge_in, events.kws_wake );
+            core_ipc.publish_voice_state(
+                step_ns, resolve_dialog_fsm( npu, s2s, latent ), events.barge_in, events.kws_wake );
         if ( !capture.stats().running )
             return make_status( Errc::Failed, "ALSA capture thread exited unexpectedly" );
     }
@@ -611,11 +655,14 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 }
 
 void shutdown_voice_runtime( VoiceS2sContext& s2s,
+                             VoiceLatentContext& latent,
                              light_ai::audio::AlsaCapture& capture,
                              light_ai::audio::VoiceNpuStage& npu,
                              light_ai::sys::CoreIpcShmClient& core_ipc,
                              light_ai::speech::SqliteWalStore& episodic_store ) noexcept
 {
+    light_ai::audio::shutdown_voice_latent_context( latent, now_mono_ns() );
+    npu.set_vocos_priority_active( false );
     light_ai::audio::shutdown_voice_s2s_context( s2s );
     capture.stop();
     npu.stop();
@@ -623,14 +670,28 @@ void shutdown_voice_runtime( VoiceS2sContext& s2s,
     episodic_store.close();
 }
 
-bool start_voice_s2s_if_enabled( const VoiceDaemonConfig& cfg, VoiceS2sContext& s2s, const Log& log ) noexcept
+void start_voice_latent_if_configured( const VoiceDaemonConfig& cfg,
+                                       VoiceLatentContext& latent,
+                                       const Log& log ) noexcept
 {
-    if ( !cfg.enable_companion_s2s )
+    if ( cfg.latent_bank_path.empty() )
+        return;
+    const Status st = light_ai::audio::init_voice_latent_context( cfg, latent, log );
+    if ( !st.ok() )
+        log.warn() << "light-ai-voice: VoiceLatentBank load failed (" << st << "), continuing without Producer A\n";
+}
+
+bool start_voice_s2s_if_enabled( const VoiceDaemonConfig& cfg,
+                                 const VoiceLatentContext& latent,
+                                 VoiceS2sContext& s2s,
+                                 const Log& log ) noexcept
+{
+    if ( !cfg.enable_companion_s2s && !latent.active )
         return true;
     const Status s2s_st = light_ai::audio::init_voice_s2s_context( cfg, s2s, log );
     if ( !s2s_st.ok() )
     {
-        log.error() << "light-ai-voice: Companion S2S init failed: " << s2s_st << '\n';
+        log.error() << "light-ai-voice: playback/S2S init failed: " << s2s_st << '\n';
         return false;
     }
     return true;
@@ -676,18 +737,20 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
     light_ai::audio::AlsaCapture capture;
     throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
 
+    VoiceLatentContext latent;
+    start_voice_latent_if_configured( cfg, latent, log );
     VoiceS2sContext s2s;
-    const bool s2s_ok = start_voice_s2s_if_enabled( cfg, s2s, log );
+    const bool s2s_ok = start_voice_s2s_if_enabled( cfg, latent, s2s, log );
     light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
     if ( !s2s_ok || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
     {
-        shutdown_voice_runtime( s2s, capture, npu, core_ipc, episodic_store );
+        shutdown_voice_runtime( s2s, latent, capture, npu, core_ipc, episodic_store );
         return 3;
     }
     const SignalWaiter::Armed armed( waiter );
     const Status rst = run_voice_loop( cfg, capture, mel, kws_window, kws_contract.out_dtype, kws_in_buf,
-                                       npu, s2s, core_ipc, episodic_store, curio, vad_wake_efd, stop, log );
-    shutdown_voice_runtime( s2s, capture, npu, core_ipc, episodic_store );
+                                       npu, s2s, latent, core_ipc, episodic_store, curio, vad_wake_efd, stop, log );
+    shutdown_voice_runtime( s2s, latent, capture, npu, core_ipc, episodic_store );
     return rst.ok() ? 0 : 1;
 }
 
