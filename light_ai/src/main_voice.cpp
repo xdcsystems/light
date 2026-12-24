@@ -33,6 +33,8 @@
 #include "core/throw_on.hpp"
 #include "platform/event_fd.hpp"
 #include "platform/log_sink.hpp"
+#include "speech/emmc_backup.hpp"
+#include "speech/sqlite_wal_store.hpp"
 #include "sys/core_ipc_shm.hpp"
 #include "sys/cpu_affinity.hpp"
 #include "sys/process_env.hpp"
@@ -63,6 +65,14 @@ uint64_t now_mono_ns() noexcept
     if ( ::clock_gettime( CLOCK_MONOTONIC, &ts ) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 )
         return 0uLL;
     return static_cast<uint64_t>( ts.tv_sec ) * kNsPerSec + static_cast<uint64_t>( ts.tv_nsec );
+}
+
+int64_t now_realtime_epoch_sec() noexcept
+{
+    struct timespec ts {};
+    if ( ::clock_gettime( CLOCK_REALTIME, &ts ) != 0 || ts.tv_sec < 0 )
+        return 0LL;
+    return static_cast<int64_t>( ts.tv_sec );
 }
 
 int64_t to_i64_ns( const uint64_t ns ) noexcept
@@ -103,6 +113,9 @@ void print_usage( std::ostream& os )
        << "  --s2s-bind <ipv4>         Companion S2S UDP bind IPv4 (default: 127.0.0.1)\n"
        << "  --s2s-port <port>         Companion S2S UDP port 1..65535 (default: 18424)\n"
        << "  --s2s-key-file <path>     Companion S2S 32-hex key file (0600/0400; required if non-loopback)\n"
+       << "  --bio-state-dir <dir>     BioEngine .bion A/B slot directory for paired eMMC backup\n"
+       << "  --bio-backup-dir <dir>    eMMC backup root directory for CmdConsolidateEpisodes\n"
+       << "  --episodic-db <path>      SQLite WAL episodic DB path for paired eMMC backup\n"
        << "  --allow-unlocked-mem      Allow startup without mlockall(MCL_CURRENT) (dev/non-CAP_IPC_LOCK)\n"
        << "  --log-level <level>       debug|info|warn|error (default: info)\n"
        << "  --help                    Show this help message\n";
@@ -140,6 +153,32 @@ bool parse_log_level( std::string_view text, Log::Level& out ) noexcept
     if ( text == "error" )
     {
         out = Log::Level::Error;
+        return true;
+    }
+    return false;
+}
+
+bool parse_backup_option( std::string_view arg, std::string_view value, VoiceDaemonConfig& cfg )
+{
+    if ( arg == "--bio-state-dir" )
+    {
+        if ( value.empty() )
+            return false;
+        cfg.bion_state_dir = std::string( value );
+        return true;
+    }
+    if ( arg == "--bio-backup-dir" )
+    {
+        if ( value.empty() )
+            return false;
+        cfg.emmc_backup_dir = std::string( value );
+        return true;
+    }
+    if ( arg == "--episodic-db" )
+    {
+        if ( value.empty() )
+            return false;
+        cfg.episodic_db_path = std::string( value );
         return true;
     }
     return false;
@@ -224,7 +263,7 @@ bool parse_value_option( std::string_view arg, std::string_view value, VoiceDaem
     }
     if ( arg == "--log-level" )
         return parse_log_level( value, cfg.log_level );
-    return parse_s2s_kws_option( arg, value, cfg );
+    return parse_s2s_kws_option( arg, value, cfg ) || parse_backup_option( arg, value, cfg );
 }
 
 bool is_disallowed_s2s_key_arg( const std::string_view arg ) noexcept
@@ -440,6 +479,70 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
         log.debug() << "light-ai-voice: skipped " << kws_skipped << " KWS frames during backlog drain\n";
 }
 
+void open_episodic_store_if_configured( const VoiceDaemonConfig& cfg,
+                                        light_ai::speech::SqliteWalStore& store,
+                                        const Log& log ) noexcept
+{
+    if ( cfg.episodic_db_path.empty() )
+        return;
+    try
+    {
+        light_ai::speech::SqliteConfig scfg {};
+        scfg.db_path = cfg.episodic_db_path.c_str();
+        const Status st = store.open( scfg );
+        if ( st.ok() )
+            log.info() << "light-ai-voice: opened episodic SQLite WAL store " << cfg.episodic_db_path << '\n';
+        else
+            log.warn() << "light-ai-voice: failed to open episodic SQLite store "
+                       << cfg.episodic_db_path << ": " << st << '\n';
+    }
+    catch ( const std::exception& )
+    {
+        // SQLite open or logging failure must not abort noexcept startup helper.
+    }
+}
+
+void drain_and_run_backup_cmd( const VoiceDaemonConfig& cfg,
+                               light_ai::sys::CoreIpcShmClient& core_ipc,
+                               light_ai::speech::SqliteWalStore& episodic_store,
+                               const Log& log ) noexcept
+{
+    if ( !core_ipc.is_attached() )
+        return;
+    ipc::CmdConsolidateEpisodes cmd {};
+    if ( !core_ipc.take_consolidate_episodes( cmd ) )
+        return;
+    if ( cfg.bion_state_dir.empty() || cfg.emmc_backup_dir.empty() || !episodic_store.is_open() )
+    {
+        try
+        {
+            log.warn() << "light-ai-voice: CmdConsolidateEpisodes gen=" << cmd.bion_generation_id
+                       << " skipped (configure --bio-state-dir, --bio-backup-dir, --episodic-db)\n";
+        }
+        catch ( const std::exception& )
+        {
+            // Logging failure must not propagate out of noexcept loop helper.
+        }
+        return;
+    }
+    light_ai::speech::EmmcBackupResult res {};
+    const Status st = light_ai::speech::execute_consolidate_backup_cmd(
+        cmd, cfg.bion_state_dir, cfg.emmc_backup_dir, now_realtime_epoch_sec(), true, episodic_store, res );
+    try
+    {
+        if ( st.ok() )
+            log.info() << "light-ai-voice: paired eMMC backup complete gen=" << res.bion_generation_id
+                       << " dir=" << res.final_dir << '\n';
+        else
+            log.warn() << "light-ai-voice: paired eMMC backup gen=" << cmd.bion_generation_id
+                       << " failed: " << st << '\n';
+    }
+    catch ( const std::exception& )
+    {
+        // Logging failure must not propagate out of noexcept loop helper.
+    }
+}
+
 Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        light_ai::audio::AlsaCapture& capture,
                        light_ai::audio::MelFrontend& mel,
@@ -449,6 +552,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        light_ai::audio::VoiceNpuStage& npu,
                        VoiceS2sContext& s2s,
                        light_ai::sys::CoreIpcShmClient& core_ipc,
+                       light_ai::speech::SqliteWalStore& episodic_store,
                        CuriosityClient& curio,
                        const light_ai::platform::EventFd& vad_wake_efd,
                        const StopFlag& stop,
@@ -488,6 +592,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         const uint64_t mono_ns = now_mono_ns();
         const CoreIpcVoiceTickState ipc_st = sync_core_ipc_voice_tick(
             cfg, core_ipc, curio, mono_ns, last_attach_try_ns, prev_pause_curiosity, log );
+        drain_and_run_backup_cmd( cfg, core_ipc, episodic_store, log );
 
         VoiceTickEvents events {};
         if ( ( fds[0].revents & POLLIN ) != 0 )
@@ -508,12 +613,14 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 void shutdown_voice_runtime( VoiceS2sContext& s2s,
                              light_ai::audio::AlsaCapture& capture,
                              light_ai::audio::VoiceNpuStage& npu,
-                             light_ai::sys::CoreIpcShmClient& core_ipc ) noexcept
+                             light_ai::sys::CoreIpcShmClient& core_ipc,
+                             light_ai::speech::SqliteWalStore& episodic_store ) noexcept
 {
     light_ai::audio::shutdown_voice_s2s_context( s2s );
     capture.stop();
     npu.stop();
     core_ipc.detach();
+    episodic_store.close();
 }
 
 bool start_voice_s2s_if_enabled( const VoiceDaemonConfig& cfg, VoiceS2sContext& s2s, const Log& log ) noexcept
@@ -541,6 +648,9 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
     light_ai::sys::CoreIpcShmClient core_ipc;
     if ( !cfg.core_ipc_shm.empty() && core_ipc.try_attach( cfg.core_ipc_shm ) )
         log.info() << "light-ai-voice: attached CoreIpcShm " << cfg.core_ipc_shm << '\n';
+
+    light_ai::speech::SqliteWalStore episodic_store;
+    open_episodic_store_if_configured( cfg, episodic_store, log );
 
     CuriosityClient curio;
     if ( !cfg.curiosity_sock.empty() && !curio.configure( cfg.curiosity_sock ) )
@@ -571,13 +681,13 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
     light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
     if ( !s2s_ok || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
     {
-        shutdown_voice_runtime( s2s, capture, npu, core_ipc );
+        shutdown_voice_runtime( s2s, capture, npu, core_ipc, episodic_store );
         return 3;
     }
     const SignalWaiter::Armed armed( waiter );
     const Status rst = run_voice_loop( cfg, capture, mel, kws_window, kws_contract.out_dtype, kws_in_buf,
-                                       npu, s2s, core_ipc, curio, vad_wake_efd, stop, log );
-    shutdown_voice_runtime( s2s, capture, npu, core_ipc );
+                                       npu, s2s, core_ipc, episodic_store, curio, vad_wake_efd, stop, log );
+    shutdown_voice_runtime( s2s, capture, npu, core_ipc, episodic_store );
     return rst.ok() ? 0 : 1;
 }
 

@@ -641,10 +641,25 @@ namespace biocore
                 {
                     return make_status( Errc::Timeout, "aborted in Phase B (prune)" );
                 }
+                const bool active = bit_of( shadow_.syn_active, i );
                 const bool locked = bit_of( shadow_.syn_structural_lock, i );
+                const bool weights_valid = std::isfinite( shadow_.w_late[i] ) && std::isfinite( shadow_.w_init[i] ) &&
+                                           ( shadow_.w_init[i] > 0.0 );
+                if ( !active || locked || !weights_valid )
+                {
+                    continue;
+                }
                 const bool weak = shadow_.w_late[i] < ( kPruneFracOfInit * shadow_.w_init[i] );
-                const bool streaky = shadow_.prune_streak[i] >= kPruneStreakThreshold;
-                if ( bit_of( shadow_.syn_active, i ) && !locked && weak && streaky )
+                if ( !weak )
+                {
+                    shadow_.prune_streak[i] = 0u;
+                    continue;
+                }
+                if ( shadow_.prune_streak[i] < 255u )
+                {
+                    ++shadow_.prune_streak[i];
+                }
+                if ( shadow_.prune_streak[i] >= kPruneStreakThreshold )
                 {
                     put_bit( shadow_.syn_active, i, false );
                     shadow_.w_late[i] = 0.0;
@@ -756,8 +771,8 @@ namespace biocore
                 return make_status( Errc::Invalid, "Phase C eps_i not finite or above 1e-9" );
             }
             // The flush is validated before the backend's first write: a refusal leaves the backend untouched.
-            const Status flushed =
-                    backend_->apply_sleep_synapse_commit( shadow_.syn_active.data(), shadow_.w_late.data(), shadow_.synapse_count );
+            const Status flushed = backend_->apply_sleep_synapse_commit(
+                    shadow_.syn_active.data(), shadow_.w_late.data(), shadow_.synapse_count, shadow_.prune_streak.data() );
             if ( !flushed.ok() )
             {
                 return flushed;
@@ -800,6 +815,20 @@ namespace biocore
                 return r;
             }
             return sleep_phase_c_commit();
+        }
+
+        Status BioEngine::export_bion_v15_locked( const uint64_t generation_id,
+                                                  const uint64_t timestamp_ns,
+                                                  std::vector<uint8_t>& out ) noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+                return make_status( Errc::Failed, "BioEngine::export_bion_v15_locked lock failed" );
+            if ( !initialized_ || backend_ == nullptr )
+                return make_status( Errc::Failed, "BioEngine::export_bion_v15_locked before init()" );
+            if ( horizon_configured_ )
+                return backend_->export_bion_v15_with_horizon( generation_id, timestamp_ns, horizon_, out );
+            return backend_->export_bion_v15( generation_id, timestamp_ns, out );
         }
 
         Status BioEngine::run_sleep_consolidation() noexcept

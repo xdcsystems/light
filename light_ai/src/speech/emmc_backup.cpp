@@ -8,15 +8,20 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
 #include <string>
+#include <utility>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include "core/bion_format.hpp"
+#include "core/bion_format_v16.hpp"
 #include "core/crc32c.hpp"
 #include "platform/unique_dir.hpp"
 #include "platform/unique_fd.hpp"
@@ -565,6 +570,140 @@ Status run_paired_emmc_backup( const EmmcBackupConfig& cfg,
     }
     out_result = std::move( tmp_res );
     return Status {};
+}
+
+namespace
+{
+
+constexpr size_t kBionGenHeaderBytes = 24u;
+static_assert( offsetof( bion::HeaderV15, generation_id ) == 16u );
+static_assert( offsetof( bion::HeaderV16, generation_id ) == 16u );
+
+bool read_bion_slot_generation( const std::string& path, uint64_t& out_gen ) noexcept
+{
+    const platform::UniqueFd fd( ::open( path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC ) );
+    if ( !fd.valid() )
+    {
+        return false;
+    }
+    std::array<uint8_t, kBionGenHeaderBytes> hdr {};
+    std::size_t off = 0u;
+    while ( off < hdr.size() )
+    {
+        const ssize_t n = ::read( fd.get(), hdr.data() + off, hdr.size() - off );
+        if ( n < 0 && errno == EINTR )
+            continue;
+        if ( n <= 0 )
+            return false;
+        off += static_cast<std::size_t>( n );
+    }
+    const bool v15 = ( std::memcmp( hdr.data(), bion::kMagic.data(), 8u ) == 0 );
+    const bool v16 = ( std::memcmp( hdr.data(), bion::kMagicV16.data(), 8u ) == 0 );
+    if ( !v15 && !v16 )
+    {
+        return false;
+    }
+    uint64_t gen = 0uLL;
+    std::memcpy( &gen, hdr.data() + 16u, sizeof( gen ) );
+    out_gen = gen;
+    return true;
+}
+
+bool format_utc_yyyymmdd( const int64_t epoch_sec, std::string& out_tag ) noexcept
+{
+    if ( epoch_sec < ipc::kMinValidEpochSec )
+    {
+        return false;
+    }
+    const time_t raw_t = static_cast<time_t>( epoch_sec );
+    struct tm utc_tm {};
+    if ( ::gmtime_r( &raw_t, &utc_tm ) == nullptr )
+    {
+        return false;
+    }
+    const int year = utc_tm.tm_year + 1900;
+    const int mon = utc_tm.tm_mon + 1;
+    const int day = utc_tm.tm_mday;
+    if ( year < 2026 || year > 9999 || mon < 1 || mon > 12 || day < 1 || day > 31 )
+    {
+        return false;
+    }
+    std::array<char, 8> buf {};
+    buf[0] = static_cast<char>( '0' + ( ( year / 1000 ) % 10 ) );
+    buf[1] = static_cast<char>( '0' + ( ( year / 100 ) % 10 ) );
+    buf[2] = static_cast<char>( '0' + ( ( year / 10 ) % 10 ) );
+    buf[3] = static_cast<char>( '0' + ( year % 10 ) );
+    buf[4] = static_cast<char>( '0' + ( ( mon / 10 ) % 10 ) );
+    buf[5] = static_cast<char>( '0' + ( mon % 10 ) );
+    buf[6] = static_cast<char>( '0' + ( ( day / 10 ) % 10 ) );
+    buf[7] = static_cast<char>( '0' + ( day % 10 ) );
+    try
+    {
+        out_tag.assign( buf.data(), buf.size() );
+    }
+    catch ( const std::exception& )
+    {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+Status execute_consolidate_backup_cmd( const ipc::CmdConsolidateEpisodes& cmd,
+                                       const std::string& bion_state_dir,
+                                       const std::string& emmc_backup_dir,
+                                       const int64_t epoch_sec,
+                                       const bool enforce_used_limit_75pct,
+                                       SqliteWalStore& episodic_store,
+                                       EmmcBackupResult& out_result ) noexcept
+{
+    if ( cmd.run_emmc_backup == 0u || cmd.bion_generation_id == 0uLL || bion_state_dir.empty() || emmc_backup_dir.empty() )
+    {
+        return make_status( Errc::Invalid, "emmc_backup_cmd_invalid" );
+    }
+    std::string date_tag;
+    if ( !format_utc_yyyymmdd( epoch_sec, date_tag ) )
+    {
+        return make_status( Errc::Busy, "emmc_backup_rtc_unsynced" );
+    }
+    std::string matched_slot;
+    try
+    {
+        const std::array<const char*, 2> slot_names { "slot_A.bion", "slot_B.bion" };
+        for ( const char* const name : slot_names )
+        {
+            const std::string cand = bion_state_dir + "/" + name;
+            uint64_t gen = 0uLL;
+            if ( read_bion_slot_generation( cand, gen ) && gen == cmd.bion_generation_id )
+            {
+                matched_slot = cand;
+                break;
+            }
+        }
+    }
+    catch ( const std::exception& )
+    {
+        return make_status( Errc::NoMemory, "emmc_backup_slot_alloc_failed" );
+    }
+    if ( matched_slot.empty() )
+    {
+        return make_status( Errc::Absent, "emmc_backup_generation_not_found" );
+    }
+    EmmcBackupConfig cfg {};
+    try
+    {
+        cfg.backup_root_dir = emmc_backup_dir;
+        cfg.bion_source_path = std::move( matched_slot );
+        cfg.backup_date_tag = std::move( date_tag );
+    }
+    catch ( const std::exception& )
+    {
+        return make_status( Errc::NoMemory, "emmc_backup_cfg_alloc_failed" );
+    }
+    cfg.bion_generation_id = cmd.bion_generation_id;
+    cfg.enforce_used_limit_75pct = enforce_used_limit_75pct;
+    return run_paired_emmc_backup( cfg, episodic_store, out_result );
 }
 
 }  // namespace light_ai::speech

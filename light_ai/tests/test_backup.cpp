@@ -4,12 +4,14 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <unistd.h>
 
 #include "check.hpp"
+#include "core/bion_format.hpp"
 #include "core/crc32c.hpp"
 #include "speech/emmc_backup.hpp"
 #include "speech/sqlite_wal_store.hpp"
@@ -146,7 +148,86 @@ void test_paired_backup_and_orphan_recovery( TestRun& t )
 
 }  // namespace
 
+void test_consolidate_backup_cmd_dispatch( TestRun& t )
+{
+    const std::string root = ( std::filesystem::temp_directory_path() /
+                               ( "light_ai_test_backup_cmd_" +
+                                 std::to_string( static_cast<unsigned long>( ::getpid() ) ) ) )
+                                 .string();
+    std::filesystem::remove_all( root );
+    std::filesystem::create_directories( root + "/bion" );
+    std::filesystem::create_directories( root + "/emmc" );
+
+    const std::string db_path = root + "/episodic.db";
+    SqliteWalStore store;
+    SqliteConfig scfg {};
+    scfg.db_path = db_path.c_str();
+    CHECK( t, store.open( scfg ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+    EpisodicRecord rec {};
+    rec.tier0_key = 99uLL;
+    rec.tier1_attr_id = 11u;
+    rec.ts_utc_ms = 1767225600000LL;
+    rec.clip_id = "clip_cmd";
+    rec.clip_path = root + "/clip_cmd.h265";
+    rec.summary = "consolidate backup cmd test";
+    rec.source_trust = SourceTrust::CuratorVerified;
+    rec.context_modality = ContextModality::kVision;
+    int64_t row_id = 0;
+    CHECK( t, store.insert_episode( rec, row_id ).ok() );
+
+    // Write valid BIONV15 headers into slot_A (gen 3) and slot_B (gen 4).
+    const auto write_slot = [&]( const std::string& path, const uint64_t gen ) {
+        bion::HeaderV15 hdr {};
+        std::memcpy( hdr.magic, "BIONV15\0", 8u );
+        hdr.generation_id = gen;
+        std::ofstream f( path, std::ios::binary );
+        f.write( reinterpret_cast<const char*>( &hdr ), static_cast<std::streamsize>( sizeof( hdr ) ) );
+    };
+    write_slot( root + "/bion/slot_A.bion", 3uLL );
+    write_slot( root + "/bion/slot_B.bion", 4uLL );
+
+    ipc::CmdConsolidateEpisodes cmd {};
+    cmd.ts_mono_ns = 12345uLL;
+    cmd.bion_generation_id = 4uLL;
+    cmd.backup_pages_per_step = 64u;
+    cmd.run_emmc_backup = 0u;
+    EmmcBackupResult res {};
+    const int64_t epoch_2026 = 1767225600LL;  // 20260101
+
+    // Disabled flag fails closed with Invalid.
+    CHECK_EQ( t, static_cast<int>( execute_consolidate_backup_cmd(
+                     cmd, root + "/bion", root + "/emmc", epoch_2026, false, store, res ).code() ),
+              static_cast<int>( Errc::Invalid ) );
+
+    // Unsynced RTC fails closed with Busy.
+    cmd.run_emmc_backup = 1u;
+    CHECK_EQ( t, static_cast<int>( execute_consolidate_backup_cmd(
+                     cmd, root + "/bion", root + "/emmc", 0LL, false, store, res ).code() ),
+              static_cast<int>( Errc::Busy ) );
+
+    // Unknown generation fails closed with Absent.
+    cmd.bion_generation_id = 99uLL;
+    CHECK_EQ( t, static_cast<int>( execute_consolidate_backup_cmd(
+                     cmd, root + "/bion", root + "/emmc", epoch_2026, false, store, res ).code() ),
+              static_cast<int>( Errc::Absent ) );
+
+    // Matching generation 4 resolves slot_B.bion and completes atomic paired backup.
+    cmd.bion_generation_id = 4uLL;
+    CHECK( t, execute_consolidate_backup_cmd(
+                  cmd, root + "/bion", root + "/emmc", epoch_2026, false, store, res ).ok() );
+    CHECK_EQ( t, res.bion_generation_id, 4uLL );
+    CHECK( t, res.final_dir.find( "backup_20260101_g4" ) != std::string::npos );
+    CHECK( t, std::filesystem::exists( res.final_dir + "/state.bion" ) );
+    CHECK( t, std::filesystem::exists( res.final_dir + "/episodic.db" ) );
+    CHECK( t, std::filesystem::exists( res.manifest_path ) );
+
+    store.close();
+    std::filesystem::remove_all( root );
+}
+
 void test_backup( TestRun& t )
 {
     test_paired_backup_and_orphan_recovery( t );
+    test_consolidate_backup_cmd_dispatch( t );
 }

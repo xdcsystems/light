@@ -312,7 +312,10 @@ namespace biocore
         // a structurally locked synapse, or a w_late outside [0, kWeightMax] / non-finite. Then a pruned synapse
         // (active -> inactive) gets its bit cleared and w_curr / w_late / e_ij / prune_streak zeroed; a sprouted one
         // (inactive -> active) gets its bit set and w_curr = w_late = the given w_late.
-        Status apply_sleep_synapse_commit( const uint64_t* syn_active, const double* w_late, std::size_t n ) noexcept;
+        Status apply_sleep_synapse_commit( const uint64_t* syn_active,
+                                           const double* w_late,
+                                           std::size_t n,
+                                           const uint8_t* prune_streak = nullptr ) noexcept;
 
         // Test / diagnostic seams (never called by the runtime): break ion conservation of one compartment by
         // adding delta_mol to its intracellular pool, and force one synapse's late/current weight and prune streak.

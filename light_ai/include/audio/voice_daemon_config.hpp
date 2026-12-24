@@ -87,6 +87,9 @@ struct VoiceDaemonConfig
     std::string core_ipc_shm = light_ai::sys::kDefaultCoreIpcShmName;
     std::string curiosity_sock = kDefaultCuriositySockPath;
     std::string s2s_key_file {};
+    std::string bion_state_dir {};
+    std::string emmc_backup_dir {};
+    std::string episodic_db_path {};
     Log::Level log_level = Log::Level::Info;
     uint32_t s2s_jitter_depth = kCompanionJitterDefaultDepth;
     KwsWakeConfig kws_wake {};

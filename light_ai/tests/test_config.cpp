@@ -552,6 +552,44 @@ namespace
         CHECK( t, rejected( { "--bio-neurons", "385" } ) );
         CHECK( t, rejected( { "--bio-shm-name", "missing_slash" } ) );
         CHECK( t, rejected( { "--bio-shm-name", "/bad/nested" } ) );
+
+        // PR-FIX-04a: nocturnal sleep scheduler and periodic checkpoint CLI + INI options.
+        Cli sleep_cli;
+        CHECK( t, parse( sleep_cli, { "--bio-sleep-scheduler", "--bio-sleep-window-start-hour-utc", "23",
+                                      "--bio-sleep-window-end-hour-utc", "4", "--bio-sleep-min-inactivity-sec", "900",
+                                      "--bio-checkpoint-interval-sec", "3600" } ) == Status::Run );
+        const Config& sc = sleep_cli.config();
+        CHECK( t, sc.bio.sleep_scheduler_enabled );
+        CHECK_EQ( t, sc.bio.sleep_window_start_hour_utc, 23 );
+        CHECK_EQ( t, sc.bio.sleep_window_end_hour_utc, 4 );
+        CHECK_EQ( t, sc.bio.sleep_min_inactivity_sec, 900u );
+        CHECK_EQ( t, sc.bio.checkpoint_interval_sec, 3600u );
+
+        const TempIni sleep_ini(
+            "bio-sleep-scheduler = true\n"
+            "bio-sleep-window-start-hour-utc = 1\n"
+            "bio-sleep-window-end-hour-utc = 6\n"
+            "bio-sleep-min-inactivity-sec = 1200\n"
+            "bio-checkpoint-interval-sec = 7200\n" );
+        Cli ini_cli;
+        CHECK( t, parse( ini_cli, { "--config", sleep_ini.path() } ) == Status::Run );
+        const Config& ic = ini_cli.config();
+        CHECK( t, ic.bio.sleep_scheduler_enabled );
+        CHECK_EQ( t, ic.bio.sleep_window_start_hour_utc, 1 );
+        CHECK_EQ( t, ic.bio.sleep_window_end_hour_utc, 6 );
+        CHECK_EQ( t, ic.bio.sleep_min_inactivity_sec, 1200u );
+        CHECK_EQ( t, ic.bio.checkpoint_interval_sec, 7200u );
+
+        CHECK( t, rejected( { "--bio-sleep-window-start-hour-utc", "-1" } ) );
+        CHECK( t, rejected( { "--bio-sleep-window-start-hour-utc", "24" } ) );
+        CHECK( t, rejected( { "--bio-sleep-window-end-hour-utc", "-1" } ) );
+        CHECK( t, rejected( { "--bio-sleep-window-end-hour-utc", "24" } ) );
+        CHECK( t, rejected( { "--bio-sleep-min-inactivity-sec", "-1" } ) );
+        CHECK( t, rejected( { "--bio-sleep-min-inactivity-sec", "abc" } ) );
+        CHECK( t, rejected( { "--bio-checkpoint-interval-sec", "-1" } ) );
+        CHECK( t, rejected( { "--bio-checkpoint-interval-sec", "abc" } ) );
+        CHECK( t, rejected( { "--bio-checkpoint-interval-sec", "4294967296" } ) );
+        CHECK( t, rejected( { "--bio-sleep-min-inactivity-sec", "+" } ) );
     }
 }  // namespace
 

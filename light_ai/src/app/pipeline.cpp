@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <ctime>
 #include <charconv>
 #include <cmath>
 #include <fcntl.h>
@@ -471,6 +472,11 @@ void Pipeline::poll_thermal_if_due( const PerfClock::time_point now ) noexcept
         bio_.note_thermal_action( act, thermal_gov_.last_sample() );
         if ( act.request_bion_checkpoint )
             bio_.request_emergency_checkpoint();
+        static_cast<void>( bio_.poll_periodic_checkpoint_if_due( mono_ns ) );
+        struct timespec wall_ts {};
+        const int64_t epoch_sec =
+            ( ::clock_gettime( CLOCK_REALTIME, &wall_ts ) == 0 ) ? static_cast<int64_t>( wall_ts.tv_sec ) : 0LL;
+        static_cast<void>( bio_.poll_nightly_sleep_if_due( epoch_sec, mono_ns ) );
     }
 }
 
