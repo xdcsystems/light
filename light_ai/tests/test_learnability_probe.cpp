@@ -239,8 +239,6 @@ void test_p4_quiet_watch_mode_action( TestRun& t )
               static_cast<int>( core::BgActionDirective::kQuietWatch ) );
 }
 
-}  // namespace
-
 void test_synaptic_decay_invariance_and_rollback( TestRun& t )
 {
     biocore::Gen0SeedConfig scfg {};
@@ -322,7 +320,156 @@ void test_synaptic_decay_invariance_and_rollback( TestRun& t )
     CHECK( t, std::fabs( rrep.charge_scale_factor - 100.5008 ) < 0.01 );
     CHECK_EQ( t, rrep.default_weight.invariant_flags, 0u );
     CHECK_EQ( t, rrep.high_weight.invariant_flags, 0u );
+    CHECK_EQ( t, rrep.regimes.size(), 6u );
+    CHECK( t, !rrep.any_runaway );
 }
+
+void test_axial_conductance_and_rollback_n2( TestRun& t )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000017uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    biocore::CpuNeonFp64Backend be_def;
+    biocore::CpuNeonFp64Backend be_gax;
+    CHECK( t, be_def.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    CHECK( t, be_gax.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    CHECK( t, !be_gax.set_axial_conductance( 0.0 ).ok() );
+    CHECK( t, !be_gax.set_axial_conductance( -0.5 ).ok() );
+    CHECK( t, !be_gax.set_axial_conductance( std::numeric_limits<double>::quiet_NaN() ).ok() );
+    CHECK( t, !be_gax.set_axial_conductance( std::numeric_limits<double>::infinity() ).ok() );
+    CHECK( t, be_gax.axial_conductance() == 0.25 );
+    CHECK( t, be_gax.set_axial_conductance( 0.25 ).ok() );
+    CHECK_EQ( t, be_def.compute_state_digest().fnv1a_64, be_gax.compute_state_digest().fnv1a_64 );
+
+    // Capture at (tau=5.0, g_axial=1.0), mutate both, restore, and verify exact rollback parity.
+    CHECK( t, be_gax.set_synaptic_decay_tau_ms( 5.0 ).ok() );
+    CHECK( t, be_gax.set_axial_conductance( 1.0 ).ok() );
+    CHECK( t, be_gax.compute_state_digest().fnv1a_64 != be_def.compute_state_digest().fnv1a_64 );
+    biocore::CpuRollbackState rb {};
+    CHECK( t, be_gax.init_rollback_state( rb ).ok() );
+    be_gax.capture_rollback_state( rb );
+    const uint64_t digest_cap = be_gax.compute_state_digest().fnv1a_64;
+    CHECK( t, be_gax.set_synaptic_decay_tau_ms( 2.0 ).ok() );
+    CHECK( t, be_gax.set_axial_conductance( 0.5 ).ok() );
+    CHECK( t, be_gax.compute_state_digest().fnv1a_64 != digest_cap );
+    CHECK( t, be_gax.restore_rollback_state( rb ).ok() );
+    CHECK( t, be_gax.synaptic_decay_tau_ms() == 5.0 );
+    CHECK( t, be_gax.axial_conductance() == 1.0 );
+    CHECK_EQ( t, be_gax.compute_state_digest().fnv1a_64, digest_cap );
+}
+
+void test_modes_and_seed_determinism( TestRun& t )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000001uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    biocore::CpuNeonFp64Backend inspect_be;
+    CHECK( t, inspect_be.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    const learnability_probe::GroupLayout layout =
+        learnability_probe::build_canonical_group_layout( inspect_be.active_neurons(), inspect_be.active_synapses() );
+
+    // 1. Variant V (g_axial=1.0 + async): same seed -> identical; different seed -> different.
+    learnability_probe::ProbeConfig v_cfg {};
+    v_cfg.trials = 6u;
+    v_cfg.warmup_ticks = 1000u;
+    v_cfg.ticks_per_trial = 400u;
+    v_cfg.tau_syn_ms = 5.0;
+    v_cfg.axial_conductance = 1.0;
+    v_cfg.async_input_enabled = true;
+    v_cfg.async_seed = 0x1111111111111111uLL;
+
+    learnability_probe::SampleStats va1 {};
+    learnability_probe::SampleStats va1_in {};
+    learnability_probe::SampleStats va2 {};
+    learnability_probe::SampleStats va2_in {};
+    CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, v_cfg, 0.45, 6.0, va1, va1_in ).ok() );
+    CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, v_cfg, 0.45, 6.0, va2, va2_in ).ok() );
+    CHECK( t, va1.mean > 0.0 );
+    CHECK( t, std::fabs( va1.mean - va2.mean ) < 1e-12 );
+    CHECK( t, std::fabs( va1.stddev - va2.stddev ) < 1e-12 );
+
+    v_cfg.async_seed = 0x2222222222222222uLL;
+    learnability_probe::SampleStats vb {};
+    learnability_probe::SampleStats vb_in {};
+    CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, v_cfg, 0.45, 6.0, vb, vb_in ).ok() );
+    CHECK( t, ( std::fabs( va1.mean - vb.mean ) > 1e-9 ) || ( std::fabs( va1.stddev - vb.stddev ) > 1e-9 ) );
+
+    // 2. Variant G (OU noise + async): same seed -> identical; different seed -> different.
+    learnability_probe::ProbeConfig g_cfg {};
+    g_cfg.trials = 6u;
+    g_cfg.warmup_ticks = 1000u;
+    g_cfg.ticks_per_trial = 400u;
+    g_cfg.tau_syn_ms = 5.0;
+    g_cfg.async_input_enabled = true;
+    g_cfg.noise_enabled = true;
+    g_cfg.noise_sigma_na = 0.5;
+    g_cfg.noise_tau_corr_ms = 5.0;
+    g_cfg.noise_update_ticks = 10u;
+    g_cfg.noise_pre_ticks = 40u;
+    g_cfg.noise_seed = 0x3333333333333333uLL;
+
+    learnability_probe::SampleStats ga1 {};
+    learnability_probe::SampleStats ga1_in {};
+    learnability_probe::SampleStats ga2 {};
+    learnability_probe::SampleStats ga2_in {};
+    CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, g_cfg, 1.0, 6.0, ga1, ga1_in ).ok() );
+    CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, g_cfg, 1.0, 6.0, ga2, ga2_in ).ok() );
+    CHECK( t, ga1.mean > 0.0 );
+    CHECK( t, std::fabs( ga1.mean - ga2.mean ) < 1e-12 );
+
+    g_cfg.noise_seed = 0x4444444444444444uLL;
+    learnability_probe::SampleStats gb {};
+    learnability_probe::SampleStats gb_in {};
+    CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, g_cfg, 1.0, 6.0, gb, gb_in ).ok() );
+    CHECK( t, ( std::fabs( ga1.mean - gb.mean ) > 1e-9 ) || ( std::fabs( ga1.stddev - gb.stddev ) > 1e-9 ) );
+
+    // 3. Extra seeds + N3 JSON finite guard.
+    learnability_probe::ProbeConfig ex_cfg {};
+    ex_cfg.trials = 3u;
+    ex_cfg.warmup_ticks = 20u;
+    ex_cfg.ticks_per_trial = 40u;
+    ex_cfg.tau_syn_ms = 5.0;
+    ex_cfg.axial_conductance = 1.0;
+    ex_cfg.async_input_enabled = true;
+    ex_cfg.extra_seeds = { 0x1111uLL, 0x2222uLL, 0x3333uLL };
+    std::vector<learnability_probe::ExtraSeedRun> ex_runs;
+    CHECK( t, learnability_probe::run_extra_seed_repeats( gen0_bytes, layout, ex_cfg, ex_runs ).ok() );
+    CHECK_EQ( t, ex_runs.size(), 3u );
+    CHECK_EQ( t, ex_runs[0].seed, 0x1111uLL );
+    CHECK_EQ( t, ex_runs[1].seed, 0x2222uLL );
+    CHECK_EQ( t, ex_runs[2].seed, 0x3333uLL );
+    CHECK( t, ex_runs[0].async_seed != ex_runs[1].async_seed );
+
+    // 4. Async onset delay clamping: huge finite delay must clamp to ticks_per_trial (no uint32 wraparound).
+    learnability_probe::ProbeConfig huge_cfg {};
+    huge_cfg.ticks_per_trial = 400u;
+    huge_cfg.async_max_delay_ms = 1e18;
+    uint64_t huge_rng = 0x5555555555555555uLL;
+    const learnability_probe::TrialAsyncProfile huge_prof =
+        learnability_probe::build_trial_async_profile( layout, huge_cfg, 8.0, huge_rng );
+    CHECK( t, !huge_prof.onset_tick.empty() );
+    for ( const uint32_t onset : huge_prof.onset_tick )
+    {
+        CHECK_EQ( t, onset, huge_cfg.ticks_per_trial );
+    }
+
+    learnability_probe::SampleStats nan_st {};
+    nan_st.n = 1u;
+    nan_st.mean = std::numeric_limits<double>::quiet_NaN();
+    nan_st.stddev = std::numeric_limits<double>::infinity();
+    std::ostringstream oss;
+    learnability_probe::write_stats_json( oss, nan_st );
+    CHECK( t, oss.str().find( R"("mean":null)" ) != std::string::npos );
+    CHECK( t, oss.str().find( R"("stddev":null)" ) != std::string::npos );
+}
+
+}  // namespace
 
 void test_learnability_probe( TestRun& t )
 {
@@ -331,4 +478,6 @@ void test_learnability_probe( TestRun& t )
     test_p4_quiet_watch_mode_action( t );
     test_probe_runs_deterministically_and_formats_json( t );
     test_synaptic_decay_invariance_and_rollback( t );
+    test_axial_conductance_and_rollback_n2( t );
+    test_modes_and_seed_determinism( t );
 }

@@ -516,6 +516,27 @@ namespace biocore
         return {};
     }
 
+    Status CpuNeonFp64Backend::set_axial_conductance( const double g_axial ) noexcept
+    {
+        if ( !std::isfinite( g_axial ) || g_axial <= 0.0 )
+        {
+            return make_status( Errc::Invalid, "biocore invalid g_axial" );
+        }
+        g_axial_scalar_ = g_axial;
+        if ( initialized_ )
+        {
+            for ( uint16_t n = 0u; n < active_neurons_; ++n )
+            {
+                const size_t base = static_cast<size_t>( n ) * comps_per_neuron_;
+                for ( uint16_t lc = 1u; lc < comps_per_neuron_; ++lc )
+                {
+                    g_axial_[base + lc] = g_axial;
+                }
+            }
+        }
+        return {};
+    }
+
     void CpuNeonFp64Backend::apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept
     {
         if ( tau_syn_ms_ == 0.0 )
@@ -1300,7 +1321,12 @@ namespace biocore
         hash_pod( bg_state_, fnv, crc );
         if ( tau_syn_ms_ > 0.0 )
         {
+            hash_pod( tau_syn_ms_, fnv, crc );
             hash_vec( comp_i_syn_, fnv, crc );
+        }
+        if ( g_axial_scalar_ != kAxialConductance )
+        {
+            hash_pod( g_axial_scalar_, fnv, crc );
         }
 
         StateDigest digest{};
@@ -1388,6 +1414,7 @@ namespace biocore
             tmp.d_ring.assign( d_ring_.size(), 0uLL );
             tmp.grn_matrix.assign( grn_matrix_.size(), 0.0 );
             tmp.comp_i_syn.assign( comp_i_syn_.size(), 0.0 );
+            tmp.g_axial.assign( g_axial_.size(), 0.0 );
         }
         catch ( const std::bad_alloc& )
         {
@@ -1402,7 +1429,8 @@ namespace biocore
     {
         const bool comp_ok = ( snap.v_m.size() == v_m_.size() ) && ( snap.gates.size() == gates_.size() ) &&
                              ( snap.ion_pools.size() == ion_pools_.size() ) &&
-                             ( snap.comp_i_syn.size() == comp_i_syn_.size() );
+                             ( snap.comp_i_syn.size() == comp_i_syn_.size() ) &&
+                             ( snap.g_axial.size() == g_axial_.size() );
         const bool neuron_ok = ( snap.neuron_prev_v.size() == neuron_prev_v_.size() ) &&
                                ( snap.post_trace.size() == post_trace_.size() ) &&
                                ( snap.firing_rate_ema.size() == firing_rate_ema_.size() );
@@ -1433,12 +1461,15 @@ namespace biocore
         std::copy_n( d_ring_.data(), d_ring_.size(), out.d_ring.data() );
         std::copy_n( grn_matrix_.data(), grn_matrix_.size(), out.grn_matrix.data() );
         std::copy_n( comp_i_syn_.data(), comp_i_syn_.size(), out.comp_i_syn.data() );
+        std::copy_n( g_axial_.data(), g_axial_.size(), out.g_axial.data() );
         out.mods = mods_;
         out.bg_state = bg_state_;
         out.delay_ring_cursor = delay_ring_cursor_;
         out.grn_flags = grn_flags_;
         out.tick_count = tick_count_;
         out.last_dt_ms = last_dt_ms_;
+        out.tau_syn_ms = tau_syn_ms_;
+        out.g_axial_scalar = g_axial_scalar_;
         out.last_fused_k = last_fused_k_;
         out.valid = true;
     }
@@ -1462,6 +1493,7 @@ namespace biocore
         std::copy_n( snap.d_ring.data(), d_ring_.size(), d_ring_.data() );
         std::copy_n( snap.grn_matrix.data(), grn_matrix_.size(), grn_matrix_.data() );
         std::copy_n( snap.comp_i_syn.data(), comp_i_syn_.size(), comp_i_syn_.data() );
+        std::copy_n( snap.g_axial.data(), g_axial_.size(), g_axial_.data() );
         grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
         mods_ = snap.mods;
         bg_state_ = snap.bg_state;
@@ -1469,6 +1501,8 @@ namespace biocore
         grn_flags_ = snap.grn_flags;
         tick_count_ = snap.tick_count;
         last_dt_ms_ = snap.last_dt_ms;
+        tau_syn_ms_ = snap.tau_syn_ms;
+        g_axial_scalar_ = snap.g_axial_scalar;
         last_fused_k_ = snap.last_fused_k;
         initialized_ = true;
         ++init_generation_;

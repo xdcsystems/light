@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // tools/learnability_probe.cpp
-// PR-PROBE-01: Honest read-only Learnability Probe (P1-P4, checking H23 & H24) on a copy of gen-0.
+// PR-PROBE-03: Honest read-only Learnability Probe (P1-P4, RUNAWAY, CPU-only opt-in modes) on a copy of gen-0.
 // Strictly da_stdp_gate = 0; never opens or writes A/B slots.
 
 #include <algorithm>
@@ -85,8 +85,37 @@ bool parse_u32_opt( const std::string_view sv, uint32_t& out ) noexcept
     return true;
 }
 
-bool apply_value_opt( const std::string_view arg, const std::string_view val, CliOptions& out )
+bool parse_seed_list( const std::string_view sv, std::vector<uint64_t>& out )
 {
+    if ( sv.empty() )
+    {
+        return false;
+    }
+    std::vector<uint64_t> parsed;
+    std::size_t pos = 0u;
+    while ( pos <= sv.size() )
+    {
+        const std::size_t comma = sv.find( ',', pos );
+        const std::size_t len = ( comma == std::string_view::npos ) ? ( sv.size() - pos ) : ( comma - pos );
+        uint64_t val = 0uLL;
+        if ( !gen0_cli::parse_u64( sv.substr( pos, len ), val ) )
+        {
+            return false;
+        }
+        parsed.push_back( val );
+        if ( comma == std::string_view::npos )
+        {
+            break;
+        }
+        pos = comma + 1u;
+    }
+    out = std::move( parsed );
+    return true;
+}
+
+bool apply_core_value_opt( const std::string_view arg, const std::string_view val, CliOptions& out, bool& matched )
+{
+    matched = true;
     if ( arg == "--bion" )
     {
         out.bion_path = std::string( val );
@@ -116,7 +145,7 @@ bool apply_value_opt( const std::string_view arg, const std::string_view val, Cl
     if ( arg == "--tau-syn-ms" )
     {
         double parsed = 0.0;
-        if ( !parse_double_opt( val, parsed ) || !std::isfinite( parsed ) || parsed < 0.0 )
+        if ( !parse_double_opt( val, parsed ) || parsed < 0.0 )
         {
             return false;
         }
@@ -137,10 +166,69 @@ bool apply_value_opt( const std::string_view arg, const std::string_view val, Cl
         out.commit = std::string( val );
         return !out.commit.empty();
     }
+    matched = false;
     return false;
 }
 
-bool parse_cli( const int argc, char* const* const argv, CliOptions& out )
+bool apply_mode_value_opt( const std::string_view arg, const std::string_view val, CliOptions& out )
+{
+    if ( arg == "--g-axial" )
+    {
+        double parsed = 0.0;
+        if ( !parse_double_opt( val, parsed ) || parsed <= 0.0 )
+        {
+            return false;
+        }
+        out.cfg.axial_conductance = parsed;
+        return true;
+    }
+    if ( arg == "--async-spread" )
+    {
+        return parse_double_opt( val, out.cfg.async_current_spread );
+    }
+    if ( arg == "--async-max-delay-ms" )
+    {
+        return parse_double_opt( val, out.cfg.async_max_delay_ms );
+    }
+    if ( arg == "--async-seed" )
+    {
+        return gen0_cli::parse_u64( val, out.cfg.async_seed );
+    }
+    if ( arg == "--noise-sigma-na" )
+    {
+        double parsed = 0.0;
+        if ( !parse_double_opt( val, parsed ) || parsed < 0.0 )
+        {
+            return false;
+        }
+        out.cfg.noise_sigma_na = parsed;
+        out.cfg.noise_enabled = ( parsed > 0.0 );
+        return true;
+    }
+    if ( arg == "--noise-tau-ms" )
+    {
+        return parse_double_opt( val, out.cfg.noise_tau_corr_ms ) && ( out.cfg.noise_tau_corr_ms > 0.0 );
+    }
+    if ( arg == "--noise-update-ticks" )
+    {
+        return parse_u32_opt( val, out.cfg.noise_update_ticks );
+    }
+    if ( arg == "--noise-pre-ticks" )
+    {
+        return parse_u32_opt( val, out.cfg.noise_pre_ticks );
+    }
+    if ( arg == "--noise-seed" )
+    {
+        return gen0_cli::parse_u64( val, out.cfg.noise_seed );
+    }
+    if ( arg == "--extra-seeds" )
+    {
+        return parse_seed_list( val, out.cfg.extra_seeds );
+    }
+    return false;
+}
+
+bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
 {
     for ( int i = 1; i < argc; ++i )
     {
@@ -155,12 +243,27 @@ bool parse_cli( const int argc, char* const* const argv, CliOptions& out )
             out.strict_exit = true;
             continue;
         }
+        if ( arg == "--async-input" )
+        {
+            out.cfg.async_input_enabled = true;
+            continue;
+        }
         if ( ( i + 1 ) >= argc )
         {
             return false;
         }
         const std::string_view val( argv[++i] );
-        if ( !apply_value_opt( arg, val, out ) )
+        bool matched = false;
+        const bool core_ok = apply_core_value_opt( arg, val, out, matched );
+        if ( matched )
+        {
+            if ( !core_ok )
+            {
+                return false;
+            }
+            continue;
+        }
+        if ( !apply_mode_value_opt( arg, val, out ) )
         {
             return false;
         }
@@ -172,7 +275,10 @@ void print_usage( std::ostream& os )
 {
     os << "Usage: learnability_probe [--bion <gen0_copy.bion> | --seed <u64>] "
        << "[--trials N] [--warmup-ticks W] [--ticks-per-trial T] "
-       << "[--bias-na X] [--input-na X] [--tau-syn-ms X] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
+       << "[--bias-na X] [--input-na X] [--tau-syn-ms X] [--g-axial X] "
+       << "[--async-input] [--async-spread X] [--async-max-delay-ms X] [--async-seed <u64>] "
+       << "[--noise-sigma-na X] [--noise-tau-ms X] [--noise-update-ticks N] [--noise-pre-ticks N] "
+       << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
 std::string format_seed_hex( const uint64_t seed )
@@ -212,22 +318,22 @@ int load_or_build_gen0_bytes( const CliOptions& opts, std::vector<uint8_t>& out_
     return kExitOk;
 }
 
-void print_p1_section( std::ostream& os, const learnability_probe::ProbeReport& rep )
+void print_p1_section( std::ostream& os, const learnability_probe::P1Report& p1, const double bias_na )
 {
-    os << "[P1] Weight Monotonicity Sweep (bias=" << rep.p2.bias_na << " nA):\n";
-    for ( const auto& pt : rep.p1.points )
+    os << "[P1] Weight Monotonicity Sweep (bias=" << bias_na << " nA):\n";
+    for ( const auto& pt : p1.points )
     {
         os << "  w=" << pt.weight << " -> mean=" << pt.stats.mean << " sd=" << pt.stats.stddev
            << " ci95=[" << pt.stats.ci95_low << ", " << pt.stats.ci95_high
            << "] in_mean=" << pt.input_stats.mean << " n=" << pt.stats.n << "\n";
     }
-    if ( learnability_probe::p1_has_degenerate_ci( rep.p1 ) )
+    if ( learnability_probe::p1_has_degenerate_ci( p1 ) )
     {
         os << "  note: " << learnability_probe::kDegenerateCiNote << "\n";
     }
-    os << "  P1_VERDICT: " << pass_fail_label( rep.p1.pass )
-       << " (strictly_monotonic=" << flag_bit( rep.p1.strictly_monotonic )
-       << " non_decreasing=" << flag_bit( rep.p1.non_decreasing ) << ")\n\n";
+    os << "  P1_VERDICT: " << pass_fail_label( p1.pass )
+       << " (strictly_monotonic=" << flag_bit( p1.strictly_monotonic )
+       << " non_decreasing=" << flag_bit( p1.non_decreasing ) << ")\n\n";
 }
 
 void print_p2_section( std::ostream& os, const learnability_probe::P2Report& p2 )
@@ -298,21 +404,51 @@ void print_p4_section( std::ostream& os, const learnability_probe::P4Report& p4 
     os << "  P4_VERDICT: " << pass_fail_label( p4.pass ) << "\n";
 }
 
-void print_runaway_regime( std::ostream& os, const char* const label, const learnability_probe::RunawayRegimeReport& r )
+void print_extra_seeds_section( std::ostream& os, const std::vector<learnability_probe::ExtraSeedRun>& runs )
 {
-    os << "  " << label << " (w=" << r.weight << "): stim_spikes=" << r.stim_spikes
-       << " post_spikes=" << r.post_spikes << " tail_10ms_spikes=" << r.tail_spikes
+    if ( runs.empty() )
+    {
+        return;
+    }
+    os << "\n[EXTRA_SEEDS] P1 + P2 Repeat across " << runs.size() << " Seeds (all reported):\n";
+    for ( std::size_t i = 0u; i < runs.size(); ++i )
+    {
+        const learnability_probe::ExtraSeedRun& r = runs[i];
+        os << "  seed[" << i << "]=" << format_seed_hex( r.seed )
+           << " async_seed=" << format_seed_hex( r.async_seed )
+           << " noise_seed=" << format_seed_hex( r.noise_seed )
+           << " p1_pass=" << flag_bit( r.p1.pass )
+           << " p1_nd=" << flag_bit( r.p1.non_decreasing )
+           << " p2_pass=" << flag_bit( r.p2.pass )
+           << " m045=" << r.p2.stats_045.mean << " ci045=[" << r.p2.stats_045.ci95_low << ", " << r.p2.stats_045.ci95_high << "]"
+           << " m049=" << r.p2.stats_049.mean << " ci049=[" << r.p2.stats_049.ci95_low << ", " << r.p2.stats_049.ci95_high << "]\n";
+        os << "    p1_means:";
+        for ( const auto& wp : r.p1.points )
+        {
+            os << " w=" << wp.weight << ":" << wp.stats.mean;
+        }
+        os << "\n";
+    }
+}
+
+void print_runaway_regime( std::ostream& os, const learnability_probe::RunawayRegimeReport& r )
+{
+    os << "  regime (bias=" << r.bias_na << " nA, w=" << r.weight << "): stim_spikes=" << r.stim_spikes
+       << " tail_10ms_spikes=" << r.tail_spikes
        << " peak_hz_stim=" << r.peak_rate_hz_stim << " peak_hz_post=" << r.peak_rate_hz_post
        << " flags=" << r.invariant_flags << " max_abs_vm=" << r.max_abs_vm_mv
        << " runaway=" << flag_bit( r.runaway ) << "\n";
+    os << "    post_spikes=" << r.post_spikes << "\n";
 }
 
 void print_runaway_section( std::ostream& os, const learnability_probe::RunawayCheckReport& r )
 {
     os << "\n[RUNAWAY] Self-Excitation Stability Check (tau_syn_ms=" << r.tau_syn_ms
-       << " charge_scale=" << r.charge_scale_factor << "x, all neurons, bias=0.0 nA):\n";
-    print_runaway_regime( os, "default_w", r.default_weight );
-    print_runaway_regime( os, "high_w", r.high_weight );
+       << " charge_scale=" << r.charge_scale_factor << "x, all neurons, bias in {0, 6, 7.5} nA kept post-stim):\n";
+    for ( const auto& reg : r.regimes )
+    {
+        print_runaway_regime( os, reg );
+    }
     os << "  RUNAWAY_VERDICT: " << ( r.any_runaway ? "RUNAWAY_DETECTED" : "STABLE" ) << "\n";
 }
 
@@ -322,19 +458,33 @@ void print_report( std::ostream& os,
                    const learnability_probe::ProbeJsonMeta& meta )
 {
     os << std::fixed << std::setprecision( 4 );
-    os << "PR-PROBE-02 Learnability Probe (da_stdp_gate=0, CPU-only, A/B slots untouched)\n";
+    os << "PR-PROBE-03 Learnability Probe (da_stdp_gate=0, CPU-only, A/B slots untouched)\n";
     os << "Meta: commit=" << meta.commit << " seed=" << meta.seed
        << " gen0_sha256=" << meta.gen0_sha256
        << " tau_syn_ms=" << cfg.tau_syn_ms
+       << " g_axial=" << cfg.axial_conductance
        << " warmup_ticks=" << cfg.warmup_ticks
        << " ticks_per_trial=" << cfg.ticks_per_trial
+       << " trials=" << cfg.trials
        << " duration_sec=" << meta.duration_sec << "\n";
+    os << "Modes: async_input=" << flag_bit( cfg.async_input_enabled )
+       << " async_spread=" << cfg.async_current_spread
+       << " async_max_delay_ms=" << cfg.async_max_delay_ms
+       << " async_seed=" << format_seed_hex( cfg.async_seed )
+       << " noise_enabled=" << flag_bit( cfg.noise_enabled )
+       << " noise_sigma_na=" << cfg.noise_sigma_na
+       << " noise_tau_ms=" << cfg.noise_tau_corr_ms
+       << " noise_update_ticks=" << cfg.noise_update_ticks
+       << " noise_pre_ticks=" << cfg.noise_pre_ticks
+       << " noise_seed=" << format_seed_hex( cfg.noise_seed )
+       << " extra_seeds=" << cfg.extra_seeds.size() << "\n";
     os << "Topology: neurons=" << rep.active_neurons << " synapses=" << rep.active_synapses
        << " target_exc_synapses=" << rep.target_exc_synapses << "\n\n";
-    print_p1_section( os, rep );
+    print_p1_section( os, rep.p1, rep.p2.bias_na );
     print_p2_section( os, rep.p2 );
     print_p3_section( os, rep.p3 );
     print_p4_section( os, rep.p4 );
+    print_extra_seeds_section( os, rep.extra_seed_runs );
     print_runaway_section( os, rep.runaway );
 }
 
@@ -404,7 +554,8 @@ int main( const int argc, char* const* const argv )
         return kExitErr;
     }
     print_report( std::cout, rep, opts.cfg, meta );
-    if ( opts.strict_exit && ( !rep.p1.pass || !rep.p2.pass || !rep.p3.pass || !rep.p4.pass ) )
+    if ( opts.strict_exit &&
+         ( !rep.p1.pass || !rep.p2.pass || !rep.p3.pass || !rep.p4.pass || rep.runaway.any_runaway ) )
     {
         return kExitErr;
     }
