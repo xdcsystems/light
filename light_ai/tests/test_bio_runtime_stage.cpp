@@ -1170,10 +1170,259 @@ namespace
         std::filesystem::remove_all( state_dir, ec );
     }
 
+    light_ai::app::MemoryBridgeEntry make_test_bridge_entry( const uint64_t t0_key,
+                                                             const uint32_t t1_attr,
+                                                             const int64_t rowid,
+                                                             const uint8_t trust,
+                                                             const uint8_t modality,
+                                                             const bool quarantined ) noexcept
+    {
+        light_ai::app::MemoryBridgeEntry e {};
+        e.tier0_key = t0_key;
+        e.tier1_attr_id = t1_attr;
+        e.sqlite_rowid = rowid;
+        e.source_trust = trust;
+        e.context_modality = modality;
+        e.quarantined = quarantined;
+        return e;
+    }
+
+    uint64_t test_mono_now_ns() noexcept
+    {
+        struct timespec ts {};
+        return ( ::clock_gettime( CLOCK_MONOTONIC, &ts ) == 0 )
+                   ? ( static_cast<uint64_t>( ts.tv_sec ) * 1000000000uLL + static_cast<uint64_t>( ts.tv_nsec ) )
+                   : 0uLL;
+    }
+
+    BioConfig make_small_mem_bridge_cfg( const std::string& state_dir,
+                                         const std::string& shm_name,
+                                         const std::string& core_ipc_name )
+    {
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = state_dir;
+        cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name = core_ipc_name;
+        cfg.cpu = 4;
+        cfg.rt_prio = 0;
+        cfg.step_ms = 5;
+        cfg.neurons = 16;
+        cfg.comps_per_neuron = 3;
+        cfg.synapses = 64;
+        cfg.unlink_shm_on_exit = true;
+        return cfg;
+    }
+
+    void check_memory_bridge_lifecycle_and_trust( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string state_dir = make_temp_state_dir( "mem_trust" );
+        const std::string shm_name = "/light_ai_mem_trust_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( state_dir, shm_name, "" );
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        light_ai::app::MemoryBridgeEntry evicted {};
+        bool did_evict = true;
+        const light_ai::app::MemoryBridgeEntry e_trusted =
+            make_test_bridge_entry( 1001uLL, 10u, 501LL, 0u, light_ai::app::kMemoryModalityVoice, false );
+        CHECK( t, !stage.register_memory_episode( e_trusted, evicted, did_evict ).ok() );
+        CHECK( t, !did_evict );
+        CHECK_EQ( t, stage.memory_bridge_size(), static_cast<std::size_t>( 0u ) );
+
+        CHECK( t, stage.init().ok() );
+        CHECK_EQ( t, stage.memory_bridge_size(), static_cast<std::size_t>( 0u ) );
+        CHECK( t, stage.register_memory_episode( e_trusted, evicted, did_evict ).ok() );
+        CHECK( t, !did_evict );
+
+        const light_ai::app::MemoryBridgeEntry e_web = make_test_bridge_entry(
+            1002uLL, 20u, 502LL, light_ai::app::kMemoryTrustUntrustedWeb, light_ai::app::kMemoryModalityFused, false );
+        CHECK( t, stage.register_memory_episode( e_web, evicted, did_evict ).ok() );
+        CHECK_EQ( t, stage.memory_bridge_size(), static_cast<std::size_t>( 2u ) );
+
+        light_ai::app::MemoryBridgeEntry out {};
+        CHECK( t, stage.find_memory_episode_by_tier0_key( 1001uLL, out ).ok() );
+        CHECK_EQ( t, out.tier1_attr_id, 10u );
+        CHECK_EQ( t, out.sqlite_rowid, 501LL );
+        CHECK( t, stage.find_trusted_memory_episode_for_modality( 1001uLL, light_ai::app::kMemoryModalityVoice, out ).ok() );
+        CHECK_EQ( t, out.tier0_key, 1001uLL );
+
+        // Wrong modality and untrusted web quarantine must fail closed without mutating out.
+        out.tier1_attr_id = 777u;
+        CHECK( t, !stage.find_trusted_memory_episode_for_modality( 1001uLL, light_ai::app::kMemoryModalityVision, out ).ok() );
+        CHECK_EQ( t, out.tier1_attr_id, 777u );
+        CHECK( t, !stage.find_trusted_memory_episode( 1002uLL, out ).ok() );
+        CHECK_EQ( t, out.tier1_attr_id, 777u );
+        CHECK( t, stage.find_memory_episode_by_tier0_key( 1002uLL, out ).ok() );
+        CHECK( t, out.quarantined );
+
+        CHECK( t, stage.shutdown().ok() );
+        CHECK_EQ( t, stage.memory_bridge_size(), static_cast<std::size_t>( 0u ) );
+        std::error_code ec1;
+        std::filesystem::remove_all( state_dir, ec1 );
+    }
+
+    void check_memory_bridge_two_phase_remap_and_ipc( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string state_dir = make_temp_state_dir( "mem_remap" );
+        const std::string shm_name = "/light_ai_mem_remap_" + std::to_string( ::getpid() );
+        const std::string ipc_name = "/light_ai_mem_ipc_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( state_dir, shm_name, ipc_name );
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+
+        light_ai::sys::CoreIpcShmClient client;
+        CHECK( t, client.try_attach( ipc_name ) );
+        client.publish_voice_state( test_mono_now_ns(), 0u, false, false );
+
+        light_ai::app::MemoryBridgeEntry evicted {};
+        bool did_evict = false;
+        CHECK( t, stage.register_memory_episode(
+                      make_test_bridge_entry( 2001uLL, 10u, 601LL, 0u, light_ai::app::kMemoryModalityVoice, false ),
+                      evicted,
+                      did_evict )
+                      .ok() );
+        CHECK( t, stage.register_memory_episode(
+                      make_test_bridge_entry( 2002uLL, 20u, 602LL, 0u, light_ai::app::kMemoryModalityFused, false ),
+                      evicted,
+                      did_evict )
+                      .ok() );
+
+        const uint64_t next_gen = stage.active_bion_generation() + 1uLL;
+        const std::array<light_ai::app::Tier1RemapPair, 2u> pairs { { { 10u, 101u }, { 20u, 202u } } };
+        CHECK( t, stage.stage_memory_tier1_remap( pairs.data(), pairs.size(), next_gen, 0.98, true ).ok() );
+
+        // Pre-commit: live index must still resolve old attr_ids (no premature mutation).
+        light_ai::app::MemoryBridgeEntry out {};
+        CHECK( t, stage.find_memory_episode_by_tier1_attr( 10u, out ).ok() );
+        CHECK_EQ( t, out.tier0_key, 2001uLL );
+        CHECK( t, !stage.find_memory_episode_by_tier1_attr( 101u, out ).ok() );
+
+        CHECK( t, stage.start().ok() );
+        const uint64_t ckpt_before = stage.periodic_checkpoints_completed();
+        stage.request_periodic_checkpoint( false );
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
+        while ( stage.periodic_checkpoints_completed() == ckpt_before && std::chrono::steady_clock::now() < deadline )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        CHECK( t, stage.periodic_checkpoints_completed() > ckpt_before );
+        CHECK_EQ( t, stage.memory_remap_commits(), 1uLL );
+        CHECK_EQ( t, stage.memory_bridge_last_committed_gen(), next_gen );
+        CHECK( t, stage.memory_remap_publishes() >= 1uLL );
+
+        // Post-commit: live index resolves new attr_ids and CoreIpcShmClient receives the batch.
+        CHECK( t, stage.find_memory_episode_by_tier1_attr( 101u, out ).ok() );
+        CHECK_EQ( t, out.tier0_key, 2001uLL );
+        CHECK( t, stage.find_memory_episode_by_tier1_attr( 202u, out ).ok() );
+        CHECK_EQ( t, out.tier0_key, 2002uLL );
+        CHECK( t, !stage.find_memory_episode_by_tier1_attr( 10u, out ).ok() );
+
+        ipc::MemoryRemapMailbox batch {};
+        bool resync = false;
+        CHECK( t, client.try_poll_remap_batch( batch, resync ) );
+        CHECK_EQ( t, batch.bion_generation_id, next_gen );
+        CHECK_EQ( t, batch.entry_count, 2u );
+        CHECK_EQ( t, batch.entries[0].old_attr_id, 10u );
+        CHECK_EQ( t, batch.entries[0].new_attr_id, 101u );
+        CHECK_EQ( t, batch.entries[1].old_attr_id, 20u );
+        CHECK_EQ( t, batch.entries[1].new_attr_id, 202u );
+        CHECK( t, client.ack_remap_batch( test_mono_now_ns(), next_gen, 0u ).ok() );
+
+        // Voice restart resync: detach and re-attach (bumps voice_epoch), verify automatic re-publish.
+        const uint64_t pubs_before_restart = stage.memory_remap_publishes();
+        client.detach();
+        light_ai::sys::CoreIpcShmClient client2;
+        CHECK( t, client2.try_attach( ipc_name ) );
+        client2.publish_voice_state( test_mono_now_ns(), 0u, false, false );
+        const auto resync_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
+        while ( stage.memory_remap_publishes() == pubs_before_restart && std::chrono::steady_clock::now() < resync_dl )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        CHECK( t, stage.memory_remap_publishes() > pubs_before_restart );
+        ipc::MemoryRemapMailbox batch2 {};
+        bool resync2 = false;
+        CHECK( t, client2.try_poll_remap_batch( batch2, resync2 ) );
+        CHECK_EQ( t, batch2.bion_generation_id, next_gen );
+        CHECK_EQ( t, batch2.entry_count, 2u );
+        client2.detach();
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec1;
+        std::filesystem::remove_all( state_dir, ec1 );
+    }
+
+    void check_memory_bridge_remap_fail_closed_and_discard( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string state_dir = make_temp_state_dir( "mem_fail" );
+        const std::string shm_name = "/light_ai_mem_fail_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( state_dir, shm_name, "" );
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+
+        light_ai::app::MemoryBridgeEntry evicted {};
+        bool did_evict = false;
+        CHECK( t, stage.register_memory_episode(
+                      make_test_bridge_entry( 3001uLL, 30u, 701LL, 0u, light_ai::app::kMemoryModalityVoice, false ),
+                      evicted,
+                      did_evict )
+                      .ok() );
+
+        const uint64_t next_gen = stage.active_bion_generation() + 1uLL;
+        const std::array<light_ai::app::Tier1RemapPair, 1u> pairs { { { 30u, 303u } } };
+        CHECK( t, !stage.stage_memory_tier1_remap( pairs.data(), pairs.size(), next_gen, 0.90, true ).ok() );
+        CHECK( t, !stage.stage_memory_tier1_remap( pairs.data(), pairs.size(), next_gen, 0.99, false ).ok() );
+
+        // Stage for a mismatched generation, trigger checkpoint: must discard fail-closed without mutating index.
+        CHECK( t, stage.stage_memory_tier1_remap( pairs.data(), pairs.size(), next_gen + 99uLL, 0.99, true ).ok() );
+        CHECK( t, stage.start().ok() );
+        const uint64_t ckpt_before = stage.periodic_checkpoints_completed();
+        stage.request_periodic_checkpoint( false );
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
+        while ( stage.periodic_checkpoints_completed() == ckpt_before && std::chrono::steady_clock::now() < deadline )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        CHECK( t, stage.periodic_checkpoints_completed() > ckpt_before );
+        CHECK_EQ( t, stage.memory_remap_commits(), 0uLL );
+        light_ai::app::MemoryBridgeEntry out {};
+        CHECK( t, stage.find_memory_episode_by_tier1_attr( 30u, out ).ok() );
+        CHECK_EQ( t, out.tier0_key, 3001uLL );
+        CHECK( t, !stage.find_memory_episode_by_tier1_attr( 303u, out ).ok() );
+
+        // Explicit discard before a matching-generation checkpoint must prevent commit.
+        const uint64_t match_gen = stage.active_bion_generation() + 1uLL;
+        CHECK( t, stage.stage_memory_tier1_remap( pairs.data(), pairs.size(), match_gen, 0.99, true ).ok() );
+        // Rejected stage (low jaccard) must fail closed without mutating the already-staged remap.
+        CHECK( t, !stage.stage_memory_tier1_remap( pairs.data(), pairs.size(), match_gen, 0.50, true ).ok() );
+        stage.discard_memory_tier1_remap();
+        const uint64_t ckpt_before2 = stage.periodic_checkpoints_completed();
+        stage.request_periodic_checkpoint( false );
+        const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::milliseconds( 2000 );
+        while ( stage.periodic_checkpoints_completed() == ckpt_before2 && std::chrono::steady_clock::now() < deadline2 )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        CHECK( t, stage.periodic_checkpoints_completed() > ckpt_before2 );
+        CHECK_EQ( t, stage.memory_remap_commits(), 0uLL );
+        CHECK( t, stage.find_memory_episode_by_tier1_attr( 30u, out ).ok() );
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec1;
+        std::filesystem::remove_all( state_dir, ec1 );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
 {
+    check_memory_bridge_lifecycle_and_trust( t );
+    check_memory_bridge_two_phase_remap_and_ipc( t );
+    check_memory_bridge_remap_fail_closed_and_discard( t );
     check_bg_arbiter_locked_fail_closed( t );
     check_bg_cognitive_arbiter_wiring( t );
     check_bg_arbiter_speech_sbf_and_freeze( t );

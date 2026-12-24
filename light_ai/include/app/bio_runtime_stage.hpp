@@ -11,10 +11,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "app/memory_index_bridge.hpp"
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_engine.hpp"
 #include "biocore/bion_ab_writer.hpp"
@@ -236,6 +238,31 @@ namespace light_ai::app
         uint64_t active_bion_generation() const noexcept { return ab_writer_.active_generation_id(); }
         const std::string& last_postmortem_path() const noexcept { return last_pm_path_; }
 
+        // MemoryIndexBridge (0 libsqlite3 in light_ai): episode registration, trust/modality lookup,
+        // and 2-phase post-sleep Tier 1 remap bound to .bion A/B checkpoint flip + CoreIpcShm publish.
+        Status register_memory_episode( const MemoryBridgeEntry& entry,
+                                        MemoryBridgeEntry& out_evicted,
+                                        bool& out_did_evict ) noexcept;
+        Status find_memory_episode_by_tier0_key( uint64_t tier0_key, MemoryBridgeEntry& out_entry ) const noexcept;
+        Status find_trusted_memory_episode( uint64_t tier0_key, MemoryBridgeEntry& out_entry ) const noexcept;
+        Status find_trusted_memory_episode_for_modality( uint64_t tier0_key,
+                                                         uint8_t modality,
+                                                         MemoryBridgeEntry& out_entry ) const noexcept;
+        Status find_memory_episode_by_tier1_attr( uint32_t tier1_attr_id, MemoryBridgeEntry& out_entry ) const noexcept;
+        Status stage_memory_tier1_remap( const Tier1RemapPair* pairs,
+                                         std::size_t count,
+                                         uint64_t target_bion_gen_id,
+                                         double jaccard_score,
+                                         bool sleep_gate_passed ) noexcept;
+        void discard_memory_tier1_remap() noexcept;
+        std::size_t memory_bridge_size() const noexcept;
+        uint64_t memory_bridge_last_committed_gen() const noexcept;
+        uint64_t memory_remap_commits() const noexcept { return remap_commits_.load( std::memory_order_acquire ); }
+        uint64_t memory_remap_publishes() const noexcept
+        {
+            return remap_publishes_.load( std::memory_order_acquire );
+        }
+
     private:
         Status open_telemetry_shm() noexcept;
         void close_telemetry_shm() noexcept;
@@ -258,6 +285,11 @@ namespace light_ai::app
                                            std::array<float, kMaxSensorySpikes>& out_cur ) noexcept;
         void record_rt_jitter_ms( float wake_jitter_ms ) noexcept;
         biocore::FastStepConfig make_tick_step_config( uint64_t mono_ns, bool& out_slow_stdp_due ) const noexcept;
+        void init_memory_bridge();
+        void commit_or_discard_memory_remap( bool ckpt_ok, bool wrote, uint64_t gen_id, uint64_t mono_ns ) noexcept;
+        void poll_memory_remap_ipc( uint64_t mono_ns, uint32_t voice_epoch ) noexcept;
+        void clear_memory_bridge_buffers() noexcept;
+        bool publish_committed_memory_remap_locked( uint64_t mono_ns ) noexcept;
         void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
         void pause_bg_arbiter_state() noexcept;
         void commit_bg_arbiter_outcome( const Status& st, const biocore::BgArbiterStepResult& res ) noexcept;
@@ -356,10 +388,26 @@ namespace light_ai::app
         std::atomic<int64_t> last_sleep_day_id_ { -1LL };
         uint32_t consecutive_step_failures_ = 0u;
         std::string last_pm_path_ {};
+        mutable std::mutex memory_bridge_mx_ {};
+        std::vector<MemoryIndexBridge> memory_bridge_ {};
+        std::vector<ipc::MemoryRemapEntry> staged_remap_ipc_buf_ {};
+        std::vector<ipc::MemoryRemapEntry> committed_remap_ipc_buf_ {};
+        uint32_t staged_remap_count_ = 0u;
+        uint32_t committed_remap_count_ = 0u;
+        uint64_t committed_remap_gen_id_ = 0uLL;
+        std::atomic<uint32_t> last_remap_voice_epoch_ { 0u };
+        bool memory_bridge_ready_ = false;
+        bool memory_remap_staged_ = false;
+        std::atomic<bool> remap_publish_pending_ { false };
+        std::atomic<bool> remap_has_committed_ { false };
+        std::atomic<uint64_t> remap_commits_ { 0uLL };
+        std::atomic<uint64_t> remap_publishes_ { 0uLL };
         bool initialized_ = false;
         bool shutdown_done_ = false;
     };
 
+    static_assert( kMemoryBridgeCapacity == ipc::kMemoryRemapMaxEntries,
+                   "MemoryIndexBridge capacity must match CoreIpcShm remap mailbox capacity" );
     static_assert( sizeof( BioRuntimeStage ) <= 128u * 1024u,
                    "BioRuntimeStage must stay compact to preserve Pipeline stack budget" );
 }  // namespace light_ai::app

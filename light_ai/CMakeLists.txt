@@ -156,6 +156,7 @@ add_executable(light_ai
     src/app/preprocessor.cpp
     src/app/analytics_stage.cpp
     src/app/bio_runtime_stage.cpp
+    src/app/memory_index_bridge.cpp
     src/app/stream_output.cpp
     src/app/source_supervisor.cpp
     src/source/sources.cpp
