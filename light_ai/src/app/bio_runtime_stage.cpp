@@ -140,6 +140,19 @@ namespace light_ai::app
         return is_wall_clock_synced( epoch_sec );
     }
 
+    float compute_biocore_time_scale( const biocore::FastStepConfig& step_cfg,
+                                      const int wall_step_ms,
+                                      const bool stopped ) noexcept
+    {
+        if ( stopped )
+            return 0.0f;
+        const double bio_dt_ms = step_cfg.dt_ms * static_cast<double>( step_cfg.fused_k );
+        const double wall_ms = static_cast<double>( std::max( 1, wall_step_ms ) );
+        if ( !std::isfinite( bio_dt_ms ) || bio_dt_ms <= 0.0 )
+            return 0.0f;
+        return finite_or_zero( bio_dt_ms / wall_ms );
+    }
+
     uint64_t validated_wall_clock_ns( const int64_t tv_sec, const int64_t tv_nsec ) noexcept
     {
         if ( !is_wall_clock_synced( tv_sec ) || tv_nsec < 0 || tv_nsec >= static_cast<int64_t>( kNsPerSec ) )
@@ -386,7 +399,7 @@ namespace light_ai::app
         last_da_stdp_gate_ = 0u;
         periodic_ckpt_req_.store( false, std::memory_order_release );
         periodic_ckpt_backup_req_.store( false, std::memory_order_release );
-        publish_snapshot( t_init, 0uLL, 0.0f, 0u );
+        publish_snapshot( t_init, 0uLL, 0.0f, 0u, biocore::FastStepConfig {} );
         return {};
     }
 
@@ -691,7 +704,8 @@ namespace light_ai::app
     void BioRuntimeStage::publish_snapshot( const uint64_t mono_ns,
                                             const uint64_t brain_inject_ns,
                                             const float step_wall_ms,
-                                            const uint32_t da_stdp_gate ) noexcept
+                                            const uint32_t da_stdp_gate,
+                                            const biocore::FastStepConfig& step_cfg ) noexcept
     {
         if ( shm_map_ == nullptr )
             return;
@@ -719,7 +733,8 @@ namespace light_ai::app
         snap.gpu_wall_ms = std::isfinite( step_wall_ms ) ? step_wall_ms : 0.0f;
         snap.rt_p99_jitter_ms = cached_p99_jitter_ms_;
         snap.rss_core_kib = rss_kib_.load( std::memory_order_acquire );
-        snap.biocore_time_scale = ( engine_.faulted() || frozen ) ? 0.0f : 1.0f;
+        const bool halted = faulted() || engine_.faulted() || frozen;
+        snap.biocore_time_scale = compute_biocore_time_scale( step_cfg, cfg_.step_ms, halted );
         snap.bion_generation_id = ab_writer_.active_generation_id();
         fill_cluster_spike_rates( backend_, counts.neurons, snap.cluster_spike_hz );
 
@@ -881,7 +896,7 @@ namespace light_ai::app
             last_inject_ns_ = last_inject_ns;
             last_step_wall_ms_ = step_wall_ms;
             last_da_stdp_gate_ = reported_gate;
-            publish_snapshot( tick_done_ns, last_inject_ns, step_wall_ms, reported_gate );
+            publish_snapshot( tick_done_ns, last_inject_ns, step_wall_ms, reported_gate, step_cfg );
             expected_tick_ns += period_ns;
             if ( tick_done_ns > expected_tick_ns + period_ns )
                 expected_tick_ns = tick_done_ns + period_ns;
@@ -1018,7 +1033,8 @@ namespace light_ai::app
         {
             return make_status( Errc::NoMemory, "bio_runtime: exception during final .bion export" );
         }
-        publish_snapshot( now_mono_ns(), last_inject_ns_, last_step_wall_ms_, last_da_stdp_gate_ );
+        publish_snapshot(
+            now_mono_ns(), last_inject_ns_, last_step_wall_ms_, last_da_stdp_gate_, biocore::FastStepConfig {} );
         try
         {
             log_.info() << "bio: checkpointed .bion v" << static_cast<unsigned>( active_bion_format_ ) << " generation "
