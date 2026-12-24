@@ -363,6 +363,9 @@ void handle_vad_wake_event( light_ai::audio::VoiceNpuStage& npu,
     vad_wake_efd.drain();
     if ( is_voice_speaking( npu, s2s ) )
     {
+        // When full-duplex SpeexAec is active, defer barge-in to post-AEC clean_vad in process_audio_frames().
+        if ( s2s.active && s2s.aec.initialized() )
+            return;
         trigger_voice_barge_in( npu, s2s, curio, mono_ns, events );
         return;
     }
@@ -386,12 +389,20 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
     std::array<uint8_t, kVoiceScratchOutBytes> out_buf {};
     uint64_t frame_ns = 0uLL;
     const auto pop_fn = [&capture]( light_ai::audio::AudioFrame& out ) noexcept { return capture.pop_frame( out ); };
-    const auto on_frame = [&npu, &s2s, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
+    const auto on_frame = [&cfg, &npu, &s2s, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
     {
         frame_ns = now_mono_ns();
+        bool clean_vad_active = ( frame.vad_active != 0u );
+        bool aec_processed = false;
         if ( s2s.active )
+        {
+            aec_processed = light_ai::audio::process_voice_aec_frame( s2s, cfg, frame, clean_vad_active );
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
-        if ( !events.barge_in && frame.vad_active != 0u && is_voice_speaking( npu, s2s ) )
+        }
+        const bool speaking = is_voice_speaking( npu, s2s );
+        const bool want_barge_in =
+            light_ai::audio::should_trigger_post_aec_barge_in( s2s, speaking, aec_processed, clean_vad_active );
+        if ( !events.barge_in && want_barge_in )
             trigger_voice_barge_in( npu, s2s, curio, frame_ns, events );
     };
     const auto on_mel = [&npu, &kws_window]( const light_ai::audio::AudioFrame&,

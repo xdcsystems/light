@@ -85,6 +85,13 @@ private:
     void* dl_handle_ = nullptr;
 };
 
+// Computes deterministic Echo Return Loss Enhancement in dB: 10 * log10(E_mic / E_clean).
+// Fails closed without mutating `out_erle_db` on null pointers, zero samples, or non-positive/non-finite energy.
+bool compute_erle_db( const int16_t* mic_in,
+                      const int16_t* clean_out,
+                      std::size_t samples,
+                      float& out_erle_db ) noexcept;
+
 class SpeexAec : private NonMovable<SpeexAec>
 {
 public:

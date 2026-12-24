@@ -15,7 +15,10 @@
 #include "audio/companion_s2s_jitter.hpp"
 #include "audio/companion_s2s_wire.hpp"
 #include "audio/curiosity_client.hpp"
+#include "audio/speex_aec.hpp"
+#include "audio/vad_trigger.hpp"
 #include "audio/voice_npu_stage.hpp"
+#include "core/audio_ring.hpp"
 #include "core/log.hpp"
 #include "sys/core_ipc_shm.hpp"
 
@@ -30,6 +33,9 @@ constexpr int64_t kVoiceS2sMaxCatchupLagNs = 3LL * kVoiceS2sFrameIntervalNs;  //
 constexpr int kVoicePollTimeoutMs = 20;                    // 50 Hz default poll (2x 10 ms frames/tick nominal)
 constexpr int kVoicePollTimeoutS2sMs = 10;                 // 100 Hz Companion S2S poll cadence
 constexpr std::size_t kMaxCaptureDrainPerTick = 16u;       // 800 frames/s drain ceiling (8x nominal capture rate)
+constexpr uint32_t kDefaultAecFilterLen = 1600u;           // 100 ms @ 16 kHz (SpeexDSP recommended tail)
+constexpr std::size_t kAecMaxRefQueueFrames = 8u;          // 80 ms bounded far-end lag cap (< 100 ms tail)
+constexpr uint32_t kAecRawFallbackBypassFrames = 15u;      // 150 ms consecutive bypasses before raw barge-in fallback
 constexpr std::size_t kMaxKwsFramesPerTick = 4u;           // Bounds peak NPU CORE_2 KWS calls per poll tick (<= 200/s burst)
 
 static_assert( kVoiceS2sFrameIntervalNs > 0LL, "S2S frame interval must be positive" );
@@ -40,6 +46,12 @@ static_assert( kVoicePollTimeoutS2sMs > 0, "S2S voice poll timeout must be posit
 static_assert( kMaxKwsFramesPerTick > 0u, "Per-tick KWS budget must be positive" );
 static_assert( kMaxCaptureDrainPerTick >= kMaxKwsFramesPerTick,
                "Capture drain cap must be at least the per-tick KWS cap" );
+static_assert( kAecMaxRefQueueFrames > 0u && kAecMaxRefQueueFrames < kAudioRingCapacity,
+               "AEC far-end lag cap must fit within AudioRing capacity" );
+static_assert( kAudioFrameSamples == kSpeexAecFrameSamples,
+               "AudioRing frame size must match SpeexAec frame size" );
+static_assert( kAecRawFallbackBypassFrames > 0u && kAecRawFallbackBypassFrames < 20u,
+               "AEC raw barge-in fallback must be positive and below 200 ms SLA" );
 
 enum class VoiceCliStatus : uint8_t
 {
@@ -78,8 +90,11 @@ struct VoiceDaemonConfig
     Log::Level log_level = Log::Level::Info;
     uint32_t s2s_jitter_depth = kCompanionJitterDefaultDepth;
     KwsWakeConfig kws_wake {};
+    AecErleMonitorConfig aec_erle {};
+    uint32_t aec_filter_len = kDefaultAecFilterLen;
     bool allow_unlocked_mem = false;
     bool enable_companion_s2s = false;
+    bool enable_aec = true;
 };
 
 struct CoreIpcVoiceTickState
@@ -91,11 +106,21 @@ struct CoreIpcVoiceTickState
 
 struct VoiceS2sContext
 {
+    // Declared before `sink` so `sink` is destroyed first and never holds a dangling ring/mutex pointer.
+    AudioRing aec_ref_ring {};
+    light_ai::platform::PiMutex aec_ref_mu {};
+    SpeexAec aec {};
+    VadTrigger clean_vad {};
     AlsaPlaybackSink sink {};
     VoiceProducerArbiter arbiter {};
     CompanionS2sJitterBuffer jitter {};
     CompanionS2sReceiver rx {};
     std::array<float, kCompanionS2sMaxSamples> pcm_buf {};
+    AecErleStats last_erle {};
+    uint64_t aec_ref_dropped_slip = 0uLL;
+    uint64_t aec_frames_processed = 0uLL;
+    uint64_t aec_frames_bypassed = 0uLL;
+    uint32_t aec_consec_bypass_speaking = 0u;
     int64_t barge_in_until_ns = 0LL;
     int64_t next_playout_ns = 0LL;
     bool active = false;
