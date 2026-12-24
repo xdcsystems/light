@@ -41,6 +41,9 @@ namespace light_ai::app
     bool is_wall_clock_synced( int64_t epoch_sec ) noexcept;
     bool allow_nightly_sleep_consolidation( int64_t epoch_sec ) noexcept;
     uint64_t validated_wall_clock_ns( int64_t tv_sec, int64_t tv_nsec ) noexcept;
+    float compute_biocore_time_scale( const biocore::FastStepConfig& step_cfg,
+                                      int wall_step_ms,
+                                      bool stopped ) noexcept;
     bool is_in_nocturnal_window( int64_t epoch_sec, int start_hour_utc, int end_hour_utc ) noexcept;
     bool should_trigger_nightly_sleep( int64_t epoch_sec,
                                        uint64_t now_mono_ns,
@@ -200,7 +203,11 @@ namespace light_ai::app
                                            uint64_t brain_inject_ns,
                                            uint32_t da_stdp_gate,
                                            uint32_t& ext_flags ) const noexcept;
-        void publish_snapshot( uint64_t mono_ns, uint64_t brain_inject_ns, float step_wall_ms, uint32_t da_stdp_gate ) noexcept;
+        void publish_snapshot( uint64_t mono_ns,
+                               uint64_t brain_inject_ns,
+                               float step_wall_ms,
+                               uint32_t da_stdp_gate,
+                               const biocore::FastStepConfig& step_cfg ) noexcept;
         bool refresh_wall_clock_gate() noexcept;
         Status write_final_checkpoint() noexcept;
         bool stop_requested() const noexcept;

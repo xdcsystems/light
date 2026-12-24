@@ -676,7 +676,7 @@ namespace ipc
         float cluster_spike_hz[16];
         uint32_t curiosity_enabled;
         uint32_t curiosity_facts_today;
-        float biocore_time_scale;  // 1.0 = normal RT; < 1.0 = DegradedSlowTime; 0.0 = DegradedFreeze
+        float biocore_time_scale;  // bio_dt_ms / wall_step_ms (e.g. 0.5 / 20.0 = 0.025 at 50 Hz); 0.0 = frozen/faulted
         // ABI v3 Bio-AI extensions (172 B = 43 x uint32_t words, zero implicit padding, 0 PII)
         // Tier 0 invariants & watchdogs (24 B)
         uint32_t inv_flags;

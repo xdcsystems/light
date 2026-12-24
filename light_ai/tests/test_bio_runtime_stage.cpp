@@ -184,6 +184,7 @@ namespace
             CHECK_NEAR( t, snap.temp_soc_c, 71.5f, 1e-3f );
             CHECK_NEAR( t, snap.temp_gpu_c, 68.0f, 1e-3f );
             CHECK( t, std::isfinite( snap.rt_p99_jitter_ms ) && snap.rt_p99_jitter_ms >= 0.0f );
+            CHECK_NEAR( t, snap.biocore_time_scale, 0.1f, 1e-6f );
             CHECK_EQ( t, snap.rss_core_kib, 24576u );
             CHECK( t, snap.bg_theta_go > 0.0f );
             CHECK( t, snap.curator_voice_energy > 0.0f );
@@ -199,6 +200,7 @@ namespace
             telemetry::format_telemetry_json( snap, json );
             CHECK( t, json.find( R"("vision":{"dropped_frames":3,"stale_frames":2)" ) != std::string::npos );
             CHECK( t, json.find( R"("foa_clamp_events":2)" ) != std::string::npos );
+            CHECK( t, json.find( R"("biocore_time_scale":0.1000)" ) != std::string::npos );
 
             // Thermal L3 Emergency freeze: ticks stop advancing while snapshots keep publishing with time_scale=0.
             core::ThermalAction act3 {};
@@ -839,10 +841,69 @@ namespace
         std::filesystem::remove_all( state_dir, ec );
     }
 
+    void check_biocore_time_scale( TestRun& t )
+    {
+        const biocore::FastStepConfig def_cfg {};
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, 20, false ), 0.025f, 1e-6f );
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, 10, false ), 0.05f, 1e-6f );
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, 1, false ), 0.5f, 1e-6f );
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, 1000, false ), 0.0005f, 1e-6f );
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, 0, false ), 0.5f, 1e-6f );
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, -5, false ), 0.5f, 1e-6f );
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( def_cfg, 20, true ), 0.0f, 1e-6f );
+
+        biocore::FastStepConfig bad_k {};
+        bad_k.fused_k = 0u;
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( bad_k, 20, false ), 0.0f, 1e-6f );
+        biocore::FastStepConfig bad_dt {};
+        bad_dt.dt_ms = std::numeric_limits<double>::quiet_NaN();
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( bad_dt, 20, false ), 0.0f, 1e-6f );
+        bad_dt.dt_ms = -0.05;
+        CHECK_NEAR( t, light_ai::app::compute_biocore_time_scale( bad_dt, 20, false ), 0.0f, 1e-6f );
+
+        // Live BioRuntimeStage at default step_ms = 20 publishes 0.025f (0.0250 in telemetry JSON).
+        const std::string state_dir = make_temp_state_dir( "tscale" );
+        const std::string shm_name = "/light_ai_bio_tscale_test_" + std::to_string( ::getpid() );
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = state_dir;
+        cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.cpu = 4;
+        cfg.rt_prio = 0;
+        cfg.step_ms = 20;
+        cfg.neurons = 16;
+        cfg.unlink_shm_on_exit = true;
+
+        StopFlag stop;
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+        CHECK( t, wait_for_snapshots( stage, 3uLL, 2000 ) );
+
+        telemetry::TelemetryShmReader reader( shm_name );
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        CHECK( t, reader.read_snapshot( 2000000000uLL, snap, attached ).ok() );
+        CHECK( t, attached );
+        CHECK_NEAR( t, snap.biocore_time_scale, 0.025f, 1e-6f );
+        std::string json;
+        telemetry::format_telemetry_json( snap, json );
+        CHECK( t, json.find( R"("biocore_time_scale":0.0250)" ) != std::string::npos );
+
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( state_dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
 {
+    check_biocore_time_scale( t );
     check_disabled_and_validation( t );
     check_da_gate_self_voice_sleep_scheduler_and_periodic_ckpt( t );
     check_rt_lifecycle_shm_and_ab_recovery( t );
