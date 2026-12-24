@@ -19,7 +19,8 @@ each layer enforces a strict licensing boundary audited by `scripts/audit_licens
 | `include/core/glyph_font_table.hpp` (DejaVu Sans 2.37 bitmap data) | **Bitstream Vera + DejaVu (Public Domain)** | Yes (legacy until Stage 3 removal) | Retain [`externals/fonts/DejaVu-LICENSE`](externals/fonts/DejaVu-LICENSE) |
 | `ffmpeg-rockchip` (`/opt/light_ai/deps`) | **LGPL-3.0** | No (built via `scripts/build_deps_opt.sh`) | Built strictly with `--enable-version3 --disable-gpl --disable-nonfree --enable-shared --enable-rkmpp --enable-rkrga --enable-libdrm`; strict `DT_RPATH=/opt/light_ai/deps/lib` + runtime `dl_iterate_phdr` check (`rpath_verify`); LGPLv3 Installation Information preserved |
 | `modules/piper_worker/` (planned; `piper1-gpl` + `espeak-ng`) | **GPL-3.0** / **GPL-3.0+** | Own `LICENSE` (Stage 4, planned) | Strict OS-process and codebase isolation (`posix_spawn`, zero linking to `core/`/`platform/`, only MIT `core/piper_framing.hpp` enforced by `piper-isolation`) |
-| `OpenSSL 3.x LTS`, `libcurl >= 8.x`, `zlib`, `nghttp2`, `lexbor`, `abseil-cpp`, `webrtc-audio-processing-1`, `SpeexDSP` (`/opt/light_ai/deps`) | **Apache-2.0** / **MIT-like** / **zlib** / **BSD-3-Clause** | No (Stage 4 deps) | Isolated in `/opt/light_ai/deps` (`light-ai-curiosity` loads `libssl.so.3` dynamically via `dlopen`; system Debian 11 `libssl1.1` is EOL and forbidden) |
+| `OpenSSL 3.5 LTS` (The OpenSSL Project, https://github.com/openssl/openssl; `/opt/light_ai/deps/lib`) | **Apache-2.0** | No (built via `scripts/build_deps_opt.sh --only openssl3`) | Isolated in `/opt/light_ai/deps/lib` (`--openssldir=/etc/ssl`, LTS EOL 2030-04-08, `DT_RPATH`); `light-ai-curiosity` loads `libssl.so.3` via `dlopen`; system Debian 11 `libssl1.1` is EOL and forbidden |
+| `libcurl >= 8.x`, `zlib`, `nghttp2`, `lexbor`, `abseil-cpp`, `webrtc-audio-processing-1`, `SpeexDSP` (`/opt/light_ai/deps`) | **MIT-like** / **zlib** / **BSD-3-Clause** / **Apache-2.0** | No (Stage 4 deps) | Isolated in `/opt/light_ai/deps` |
 | `llama.cpp`, `sherpa-onnx`, `Silero VAD`, `CAM++ (ModelScope 200k)`, `Qwen2.5-0.5B` / `Qwen3-0.6B` | **MIT** / **Apache-2.0** | No | Commercial-safe open-source runtimes and weights |
 | `vosk-ru` / `sherpa-onnx-streaming-zipformer-small-ru-vosk` (Alpha Cephei / k2-fsa, https://github.com/k2-fsa/sherpa-onnx) | **Apache-2.0** | No (out-of-tree weights) | Streaming Russian Zipformer ASR weights; out-of-tree RKNN/ONNX assets isolated from MIT core |
 | `Vocos` (Charactr Inc. / Hubert Siuzdak, https://github.com/gemelo-ai/vocos) | **MIT** (code & pretrained weights) | No (out-of-tree weights) | Neural vocoder (`vocos_istft` clean-room MIT iSTFT in `src/audio/vocos_istft.cpp`; pretrained weights stay out-of-tree) |
@@ -42,5 +43,7 @@ Aurora Bio-AI (`light_ai`) is a **non-commercial research (R&D) project**:
 - External weights MUST remain out-of-tree (`.gitignore`d, never committed to Git), preserving clean MIT isolation in the first-party `light_ai` core. Copyleft (`GPL`/`AGPL`) engines run strictly in isolated OS processes.
 
 ## 3. Automated Enforcement
-- `./scripts/audit_licenses.sh` verifies LGPLv3 `ffmpeg-rockchip`, strict `DT_RPATH=/opt/light_ai/deps/lib` (zero `RUNPATH`, zero `/usr/local/lib/libav*`), zero `orchestrator_evolution` symbols in linker map files, and `public-hygiene`.
+- `./scripts/audit_licenses.sh` verifies LGPLv3 `ffmpeg-rockchip`, strict `DT_RPATH=/opt/light_ai/deps/lib`
+  (zero `RUNPATH`, zero `/usr/local/lib/libav*`, zero `libssl` in `light-ai-telemetry`),
+  zero `orchestrator_evolution` symbols in linker map files, and `public-hygiene`.
 - `./scripts/rules_lint.sh` enforces `no-cyrillic` (U7), `no-evolution-leak`, `piper-isolation`, and clean SDK include boundaries.
