@@ -534,8 +534,9 @@ inline P4SituationStats eval_p4_without_updates( const biocore::BgState& st,
     }
     res.rate = ( res.trials > 0u ) ? ( static_cast<double>( res.hits ) / static_cast<double>( res.trials ) ) : 0.0;
     compute_wilson_95( res.hits, res.trials, res.wilson_low, res.wilson_high );
-    const auto best_it = std::max_element( action_counts.begin(), action_counts.end() );
-    res.mode_action = static_cast<core::BgActionDirective>( best_it - action_counts.begin() );
+    const std::array<uint32_t, 6>::const_iterator best_it =
+        std::max_element( action_counts.cbegin(), action_counts.cend() );
+    res.mode_action = static_cast<core::BgActionDirective>( best_it - action_counts.cbegin() );
     return res;
 }
 
