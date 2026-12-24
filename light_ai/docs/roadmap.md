@@ -52,9 +52,9 @@ file strictly under **150 lines**.
 | `PR-FIX-02a` | Done | Voice ALSA capture drain budget & poll cadence fix in `main_voice.cpp` (~20% audio loss fix) |
 | `PR-OPS-KERNEL` | Done | Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `oom=0`) accepted; Phase 2 BPF DEFERRED |
 | `PR-FIX-02b` | Done | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
-| `PR-FIX-03a` | **Next** | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
-| `PR-FIX-03b` | Queued | Full-duplex `SpeexAec` wiring (`aec_ref_ring` from `AlsaPlaybackSink`) & ERLE check on CoolPi |
-| `PR-FIX-04a/b` | Queued | `da_delta`/`run_slow_stdp` + sleep `prune_streak`/eMMC backup (`04a`); `biocore_time_scale` (`04b`) |
+| `PR-FIX-03a` | Done | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
+| `PR-FIX-03b` | Done | Full-duplex `SpeexAec` wiring (`aec_ref_ring` from `AlsaPlaybackSink`) & ERLE/barge-in |
+| `PR-FIX-04a/b` | **Next** | `da_delta`/`run_slow_stdp` + sleep `prune_streak`/eMMC backup (`04a`); `biocore_time_scale` (`04b`) |
 | `PR-OPS-02` | Queued | Drop-in `10-local-soak.conf` docs, `nvme_retention_cleanup.sh` + `clips` deploy, `MemoryMax=24M` |
 | `PR-OPS-03` | Queued | Isolated OpenSSL 3.5 LTS (Apache-2.0, EOL 2030-04) in `/opt/light_ai/deps/lib` (`--openssldir=/etc/ssl`) |
 | `PR-FIX-05a/b` | Queued | `curiosity` `html_sanitizer`/redirects (`05a`, prereq `PR-OPS-03`); `frame_luma`/FOA (`05b`) |

@@ -49,6 +49,7 @@ using light_ai::audio::VoiceNpuStage;
 using light_ai::audio::VoiceNpuStats;
 using light_ai::audio::VoiceState;
 using light_ai::audio::WilsonCi;
+using light_ai::audio::compute_erle_db;
 using light_ai::audio::compute_wilson_95_ci;
 using light_ai::audio::configure_sprt_cadence;
 using light_ai::audio::evaluate_sprt_asn_and_fa;
@@ -546,6 +547,80 @@ void check_core2_vocos_priority_and_barge_in( TestRun& t )
     stage.stop();
 }
 
+void check_compute_erle_db_and_system_aec( TestRun& t )
+{
+    std::array<int16_t, kSpeexAecFrameSamples> mic {};
+    std::array<int16_t, kSpeexAecFrameSamples> clean {};
+    mic.fill( 10000 );
+    clean.fill( 1000 );
+
+    float erle_db = -99.0f;
+    CHECK( t, compute_erle_db( mic.data(), clean.data(), mic.size(), erle_db ) );
+    CHECK( t, std::fabs( erle_db - 20.0f ) < 0.05f );
+
+    // Fail-closed contracts: invalid args or zero energy must not mutate out_erle_db.
+    float sentinel = 7.25f;
+    CHECK( t, !compute_erle_db( nullptr, clean.data(), mic.size(), sentinel ) );
+    CHECK( t, !compute_erle_db( mic.data(), nullptr, mic.size(), sentinel ) );
+    CHECK( t, !compute_erle_db( mic.data(), clean.data(), 0u, sentinel ) );
+    const std::array<int16_t, kSpeexAecFrameSamples> zeros {};
+    CHECK( t, !compute_erle_db( zeros.data(), clean.data(), zeros.size(), sentinel ) );
+    CHECK( t, !compute_erle_db( mic.data(), zeros.data(), mic.size(), sentinel ) );
+    CHECK( t, std::fabs( sentinel - 7.25f ) < 1e-6f );
+
+    // Runtime-gated real libspeexdsp.so.1 echo convergence check (runs on CoolPi RK3588).
+    SpeexAec sys_aec {};
+    const Status sys_st = sys_aec.init_system( kSpeexAecFrameSamples, 1600u, kSpeexAecSampleRateHz );
+#if !defined( __aarch64__ )
+    if ( sys_st.code() == Errc::Absent )
+    {
+        CHECK( t, !sys_aec.initialized() );
+        return;
+    }
+#endif
+    CHECK( t, sys_st.ok() );
+    if ( !sys_st.ok() )
+    {
+        return;
+    }
+
+    // Synthetic delayed FIR echo (20 ms delay = 320 samples, 0.7 gain, pseudo-random far-end).
+    constexpr std::size_t delay_samples = 320u;
+    std::array<int16_t, delay_samples> hist {};
+    std::array<int16_t, kSpeexAecFrameSamples> far_blk {};
+    std::array<int16_t, kSpeexAecFrameSamples> mic_blk {};
+    std::array<int16_t, kSpeexAecFrameSamples> out_blk {};
+    uint32_t rng = 0x13579BDFu;
+    double sum_erle = 0.0;
+    uint32_t erle_cnt = 0u;
+    for ( uint32_t f = 0u; f < 180u; ++f )
+    {
+        for ( std::size_t i = 0u; i < kSpeexAecFrameSamples; ++i )
+        {
+            rng = rng * 1664525u + 1013904223u;
+            const auto sample = static_cast<int16_t>( static_cast<int32_t>( ( rng >> 16u ) & 0x7FFFu ) - 16384 );
+            far_blk[i] = sample;
+            const std::size_t idx = ( static_cast<std::size_t>( f ) * kSpeexAecFrameSamples + i ) % delay_samples;
+            const int16_t delayed = hist[idx];
+            hist[idx] = sample;
+            mic_blk[i] = static_cast<int16_t>( ( static_cast<int32_t>( delayed ) * 7 ) / 10 );
+        }
+        CHECK( t, sys_aec.cancel( mic_blk.data(), far_blk.data(), out_blk.data(), kSpeexAecFrameSamples ).ok() );
+        float frame_erle = 0.0f;
+        if ( f >= 140u && compute_erle_db( mic_blk.data(), out_blk.data(), kSpeexAecFrameSamples, frame_erle ) )
+        {
+            sum_erle += static_cast<double>( frame_erle );
+            ++erle_cnt;
+        }
+    }
+    CHECK( t, erle_cnt > 0u );
+    if ( erle_cnt > 0u )
+    {
+        CHECK( t, ( sum_erle / static_cast<double>( erle_cnt ) ) >= 12.0 );
+    }
+    sys_aec.shutdown();
+}
+
 }  // namespace
 
 void test_voice_sprt_aec_reactive( TestRun& t )
@@ -554,4 +629,5 @@ void test_voice_sprt_aec_reactive( TestRun& t )
     check_speex_aec_double_talk_and_erle_reset( t );
     check_reactive_respond_and_self_voice_stdp_block( t );
     check_core2_vocos_priority_and_barge_in( t );
+    check_compute_erle_db_and_system_aec( t );
 }

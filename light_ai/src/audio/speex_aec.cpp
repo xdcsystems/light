@@ -278,6 +278,41 @@ Status SpeexAec::cancel( const int16_t* const mic_in,
     return {};
 }
 
+namespace
+{
+
+double sum_energy_sq( const int16_t* const buf, const std::size_t samples ) noexcept
+{
+    const auto energy_sum = []( const double acc, const int16_t s ) noexcept -> double {
+        const double v = static_cast<double>( s );
+        return acc + ( v * v );
+    };
+    return std::accumulate( buf, buf + samples, 0.0, energy_sum );
+}
+
+bool compute_erle_db_from_energy( const double mic_e, const double clean_e, float& out_erle_db ) noexcept
+{
+    if ( !std::isfinite( mic_e ) || !std::isfinite( clean_e ) || mic_e <= 0.0 || clean_e <= 0.0 )
+        return false;
+    const double erle = 10.0 * std::log10( mic_e / clean_e );
+    if ( !std::isfinite( erle ) )
+        return false;
+    out_erle_db = static_cast<float>( erle );
+    return true;
+}
+
+}  // namespace
+
+bool compute_erle_db( const int16_t* const mic_in,
+                      const int16_t* const clean_out,
+                      const std::size_t samples,
+                      float& out_erle_db ) noexcept
+{
+    if ( mic_in == nullptr || clean_out == nullptr || samples == 0u )
+        return false;
+    return compute_erle_db_from_energy( sum_energy_sq( mic_in, samples ), sum_energy_sq( clean_out, samples ), out_erle_db );
+}
+
 Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
                                    const int16_t* const ref_in,
                                    int16_t* const clean_out,
@@ -296,13 +331,9 @@ Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
     {
         return st;
     }
-    const auto energy_sum = []( const double acc, const int16_t s ) noexcept -> double {
-        const double v = static_cast<double>( s );
-        return acc + ( v * v );
-    };
-    const double mic_e = std::accumulate( mic_in, mic_in + samples, 0.0, energy_sum );
-    const double ref_e = std::accumulate( ref_in, ref_in + samples, 0.0, energy_sum );
-    const double clean_e = std::accumulate( clean_out, clean_out + samples, 0.0, energy_sum );
+    const double mic_e = sum_energy_sq( mic_in, samples );
+    const double ref_e = sum_energy_sq( ref_in, samples );
+    const double clean_e = sum_energy_sq( clean_out, samples );
     const double inv_n = 1.0 / static_cast<double>( samples );
     const double ref_rms = std::sqrt( ref_e * inv_n );
     const double mic_rms = std::sqrt( mic_e * inv_n );
@@ -317,8 +348,11 @@ Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
         return {};
     }
 
-    constexpr double k_energy_eps = 1e-6;
-    const double erle_db = 10.0 * std::log10( ( mic_e + k_energy_eps ) / ( clean_e + k_energy_eps ) );
+    constexpr double energy_eps = 1e-6;
+    float erle_f = 0.0f;
+    const double erle_db = compute_erle_db_from_energy( mic_e, clean_e, erle_f )
+                               ? static_cast<double>( erle_f )
+                               : ( 10.0 * std::log10( ( mic_e + energy_eps ) / ( clean_e + energy_eps ) ) );
     stats.last_erle_db = static_cast<float>( erle_db );
     const bool is_double_talk = ( mic_rms > ( ref_rms * static_cast<double>( cfg.double_talk_ratio_max ) ) );
     if ( is_double_talk )

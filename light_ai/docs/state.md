@@ -18,12 +18,10 @@ every PR.
   `kCoolPiConservativeCortexCapBytes <= 890 MiB`, `W_hot <= 748.5 KiB < 768 KiB`.
 - **OS & Toolchain (Risk #21):** Debian 11 Bullseye `aarch64`, GCC 10.2 / glibc 2.31, C++17. Debian 11 LTS reached EOL on
   `2026-08-31`; CoolPi stays LAN-only (no inbound internet) pending separate OS migration.
-- **Kernel & RT isolation:** `5.10.226-preempt`, `isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7 irqaffinity=0-3`. RT services must set
-  `Slice=light-ai-rt.slice` under cgroup v2 when `isolate_rt.sh on` restricts `system.slice` to `0-3`.
-- **Memory caps not enforced yet:** on current kernel `5.10.226-preempt`, `CONFIG_MEMCG` and `CONFIG_BPF_SYSCALL` are disabled
-  (`memory.max` absent in cgroup v2), so systemd `MemoryMax` (`1150M/1600M/64M/24M/32M`) and `MemorySwapMax=0` are not enforced until
-  `PR-OPS-KERNEL` Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `CONFIG_MEMCG_SWAP=y`,
-  `CONFIG_LOCALVERSION="-preempt-memcg"`) is installed.
+- **Kernel & RT isolation:** `5.10.226-preempt-memcg`, `isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7 irqaffinity=0-3`. RT services must
+  set `Slice=light-ai-rt.slice` under cgroup v2 when `isolate_rt.sh on` restricts `system.slice` to `0-3`.
+- **Memory caps enforced (Phase 1):** `PR-OPS-KERNEL` Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `CONFIG_MEMCG_SWAP=y`)
+  enforces systemd `MemoryMax` (`1150M/1600M/64M/24M/24M`) and `MemorySwapMax=0` (`oom=0`); Phase 2 BPF (`CONFIG_BPF_SYSCALL`) is DEFERRED.
 - **Active runtime memory guards today:** `preflight_meminfo` (`include/sys/meminfo_preflight.hpp`) runs only in `light_ai`
   (`src/main.cpp:77`); `check_lazy_load_budget()` (`src/audio/voice_npu_stage.cpp:148,281`) runs in `light-ai-voice` only for lazy
   ASR/TTS load; `light-ai-curiosity` and `light-ai-telemetry` currently have no memory preflight checks.
@@ -114,7 +112,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-FIX-03a` (Next):** KWS tensor contract fail-closed guard, FP16/FP32 decode & Mel-80 window ring (followed by `03b`, `04a/b`).
+1. **`PR-FIX-04a/b` (Next):** `da_delta`/`run_slow_stdp` + sleep `prune_streak`/eMMC backup (`04a`), then `biocore_time_scale` (`04b`).
 2. **`PR-OPS-02` & `PR-OPS-03` (Pre-Soak Ops):** Soak drop-in docs + NVMe retention deploy (`MemoryMax=24M`); isolated OpenSSL 3.5 LTS
    (`/opt/light_ai/deps/lib`, `--openssldir=/etc/ssl`) unblocking `light-ai-curiosity` before `PR-FIX-05a` & `PR-W5-03`.
 3. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
@@ -124,6 +122,8 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-23 | `PR-FIX-03b` | Full-duplex `SpeexAec` wiring (`aec_ref_ring` <- `AlsaPlaybackSink`), `compute_erle_db` & post-AEC barge-in |
+| 2026-12-23 | `PR-FIX-03a` | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
 | 2026-12-23 | `PR-FIX-02b` | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
 | 2026-12-23 | `PR-OPS-KERNEL` | Phase 1 `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, GPU 10k PASS) accepted; Phase 2 BPF DEFERRED |
 | 2026-12-23 | `PR-FIX-02a` | Voice ALSA capture drain budget & poll cadence fix in `main_voice.cpp` |

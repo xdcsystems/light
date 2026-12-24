@@ -451,46 +451,76 @@ bool evaluate_kws_wake( const uint8_t* const out_data,
 Status init_voice_s2s_context( const VoiceDaemonConfig& cfg,
                                VoiceS2sContext& ctx,
                                const Log& log,
-                               const PlaybackPcmOps* const ops_override ) noexcept
+                               const PlaybackPcmOps* const ops_override,
+                               const SpeexAecOps* const aec_ops_override ) noexcept
 {
     shutdown_voice_s2s_context( ctx );
     if ( !cfg.enable_companion_s2s )
         return {};
 
+    const Status vst = ctx.clean_vad.configure( cfg.alsa.vad );
+    if ( !vst.ok() )
+        return vst;
+
     const Status jst = ctx.jitter.configure( cfg.s2s_jitter_depth );
     if ( !jst.ok() )
+    {
+        shutdown_voice_s2s_context( ctx );
         return jst;
+    }
 
     const Status sst = ( ops_override != nullptr )
-                           ? ctx.sink.open( cfg.playback, *ops_override )
-                           : ctx.sink.open_system( cfg.playback );
+                           ? ctx.sink.open( cfg.playback, *ops_override, &ctx.aec_ref_ring, &ctx.aec_ref_mu )
+                           : ctx.sink.open_system( cfg.playback, &ctx.aec_ref_ring, &ctx.aec_ref_mu );
     if ( !sst.ok() )
     {
-        ctx.jitter.reset();
+        shutdown_voice_s2s_context( ctx );
         return sst;
     }
 
     const Status ast = ctx.arbiter.attach_sink( &ctx.sink );
     if ( !ast.ok() )
     {
-        ctx.sink.close();
-        ctx.jitter.reset();
+        shutdown_voice_s2s_context( ctx );
         return ast;
     }
 
     const Status rst = ctx.rx.open( cfg.companion_rx );
     if ( !rst.ok() )
     {
-        ctx.arbiter.detach_sink();
-        ctx.sink.close();
-        ctx.jitter.reset();
+        shutdown_voice_s2s_context( ctx );
         return rst;
     }
 
+    if ( cfg.enable_aec )
+    {
+        const Status aec_st = ( aec_ops_override != nullptr )
+                                  ? ctx.aec.init( static_cast<uint32_t>( kAudioFrameSamples ), cfg.aec_filter_len,
+                                                  kAudioSampleRateHz, *aec_ops_override )
+                                  : ctx.aec.init_system( static_cast<uint32_t>( kAudioFrameSamples ),
+                                                         cfg.aec_filter_len, kAudioSampleRateHz );
+        if ( !aec_st.ok() )
+        {
+            if ( aec_st.code() != Errc::Absent )
+            {
+                shutdown_voice_s2s_context( ctx );
+                return aec_st;
+            }
+            log.warn() << "light-ai-voice: SpeexAec unavailable (" << aec_st << "), continuing with raw bypass\n";
+        }
+    }
+
     ctx.active = true;
-    log.info() << "light-ai-voice: Companion S2S active on " << cfg.companion_rx.bind_ip
-               << ':' << ctx.rx.bound_port() << " -> " << cfg.playback.device << '\n';
+    log.info() << "light-ai-voice: Companion S2S active on " << cfg.companion_rx.bind_ip << ':'
+               << ctx.rx.bound_port() << " -> " << cfg.playback.device
+               << " (aec=" << ( ctx.aec.initialized() ? "on" : "off" ) << ")\n";
     return {};
+}
+
+void clear_voice_aec_ref( VoiceS2sContext& ctx ) noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+    ctx.aec_ref_ring.clear();
 }
 
 void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
@@ -498,10 +528,102 @@ void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
     ctx.rx.close();
     ctx.arbiter.detach_sink();
     ctx.sink.close();
+    clear_voice_aec_ref( ctx );
+    ctx.aec.shutdown();
+    ctx.clean_vad.reset();
     ctx.jitter.reset();
+    ctx.last_erle = AecErleStats {};
+    ctx.aec_ref_dropped_slip = 0uLL;
+    ctx.aec_frames_processed = 0uLL;
+    ctx.aec_frames_bypassed = 0uLL;
+    ctx.aec_consec_bypass_speaking = 0u;
     ctx.barge_in_until_ns = 0LL;
     ctx.next_playout_ns = 0LL;
     ctx.active = false;
+}
+
+bool process_voice_aec_frame( VoiceS2sContext& ctx,
+                              const VoiceDaemonConfig& cfg,
+                              AudioFrame& frame,
+                              bool& out_clean_vad_active ) noexcept
+{
+    const bool raw_vad = ( frame.vad_active != 0u );
+    if ( !ctx.active || !ctx.aec.initialized() || frame.sample_count != kAudioFrameSamples )
+    {
+        ++ctx.aec_frames_bypassed;
+        out_clean_vad_active = raw_vad;
+        return false;
+    }
+
+    AudioFrame ref_frame {};
+    bool have_ref = false;
+    uint64_t slipped = 0uLL;
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+        AudioFrame discard {};
+        while ( ctx.aec_ref_ring.size() > static_cast<int>( kAecMaxRefQueueFrames ) && ctx.aec_ref_ring.pop( discard ) )
+            ++slipped;
+        have_ref = ctx.aec_ref_ring.pop( ref_frame );
+    }
+    ctx.aec_ref_dropped_slip += slipped;
+
+    if ( !have_ref || ref_frame.sample_count != kAudioFrameSamples )
+    {
+        ++ctx.aec_frames_bypassed;
+        out_clean_vad_active = raw_vad;
+        return false;
+    }
+
+    std::array<int16_t, kAudioFrameSamples> clean_pcm {};
+    AecErleStats erle_stats {};
+    const Status st = ctx.aec.cancel_monitored( frame.pcm.data(), ref_frame.pcm.data(), clean_pcm.data(),
+                                                kAudioFrameSamples, cfg.aec_erle, erle_stats );
+    if ( !st.ok() )
+    {
+        ++ctx.aec_frames_bypassed;
+        out_clean_vad_active = raw_vad;
+        return false;
+    }
+
+    frame.pcm = clean_pcm;
+    ctx.last_erle = erle_stats;
+    ++ctx.aec_frames_processed;
+
+    VadDecision clean_dec {};
+    if ( ctx.clean_vad.process_frame( frame.pcm.data(), kAudioFrameSamples, clean_dec ).ok() )
+    {
+        frame.energy_mean_sq = clean_dec.energy_mean_sq;
+        frame.vad_active = clean_dec.speech_active ? static_cast<uint8_t>( 1u ) : static_cast<uint8_t>( 0u );
+        out_clean_vad_active = clean_dec.speech_active;
+        return true;
+    }
+    out_clean_vad_active = raw_vad;
+    return true;
+}
+
+bool should_trigger_post_aec_barge_in( VoiceS2sContext& ctx,
+                                       const bool speaking,
+                                       const bool aec_processed,
+                                       const bool vad_active ) noexcept
+{
+    if ( !speaking )
+    {
+        ctx.aec_consec_bypass_speaking = 0u;
+        return false;
+    }
+    if ( !ctx.active || !ctx.aec.initialized() )
+    {
+        ctx.aec_consec_bypass_speaking = 0u;
+        return vad_active;
+    }
+    if ( aec_processed )
+    {
+        ctx.aec_consec_bypass_speaking = 0u;
+        return vad_active;
+    }
+    if ( ctx.aec_consec_bypass_speaking < kAecRawFallbackBypassFrames )
+        ++ctx.aec_consec_bypass_speaking;
+    return vad_active && ( ctx.aec_consec_bypass_speaking >= kAecRawFallbackBypassFrames );
 }
 
 void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcept
@@ -511,6 +633,10 @@ void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcep
     const ArbiterState st = ctx.arbiter.state();
     if ( st != ArbiterState::Suppressed && st != ArbiterState::BargeInCooldown )
         static_cast<void>( ctx.arbiter.trigger_barge_in( now_ns ) );
+    clear_voice_aec_ref( ctx );
+    ctx.aec.reset();
+    ctx.clean_vad.reset();
+    ctx.aec_consec_bypass_speaking = 0u;
     ctx.jitter.reset();
     ctx.next_playout_ns = 0LL;
     ctx.barge_in_until_ns = saturating_add_i64( now_ns, kVoiceBargeInCooldownNs );
@@ -557,6 +683,9 @@ void step_companion_s2s( VoiceS2sContext& ctx,
     if ( is_companion_suppressed( policy ) || st == ArbiterState::BargeInCooldown ||
          st == ArbiterState::Suppressed )
     {
+        clear_voice_aec_ref( ctx );
+        ctx.aec.reset();
+        ctx.clean_vad.reset();
         ctx.jitter.reset();
         ctx.next_playout_ns = 0LL;
         return;

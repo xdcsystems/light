@@ -654,6 +654,7 @@ void test_voice_s2s_lifecycle_and_pacing( TestRun& t )
     CHECK( t, !ctx.active && dev.open_calls == 0 );
 
     cfg.enable_companion_s2s = true;
+    cfg.enable_aec = false;
     cfg.companion_rx.bind_ip = "127.0.0.1";
     cfg.companion_rx.port = 0u;
     cfg.s2s_jitter_depth = 1u;
@@ -726,6 +727,7 @@ void test_voice_s2s_suppression_barge_in_and_busy( TestRun& t )
 
     VoiceDaemonConfig cfg {};
     cfg.enable_companion_s2s = true;
+    cfg.enable_aec = false;
     cfg.companion_rx.bind_ip = "127.0.0.1";
     cfg.companion_rx.port = 0u;
     cfg.s2s_jitter_depth = 1u;
@@ -916,6 +918,7 @@ void test_voice_s2s_cadence_drift_and_resync( TestRun& t )
 
     VoiceDaemonConfig cfg {};
     cfg.enable_companion_s2s = true;
+    cfg.enable_aec = false;
     cfg.companion_rx.bind_ip = "127.0.0.1";
     cfg.companion_rx.port = 0u;
     cfg.s2s_jitter_depth = 1u;
@@ -1186,6 +1189,244 @@ void test_voice_s2s_key_file_and_auth( TestRun& t )
     test_voice_s2s_key_content_and_auth_policy( t, temp_dir.path );
 }
 
+struct MockS2sAecState
+{
+    double atten = 0.1;
+    uint32_t cancel_calls = 0u;
+    uint32_t reset_calls = 0u;
+    uint32_t destroy_calls = 0u;
+    int16_t last_far0 = 0;
+    int ctl_rate = 0;
+    MockS2sAecState* self = nullptr;
+};
+
+void* mock_s2s_aec_init( const void* const ctx, const int frame_size, const int filter_length )
+{
+    if ( ctx == nullptr || frame_size <= 0 || filter_length <= 0 )
+    {
+        return nullptr;
+    }
+    return static_cast<const MockS2sAecState*>( ctx )->self;
+}
+
+void mock_s2s_aec_destroy( const void* const ctx, void* const state )
+{
+    (void)ctx;
+    auto* const st = static_cast<MockS2sAecState*>( state );
+    if ( st != nullptr )
+    {
+        ++st->destroy_calls;
+    }
+}
+
+void mock_s2s_aec_reset( const void* const ctx, void* const state )
+{
+    (void)ctx;
+    auto* const st = static_cast<MockS2sAecState*>( state );
+    if ( st != nullptr )
+    {
+        ++st->reset_calls;
+    }
+}
+
+void mock_s2s_aec_cancel( const void* const ctx,
+                          void* const state,
+                          const int16_t* const rec,
+                          const int16_t* const play,
+                          int16_t* const out )
+{
+    (void)ctx;
+    auto* const st = static_cast<MockS2sAecState*>( state );
+    if ( st == nullptr || rec == nullptr || play == nullptr || out == nullptr )
+    {
+        return;
+    }
+    ++st->cancel_calls;
+    st->last_far0 = play[0];
+    for ( std::size_t i = 0u; i < light_ai::audio::kSpeexAecFrameSamples; ++i )
+    {
+        const double scaled = static_cast<double>( rec[i] ) * st->atten;
+        out[i] = static_cast<int16_t>( std::clamp( scaled, -32767.0, 32767.0 ) );
+    }
+}
+
+int mock_s2s_aec_ctl( const void* const ctx, void* const state, const int request, void* const ptr )
+{
+    const auto* const c = static_cast<const MockS2sAecState*>( ctx );
+    auto* const st = static_cast<MockS2sAecState*>( state );
+    if ( c == nullptr || st == nullptr || st != c->self || ptr == nullptr )
+    {
+        return -1;
+    }
+    constexpr int speex_echo_get_sampling_rate = 25;
+    auto* const rate_ptr = static_cast<int*>( ptr );
+    switch ( request )
+    {
+        case light_ai::audio::kSpeexEchoSetSamplingRate:
+            st->ctl_rate = *rate_ptr;
+            return 0;
+        case speex_echo_get_sampling_rate:
+            *rate_ptr = st->ctl_rate;
+            return 0;
+        default:
+            return -1;
+    }
+}
+
+light_ai::audio::SpeexAecOps make_mock_s2s_aec_ops( MockS2sAecState& st )
+{
+    st.self = &st;
+    light_ai::audio::SpeexAecOps ops {};
+    ops.ctx = &st;
+    ops.state_init = &mock_s2s_aec_init;
+    ops.state_destroy = &mock_s2s_aec_destroy;
+    ops.state_reset = &mock_s2s_aec_reset;
+    ops.cancellation = &mock_s2s_aec_cancel;
+    ops.ctl = &mock_s2s_aec_ctl;
+    return ops;
+}
+
+void test_voice_s2s_aec_wiring_and_drift( TestRun& t )
+{
+    using namespace light_ai::audio;
+    MockPcmDevice dev {};
+    MockS2sAecState aec_st {};
+    const PlaybackPcmOps pcm_ops = make_mock_ops( dev );
+    const SpeexAecOps aec_ops = make_mock_s2s_aec_ops( aec_st );
+
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+
+    std::ostringstream log_out;
+    const Log log( log_out, log_out, Log::Level::Error );
+    VoiceS2sContext ctx {};
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &pcm_ops, &aec_ops ).ok() );
+    CHECK( t, ctx.active && ctx.aec.initialized() && aec_st.ctl_rate == static_cast<int>( kSpeexAecSampleRateHz ) );
+
+    // Empty far-end ring -> clean idle bypass preserving raw_vad and mic PCM.
+    AudioFrame mic {};
+    mic.sample_count = kAudioFrameSamples;
+    mic.vad_active = 1u;
+    mic.pcm.fill( 10000 );
+    bool clean_vad = false;
+    CHECK( t, !process_voice_aec_frame( ctx, cfg, mic, clean_vad ) );
+    CHECK( t, clean_vad && mic.pcm[0] == 10000 );
+    CHECK( t, ctx.aec_frames_bypassed == 1uLL && aec_st.cancel_calls == 0u );
+
+    // Writing 24 kHz S2S playback populates ctx.aec_ref_ring via AlsaPlaybackSink.
+    std::array<float, 480u> tone_24k {};
+    tone_24k.fill( 0.5f );
+    CHECK( t, ctx.arbiter.write_producer_b( tone_24k.data(), tone_24k.size(), 100000000LL ).ok() );
+    CHECK( t, !ctx.aec_ref_ring.empty() );
+
+    // Full-duplex AEC cancels echo (10000 -> 1000) and updates ERLE + clean_vad.
+    CHECK( t, process_voice_aec_frame( ctx, cfg, mic, clean_vad ) );
+    CHECK( t, aec_st.cancel_calls == 1u && aec_st.last_far0 > 0 );
+    CHECK( t, mic.pcm[0] == 1000 && ctx.aec_frames_processed == 1uLL );
+    CHECK( t, ctx.last_erle.last_erle_db > 15.0f );
+
+    // Dual-clock drift cap: queueing > kAecMaxRefQueueFrames trims oldest excess frames.
+    AudioFrame ref {};
+    ref.sample_count = kAudioFrameSamples;
+    ref.pcm.fill( 2000 );
+    for ( std::size_t i = 0u; i < kAecMaxRefQueueFrames + 4u; ++i )
+    {
+        (void)ctx.aec_ref_ring.push_overwrite( ref );
+    }
+    AudioFrame mic2 {};
+    mic2.sample_count = kAudioFrameSamples;
+    mic2.pcm.fill( 8000 );
+    CHECK( t, process_voice_aec_frame( ctx, cfg, mic2, clean_vad ) );
+    CHECK( t, ctx.aec_ref_dropped_slip >= 4uLL );
+    CHECK( t, static_cast<std::size_t>( ctx.aec_ref_ring.size() ) < kAecMaxRefQueueFrames );
+
+    shutdown_voice_s2s_context( ctx );
+    CHECK( t, !ctx.active && !ctx.aec.initialized() && aec_st.destroy_calls == 1u );
+}
+
+void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
+{
+    using namespace light_ai::audio;
+    MockPcmDevice dev {};
+    MockS2sAecState aec_st {};
+    const PlaybackPcmOps pcm_ops = make_mock_ops( dev );
+    const SpeexAecOps aec_ops = make_mock_s2s_aec_ops( aec_st );
+    std::ostringstream log_out;
+    const Log log( log_out, log_out, Log::Level::Error );
+
+    // Invalid AEC filter_len fails closed and rolls back sink/rx cleanly.
+    VoiceDaemonConfig bad_cfg {};
+    bad_cfg.enable_companion_s2s = true;
+    bad_cfg.enable_aec = true;
+    bad_cfg.aec_filter_len = 8u;
+    bad_cfg.companion_rx.bind_ip = "127.0.0.1";
+    bad_cfg.companion_rx.port = 0u;
+    VoiceS2sContext bad_ctx {};
+    CHECK( t, !init_voice_s2s_context( bad_cfg, bad_ctx, log, &pcm_ops, &aec_ops ).ok() );
+    CHECK( t, !bad_ctx.active && !bad_ctx.sink.is_open() && !bad_ctx.aec.initialized() );
+
+    // Barge-in clears aec_ref_ring, resets SpeexAec filter, and resets clean_vad.
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    VoiceS2sContext ctx {};
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &pcm_ops, &aec_ops ).ok() );
+
+    AudioFrame ref {};
+    ref.sample_count = kAudioFrameSamples;
+    ref.pcm.fill( 3000 );
+    (void)ctx.aec_ref_ring.push_overwrite( ref );
+    (void)ctx.aec_ref_ring.push_overwrite( ref );
+    abort_s2s_on_barge_in( ctx, 500000000LL );
+    CHECK( t, ctx.aec_ref_ring.empty() && aec_st.reset_calls >= 1u );
+
+    // Cancel error path (invalid ERLE config -> cancel_monitored fails) leaves mic.pcm untouched.
+    VoiceDaemonConfig bad_erle_cfg = cfg;
+    bad_erle_cfg.aec_erle.min_erle_db = std::numeric_limits<float>::quiet_NaN();
+    (void)ctx.aec_ref_ring.push_overwrite( ref );
+    AudioFrame mic {};
+    mic.sample_count = kAudioFrameSamples;
+    mic.vad_active = 1u;
+    mic.pcm.fill( 12345 );
+    bool clean_vad = false;
+    CHECK( t, !process_voice_aec_frame( ctx, bad_erle_cfg, mic, clean_vad ) );
+    CHECK( t, clean_vad && mic.pcm[0] == 12345 );
+
+    // Post-AEC barge-in gating during PlayingB: transient empty ref ring MUST NOT trigger
+    // false barge-in on 1..(kAecRawFallbackBypassFrames-1) raw-VAD frames; recovers on AEC hit;
+    // falls back to raw VAD on kAecRawFallbackBypassFrames consecutive bypass frames (< 200 ms).
+    clear_voice_aec_ref( ctx );
+    ctx.aec_consec_bypass_speaking = 0u;
+    for ( uint32_t i = 1u; i < kAecRawFallbackBypassFrames; ++i )
+    {
+        CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+        CHECK( t, ctx.aec_consec_bypass_speaking == i );
+    }
+    // Single processed AEC frame with clean_vad=false resets the bypass streak.
+    CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, true, false ) );
+    CHECK( t, ctx.aec_consec_bypass_speaking == 0u );
+    // Processed AEC frame with clean_vad=true triggers barge-in immediately.
+    CHECK( t, should_trigger_post_aec_barge_in( ctx, true, true, true ) );
+    // Persistent ref starvation reaches fallback threshold and triggers barge-in.
+    for ( uint32_t i = 1u; i < kAecRawFallbackBypassFrames; ++i )
+    {
+        CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+    }
+    CHECK( t, should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+    // Non-speaking state resets streak and suppresses barge-in.
+    CHECK( t, !should_trigger_post_aec_barge_in( ctx, false, false, true ) );
+    CHECK( t, ctx.aec_consec_bypass_speaking == 0u );
+
+    shutdown_voice_s2s_context( ctx );
+    // When AEC is not initialized, active speaking falls back immediately to raw VAD.
+    CHECK( t, should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+}
+
 }  // namespace
 
 void test_companion_s2s( TestRun& t )
@@ -1203,6 +1444,8 @@ void test_companion_s2s( TestRun& t )
     test_voice_drain_backlog_and_kws_failure_cap( t );
     test_voice_s2s_cadence_drift_and_resync( t );
     test_voice_s2s_key_file_and_auth( t );
+    test_voice_s2s_aec_wiring_and_drift( t );
+    test_voice_s2s_aec_barge_in_and_errors( t );
 }
 
 void test_companion_s2s_threads( TestRun& t )

@@ -45,12 +45,32 @@ bool evaluate_kws_wake( const uint8_t* out_data,
 Status init_voice_s2s_context( const VoiceDaemonConfig& cfg,
                                VoiceS2sContext& ctx,
                                const Log& log,
-                               const PlaybackPcmOps* ops_override = nullptr ) noexcept;
+                               const PlaybackPcmOps* ops_override = nullptr,
+                               const SpeexAecOps* aec_ops_override = nullptr ) noexcept;
 
-// Idempotent shutdown in strict drain order: rx.close() -> arbiter.detach_sink() -> sink.close().
+// Idempotent shutdown in strict drain order: rx.close() -> arbiter.detach_sink() -> sink.close() -> aec.shutdown().
 void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept;
 
-// Immediately aborts active Companion S2S playout and resets jitter/playout cadence on barge-in.
+// Clears any buffered far-end AEC reference frames under `ctx.aec_ref_mu`.
+void clear_voice_aec_ref( VoiceS2sContext& ctx ) noexcept;
+
+// Runs full-duplex SpeexAec on `frame` using a bounded far-end reference from `ctx.aec_ref_ring`.
+// Bypasses cleanly when AEC is inactive or `aec_ref_ring` is empty; trims excess lag (> kAecMaxRefQueueFrames)
+// to bound dual-clock drift; never mutates `frame.pcm` on error. Updates `out_clean_vad_active`.
+bool process_voice_aec_frame( VoiceS2sContext& ctx,
+                              const VoiceDaemonConfig& cfg,
+                              AudioFrame& frame,
+                              bool& out_clean_vad_active ) noexcept;
+
+// Evaluates post-AEC barge-in during active playback. When SpeexAec is initialized, suppresses
+// transient single-frame raw-VAD barge-in on far-end ref underrun (`aec_processed == false`),
+// falling back to raw VAD only after kAecRawFallbackBypassFrames consecutive bypass frames.
+bool should_trigger_post_aec_barge_in( VoiceS2sContext& ctx,
+                                       bool speaking,
+                                       bool aec_processed,
+                                       bool vad_active ) noexcept;
+
+// Immediately aborts active Companion S2S playout and resets jitter/AEC/clean_vad/playout cadence on barge-in.
 void abort_s2s_on_barge_in( VoiceS2sContext& ctx, int64_t now_ns ) noexcept;
 
 // Advances Companion S2S UDP poll, barge-in cooldown, suppression dominance, and at most one
@@ -100,9 +120,10 @@ constexpr bool should_run_kws_this_tick( const std::size_t kws_runs_this_tick,
 }
 
 // Drains up to kMaxCaptureDrainPerTick 10 ms capture frames in one poll tick, invoking
-// `on_frame(frame)` on every drained frame (for S2S tagging / barge-in), feeding MelFrontend
-// when `!pause_voice` to preserve 25 ms overlap continuity, and invoking `on_kws(frame, mel_frame)`
-// at most `max_kws_per_tick` times (oldest-first per tick to bound NPU CORE_2 latency).
+// `on_frame(frame)` on every drained frame (for AEC / S2S tagging / barge-in), feeding MelFrontend
+// when `!pause_voice` to preserve 25 ms overlap continuity, invoking `on_mel(frame, mel_frame)` for
+// every emitted Mel frame BEFORE the KWS cap (returning false skips KWS without consuming budget),
+// and invoking `on_kws(frame, mel_frame)` at most `max_kws_per_tick` times.
 // Returns the number of drained frames; optionally records Mel frames skipped past the KWS cap.
 template <typename PopFn, typename FrameFn, typename MelFn, typename KwsFn>
 std::size_t drain_voice_capture_frames( PopFn&& pop_frame,
