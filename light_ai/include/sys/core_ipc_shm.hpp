@@ -122,6 +122,9 @@ namespace light_ai::sys
         // Returns true and consumes the latest CmdConsolidateEpisodes received by poll_core_state().
         bool take_consolidate_episodes( ipc::CmdConsolidateEpisodes& out ) noexcept;
 
+        // Returns true and consumes the latest CuratorDirectivePayload received by poll_core_state().
+        bool take_curator_directive( ipc::CuratorDirectivePayload& out ) noexcept;
+
         // Records remap ack in CL1 and pushes VoiceToCoreType::RemapAck into voice_to_core ring.
         Status ack_remap_batch( uint64_t mono_ns, uint64_t acked_gen_id, uint32_t status_code ) noexcept;
 
@@ -143,5 +146,7 @@ namespace light_ai::sys
         bool have_policy_update_ = false;
         ipc::CmdConsolidateEpisodes pending_consolidate_ {};
         bool has_pending_consolidate_ = false;
+        ipc::CuratorDirectivePayload pending_curator_directive_ {};
+        bool has_pending_curator_directive_ = false;
     };
 }  // namespace light_ai::sys

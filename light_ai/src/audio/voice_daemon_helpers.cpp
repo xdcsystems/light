@@ -174,6 +174,84 @@ bool parse_strict_ipv4( const std::string_view bind_ip, struct in_addr& out_addr
     return ::inet_pton( AF_INET, ip_buf.data(), &out_addr ) == 1;
 }
 
+int64_t to_i64_ns_clamped( const uint64_t ns ) noexcept
+{
+    const uint64_t max_i64 = static_cast<uint64_t>( std::numeric_limits<int64_t>::max() );
+    return static_cast<int64_t>( std::min( ns, max_i64 ) );
+}
+
+VoiceSuppressionPolicy make_suppression_policy( const CoreIpcVoiceTickState& ipc_st ) noexcept
+{
+    return VoiceSuppressionPolicy {
+        clamp_thermal_u8( ipc_st.thermal_level ),
+        ipc_st.pause_voice ? static_cast<uint8_t>( 1u ) : static_cast<uint8_t>( 0u ),
+        decode_bio_phase( ipc_st.bio_phase ),
+    };
+}
+
+Status open_voice_s2s_rx( const VoiceDaemonConfig& cfg, VoiceS2sContext& ctx ) noexcept
+{
+    if ( !cfg.enable_companion_s2s )
+        return {};
+    const Status jst = ctx.jitter.configure( cfg.s2s_jitter_depth );
+    if ( !jst.ok() )
+        return jst;
+    const Status rst = ctx.rx.open( cfg.companion_rx );
+    if ( !rst.ok() )
+        return rst;
+    ctx.s2s_rx_active = true;
+    return {};
+}
+
+Status open_voice_aec( const VoiceDaemonConfig& cfg,
+                       VoiceS2sContext& ctx,
+                       const Log& log,
+                       const SpeexAecOps* const aec_ops_override ) noexcept
+{
+    if ( !cfg.enable_aec )
+        return {};
+    const Status aec_st = ( aec_ops_override != nullptr )
+                              ? ctx.aec.init( static_cast<uint32_t>( kAudioFrameSamples ), cfg.aec_filter_len,
+                                              kAudioSampleRateHz, *aec_ops_override )
+                              : ctx.aec.init_system( static_cast<uint32_t>( kAudioFrameSamples ),
+                                                     cfg.aec_filter_len, kAudioSampleRateHz );
+    if ( !aec_st.ok() )
+    {
+        if ( aec_st.code() != Errc::Absent )
+            return aec_st;
+        log.warn() << "light-ai-voice: SpeexAec unavailable (" << aec_st << "), continuing with raw bypass\n";
+    }
+    return {};
+}
+
+Status try_begin_producer_a_utterance( VoiceLatentContext& ctx,
+                                       const CoreIpcVoiceTickState& ipc_st,
+                                       const uint64_t now_ns,
+                                       const Log& log ) noexcept
+{
+    if ( ctx.synth_fn == nullptr )
+        return make_status( Errc::Absent, "vocos_synth_unavailable" );
+    LatentSteerRequest req {};
+    req.directive = ipc_st.curator_directive;
+    req.bio_phase = decode_bio_phase( ipc_st.bio_phase );
+    req.bg_directive = core::BgActionDirective::kNone;
+    req.now_ns = now_ns;
+    req.thermal_pause_voice = ipc_st.pause_voice ? static_cast<uint8_t>( 1u ) : static_cast<uint8_t>( 0u );
+    req.barge_in_latched = 0u;
+
+    LatentSteerDecision dec {};
+    const Status bst = ctx.bank.steer_and_begin( req, dec );
+    if ( !bst.ok() || dec.reason != LatentGateReason::Allowed )
+    {
+        log.debug() << "light-ai-voice: Producer A steer rejected reason=" << static_cast<uint32_t>( dec.reason )
+                    << '\n';
+        return {};
+    }
+    ctx.active_gen_id = ipc_st.curator_directive.gen_id;
+    ctx.istft.reset();
+    return {};
+}
+
 void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& log ) noexcept
 {
     if ( !can_play_producer_b( ctx.arbiter.state() ) )
@@ -455,19 +533,12 @@ Status init_voice_s2s_context( const VoiceDaemonConfig& cfg,
                                const SpeexAecOps* const aec_ops_override ) noexcept
 {
     shutdown_voice_s2s_context( ctx );
-    if ( !cfg.enable_companion_s2s )
+    if ( !cfg.enable_companion_s2s && cfg.latent_bank_path.empty() )
         return {};
 
     const Status vst = ctx.clean_vad.configure( cfg.alsa.vad );
     if ( !vst.ok() )
         return vst;
-
-    const Status jst = ctx.jitter.configure( cfg.s2s_jitter_depth );
-    if ( !jst.ok() )
-    {
-        shutdown_voice_s2s_context( ctx );
-        return jst;
-    }
 
     const Status sst = ( ops_override != nullptr )
                            ? ctx.sink.open( cfg.playback, *ops_override, &ctx.aec_ref_ring, &ctx.aec_ref_mu )
@@ -485,35 +556,32 @@ Status init_voice_s2s_context( const VoiceDaemonConfig& cfg,
         return ast;
     }
 
-    const Status rst = ctx.rx.open( cfg.companion_rx );
-    if ( !rst.ok() )
+    const Status rx_st = open_voice_s2s_rx( cfg, ctx );
+    if ( !rx_st.ok() )
     {
         shutdown_voice_s2s_context( ctx );
-        return rst;
+        return rx_st;
     }
 
-    if ( cfg.enable_aec )
+    const Status aec_st = open_voice_aec( cfg, ctx, log, aec_ops_override );
+    if ( !aec_st.ok() )
     {
-        const Status aec_st = ( aec_ops_override != nullptr )
-                                  ? ctx.aec.init( static_cast<uint32_t>( kAudioFrameSamples ), cfg.aec_filter_len,
-                                                  kAudioSampleRateHz, *aec_ops_override )
-                                  : ctx.aec.init_system( static_cast<uint32_t>( kAudioFrameSamples ),
-                                                         cfg.aec_filter_len, kAudioSampleRateHz );
-        if ( !aec_st.ok() )
-        {
-            if ( aec_st.code() != Errc::Absent )
-            {
-                shutdown_voice_s2s_context( ctx );
-                return aec_st;
-            }
-            log.warn() << "light-ai-voice: SpeexAec unavailable (" << aec_st << "), continuing with raw bypass\n";
-        }
+        shutdown_voice_s2s_context( ctx );
+        return aec_st;
     }
 
     ctx.active = true;
-    log.info() << "light-ai-voice: Companion S2S active on " << cfg.companion_rx.bind_ip << ':'
-               << ctx.rx.bound_port() << " -> " << cfg.playback.device
-               << " (aec=" << ( ctx.aec.initialized() ? "on" : "off" ) << ")\n";
+    if ( ctx.s2s_rx_active )
+    {
+        log.info() << "light-ai-voice: Companion S2S active on " << cfg.companion_rx.bind_ip << ':'
+                   << ctx.rx.bound_port() << " -> " << cfg.playback.device
+                   << " (aec=" << ( ctx.aec.initialized() ? "on" : "off" ) << ")\n";
+    }
+    else
+    {
+        log.info() << "light-ai-voice: Producer A playback active -> " << cfg.playback.device
+                   << " (aec=" << ( ctx.aec.initialized() ? "on" : "off" ) << ")\n";
+    }
     return {};
 }
 
@@ -539,6 +607,7 @@ void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
     ctx.aec_consec_bypass_speaking = 0u;
     ctx.barge_in_until_ns = 0LL;
     ctx.next_playout_ns = 0LL;
+    ctx.s2s_rx_active = false;
     ctx.active = false;
 }
 
@@ -642,6 +711,32 @@ void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcep
     ctx.barge_in_until_ns = saturating_add_i64( now_ns, kVoiceBargeInCooldownNs );
 }
 
+void sync_voice_arbiter_policy( VoiceS2sContext& ctx,
+                                const CoreIpcVoiceTickState& ipc_st,
+                                const bool barge_in_event,
+                                const int64_t now_ns,
+                                const Log& log ) noexcept
+{
+    if ( !ctx.active )
+        return;
+
+    // Expire barge-in cooldown BEFORE applying suppression so suppression always dominates playout.
+    if ( !barge_in_event && ctx.arbiter.state() == ArbiterState::BargeInCooldown &&
+         now_ns >= ctx.barge_in_until_ns )
+    {
+        ctx.arbiter.clear_barge_in();
+        ctx.barge_in_until_ns = 0LL;
+    }
+
+    const VoiceSuppressionPolicy policy = make_suppression_policy( ipc_st );
+    const Status sup_st = ctx.arbiter.update_suppression( policy, now_ns );
+    if ( !sup_st.ok() )
+        log.warn() << "light-ai-voice: S2S suppression update failed: " << sup_st << '\n';
+
+    if ( barge_in_event )
+        abort_s2s_on_barge_in( ctx, now_ns );
+}
+
 void step_companion_s2s( VoiceS2sContext& ctx,
                          const CoreIpcVoiceTickState& ipc_st,
                          const bool barge_in_event,
@@ -659,26 +754,9 @@ void step_companion_s2s( VoiceS2sContext& ctx,
             log.warn() << "light-ai-voice: S2S UDP receive error: " << rx_st << '\n';
     }
 
-    // Expire barge-in cooldown BEFORE applying suppression so suppression always dominates playout.
-    if ( !barge_in_event && ctx.arbiter.state() == ArbiterState::BargeInCooldown &&
-         now_ns >= ctx.barge_in_until_ns )
-    {
-        ctx.arbiter.clear_barge_in();
-        ctx.barge_in_until_ns = 0LL;
-    }
+    sync_voice_arbiter_policy( ctx, ipc_st, barge_in_event, now_ns, log );
 
-    const VoiceSuppressionPolicy policy {
-        clamp_thermal_u8( ipc_st.thermal_level ),
-        ipc_st.pause_voice ? static_cast<uint8_t>( 1u ) : static_cast<uint8_t>( 0u ),
-        decode_bio_phase( ipc_st.bio_phase ),
-    };
-    const Status sup_st = ctx.arbiter.update_suppression( policy, now_ns );
-    if ( !sup_st.ok() )
-        log.warn() << "light-ai-voice: S2S suppression update failed: " << sup_st << '\n';
-
-    if ( barge_in_event )
-        abort_s2s_on_barge_in( ctx, now_ns );
-
+    const VoiceSuppressionPolicy policy = make_suppression_policy( ipc_st );
     const ArbiterState st = ctx.arbiter.state();
     if ( is_companion_suppressed( policy ) || st == ArbiterState::BargeInCooldown ||
          st == ArbiterState::Suppressed )
@@ -690,7 +768,120 @@ void step_companion_s2s( VoiceS2sContext& ctx,
         ctx.next_playout_ns = 0LL;
         return;
     }
-    play_one_s2s_frame( ctx, now_ns, log );
+    if ( ctx.s2s_rx_active )
+        play_one_s2s_frame( ctx, now_ns, log );
+}
+
+Status init_voice_latent_context( const VoiceDaemonConfig& cfg,
+                                  VoiceLatentContext& ctx,
+                                  const Log& log ) noexcept
+{
+    if ( cfg.latent_bank_path.empty() )
+    {
+        shutdown_voice_latent_context( ctx, 0uLL );
+        return {};
+    }
+    try
+    {
+        const Status st = ctx.bank.load_from_file( cfg.latent_bank_path );
+        if ( !st.ok() )
+            return st;
+        ctx.istft.reset();
+        ctx.hop_buf.fill( 0.0f );
+        ctx.active_gen_id = 0u;
+        log.info() << "light-ai-voice: VoiceLatentBank loaded from " << cfg.latent_bank_path
+                   << " (slots=" << ctx.bank.slot_count() << ")\n";
+        ctx.active = true;
+        return {};
+    }
+    catch ( const std::exception& )
+    {
+        return make_status( Errc::Failed, "latent_bank_load_exception" );
+    }
+}
+
+void abort_voice_latent_utterance( VoiceLatentContext& ctx, const uint64_t now_ns ) noexcept
+{
+    ctx.bank.abort_utterance( now_ns );
+    ctx.istft.reset();
+    ctx.active_gen_id = 0u;
+}
+
+void shutdown_voice_latent_context( VoiceLatentContext& ctx, const uint64_t now_ns ) noexcept
+{
+    abort_voice_latent_utterance( ctx, now_ns );
+    ctx.hop_buf.fill( 0.0f );
+    ctx.synth_fn = nullptr;
+    ctx.synth_ctx = nullptr;
+    ctx.active = false;
+}
+
+Status step_voice_latent_bank( VoiceLatentContext& ctx,
+                               VoiceS2sContext& s2s,
+                               const CoreIpcVoiceTickState& ipc_st,
+                               const bool barge_in_event,
+                               const uint64_t now_ns,
+                               const Log& log ) noexcept
+{
+    if ( !ctx.active || !ctx.bank.loaded() || !s2s.active )
+        return {};
+
+    const int64_t now_i64 = to_i64_ns_clamped( now_ns );
+    const VoiceSuppressionPolicy policy = make_suppression_policy( ipc_st );
+    const ArbiterState arb_st = s2s.arbiter.state();
+    const bool blocked = barge_in_event || is_companion_suppressed( policy ) ||
+                         arb_st == ArbiterState::Suppressed || arb_st == ArbiterState::BargeInCooldown;
+    if ( blocked )
+    {
+        abort_voice_latent_utterance( ctx, now_ns );
+        if ( barge_in_event )
+            abort_s2s_on_barge_in( s2s, now_i64 );
+        if ( !barge_in_event && arb_st == ArbiterState::PlayingA )
+            static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        return {};
+    }
+
+    if ( !ctx.bank.utterance_active() && ipc_st.has_curator_directive )
+    {
+        const Status beg_st = try_begin_producer_a_utterance( ctx, ipc_st, now_ns, log );
+        if ( !beg_st.ok() )
+            return beg_st;
+    }
+    if ( !ctx.bank.utterance_active() )
+        return {};
+    if ( ctx.synth_fn == nullptr )
+    {
+        abort_voice_latent_utterance( ctx, now_ns );
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        return make_status( Errc::Absent, "vocos_synth_unavailable" );
+    }
+
+    bool done = false;
+    const Status hop_st = synthesize_next_hop( ctx.bank, ctx.istft, ctx.active_gen_id, ctx.synth_fn, ctx.synth_ctx,
+                                               ctx.hop_buf.data(), ctx.hop_buf.size(), done );
+    if ( !hop_st.ok() )
+    {
+        abort_voice_latent_utterance( ctx, now_ns );
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        log.warn() << "light-ai-voice: Producer A hop synthesis failed: " << hop_st << '\n';
+        return hop_st;
+    }
+
+    const Status wst = s2s.arbiter.write_producer_a( ctx.hop_buf.data(), kVocosHopSize, now_i64 );
+    if ( !wst.ok() )
+    {
+        abort_voice_latent_utterance( ctx, now_ns );
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        log.warn() << "light-ai-voice: Producer A playback write failed: " << wst << '\n';
+        return wst;
+    }
+    if ( done )
+    {
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        ctx.istft.reset();
+        ctx.active_gen_id = 0u;
+    }
+    return {};
 }
 
 }  // namespace light_ai::audio
