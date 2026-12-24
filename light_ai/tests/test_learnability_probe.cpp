@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT
+// tests/test_learnability_probe.cpp
+// Unit tests for PR-PROBE-01 (learnability_probe_lib.hpp): stats math, SHA-256,
+// A/B slot guard, warmup window isolation, JSON schema, and honest P1-P4 measurement.
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "biocore/gen0_seed.hpp"
+#include "check.hpp"
+#include "learnability_probe_lib.hpp"
+#include "suites.hpp"
+
+namespace
+{
+
+void test_slot_guard_and_stats_math( TestRun& t )
+{
+    CHECK( t, learnability_probe::is_forbidden_ab_slot_path( "slot_A.bion" ) );
+    CHECK( t, learnability_probe::is_forbidden_ab_slot_path( "/var/lib/light_ai/bion_ab/slot_B.bion" ) );
+    CHECK( t, !learnability_probe::is_forbidden_ab_slot_path( "/tmp/gen0_copy.bion" ) );
+
+    const std::vector<double> xs = { 10.0, 12.0, 14.0, 16.0 };
+    const learnability_probe::SampleStats st = learnability_probe::compute_sample_stats( xs );
+    CHECK_EQ( t, st.n, 4u );
+    CHECK( t, std::fabs( st.mean - 13.0 ) < 1e-9 );
+    CHECK( t, st.stddev > 2.5 );
+    CHECK( t, st.ci95_low < st.mean );
+    CHECK( t, st.ci95_high > st.mean );
+
+    double w_lo = 0.0;
+    double w_hi = 0.0;
+    learnability_probe::compute_wilson_95( 95u, 100u, w_lo, w_hi );
+    CHECK( t, w_lo > 0.88 && w_lo < 0.95 );
+    CHECK( t, w_hi > 0.95 && w_hi < 0.99 );
+
+    // Fail-closed guards: trials == 0 and hits > trials.
+    learnability_probe::compute_wilson_95( 0u, 0u, w_lo, w_hi );
+    CHECK( t, w_lo == 0.0 && w_hi == 0.0 );
+    learnability_probe::compute_wilson_95( 11u, 10u, w_lo, w_hi );
+    CHECK( t, w_lo == 0.0 && w_hi == 0.0 );
+
+    // FIPS 180-4 SHA-256 test vectors: "" and "abc".
+    const std::string empty_sha = learnability_probe::sha256_hex( nullptr, 0u );
+    CHECK_EQ( t, empty_sha,
+              std::string( "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ) );
+    const std::array<uint8_t, 3> abc = { 'a', 'b', 'c' };
+    const std::string abc_sha = learnability_probe::sha256_hex( abc.data(), abc.size() );
+    CHECK_EQ( t, abc_sha,
+              std::string( "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ) );
+    // 56-byte NIST vector exercises the rem >= 56 two-block padding path.
+    const std::string msg56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    const std::vector<uint8_t> bytes56( msg56.begin(), msg56.end() );
+    const std::string sha56 = learnability_probe::sha256_hex( bytes56.data(), bytes56.size() );
+    CHECK_EQ( t, sha56,
+              std::string( "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" ) );
+}
+
+void test_warmup_window_and_delay_ring_guards( TestRun& t )
+{
+    const learnability_probe::ProbeConfig def_cfg {};
+    CHECK_EQ( t, def_cfg.warmup_ticks, learnability_probe::kDefaultWarmupTicks );
+    CHECK_EQ( t, def_cfg.ticks_per_trial, learnability_probe::kDefaultTicksPerTrial );
+
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000001uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    biocore::CpuNeonFp64Backend be;
+    CHECK( t, be.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    const learnability_probe::GroupLayout layout = learnability_probe::build_canonical_group_layout(
+        be.active_neurons(), be.active_synapses() );
+
+    // Guard against 0 or out-of-range ticks_advanced.
+    CHECK_EQ( t, learnability_probe::count_group_spikes_in_window( be, layout.readout_neurons, 0u ), 0uLL );
+    CHECK_EQ( t,
+              learnability_probe::count_group_spikes_in_window(
+                  be, layout.readout_neurons, be.delay_ring_depth() + 1u ),
+              0uLL );
+
+    // Warmup with non-multiple fused_k (17 ticks) and zero-drive silence.
+    learnability_probe::ProbeConfig wcfg {};
+    wcfg.warmup_ticks = 17u;
+    wcfg.ticks_per_trial = 20u;
+    wcfg.fused_k = 10u;
+    uint64_t silent_spikes = 99uLL;
+    uint64_t silent_in_spikes = 99uLL;
+    CHECK( t, learnability_probe::run_single_readout_trial(
+                  gen0_bytes, layout, wcfg, 0.45, 0.0, 0.0, silent_spikes, silent_in_spikes ).ok() );
+    CHECK_EQ( t, silent_spikes, 0uLL );
+    CHECK_EQ( t, silent_in_spikes, 0uLL );
+
+    // Window isolation: warmup spikes must never leak into the measurement count.
+    wcfg.warmup_ticks = 100u;
+    wcfg.ticks_per_trial = 10u;
+    uint64_t meas_spikes = 0uLL;
+    uint64_t meas_in_spikes = 0uLL;
+    CHECK( t, learnability_probe::run_single_readout_trial(
+                  gen0_bytes, layout, wcfg, 0.45, 0.0, 20.0, meas_spikes, meas_in_spikes ).ok() );
+    const uint64_t max_possible = static_cast<uint64_t>( layout.readout_neurons.size() ) *
+                                  static_cast<uint64_t>( wcfg.ticks_per_trial );
+    CHECK( t, meas_spikes <= max_possible );
+
+    // Verify cached post-warmup snapshot in measure_weight_point matches per-trial warmup bit-for-bit.
+    wcfg.trials = 4u;
+    wcfg.warmup_ticks = 30u;
+    wcfg.ticks_per_trial = 40u;
+    learnability_probe::SampleStats cached_st {};
+    learnability_probe::SampleStats cached_in_st {};
+    CHECK( t, learnability_probe::measure_weight_point(
+                  gen0_bytes, layout, wcfg, 1.0, 6.0, cached_st, cached_in_st ).ok() );
+    std::vector<double> ref_counts;
+    std::vector<double> ref_in_counts;
+    uint64_t rng = wcfg.rng_seed;
+    for ( uint32_t tr = 0u; tr < wcfg.trials; ++tr )
+    {
+        const double jitter = learnability_probe::splitmix64_unit_signed( rng ) * wcfg.jitter_frac;
+        const double cur_na = std::max( 0.0, wcfg.input_current_na * ( 1.0 + jitter ) );
+        uint64_t sp = 0uLL;
+        uint64_t in_sp = 0uLL;
+        CHECK( t, learnability_probe::run_single_readout_trial(
+                      gen0_bytes, layout, wcfg, 1.0, cur_na, 6.0, sp, in_sp ).ok() );
+        ref_counts.push_back( static_cast<double>( sp ) );
+        ref_in_counts.push_back( static_cast<double>( in_sp ) );
+    }
+    const learnability_probe::SampleStats ref_st = learnability_probe::compute_sample_stats( ref_counts );
+    const learnability_probe::SampleStats ref_in_st = learnability_probe::compute_sample_stats( ref_in_counts );
+    CHECK( t, std::fabs( cached_st.mean - ref_st.mean ) < 1e-12 );
+    CHECK( t, std::fabs( cached_st.stddev - ref_st.stddev ) < 1e-12 );
+    CHECK( t, std::fabs( cached_in_st.mean - ref_in_st.mean ) < 1e-12 );
+}
+
+void test_probe_runs_deterministically_and_formats_json( TestRun& t )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000001uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    learnability_probe::ProbeConfig pcfg {};
+    pcfg.trials = 4u;
+    pcfg.warmup_ticks = 20u;
+    pcfg.ticks_per_trial = 40u;
+
+    learnability_probe::ProbeReport rep1 {};
+    learnability_probe::ProbeReport rep2 {};
+    CHECK( t, learnability_probe::run_full_learnability_probe( gen0_bytes, pcfg, rep1 ).ok() );
+    CHECK( t, learnability_probe::run_full_learnability_probe( gen0_bytes, pcfg, rep2 ).ok() );
+
+    CHECK_EQ( t, rep1.active_neurons, 256u );
+    CHECK_EQ( t, rep1.active_synapses, 1024u );
+    CHECK( t, rep1.target_exc_synapses > 0u );
+    CHECK_EQ( t, rep1.p1.points[0].stats.n, 4u );
+    CHECK( t, std::fabs( rep1.p1.points[4].stats.mean - rep2.p1.points[4].stats.mean ) < 1e-12 );
+    CHECK( t, std::fabs( rep1.p2.stats_045.mean - rep2.p2.stats_045.mean ) < 1e-12 );
+    CHECK_EQ( t, rep1.p3.sweep.size(), learnability_probe::kP3BiasGridNa.size() );
+    CHECK( t, rep1.p3.sweep.back().informational_only );
+    CHECK( t, !rep1.p3.sweep.front().informational_only );
+    CHECK_EQ( t, rep1.p4.updates_performed, learnability_probe::kP4UpdateCount );
+    CHECK_EQ( t, rep1.p4.sit0.trials, 4u );
+    CHECK_EQ( t, rep1.p4.sit1.trials, 4u );
+    CHECK( t, rep1.p4.direct_arbiter_sanity_ok );
+
+    // Non-fragile P4 verdict invariant (remains valid after BG channel selection is fixed).
+    const bool expected_p4_pass = ( rep1.p4.sit0.rate >= learnability_probe::kP4PassThreshold ) &&
+                                  ( rep1.p4.sit1.rate >= learnability_probe::kP4PassThreshold );
+    CHECK_EQ( t, rep1.p4.pass, expected_p4_pass );
+    CHECK_EQ( t, rep1.p4.pass, rep2.p4.pass );
+    CHECK( t, rep1.p4.sit0.rate >= 0.0 && rep1.p4.sit0.rate <= 1.0 );
+    CHECK( t, rep1.p4.sit1.rate >= 0.0 && rep1.p4.sit1.rate <= 1.0 );
+
+    // Verify learnability.json required fields.
+    learnability_probe::ProbeJsonMeta meta {};
+    meta.commit = "abc1234";
+    meta.gen0_sha256 = learnability_probe::sha256_hex( gen0_bytes.data(), gen0_bytes.size() );
+    meta.seed = "0x2026122400000001";
+    meta.duration_ms = 123.4;
+    meta.duration_sec = 0.1234;
+    std::ostringstream oss;
+    learnability_probe::format_learnability_json( rep1, pcfg, meta, oss );
+    const std::string json = oss.str();
+    CHECK( t, json.find( "\"commit\": \"abc1234\"" ) != std::string::npos );
+    CHECK( t, json.find( "\"gen0_sha256\": \"" + meta.gen0_sha256 + "\"" ) != std::string::npos );
+    CHECK( t, json.find( "\"seed\": \"0x2026122400000001\"" ) != std::string::npos );
+    CHECK( t, json.find( "\"duration_sec\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"warmup_ticks\": 20" ) != std::string::npos );
+    CHECK( t, json.find( "\"ticks_per_trial\": 40" ) != std::string::npos );
+    CHECK( t, json.find( "\"measured\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"threshold\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"passed\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"wilson_note\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"input_stats\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"input_stats_045\":" ) != std::string::npos );
+    CHECK( t, json.find( "\"no_stim_input_spikes\":" ) != std::string::npos );
+
+    // Reject invalid config fail-closed without mutating output.
+    learnability_probe::ProbeConfig bad_cfg {};
+    bad_cfg.trials = 0u;
+    learnability_probe::ProbeReport untouched {};
+    untouched.active_neurons = 77u;
+    CHECK( t, !learnability_probe::run_full_learnability_probe( gen0_bytes, bad_cfg, untouched ).ok() );
+    CHECK_EQ( t, untouched.active_neurons, 77u );
+}
+
+void test_p4_quiet_watch_mode_action( TestRun& t )
+{
+    // B1 regression test: conflicting BG channels (go0 == go1 == 1.0, gpi0 == gpi1 == 0.0)
+    // trigger kQuietWatch (6), which must be recorded as mode_action == kQuietWatch, never kNone (0).
+    biocore::BgState conflict_st {};
+    conflict_st.go[biocore::kBgChPbwmWm] = 1.0;
+    conflict_st.go[biocore::kBgChAttentionShift] = 1.0;
+    conflict_st.gpi[biocore::kBgChPbwmWm] = 0.0;
+    conflict_st.gpi[biocore::kBgChAttentionShift] = 0.0;
+    CHECK_EQ( t,
+              static_cast<int>( biocore::select_action( conflict_st ) ),
+              static_cast<int>( core::BgActionDirective::kQuietWatch ) );
+
+    learnability_probe::P4SituationStats sit {};
+    const Status st = learnability_probe::eval_p4_without_updates(
+        conflict_st, 10u, core::BgActionDirective::kChannel0, sit );
+    CHECK( t, st.ok() );
+    CHECK_EQ( t, sit.hits, 0u );
+    CHECK_EQ( t, sit.trials, 10u );
+    CHECK_EQ( t,
+              static_cast<int>( sit.mode_action ),
+              static_cast<int>( core::BgActionDirective::kQuietWatch ) );
+}
+
+}  // namespace
+
+void test_learnability_probe( TestRun& t )
+{
+    test_slot_guard_and_stats_math( t );
+    test_warmup_window_and_delay_ring_guards( t );
+    test_p4_quiet_watch_mode_action( t );
+    test_probe_runs_deterministically_and_formats_json( t );
+}
