@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "biocore/basal_ganglia.hpp"
@@ -43,6 +44,7 @@ inline constexpr uint32_t kDefaultNoisePreTicks = 200u;
 inline constexpr uint64_t kDefaultAsyncSeed = 0xB1C2D3E4F5061728uLL;
 inline constexpr uint64_t kDefaultNoiseSeed = 0xC2D3E4F506172839uLL;
 inline constexpr uint64_t kExtraAsyncSeedSalt = 0x517CC1B727220A95uLL;
+inline constexpr uint64_t kExtraRngSeedSalt = 0x9E3779B97F4A7C15uLL;
 inline constexpr uint32_t kRunawayPostStimTicks = 1000u;
 inline constexpr uint32_t kRunawayTailTicks = 200u;
 inline constexpr double kTwoPi = 6.283185307179586476925286766559;
@@ -87,6 +89,8 @@ struct ProbeConfig
     uint32_t noise_pre_ticks { kDefaultNoisePreTicks };
     uint64_t noise_seed { kDefaultNoiseSeed };
     std::vector<uint64_t> extra_seeds {};
+    bool skip_p3 { false };
+    bool skip_p4 { false };
 };
 
 struct SampleStats
@@ -131,6 +135,7 @@ struct P3BiasPoint
     bool informational_only { false };
     uint64_t no_stim_spikes { 0uLL };
     uint64_t no_stim_input_spikes { 0uLL };
+    uint64_t no_stim_pre_window_spikes { 0uLL };
     bool silent_without_stim { false };
     P1Report p1 {};
     P2Report p2 {};
@@ -148,6 +153,9 @@ struct P3Report
     bool pass { false };
     double best_bias_na { 0.0 };
     P2Report best_p2 {};
+    bool all_criteria_pass { false };
+    double best_all_criteria_bias_na { 0.0 };
+    P2Report best_all_criteria_p2 {};
 };
 
 struct P4SituationStats
@@ -204,6 +212,7 @@ struct RunawayCheckReport
 struct ExtraSeedRun
 {
     uint64_t seed { 0uLL };
+    uint64_t rng_seed { 0uLL };
     uint64_t async_seed { 0uLL };
     uint64_t noise_seed { 0uLL };
     P1Report p1 {};
@@ -608,7 +617,8 @@ inline Status step_ou_pre_window( biocore::CpuNeonFp64Backend& backend,
                                   const double bias_na,
                                   biocore::FastStepConfig& fcfg,
                                   OuNoiseState& ou,
-                                  uint64_t& noise_rng )
+                                  uint64_t& noise_rng,
+                                  uint64_t* const out_readout_spikes = nullptr )
 {
     if ( !cfg.noise_enabled || cfg.noise_pre_ticks == 0u )
     {
@@ -643,6 +653,10 @@ inline Status step_ou_pre_window( biocore::CpuNeonFp64Backend& backend,
         if ( !st.ok() )
         {
             return st;
+        }
+        if ( out_readout_spikes != nullptr )
+        {
+            *out_readout_spikes += count_group_spikes_in_window( backend, layout.readout_neurons, step_k );
         }
         done += step_k;
     }
@@ -990,12 +1004,18 @@ inline Status measure_p3_silence_check( const std::vector<uint8_t>& gen0_bytes,
                                         const ProbeConfig& cfg,
                                         const double bias_na,
                                         uint64_t& out_spikes,
-                                        uint64_t& out_in_spikes )
+                                        uint64_t& out_in_spikes,
+                                        uint64_t& out_pre_window_spikes )
 {
     if ( !cfg.noise_enabled )
     {
-        return run_single_readout_trial(
+        const Status st = run_single_readout_trial(
             gen0_bytes, layout, cfg, 0.45, 0.0, bias_na, out_spikes, out_in_spikes );
+        if ( st.ok() )
+        {
+            out_pre_window_spikes = 0uLL;
+        }
+        return st;
     }
     biocore::CpuNeonFp64Backend backend;
     const Status wst = prepare_warmed_backend( gen0_bytes, layout, cfg, 0.45, bias_na, backend );
@@ -1015,6 +1035,7 @@ inline Status measure_p3_silence_check( const std::vector<uint8_t>& gen0_bytes,
     uint64_t noise_rng = cfg.noise_seed;
     uint64_t total_ro = 0uLL;
     uint64_t total_in = 0uLL;
+    uint64_t total_pre = 0uLL;
     for ( uint32_t tr = 0u; tr < cfg.trials; ++tr )
     {
         const Status rst = backend.restore_rollback_state( warmed_snap );
@@ -1023,7 +1044,8 @@ inline Status measure_p3_silence_check( const std::vector<uint8_t>& gen0_bytes,
             return rst;
         }
         std::fill( ou.values.begin(), ou.values.end(), 0.0 );
-        const Status pst = step_ou_pre_window( backend, layout, cfg, bias_na, fcfg, ou, noise_rng );
+        const Status pst = step_ou_pre_window(
+            backend, layout, cfg, bias_na, fcfg, ou, noise_rng, &total_pre );
         if ( !pst.ok() )
         {
             return pst;
@@ -1040,6 +1062,7 @@ inline Status measure_p3_silence_check( const std::vector<uint8_t>& gen0_bytes,
     }
     out_spikes = total_ro;
     out_in_spikes = total_in;
+    out_pre_window_spikes = total_pre;
     return {};
 }
 
@@ -1056,7 +1079,13 @@ inline Status run_p3_probe( const std::vector<uint8_t>& gen0_bytes,
         pt.bias_na = bias_na;
         pt.informational_only = ( bias_na >= kP3MaxPassingBiasNa );
         const Status st_no = measure_p3_silence_check(
-            gen0_bytes, layout, cfg, bias_na, pt.no_stim_spikes, pt.no_stim_input_spikes );
+            gen0_bytes,
+            layout,
+            cfg,
+            bias_na,
+            pt.no_stim_spikes,
+            pt.no_stim_input_spikes,
+            pt.no_stim_pre_window_spikes );
         if ( !st_no.ok() )
         {
             return st_no;
@@ -1077,6 +1106,13 @@ inline Status run_p3_probe( const std::vector<uint8_t>& gen0_bytes,
             rep.pass = true;
             rep.best_bias_na = bias_na;
             rep.best_p2 = pt.p2;
+        }
+        if ( !pt.informational_only && pt.silent_without_stim && pt.p1.pass && pt.p2.pass &&
+             !rep.all_criteria_pass )
+        {
+            rep.all_criteria_pass = true;
+            rep.best_all_criteria_bias_na = bias_na;
+            rep.best_all_criteria_p2 = pt.p2;
         }
         rep.sweep.push_back( pt );
     }
@@ -1390,14 +1426,18 @@ inline Status run_extra_seed_repeats( const std::vector<uint8_t>& gen0_bytes,
     runs.reserve( cfg.extra_seeds.size() );
     for ( const uint64_t seed : cfg.extra_seeds )
     {
+        uint64_t rng_state = seed ^ kExtraRngSeedSalt;
+        const uint64_t derived_rng = splitmix64_next( rng_state );
         uint64_t async_state = seed ^ kExtraAsyncSeedSalt;
         const uint64_t derived_async = splitmix64_next( async_state );
         ProbeConfig scfg = cfg;
+        scfg.rng_seed = derived_rng;
         scfg.noise_seed = seed;
         scfg.async_seed = derived_async;
         scfg.extra_seeds.clear();
         ExtraSeedRun run {};
         run.seed = seed;
+        run.rng_seed = derived_rng;
         run.async_seed = derived_async;
         run.noise_seed = seed;
         const Status s1 = run_p1_probe( gen0_bytes, layout, scfg, cfg.p2_bias_na, run.p1 );
@@ -1452,15 +1492,21 @@ inline Status run_full_learnability_probe( const std::vector<uint8_t>& gen0_byte
     {
         return s2;
     }
-    const Status s3 = run_p3_probe( gen0_bytes, layout, cfg, rep.p3 );
-    if ( !s3.ok() )
+    if ( !cfg.skip_p3 )
     {
-        return s3;
+        const Status s3 = run_p3_probe( gen0_bytes, layout, cfg, rep.p3 );
+        if ( !s3.ok() )
+        {
+            return s3;
+        }
     }
-    const Status s4 = run_p4_probe( gen0_bytes, cfg, rep.p4 );
-    if ( !s4.ok() )
+    if ( !cfg.skip_p4 )
     {
-        return s4;
+        const Status s4 = run_p4_probe( gen0_bytes, cfg, rep.p4 );
+        if ( !s4.ok() )
+        {
+            return s4;
+        }
     }
     const Status se = run_extra_seed_repeats( gen0_bytes, layout, cfg, rep.extra_seed_runs );
     if ( !se.ok() )
@@ -1476,6 +1522,12 @@ inline Status run_full_learnability_probe( const std::vector<uint8_t>& gen0_byte
     return {};
 }
 
+inline std::string format_seed_hex( const uint64_t seed )
+{
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::setfill( '0' ) << std::setw( 16 ) << seed;
+    return oss.str();
+}
 
 inline constexpr std::array<uint32_t, 64> kSha256K = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -1745,6 +1797,7 @@ inline void write_p3_point_json( std::ostream& os, const P3BiasPoint& pt )
     os << R"(,"informational_only":)" << json_bool( pt.informational_only )
        << R"(,"no_stim_spikes":)" << pt.no_stim_spikes
        << R"(,"no_stim_input_spikes":)" << pt.no_stim_input_spikes
+       << R"(,"no_stim_pre_window_spikes":)" << pt.no_stim_pre_window_spikes
        << R"(,"silent_without_stim":)" << json_bool( pt.silent_without_stim )
        << R"(,"p1_pass":)" << json_bool( pt.p1.pass )
        << R"(,"p1_non_decreasing":)" << json_bool( pt.p1.non_decreasing )
@@ -1762,12 +1815,16 @@ inline void write_p3_point_json( std::ostream& os, const P3BiasPoint& pt )
     os << "}";
 }
 
-inline void write_p3_json( std::ostream& os, const P3Report& p3 )
+inline void write_p3_json( std::ostream& os, const P3Report& p3, const bool skipped )
 {
     os << "  \"p3\": {\n"
+       << "    \"skipped\": " << json_bool( skipped ) << ",\n"
        << "    \"measured\": {\n"
        << "      \"best_bias_na\": ";
     write_json_number( os, p3.best_bias_na );
+    os << ",\n      \"all_criteria_pass\": " << json_bool( p3.all_criteria_pass )
+       << ",\n      \"best_all_criteria_bias_na\": ";
+    write_json_number( os, p3.best_all_criteria_bias_na );
     os << ",\n      \"sweep\": [";
     for ( std::size_t i = 0u; i < p3.sweep.size(); ++i )
     {
@@ -1794,9 +1851,10 @@ inline void write_p4_sit_json( std::ostream& os, const P4SituationStats& sit )
     os << R"(,"mode_action":)" << static_cast<int>( sit.mode_action ) << "}";
 }
 
-inline void write_p4_json( std::ostream& os, const P4Report& p4 )
+inline void write_p4_json( std::ostream& os, const P4Report& p4, const bool skipped )
 {
     os << "  \"p4\": {\n"
+       << "    \"skipped\": " << json_bool( skipped ) << ",\n"
        << "    \"measured\": {\n"
        << "      \"updates_performed\": " << p4.updates_performed << ",\n"
        << "      \"final_go0\": ";
@@ -1832,10 +1890,15 @@ inline void write_extra_seeds_json( std::ostream& os, const std::vector<ExtraSee
         {
             os << ",";
         }
-        os << R"({"seed":)" << r.seed
-           << R"(,"async_seed":)" << r.async_seed
-           << R"(,"noise_seed":)" << r.noise_seed
-           << R"(,"p1_pass":)" << json_bool( r.p1.pass )
+        os << R"({"seed":)";
+        write_json_escaped( os, format_seed_hex( r.seed ) );
+        os << R"(,"rng_seed":)";
+        write_json_escaped( os, format_seed_hex( r.rng_seed ) );
+        os << R"(,"async_seed":)";
+        write_json_escaped( os, format_seed_hex( r.async_seed ) );
+        os << R"(,"noise_seed":)";
+        write_json_escaped( os, format_seed_hex( r.noise_seed ) );
+        os << R"(,"p1_pass":)" << json_bool( r.p1.pass )
            << R"(,"p1_non_decreasing":)" << json_bool( r.p1.non_decreasing )
            << R"(,"p1_points":)";
         write_p1_points_json( os, r.p1 );
@@ -1875,6 +1938,9 @@ inline void write_runaway_regime_json( std::ostream& os, const RunawayRegimeRepo
 inline void write_runaway_json( std::ostream& os, const RunawayCheckReport& r )
 {
     os << "  \"runaway_check\": {\n"
+       << "    \"async_input_enabled\": false,\n"
+       << "    \"noise_enabled\": false,\n"
+       << R"(    "mode_note": "synchronous input only; OU noise OFF",)" << "\n"
        << "    \"tau_syn_ms\": ";
     write_json_number( os, r.tau_syn_ms );
     os << ",\n    \"charge_scale_factor\": ";
@@ -1905,15 +1971,19 @@ inline void write_mode_config_json( std::ostream& os, const ProbeConfig& cfg )
     write_json_number( os, cfg.async_current_spread );
     os << ",\n  \"async_max_delay_ms\": ";
     write_json_number( os, cfg.async_max_delay_ms );
-    os << ",\n  \"async_seed\": " << cfg.async_seed
-       << ",\n  \"noise_enabled\": " << json_bool( cfg.noise_enabled )
+    os << ",\n  \"async_seed\": ";
+    write_json_escaped( os, format_seed_hex( cfg.async_seed ) );
+    os << ",\n  \"noise_enabled\": " << json_bool( cfg.noise_enabled )
        << ",\n  \"noise_sigma_na\": ";
     write_json_number( os, cfg.noise_sigma_na );
     os << ",\n  \"noise_tau_corr_ms\": ";
     write_json_number( os, cfg.noise_tau_corr_ms );
     os << ",\n  \"noise_update_ticks\": " << cfg.noise_update_ticks
        << ",\n  \"noise_pre_ticks\": " << cfg.noise_pre_ticks
-       << ",\n  \"noise_seed\": " << cfg.noise_seed;
+       << ",\n  \"noise_seed\": ";
+    write_json_escaped( os, format_seed_hex( cfg.noise_seed ) );
+    os << ",\n  \"skip_p3\": " << json_bool( cfg.skip_p3 )
+       << ",\n  \"skip_p4\": " << json_bool( cfg.skip_p4 );
 }
 
 inline void format_learnability_json( const ProbeReport& rep,
@@ -1954,8 +2024,8 @@ inline void format_learnability_json( const ProbeReport& rep,
        << ",\n  \"target_exc_synapses\": " << rep.target_exc_synapses << ",\n";
     write_p1_json( os, rep.p1 );
     write_p2_json( os, rep.p2 );
-    write_p3_json( os, rep.p3 );
-    write_p4_json( os, rep.p4 );
+    write_p3_json( os, rep.p3, cfg.skip_p3 );
+    write_p4_json( os, rep.p4, cfg.skip_p4 );
     write_extra_seeds_json( os, rep.extra_seed_runs );
     write_runaway_json( os, rep.runaway );
     os << "}\n";

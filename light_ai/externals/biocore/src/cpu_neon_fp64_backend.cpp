@@ -518,20 +518,21 @@ namespace biocore
 
     Status CpuNeonFp64Backend::set_axial_conductance( const double g_axial ) noexcept
     {
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore CPU backend not initialized" );
+        }
         if ( !std::isfinite( g_axial ) || g_axial <= 0.0 )
         {
             return make_status( Errc::Invalid, "biocore invalid g_axial" );
         }
         g_axial_scalar_ = g_axial;
-        if ( initialized_ )
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
         {
-            for ( uint16_t n = 0u; n < active_neurons_; ++n )
+            const size_t base = static_cast<size_t>( n ) * comps_per_neuron_;
+            for ( uint16_t lc = 1u; lc < comps_per_neuron_; ++lc )
             {
-                const size_t base = static_cast<size_t>( n ) * comps_per_neuron_;
-                for ( uint16_t lc = 1u; lc < comps_per_neuron_; ++lc )
-                {
-                    g_axial_[base + lc] = g_axial;
-                }
+                g_axial_[base + lc] = g_axial;
             }
         }
         return {};
@@ -1324,10 +1325,6 @@ namespace biocore
             hash_pod( tau_syn_ms_, fnv, crc );
             hash_vec( comp_i_syn_, fnv, crc );
         }
-        if ( g_axial_scalar_ != kAxialConductance )
-        {
-            hash_pod( g_axial_scalar_, fnv, crc );
-        }
 
         StateDigest digest{};
         digest.fnv1a_64 = fnv;
@@ -1904,6 +1901,10 @@ namespace biocore
         if ( !checked.ok() )
         {
             return checked;
+        }
+        if ( tmp.active_neurons_ > 0u && tmp.comps_per_neuron_ >= 2u )
+        {
+            tmp.g_axial_scalar_ = tmp.g_axial_[1u];
         }
         try
         {

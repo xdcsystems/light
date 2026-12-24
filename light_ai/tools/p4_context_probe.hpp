@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <numeric>
 #include <ostream>
@@ -70,6 +71,7 @@ struct P4ContextModeResult
 {
     learnability_probe::P4SituationStats sit0 {};
     learnability_probe::P4SituationStats sit1 {};
+    uint64_t weights_digest { 0uLL };
     bool pass { false };
 };
 
@@ -91,6 +93,7 @@ struct P4ContextReport
     uint32_t no_context_pass_count { 0u };
     uint32_t random_reward_pass_count { 0u };
     uint32_t rule_reversal_pass_count { 0u };
+    bool exact_predefined_seeds { false };
     bool control_invalid { false };
     bool overall_pass { false };
     learnability_probe::P4Report p4_legacy {};
@@ -108,11 +111,66 @@ inline std::vector<uint64_t> default_predefined_seeds()
     return std::vector<uint64_t>( kPredefinedSeeds.begin(), kPredefinedSeeds.end() );
 }
 
-inline std::string format_seed_hex( const uint64_t seed )
+inline bool is_exact_predefined_seeds( const std::vector<uint64_t>& seeds ) noexcept
 {
-    std::ostringstream oss;
-    oss << "0x" << std::hex << std::setfill( '0' ) << std::setw( 16 ) << seed;
-    return oss.str();
+    if ( seeds.size() != kPredefinedSeeds.size() )
+    {
+        return false;
+    }
+    return std::equal( seeds.cbegin(), seeds.cend(), kPredefinedSeeds.cbegin() );
+}
+
+inline uint64_t fnv1a_update_u64( uint64_t h, const uint64_t bits ) noexcept
+{
+    constexpr uint64_t kFnvPrime = 1099511628211uLL;
+    for ( uint32_t b = 0u; b < 8u; ++b )
+    {
+        h ^= ( bits >> ( b * 8u ) ) & 0xFFuLL;
+        h *= kFnvPrime;
+    }
+    return h;
+}
+
+inline uint64_t hash_context_weights( const ContextWeights& w ) noexcept
+{
+    uint64_t h = 14695981039346656037uLL;
+    for ( std::size_t c = 0u; c < kBgChannels; ++c )
+    {
+        for ( std::size_t j = 0u; j < kContextDim; ++j )
+        {
+            uint64_t bits = 0uLL;
+            std::memcpy( &bits, &w.w_go[c][j], sizeof( bits ) );
+            h = fnv1a_update_u64( h, bits );
+        }
+    }
+    for ( std::size_t c = 0u; c < kBgChannels; ++c )
+    {
+        for ( std::size_t j = 0u; j < kContextDim; ++j )
+        {
+            uint64_t bits = 0uLL;
+            std::memcpy( &bits, &w.w_nogo[c][j], sizeof( bits ) );
+            h = fnv1a_update_u64( h, bits );
+        }
+    }
+    for ( std::size_t j = 0u; j < kContextDim; ++j )
+    {
+        uint64_t bits = 0uLL;
+        std::memcpy( &bits, &w.v[j], sizeof( bits ) );
+        h = fnv1a_update_u64( h, bits );
+    }
+    return h;
+}
+
+inline void finalize_p4_context_verdict( P4ContextReport& rep,
+                                         const bool exact_predefined_seeds ) noexcept
+{
+    rep.exact_predefined_seeds = exact_predefined_seeds;
+    rep.control_invalid = ( rep.no_context_pass_count >= kInvalidControlMinSeeds ) ||
+                          ( rep.random_reward_pass_count >= kInvalidControlMinSeeds );
+    rep.overall_pass = exact_predefined_seeds &&
+                       ( !rep.control_invalid ) &&
+                       ( rep.context_pass_count == kPredefinedSeedCount ) &&
+                       ( rep.seeds.size() == kPredefinedSeedCount );
 }
 
 inline const char* verdict_label( const P4ContextReport& rep ) noexcept
@@ -181,8 +239,9 @@ inline double dot_context( const std::array<double, kContextDim>& a,
     return std::inner_product( a.begin(), a.end(), b.begin(), 0.0 );
 }
 
-inline core::BgActionDirective select_bg_action_with_context(
-    const ContextWeights& weights, const std::array<double, kContextDim>& x ) noexcept
+inline Status select_bg_action_with_context( const ContextWeights& weights,
+                                             const std::array<double, kContextDim>& x,
+                                             core::BgActionDirective& out_directive ) noexcept
 {
     biocore::BgState st {};
     for ( std::size_t c = 0u; c < kBgChannels; ++c )
@@ -203,9 +262,10 @@ inline core::BgActionDirective select_bg_action_with_context(
     const Status step_st = biocore::bg_cognitive_arbiter_step( acfg, in, st, sbf, out );
     if ( !step_st.ok() )
     {
-        return core::BgActionDirective::kQuietWatch;
+        return step_st;
     }
-    return out.directive;
+    out_directive = out.directive;
+    return Status {};
 }
 
 inline void update_context_weights( ContextWeights& weights,
@@ -243,13 +303,13 @@ inline uint32_t choose_training_action( const core::BgActionDirective directive,
     return static_cast<uint32_t>( raw - ch0 );
 }
 
-inline void train_p4_context( ContextWeights& weights,
-                              const ContextPartition& part,
-                              uint64_t& rng,
-                              const bool random_reward,
-                              const uint32_t target_s0,
-                              const uint32_t target_s1,
-                              const uint32_t updates ) noexcept
+inline Status train_p4_context( ContextWeights& weights,
+                                const ContextPartition& part,
+                                uint64_t& rng,
+                                const bool random_reward,
+                                const uint32_t target_s0,
+                                const uint32_t target_s1,
+                                const uint32_t updates ) noexcept
 {
     for ( uint32_t u = 0u; u < updates; ++u )
     {
@@ -257,7 +317,12 @@ inline void train_p4_context( ContextWeights& weights,
         const std::array<uint8_t, kContextDim>& mask = is_s1 ? part.mask_s1 : part.mask_s0;
         const uint32_t target_ch = is_s1 ? target_s1 : target_s0;
         const std::array<double, kContextDim> x = sample_context_vector( mask, rng );
-        const core::BgActionDirective directive = select_bg_action_with_context( weights, x );
+        core::BgActionDirective directive = core::BgActionDirective::kQuietWatch;
+        const Status sel_st = select_bg_action_with_context( weights, x, directive );
+        if ( !sel_st.ok() )
+        {
+            return sel_st;
+        }
         const uint32_t chosen_ch = choose_training_action( directive, rng );
         double reward = ( chosen_ch == target_ch ) ? 1.0 : 0.0;
         if ( random_reward )
@@ -266,14 +331,15 @@ inline void train_p4_context( ContextWeights& weights,
         }
         update_context_weights( weights, x, chosen_ch, reward );
     }
+    return Status {};
 }
 
-inline learnability_probe::P4SituationStats eval_p4_context_situation(
-    const ContextWeights& weights,
-    const std::array<uint8_t, kContextDim>& mask,
-    const uint32_t target_ch,
-    const uint32_t trials,
-    uint64_t& rng ) noexcept
+inline Status eval_p4_context_situation( const ContextWeights& weights,
+                                         const std::array<uint8_t, kContextDim>& mask,
+                                         const uint32_t target_ch,
+                                         const uint32_t trials,
+                                         uint64_t& rng,
+                                         learnability_probe::P4SituationStats& out ) noexcept
 {
     learnability_probe::P4SituationStats sit {};
     sit.trials = trials;
@@ -283,16 +349,22 @@ inline learnability_probe::P4SituationStats eval_p4_context_situation(
     for ( uint32_t tr = 0u; tr < trials; ++tr )
     {
         const std::array<double, kContextDim> x = sample_context_vector( mask, rng );
-        const core::BgActionDirective act = select_bg_action_with_context( weights, x );
+        core::BgActionDirective act = core::BgActionDirective::kQuietWatch;
+        const Status sel_st = select_bg_action_with_context( weights, x, act );
+        if ( !sel_st.ok() )
+        {
+            return sel_st;
+        }
+        const std::size_t idx = static_cast<std::size_t>( act );
+        if ( idx >= hist.size() )
+        {
+            return make_status( Errc::Invalid, "p4_context_action_out_of_range" );
+        }
         if ( act == expected )
         {
             ++sit.hits;
         }
-        const std::size_t idx = static_cast<std::size_t>( act );
-        if ( idx < hist.size() )
-        {
-            ++hist[idx];
-        }
+        ++hist[idx];
     }
     const std::array<uint32_t, learnability_probe::kBgActionDirectiveCount>::const_iterator best_it =
         std::max_element( hist.cbegin(), hist.cend() );
@@ -303,29 +375,60 @@ inline learnability_probe::P4SituationStats eval_p4_context_situation(
         sit.rate = static_cast<double>( sit.hits ) / static_cast<double>( trials );
         learnability_probe::compute_wilson_95( sit.hits, trials, sit.wilson_low, sit.wilson_high );
     }
-    return sit;
+    out = sit;
+    return Status {};
 }
 
-inline P4ContextModeResult eval_p4_context_mode( const ContextWeights& weights,
-                                                 const ContextPartition& part,
-                                                 const uint32_t target_s0,
-                                                 const uint32_t target_s1,
-                                                 const uint32_t eval_trials,
-                                                 uint64_t& rng ) noexcept
+inline Status eval_p4_context_mode( const ContextWeights& weights,
+                                    const ContextPartition& part,
+                                    const uint32_t target_s0,
+                                    const uint32_t target_s1,
+                                    const uint32_t eval_trials,
+                                    uint64_t& rng,
+                                    P4ContextModeResult& out ) noexcept
 {
     P4ContextModeResult res {};
-    res.sit0 = eval_p4_context_situation( weights, part.mask_s0, target_s0, eval_trials, rng );
-    res.sit1 = eval_p4_context_situation( weights, part.mask_s1, target_s1, eval_trials, rng );
+    const Status s0 = eval_p4_context_situation( weights, part.mask_s0, target_s0, eval_trials, rng, res.sit0 );
+    if ( !s0.ok() )
+    {
+        return s0;
+    }
+    const Status s1 = eval_p4_context_situation( weights, part.mask_s1, target_s1, eval_trials, rng, res.sit1 );
+    if ( !s1.ok() )
+    {
+        return s1;
+    }
+    res.weights_digest = hash_context_weights( weights );
     res.pass = ( res.sit0.rate >= kPassThreshold ) && ( res.sit1.rate >= kPassThreshold );
-    return res;
+    out = res;
+    return Status {};
 }
 
-inline P4ContextSeedResult run_p4_context_seed( const uint64_t seed,
-                                                const uint32_t updates,
-                                                const uint32_t eval_trials ) noexcept
+inline Status train_and_eval_p4_mode( ContextWeights& weights,
+                                      const ContextPartition& part,
+                                      uint64_t& rng,
+                                      const bool random_reward,
+                                      const uint32_t target_s0,
+                                      const uint32_t target_s1,
+                                      const uint32_t updates,
+                                      const uint32_t eval_trials,
+                                      P4ContextModeResult& out ) noexcept
 {
-    P4ContextSeedResult out {};
-    out.seed = seed;
+    const Status tst = train_p4_context( weights, part, rng, random_reward, target_s0, target_s1, updates );
+    if ( !tst.ok() )
+    {
+        return tst;
+    }
+    return eval_p4_context_mode( weights, part, target_s0, target_s1, eval_trials, rng, out );
+}
+
+inline Status run_p4_context_seed( const uint64_t seed,
+                                   const uint32_t updates,
+                                   const uint32_t eval_trials,
+                                   P4ContextSeedResult& out ) noexcept
+{
+    P4ContextSeedResult tmp {};
+    tmp.seed = seed;
     uint64_t seed_gen = seed;
     uint64_t rng_ctx = learnability_probe::splitmix64_next( seed_gen );
     uint64_t rng_noctx = learnability_probe::splitmix64_next( seed_gen );
@@ -333,33 +436,47 @@ inline P4ContextSeedResult run_p4_context_seed( const uint64_t seed,
 
     const ContextPartition part_ctx = build_context_partition( rng_ctx, false );
     ContextWeights w_ctx {};
-    train_p4_context( w_ctx, part_ctx, rng_ctx, false,
-                      biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, updates );
-    out.context = eval_p4_context_mode(
-        w_ctx, part_ctx, biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, eval_trials, rng_ctx );
+    const Status st_ctx = train_and_eval_p4_mode(
+        w_ctx, part_ctx, rng_ctx, false,
+        biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, updates, eval_trials, tmp.context );
+    if ( !st_ctx.ok() )
+    {
+        return st_ctx;
+    }
 
     // Informational rule reversal (S0 <-> S1): does not affect verdict.
-    train_p4_context( w_ctx, part_ctx, rng_ctx, false,
-                      biocore::kBgChAttentionShift, biocore::kBgChPbwmWm, updates );
-    out.rule_reversal = eval_p4_context_mode(
-        w_ctx, part_ctx, biocore::kBgChAttentionShift, biocore::kBgChPbwmWm, eval_trials, rng_ctx );
+    const Status st_rev = train_and_eval_p4_mode(
+        w_ctx, part_ctx, rng_ctx, false,
+        biocore::kBgChAttentionShift, biocore::kBgChPbwmWm, updates, eval_trials, tmp.rule_reversal );
+    if ( !st_rev.ok() )
+    {
+        return st_rev;
+    }
 
     // Control 1: no_context (identical feature distribution for S0 and S1).
     const ContextPartition part_noctx = build_context_partition( rng_noctx, true );
     ContextWeights w_noctx {};
-    train_p4_context( w_noctx, part_noctx, rng_noctx, false,
-                      biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, updates );
-    out.no_context = eval_p4_context_mode(
-        w_noctx, part_noctx, biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, eval_trials, rng_noctx );
+    const Status st_noctx = train_and_eval_p4_mode(
+        w_noctx, part_noctx, rng_noctx, false,
+        biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, updates, eval_trials, tmp.no_context );
+    if ( !st_noctx.ok() )
+    {
+        return st_noctx;
+    }
 
     // Control 2: random_reward (disjoint context, reward=1 with prob 0.2 independent of action).
     const ContextPartition part_rand = build_context_partition( rng_rand, false );
     ContextWeights w_rand {};
-    train_p4_context( w_rand, part_rand, rng_rand, true,
-                      biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, updates );
-    out.random_reward = eval_p4_context_mode(
-        w_rand, part_rand, biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, eval_trials, rng_rand );
-    return out;
+    const Status st_rand = train_and_eval_p4_mode(
+        w_rand, part_rand, rng_rand, true,
+        biocore::kBgChPbwmWm, biocore::kBgChAttentionShift, updates, eval_trials, tmp.random_reward );
+    if ( !st_rand.ok() )
+    {
+        return st_rand;
+    }
+
+    out = tmp;
+    return Status {};
 }
 
 inline Status run_p4_context_suite( const std::vector<uint64_t>& seeds,
@@ -377,17 +494,19 @@ inline Status run_p4_context_suite( const std::vector<uint64_t>& seeds,
     tmp.seeds.reserve( seeds.size() );
     for ( const uint64_t seed : seeds )
     {
-        const P4ContextSeedResult sr = run_p4_context_seed( seed, updates, eval_trials );
+        P4ContextSeedResult sr {};
+        const Status sr_st = run_p4_context_seed( seed, updates, eval_trials, sr );
+        if ( !sr_st.ok() )
+        {
+            return sr_st;
+        }
         tmp.context_pass_count += sr.context.pass ? 1u : 0u;
         tmp.no_context_pass_count += sr.no_context.pass ? 1u : 0u;
         tmp.random_reward_pass_count += sr.random_reward.pass ? 1u : 0u;
         tmp.rule_reversal_pass_count += sr.rule_reversal.pass ? 1u : 0u;
         tmp.seeds.push_back( sr );
     }
-    tmp.control_invalid = ( tmp.no_context_pass_count >= kInvalidControlMinSeeds ) ||
-                          ( tmp.random_reward_pass_count >= kInvalidControlMinSeeds );
-    tmp.overall_pass = ( !tmp.control_invalid ) &&
-                       ( tmp.context_pass_count == static_cast<uint32_t>( seeds.size() ) );
+    finalize_p4_context_verdict( tmp, is_exact_predefined_seeds( seeds ) );
 
     learnability_probe::ProbeConfig legacy_cfg {};
     legacy_cfg.trials = eval_trials;
@@ -432,7 +551,8 @@ inline void format_p4_context_text( std::ostream& os,
     for ( std::size_t i = 0u; i < rep.seeds.size(); ++i )
     {
         const P4ContextSeedResult& s = rep.seeds[i];
-        os << "  seed[" << std::setw( 2 ) << std::setfill( '0' ) << i << "]=" << format_seed_hex( s.seed )
+        os << "  seed[" << std::setw( 2 ) << std::setfill( '0' ) << i << "]="
+           << learnability_probe::format_seed_hex( s.seed )
            << " ctx=(S0:" << s.context.sit0.hits << "/" << s.context.sit0.trials
            << ",S1:" << s.context.sit1.hits << "/" << s.context.sit1.trials << ","
            << ( s.context.pass ? "PASS" : "FAIL" ) << ")"
@@ -453,13 +573,15 @@ inline void write_mode_result_json( std::ostream& os, const P4ContextModeResult&
     learnability_probe::write_p4_sit_json( os, m.sit0 );
     os << R"(,"s1":)";
     learnability_probe::write_p4_sit_json( os, m.sit1 );
+    os << R"(,"weights_digest":)";
+    learnability_probe::write_json_escaped( os, learnability_probe::format_seed_hex( m.weights_digest ) );
     os << R"(,"pass":)" << learnability_probe::json_bool( m.pass ) << "}";
 }
 
 inline void write_seed_result_json( std::ostream& os, const P4ContextSeedResult& s )
 {
     os << R"({"seed":)";
-    learnability_probe::write_json_escaped( os, format_seed_hex( s.seed ) );
+    learnability_probe::write_json_escaped( os, learnability_probe::format_seed_hex( s.seed ) );
     os << R"(,"context":)";
     write_mode_result_json( os, s.context );
     os << R"(,"no_context":)";
@@ -507,6 +629,7 @@ inline void format_p4_context_json( const P4ContextReport& rep,
        << "    \"no_context_pass_count\": " << rep.no_context_pass_count << ",\n"
        << "    \"random_reward_pass_count\": " << rep.random_reward_pass_count << ",\n"
        << "    \"rule_reversal_pass_count\": " << rep.rule_reversal_pass_count << ",\n"
+       << "    \"exact_predefined_seeds\": " << learnability_probe::json_bool( rep.exact_predefined_seeds ) << ",\n"
        << "    \"control_invalid\": " << learnability_probe::json_bool( rep.control_invalid ) << ",\n"
        << "    \"passed\": " << learnability_probe::json_bool( rep.overall_pass ) << ",\n"
        << R"(    "verdict": ")" << verdict_label( rep ) << "\"\n  },\n"

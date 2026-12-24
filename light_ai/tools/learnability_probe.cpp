@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // tools/learnability_probe.cpp
-// PR-PROBE-03: Honest read-only Learnability Probe (P1-P4, RUNAWAY, CPU-only opt-in modes) on a copy of gen-0.
+// PR-PROBE-05: Honest read-only Learnability Probe (P1-P4, P4 context, RUNAWAY, CPU-only opt-in modes) on gen-0.
 // Strictly da_stdp_gate = 0; never opens or writes A/B slots.
 
 #include <algorithm>
@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "biocore/gen0_seed.hpp"
@@ -44,6 +45,7 @@ struct CliOptions
     learnability_probe::ProbeConfig cfg {};
     bool use_bion_file { false };
     bool p4_context_only { false };
+    bool non_p4_flag_passed { false };
     bool strict_exit { false };
     bool help { false };
 };
@@ -122,26 +124,32 @@ bool apply_core_value_opt( const std::string_view arg, const std::string_view va
     {
         out.bion_path = std::string( val );
         out.use_bion_file = true;
+        out.non_p4_flag_passed = true;
         return !out.bion_path.empty();
     }
     if ( arg == "--seed" )
     {
+        out.non_p4_flag_passed = true;
         return gen0_cli::parse_u64( val, out.gen0_seed );
     }
     if ( arg == "--trials" )
     {
+        out.non_p4_flag_passed = true;
         return parse_u32_opt( val, out.cfg.trials );
     }
     if ( arg == "--warmup-ticks" )
     {
+        out.non_p4_flag_passed = true;
         return parse_u32_opt( val, out.cfg.warmup_ticks );
     }
     if ( arg == "--ticks-per-trial" )
     {
+        out.non_p4_flag_passed = true;
         return parse_u32_opt( val, out.cfg.ticks_per_trial );
     }
     if ( arg == "--bias-na" )
     {
+        out.non_p4_flag_passed = true;
         return parse_double_opt( val, out.cfg.p2_bias_na );
     }
     if ( arg == "--tau-syn-ms" )
@@ -152,10 +160,12 @@ bool apply_core_value_opt( const std::string_view arg, const std::string_view va
             return false;
         }
         out.cfg.tau_syn_ms = ( parsed == 0.0 ) ? 0.0 : parsed;
+        out.non_p4_flag_passed = true;
         return true;
     }
     if ( arg == "--input-na" )
     {
+        out.non_p4_flag_passed = true;
         return parse_double_opt( val, out.cfg.input_current_na );
     }
     if ( arg == "--json-out" )
@@ -172,8 +182,46 @@ bool apply_core_value_opt( const std::string_view arg, const std::string_view va
     return false;
 }
 
+bool apply_flag_opt( const std::string_view arg, CliOptions& out ) noexcept
+{
+    if ( arg == "--strict-exit" )
+    {
+        out.strict_exit = true;
+        return true;
+    }
+    if ( arg == "--async-input" )
+    {
+        out.cfg.async_input_enabled = true;
+        out.non_p4_flag_passed = true;
+        return true;
+    }
+    if ( arg == "--p4-context-only" )
+    {
+        out.p4_context_only = true;
+        return true;
+    }
+    if ( arg == "--skip-p3" )
+    {
+        out.cfg.skip_p3 = true;
+        out.non_p4_flag_passed = true;
+        return true;
+    }
+    if ( arg == "--skip-p4" )
+    {
+        out.cfg.skip_p4 = true;
+        out.non_p4_flag_passed = true;
+        return true;
+    }
+    return false;
+}
+
 bool apply_mode_value_opt( const std::string_view arg, const std::string_view val, CliOptions& out )
 {
+    if ( arg == "--extra-seeds" )
+    {
+        return parse_seed_list( val, out.cfg.extra_seeds );
+    }
+    out.non_p4_flag_passed = true;
     if ( arg == "--g-axial" )
     {
         double parsed = 0.0;
@@ -223,10 +271,6 @@ bool apply_mode_value_opt( const std::string_view arg, const std::string_view va
     {
         return gen0_cli::parse_u64( val, out.cfg.noise_seed );
     }
-    if ( arg == "--extra-seeds" )
-    {
-        return parse_seed_list( val, out.cfg.extra_seeds );
-    }
     return false;
 }
 
@@ -240,19 +284,8 @@ bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
             out.help = true;
             return true;
         }
-        if ( arg == "--strict-exit" )
+        if ( apply_flag_opt( arg, out ) )
         {
-            out.strict_exit = true;
-            continue;
-        }
-        if ( arg == "--async-input" )
-        {
-            out.cfg.async_input_enabled = true;
-            continue;
-        }
-        if ( arg == "--p4-context-only" )
-        {
-            out.p4_context_only = true;
             continue;
         }
         if ( ( i + 1 ) >= argc )
@@ -285,14 +318,8 @@ void print_usage( std::ostream& os )
        << "[--bias-na X] [--input-na X] [--tau-syn-ms X] [--g-axial X] "
        << "[--async-input] [--async-spread X] [--async-max-delay-ms X] [--async-seed <u64>] "
        << "[--noise-sigma-na X] [--noise-tau-ms X] [--noise-update-ticks N] [--noise-pre-ticks N] "
-       << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--p4-context-only] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
-}
-
-std::string format_seed_hex( const uint64_t seed )
-{
-    std::ostringstream oss;
-    oss << "0x" << std::hex << std::setfill( '0' ) << std::setw( 16 ) << seed;
-    return oss.str();
+       << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--skip-p3] [--skip-p4] "
+       << "[--p4-context-only] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
 int load_or_build_gen0_bytes( const CliOptions& opts, std::vector<uint8_t>& out_bytes )
@@ -370,6 +397,7 @@ void print_p3_section( std::ostream& os, const learnability_probe::P3Report& p3 
         os << "  bias=" << pt.bias_na << " nA" << info_tag
            << ": no_stim_spikes=" << pt.no_stim_spikes
            << " no_stim_in=" << pt.no_stim_input_spikes
+           << " no_stim_pre=" << pt.no_stim_pre_window_spikes
            << " silent=" << flag_bit( pt.silent_without_stim )
            << " p1_pass=" << flag_bit( pt.p1.pass )
            << " p1_nd=" << flag_bit( pt.p1.non_decreasing )
@@ -387,6 +415,11 @@ void print_p3_section( std::ostream& os, const learnability_probe::P3Report& p3 
     if ( p3.pass )
     {
         os << " (best_bias_na=" << p3.best_bias_na << ")";
+    }
+    os << " all_criteria_pass=" << flag_bit( p3.all_criteria_pass );
+    if ( p3.all_criteria_pass )
+    {
+        os << " (best_all_criteria_bias_na=" << p3.best_all_criteria_bias_na << ")";
     }
     os << "\n\n";
 }
@@ -421,9 +454,10 @@ void print_extra_seeds_section( std::ostream& os, const std::vector<learnability
     for ( std::size_t i = 0u; i < runs.size(); ++i )
     {
         const learnability_probe::ExtraSeedRun& r = runs[i];
-        os << "  seed[" << i << "]=" << format_seed_hex( r.seed )
-           << " async_seed=" << format_seed_hex( r.async_seed )
-           << " noise_seed=" << format_seed_hex( r.noise_seed )
+        os << "  seed[" << i << "]=" << learnability_probe::format_seed_hex( r.seed )
+           << " rng_seed=" << learnability_probe::format_seed_hex( r.rng_seed )
+           << " async_seed=" << learnability_probe::format_seed_hex( r.async_seed )
+           << " noise_seed=" << learnability_probe::format_seed_hex( r.noise_seed )
            << " p1_pass=" << flag_bit( r.p1.pass )
            << " p1_nd=" << flag_bit( r.p1.non_decreasing )
            << " p2_pass=" << flag_bit( r.p2.pass )
@@ -451,7 +485,8 @@ void print_runaway_regime( std::ostream& os, const learnability_probe::RunawayRe
 void print_runaway_section( std::ostream& os, const learnability_probe::RunawayCheckReport& r )
 {
     os << "\n[RUNAWAY] Self-Excitation Stability Check (tau_syn_ms=" << r.tau_syn_ms
-       << " charge_scale=" << r.charge_scale_factor << "x, all neurons, bias in {0, 6, 7.5} nA kept post-stim):\n";
+       << " charge_scale=" << r.charge_scale_factor
+       << "x, all neurons, bias in {0, 6, 7.5} nA kept post-stim; synchronous input only, OU noise OFF):\n";
     for ( const auto& reg : r.regimes )
     {
         print_runaway_regime( os, reg );
@@ -477,20 +512,36 @@ void print_report( std::ostream& os,
     os << "Modes: async_input=" << flag_bit( cfg.async_input_enabled )
        << " async_spread=" << cfg.async_current_spread
        << " async_max_delay_ms=" << cfg.async_max_delay_ms
-       << " async_seed=" << format_seed_hex( cfg.async_seed )
+       << " async_seed=" << learnability_probe::format_seed_hex( cfg.async_seed )
        << " noise_enabled=" << flag_bit( cfg.noise_enabled )
        << " noise_sigma_na=" << cfg.noise_sigma_na
        << " noise_tau_ms=" << cfg.noise_tau_corr_ms
        << " noise_update_ticks=" << cfg.noise_update_ticks
        << " noise_pre_ticks=" << cfg.noise_pre_ticks
-       << " noise_seed=" << format_seed_hex( cfg.noise_seed )
+       << " noise_seed=" << learnability_probe::format_seed_hex( cfg.noise_seed )
+       << " skip_p3=" << flag_bit( cfg.skip_p3 )
+       << " skip_p4=" << flag_bit( cfg.skip_p4 )
        << " extra_seeds=" << cfg.extra_seeds.size() << "\n";
     os << "Topology: neurons=" << rep.active_neurons << " synapses=" << rep.active_synapses
        << " target_exc_synapses=" << rep.target_exc_synapses << "\n\n";
     print_p1_section( os, rep.p1, rep.p2.bias_na );
     print_p2_section( os, rep.p2 );
-    print_p3_section( os, rep.p3 );
-    print_p4_section( os, rep.p4 );
+    if ( cfg.skip_p3 )
+    {
+        os << "[P3] SKIPPED\n\n";
+    }
+    else
+    {
+        print_p3_section( os, rep.p3 );
+    }
+    if ( cfg.skip_p4 )
+    {
+        os << "[P4] SKIPPED\n";
+    }
+    else
+    {
+        print_p4_section( os, rep.p4 );
+    }
     print_extra_seeds_section( os, rep.extra_seed_runs );
     print_runaway_section( os, rep.runaway );
 }
@@ -528,6 +579,11 @@ bool write_p4_context_json_file( const std::string& path,
 
 int run_p4_context_only_mode( const CliOptions& opts )
 {
+    if ( opts.non_p4_flag_passed )
+    {
+        std::cerr << "warning: --p4-context-only ignores non-P4 probe flags "
+                  << "(only --extra-seeds, --json-out, --commit, --strict-exit apply)\n";
+    }
     const PerfClock::time_point t0 = PerfClock::now();
     const std::vector<uint64_t> seeds = opts.cfg.extra_seeds.empty()
                                             ? p4_context_probe::default_predefined_seeds()
@@ -601,7 +657,7 @@ int main( const int argc, char* const* const argv )
     learnability_probe::ProbeJsonMeta meta {};
     meta.commit = opts.commit;
     meta.gen0_sha256 = learnability_probe::sha256_hex( gen0_bytes.data(), gen0_bytes.size() );
-    meta.seed = opts.use_bion_file ? std::string( "file" ) : format_seed_hex( opts.gen0_seed );
+    meta.seed = opts.use_bion_file ? std::string( "file" ) : learnability_probe::format_seed_hex( opts.gen0_seed );
     meta.duration_ms = ms_since( t0 );
     meta.duration_sec = meta.duration_ms / 1000.0;
 
@@ -611,8 +667,10 @@ int main( const int argc, char* const* const argv )
         return kExitErr;
     }
     print_report( std::cout, rep, opts.cfg, meta );
+    const bool p3_failed = !opts.cfg.skip_p3 && !rep.p3.pass;
+    const bool p4_failed = !opts.cfg.skip_p4 && !rep.p4.pass;
     if ( opts.strict_exit &&
-         ( !rep.p1.pass || !rep.p2.pass || !rep.p3.pass || !rep.p4.pass || rep.runaway.any_runaway ) )
+         ( !rep.p1.pass || !rep.p2.pass || p3_failed || p4_failed || rep.runaway.any_runaway ) )
     {
         return kExitErr;
     }

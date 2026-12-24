@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # scripts/board_probes.sh
-# Runs read-only on-board measurement probe (PR-PROBE-04: CPU-only situational-context
-# Basal Ganglia P4 probe across 20 fixed seeds + controls + P4_LEGACY; P1-P3 skipped)
-# via scripts/a76_slot.sh (BUILD_ON_A76=auto|1|0) and writes atomic
-# p4_context.{json,md} into BOARD_PROBE_OUT_DIR
-# (collected by bridge as probe_p4_context.{json,md}).
+# Runs read-only on-board measurement probe (PR-PROBE-05: Variant V ONLY —
+# g_axial=1.0 + async input, tau_syn_ms=5 ms: P1 + P2 on base seed + 3 extra seeds + RUNAWAY;
+# P3, P4, and Variant G are skipped) via scripts/a76_slot.sh (BUILD_ON_A76=auto|1|0) and writes
+# atomic learnability_gax1_async.{json,md} into BOARD_PROBE_OUT_DIR
+# (collected by bridge as probe_learnability_gax1_async.{json,md}).
 # Never opens, modifies, or writes production A/B slots.
 set -euo pipefail
 
@@ -31,6 +31,13 @@ if [ -f "$PROJ_ROOT/scripts/a76_env.sh" ] && [ -x "$PROJ_ROOT/scripts/a76_slot.s
     a76_resolve board_probes "$PROJ_ROOT/scripts/a76_slot.sh" || exit $?
 fi
 
+GEN0_SEED="${PROBE_GEN0_SEED:-0x2026122400000001}"
+TRIALS="${PROBE_TRIALS:-100}"
+WARMUP_TICKS="${PROBE_WARMUP_TICKS:-1000}"
+TICKS_PER_TRIAL="${PROBE_TICKS_PER_TRIAL:-400}"
+TAU_MS="${PROBE_TAU_SYN_MS:-5}"
+EXTRA_SEEDS="${PROBE_EXTRA_SEEDS:-0x1111111111111111,0x2222222222222222,0x3333333333333333}"
+
 TMP_JSON=""
 TMP_MD=""
 
@@ -45,22 +52,39 @@ HEAD_SHA="$(git -C "$PROJ_ROOT" rev-parse --short HEAD 2>/dev/null || echo unkno
 RUN_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ARCH="$(uname -m)"
 
-OUT_JSON="$OUT_DIR/p4_context.json"
-OUT_MD="$OUT_DIR/p4_context.md"
+OUT_JSON="$OUT_DIR/learnability_gax1_async.json"
+OUT_MD="$OUT_DIR/learnability_gax1_async.md"
 
-TMP_JSON="$(mktemp "$OUT_DIR/.p4_context.json.XXXXXX")"
-TMP_MD="$(mktemp "$OUT_DIR/.p4_context.md.XXXXXX")"
+TMP_JSON="$(mktemp "$OUT_DIR/.learnability_gax1_async.json.XXXXXX")"
+TMP_MD="$(mktemp "$OUT_DIR/.learnability_gax1_async.md.XXXXXX")"
 
 {
-    printf '# PR-PROBE-04 On-Board Situational-Context P4 Probe Report\n\n'
+    printf '# PR-PROBE-05 On-Board Learnability Probe Report (Variant V: P1+P2+ExtraSeeds+RUNAWAY)\n\n'
     printf -- '- Timestamp (UTC): `%s`\n' "$RUN_UTC"
     printf -- '- Architecture: `%s`\n' "$ARCH"
     printf -- '- Git HEAD: `%s`\n' "$HEAD_SHA"
-    printf -- '- Scope: CPU-only, probe-only (P4 context + controls + P4_LEGACY; P1-P3 skipped; BgState=208B unchanged)\n'
+    printf -- '- Mode: Variant V ONLY — g_axial=1.0, async_input=ON (spread=+-0.30, max_delay=5.0 ms), OU_noise=OFF\n'
+    printf -- '- Scope: P1 + P2 (base + 3 extra seeds with derived rng_seed) + RUNAWAY; P3, P4, and Variant G skipped\n'
+    printf -- '- Synaptic Decay (`tau_syn_ms`): `%s` ms (CPU-only, opt-in)\n' "$TAU_MS"
+    printf -- '- Seed: `%s` (in-memory gen-0 copy; A/B slots untouched)\n' "$GEN0_SEED"
+    printf -- '- Extra Seeds (P1+P2 at 6 nA): `%s`\n' "$EXTRA_SEEDS"
+    printf -- '- Trials: `%s`, Warmup Ticks: `%s`, Measure Ticks/Trial: `%s`\n' \
+        "$TRIALS" "$WARMUP_TICKS" "$TICKS_PER_TRIAL"
     printf -- '- A76 Pinning (`BUILD_ON_A76`): `%s`\n\n' "${BUILD_ON_A76:-0}"
     printf '```text\n'
     ${LAUNCH:+"$LAUNCH"} "$PROBE_BIN" \
-        --p4-context-only \
+        --seed "$GEN0_SEED" \
+        --trials "$TRIALS" \
+        --warmup-ticks "$WARMUP_TICKS" \
+        --ticks-per-trial "$TICKS_PER_TRIAL" \
+        --tau-syn-ms "$TAU_MS" \
+        --g-axial 1.0 \
+        --async-input \
+        --async-spread 0.30 \
+        --async-max-delay-ms 5.0 \
+        --extra-seeds "$EXTRA_SEEDS" \
+        --skip-p3 \
+        --skip-p4 \
         --commit "$HEAD_SHA" \
         --json-out "$TMP_JSON"
     printf '```\n'

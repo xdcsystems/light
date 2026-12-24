@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // tests/test_learnability_probe.cpp
-// Unit tests for PR-PROBE-01 (learnability_probe_lib.hpp): stats math, SHA-256,
-// A/B slot guard, warmup window isolation, JSON schema, and honest P1-P4 measurement.
+// Unit tests for PR-PROBE-01..05 (learnability_probe_lib.hpp + p4_context_probe.hpp):
+// stats math, SHA-256, A/B slot guard, warmup/noise/runaway checks, g_axial round-trip, and P4 context.
 
 #include <array>
 #include <cmath>
@@ -333,6 +333,9 @@ void test_axial_conductance_and_rollback_n2( TestRun& t )
     biocore::Gen0SeedResult sres {};
     CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
 
+    biocore::CpuNeonFp64Backend be_uninit;
+    CHECK( t, be_uninit.set_axial_conductance( 1.0 ).code() == Errc::Invalid );
+
     biocore::CpuNeonFp64Backend be_def;
     biocore::CpuNeonFp64Backend be_gax;
     CHECK( t, be_def.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
@@ -360,6 +363,16 @@ void test_axial_conductance_and_rollback_n2( TestRun& t )
     CHECK( t, be_gax.synaptic_decay_tau_ms() == 5.0 );
     CHECK( t, be_gax.axial_conductance() == 1.0 );
     CHECK_EQ( t, be_gax.compute_state_digest().fnv1a_64, digest_cap );
+
+    // Export at g_axial=1.0 -> import into fresh backend must restore scalar getter and digest.
+    CHECK( t, be_gax.set_synaptic_decay_tau_ms( 0.0 ).ok() );
+    const uint64_t digest_gax1 = be_gax.compute_state_digest().fnv1a_64;
+    std::vector<uint8_t> exported_gax1;
+    CHECK( t, be_gax.export_bion_v15( 1uLL, 0uLL, exported_gax1 ).ok() );
+    biocore::CpuNeonFp64Backend be_reimp;
+    CHECK( t, be_reimp.import_bion_v15( exported_gax1.data(), exported_gax1.size() ).ok() );
+    CHECK( t, be_reimp.axial_conductance() == 1.0 );
+    CHECK_EQ( t, be_reimp.compute_state_digest().fnv1a_64, digest_gax1 );
 }
 
 void test_modes_and_seed_determinism( TestRun& t )
@@ -445,6 +458,8 @@ void test_modes_and_seed_determinism( TestRun& t )
     CHECK_EQ( t, ex_runs[0].seed, 0x1111uLL );
     CHECK_EQ( t, ex_runs[1].seed, 0x2222uLL );
     CHECK_EQ( t, ex_runs[2].seed, 0x3333uLL );
+    CHECK( t, ex_runs[0].rng_seed != ex_runs[1].rng_seed );
+    CHECK( t, ex_runs[0].rng_seed != ex_cfg.rng_seed );
     CHECK( t, ex_runs[0].async_seed != ex_runs[1].async_seed );
 
     // 4. Async onset delay clamping: huge finite delay must clamp to ticks_per_trial (no uint32 wraparound).
@@ -476,14 +491,18 @@ void test_p4_context_probe_and_controls( TestRun& t )
     // 1. BgState ABI must remain 208 bytes.
     CHECK_EQ( t, sizeof( biocore::BgState ), 208u );
 
-    // 2. Determinism: same seed gives bit-identical results across all modes.
+    // 2. Determinism: same seed gives bit-identical hits and weight digests; different seed differs.
     const uint64_t seed0 = p4_context_probe::kPredefinedSeeds[0];
-    const p4_context_probe::P4ContextSeedResult r1 =
-        p4_context_probe::run_p4_context_seed( seed0, p4_context_probe::kTrainUpdates,
-                                               p4_context_probe::kEvalTrialsPerSit );
-    const p4_context_probe::P4ContextSeedResult r2 =
-        p4_context_probe::run_p4_context_seed( seed0, p4_context_probe::kTrainUpdates,
-                                               p4_context_probe::kEvalTrialsPerSit );
+    const uint64_t seed1 = p4_context_probe::kPredefinedSeeds[1];
+    p4_context_probe::P4ContextSeedResult r1 {};
+    p4_context_probe::P4ContextSeedResult r2 {};
+    p4_context_probe::P4ContextSeedResult r3 {};
+    CHECK( t, p4_context_probe::run_p4_context_seed(
+                  seed0, p4_context_probe::kTrainUpdates, p4_context_probe::kEvalTrialsPerSit, r1 ).ok() );
+    CHECK( t, p4_context_probe::run_p4_context_seed(
+                  seed0, p4_context_probe::kTrainUpdates, p4_context_probe::kEvalTrialsPerSit, r2 ).ok() );
+    CHECK( t, p4_context_probe::run_p4_context_seed(
+                  seed1, p4_context_probe::kTrainUpdates, p4_context_probe::kEvalTrialsPerSit, r3 ).ok() );
     CHECK_EQ( t, r1.context.sit0.hits, r2.context.sit0.hits );
     CHECK_EQ( t, r1.context.sit1.hits, r2.context.sit1.hits );
     CHECK_EQ( t, r1.no_context.sit0.hits, r2.no_context.sit0.hits );
@@ -492,6 +511,11 @@ void test_p4_context_probe_and_controls( TestRun& t )
     CHECK_EQ( t, r1.random_reward.sit1.hits, r2.random_reward.sit1.hits );
     CHECK_EQ( t, r1.rule_reversal.sit0.hits, r2.rule_reversal.sit0.hits );
     CHECK_EQ( t, r1.rule_reversal.sit1.hits, r2.rule_reversal.sit1.hits );
+    CHECK_EQ( t, r1.context.weights_digest, r2.context.weights_digest );
+    CHECK_EQ( t, r1.no_context.weights_digest, r2.no_context.weights_digest );
+    CHECK_EQ( t, r1.random_reward.weights_digest, r2.random_reward.weights_digest );
+    CHECK_EQ( t, r1.rule_reversal.weights_digest, r2.rule_reversal.weights_digest );
+    CHECK( t, r1.context.weights_digest != r3.context.weights_digest );
 
     // 3. Full 20-seed predefined suite: 20/20 PASS, controls < 2, P4_LEGACY == 0/100 & 0/100.
     const std::vector<uint64_t> seeds = p4_context_probe::default_predefined_seeds();
@@ -503,6 +527,7 @@ void test_p4_context_probe_and_controls( TestRun& t )
     CHECK_EQ( t, rep.context_pass_count, 20u );
     CHECK( t, rep.no_context_pass_count < p4_context_probe::kInvalidControlMinSeeds );
     CHECK( t, rep.random_reward_pass_count < p4_context_probe::kInvalidControlMinSeeds );
+    CHECK( t, rep.exact_predefined_seeds );
     CHECK( t, !rep.control_invalid );
     CHECK( t, rep.overall_pass );
     CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "PASS" ) );
@@ -554,6 +579,211 @@ void test_p4_context_probe_and_controls( TestRun& t )
     CHECK( t, json_out.size() < 65536u );
 }
 
+void test_runaway_detection_and_p3_noise_silence( TestRun& t )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000001uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    biocore::CpuNeonFp64Backend inspect_be;
+    CHECK( t, inspect_be.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    const learnability_probe::GroupLayout layout =
+        learnability_probe::build_canonical_group_layout( inspect_be.active_neurons(), inspect_be.active_synapses() );
+
+    // 1. Non-tautological RUNAWAY detection: long synaptic decay (100 ms) + strong stimulus sustains tail spikes.
+    learnability_probe::ProbeConfig run_cfg {};
+    run_cfg.warmup_ticks = 20u;
+    run_cfg.ticks_per_trial = 80u;
+    run_cfg.tau_syn_ms = 100.0;
+    run_cfg.axial_conductance = 1.0;
+    run_cfg.input_current_na = 50.0;
+    learnability_probe::RunawayCheckReport rrep {};
+    CHECK( t, learnability_probe::run_runaway_check(
+                  gen0_bytes, layout, run_cfg, inspect_be.active_neurons(), rrep ).ok() );
+    CHECK( t, rrep.any_runaway );
+    bool found_tail_runaway = false;
+    for ( const learnability_probe::RunawayRegimeReport& reg : rrep.regimes )
+    {
+        if ( reg.runaway && reg.tail_spikes > 0uLL && std::isfinite( reg.max_abs_vm_mv ) )
+        {
+            found_tail_runaway = true;
+        }
+    }
+    CHECK( t, found_tail_runaway );
+
+    // 2. P3 silence check with OU noise enabled: counts both pre-window and measurement spikes deterministically.
+    learnability_probe::ProbeConfig ncfg {};
+    ncfg.trials = 4u;
+    ncfg.warmup_ticks = 20u;
+    ncfg.ticks_per_trial = 200u;
+    ncfg.noise_enabled = true;
+    ncfg.noise_sigma_na = 8.0;
+    ncfg.noise_tau_corr_ms = 5.0;
+    ncfg.noise_update_ticks = 10u;
+    ncfg.noise_pre_ticks = 200u;
+    ncfg.noise_seed = 0x5555666677778888uLL;
+
+    uint64_t sp1 = 0uLL;
+    uint64_t in1 = 0uLL;
+    uint64_t pre1 = 0uLL;
+    uint64_t sp2 = 0uLL;
+    uint64_t in2 = 0uLL;
+    uint64_t pre2 = 0uLL;
+    CHECK( t, learnability_probe::measure_p3_silence_check(
+                  gen0_bytes, layout, ncfg, 7.5, sp1, in1, pre1 ).ok() );
+    CHECK( t, learnability_probe::measure_p3_silence_check(
+                  gen0_bytes, layout, ncfg, 7.5, sp2, in2, pre2 ).ok() );
+    CHECK_EQ( t, sp1, sp2 );
+    CHECK_EQ( t, in1, in2 );
+    CHECK_EQ( t, pre1, pre2 );
+    CHECK( t, pre1 > 0uLL );
+    CHECK( t, sp1 > 0uLL );
+
+    ncfg.noise_seed = 0x1111222233334444uLL;
+    uint64_t sp3 = 0uLL;
+    uint64_t in3 = 0uLL;
+    uint64_t pre3 = 0uLL;
+    CHECK( t, learnability_probe::measure_p3_silence_check(
+                  gen0_bytes, layout, ncfg, 7.5, sp3, in3, pre3 ).ok() );
+    CHECK( t, ( sp3 != sp1 ) || ( pre3 != pre1 ) );
+
+    // 3. JSON hex-string seeds & RUNAWAY mode note.
+    learnability_probe::ProbeReport jrep {};
+    jrep.runaway = rrep;
+    learnability_probe::ExtraSeedRun ex {};
+    ex.seed = 0x1111111111111111uLL;
+    ex.rng_seed = 0x2222222222222222uLL;
+    ex.async_seed = 0x3333333333333333uLL;
+    ex.noise_seed = 0x1111111111111111uLL;
+    jrep.extra_seed_runs.push_back( ex );
+    learnability_probe::ProbeJsonMeta jmeta {};
+    std::ostringstream joss;
+    learnability_probe::format_learnability_json( jrep, ncfg, jmeta, joss );
+    const std::string jstr = joss.str();
+    CHECK( t, jstr.find( R"("seed":"0x1111111111111111")" ) != std::string::npos );
+    CHECK( t, jstr.find( R"("rng_seed":"0x2222222222222222")" ) != std::string::npos );
+    CHECK( t, jstr.find( R"("async_seed": "0x)" ) != std::string::npos );
+    CHECK( t, jstr.find( R"("noise_seed": "0x)" ) != std::string::npos );
+    CHECK( t, jstr.find( R"("mode_note": "synchronous input only; OU noise OFF")" ) != std::string::npos );
+}
+
+void test_p4_context_primitives( TestRun& t )
+{
+    // 1. Partition: 8+8 disjoint vs same_distribution.
+    uint64_t rng = 0x123456789ABCDEF0uLL;
+    const p4_context_probe::ContextPartition disjoint = p4_context_probe::build_context_partition( rng, false );
+    uint32_t c0 = 0u;
+    uint32_t c1 = 0u;
+    for ( std::size_t j = 0u; j < p4_context_probe::kContextDim; ++j )
+    {
+        c0 += disjoint.mask_s0[j];
+        c1 += disjoint.mask_s1[j];
+        CHECK_EQ( t, static_cast<uint32_t>( disjoint.mask_s0[j] + disjoint.mask_s1[j] ), 1u );
+    }
+    CHECK_EQ( t, c0, 8u );
+    CHECK_EQ( t, c1, 8u );
+
+    const p4_context_probe::ContextPartition same = p4_context_probe::build_context_partition( rng, true );
+    uint32_t cs = 0u;
+    for ( std::size_t j = 0u; j < p4_context_probe::kContextDim; ++j )
+    {
+        cs += same.mask_s0[j];
+        CHECK_EQ( t, same.mask_s0[j], same.mask_s1[j] );
+    }
+    CHECK_EQ( t, cs, 8u );
+
+    // 2. Context sampling: non-negative, finite, L2 norm == 1.0.
+    const std::array<double, p4_context_probe::kContextDim> x =
+        p4_context_probe::sample_context_vector( disjoint.mask_s0, rng );
+    double sq_sum = 0.0;
+    for ( const double val : x )
+    {
+        CHECK( t, std::isfinite( val ) && val >= 0.0 );
+        sq_sum += val * val;
+    }
+    CHECK( t, std::fabs( std::sqrt( sq_sum ) - 1.0 ) < 1e-12 );
+
+    // 3. Weight update: exact RPE, V update, chosen-only W_go/W_nogo clamped to [0, 1], out-of-range no-op.
+    p4_context_probe::ContextWeights w {};
+    w.v[0] = 0.5;
+    w.w_go[1][0] = 0.98;
+    w.w_nogo[1][0] = 0.02;
+    w.w_go[0][0] = 0.33;
+    w.w_nogo[2][1] = 0.77;
+    std::array<double, p4_context_probe::kContextDim> ux {};
+    ux[0] = 0.6;
+    ux[1] = 0.8;
+    const double expected_rpe = biocore::compute_rpe( 0.5 * 0.6, 1.0 );
+    const double d0 = p4_context_probe::kLearnRate * expected_rpe * ux[0];
+    const double d1 = p4_context_probe::kLearnRate * expected_rpe * ux[1];
+
+    p4_context_probe::update_context_weights( w, ux, 1u, 1.0 );
+    CHECK( t, std::fabs( w.v[0] - ( 0.5 + d0 ) ) < 1e-12 );
+    CHECK( t, std::fabs( w.v[1] - d1 ) < 1e-12 );
+    CHECK( t, std::fabs( w.w_go[1][0] - 1.0 ) < 1e-12 );
+    CHECK( t, std::fabs( w.w_nogo[1][0] - 0.0 ) < 1e-12 );
+    CHECK( t, std::fabs( w.w_go[1][1] - d1 ) < 1e-12 );
+    CHECK( t, std::fabs( w.w_nogo[1][1] - 0.0 ) < 1e-12 );
+    CHECK( t, w.w_go[0][0] == 0.33 );
+    CHECK( t, w.w_nogo[2][1] == 0.77 );
+
+    const uint64_t digest_before = p4_context_probe::hash_context_weights( w );
+    p4_context_probe::update_context_weights( w, ux, 5u, 1.0 );
+    CHECK_EQ( t, p4_context_probe::hash_context_weights( w ), digest_before );
+}
+
+void test_p4_context_verdict_boundaries( TestRun& t )
+{
+    p4_context_probe::P4ContextReport rep {};
+    rep.seeds.resize( p4_context_probe::kPredefinedSeedCount );
+    rep.context_pass_count = p4_context_probe::kPredefinedSeedCount;
+
+    // 1 control pass each (< 2) on exact 20 predefined seeds -> PASS.
+    rep.no_context_pass_count = 1u;
+    rep.random_reward_pass_count = 1u;
+    p4_context_probe::finalize_p4_context_verdict( rep, true );
+    CHECK( t, !rep.control_invalid );
+    CHECK( t, rep.overall_pass );
+    CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "PASS" ) );
+
+    // 2 no_context control passes -> INVALID_CONTROL.
+    rep.no_context_pass_count = 2u;
+    rep.random_reward_pass_count = 0u;
+    p4_context_probe::finalize_p4_context_verdict( rep, true );
+    CHECK( t, rep.control_invalid );
+    CHECK( t, !rep.overall_pass );
+    CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "INVALID_CONTROL" ) );
+
+    // 2 random_reward control passes -> INVALID_CONTROL.
+    rep.no_context_pass_count = 0u;
+    rep.random_reward_pass_count = 2u;
+    p4_context_probe::finalize_p4_context_verdict( rep, true );
+    CHECK( t, rep.control_invalid );
+    CHECK( t, !rep.overall_pass );
+    CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "INVALID_CONTROL" ) );
+
+    // Non-predefined seeds cannot produce overall_pass even with 20/20 context and 0/20 controls.
+    rep.no_context_pass_count = 0u;
+    rep.random_reward_pass_count = 0u;
+    p4_context_probe::finalize_p4_context_verdict( rep, false );
+    CHECK( t, !rep.control_invalid );
+    CHECK( t, !rep.overall_pass );
+    CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "FAIL" ) );
+
+    // Custom subset run via run_p4_context_suite cannot PASS.
+    const std::vector<uint64_t> custom_seeds = {
+        p4_context_probe::kPredefinedSeeds[0],
+        p4_context_probe::kPredefinedSeeds[1]
+    };
+    p4_context_probe::P4ContextReport sub_rep {};
+    CHECK( t, p4_context_probe::run_p4_context_suite(
+                  custom_seeds, p4_context_probe::kTrainUpdates, p4_context_probe::kEvalTrialsPerSit, sub_rep ).ok() );
+    CHECK( t, !sub_rep.exact_predefined_seeds );
+    CHECK( t, !sub_rep.overall_pass );
+}
+
 }  // namespace
 
 void test_learnability_probe( TestRun& t )
@@ -565,5 +795,8 @@ void test_learnability_probe( TestRun& t )
     test_synaptic_decay_invariance_and_rollback( t );
     test_axial_conductance_and_rollback_n2( t );
     test_modes_and_seed_determinism( t );
+    test_runaway_detection_and_p3_noise_silence( t );
     test_p4_context_probe_and_controls( t );
+    test_p4_context_primitives( t );
+    test_p4_context_verdict_boundaries( t );
 }
