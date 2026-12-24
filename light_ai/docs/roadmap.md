@@ -63,7 +63,8 @@ file strictly under **150 lines**.
 | `PR-INT-01` | Done | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (`light_ai`, 0 ABI) |
 | `PR-INT-02` | Done | Wire `MemoryIndexBridge` (0 `libsqlite3`, 2-phase post-sleep Tier 1 remap + IPC) into `light_ai` |
 | `PR-INT-03` | Done | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter/barge-in) |
-| `PR-INT-04..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1, Vocos RKNN backend) |
+| `PR-INT-04` | Done | Wire `VocosRknnBackend` (`--vocos-model`, `CORE_2` serialized, fixed-grid hop pacing, barge-in dedup) |
+| `PR-INT-05..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1) |
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
 | `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |
 | `PR-W5-04` | Queued | Signed Stage-2/3 300K release & final acceptance metrics sign-off |

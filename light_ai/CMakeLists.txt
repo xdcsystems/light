@@ -470,7 +470,9 @@ add_executable(light-ai-voice
     src/audio/alsa_playback.cpp
     src/audio/resampler_24k.cpp
     src/audio/speex_aec.cpp
+    src/audio/vocos_contract.cpp
     src/audio/vocos_istft.cpp
+    src/audio/vocos_rknn_backend.cpp
     src/audio/voice_latent_bank.cpp
     src/audio/voice_sdr_zipformer.cpp
     src/audio/ec_index_calib_sprt.cpp

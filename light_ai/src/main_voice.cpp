@@ -23,6 +23,7 @@
 #include "audio/curiosity_client.hpp"
 #include "audio/kws_mel_window.hpp"
 #include "audio/mel_frontend.hpp"
+#include "audio/vocos_rknn_backend.hpp"
 #include "audio/voice_daemon_config.hpp"
 #include "audio/voice_daemon_helpers.hpp"
 #include "audio/voice_npu_stage.hpp"
@@ -118,6 +119,7 @@ void print_usage( std::ostream& os )
        << "  --bio-backup-dir <dir>    eMMC backup root directory for CmdConsolidateEpisodes\n"
        << "  --episodic-db <path>      SQLite WAL episodic DB path for paired eMMC backup\n"
        << "  --latent-bank <path>      Optional VLB1 VoiceLatentBank file for Producer A synthesis\n"
+       << "  --vocos-model <path>      Optional Vocos FP16 .rknn model for Producer A synthesis (NPU CORE_2)\n"
        << "  --allow-unlocked-mem      Allow startup without mlockall(MCL_CURRENT) (dev/non-CAP_IPC_LOCK)\n"
        << "  --log-level <level>       debug|info|warn|error (default: info)\n"
        << "  --help                    Show this help message\n";
@@ -188,6 +190,13 @@ bool parse_backup_option( std::string_view arg, std::string_view value, VoiceDae
         if ( value.empty() )
             return false;
         cfg.latent_bank_path = std::string( value );
+        return true;
+    }
+    if ( arg == "--vocos-model" )
+    {
+        if ( value.empty() )
+            return false;
+        cfg.vocos_model_path = std::string( value );
         return true;
     }
     return false;
@@ -616,7 +625,8 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 
     while ( !stop.requested() )
     {
-        const int timeout_ms = light_ai::audio::select_voice_poll_timeout_ms( s2s.active );
+        const int timeout_ms =
+            light_ai::audio::select_voice_poll_timeout_ms( s2s.active, latent.bank.utterance_active() );
         const int rc = ::poll( fds.data(), static_cast<nfds_t>( fds.size() ), timeout_ms );
         if ( rc < 0 )
         {
@@ -644,7 +654,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         static_cast<void>(
             light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, events.barge_in, step_ns, log ) );
         npu.set_vocos_priority_active( latent.bank.utterance_active() );
-        light_ai::audio::step_companion_s2s( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log );
+        light_ai::audio::step_companion_s2s( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log, false );
         if ( core_ipc.is_attached() )
             core_ipc.publish_voice_state(
                 step_ns, resolve_dialog_fsm( npu, s2s, latent ), events.barge_in, events.kws_wake );
@@ -656,13 +666,17 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 
 void shutdown_voice_runtime( VoiceS2sContext& s2s,
                              VoiceLatentContext& latent,
+                             light_ai::audio::VocosRknnBackend& vocos_backend,
                              light_ai::audio::AlsaCapture& capture,
                              light_ai::audio::VoiceNpuStage& npu,
                              light_ai::sys::CoreIpcShmClient& core_ipc,
                              light_ai::speech::SqliteWalStore& episodic_store ) noexcept
 {
     light_ai::audio::shutdown_voice_latent_context( latent, now_mono_ns() );
+    latent.synth_fn = nullptr;
+    latent.synth_ctx = nullptr;
     npu.set_vocos_priority_active( false );
+    vocos_backend.unload();
     light_ai::audio::shutdown_voice_s2s_context( s2s );
     capture.stop();
     npu.stop();
@@ -672,13 +686,31 @@ void shutdown_voice_runtime( VoiceS2sContext& s2s,
 
 void start_voice_latent_if_configured( const VoiceDaemonConfig& cfg,
                                        VoiceLatentContext& latent,
+                                       light_ai::audio::VoiceNpuStage& npu,
+                                       light_ai::audio::VocosRknnBackend& vocos_backend,
                                        const Log& log ) noexcept
 {
-    if ( cfg.latent_bank_path.empty() )
+    if ( !cfg.latent_bank_path.empty() )
+    {
+        const Status st = light_ai::audio::init_voice_latent_context( cfg, latent, log );
+        if ( !st.ok() )
+            log.warn() << "light-ai-voice: VoiceLatentBank load failed (" << st << "), continuing without Producer A\n";
+    }
+    if ( cfg.vocos_model_path.empty() )
         return;
-    const Status st = light_ai::audio::init_voice_latent_context( cfg, latent, log );
-    if ( !st.ok() )
-        log.warn() << "light-ai-voice: VoiceLatentBank load failed (" << st << "), continuing without Producer A\n";
+    if ( !latent.active )
+    {
+        log.warn() << "light-ai-voice: --vocos-model ignored without active VoiceLatentBank\n";
+        return;
+    }
+    const Status vst = vocos_backend.load( cfg.vocos_model_path, npu );
+    if ( !vst.ok() )
+    {
+        log.warn() << "light-ai-voice: Vocos RKNN load failed (" << vst << "), continuing without Producer A synth\n";
+        return;
+    }
+    latent.synth_fn = vocos_backend.synth_fn();
+    latent.synth_ctx = &vocos_backend;
 }
 
 bool start_voice_s2s_if_enabled( const VoiceDaemonConfig& cfg,
@@ -738,19 +770,20 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
     throw_on( capture.start( cfg.alsa, &log, &vad_wake_efd, nullptr, &stop ), "alsa_capture_start" );
 
     VoiceLatentContext latent;
-    start_voice_latent_if_configured( cfg, latent, log );
+    light_ai::audio::VocosRknnBackend vocos_backend( log );
+    start_voice_latent_if_configured( cfg, latent, npu, vocos_backend, log );
     VoiceS2sContext s2s;
     const bool s2s_ok = start_voice_s2s_if_enabled( cfg, latent, s2s, log );
     light_ai::audio::scrub_companion_s2s_auth_key( cfg.companion_rx.auth_key );
     if ( !s2s_ok || !lock_process_memory( log, cfg.allow_unlocked_mem ) )
     {
-        shutdown_voice_runtime( s2s, latent, capture, npu, core_ipc, episodic_store );
+        shutdown_voice_runtime( s2s, latent, vocos_backend, capture, npu, core_ipc, episodic_store );
         return 3;
     }
     const SignalWaiter::Armed armed( waiter );
     const Status rst = run_voice_loop( cfg, capture, mel, kws_window, kws_contract.out_dtype, kws_in_buf,
                                        npu, s2s, latent, core_ipc, episodic_store, curio, vad_wake_efd, stop, log );
-    shutdown_voice_runtime( s2s, latent, capture, npu, core_ipc, episodic_store );
+    shutdown_voice_runtime( s2s, latent, vocos_backend, capture, npu, core_ipc, episodic_store );
     return rst.ok() ? 0 : 1;
 }
 

@@ -161,6 +161,10 @@ public:
     void set_vocos_priority_active( bool active ) noexcept;
     bool vocos_priority_active() const noexcept;
 
+    // Executes a bounded NPU CORE_2 callback under the stage's single PiMutex (prevents RKNN trap #329).
+    // Fails closed with Errc::Invalid if `fn` is null or Errc::Absent if stage is not started.
+    Status run_serialized_core2( Status ( *fn )( const void* ) noexcept, const void* ctx ) noexcept;
+
     // Explicitly releases lazy slots to reclaim RAM on memory pressure or utterance end.
     void unload_tts() noexcept;
     void unload_asr() noexcept;

@@ -248,7 +248,64 @@ Status try_begin_producer_a_utterance( VoiceLatentContext& ctx,
         return {};
     }
     ctx.active_gen_id = ipc_st.curator_directive.gen_id;
+    ctx.next_hop_ns = 0LL;
     ctx.istft.reset();
+    return {};
+}
+
+int64_t advance_fixed_grid_ns( const int64_t prev_next_ns,
+                               const int64_t now_ns,
+                               const int64_t interval_ns,
+                               const int64_t max_lag_ns ) noexcept
+{
+    if ( now_ns <= 0LL )
+        return 0LL;
+    if ( prev_next_ns <= 0LL )
+        return saturating_add_i64( now_ns, interval_ns );
+    if ( now_ns < prev_next_ns )
+        return prev_next_ns;
+    if ( ( now_ns - prev_next_ns ) > max_lag_ns )
+        return saturating_add_i64( now_ns, interval_ns );
+    return saturating_add_i64( prev_next_ns, interval_ns );
+}
+
+Status run_producer_a_hop( VoiceLatentContext& ctx,
+                           VoiceS2sContext& s2s,
+                           const uint64_t now_ns,
+                           const int64_t now_i64,
+                           const Log& log ) noexcept
+{
+    if ( ctx.next_hop_ns != 0LL && now_i64 < ctx.next_hop_ns )
+        return {};
+
+    bool done = false;
+    const Status hop_st = synthesize_next_hop( ctx.bank, ctx.istft, ctx.active_gen_id, ctx.synth_fn, ctx.synth_ctx,
+                                               ctx.hop_buf.data(), ctx.hop_buf.size(), done );
+    if ( !hop_st.ok() )
+    {
+        abort_voice_latent_utterance( ctx, now_ns );
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        log.warn() << "light-ai-voice: Producer A hop synthesis failed: " << hop_st << '\n';
+        return hop_st;
+    }
+
+    const Status wst = s2s.arbiter.write_producer_a( ctx.hop_buf.data(), kVocosHopSize, now_i64 );
+    if ( !wst.ok() )
+    {
+        abort_voice_latent_utterance( ctx, now_ns );
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        log.warn() << "light-ai-voice: Producer A playback write failed: " << wst << '\n';
+        return wst;
+    }
+    if ( done )
+    {
+        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        ctx.istft.reset();
+        ctx.active_gen_id = 0u;
+        ctx.next_hop_ns = 0LL;
+        return {};
+    }
+    ctx.next_hop_ns = advance_vocos_hop_ns( ctx.next_hop_ns, now_i64 );
     return {};
 }
 
@@ -296,15 +353,12 @@ void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& 
 
 int64_t advance_s2s_playout_ns( const int64_t prev_next_ns, const int64_t now_ns ) noexcept
 {
-    if ( now_ns <= 0LL )
-        return 0LL;
-    if ( prev_next_ns <= 0LL )
-        return saturating_add_i64( now_ns, kVoiceS2sFrameIntervalNs );
-    if ( now_ns < prev_next_ns )
-        return prev_next_ns;
-    if ( ( now_ns - prev_next_ns ) > kVoiceS2sMaxCatchupLagNs )
-        return saturating_add_i64( now_ns, kVoiceS2sFrameIntervalNs );
-    return saturating_add_i64( prev_next_ns, kVoiceS2sFrameIntervalNs );
+    return advance_fixed_grid_ns( prev_next_ns, now_ns, kVoiceS2sFrameIntervalNs, kVoiceS2sMaxCatchupLagNs );
+}
+
+int64_t advance_vocos_hop_ns( const int64_t prev_next_ns, const int64_t now_ns ) noexcept
+{
+    return advance_fixed_grid_ns( prev_next_ns, now_ns, kVoiceVocosHopIntervalNs, kVoiceVocosMaxCatchupLagNs );
 }
 
 void scrub_companion_s2s_auth_key( CompanionS2sAuthKey& key ) noexcept
@@ -733,7 +787,8 @@ void sync_voice_arbiter_policy( VoiceS2sContext& ctx,
     if ( !sup_st.ok() )
         log.warn() << "light-ai-voice: S2S suppression update failed: " << sup_st << '\n';
 
-    if ( barge_in_event )
+    if ( barge_in_event && ctx.arbiter.state() != ArbiterState::BargeInCooldown &&
+         ctx.arbiter.state() != ArbiterState::Suppressed )
         abort_s2s_on_barge_in( ctx, now_ns );
 }
 
@@ -741,7 +796,8 @@ void step_companion_s2s( VoiceS2sContext& ctx,
                          const CoreIpcVoiceTickState& ipc_st,
                          const bool barge_in_event,
                          const int64_t now_ns,
-                         const Log& log ) noexcept
+                         const Log& log,
+                         const bool sync_policy ) noexcept
 {
     if ( !ctx.active )
         return;
@@ -754,7 +810,8 @@ void step_companion_s2s( VoiceS2sContext& ctx,
             log.warn() << "light-ai-voice: S2S UDP receive error: " << rx_st << '\n';
     }
 
-    sync_voice_arbiter_policy( ctx, ipc_st, barge_in_event, now_ns, log );
+    if ( sync_policy )
+        sync_voice_arbiter_policy( ctx, ipc_st, barge_in_event, now_ns, log );
 
     const VoiceSuppressionPolicy policy = make_suppression_policy( ipc_st );
     const ArbiterState st = ctx.arbiter.state();
@@ -788,6 +845,7 @@ Status init_voice_latent_context( const VoiceDaemonConfig& cfg,
             return st;
         ctx.istft.reset();
         ctx.hop_buf.fill( 0.0f );
+        ctx.next_hop_ns = 0LL;
         ctx.active_gen_id = 0u;
         log.info() << "light-ai-voice: VoiceLatentBank loaded from " << cfg.latent_bank_path
                    << " (slots=" << ctx.bank.slot_count() << ")\n";
@@ -804,6 +862,7 @@ void abort_voice_latent_utterance( VoiceLatentContext& ctx, const uint64_t now_n
 {
     ctx.bank.abort_utterance( now_ns );
     ctx.istft.reset();
+    ctx.next_hop_ns = 0LL;
     ctx.active_gen_id = 0u;
 }
 
@@ -834,7 +893,7 @@ Status step_voice_latent_bank( VoiceLatentContext& ctx,
     if ( blocked )
     {
         abort_voice_latent_utterance( ctx, now_ns );
-        if ( barge_in_event )
+        if ( barge_in_event && arb_st != ArbiterState::BargeInCooldown && arb_st != ArbiterState::Suppressed )
             abort_s2s_on_barge_in( s2s, now_i64 );
         if ( !barge_in_event && arb_st == ArbiterState::PlayingA )
             static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
@@ -855,33 +914,7 @@ Status step_voice_latent_bank( VoiceLatentContext& ctx,
         static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
         return make_status( Errc::Absent, "vocos_synth_unavailable" );
     }
-
-    bool done = false;
-    const Status hop_st = synthesize_next_hop( ctx.bank, ctx.istft, ctx.active_gen_id, ctx.synth_fn, ctx.synth_ctx,
-                                               ctx.hop_buf.data(), ctx.hop_buf.size(), done );
-    if ( !hop_st.ok() )
-    {
-        abort_voice_latent_utterance( ctx, now_ns );
-        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
-        log.warn() << "light-ai-voice: Producer A hop synthesis failed: " << hop_st << '\n';
-        return hop_st;
-    }
-
-    const Status wst = s2s.arbiter.write_producer_a( ctx.hop_buf.data(), kVocosHopSize, now_i64 );
-    if ( !wst.ok() )
-    {
-        abort_voice_latent_utterance( ctx, now_ns );
-        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
-        log.warn() << "light-ai-voice: Producer A playback write failed: " << wst << '\n';
-        return wst;
-    }
-    if ( done )
-    {
-        static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
-        ctx.istft.reset();
-        ctx.active_gen_id = 0u;
-    }
-    return {};
+    return run_producer_a_hop( ctx, s2s, now_ns, now_i64, log );
 }
 
 }  // namespace light_ai::audio

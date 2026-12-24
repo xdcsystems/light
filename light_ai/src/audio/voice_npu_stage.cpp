@@ -503,6 +503,16 @@ bool VoiceNpuStage::vocos_priority_active() const noexcept
     return vocos_priority_active_.load( std::memory_order_acquire );
 }
 
+Status VoiceNpuStage::run_serialized_core2( Status ( *const fn )( const void* ) noexcept, const void* const ctx ) noexcept
+{
+    if ( fn == nullptr )
+        return make_status( Errc::Invalid, "voice_npu_stage: null core2 callback" );
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ )
+        return make_status( Errc::Absent, "voice_npu_stage: not started" );
+    return fn( ctx );
+}
+
 void VoiceNpuStage::unload_tts() noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
