@@ -141,6 +141,7 @@ int main( int argc, char** argv )
         { "mpp_clip_encoder", &test_mpp_clip_encoder },
         { "sqlite", &test_sqlite },
         { "backup", &test_backup },
+        { "voice_backup_worker", &test_voice_backup_worker },
         { "curiosity", &test_curiosity },
         { "bio_runtime_stage", &test_bio_runtime_stage },
         { "thermal_sysfs", &test_thermal_sysfs },

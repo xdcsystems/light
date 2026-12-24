@@ -181,6 +181,7 @@ add_executable(light_ai_tests
     test_mpp_clip_encoder.cpp
     test_sqlite.cpp
     test_backup.cpp
+    test_voice_backup_worker.cpp
     test_memory_bridge_reindex_waf.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
@@ -222,6 +223,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/vision/vision_microbench.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
+    ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/bio_runtime_stage.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
@@ -318,6 +320,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_companion_s2s.cpp
     test_vision_latent_sdr.cpp
     test_vocos_contract.cpp
+    test_voice_backup_worker.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
@@ -338,6 +341,9 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
+    ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
+    ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
+    ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
@@ -365,7 +371,7 @@ foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend 
     target_sources(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/src/${_bio_src}.cpp)
 endforeach()
 target_include_directories(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/include)
-target_compile_definitions(light_ai_tests_tsan PRIVATE BIOCORE_ENABLE_OPENCL=0 BIOCORE_HAS_UPSTREAM_HEADERS=0)
+target_compile_definitions(light_ai_tests_tsan PRIVATE BIOCORE_ENABLE_OPENCL=0 BIOCORE_HAS_UPSTREAM_HEADERS=0 LIGHT_AI_SQL_DIR="${LIGHT_AI_ROOT}/config/sql")
 target_compile_options(light_ai_tests_tsan PRIVATE ${LIGHT_AI_FP_FLAGS})
 
 enable_testing()
