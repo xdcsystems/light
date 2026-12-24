@@ -875,7 +875,7 @@ namespace
         cfg.neurons = 16;
         cfg.unlink_shm_on_exit = true;
 
-        StopFlag stop;
+        const StopFlag stop;
         std::ostringstream out;
         std::ostringstream err;
         const Log log( out, err );
