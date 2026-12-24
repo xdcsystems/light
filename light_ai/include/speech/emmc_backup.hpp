@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 
+#include "core/ipc_contracts.hpp"
 #include "core/status.hpp"
 #include "speech/sqlite_wal_store.hpp"
 
@@ -59,5 +60,15 @@ Status check_emmc_capacity_75pct( const std::string& backup_root_dir,
 Status run_paired_emmc_backup( const EmmcBackupConfig& cfg,
                                SqliteWalStore& episodic_store,
                                EmmcBackupResult& out_result ) noexcept;
+
+// Resolves the A/B .bion slot matching cmd.bion_generation_id, formats YYYYMMDD from RTC (>= 2026),
+// and executes run_paired_emmc_backup(). Fails closed if run_emmc_backup == 0, RTC < 2026, or slot absent.
+Status execute_consolidate_backup_cmd( const ipc::CmdConsolidateEpisodes& cmd,
+                                       const std::string& bion_state_dir,
+                                       const std::string& emmc_backup_dir,
+                                       int64_t epoch_sec,
+                                       bool enforce_used_limit_75pct,
+                                       SqliteWalStore& episodic_store,
+                                       EmmcBackupResult& out_result ) noexcept;
 
 } // namespace light_ai::speech

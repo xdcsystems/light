@@ -12,8 +12,10 @@
 #include <charconv>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -82,6 +84,37 @@ namespace
     {
         int n = 0;
         if ( !parse_int( v, &n ) || n < lo || n > hi )
+            return false;
+        dst = n;
+        return true;
+    }
+
+    bool parse_uint32( const char* s, uint32_t* out )
+    {
+        if ( !s || !*s )
+            return false;
+        const char* ptr = s;
+        while ( std::isspace( static_cast<unsigned char>( *ptr ) ) )
+            ++ptr;
+        if ( *ptr == '+' )
+        {
+            ++ptr;
+            if ( !std::isdigit( static_cast<unsigned char>( *ptr ) ) )
+                return false;
+        }
+        const char* const last = s + std::strlen( s );
+        uint32_t v = 0u;
+        const auto res = std::from_chars( ptr, last, v );
+        if ( res.ec != std::errc{} || res.ptr != last )
+            return false;
+        *out = v;
+        return true;
+    }
+
+    bool set_uint32( const char* v, uint32_t lo, uint32_t hi, uint32_t& dst )
+    {
+        uint32_t n = 0u;
+        if ( !parse_uint32( v, &n ) || n < lo || n > hi )
             return false;
         dst = n;
         return true;
@@ -246,6 +279,12 @@ namespace
         { "--bio-backup-dir",
                             { true, "optional eMMC backup directory for .bion recovery ladder", "non-empty path",
                               +[]( Config& c, const char* v ) { return apply_nonempty_str( v, c.bio.emmc_backup_dir ); } } },
+        { "--bio-checkpoint-interval-sec",
+                            { true, "periodic .bion checkpoint interval in seconds (0 = disabled)", "0..4294967295",
+                              +[]( Config& c, const char* v ) {
+                                  return set_uint32( v, 0u, std::numeric_limits<uint32_t>::max(),
+                                                     c.bio.checkpoint_interval_sec );
+                              } } },
         { "--bio-cpu",      { true, "A76 CPU core for BioEngine RT thread (4..7; default 5)", "4..7",
                               +[]( Config& c, const char* v ) { return set_int( v, 4, 7, c.bio.cpu ); } } },
         { "--bio-neurons",  { true, "fresh BioEngine neuron count 1..384 (default 16)", "1..384",
@@ -257,6 +296,25 @@ namespace
                               +[]( Config& c, const char* v ) { return apply_nonempty_str( v, c.bio.seed_genome_path ); } } },
         { "--bio-shm-name", { true, "POSIX SHM name for TelemetrySnapshotShm (default /light_ai_telemetry_v1)", "/name",
                               &apply_bio_shm_name } },
+        { "--bio-sleep-min-inactivity-sec",
+                            { true, "min idle seconds before nocturnal sleep (default 1800)", "0..4294967295",
+                              +[]( Config& c, const char* v ) {
+                                  return set_uint32( v, 0u, std::numeric_limits<uint32_t>::max(),
+                                                     c.bio.sleep_min_inactivity_sec );
+                              } } },
+        { "--bio-sleep-scheduler",
+                            { false, "enable opt-in nocturnal sleep scheduler (requires RTC >= 2026)", nullptr,
+                              +[]( Config& c, const char* ) { return set_flag( c.bio.sleep_scheduler_enabled ); } } },
+        { "--bio-sleep-window-end-hour-utc",
+                            { true, "nocturnal sleep window end hour UTC 0..23 (default 5)", "0..23",
+                              +[]( Config& c, const char* v ) {
+                                  return set_int( v, 0, 23, c.bio.sleep_window_end_hour_utc );
+                              } } },
+        { "--bio-sleep-window-start-hour-utc",
+                            { true, "nocturnal sleep window start hour UTC 0..23 (default 2)", "0..23",
+                              +[]( Config& c, const char* v ) {
+                                  return set_int( v, 0, 23, c.bio.sleep_window_start_hour_utc );
+                              } } },
         { "--bio-state-dir",
                             { true, "directory for .bion A/B slots and post-mortems (default /var/lib/light_ai/bion)",
                               "non-empty path <= 1007 B", &apply_bio_state_dir } },

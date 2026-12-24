@@ -54,7 +54,8 @@ file strictly under **150 lines**.
 | `PR-FIX-02b` | Done | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
 | `PR-FIX-03a` | Done | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
 | `PR-FIX-03b` | Done | Full-duplex `SpeexAec` wiring (`aec_ref_ring` from `AlsaPlaybackSink`) & ERLE/barge-in |
-| `PR-FIX-04a/b` | **Next** | `da_delta`/`run_slow_stdp` + sleep `prune_streak`/eMMC backup (`04a`); `biocore_time_scale` (`04b`) |
+| `PR-FIX-04a` | Done | Real `da_delta`/`run_slow_stdp` + honest `da_stdp_gate`, sleep `prune_streak`/scheduler & eMMC backup IPC |
+| `PR-FIX-04b` | **Next** | Real `biocore_time_scale` (`0.025f` instead of `1.0f`) in `bio_runtime_stage.cpp` + unit test |
 | `PR-OPS-02` | Queued | Drop-in `10-local-soak.conf` docs, `nvme_retention_cleanup.sh` + `clips` deploy, `MemoryMax=24M` |
 | `PR-OPS-03` | Queued | Isolated OpenSSL 3.5 LTS (Apache-2.0, EOL 2030-04) in `/opt/light_ai/deps/lib` (`--openssldir=/etc/ssl`) |
 | `PR-FIX-05a/b` | Queued | `curiosity` `html_sanitizer`/redirects (`05a`, prereq `PR-OPS-03`); `frame_luma`/FOA (`05b`) |

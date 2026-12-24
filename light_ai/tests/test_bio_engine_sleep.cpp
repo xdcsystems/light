@@ -243,11 +243,62 @@ namespace
         CHECK_EQ( t, static_cast<uint8_t>( e2.run_sleep_consolidation().code() ), static_cast<uint8_t>( Errc::Failed ) );
         CHECK( t, e2.phase() == biocore::SleepPhase::kIdle );
     }
+    void check_prune_streak_accumulation_and_recovery( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioEngine engine {};
+        CHECK( t, init_pair( backend, engine ) );
+
+        const std::size_t weak_s = find_synapse( backend, false );
+        const std::size_t lock_s = find_synapse( backend, true );
+        std::size_t recov_s = kSynapses;
+        for ( std::size_t i = weak_s + 1u; i < kSynapses; ++i )
+        {
+            if ( backend.synapse_active( i ) && ( ( backend.syn_structural_lock_view()[i >> 6u] & ( 1uLL << ( i & 63u ) ) ) == 0uLL ) )
+            {
+                recov_s = i;
+                break;
+            }
+        }
+        CHECK( t, weak_s < kSynapses );
+        CHECK( t, recov_s < kSynapses );
+        CHECK( t, lock_s < kSynapses );
+        backend.debug_set_synapse( weak_s, 0.001, 0u );
+        backend.debug_set_synapse( recov_s, 0.001, 0u );
+        backend.debug_set_synapse( lock_s, 0.001, 0u );
+
+        // Cycle 1: weak_s and recov_s accumulate streak 0 -> 1; locked synapse stays 0.
+        CHECK( t, engine.run_sleep_consolidation().ok() );
+        CHECK( t, backend.synapse_active( weak_s ) );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[weak_s] ), 1u );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[recov_s] ), 1u );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[lock_s] ), 0u );
+
+        // Cycle 2: streak 1 -> 2, still active.
+        CHECK( t, engine.run_sleep_consolidation().ok() );
+        CHECK( t, backend.synapse_active( weak_s ) );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[weak_s] ), 2u );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[recov_s] ), 2u );
+
+        // Recover recov_s weight above threshold before Cycle 3.
+        backend.debug_set_synapse( recov_s, backend.w_init_view()[recov_s], 2u );
+
+        // Cycle 3: weak_s reaches 3 and is pruned; recov_s resets streak to 0 and stays active; lock_s stays active.
+        CHECK( t, engine.run_sleep_consolidation().ok() );
+        CHECK( t, !backend.synapse_active( weak_s ) );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[weak_s] ), 0u );
+        CHECK( t, backend.synapse_active( recov_s ) );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[recov_s] ), 0u );
+        CHECK( t, backend.synapse_active( lock_s ) );
+        CHECK_EQ( t, static_cast<unsigned>( backend.prune_streak_view()[lock_s] ), 0u );
+    }
+
 }  // namespace
 
 void test_bio_engine_sleep( TestRun& t )
 {
     check_successful_run( t );
+    check_prune_streak_accumulation_and_recovery( t );
     check_abort_in_phase( t, biocore::SleepPhase::kPausing );
     check_abort_in_phase( t, biocore::SleepPhase::kRebuilding );
     check_abort_in_phase( t, biocore::SleepPhase::kCommitting );

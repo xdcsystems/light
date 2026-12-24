@@ -163,6 +163,10 @@ namespace biocore
             // precondition failure (including a non-finite or > 1e-9 live ion drift), Errc::NoMemory on L2 budget
             // breach, Errc::Failed before init().
             Status run_sleep_consolidation() noexcept;
+            // Serializes .bion v15 export (with horizon contract when configured) under commit_mutex_.
+            Status export_bion_v15_locked( uint64_t generation_id,
+                                           uint64_t timestamp_ns,
+                                           std::vector<uint8_t>& out ) noexcept;
 
             void request_abort() noexcept { abort_flag_.store( true, std::memory_order_release ); }
             void clear_abort() noexcept { abort_flag_.store( false, std::memory_order_release ); }

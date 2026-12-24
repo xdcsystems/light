@@ -1098,7 +1098,8 @@ namespace biocore
 
     Status CpuNeonFp64Backend::apply_sleep_synapse_commit( const uint64_t* const syn_active,
                                                            const double* const w_late,
-                                                           const std::size_t n ) noexcept
+                                                           const std::size_t n,
+                                                           const uint8_t* const prune_streak ) noexcept
     {
         if ( !initialized_ || syn_active == nullptr || w_late == nullptr || n != active_synapses_ )
         {
@@ -1118,6 +1119,10 @@ namespace biocore
             const bool now = is_bit_set( syn_active, s );
             if ( now == is_bit_set( syn_active_.data(), s ) )
             {
+                if ( prune_streak != nullptr && !is_bit_set( syn_structural_lock_.data(), s ) )
+                {
+                    prune_streak_[s] = prune_streak[s];
+                }
                 continue;
             }
             syn_active_[s >> 6u] ^= ( 1uLL << ( s & 63u ) );

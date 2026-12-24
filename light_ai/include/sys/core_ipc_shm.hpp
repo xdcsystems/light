@@ -53,6 +53,9 @@ namespace light_ai::sys
         // Enqueues a ThermalPolicyUpdate message into the lock-free core_to_voice ring.
         bool push_thermal_policy( const ipc::ThermalPolicyUpdate& upd ) noexcept;
 
+        // Enqueues a CmdConsolidateEpisodes message into the lock-free core_to_voice ring.
+        bool push_consolidate_episodes( const ipc::CmdConsolidateEpisodes& cmd ) noexcept;
+
         // Publishes a versioned Tier 1 remap batch via SeqlockBox + CL2 generation/seq + MemoryRemapReady event.
         Status publish_remap_batch( uint64_t mono_ns,
                                     uint64_t bion_generation_id,
@@ -116,6 +119,9 @@ namespace light_ai::sys
         // and idempotently ignores stale/duplicate bion_generation_id without mutating out_batch.
         bool try_poll_remap_batch( ipc::MemoryRemapMailbox& out_batch, bool& out_resync_needed ) noexcept;
 
+        // Returns true and consumes the latest CmdConsolidateEpisodes received by poll_core_state().
+        bool take_consolidate_episodes( ipc::CmdConsolidateEpisodes& out ) noexcept;
+
         // Records remap ack in CL1 and pushes VoiceToCoreType::RemapAck into voice_to_core ring.
         Status ack_remap_batch( uint64_t mono_ns, uint64_t acked_gen_id, uint32_t status_code ) noexcept;
 
@@ -135,5 +141,7 @@ namespace light_ai::sys
         bool last_pause_curiosity_ = false;
         bool last_pause_voice_ = false;
         bool have_policy_update_ = false;
+        ipc::CmdConsolidateEpisodes pending_consolidate_ {};
+        bool has_pending_consolidate_ = false;
     };
 }  // namespace light_ai::sys

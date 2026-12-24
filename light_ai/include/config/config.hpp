@@ -111,6 +111,11 @@ struct BioConfig
     int comps_per_neuron = 3;                         // compartments per neuron (matches kDefaultCompsPerNeuron)
     int synapses = 64;                                // initial fresh synapse count
     bool unlink_shm_on_exit = false;                  // internal/test opt-in: unlink SHM on clean shutdown
+    bool sleep_scheduler_enabled = false;             // opt-in nocturnal sleep scheduler (RTC >= 2026)
+    int sleep_window_start_hour_utc = 2;              // nocturnal sleep window start hour [0..23] UTC
+    int sleep_window_end_hour_utc = 5;                // nocturnal sleep window end hour [0..23] UTC
+    uint32_t sleep_min_inactivity_sec = 1800u;        // min idle duration before nocturnal sleep
+    uint32_t checkpoint_interval_sec = 0u;            // periodic .bion checkpoint interval (0 = disabled)
 };
 
 struct Config

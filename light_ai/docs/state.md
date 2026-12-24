@@ -112,7 +112,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-FIX-04a/b` (Next):** `da_delta`/`run_slow_stdp` + sleep `prune_streak`/eMMC backup (`04a`), then `biocore_time_scale` (`04b`).
+1. **`PR-FIX-04b` (Next):** real `biocore_time_scale` (`0.025f` instead of `1.0f`) in `bio_runtime_stage.cpp` + unit test.
 2. **`PR-OPS-02` & `PR-OPS-03` (Pre-Soak Ops):** Soak drop-in docs + NVMe retention deploy (`MemoryMax=24M`); isolated OpenSSL 3.5 LTS
    (`/opt/light_ai/deps/lib`, `--openssldir=/etc/ssl`) unblocking `light-ai-curiosity` before `PR-FIX-05a` & `PR-W5-03`.
 3. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
@@ -123,6 +123,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 | Date | PR / Milestone | Summary |
 |---|---|---|
 | 2026-12-23 | `PR-FIX-03b` | Full-duplex `SpeexAec` wiring (`aec_ref_ring` <- `AlsaPlaybackSink`), `compute_erle_db` & post-AEC barge-in |
+| 2026-12-24 | `PR-FIX-04a` | Real `da_delta`/`run_slow_stdp` + `da_stdp_gate`, sleep `prune_streak`/scheduler & eMMC backup IPC |
 | 2026-12-23 | `PR-FIX-03a` | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
 | 2026-12-23 | `PR-FIX-02b` | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
 | 2026-12-23 | `PR-OPS-KERNEL` | Phase 1 `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, GPU 10k PASS) accepted; Phase 2 BPF DEFERRED |

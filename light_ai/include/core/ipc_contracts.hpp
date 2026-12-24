@@ -20,6 +20,8 @@ namespace ipc
     inline constexpr uint32_t kIpcAbiVersion = 3u;
     inline constexpr uint32_t kMemoryRemapMaxEntries = 1024u;
     inline constexpr uint32_t kTelemetryMagic = 0x4C544531u;       // "LTE1"
+    // Minimum trusted RTC/NTP wall-clock epoch (2026-01-01T00:00:00Z).
+    inline constexpr int64_t kMinValidEpochSec = 1767225600LL;
     inline constexpr uint32_t kTelemetryAbiVersion = 3u;
     inline constexpr uint32_t kTelemExtInvariants = 1u << 0u;
     inline constexpr uint32_t kTelemExtTier1 = 1u << 1u;

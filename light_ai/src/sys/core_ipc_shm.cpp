@@ -266,6 +266,14 @@ namespace light_ai::sys
                                    static_cast<uint16_t>( ipc::CoreToVoiceType::ThermalPolicyUpdate ), upd );
     }
 
+    bool CoreIpcShmHost::push_consolidate_episodes( const ipc::CmdConsolidateEpisodes& cmd ) noexcept
+    {
+        if ( shm_ == nullptr )
+            return false;
+        return ipc::ring_try_push( shm_->core_to_voice,
+                                   static_cast<uint16_t>( ipc::CoreToVoiceType::CmdConsolidateEpisodes ), cmd );
+    }
+
     Status CoreIpcShmHost::publish_remap_batch( const uint64_t mono_ns,
                                                 const uint64_t bion_generation_id,
                                                 const ipc::MemoryRemapEntry* const entries,
@@ -524,6 +532,8 @@ namespace light_ai::sys
             last_pause_curiosity_ = false;
             last_pause_voice_ = false;
             have_policy_update_ = false;
+            pending_consolidate_ = ipc::CmdConsolidateEpisodes {};
+            has_pending_consolidate_ = false;
         }
 
         static_cast<void>( ipc::atomic_load_acquire( shm_->ctrl.core_heartbeat_ns ) );
@@ -546,11 +556,27 @@ namespace light_ai::sys
                 last_pause_voice_ = ( upd.pause_voice != 0u );
                 have_policy_update_ = true;
             }
+            if ( msg_type == static_cast<uint16_t>( ipc::CoreToVoiceType::CmdConsolidateEpisodes ) &&
+                 payload_len >= sizeof( ipc::CmdConsolidateEpisodes ) )
+            {
+                std::memcpy( &pending_consolidate_, buf, sizeof( pending_consolidate_ ) );
+                has_pending_consolidate_ = true;
+            }
         }
 
         // Fail-closed thermal fallback: thermal_level != 0 always pauses curiosity; L3 pauses voice.
         out_pause_curiosity = ( have_policy_update_ && last_pause_curiosity_ ) || ( out_thermal_level != 0u );
         out_pause_voice = ( have_policy_update_ && last_pause_voice_ ) || ( out_thermal_level >= 3u );
+    }
+
+    bool CoreIpcShmClient::take_consolidate_episodes( ipc::CmdConsolidateEpisodes& out ) noexcept
+    {
+        if ( !has_pending_consolidate_ )
+            return false;
+        out = pending_consolidate_;
+        pending_consolidate_ = ipc::CmdConsolidateEpisodes {};
+        has_pending_consolidate_ = false;
+        return true;
     }
 
     bool CoreIpcShmClient::try_poll_remap_batch( ipc::MemoryRemapMailbox& out_batch,

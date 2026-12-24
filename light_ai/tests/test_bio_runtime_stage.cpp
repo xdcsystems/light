@@ -224,6 +224,8 @@ namespace
             CHECK_EQ( t, static_cast<unsigned>( snap.bio_phase ),
                       static_cast<unsigned>( ipc::BioPhase::DegradedFreeze ) );
             CHECK_NEAR( t, snap.biocore_time_scale, 0.0f, 1e-6f );
+            CHECK_EQ( t, snap.da_stdp_gate_active, 0u );
+            CHECK( t, stage.slow_stdp_runs() > 0uLL );
 
             CHECK( t, stage.shutdown().ok() );
             CHECK( t, stage.shutdown_completed() );
@@ -729,11 +731,120 @@ namespace
         std::error_code ec;
         std::filesystem::remove_all( cfg.state_dir, ec );
     }
+    void check_da_gate_self_voice_sleep_scheduler_and_periodic_ckpt( TestRun& t )
+    {
+        // 1. Pure nocturnal window & sleep trigger policy checks.
+        const int64_t t_2026_03h = 1767225600LL + ( 3LL * 3600LL );  // 2026-01-01 03:00 UTC
+        const int64_t t_2026_12h = 1767225600LL + ( 12LL * 3600LL );  // 2026-01-01 12:00 UTC
+        const int64_t t_2026_23h = 1767225600LL + ( 23LL * 3600LL );  // 2026-01-01 23:00 UTC
+        CHECK( t, !light_ai::app::is_in_nocturnal_window( 0LL, 2, 5 ) );
+        CHECK( t, light_ai::app::is_in_nocturnal_window( t_2026_03h, 2, 5 ) );
+        CHECK( t, !light_ai::app::is_in_nocturnal_window( t_2026_12h, 2, 5 ) );
+        CHECK( t, light_ai::app::is_in_nocturnal_window( t_2026_23h, 23, 4 ) );
+        CHECK( t, light_ai::app::is_in_nocturnal_window( t_2026_03h, 23, 4 ) );
+        CHECK( t, !light_ai::app::is_in_nocturnal_window( t_2026_12h, 23, 4 ) );
+        CHECK( t, !light_ai::app::is_in_nocturnal_window( t_2026_03h, -1, 5 ) );
+        CHECK( t, !light_ai::app::is_in_nocturnal_window( t_2026_03h, 2, 24 ) );
+
+        BioConfig scfg {};
+        scfg.sleep_scheduler_enabled = false;
+        scfg.sleep_window_start_hour_utc = 2;
+        scfg.sleep_window_end_hour_utc = 5;
+        scfg.sleep_min_inactivity_sec = 60u;
+        const uint64_t act_ns = 1000000000uLL;
+        const uint64_t idle_ok_ns = act_ns + 61000000000uLL;
+        const uint64_t idle_short_ns = act_ns + 10000000000uLL;
+        CHECK( t, !light_ai::app::should_trigger_nightly_sleep( t_2026_03h, idle_ok_ns, act_ns, -1LL, scfg ) );
+        scfg.sleep_scheduler_enabled = true;
+        CHECK( t, !light_ai::app::should_trigger_nightly_sleep( t_2026_03h, idle_short_ns, act_ns, -1LL, scfg ) );
+        CHECK( t, light_ai::app::should_trigger_nightly_sleep( t_2026_03h, idle_ok_ns, act_ns, -1LL, scfg ) );
+        CHECK( t, !light_ai::app::should_trigger_nightly_sleep(
+                      t_2026_03h, idle_ok_ns, act_ns, t_2026_03h / 86400LL, scfg ) );
+
+        // 2. Live BioRuntimeStage: self-voice closes da_stdp_gate, periodic checkpoint + sleep emit CmdConsolidateEpisodes.
+        const std::string state_dir = make_temp_state_dir( "fix04a" );
+        const std::string shm_name = "/light_ai_bio_fix04a_" + std::to_string( ::getpid() );
+        const std::string ipc_name = "/light_ai_ipc_fix04a_" + std::to_string( ::getpid() );
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = state_dir;
+        cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name = ipc_name;
+        cfg.cpu = 5;
+        cfg.rt_prio = 0;
+        cfg.step_ms = 5;
+        cfg.neurons = 16;
+        cfg.comps_per_neuron = 3;
+        cfg.synapses = 64;
+        cfg.unlink_shm_on_exit = true;
+        cfg.sleep_scheduler_enabled = true;
+        cfg.sleep_min_inactivity_sec = 0u;
+        cfg.checkpoint_interval_sec = 1u;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+
+        light_ai::sys::CoreIpcShmClient client {};
+        CHECK( t, client.try_attach( ipc_name ) );
+        telemetry::TelemetryShmReader reader( shm_name );
+
+        // Publish fresh voice heartbeat in Speaking state -> da_stdp_gate_active must drop to 0.
+        const auto mono_now_ns = []() noexcept -> uint64_t {
+            struct timespec ts {};
+            return ( ::clock_gettime( CLOCK_MONOTONIC, &ts ) == 0 )
+                       ? ( static_cast<uint64_t>( ts.tv_sec ) * 1000000000uLL + static_cast<uint64_t>( ts.tv_nsec ) )
+                       : 0uLL;
+        };
+        client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::Speaking ), false, false );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK_EQ( t, snap.da_stdp_gate_active, 0u );
+
+        // Switch voice back to Idle -> da_stdp_gate_active re-opens to 1.
+        client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
+
+        // Trigger nocturnal sleep via poll_nightly_sleep_if_due (runs once per day and requests paired checkpoint).
+        const uint64_t now_far = mono_now_ns() + 10000000000uLL;
+        CHECK( t, stage.poll_nightly_sleep_if_due( t_2026_03h, now_far ) );
+        CHECK_EQ( t, stage.last_sleep_day_id(), t_2026_03h / 86400LL );
+        CHECK( t, !stage.poll_nightly_sleep_if_due( t_2026_03h, now_far ) );
+
+        // Wait for RT thread to execute the requested periodic checkpoint and push CmdConsolidateEpisodes.
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, stage.periodic_checkpoints_completed() >= 1uLL );
+        uint32_t bio_phase = 0u;
+        uint32_t thermal_level = 0u;
+        bool pause_curio = false;
+        bool pause_voice = false;
+        client.poll_core_state( bio_phase, thermal_level, pause_curio, pause_voice );
+        ipc::CmdConsolidateEpisodes cmd {};
+        CHECK( t, client.take_consolidate_episodes( cmd ) );
+        CHECK_EQ( t, static_cast<unsigned>( cmd.run_emmc_backup ), 1u );
+        CHECK( t, cmd.bion_generation_id >= 1uLL );
+        CHECK( t, !client.take_consolidate_episodes( cmd ) );
+
+        client.detach();
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( state_dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
 {
     check_disabled_and_validation( t );
+    check_da_gate_self_voice_sleep_scheduler_and_periodic_ckpt( t );
     check_rt_lifecycle_shm_and_ab_recovery( t );
     check_bion_v16_recovery_and_no_downgrade( t );
     check_core_ipc_shm_and_curiosity_client( t );
