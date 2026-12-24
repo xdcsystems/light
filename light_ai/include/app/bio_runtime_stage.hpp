@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_engine.hpp"
 #include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
@@ -100,6 +101,34 @@ namespace light_ai::app
     static_assert( offsetof( ThermalRuntimeInput, seq ) == 0u );
     static_assert( std::is_trivially_copyable_v<ThermalRuntimeInput> );
 
+    // Lock-free seqlock payload for BG cognitive arbiter modulation handoff (64 B, 0 PII).
+    struct alignas( 8 ) BgArbiterRuntimeInput
+    {
+        uint32_t seq;
+        uint8_t speech_inhibit;
+        uint8_t task_switch_requested;
+        uint8_t pad[2];
+        double acc_conflict;
+        double pace_curiosity_drive;
+        std::array<double, biocore::kBgChannelCount> eligibility;
+    };
+    static_assert( sizeof( BgArbiterRuntimeInput ) == 64u );
+    static_assert( offsetof( BgArbiterRuntimeInput, seq ) == 0u );
+    static_assert( std::is_trivially_copyable_v<BgArbiterRuntimeInput> );
+
+    // Lock-free seqlock command for SBF interval timing arm/reset (24 B, 0 PII).
+    struct alignas( 8 ) SbfCommandInput
+    {
+        uint32_t seq;
+        uint8_t op;  // 0 = none, 1 = arm, 2 = reset
+        uint8_t pad[3];
+        double target_ms;
+        double coincidence_threshold;
+    };
+    static_assert( sizeof( SbfCommandInput ) == 24u );
+    static_assert( offsetof( SbfCommandInput, seq ) == 0u );
+    static_assert( std::is_trivially_copyable_v<SbfCommandInput> );
+
     class BioRuntimeStage : private NonMovable<BioRuntimeStage>
     {
     public:
@@ -138,6 +167,19 @@ namespace light_ai::app
         void note_thermal_action( const core::ThermalAction& action,
                                   const core::ThermalSample& sample ) noexcept;
 
+        // Lock-free, zero-heap, single-producer, fail-closed BG cognitive arbiter input handoff (post-init).
+        // Returns false without mutating state when disabled, uninitialized, or any input is non-finite / out of [0, 1].
+        bool note_bg_arbiter_input( const std::array<double, biocore::kBgChannelCount>& eligibility,
+                                    double acc_conflict,
+                                    double pace_curiosity_drive,
+                                    bool speech_inhibit,
+                                    bool task_switch_requested ) noexcept;
+
+        // Lock-free, zero-heap, single-producer SBF interval arm/reset commands (post-init, fail-closed).
+        bool request_sbf_arm( double target_ms,
+                              double coincidence_threshold = biocore::kSbfDefaultCoincidenceThreshold ) noexcept;
+        bool request_sbf_reset() noexcept;
+
         // Lock-free RSS handoff sampled off the RT thread (e.g. Pipeline::poll_thermal_if_due).
         void set_rss_kib( uint32_t kib ) noexcept { rss_kib_.store( kib, std::memory_order_release ); }
 
@@ -170,6 +212,24 @@ namespace light_ai::app
         bool shutdown_completed() const noexcept { return shutdown_done_; }
         uint64_t ticks_completed() const noexcept { return ticks_completed_.load( std::memory_order_acquire ); }
         uint64_t snapshots_published() const noexcept { return snapshots_published_.load( std::memory_order_acquire ); }
+        uint64_t bg_arbiter_steps() const noexcept { return bg_arbiter_steps_.load( std::memory_order_acquire ); }
+        core::BgActionDirective last_bg_directive() const noexcept
+        {
+            return static_cast<core::BgActionDirective>( last_bg_directive_.load( std::memory_order_acquire ) );
+        }
+        bool last_stn_brake() const noexcept { return last_stn_brake_.load( std::memory_order_acquire ); }
+        bool last_speech_disinhibited() const noexcept
+        {
+            return last_speech_disinhibited_.load( std::memory_order_acquire );
+        }
+        bool last_sbf_interval_ready() const noexcept
+        {
+            return last_sbf_interval_ready_.load( std::memory_order_acquire );
+        }
+        float last_sbf_coincidence() const noexcept
+        {
+            return last_sbf_coincidence_.load( std::memory_order_acquire );
+        }
         bion::BionFormatTag active_bion_format() const noexcept { return active_bion_format_; }
         // Control-thread / post-shutdown read-only accessors (never mutated by the RT loop).
         biocore::BionSlotId active_bion_slot() const noexcept { return ab_writer_.active_slot(); }
@@ -184,6 +244,7 @@ namespace light_ai::app
                                       bion::BionHorizonContract& out_horizon );
         Status arm_fresh_backend_state();
         Status init_backend_and_engine();
+        void reset_runtime_state( uint64_t t_init ) noexcept;
         float step_bio_once( const biocore::FastStepConfig& step_cfg,
                              std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
                              std::array<float, kMaxSensorySpikes>& cur_buf,
@@ -198,6 +259,10 @@ namespace light_ai::app
         void record_rt_jitter_ms( float wake_jitter_ms ) noexcept;
         biocore::FastStepConfig make_tick_step_config( uint64_t mono_ns, bool& out_slow_stdp_due ) const noexcept;
         void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
+        void pause_bg_arbiter_state() noexcept;
+        void commit_bg_arbiter_outcome( const Status& st, const biocore::BgArbiterStepResult& res ) noexcept;
+        void step_bg_arbiter_tick() noexcept;
+        void fill_thermal_snapshot( ipc::TelemetrySnapshotShm& snap ) noexcept;
         void fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
                                            uint64_t mono_ns,
                                            uint64_t brain_inject_ns,
@@ -227,6 +292,8 @@ namespace light_ai::app
         ipc::SeqlockBox<VisionTelemetryInput> vision_box_ {};
         ipc::SeqlockBox<SensorySpikePayload> spike_box_ {};
         ipc::SeqlockBox<ThermalRuntimeInput> thermal_box_ {};
+        ipc::SeqlockBox<BgArbiterRuntimeInput> bg_arbiter_box_ {};
+        ipc::SeqlockBox<SbfCommandInput> sbf_cmd_box_ {};
         sys::CoreIpcShmHost core_ipc_ {};
         void* shm_map_ = nullptr;
         std::size_t shm_bytes_ = 0u;
@@ -249,6 +316,20 @@ namespace light_ai::app
         float cached_p99_jitter_ms_ = 0.0f;
         std::atomic<uint32_t> rss_kib_ { 0u };
         ThermalRuntimeInput last_thermal_input_ {};
+        BgArbiterRuntimeInput last_arbiter_input_ {};
+        biocore::BgArbiterConfig bg_arbiter_cfg_ {};
+        biocore::SbfTimingState sbf_timing_ {};
+        biocore::BgArbiterStepResult last_arbiter_result_ {};
+        bool last_arbiter_ok_ = false;
+        bool last_arbiter_failed_ = false;
+        bool last_arbiter_paused_ = false;
+        std::atomic<uint64_t> bg_arbiter_steps_ { 0uLL };
+        std::atomic<uint8_t> last_bg_directive_ { static_cast<uint8_t>( core::BgActionDirective::kQuietWatch ) };
+        std::atomic<bool> last_stn_brake_ { false };
+        std::atomic<bool> last_speech_disinhibited_ { false };
+        std::atomic<bool> last_sbf_interval_ready_ { false };
+        std::atomic<float> last_sbf_coincidence_ { 0.0f };
+        uint32_t last_sbf_cmd_seq_ = 0u;
         uint64_t last_consumed_spike_capture_ns_ = 0uLL;
         uint32_t last_seen_voice_epoch_ = 0u;
         uint32_t sr_popped_ = 0u;

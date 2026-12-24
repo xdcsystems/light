@@ -899,10 +899,284 @@ namespace
         std::filesystem::remove_all( state_dir, ec );
     }
 
+    void check_bg_arbiter_locked_fail_closed( TestRun& t )
+    {
+        biocore::BioEngine uninit_eng {};
+        biocore::SbfTimingState sbf {};
+        biocore::sbf_reset( sbf );
+        biocore::BgArbiterStepResult res {};
+        const biocore::BgArbiterConfig cfg {};
+        const biocore::BgArbiterInput in {};
+        CHECK_EQ( t, uninit_eng.step_bg_arbiter_locked( cfg, in, sbf, res ).code(), Errc::Failed );
+
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 16u;
+        bcfg.active_compartments = 48u;
+        bcfg.active_synapses = 64u;
+        CHECK( t, backend.init( bcfg ).ok() );
+        biocore::BioEngine eng {};
+        CHECK( t, eng.init( backend, 16u, 48u, 64u ).ok() );
+
+        // Corrupt BgState with NaN -> step_bg_arbiter_locked must fail closed with zero mutation.
+        backend.bg_state().go[0] = std::numeric_limits<double>::quiet_NaN();
+        CHECK( t, biocore::sbf_arm( sbf, 10.0, 0.85 ).ok() );
+        res.stn_brake_fired = true;
+        const Status bad_st = eng.step_bg_arbiter_locked( cfg, in, sbf, res, true );
+        CHECK_EQ( t, bad_st.code(), Errc::Invalid );
+        CHECK_NEAR( t, sbf.elapsed_ms, 0.0, 1e-12 );
+        CHECK( t, res.stn_brake_fired );
+
+        // Verify Errc::Busy without mutation when sleep consolidation is active (non-kIdle phase).
+        backend.bg_state().go[0] = 0.0;
+        struct BusyHookCtx
+        {
+            biocore::BioEngine* eng;
+            const biocore::BgArbiterConfig* cfg;
+            const biocore::BgArbiterInput* in;
+            biocore::SbfTimingState* sbf;
+            Errc observed_code;
+            bool called;
+            bool sentinel_preserved;
+        };
+        BusyHookCtx ctx { &eng, &cfg, &in, &sbf, Errc::Ok, false, false };
+        eng.set_phase_hook(
+            []( const biocore::SleepPhase ph, void* const raw ) noexcept {
+                auto* const c = static_cast<BusyHookCtx*>( raw );
+                if ( ph == biocore::SleepPhase::kRebuilding && !c->called )
+                {
+                    c->called = true;
+                    biocore::BgArbiterStepResult hook_res {};
+                    hook_res.stn_brake_fired = true;
+                    c->observed_code = c->eng->step_bg_arbiter_locked( *c->cfg, *c->in, *c->sbf, hook_res, true ).code();
+                    c->sentinel_preserved = hook_res.stn_brake_fired;
+                }
+            },
+            &ctx );
+        CHECK( t, eng.run_sleep_consolidation().ok() );
+        eng.set_phase_hook( nullptr, nullptr );
+        CHECK( t, ctx.called );
+        CHECK( t, ctx.sentinel_preserved );
+        CHECK_EQ( t, ctx.observed_code, Errc::Busy );
+        CHECK_NEAR( t, sbf.elapsed_ms, 0.0, 1e-12 );
+    }
+
+    void check_bg_cognitive_arbiter_wiring( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        const std::array<double, biocore::kBgChannelCount> zero_elig {};
+
+        // Disabled stage rejects arbiter & SBF commands fail-closed.
+        {
+            BioConfig dis_cfg {};
+            dis_cfg.enabled = false;
+            light_ai::app::BioRuntimeStage dis_stage( dis_cfg, stop, log );
+            CHECK( t, !dis_stage.note_bg_arbiter_input( zero_elig, 0.0, 0.0, false, false ) );
+            CHECK( t, !dis_stage.request_sbf_arm( 10.0, 0.85 ) );
+            CHECK( t, !dis_stage.request_sbf_reset() );
+        }
+
+        const std::string state_dir = make_temp_state_dir( "bg_arbiter" );
+        const std::string shm_name = "/light_ai_bio_arb_test_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_core_ipc_arb_test_" + std::to_string( ::getpid() );
+
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = state_dir;
+        cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name = core_ipc_name;
+        cfg.cpu = 4;
+        cfg.rt_prio = 0;
+        cfg.step_ms = 5;
+        cfg.neurons = 16;
+        cfg.comps_per_neuron = 3;
+        cfg.synapses = 64;
+        cfg.unlink_shm_on_exit = true;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        // Pre-init calls must fail closed.
+        CHECK( t, !stage.note_bg_arbiter_input( zero_elig, 0.0, 0.0, false, false ) );
+        CHECK( t, !stage.request_sbf_arm( 10.0, 0.85 ) );
+        CHECK( t, stage.init().ok() );
+        CHECK_EQ( t, stage.bg_arbiter_steps(), 0uLL );
+        CHECK( t, !stage.last_stn_brake() );
+        CHECK( t, stage.start().ok() );
+        CHECK( t, wait_for_ticks( stage, 3uLL, 2000 ) );
+        CHECK( t, stage.bg_arbiter_steps() >= 3uLL );
+        CHECK( t, !stage.last_stn_brake() );
+
+        telemetry::TelemetryShmReader reader( shm_name );
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        CHECK( t, reader.read_snapshot( 2000000000uLL, snap, attached ).ok() );
+        CHECK( t, attached );
+        CHECK_EQ( t, static_cast<unsigned>( snap.bg_conflict_brake ), 0u );
+        CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
+
+        // Post ACC hyperdirect conflict >= 0.70 -> STN brake fires, kQuietWatch, da_stdp_gate closes.
+        CHECK( t, stage.note_bg_arbiter_input( zero_elig, 0.85, 0.0, false, false ) );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, stage.last_stn_brake() );
+        CHECK_EQ( t, static_cast<unsigned>( stage.last_bg_directive() ),
+                  static_cast<unsigned>( core::BgActionDirective::kQuietWatch ) );
+        CHECK( t, !stage.last_speech_disinhibited() );
+        CHECK( t, reader.read_snapshot( 2500000000uLL, snap, attached ).ok() );
+        CHECK_EQ( t, static_cast<unsigned>( snap.bg_conflict_brake ), 1u );
+        CHECK_EQ( t, snap.da_stdp_gate_active, 0u );
+
+        // Invalid/non-finite arbiter inputs must fail closed without mutating active conflict brake.
+        const double nan_val = std::numeric_limits<double>::quiet_NaN();
+        CHECK( t, !stage.note_bg_arbiter_input( zero_elig, nan_val, 0.0, false, false ) );
+        CHECK( t, !stage.note_bg_arbiter_input( zero_elig, 1.2, 0.0, false, false ) );
+        CHECK( t, !stage.note_bg_arbiter_input( zero_elig, 0.0, -0.1, false, false ) );
+        std::array<double, biocore::kBgChannelCount> bad_elig {};
+        bad_elig[0] = -0.5;
+        CHECK( t, !stage.note_bg_arbiter_input( bad_elig, 0.0, 0.0, false, false ) );
+        bad_elig[0] = 1.5;
+        CHECK( t, !stage.note_bg_arbiter_input( bad_elig, 0.0, 0.0, false, false ) );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 2uLL, 2000 ) );
+        CHECK( t, stage.last_stn_brake() );
+
+        // Clear ACC conflict -> STN brake releases and da_stdp_gate re-opens.
+        CHECK( t, stage.note_bg_arbiter_input( zero_elig, 0.0, 0.0, false, false ) );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, !stage.last_stn_brake() );
+        CHECK( t, reader.read_snapshot( 3000000000uLL, snap, attached ).ok() );
+        CHECK_EQ( t, static_cast<unsigned>( snap.bg_conflict_brake ), 0u );
+        CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
+
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( state_dir, ec );
+    }
+
+    void check_bg_arbiter_speech_sbf_and_freeze( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+
+        const std::string state_dir = make_temp_state_dir( "bg_arbiter_sbf" );
+        const std::string shm_name = "/light_ai_bio_arb_sbf_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_core_ipc_sbf_" + std::to_string( ::getpid() );
+
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = state_dir;
+        cfg.shm_name = shm_name;
+        cfg.core_ipc_shm_name = core_ipc_name;
+        cfg.cpu = 4;
+        cfg.rt_prio = 0;
+        cfg.step_ms = 5;
+        cfg.neurons = 16;
+        cfg.comps_per_neuron = 3;
+        cfg.synapses = 64;
+        cfg.unlink_shm_on_exit = true;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+        CHECK( t, wait_for_ticks( stage, 3uLL, 2000 ) );
+
+        // Non-tautological speech disinhibition: drive Ch 2 via positive social reward + eligibility,
+        // then verify Speaking and speech_inhibit both transition last_speech_disinhibited true -> false.
+        const double nan_val = std::numeric_limits<double>::quiet_NaN();
+        light_ai::sys::CoreIpcShmClient client;
+        CHECK( t, client.try_attach( core_ipc_name ) );
+        const auto mono_now_ns = []() noexcept -> uint64_t {
+            struct timespec ts {};
+            return ( ::clock_gettime( CLOCK_MONOTONIC, &ts ) == 0 )
+                       ? ( static_cast<uint64_t>( ts.tv_sec ) * 1000000000uLL + static_cast<uint64_t>( ts.tv_nsec ) )
+                       : 0uLL;
+        };
+        std::array<double, biocore::kBgChannelCount> speech_elig {};
+        speech_elig[biocore::kBgChSpeechGate] = 1.0;
+        CHECK( t, stage.note_bg_arbiter_input( speech_elig, 0.0, 0.0, false, false ) );
+        client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+        for ( uint64_t k = 0uLL; k < 8uLL; ++k )
+        {
+            ipc::EventSocialReward ev {};
+            ev.ts_mono_ns = mono_now_ns();
+            ev.episode_id = k + 1uLL;
+            ev.da_social_q16 = 16384;  // +0.25 in Q16.16
+            ev.knowledge_id = 1u;
+            static_cast<void>( ipc::ring_try_push(
+                client.shm()->voice_to_core, static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ), ev ) );
+        }
+        CHECK( t, wait_for_ticks( stage, stage.ticks_completed() + 30uLL, 3000 ) );
+        CHECK( t, stage.last_speech_disinhibited() );
+        CHECK( t, stage.last_bg_directive() != core::BgActionDirective::kQuietWatch );
+
+        client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::Speaking ), false, false );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, !stage.last_speech_disinhibited() );
+
+        client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, stage.last_speech_disinhibited() );
+
+        CHECK( t, stage.note_bg_arbiter_input( speech_elig, 0.0, 0.0, true, false ) );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, !stage.last_speech_disinhibited() );
+
+        // Armed SBF interval timing advances across RT ticks and fires interval_ready; invalid arm fails closed.
+        CHECK( t, !stage.request_sbf_arm( 1.0, 0.85 ) );
+        CHECK( t, !stage.request_sbf_arm( nan_val, 0.85 ) );
+        CHECK( t, !stage.request_sbf_arm( 10.0, 0.0 ) );
+        CHECK( t, stage.request_sbf_arm( 10.0, 0.85 ) );
+        CHECK( t, wait_for_ticks( stage, stage.ticks_completed() + 25uLL, 3000 ) );
+        CHECK( t, stage.last_sbf_interval_ready() );
+        CHECK( t, stage.last_sbf_coincidence() >= 0.85f );
+        CHECK( t, stage.request_sbf_reset() );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        CHECK( t, !stage.last_sbf_interval_ready() );
+
+        // Thermal L3 freeze pauses arbiter steps and clears last_speech_disinhibited while snapshots keep publishing.
+        CHECK( t, stage.note_bg_arbiter_input( speech_elig, 0.0, 0.0, false, false ) );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 2uLL, 2000 ) );
+        CHECK( t, stage.last_speech_disinhibited() );
+        telemetry::TelemetryShmReader reader( shm_name );
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK( t, attached );
+        CHECK( t, snap.bg_action != static_cast<uint8_t>( core::BgActionDirective::kQuietWatch ) );
+        core::ThermalAction act3 {};
+        act3.level = core::ThermalLevel::Emergency;
+        act3.freeze_biocore_idle = true;
+        act3.t_policy_c = 86.0f;
+        core::ThermalSample samp3 {};
+        samp3.soc_c = 86.0f;
+        stage.note_thermal_action( act3, samp3 );
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        const uint64_t steps_frozen = stage.bg_arbiter_steps();
+        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 2uLL, 2000 ) );
+        CHECK_EQ( t, stage.bg_arbiter_steps(), steps_frozen );
+        CHECK( t, !stage.last_speech_disinhibited() );
+        CHECK_EQ( t, static_cast<unsigned>( stage.last_bg_directive() ),
+                  static_cast<unsigned>( core::BgActionDirective::kQuietWatch ) );
+        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK( t, attached );
+        CHECK_EQ( t, static_cast<unsigned>( snap.bg_action ),
+                  static_cast<unsigned>( core::BgActionDirective::kQuietWatch ) );
+
+        client.detach();
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( state_dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
 {
+    check_bg_arbiter_locked_fail_closed( t );
+    check_bg_cognitive_arbiter_wiring( t );
+    check_bg_arbiter_speech_sbf_and_freeze( t );
     check_biocore_time_scale( t );
     check_disabled_and_validation( t );
     check_da_gate_self_voice_sleep_scheduler_and_periodic_ckpt( t );

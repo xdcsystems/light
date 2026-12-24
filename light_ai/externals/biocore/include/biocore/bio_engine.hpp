@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "biocore/aosoa16_layout.hpp"
+#include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_invariant_telemetry.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/flavour.hpp"
@@ -145,6 +146,13 @@ namespace biocore
                                int retina_y8_dma_fd,
                                int retina_release_fence_fd,
                                FastStepMetrics& out ) noexcept;
+            // Executes the 5-stage BG cognitive arbiter + SBF step under commit_mutex_ while SleepPhase::kIdle.
+            // Returns Errc::Busy during sleep consolidation without mutating BgState or SbfTimingState.
+            Status step_bg_arbiter_locked( const BgArbiterConfig& cfg,
+                                           const BgArbiterInput& in,
+                                           SbfTimingState& sbf,
+                                           BgArbiterStepResult& out,
+                                           bool use_backend_rpe = false ) noexcept;
 
             // Pre-NaN blow-up latch & 4-state lock-free quarantined post-mortem handoff (non-RT drain).
             bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }
