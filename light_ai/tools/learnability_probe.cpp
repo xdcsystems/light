@@ -26,6 +26,7 @@
 #include "gen0_seed_cli.hpp"
 #include "learnability_probe_lib.hpp"
 #include "p4_context_probe.hpp"
+#include "p6a_stdp_probe.hpp"
 
 namespace
 {
@@ -45,6 +46,11 @@ struct CliOptions
     learnability_probe::ProbeConfig cfg {};
     bool use_bion_file { false };
     bool p4_context_only { false };
+    bool p6a_stdp_only { false };
+    uint32_t p6a_train_pairs { p6a_stdp_probe::kDefaultTrainPairs };
+    uint32_t p6a_control_pairs { p6a_stdp_probe::kDefaultControlPairs };
+    uint32_t p6a_eval_trials { p6a_stdp_probe::kDefaultEvalTrialsPerSit };
+    double p6a_timeout_sec { p6a_stdp_probe::kDefaultTimeoutSec };
     bool non_p4_flag_passed { false };
     bool strict_exit { false };
     bool help { false };
@@ -200,6 +206,11 @@ bool apply_flag_opt( const std::string_view arg, CliOptions& out ) noexcept
         out.p4_context_only = true;
         return true;
     }
+    if ( arg == "--p6a-stdp-only" )
+    {
+        out.p6a_stdp_only = true;
+        return true;
+    }
     if ( arg == "--skip-p3" )
     {
         out.cfg.skip_p3 = true;
@@ -274,6 +285,27 @@ bool apply_mode_value_opt( const std::string_view arg, const std::string_view va
     return false;
 }
 
+bool apply_p6a_value_opt( const std::string_view arg, const std::string_view val, CliOptions& out )
+{
+    if ( arg == "--p6a-train-pairs" )
+    {
+        return parse_u32_opt( val, out.p6a_train_pairs );
+    }
+    if ( arg == "--p6a-control-pairs" )
+    {
+        return parse_u32_opt( val, out.p6a_control_pairs );
+    }
+    if ( arg == "--p6a-eval-trials" )
+    {
+        return parse_u32_opt( val, out.p6a_eval_trials );
+    }
+    if ( arg == "--p6a-timeout-sec" )
+    {
+        return parse_double_opt( val, out.p6a_timeout_sec ) && ( out.p6a_timeout_sec >= 0.0 );
+    }
+    return false;
+}
+
 bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
 {
     for ( int i = 1; i < argc; ++i )
@@ -303,7 +335,7 @@ bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
             }
             continue;
         }
-        if ( !apply_mode_value_opt( arg, val, out ) )
+        if ( !apply_mode_value_opt( arg, val, out ) && !apply_p6a_value_opt( arg, val, out ) )
         {
             return false;
         }
@@ -319,7 +351,8 @@ void print_usage( std::ostream& os )
        << "[--async-input] [--async-spread X] [--async-max-delay-ms X] [--async-seed <u64>] "
        << "[--noise-sigma-na X] [--noise-tau-ms X] [--noise-update-ticks N] [--noise-pre-ticks N] "
        << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--skip-p3] [--skip-p4] "
-       << "[--p4-context-only] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
+       << "[--p4-context-only] [--p6a-stdp-only] [--p6a-train-pairs N] [--p6a-control-pairs N] "
+       << "[--p6a-eval-trials N] [--p6a-timeout-sec S] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
 int load_or_build_gen0_bytes( const CliOptions& opts, std::vector<uint8_t>& out_bytes )
@@ -613,6 +646,64 @@ int run_p4_context_only_mode( const CliOptions& opts )
     return kExitOk;
 }
 
+bool write_p6a_json_file( const std::string& path,
+                          const p6a_stdp_probe::P6aReport& rep,
+                          const p6a_stdp_probe::P6aConfig& cfg,
+                          const p6a_stdp_probe::P6aJsonMeta& meta )
+{
+    std::ofstream ofs( path, std::ios::binary | std::ios::trunc );
+    if ( !ofs.is_open() )
+    {
+        return false;
+    }
+    p6a_stdp_probe::format_p6a_json( rep, cfg, meta, ofs );
+    ofs.flush();
+    ofs.close();
+    return ofs.good();
+}
+
+int run_p6a_stdp_only_mode( const CliOptions& opts )
+{
+    const PerfClock::time_point t0 = PerfClock::now();
+    std::vector<uint8_t> gen0_bytes;
+    const int load_rc = load_or_build_gen0_bytes( opts, gen0_bytes );
+    if ( load_rc != kExitOk )
+    {
+        return load_rc;
+    }
+    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6a_config();
+    cfg.train_pairs = opts.p6a_train_pairs;
+    cfg.control_pairs = opts.p6a_control_pairs;
+    cfg.eval_trials_per_sit = opts.p6a_eval_trials;
+    cfg.timeout_sec = opts.p6a_timeout_sec;
+    cfg.base.warmup_ticks = opts.cfg.warmup_ticks;
+    cfg.base.ticks_per_trial = opts.cfg.ticks_per_trial;
+    cfg.base.rng_seed = opts.cfg.rng_seed;
+
+    p6a_stdp_probe::P6aReport rep {};
+    const Status st = p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, opts.gen0_seed, cfg, rep );
+    if ( !st.ok() )
+    {
+        std::cerr << "error: p6a_stdp probe failed: " << st << "\n";
+        return kExitErr;
+    }
+    p6a_stdp_probe::P6aJsonMeta meta {};
+    meta.commit = opts.commit;
+    meta.duration_ms = ms_since( t0 );
+    meta.duration_sec = meta.duration_ms / 1000.0;
+    if ( !opts.json_out_path.empty() && !write_p6a_json_file( opts.json_out_path, rep, cfg, meta ) )
+    {
+        std::cerr << "error: failed to write json report: " << opts.json_out_path << "\n";
+        return kExitErr;
+    }
+    p6a_stdp_probe::format_p6a_text( std::cout, rep, cfg, meta );
+    if ( opts.strict_exit && !rep.overall_pass )
+    {
+        return kExitErr;
+    }
+    return kExitOk;
+}
+
 }  // namespace
 
 int main( const int argc, char* const* const argv )
@@ -636,6 +727,10 @@ int main( const int argc, char* const* const argv )
     if ( opts.p4_context_only )
     {
         return run_p4_context_only_mode( opts );
+    }
+    if ( opts.p6a_stdp_only )
+    {
+        return run_p6a_stdp_only_mode( opts );
     }
 
     const PerfClock::time_point t0 = PerfClock::now();

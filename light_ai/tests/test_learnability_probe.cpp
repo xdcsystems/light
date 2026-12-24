@@ -15,6 +15,7 @@
 #include "check.hpp"
 #include "learnability_probe_lib.hpp"
 #include "p4_context_probe.hpp"
+#include "p6a_stdp_probe.hpp"
 #include "suites.hpp"
 
 namespace
@@ -784,6 +785,186 @@ void test_p4_context_verdict_boundaries( TestRun& t )
     CHECK( t, !sub_rep.overall_pass );
 }
 
+bool build_test_gen0( const uint64_t seed, std::vector<uint8_t>& out_bytes )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = seed;
+    biocore::Gen0SeedResult sres {};
+    return biocore::build_gen0_seed_bion( scfg, out_bytes, sres ).ok();
+}
+
+void test_p6a_layout_and_weight_direction( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+    CHECK_EQ( t, layout.exc_readout_neurons.size(), std::size_t { 21u } );
+    CHECK_EQ( t, layout.synapses_a.size(), std::size_t { 42u } );
+    CHECK_EQ( t, layout.synapses_b.size(), std::size_t { 42u } );
+    CHECK_EQ( t, layout.other_synapses.size(), std::size_t { 940u } );
+    CHECK_EQ( t, layout.inputs_a.size(), std::size_t { 52u } );
+    CHECK_EQ( t, layout.inputs_b.size(), std::size_t { 52u } );
+
+    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6a_config();
+    cfg.train_pairs = 10u;
+    cfg.control_pairs = 2u;
+    cfg.eval_trials_per_sit = 4u;
+    cfg.base.warmup_ticks = 200u;
+
+    const p6a_stdp_probe::P6aSeeds seeds =
+        p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg.base.rng_seed );
+    const PerfClock::time_point t_start = PerfClock::now();
+    bool timed_out = false;
+    p6a_stdp_probe::LearningRunReport fwd {};
+    CHECK( t, p6a_stdp_probe::run_learning_branch(
+                  gen0_bytes, layout, cfg, seeds, "forward", 0.25, -0.25,
+                  seeds.fwd_rng, seeds.fwd_async, t_start, timed_out, nullptr, fwd ).ok() );
+    CHECK( t, !timed_out );
+    CHECK( t, fwd.completed );
+    CHECK( t, fwd.eval_end.w_a.mean > fwd.eval_0.w_a.mean );
+    CHECK( t, fwd.eval_end.w_b.mean < fwd.eval_0.w_b.mean );
+    CHECK( t, fwd.eval_end.weight_gap_a_minus_b > 0.0 );
+    CHECK( t, fwd.mean_e_ij_per_trial > 0.0 );
+    CHECK_EQ( t, fwd.nonzero_flags, 0u );
+
+    p6a_stdp_probe::LearningRunReport rev {};
+    CHECK( t, p6a_stdp_probe::run_learning_branch(
+                  gen0_bytes, layout, cfg, seeds, "reverse", -0.25, 0.25,
+                  seeds.rev_rng, seeds.rev_async, t_start, timed_out, nullptr, rev ).ok() );
+    CHECK( t, !timed_out );
+    CHECK( t, rev.completed );
+    CHECK( t, rev.eval_end.w_b.mean > rev.eval_0.w_b.mean );
+    CHECK( t, rev.eval_end.w_a.mean < rev.eval_0.w_a.mean );
+    CHECK( t, rev.eval_end.weight_gap_a_minus_b < 0.0 );
+    CHECK_EQ( t, rev.nonzero_flags, 0u );
+}
+
+void test_p6a_controls_bit_exact_unchanged( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+
+    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6a_config();
+    cfg.control_pairs = 5u;
+    cfg.base.warmup_ticks = 200u;
+
+    const p6a_stdp_probe::P6aSeeds seeds =
+        p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg.base.rng_seed );
+    const PerfClock::time_point t_start = PerfClock::now();
+    bool timed_out = false;
+
+    p6a_stdp_probe::ControlRunReport c_da {};
+    CHECK( t, p6a_stdp_probe::run_control_branch(
+                  gen0_bytes, layout, cfg, "control_da_zero", true, 0.0, 0.0,
+                  seeds.ctrl_da_rng, seeds.ctrl_da_async, t_start, timed_out, c_da ).ok() );
+    CHECK( t, !timed_out );
+    CHECK( t, c_da.completed );
+    CHECK( t, c_da.bit_exact_unchanged );
+    CHECK_EQ( t, c_da.changed_synapses, 0u );
+    CHECK_EQ( t, c_da.max_abs_delta_all, 0.0 );
+
+    p6a_stdp_probe::ControlRunReport c_gate {};
+    CHECK( t, p6a_stdp_probe::run_control_branch(
+                  gen0_bytes, layout, cfg, "control_gate_zero", false, 0.25, -0.25,
+                  seeds.ctrl_gate_rng, seeds.ctrl_gate_async, t_start, timed_out, c_gate ).ok() );
+    CHECK( t, !timed_out );
+    CHECK( t, c_gate.completed );
+    CHECK( t, c_gate.bit_exact_unchanged );
+    CHECK_EQ( t, c_gate.changed_synapses, 0u );
+    CHECK_EQ( t, c_gate.max_abs_delta_all, 0.0 );
+}
+
+void test_p6a_w_curr_carryover_and_e_ij_reset( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+
+    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6a_config();
+    cfg.base.warmup_ticks = 200u;
+
+    biocore::CpuNeonFp64Backend backend;
+    biocore::CpuRollbackState work_snap {};
+    std::vector<double> w0;
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg, backend, work_snap, w0 ).ok() );
+
+    uint64_t rng = 0x123456789ABCDEF0uLL;
+    uint64_t async_rng = 0x0FEDCBA987654321uLL;
+    p6a_stdp_probe::SingleTrialResult tr1 {};
+    CHECK( t, p6a_stdp_probe::run_single_p6a_trial(
+                  backend, work_snap, w0, layout, cfg.base, p6a_stdp_probe::Situation::kA,
+                  true, true, 0.25, rng, async_rng, tr1 ).ok() );
+    std::vector<double> w1;
+    p6a_stdp_probe::read_all_w_curr( backend, w1 );
+    const double m0 = p6a_stdp_probe::summarize_synapse_weights( w0, layout.synapses_a ).mean;
+    const double m1 = p6a_stdp_probe::summarize_synapse_weights( w1, layout.synapses_a ).mean;
+    CHECK( t, m1 > m0 );
+
+    // Poison work_snap.e_ij and confirm restore_trial_state resets e_ij to 0 while preserving w1.
+    work_snap.e_ij[layout.synapses_a[0]] = 42.0;
+    CHECK( t, p6a_stdp_probe::restore_trial_state( backend, work_snap, w1 ).ok() );
+    CHECK_EQ( t, backend.e_ij_view()[layout.synapses_a[0]], 0.0 );
+    CHECK_EQ( t, backend.synapse_weight( layout.synapses_a[0] ), w1[layout.synapses_a[0]] );
+
+    p6a_stdp_probe::SingleTrialResult tr2 {};
+    CHECK( t, p6a_stdp_probe::run_single_p6a_trial(
+                  backend, work_snap, w1, layout, cfg.base, p6a_stdp_probe::Situation::kA,
+                  true, true, 0.25, rng, async_rng, tr2 ).ok() );
+    std::vector<double> w2;
+    p6a_stdp_probe::read_all_w_curr( backend, w2 );
+    const double m2 = p6a_stdp_probe::summarize_synapse_weights( w2, layout.synapses_a ).mean;
+    CHECK( t, m2 > m1 );
+}
+
+void test_p6a_seed_determinism_and_timeout( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+
+    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6a_config();
+    cfg.train_pairs = 3u;
+    cfg.control_pairs = 2u;
+    cfg.eval_trials_per_sit = 2u;
+    cfg.base.warmup_ticks = 100u;
+
+    p6a_stdp_probe::P6aReport r1 {};
+    p6a_stdp_probe::P6aReport r2 {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, 0x2026122400000001uLL, cfg, r1 ).ok() );
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, 0x2026122400000001uLL, cfg, r2 ).ok() );
+    CHECK_EQ( t, r1.forward.final_weights_hash, r2.forward.final_weights_hash );
+    CHECK_EQ( t, r1.reverse.final_weights_hash, r2.reverse.final_weights_hash );
+    CHECK_EQ( t, r1.forward.eval_end.weight_gap_a_minus_b, r2.forward.eval_end.weight_gap_a_minus_b );
+    CHECK( t, r1.silence.passed );
+    CHECK( t, !r1.runaway.any_runaway );
+
+    p6a_stdp_probe::P6aConfig cfg_diff = cfg;
+    cfg_diff.base.rng_seed = 0x5555666677778888uLL;
+    p6a_stdp_probe::P6aReport r_diff {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, 0x2026122400000001uLL, cfg_diff, r_diff ).ok() );
+    CHECK( t, r_diff.forward.final_weights_hash != r1.forward.final_weights_hash );
+
+    p6a_stdp_probe::P6aConfig cfg_to = cfg;
+    cfg_to.timeout_sec = 0.0;
+    p6a_stdp_probe::P6aReport r_to {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, 0x2026122400000001uLL, cfg_to, r_to ).ok() );
+    CHECK( t, r_to.incomplete );
+    CHECK( t, r_to.stop_flags.timeout_exceeded );
+    CHECK_EQ( t, r_to.verdict, std::string( "INCOMPLETE" ) );
+
+    std::ostringstream jos;
+    const p6a_stdp_probe::P6aJsonMeta meta {};
+    p6a_stdp_probe::format_p6a_json( r1, cfg, meta, jos );
+    CHECK( t, jos.str().find( "\"probe\": \"PR-PROBE-06a\"" ) != std::string::npos );
+    CHECK( t, jos.str().find( "\"mean_e_ij_per_trial\"" ) != std::string::npos );
+}
+
 }  // namespace
 
 void test_learnability_probe( TestRun& t )
@@ -799,4 +980,8 @@ void test_learnability_probe( TestRun& t )
     test_p4_context_probe_and_controls( t );
     test_p4_context_primitives( t );
     test_p4_context_verdict_boundaries( t );
+    test_p6a_layout_and_weight_direction( t );
+    test_p6a_controls_bit_exact_unchanged( t );
+    test_p6a_w_curr_carryover_and_e_ij_reset( t );
+    test_p6a_seed_determinism_and_timeout( t );
 }
