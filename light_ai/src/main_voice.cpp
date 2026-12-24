@@ -566,6 +566,26 @@ void drain_and_run_backup_cmd( const VoiceDaemonConfig& cfg,
     }
 }
 
+void handle_s2s_rx_poll_error( pollfd& s2s_fd,
+                               VoiceS2sContext& s2s,
+                               const VoiceLatentContext& latent,
+                               const Log& log ) noexcept
+{
+    if ( s2s_fd.fd < 0 || ( s2s_fd.revents & ( POLLERR | POLLNVAL ) ) == 0 )
+        return;
+    log.warn() << "light-ai-voice: Companion S2S UDP fd error; closing S2S UDP receiver\n";
+    s2s.rx.close();
+    s2s.jitter.reset();
+    s2s.next_playout_ns = 0LL;
+    s2s.s2s_rx_active = false;
+    const Status finish_st = s2s.arbiter.finish_producer_b( to_i64_ns( now_mono_ns() ) );
+    if ( !finish_st.ok() )
+        log.debug() << "light-ai-voice: S2S producer B finish on fd error: " << finish_st << '\n';
+    if ( !latent.active )
+        light_ai::audio::shutdown_voice_s2s_context( s2s );
+    s2s_fd.fd = -1;
+}
+
 Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        light_ai::audio::AlsaCapture& capture,
                        light_ai::audio::MelFrontend& mel,
@@ -606,18 +626,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         }
         if ( stop.requested() )
             break;
-        if ( fds[2].fd >= 0 && ( fds[2].revents & ( POLLERR | POLLNVAL ) ) != 0 )
-        {
-            log.warn() << "light-ai-voice: Companion S2S UDP fd error; closing S2S UDP receiver\n";
-            s2s.rx.close();
-            s2s.jitter.reset();
-            s2s.next_playout_ns = 0LL;
-            s2s.s2s_rx_active = false;
-            static_cast<void>( s2s.arbiter.finish_producer_b( to_i64_ns( now_mono_ns() ) ) );
-            if ( !latent.active )
-                light_ai::audio::shutdown_voice_s2s_context( s2s );
-            fds[2].fd = -1;
-        }
+        handle_s2s_rx_poll_error( fds[2], s2s, latent, log );
 
         const uint64_t mono_ns = now_mono_ns();
         const CoreIpcVoiceTickState ipc_st = sync_core_ipc_voice_tick(
