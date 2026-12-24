@@ -32,8 +32,11 @@ constexpr uint64_t kDefaultKwsCooldownNs = 1500000000uLL;  // 1.5 s refractory d
 constexpr int64_t kVoiceBargeInCooldownNs = 300000000LL;   // 300 ms barge-in recovery window
 constexpr int64_t kVoiceS2sFrameIntervalNs = 20000000LL;   // 20 ms Companion S2S playout cadence
 constexpr int64_t kVoiceS2sMaxCatchupLagNs = 3LL * kVoiceS2sFrameIntervalNs;  // 60 ms (3 frames) resync threshold
+constexpr int64_t kVoiceVocosHopIntervalNs = 10666667LL;   // 256 / 24000 s (~10.67 ms) Producer A hop cadence
+constexpr int64_t kVoiceVocosMaxCatchupLagNs = 3LL * kVoiceVocosHopIntervalNs;  // 3-hop (~32 ms) resync threshold
 constexpr int kVoicePollTimeoutMs = 20;                    // 50 Hz default poll (2x 10 ms frames/tick nominal)
 constexpr int kVoicePollTimeoutS2sMs = 10;                 // 100 Hz Companion S2S poll cadence
+constexpr int kVoicePollTimeoutVocosMs = 5;                // 200 Hz poll cadence during active Producer A utterance
 constexpr std::size_t kMaxCaptureDrainPerTick = 16u;       // 800 frames/s drain ceiling (8x nominal capture rate)
 constexpr uint32_t kDefaultAecFilterLen = 1600u;           // 100 ms @ 16 kHz (SpeexDSP recommended tail)
 constexpr std::size_t kAecMaxRefQueueFrames = 8u;          // 80 ms bounded far-end lag cap (< 100 ms tail)
@@ -43,8 +46,13 @@ constexpr std::size_t kMaxKwsFramesPerTick = 4u;           // Bounds peak NPU CO
 static_assert( kVoiceS2sFrameIntervalNs > 0LL, "S2S frame interval must be positive" );
 static_assert( kVoiceS2sMaxCatchupLagNs >= kVoiceS2sFrameIntervalNs,
                "S2S max catch-up lag must be at least one frame interval" );
+static_assert( kVoiceVocosHopIntervalNs > 0LL, "Vocos hop interval must be positive" );
+static_assert( kVoiceVocosMaxCatchupLagNs >= kVoiceVocosHopIntervalNs,
+               "Vocos max catch-up lag must be at least one hop interval" );
 static_assert( kVoicePollTimeoutMs > 0, "Default voice poll timeout must be positive" );
 static_assert( kVoicePollTimeoutS2sMs > 0, "S2S voice poll timeout must be positive" );
+static_assert( kVoicePollTimeoutVocosMs > 0 && kVoicePollTimeoutVocosMs <= kVoicePollTimeoutS2sMs,
+               "Vocos voice poll timeout must be positive and at most S2S poll timeout" );
 static_assert( kMaxKwsFramesPerTick > 0u, "Per-tick KWS budget must be positive" );
 static_assert( kMaxCaptureDrainPerTick >= kMaxKwsFramesPerTick,
                "Capture drain cap must be at least the per-tick KWS cap" );
@@ -93,6 +101,7 @@ struct VoiceDaemonConfig
     std::string emmc_backup_dir {};
     std::string episodic_db_path {};
     std::string latent_bank_path {};
+    std::string vocos_model_path {};
     Log::Level log_level = Log::Level::Info;
     uint32_t s2s_jitter_depth = kCompanionJitterDefaultDepth;
     KwsWakeConfig kws_wake {};
@@ -142,6 +151,7 @@ struct VoiceLatentContext
     std::array<float, kVocosHopSize> hop_buf {};
     VocosFrameSynthFn synth_fn = nullptr;
     void* synth_ctx = nullptr;
+    int64_t next_hop_ns = 0LL;
     uint32_t active_gen_id = 0u;
     bool active = false;
 };

@@ -86,7 +86,8 @@ void step_companion_s2s( VoiceS2sContext& ctx,
                          const CoreIpcVoiceTickState& ipc_st,
                          bool barge_in_event,
                          int64_t now_ns,
-                         const Log& log ) noexcept;
+                         const Log& log,
+                         bool sync_policy = true ) noexcept;
 
 // Initializes Producer A (VoiceLatentBank + VocosIstft) from `cfg.latent_bank_path` when non-empty.
 // Returns Ok with `ctx.active == false` when omitted. Fails closed with zero mutation on load error.
@@ -114,6 +115,10 @@ Status step_voice_latent_bank( VoiceLatentContext& ctx,
 // Resynchronizes to `now_ns + 20 ms` only when lag exceeds `kVoiceS2sMaxCatchupLagNs` (60 ms).
 int64_t advance_s2s_playout_ns( int64_t prev_next_ns, int64_t now_ns ) noexcept;
 
+// Advances the fixed 256/24000 s (~10.67 ms) Producer A Vocos hop grid without accumulating jitter.
+// Resynchronizes to `now_ns + hop` only when lag exceeds `kVoiceVocosMaxCatchupLagNs` (3 hops).
+int64_t advance_vocos_hop_ns( int64_t prev_next_ns, int64_t now_ns ) noexcept;
+
 // Securely zeroes a CompanionS2sAuthKey buffer and clears `configured`.
 void scrub_companion_s2s_auth_key( CompanionS2sAuthKey& key ) noexcept;
 
@@ -134,10 +139,12 @@ Status load_companion_s2s_key_file( std::string_view path, CompanionS2sAuthKey& 
 // Zero error-path mutation on `cfg.companion_rx` when returning an error.
 Status configure_voice_s2s_auth( VoiceDaemonConfig& cfg ) noexcept;
 
-// Selects poll() timeout for light-ai-voice main loop: 10 ms when Companion S2S is active
-// and 20 ms in default capture/KWS mode (50 Hz, 2x 10 ms frames/tick nominal).
-constexpr int select_voice_poll_timeout_ms( const bool s2s_active ) noexcept
+// Selects poll() timeout for light-ai-voice main loop: 5 ms while a Producer A Vocos utterance
+// is active, 10 ms when Companion S2S / playback is active, and 20 ms in default KWS mode.
+constexpr int select_voice_poll_timeout_ms( const bool s2s_active, const bool vocos_active = false ) noexcept
 {
+    if ( vocos_active )
+        return kVoicePollTimeoutVocosMs;
     return s2s_active ? kVoicePollTimeoutS2sMs : kVoicePollTimeoutMs;
 }
 

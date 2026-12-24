@@ -649,9 +649,10 @@ void check_producer_a_step_and_preemption( TestRun& t )
     // Step companion S2S while s2s_rx_active == false (must not disturb Producer A)
     light_ai::audio::CoreIpcVoiceTickState idle_st {};
     idle_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
-    light_ai::audio::step_companion_s2s( s2s, idle_st, false, static_cast<int64_t>( t0 + 11000000ULL ), log );
-    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 11000000ULL, log ).ok() );
-    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 21000000ULL, log ).ok() );
+    const uint64_t hop_ns = static_cast<uint64_t>( light_ai::audio::kVoiceVocosHopIntervalNs );
+    light_ai::audio::step_companion_s2s( s2s, idle_st, false, static_cast<int64_t>( t0 + 1000000ULL + hop_ns ), log );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 1000000ULL + hop_ns, log ).ok() );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 1000000ULL + 2ULL * hop_ns, log ).ok() );
     CHECK_EQ( t, synth_calls, 3u );
     CHECK( t, !latent.bank.utterance_active() );
     CHECK_EQ( t, s2s.arbiter.state(), light_ai::audio::ArbiterState::Idle );
@@ -714,7 +715,8 @@ void check_producer_a_barge_in_suppression_and_errors( TestRun& t )
     const uint64_t emitted_before = latent.bank.stats().frames_emitted;
     const uint64_t writes_before = dev.writei_calls.load();
     latent.synth_fn = &failing_vocos_synth;
-    CHECK_EQ( t, light_ai::audio::step_voice_latent_bank( latent, s2s, awake_idle, false, t1 + 10000000ULL, log ).code(),
+    const uint64_t hop_ns = static_cast<uint64_t>( light_ai::audio::kVoiceVocosHopIntervalNs );
+    CHECK_EQ( t, light_ai::audio::step_voice_latent_bank( latent, s2s, awake_idle, false, t1 + hop_ns, log ).code(),
               Errc::Failed );
     CHECK_EQ( t, latent.bank.stats().frames_emitted, emitted_before );
     CHECK_EQ( t, dev.writei_calls.load(), writes_before );
@@ -799,6 +801,84 @@ void check_core_ipc_curator_directive_roundtrip( TestRun& t )
     CHECK( t, !client.take_curator_directive( got ) );
     host.close();
 }
+
+void check_producer_a_hop_pacing_and_barge_in_dedup( TestRun& t )
+{
+    std::ostringstream out_ss;
+    std::ostringstream err_ss;
+    const Log log( out_ss, err_ss );
+
+    const std::string path =
+        "/tmp/test_vlb_int04_pace_" + std::to_string( static_cast<long long>( ::getpid() ) ) + ".vlb";
+    const std::vector<uint8_t> valid = build_valid_bank_bytes( kLatentBankMinSlots, 4u, true );
+    VoiceLatentBank writer;
+    CHECK( t, writer.load_from_memory( valid.data(), valid.size() ).ok() );
+    CHECK( t, writer.save_to_file( path ).ok() );
+
+    light_ai::audio::VoiceDaemonConfig cfg {};
+    cfg.enable_aec = false;
+    cfg.latent_bank_path = path;
+    VlbMockPcm dev {};
+    const light_ai::audio::PlaybackPcmOps ops = make_vlb_mock_ops( dev );
+    light_ai::audio::VoiceLatentContext latent {};
+    light_ai::audio::VoiceS2sContext s2s {};
+    CHECK( t, light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, s2s, log, &ops ).ok() );
+
+    uint32_t synth_calls = 0u;
+    latent.synth_fn = &mock_vocos_synth;
+    latent.synth_ctx = &synth_calls;
+
+    const uint64_t hop_ns = static_cast<uint64_t>( light_ai::audio::kVoiceVocosHopIntervalNs );
+    const uint64_t t0 = 400000000000ULL;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st = make_speak_tick_state( t0, 31u );
+    light_ai::audio::CoreIpcVoiceTickState idle_st {};
+    idle_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+
+    // Hop 1 fires immediately on directive arrival
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, false, t0, log ).ok() );
+    CHECK_EQ( t, synth_calls, 1u );
+    CHECK_EQ( t, latent.next_hop_ns, static_cast<int64_t>( t0 + hop_ns ) );
+
+    // Rapid ticks before next_hop_ns MUST NOT burst extra hops
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + 2000000ULL, log ).ok() );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + hop_ns - 1ULL, log ).ok() );
+    CHECK_EQ( t, synth_calls, 1u );
+
+    // Hop 2 fires at exact grid boundary
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, t0 + hop_ns, log ).ok() );
+    CHECK_EQ( t, synth_calls, 2u );
+
+    // Stall > 3 hops resynchronizes next_hop_ns to stall_ns + hop_ns (no burst)
+    const uint64_t stall_ns = t0 + 10ULL * hop_ns;
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, false, stall_ns, log ).ok() );
+    CHECK_EQ( t, synth_calls, 3u );
+    CHECK_EQ( t, latent.next_hop_ns, static_cast<int64_t>( stall_ns + hop_ns ) );
+
+    // Exact daemon per-tick barge-in sequence: abort once, preserve barge_in_until_ns, drop_calls == 1
+    const uint64_t bi_ns = stall_ns + 1000000ULL;
+    const int64_t bi_i64 = static_cast<int64_t>( bi_ns );
+    const int64_t step_i64 = bi_i64 + 500000LL;
+    const int drops_before = dev.drop_calls;
+    const uint64_t aborts_before = s2s.arbiter.stats().barge_in_aborts;
+    light_ai::audio::abort_voice_latent_utterance( latent, bi_ns );
+    light_ai::audio::abort_s2s_on_barge_in( s2s, bi_i64 );
+    const int drops_after_abort = dev.drop_calls;
+    CHECK( t, drops_after_abort > drops_before );
+    const int64_t expected_until = s2s.barge_in_until_ns;
+    light_ai::audio::sync_voice_arbiter_policy( s2s, idle_st, true, step_i64, log );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle_st, true, bi_ns + 500000ULL, log ).ok() );
+    light_ai::audio::step_companion_s2s( s2s, idle_st, true, step_i64, log, false );
+
+    CHECK_EQ( t, s2s.arbiter.stats().barge_in_aborts - aborts_before, 1uLL );
+    CHECK_EQ( t, dev.drop_calls, drops_after_abort );
+    CHECK_EQ( t, s2s.barge_in_until_ns, expected_until );
+    CHECK_EQ( t, latent.next_hop_ns, 0LL );
+
+    light_ai::audio::shutdown_voice_latent_context( latent, bi_ns + 1000000ULL );
+    light_ai::audio::shutdown_voice_s2s_context( s2s );
+    static_cast<void>( ::unlink( path.c_str() ) );
+}
 }  // namespace
 
 void test_voice_latent_bank( TestRun& t )
@@ -812,4 +892,5 @@ void test_voice_latent_bank( TestRun& t )
     check_producer_a_step_and_preemption( t );
     check_producer_a_barge_in_suppression_and_errors( t );
     check_core_ipc_curator_directive_roundtrip( t );
+    check_producer_a_hop_pacing_and_barge_in_dedup( t );
 }

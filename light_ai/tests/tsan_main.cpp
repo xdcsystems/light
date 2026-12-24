@@ -30,6 +30,7 @@ int main( int argc, char** argv )
         { "voice_sink_vocos_aec", &test_voice_sink_vocos_aec },
         { "companion_s2s_threads", &test_companion_s2s_threads },
         { "vision_latent_sdr_threads", &test_vision_latent_sdr_threads },
+        { "vocos_contract", &test_vocos_contract },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }

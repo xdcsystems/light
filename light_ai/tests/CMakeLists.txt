@@ -168,6 +168,7 @@ add_executable(light_ai_tests
     test_voice_sink_vocos_aec.cpp
     test_companion_s2s.cpp
     test_kws_contract.cpp
+    test_vocos_contract.cpp
     test_voice_latent_bank.cpp
     test_voice_sprt_aec_reactive.cpp
     test_training_p0_p1.cpp
@@ -205,6 +206,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/audio/resampler_24k.cpp
+    ${LIGHT_AI_ROOT}/src/audio/vocos_contract.cpp
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
     ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
@@ -315,6 +317,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_voice_sink_vocos_aec.cpp
     test_companion_s2s.cpp
     test_vision_latent_sdr.cpp
+    test_vocos_contract.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
@@ -323,6 +326,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/vad_trigger.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
     ${LIGHT_AI_ROOT}/src/audio/resampler_24k.cpp
+    ${LIGHT_AI_ROOT}/src/audio/vocos_contract.cpp
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
     ${LIGHT_AI_ROOT}/src/audio/speex_aec.cpp
     ${LIGHT_AI_ROOT}/src/audio/alsa_playback.cpp
@@ -332,6 +336,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_daemon_helpers.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
+    ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp
