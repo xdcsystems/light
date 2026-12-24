@@ -930,6 +930,274 @@ namespace
         std::filesystem::remove_all( base_dir, ec );
         (void)::dlclose( lib );
     }
+
+    void run_html_sanitizer_fix05a_tests( TestRun& t )
+    {
+        using light_ai::curiosity::SanitizedTextResult;
+        using light_ai::curiosity::sanitize_html_to_clean_text;
+
+        SanitizedTextResult res{};
+        const std::string_view js_quotes =
+            "<script>if (a < b) { // don't break\n const s = \"</script-foo>\"; }</script><p>Real Article</p>";
+        CHECK( t, sanitize_html_to_clean_text( js_quotes, 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "Real Article" );
+
+        const std::string_view comment_and_style =
+            "<script><!-- var x = 1; // </script><style>/* ' */ .a{content:\"<\"}</style><p>After</p>";
+        CHECK( t, sanitize_html_to_clean_text( comment_and_style, 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "After" );
+
+        const std::string_view ci_ws_close =
+            "<SCRIPT type=\"module\">const x = \"it's < 1\";</ScRiPt \t\n><p>OK</p>";
+        CHECK( t, sanitize_html_to_clean_text( ci_ws_close, 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "OK" );
+
+        const std::string_view prefix_mismatch =
+            "<script>a</script-bar>b</script><template>c</template-x>d</template>Done";
+        CHECK( t, sanitize_html_to_clean_text( prefix_mismatch, 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "Done" );
+
+        const std::string_view nested_suppressed =
+            "<template>outer<template>inner</template>still-hidden</template>"
+            "<svg><svg/>hidden-svg</svg><svg/>"
+            "<object><object>inner-obj</object>outer-obj</object>"
+            "<noscript>ns</noscript><iframe>fr</iframe><a title=\"x>y\">Visible</a>";
+        CHECK( t, sanitize_html_to_clean_text( nested_suppressed, 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "Visible" );
+
+        const std::string_view nested_svg_attr =
+            "<svg><svg foo=\"a>b\"/><svg>hidden</svg></svg><p>Visible</p>";
+        CHECK( t, sanitize_html_to_clean_text( nested_svg_attr, 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "Visible" );
+
+        CHECK( t, sanitize_html_to_clean_text( "<script>unclosed secret", 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "" );
+        CHECK( t, sanitize_html_to_clean_text( "<script>a</script </script ", 1536u, res ).ok() );
+        CHECK_STR_EQ( t, res.clean_text, "" );
+    }
+
+    void run_redirect_resolution_tests( TestRun& t )
+    {
+        using light_ai::core::ParsedCuriosityUrl;
+        using light_ai::core::parse_curiosity_https_url;
+        using light_ai::core::resolve_curiosity_redirect_url;
+
+        ParsedCuriosityUrl base{};
+        CHECK( t, parse_curiosity_https_url( "https://en.wikipedia.org/wiki/dir/Start?old=1", base ).ok() );
+
+        ParsedCuriosityUrl out{};
+        CHECK( t, resolve_curiosity_redirect_url( base, "/wiki/Target?a=1#sec", out ).ok() );
+        CHECK_STR_EQ( t, out.host, "en.wikipedia.org" );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/Target?a=1" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "Sub/Page", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/dir/Sub/Page" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "./Next", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/dir/Next" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "../Sibling?q=2", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/Sibling?q=2" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "/../../root", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/root" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "/a/b/..", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/a/" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "/a/b/.", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/a/b/" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "?page=2#top", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/dir/Start?page=2" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "#section", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/dir/Start?old=1" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "//En.Wikipedia.Org/wiki/Proto#frag", out ).ok() );
+        CHECK_STR_EQ( t, out.host, "en.wikipedia.org" );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/Proto" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "//export.arxiv.org:443/abs/1234/../5678", out ).ok() );
+        CHECK_STR_EQ( t, out.host, "export.arxiv.org" );
+        CHECK_STR_EQ( t, out.path_query, "/abs/5678" );
+
+        CHECK( t, resolve_curiosity_redirect_url( base, "//en.wikipedia.org?q=1", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/?q=1" );
+        CHECK( t, resolve_curiosity_redirect_url( base, "/a/b/../", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/a/" );
+        CHECK( t, resolve_curiosity_redirect_url( base, ".", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/dir/" );
+        CHECK( t, resolve_curiosity_redirect_url( base, "..", out ).ok() );
+        CHECK_STR_EQ( t, out.path_query, "/wiki/" );
+
+        ParsedCuriosityUrl aliased = base;
+        CHECK( t, resolve_curiosity_redirect_url( aliased, "../Aliased", aliased ).ok() );
+        CHECK_STR_EQ( t, aliased.path_query, "/wiki/Aliased" );
+        CHECK( t, parse_curiosity_https_url( "https://en.wikipedia.org/", aliased ).ok() );
+        CHECK( t, resolve_curiosity_redirect_url( aliased, "../root", aliased ).ok() );
+        CHECK_STR_EQ( t, aliased.path_query, "/root" );
+    }
+
+    void run_redirect_rejection_tests( TestRun& t )
+    {
+        using light_ai::core::ParsedCuriosityUrl;
+        using light_ai::core::parse_curiosity_https_url;
+        using light_ai::core::resolve_curiosity_redirect_url;
+
+        ParsedCuriosityUrl base{};
+        CHECK( t, parse_curiosity_https_url( "https://en.wikipedia.org/wiki/Start", base ).ok() );
+
+        ParsedCuriosityUrl guard{};
+        guard.host = "sentinel.host";
+        guard.path_query = "/sentinel";
+        guard.port = 443u;
+
+        const std::vector<std::string_view> bad_locs = {
+            "",
+            "http://en.wikipedia.org/wiki/Plain",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "//",
+            "///path",
+            "//:443/path",
+            "//user@en.wikipedia.org/wiki/A",
+            "//en.wikipedia.org:8443/wiki/A",
+            "//127.0.0.1/wiki/A",
+            "//[::1]/wiki/A",
+            "/wiki/has space",
+            "/wiki/cr\r\nlf",
+            R"(/wiki/back\slash)"
+        };
+        for ( const std::string_view loc : bad_locs )
+        {
+            CHECK( t, !resolve_curiosity_redirect_url( base, loc, guard ).ok() );
+        }
+        const std::string too_long = "/" + std::string( 2050u, 'a' );
+        CHECK( t, !resolve_curiosity_redirect_url( base, too_long, guard ).ok() );
+
+        ParsedCuriosityUrl bad_base{};
+        bad_base.host = "";
+        bad_base.path_query = "/";
+        CHECK( t, !resolve_curiosity_redirect_url( bad_base, "/ok", guard ).ok() );
+
+        CHECK_STR_EQ( t, guard.host, "sentinel.host" );
+        CHECK_STR_EQ( t, guard.path_query, "/sentinel" );
+        CHECK_EQ( t, guard.port, 443u );
+    }
+
+    struct RedirectChainState
+    {
+        std::vector<std::string> visited_hosts;
+        std::vector<std::string> visited_paths;
+        int mode = 0;  // 0: relative+proto-rel ok, 1: proto-rel evil, 2: http downgrade
+    };
+
+    Status redirect_chain_fetch_fn(
+        void* const ctx,
+        const std::string_view host,
+        const std::string_view pinned_ip,
+        const uint16_t /*port*/,
+        const std::string_view path_query,
+        const uint32_t /*max_raw_bytes*/,
+        const uint32_t /*timeout_ms*/,
+        const std::atomic<bool>& /*abort_flag*/,
+        light_ai::curiosity::HttpFetchReply& out_reply ) noexcept
+    {
+        auto* const st = static_cast<RedirectChainState*>( ctx );
+        if ( pinned_ip.empty() )
+        {
+            return make_status( Errc::Invalid, "missing_pinned_ip" );
+        }
+        st->visited_hosts.emplace_back( host );
+        st->visited_paths.emplace_back( path_query );
+        if ( st->mode == 1 )
+        {
+            out_reply.http_status = 302u;
+            out_reply.location_header = "//evil.example/steal";
+            return Status{};
+        }
+        if ( st->mode == 2 )
+        {
+            out_reply.http_status = 302u;
+            out_reply.location_header = "http://en.wikipedia.org/wiki/Plain";
+            return Status{};
+        }
+        if ( st->visited_hosts.size() == 1u )
+        {
+            out_reply.http_status = 301u;
+            out_reply.location_header = "../Target?v=1#frag";
+            return Status{};
+        }
+        if ( st->visited_hosts.size() == 2u )
+        {
+            out_reply.http_status = 302u;
+            out_reply.location_header = "//export.arxiv.org/abs/123";
+            return Status{};
+        }
+        out_reply.http_status = 200u;
+        out_reply.body = "<script>if (a < b) { /* ' */ }</script><p>BioAI OK</p>";
+        return Status{};
+    }
+
+    void run_ipc_relative_redirect_tests( TestRun& t )
+    {
+        using light_ai::curiosity::CuriosityWorkerConfig;
+        using light_ai::curiosity::decode_curio_frame;
+        using light_ai::curiosity::handle_fetch_query_request;
+        using light_ai::curiosity::kRejectAllowlistDenied;
+
+        RedirectChainState st{};
+        CuriosityWorkerConfig wcfg{};
+        wcfg.allowlist.allowed_domains = { "en.wikipedia.org", ".arxiv.org" };
+        wcfg.allowlist.max_redirect_hops = 3u;
+        wcfg.skip_dns_for_test = true;
+        wcfg.fetch_fn = &redirect_chain_fetch_fn;
+        wcfg.fetch_ctx = &st;
+
+        ipc::CurioCmdFetchQuery q{};
+        q.topic_hash = 0x55AAu;
+        q.max_clean_chars = 1536u;
+        const std::atomic<bool> no_abort{ false };
+
+        std::vector<uint8_t> resp;
+        CHECK( t, handle_fetch_query_request( wcfg, 50u, q, "https://en.wikipedia.org/wiki/dir/Start", no_abort, resp ).ok() );
+        ipc::CurioHeader hdr{};
+        const uint8_t* payload = nullptr;
+        CHECK( t, decode_curio_frame( resp.data(), resp.size(), hdr, payload ).ok() );
+        CHECK_EQ( t, hdr.msg_type, static_cast<uint16_t>( ipc::CurioMsgType::RespCleanText ) );
+        ipc::CurioRespCleanTextHeader rhdr{};
+        std::memcpy( &rhdr, payload, sizeof( rhdr ) );
+        CHECK_EQ( t, rhdr.redirect_hops, 2u );
+        const std::string_view final_url( reinterpret_cast<const char*>( payload + sizeof( rhdr ) ), rhdr.final_url_bytes );
+        const std::string_view clean_txt(
+            reinterpret_cast<const char*>( payload + sizeof( rhdr ) + rhdr.final_url_bytes ), rhdr.clean_text_bytes );
+        CHECK_STR_EQ( t, final_url, "https://export.arxiv.org/abs/123" );
+        CHECK_STR_EQ( t, clean_txt, "BioAI OK" );
+        CHECK_EQ( t, st.visited_hosts.size(), 3u );
+        CHECK_STR_EQ( t, st.visited_paths[1], "/wiki/Target?v=1" );
+
+        st = RedirectChainState{};
+        st.mode = 1;
+        CHECK( t, handle_fetch_query_request( wcfg, 51u, q, "https://en.wikipedia.org/wiki/Start", no_abort, resp ).ok() );
+        CHECK( t, decode_curio_frame( resp.data(), resp.size(), hdr, payload ).ok() );
+        CHECK_EQ( t, hdr.msg_type, static_cast<uint16_t>( ipc::CurioMsgType::RespRejected ) );
+        ipc::CurioRespRejected rej1{};
+        std::memcpy( &rej1, payload, sizeof( rej1 ) );
+        CHECK_EQ( t, rej1.reject_code, kRejectAllowlistDenied );
+        CHECK_EQ( t, st.visited_hosts.size(), 1u );
+
+        st = RedirectChainState{};
+        st.mode = 2;
+        CHECK( t, handle_fetch_query_request( wcfg, 52u, q, "https://en.wikipedia.org/wiki/Start", no_abort, resp ).ok() );
+        CHECK( t, decode_curio_frame( resp.data(), resp.size(), hdr, payload ).ok() );
+        CHECK_EQ( t, hdr.msg_type, static_cast<uint16_t>( ipc::CurioMsgType::RespRejected ) );
+        ipc::CurioRespRejected rej{};
+        std::memcpy( &rej, payload, sizeof( rej ) );
+        CHECK_EQ( t, rej.reject_code, kRejectAllowlistDenied );
+        CHECK_EQ( t, st.visited_hosts.size(), 1u );
+    }
+
 }  // namespace
 
 void test_curiosity( TestRun& t )
@@ -937,6 +1205,10 @@ void test_curiosity( TestRun& t )
     run_ssrf_ipv4_ipv6_tests( t );
     run_url_and_allowlist_tests( t );
     run_html_sanitizer_tests( t );
+    run_html_sanitizer_fix05a_tests( t );
+    run_redirect_resolution_tests( t );
+    run_redirect_rejection_tests( t );
+    run_ipc_relative_redirect_tests( t );
     run_policy_tests( t );
     run_ipc_end_to_end_tests( t );
     run_adversarial_security_and_abort_tests( t );

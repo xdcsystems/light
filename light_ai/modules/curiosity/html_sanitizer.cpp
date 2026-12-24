@@ -22,6 +22,11 @@ namespace light_ai::curiosity
             return cp == 0x20u || cp == 0x09u || cp == 0x0Au || cp == 0x0Du || cp == 0x0Cu || cp == 0xA0u;
         }
 
+        constexpr bool is_html_tag_delimiter( const char c ) noexcept
+        {
+            return c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+        }
+
         constexpr bool is_blocked_codepoint( const uint32_t cp ) noexcept
         {
             if ( cp <= 0x1Fu || ( cp >= 0x7Fu && cp <= 0x9Fu ) )
@@ -36,12 +41,164 @@ namespace light_ai::curiosity
             return cp > 0x10FFFFu || ( cp >= 0xD800u && cp <= 0xDFFFu );
         }
 
-        bool is_suppressed_tag( const std::string_view tag_lower ) noexcept
+        std::size_t find_tag_end( const std::string_view html, const std::size_t start ) noexcept
+        {
+            char quote = '\0';
+            for ( std::size_t idx = start; idx < html.size(); ++idx )
+            {
+                const char ch = html[idx];
+                if ( quote != '\0' )
+                {
+                    if ( ch == quote )
+                    {
+                        quote = '\0';
+                    }
+                    continue;
+                }
+                if ( ch == '"' || ch == '\'' )
+                {
+                    quote = ch;
+                    continue;
+                }
+                if ( ch == '>' )
+                {
+                    return idx;
+                }
+            }
+            return std::string_view::npos;
+        }
+
+        bool starts_with_ascii_ci(
+            const std::string_view haystack,
+            const std::size_t pos,
+            const std::string_view lower_needle ) noexcept
+        {
+            if ( pos > haystack.size() || haystack.size() - pos < lower_needle.size() )
+            {
+                return false;
+            }
+            for ( std::size_t i = 0u; i < lower_needle.size(); ++i )
+            {
+                if ( to_lower_ascii( haystack[pos + i] ) != lower_needle[i] )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        std::string_view match_suppressed_tag_name(
+            const std::string_view html,
+            const std::size_t name_pos ) noexcept
         {
             constexpr std::array<std::string_view, 7u> suppressed = {
                 "script", "style", "noscript", "svg", "iframe", "object", "template"
             };
-            return std::find( suppressed.begin(), suppressed.end(), tag_lower ) != suppressed.end();
+            for ( const std::string_view tag : suppressed )
+            {
+                if ( starts_with_ascii_ci( html, name_pos, tag ) &&
+                     name_pos + tag.size() < html.size() &&
+                     is_html_tag_delimiter( html[name_pos + tag.size()] ) )
+                {
+                    return tag;
+                }
+            }
+            return {};
+        }
+
+        constexpr bool is_nestable_suppressed_tag( const std::string_view tag_lower ) noexcept
+        {
+            return tag_lower == "template" || tag_lower == "svg" || tag_lower == "object";
+        }
+
+        enum class TagMatchKind : uint8_t
+        {
+            NoMatch,
+            Matched,
+            UnclosedEof
+        };
+
+        TagMatchKind match_delimited_tag_gt(
+            const std::string_view html,
+            const std::size_t lt_pos,
+            const bool is_close,
+            const std::string_view tag_lower,
+            std::size_t& out_gt ) noexcept
+        {
+            if ( is_close && ( lt_pos + 1u >= html.size() || html[lt_pos + 1u] != '/' ) )
+            {
+                return TagMatchKind::NoMatch;
+            }
+            const std::size_t name_pos = lt_pos + ( is_close ? 2u : 1u );
+            if ( !starts_with_ascii_ci( html, name_pos, tag_lower ) )
+            {
+                return TagMatchKind::NoMatch;
+            }
+            const std::size_t after_name = name_pos + tag_lower.size();
+            if ( after_name >= html.size() || !is_html_tag_delimiter( html[after_name] ) )
+            {
+                return TagMatchKind::NoMatch;
+            }
+            const std::size_t gt = is_close ? html.find( '>', after_name ) : find_tag_end( html, after_name );
+            if ( gt == std::string_view::npos )
+            {
+                return TagMatchKind::UnclosedEof;
+            }
+            out_gt = gt;
+            return TagMatchKind::Matched;
+        }
+
+        std::size_t skip_suppressed_subtree(
+            const std::string_view html,
+            const std::size_t body_start,
+            const std::string_view tag_lower ) noexcept
+        {
+            const bool nestable = is_nestable_suppressed_tag( tag_lower );
+            uint32_t depth = 1u;
+            std::size_t scan = body_start;
+            while ( scan < html.size() )
+            {
+                const std::size_t lt = html.find( '<', scan );
+                if ( lt == std::string_view::npos )
+                {
+                    return html.size();
+                }
+                std::size_t gt = 0u;
+                const TagMatchKind close_kind = match_delimited_tag_gt( html, lt, true, tag_lower, gt );
+                if ( close_kind == TagMatchKind::UnclosedEof )
+                {
+                    return html.size();
+                }
+                if ( close_kind == TagMatchKind::Matched )
+                {
+                    --depth;
+                    scan = gt + 1u;
+                    if ( depth == 0u )
+                    {
+                        return scan;
+                    }
+                    continue;
+                }
+                if ( !nestable )
+                {
+                    scan = lt + 1u;
+                    continue;
+                }
+                const TagMatchKind open_kind = match_delimited_tag_gt( html, lt, false, tag_lower, gt );
+                if ( open_kind == TagMatchKind::UnclosedEof )
+                {
+                    return html.size();
+                }
+                if ( open_kind == TagMatchKind::Matched )
+                {
+                    const bool self_closing_svg = ( tag_lower == "svg" && gt > lt + 1u && html[gt - 1u] == '/' );
+                    depth += self_closing_svg ? 0u : 1u;
+                    scan = gt + 1u;
+                    continue;
+                }
+                scan = lt + 1u;
+            }
+            return html.size();
         }
 
         void append_utf8_codepoint( const uint32_t cp, std::string& out ) noexcept
@@ -157,37 +314,7 @@ namespace light_ai::curiosity
             return false;
         }
 
-        std::size_t find_tag_end( const std::string_view html, const std::size_t start ) noexcept
-        {
-            char quote = '\0';
-            for ( std::size_t idx = start; idx < html.size(); ++idx )
-            {
-                const char ch = html[idx];
-                if ( quote != '\0' )
-                {
-                    if ( ch == quote )
-                    {
-                        quote = '\0';
-                    }
-                    continue;
-                }
-                if ( ch == '"' || ch == '\'' )
-                {
-                    quote = ch;
-                    continue;
-                }
-                if ( ch == '>' )
-                {
-                    return idx;
-                }
-            }
-            return std::string_view::npos;
-        }
-
-        void skip_tag_or_comment(
-            const std::string_view html,
-            std::size_t& pos,
-            std::string& suppressed_tag ) noexcept
+        void skip_tag_or_comment( const std::string_view html, std::size_t& pos ) noexcept
         {
             if ( html.substr( pos, 4u ) == "<!--" )
             {
@@ -207,30 +334,17 @@ namespace light_ai::curiosity
                 pos = html.size();
                 return;
             }
-            std::size_t p = pos + 1u;
-            const bool is_close = ( p < gt && html[p] == '/' );
-            if ( is_close )
+            if ( pos + 1u < gt && html[pos + 1u] != '/' )
             {
-                ++p;
-            }
-            std::string tag_lower;
-            while ( p < gt && tag_lower.size() < 16u &&
-                    ( ( html[p] >= 'a' && html[p] <= 'z' ) || ( html[p] >= 'A' && html[p] <= 'Z' ) ||
-                      ( html[p] >= '0' && html[p] <= '9' ) ) )
-            {
-                tag_lower.push_back( to_lower_ascii( html[p] ) );
-                ++p;
+                const std::string_view suppressed = match_suppressed_tag_name( html, pos + 1u );
+                const bool self_closing_svg = ( suppressed == "svg" && gt > pos + 1u && html[gt - 1u] == '/' );
+                if ( !suppressed.empty() && !self_closing_svg )
+                {
+                    pos = skip_suppressed_subtree( html, gt + 1u, suppressed );
+                    return;
+                }
             }
             pos = gt + 1u;
-            if ( suppressed_tag.empty() && !is_close && is_suppressed_tag( tag_lower ) )
-            {
-                suppressed_tag = std::move( tag_lower );
-                return;
-            }
-            if ( !suppressed_tag.empty() && is_close && tag_lower == suppressed_tag )
-            {
-                suppressed_tag.clear();
-            }
         }
 
         void emit_codepoint(
@@ -290,23 +404,17 @@ namespace light_ai::curiosity
         uint32_t cp_count = 0u;
         bool pending_space = false;
         bool truncated = false;
-        std::string suppressed_tag;
         std::size_t pos = 0u;
 
         while ( pos < raw_html.size() && !truncated )
         {
             if ( raw_html[pos] == '<' )
             {
-                skip_tag_or_comment( raw_html, pos, suppressed_tag );
-                if ( suppressed_tag.empty() && cp_count > 0u )
+                skip_tag_or_comment( raw_html, pos );
+                if ( cp_count > 0u )
                 {
                     pending_space = true;
                 }
-                continue;
-            }
-            if ( !suppressed_tag.empty() )
-            {
-                ++pos;
                 continue;
             }
             uint32_t cp = 0u;
