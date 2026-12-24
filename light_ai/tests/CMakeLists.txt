@@ -263,6 +263,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/telemetry/shm_reader.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/http_server.cpp
+    test_learnability_probe.cpp
     test_curiosity.cpp
     ${LIGHT_AI_ROOT}/src/core/ssrf_ip_check.cpp
     ${LIGHT_AI_ROOT}/modules/curiosity/allowlist_config.cpp

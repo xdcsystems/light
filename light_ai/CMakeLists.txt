@@ -329,6 +329,18 @@ target_include_directories(cognitive_kpi_bench PRIVATE include)
 target_link_libraries(cognitive_kpi_bench PRIVATE light_ai::biocore_cpu)
 target_compile_options(cognitive_kpi_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(learnability_probe
+    tools/learnability_probe.cpp
+    src/core/bion_format.cpp
+    src/core/bion_format_v16.cpp
+    src/core/bion_sidecar.cpp
+    src/core/crc32c.cpp
+    src/core/status.cpp
+)
+target_include_directories(learnability_probe PRIVATE include tools)
+target_link_libraries(learnability_probe PRIVATE light_ai::biocore_cpu)
+target_compile_options(learnability_probe PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(sleep_retention_gate
     tools/sleep_retention_gate.cpp
     src/app/memory_index_bridge.cpp

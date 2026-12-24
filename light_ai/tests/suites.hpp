@@ -146,3 +146,4 @@ void test_thermal_sysfs( TestRun& t );
 void test_meminfo_preflight( TestRun& t );
 void test_vision_telemetry_tracker( TestRun& t );
 void test_memory_bridge_reindex_waf( TestRun& t );
+void test_learnability_probe( TestRun& t );
