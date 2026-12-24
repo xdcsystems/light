@@ -1,0 +1,11 @@
+# config/systemd/10-local-soak.conf.example
+# Optional local systemd drop-in for soak runs on CoolPi RK3588 (4 GB):
+#   Install to: /etc/systemd/system/light_ai.service.d/10-local-soak.conf
+#   Then run:   sudo systemctl daemon-reload
+# Keep host-specific NVMe mount paths in this drop-in only; never hardcode them
+# in light_ai.service or tracked repository files. Replace <nvme_soak_dir> with a
+# verified NVMe directory (never / or /dev/mmcblk*; see docs/board_sdk_and_ops.md).
+[Service]
+ReadWritePaths=<nvme_soak_dir> /var/lib/light_ai/clips
+Environment="TMPDIR=<nvme_soak_dir>/tmp"
+TimeoutStopSec=45s

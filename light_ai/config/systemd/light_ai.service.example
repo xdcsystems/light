@@ -1,5 +1,7 @@
 # config/systemd/light_ai.service.example
-# Install to /etc/systemd/system/light_ai.service alongside 10-light-ai-watchdog.conf.
+# Install to /etc/systemd/system/light_ai.service alongside 10-light-ai-watchdog.conf
+# (optional soak drop-in: /etc/systemd/system/light_ai.service.d/10-local-soak.conf;
+# see config/systemd/10-local-soak.conf.example and docs/board_sdk_and_ops.md).
 # Runs light_ai Bio-AI core daemon with Type=notify + WatchdogSec=30s and RT scheduling on Cortex-A76.
 # Deployment note (PF-9 thermal cpufreq): ReadWritePaths opens the mount namespace, while DAC write
 # permission on /sys/devices/system/cpu/cpufreq/policy{4,6}/scaling_max_freq must be granted to group
@@ -24,7 +26,7 @@ LimitRTPRIO=95
 # scripts/isolate_rt.sh on restricts system.slice to Cortex-A55 cores 0-3 (cgroup v2); root light-ai-rt.slice retains Cortex-A76 cores 4-7.
 Slice=light-ai-rt.slice
 AllowedCPUs=0-7
-# CoolPi RK3588 4 GB budget: 1150M + 1600M (voice) + 64M (curiosity) + 24M (telemetry) = 2838M <= 2.8 GiB.
+# CoolPi 4 GB 5-unit cap: 1150M + 1600M (voice) + 64M (curiosity) + 24M (telemetry) + 24M (nvme-retention) = 2862M <= 2867.20 MiB.
 MemoryMax=1150M
 MemorySwapMax=0
 OOMScoreAdjust=-500
