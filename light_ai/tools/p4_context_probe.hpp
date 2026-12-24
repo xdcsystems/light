@@ -294,9 +294,10 @@ inline learnability_probe::P4SituationStats eval_p4_context_situation(
             ++hist[idx];
         }
     }
-    const auto best_it = std::max_element( hist.begin(), hist.end() );
+    const std::array<uint32_t, learnability_probe::kBgActionDirectiveCount>::const_iterator best_it =
+        std::max_element( hist.cbegin(), hist.cend() );
     sit.mode_action = static_cast<core::BgActionDirective>(
-        static_cast<uint8_t>( std::distance( hist.begin(), best_it ) ) );
+        static_cast<uint8_t>( std::distance( hist.cbegin(), best_it ) ) );
     if ( trials > 0u )
     {
         sit.rate = static_cast<double>( sit.hits ) / static_cast<double>( trials );
@@ -508,9 +509,9 @@ inline void format_p4_context_json( const P4ContextReport& rep,
        << "    \"rule_reversal_pass_count\": " << rep.rule_reversal_pass_count << ",\n"
        << "    \"control_invalid\": " << learnability_probe::json_bool( rep.control_invalid ) << ",\n"
        << "    \"passed\": " << learnability_probe::json_bool( rep.overall_pass ) << ",\n"
-       << "    \"verdict\": \"" << verdict_label( rep ) << "\"\n  },\n"
+       << R"(    "verdict": ")" << verdict_label( rep ) << "\"\n  },\n"
        << "  \"p4_legacy\": {\n"
-       << "    \"note\": \"" << kLegacyUnpassableNote << "\",\n"
+       << R"(    "note": ")" << kLegacyUnpassableNote << "\",\n"
        << "    \"stn_brake_fired\": " << learnability_probe::json_bool( rep.p4_legacy.final_stn_brake_fired ) << ",\n"
        << "    \"s0\": ";
     learnability_probe::write_p4_sit_json( os, rep.p4_legacy.sit0 );
