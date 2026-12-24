@@ -101,6 +101,9 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 - **RGA (`librga 1.10.6`):** Explicit color space (`IM_YUV_TO_RGB_BT601_FULL` for JPEG, `Bt601Limited`/`Bt709Limited` for H.264);
   `dma32` for `RGA2` and dedicated RGB888 aux buffer for crops `< 68 px`; order draw-to-RGA via `GpuBoxDrawer::sync_cpu()`.
+- **FOA (`FoaController` in `pipeline.cpp`):** Telemetry-only post-inference (`step_foa_from_frame` runs in `publish_oldest` using
+  current-frame detections/tracks and real 8x8 sparse BT.601 `frame_luma` over `view.lb` with read-only `DmaSync`+`cache_drop`);
+  pre-inference RGA foveated cropping (`resize_to_y8` -> `RetinaTemporalDiff` + `crop_resize`) is deferred to `PR-INT-*`.
 - **MPP (`MppDecoder` / `MppH264Decoder`):** Strip task metas before/after `mpi_->reset()`, release holders before `mpp_destroy()`, use
   copy-path `mpp_put_packet`, `RK_S64` for `MPP_SET_OUTPUT_TIMEOUT`, and never call blocking `reset()` on the RT frame thread.
 - **RT-Linux & cgroup v2:** `configure_rt_allocator()` before first thread, `mlockall`, `prefault_current_thread_stack(128 KiB)` per RT
@@ -112,8 +115,8 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-FIX-05b` (Next) -> `PR-INT-01..N` -> `PR-W8-01..05` (Wave 8):** `frame_luma`/FOA (`PR-FIX-05b`),
-   Wave 7 production wiring, and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
+1. **`PR-INT-01..N` (Next) -> `PR-W8-01..05` (Wave 8):** Wave 7 production binary wiring (incl. Y8 retina / pre-inference FOA)
+   and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
 2. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
    restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
 
@@ -121,6 +124,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-24 | `PR-FIX-05b` | Real sparse BT.601 `frame_luma` in `pipeline.cpp` + explicit telemetry-only FOA status |
 | 2026-12-24 | `PR-FIX-05a` | Curiosity HTML sanitizer suppressed-tag fix + RFC 3986 relative/protocol-relative redirects |
 | 2026-12-24 | `PR-OPS-03` | Isolated OpenSSL 3.5 LTS (`--only openssl3`, `--openssldir=/etc/ssl`), `audit_licenses.sh` & tests |
 | 2026-12-24 | `PR-OPS-02` | Soak drop-in `10-local-soak.conf.example`, NVMe retention deploy runbook & `MemoryMax=24M` |
