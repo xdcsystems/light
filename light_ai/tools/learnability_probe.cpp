@@ -9,9 +9,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +21,7 @@
 #include "biocore/gen0_seed.hpp"
 #include "core/bion_format.hpp"
 #include "core/file_io.hpp"
+#include "core/perf_clock.hpp"
 #include "gen0_seed_cli.hpp"
 #include "learnability_probe_lib.hpp"
 
@@ -34,6 +37,8 @@ constexpr std::size_t kMaxDoubleTokenLen = 63u;
 struct CliOptions
 {
     std::string bion_path;
+    std::string json_out_path;
+    std::string commit { "unknown" };
     uint64_t gen0_seed { 0x2026122400000001uLL };
     learnability_probe::ProbeConfig cfg {};
     bool use_bion_file { false };
@@ -96,6 +101,10 @@ bool apply_value_opt( const std::string_view arg, const std::string_view val, Cl
     {
         return parse_u32_opt( val, out.cfg.trials );
     }
+    if ( arg == "--warmup-ticks" )
+    {
+        return parse_u32_opt( val, out.cfg.warmup_ticks );
+    }
     if ( arg == "--ticks-per-trial" )
     {
         return parse_u32_opt( val, out.cfg.ticks_per_trial );
@@ -107,6 +116,16 @@ bool apply_value_opt( const std::string_view arg, const std::string_view val, Cl
     if ( arg == "--input-na" )
     {
         return parse_double_opt( val, out.cfg.input_current_na );
+    }
+    if ( arg == "--json-out" )
+    {
+        out.json_out_path = std::string( val );
+        return !out.json_out_path.empty();
+    }
+    if ( arg == "--commit" )
+    {
+        out.commit = std::string( val );
+        return !out.commit.empty();
     }
     return false;
 }
@@ -142,7 +161,45 @@ bool parse_cli( const int argc, char* const* const argv, CliOptions& out )
 void print_usage( std::ostream& os )
 {
     os << "Usage: learnability_probe [--bion <gen0_copy.bion> | --seed <u64>] "
-       << "[--trials N] [--ticks-per-trial T] [--bias-na X] [--input-na X] [--strict-exit]\n";
+       << "[--trials N] [--warmup-ticks W] [--ticks-per-trial T] "
+       << "[--bias-na X] [--input-na X] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
+}
+
+std::string format_seed_hex( const uint64_t seed )
+{
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::setfill( '0' ) << std::setw( 16 ) << seed;
+    return oss.str();
+}
+
+int load_or_build_gen0_bytes( const CliOptions& opts, std::vector<uint8_t>& out_bytes )
+{
+    if ( opts.use_bion_file )
+    {
+        if ( learnability_probe::is_forbidden_ab_slot_path( opts.bion_path ) )
+        {
+            std::cerr << "error: refusing to open A/B slot path directly; pass a copy of gen-0\n";
+            return kExitBadCli;
+        }
+        const Status rd = core::read_file_bytes(
+            opts.bion_path, out_bytes, sizeof( bion::HeaderV15 ), kMaxBionLoadBytes );
+        if ( !rd.ok() )
+        {
+            std::cerr << "error: failed to read bion copy: " << rd << "\n";
+            return kExitErr;
+        }
+        return kExitOk;
+    }
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = opts.gen0_seed;
+    biocore::Gen0SeedResult sres {};
+    const Status gen_st = biocore::build_gen0_seed_bion( scfg, out_bytes, sres );
+    if ( !gen_st.ok() )
+    {
+        std::cerr << "error: failed to build gen-0 seed copy: " << gen_st << "\n";
+        return kExitErr;
+    }
+    return kExitOk;
 }
 
 void print_p1_section( std::ostream& os, const learnability_probe::ProbeReport& rep )
@@ -151,7 +208,8 @@ void print_p1_section( std::ostream& os, const learnability_probe::ProbeReport& 
     for ( const auto& pt : rep.p1.points )
     {
         os << "  w=" << pt.weight << " -> mean=" << pt.stats.mean << " sd=" << pt.stats.stddev
-           << " ci95=[" << pt.stats.ci95_low << ", " << pt.stats.ci95_high << "] n=" << pt.stats.n << "\n";
+           << " ci95=[" << pt.stats.ci95_low << ", " << pt.stats.ci95_high
+           << "] in_mean=" << pt.input_stats.mean << " n=" << pt.stats.n << "\n";
     }
     os << "  P1_VERDICT: " << pass_fail_label( rep.p1.pass )
        << " (strictly_monotonic=" << flag_bit( rep.p1.strictly_monotonic )
@@ -162,9 +220,11 @@ void print_p2_section( std::ostream& os, const learnability_probe::P2Report& p2 
 {
     os << "[P2] Weight Shift 0.45 -> 0.49 (bias=" << p2.bias_na << " nA, n=" << p2.stats_045.n << "):\n";
     os << "  w=0.45 -> mean=" << p2.stats_045.mean << " ci95=["
-       << p2.stats_045.ci95_low << ", " << p2.stats_045.ci95_high << "]\n";
+       << p2.stats_045.ci95_low << ", " << p2.stats_045.ci95_high
+       << "] in_mean=" << p2.input_stats_045.mean << "\n";
     os << "  w=0.49 -> mean=" << p2.stats_049.mean << " ci95=["
-       << p2.stats_049.ci95_low << ", " << p2.stats_049.ci95_high << "]\n";
+       << p2.stats_049.ci95_low << ", " << p2.stats_049.ci95_high
+       << "] in_mean=" << p2.input_stats_049.mean << "\n";
     os << "  P2_VERDICT: " << pass_fail_label( p2.pass )
        << " (ci_disjoint=" << flag_bit( p2.ci_disjoint )
        << " mean_increased=" << flag_bit( p2.mean_increased ) << ")\n\n";
@@ -178,11 +238,13 @@ void print_p3_section( std::ostream& os, const learnability_probe::P3Report& p3 
         const char* const info_tag = pt.informational_only ? " [info]" : "";
         os << "  bias=" << pt.bias_na << " nA" << info_tag
            << ": no_stim_spikes=" << pt.no_stim_spikes
+           << " no_stim_in=" << pt.no_stim_input_spikes
            << " silent=" << flag_bit( pt.silent_without_stim )
            << " p1_pass=" << flag_bit( pt.p1.pass )
            << " p1_nd=" << flag_bit( pt.p1.non_decreasing )
            << " p2_pass=" << flag_bit( pt.p2.pass )
-           << " m045=" << pt.p2.stats_045.mean << " m049=" << pt.p2.stats_049.mean << "\n";
+           << " m045=" << pt.p2.stats_045.mean << " m049=" << pt.p2.stats_049.mean
+           << " in045=" << pt.p2.input_stats_045.mean << " in049=" << pt.p2.input_stats_049.mean << "\n";
     }
     os << "  P3_VERDICT: " << pass_fail_label( p3.pass );
     if ( p3.pass )
@@ -196,6 +258,7 @@ void print_p4_section( std::ostream& os, const learnability_probe::P4Report& p4 
 {
     os << "[P4] BG Channel Selection (" << p4.updates_performed
        << " alternating bg_cognitive_arbiter_step updates, no hints; eval w/o updates, threshold>=0.90):\n"
+       << "  note: P4 evaluation repeats an identical deterministic call (Wilson 95% CI is degenerate)\n"
        << "  after_updates: go0=" << p4.final_go0 << " go1=" << p4.final_go1
        << " gpi0=" << p4.final_gpi0 << " gpi1=" << p4.final_gpi1
        << " stn_brake=" << flag_bit( p4.final_stn_brake_fired ) << "\n";
@@ -211,16 +274,40 @@ void print_p4_section( std::ostream& os, const learnability_probe::P4Report& p4 
     os << "  P4_VERDICT: " << pass_fail_label( p4.pass ) << "\n";
 }
 
-void print_report( std::ostream& os, const learnability_probe::ProbeReport& rep )
+void print_report( std::ostream& os,
+                   const learnability_probe::ProbeReport& rep,
+                   const learnability_probe::ProbeConfig& cfg,
+                   const learnability_probe::ProbeJsonMeta& meta )
 {
     os << std::fixed << std::setprecision( 4 );
     os << "PR-PROBE-01 Learnability Probe (da_stdp_gate=0, A/B slots untouched)\n";
+    os << "Meta: commit=" << meta.commit << " seed=" << meta.seed
+       << " gen0_sha256=" << meta.gen0_sha256
+       << " warmup_ticks=" << cfg.warmup_ticks
+       << " ticks_per_trial=" << cfg.ticks_per_trial
+       << " duration_sec=" << meta.duration_sec << "\n";
     os << "Topology: neurons=" << rep.active_neurons << " synapses=" << rep.active_synapses
        << " target_exc_synapses=" << rep.target_exc_synapses << "\n\n";
     print_p1_section( os, rep );
     print_p2_section( os, rep.p2 );
     print_p3_section( os, rep.p3 );
     print_p4_section( os, rep.p4 );
+}
+
+bool write_json_file( const std::string& path,
+                      const learnability_probe::ProbeReport& rep,
+                      const learnability_probe::ProbeConfig& cfg,
+                      const learnability_probe::ProbeJsonMeta& meta )
+{
+    std::ofstream ofs( path, std::ios::binary | std::ios::trunc );
+    if ( !ofs.is_open() )
+    {
+        return false;
+    }
+    learnability_probe::format_learnability_json( rep, cfg, meta, ofs );
+    ofs.flush();
+    ofs.close();
+    return ofs.good();
 }
 
 }  // namespace
@@ -239,33 +326,12 @@ int main( const int argc, char* const* const argv )
         return kExitOk;
     }
 
+    const PerfClock::time_point t0 = PerfClock::now();
     std::vector<uint8_t> gen0_bytes;
-    if ( opts.use_bion_file )
+    const int load_rc = load_or_build_gen0_bytes( opts, gen0_bytes );
+    if ( load_rc != kExitOk )
     {
-        if ( learnability_probe::is_forbidden_ab_slot_path( opts.bion_path ) )
-        {
-            std::cerr << "error: refusing to open A/B slot path directly; pass a copy of gen-0\n";
-            return kExitBadCli;
-        }
-        const Status rd = core::read_file_bytes(
-            opts.bion_path, gen0_bytes, sizeof( bion::HeaderV15 ), kMaxBionLoadBytes );
-        if ( !rd.ok() )
-        {
-            std::cerr << "error: failed to read bion copy: " << rd << "\n";
-            return kExitErr;
-        }
-    }
-    if ( !opts.use_bion_file )
-    {
-        biocore::Gen0SeedConfig scfg {};
-        scfg.seed = opts.gen0_seed;
-        biocore::Gen0SeedResult sres {};
-        const Status gen_st = biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres );
-        if ( !gen_st.ok() )
-        {
-            std::cerr << "error: failed to build gen-0 seed copy: " << gen_st << "\n";
-            return kExitErr;
-        }
+        return load_rc;
     }
 
     learnability_probe::ProbeReport rep {};
@@ -275,7 +341,20 @@ int main( const int argc, char* const* const argv )
         std::cerr << "error: probe execution failed: " << st << "\n";
         return kExitErr;
     }
-    print_report( std::cout, rep );
+
+    learnability_probe::ProbeJsonMeta meta {};
+    meta.commit = opts.commit;
+    meta.gen0_sha256 = learnability_probe::sha256_hex( gen0_bytes.data(), gen0_bytes.size() );
+    meta.seed = opts.use_bion_file ? std::string( "file" ) : format_seed_hex( opts.gen0_seed );
+    meta.duration_ms = ms_since( t0 );
+    meta.duration_sec = meta.duration_ms / 1000.0;
+
+    if ( !opts.json_out_path.empty() && !write_json_file( opts.json_out_path, rep, opts.cfg, meta ) )
+    {
+        std::cerr << "error: failed to write json report: " << opts.json_out_path << "\n";
+        return kExitErr;
+    }
+    print_report( std::cout, rep, opts.cfg, meta );
     if ( opts.strict_exit && ( !rep.p1.pass || !rep.p2.pass || !rep.p3.pass || !rep.p4.pass ) )
     {
         return kExitErr;
