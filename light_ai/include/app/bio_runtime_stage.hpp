@@ -259,7 +259,10 @@ namespace light_ai::app
         void record_rt_jitter_ms( float wake_jitter_ms ) noexcept;
         biocore::FastStepConfig make_tick_step_config( uint64_t mono_ns, bool& out_slow_stdp_due ) const noexcept;
         void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
+        void pause_bg_arbiter_state() noexcept;
+        void commit_bg_arbiter_outcome( const Status& st, const biocore::BgArbiterStepResult& res ) noexcept;
         void step_bg_arbiter_tick() noexcept;
+        void fill_thermal_snapshot( ipc::TelemetrySnapshotShm& snap ) noexcept;
         void fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
                                            uint64_t mono_ns,
                                            uint64_t brain_inject_ns,
