@@ -14,6 +14,7 @@
 #include "biocore/gen0_seed.hpp"
 #include "check.hpp"
 #include "learnability_probe_lib.hpp"
+#include "p4_context_probe.hpp"
 #include "suites.hpp"
 
 namespace
@@ -469,6 +470,90 @@ void test_modes_and_seed_determinism( TestRun& t )
     CHECK( t, oss.str().find( R"("stddev":null)" ) != std::string::npos );
 }
 
+
+void test_p4_context_probe_and_controls( TestRun& t )
+{
+    // 1. BgState ABI must remain 208 bytes.
+    CHECK_EQ( t, sizeof( biocore::BgState ), 208u );
+
+    // 2. Determinism: same seed gives bit-identical results across all modes.
+    const uint64_t seed0 = p4_context_probe::kPredefinedSeeds[0];
+    const p4_context_probe::P4ContextSeedResult r1 =
+        p4_context_probe::run_p4_context_seed( seed0, p4_context_probe::kTrainUpdates,
+                                               p4_context_probe::kEvalTrialsPerSit );
+    const p4_context_probe::P4ContextSeedResult r2 =
+        p4_context_probe::run_p4_context_seed( seed0, p4_context_probe::kTrainUpdates,
+                                               p4_context_probe::kEvalTrialsPerSit );
+    CHECK_EQ( t, r1.context.sit0.hits, r2.context.sit0.hits );
+    CHECK_EQ( t, r1.context.sit1.hits, r2.context.sit1.hits );
+    CHECK_EQ( t, r1.no_context.sit0.hits, r2.no_context.sit0.hits );
+    CHECK_EQ( t, r1.no_context.sit1.hits, r2.no_context.sit1.hits );
+    CHECK_EQ( t, r1.random_reward.sit0.hits, r2.random_reward.sit0.hits );
+    CHECK_EQ( t, r1.random_reward.sit1.hits, r2.random_reward.sit1.hits );
+    CHECK_EQ( t, r1.rule_reversal.sit0.hits, r2.rule_reversal.sit0.hits );
+    CHECK_EQ( t, r1.rule_reversal.sit1.hits, r2.rule_reversal.sit1.hits );
+
+    // 3. Full 20-seed predefined suite: 20/20 PASS, controls < 2, P4_LEGACY == 0/100 & 0/100.
+    const std::vector<uint64_t> seeds = p4_context_probe::default_predefined_seeds();
+    CHECK_EQ( t, seeds.size(), 20u );
+    p4_context_probe::P4ContextReport rep {};
+    CHECK( t, p4_context_probe::run_p4_context_suite(
+                  seeds, p4_context_probe::kTrainUpdates, p4_context_probe::kEvalTrialsPerSit, rep ).ok() );
+    CHECK_EQ( t, rep.seeds.size(), 20u );
+    CHECK_EQ( t, rep.context_pass_count, 20u );
+    CHECK( t, rep.no_context_pass_count < p4_context_probe::kInvalidControlMinSeeds );
+    CHECK( t, rep.random_reward_pass_count < p4_context_probe::kInvalidControlMinSeeds );
+    CHECK( t, !rep.control_invalid );
+    CHECK( t, rep.overall_pass );
+    CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "PASS" ) );
+
+    // P4_LEGACY must still report 0/100 and 0/100 with STN brake fired (kQuietWatch).
+    CHECK_EQ( t, rep.p4_legacy.sit0.hits, 0u );
+    CHECK_EQ( t, rep.p4_legacy.sit0.trials, 100u );
+    CHECK_EQ( t, rep.p4_legacy.sit1.hits, 0u );
+    CHECK_EQ( t, rep.p4_legacy.sit1.trials, 100u );
+    CHECK( t, rep.p4_legacy.final_stn_brake_fired );
+    CHECK_EQ( t, static_cast<int>( rep.p4_legacy.sit0.mode_action ),
+              static_cast<int>( core::BgActionDirective::kQuietWatch ) );
+
+    // 4. Invalid-control verdict & fail-closed error path (zero output mutation).
+    p4_context_probe::P4ContextReport inv_rep = rep;
+    inv_rep.control_invalid = true;
+    inv_rep.overall_pass = false;
+    CHECK_EQ( t, std::string( p4_context_probe::verdict_label( inv_rep ) ), std::string( "INVALID_CONTROL" ) );
+
+    p4_context_probe::P4ContextReport untouched {};
+    untouched.context_pass_count = 7u;
+    CHECK( t, !p4_context_probe::run_p4_context_suite( {}, 500u, 100u, untouched ).ok() );
+    CHECK( t, !p4_context_probe::run_p4_context_suite( seeds, 0u, 100u, untouched ).ok() );
+    CHECK( t, !p4_context_probe::run_p4_context_suite( seeds, 500u, 0u, untouched ).ok() );
+    CHECK_EQ( t, untouched.context_pass_count, 7u );
+
+    // 5. Text & JSON formatting (required labels + bridge 256 KiB budget).
+    p4_context_probe::P4ContextJsonMeta meta {};
+    meta.commit = "testsha";
+    meta.duration_ms = 12.5;
+    meta.duration_sec = 0.0125;
+    std::ostringstream txt_oss;
+    p4_context_probe::format_p4_context_text( txt_oss, rep, meta );
+    const std::string txt_out = txt_oss.str();
+    CHECK( t, txt_out.find( "P4_LEGACY:" ) != std::string::npos );
+    CHECK( t, txt_out.find( "unpassable by construction" ) != std::string::npos );
+    CHECK( t, txt_out.find( "P4_CONTEXT_VERDICT: PASS" ) != std::string::npos );
+
+    std::ostringstream json_oss;
+    p4_context_probe::format_p4_context_json( rep, meta, json_oss );
+    const std::string json_out = json_oss.str();
+    CHECK( t, json_out.find( R"("probe": "PR-PROBE-04")" ) != std::string::npos );
+    CHECK( t, json_out.find( R"("commit": "testsha")" ) != std::string::npos );
+    CHECK( t, json_out.find( R"("seed":"0x)" ) != std::string::npos );
+    CHECK( t, json_out.find( R"("")" ) == std::string::npos );
+    CHECK( t, json_out.find( R"("bg_state_bytes": 208)" ) != std::string::npos );
+    CHECK( t, json_out.find( R"("p4_legacy":)" ) != std::string::npos );
+    CHECK( t, json_out.find( "unpassable by construction" ) != std::string::npos );
+    CHECK( t, json_out.size() < 65536u );
+}
+
 }  // namespace
 
 void test_learnability_probe( TestRun& t )
@@ -480,4 +565,5 @@ void test_learnability_probe( TestRun& t )
     test_synaptic_decay_invariance_and_rollback( t );
     test_axial_conductance_and_rollback_n2( t );
     test_modes_and_seed_determinism( t );
+    test_p4_context_probe_and_controls( t );
 }

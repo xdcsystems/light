@@ -24,6 +24,7 @@
 #include "core/perf_clock.hpp"
 #include "gen0_seed_cli.hpp"
 #include "learnability_probe_lib.hpp"
+#include "p4_context_probe.hpp"
 
 namespace
 {
@@ -42,6 +43,7 @@ struct CliOptions
     uint64_t gen0_seed { 0x2026122400000001uLL };
     learnability_probe::ProbeConfig cfg {};
     bool use_bion_file { false };
+    bool p4_context_only { false };
     bool strict_exit { false };
     bool help { false };
 };
@@ -248,6 +250,11 @@ bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
             out.cfg.async_input_enabled = true;
             continue;
         }
+        if ( arg == "--p4-context-only" )
+        {
+            out.p4_context_only = true;
+            continue;
+        }
         if ( ( i + 1 ) >= argc )
         {
             return false;
@@ -278,7 +285,7 @@ void print_usage( std::ostream& os )
        << "[--bias-na X] [--input-na X] [--tau-syn-ms X] [--g-axial X] "
        << "[--async-input] [--async-spread X] [--async-max-delay-ms X] [--async-seed <u64>] "
        << "[--noise-sigma-na X] [--noise-tau-ms X] [--noise-update-ticks N] [--noise-pre-ticks N] "
-       << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
+       << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--p4-context-only] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
 std::string format_seed_hex( const uint64_t seed )
@@ -504,6 +511,52 @@ bool write_json_file( const std::string& path,
     return ofs.good();
 }
 
+bool write_p4_context_json_file( const std::string& path,
+                                 const p4_context_probe::P4ContextReport& rep,
+                                 const p4_context_probe::P4ContextJsonMeta& meta )
+{
+    std::ofstream ofs( path, std::ios::binary | std::ios::trunc );
+    if ( !ofs.is_open() )
+    {
+        return false;
+    }
+    p4_context_probe::format_p4_context_json( rep, meta, ofs );
+    ofs.flush();
+    ofs.close();
+    return ofs.good();
+}
+
+int run_p4_context_only_mode( const CliOptions& opts )
+{
+    const PerfClock::time_point t0 = PerfClock::now();
+    const std::vector<uint64_t> seeds = opts.cfg.extra_seeds.empty()
+                                            ? p4_context_probe::default_predefined_seeds()
+                                            : opts.cfg.extra_seeds;
+    p4_context_probe::P4ContextReport rep {};
+    const Status st = p4_context_probe::run_p4_context_suite(
+        seeds, p4_context_probe::kTrainUpdates, p4_context_probe::kEvalTrialsPerSit, rep );
+    if ( !st.ok() )
+    {
+        std::cerr << "error: p4_context probe failed: " << st << "\n";
+        return kExitErr;
+    }
+    p4_context_probe::P4ContextJsonMeta meta {};
+    meta.commit = opts.commit;
+    meta.duration_ms = ms_since( t0 );
+    meta.duration_sec = meta.duration_ms / 1000.0;
+    if ( !opts.json_out_path.empty() && !write_p4_context_json_file( opts.json_out_path, rep, meta ) )
+    {
+        std::cerr << "error: failed to write json report: " << opts.json_out_path << "\n";
+        return kExitErr;
+    }
+    p4_context_probe::format_p4_context_text( std::cout, rep, meta );
+    if ( opts.strict_exit && !rep.overall_pass )
+    {
+        return kExitErr;
+    }
+    return kExitOk;
+}
+
 }  // namespace
 
 int main( const int argc, char* const* const argv )
@@ -523,6 +576,10 @@ int main( const int argc, char* const* const argv )
     {
         std::cerr << "error: refusing to write json output to production A/B slot path\n";
         return kExitBadCli;
+    }
+    if ( opts.p4_context_only )
+    {
+        return run_p4_context_only_mode( opts );
     }
 
     const PerfClock::time_point t0 = PerfClock::now();
