@@ -115,7 +115,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-INT-01..N` (Next) -> `PR-W8-01..05` (Wave 8):** Wave 7 production binary wiring (incl. Y8 retina / pre-inference FOA)
+1. **`PR-INT-02..N` (Next, `01` done) -> `PR-W8-01..05` (Wave 8):** Wave 7 binary wiring (incl. Y8 retina / pre-inference FOA)
    and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
 2. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
    restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
@@ -124,6 +124,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-24 | `PR-INT-01` | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (STN/ACC brake, 0 ABI) |
 | 2026-12-24 | `PR-FIX-05b` | Real sparse BT.601 `frame_luma` in `pipeline.cpp` + explicit telemetry-only FOA status |
 | 2026-12-24 | `PR-FIX-05a` | Curiosity HTML sanitizer suppressed-tag fix + RFC 3986 relative/protocol-relative redirects |
 | 2026-12-24 | `PR-OPS-03` | Isolated OpenSSL 3.5 LTS (`--only openssl3`, `--openssldir=/etc/ssl`), `audit_licenses.sh` & tests |

@@ -817,6 +817,37 @@ namespace biocore
             return sleep_phase_c_commit();
         }
 
+        Status BioEngine::step_bg_arbiter_locked( const BgArbiterConfig& cfg,
+                                                  const BgArbiterInput& in,
+                                                  SbfTimingState& sbf,
+                                                  BgArbiterStepResult& out,
+                                                  const bool use_backend_rpe ) noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return make_status( Errc::Failed, "BioEngine::step_bg_arbiter_locked: lock failed" );
+            }
+            if ( !initialized_ || backend_ == nullptr )
+            {
+                return make_status( Errc::Failed, "BioEngine::step_bg_arbiter_locked: not initialized" );
+            }
+            if ( faulted_.load( std::memory_order_acquire ) )
+            {
+                return make_status( Errc::Failed, "BioEngine::step_bg_arbiter_locked: engine faulted" );
+            }
+            if ( phase_.load( std::memory_order_acquire ) != SleepPhase::kIdle )
+            {
+                return make_status( Errc::Busy, "BioEngine::step_bg_arbiter_locked: sleep consolidation active" );
+            }
+            BgArbiterInput eff_in = in;
+            if ( use_backend_rpe )
+            {
+                eff_in.rpe = has_pending_social_da_ ? pending_social_da_ : backend_->bg_state().rpe;
+            }
+            return bg_cognitive_arbiter_step( cfg, eff_in, backend_->bg_state(), sbf, out );
+        }
+
         Status BioEngine::export_bion_v15_locked( const uint64_t generation_id,
                                                   const uint64_t timestamp_ns,
                                                   std::vector<uint8_t>& out ) noexcept
