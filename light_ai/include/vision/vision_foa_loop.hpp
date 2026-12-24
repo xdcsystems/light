@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 #include "core/geometry.hpp"
@@ -28,6 +29,7 @@ namespace light_ai::vision
 inline constexpr double kFoaDefaultPlantTauMs = 10.0;
 inline constexpr double kFoaGainSafetyFactor = 0.5;
 inline constexpr double kFoaMaxCycleLatencyMs = 90.0;
+inline constexpr std::size_t kFoaLumaGridAxis = 8u;
 inline constexpr double kFoaOscSampleRateHz = 100.0;
 inline constexpr double kFoaOscDefaultThresholdDb = 6.0;
 inline constexpr double kFoaOscDefaultAmpFloor = 0.05;
@@ -310,5 +312,23 @@ private:
     bool has_stepped_ = false;
     bool initialized_ = false;
 };
+
+// Deterministic centered sample coordinate along one ROI axis for sparse luma estimation.
+// Requires origin >= 0, extent > 0, idx < kFoaLumaGridAxis.
+int foa_luma_sample_coord( int origin, int extent, std::size_t idx ) noexcept;
+
+// Estimates normalized full-range BT.601 luma in [0.0f, 1.0f] from an RGB888 buffer by
+// sampling a deterministic kFoaLumaGridAxis x kFoaLumaGridAxis grid strictly inside
+// [roi_left, roi_left + roi_w) x [roi_top, roi_top + roi_h) (excluding letterbox bars).
+// Zero heap allocations, zero pixel copies. Returns clamped fallback_luma on null, empty,
+// or out-of-bounds buffer/ROI geometry.
+float estimate_rgb888_luma_sparse( const uint8_t* data,
+                                   std::size_t size_bytes,
+                                   std::size_t stride_bytes,
+                                   int roi_left,
+                                   int roi_top,
+                                   int roi_w,
+                                   int roi_h,
+                                   float fallback_luma = 0.5f ) noexcept;
 
 }  // namespace light_ai::vision

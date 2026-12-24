@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -474,6 +475,119 @@ void test_ac10_n4_multiaxis_oscillation_and_recovery( TestRun& t )
         run_oscillation_mode( t, cfg, mode );
 }
 
+void fill_rgb888_rect( std::vector<uint8_t>& buf,
+                       std::size_t stride_bytes,
+                       int left,
+                       int top,
+                       int w,
+                       int h,
+                       uint8_t r,
+                       uint8_t g,
+                       uint8_t b )
+{
+    for ( int y = top; y < top + h; ++y )
+    {
+        uint8_t* row = buf.data() + static_cast<std::size_t>( y ) * stride_bytes;
+        for ( int x = left; x < left + w; ++x )
+        {
+            uint8_t* px = row + static_cast<std::size_t>( x ) * 3u;
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+        }
+    }
+}
+
+void test_sparse_rgb888_luma_values_and_letterbox( TestRun& t )
+{
+    using light_ai::vision::estimate_rgb888_luma_sparse;
+    constexpr int w = 64;
+    constexpr int h = 64;
+    // Padded row stride (64 * 3 = 192 -> 208 bytes, 16 bytes of 0xFF padding per row).
+    constexpr std::size_t stride = 208u;
+    std::vector<uint8_t> buf( static_cast<std::size_t>( h ) * stride, 0xFFu );
+
+    // Black frame -> exact 0.0f despite 0xFF stride padding.
+    fill_rgb888_rect( buf, stride, 0, 0, w, h, 0u, 0u, 0u );
+    CHECK( t, estimate_rgb888_luma_sparse( buf.data(), buf.size(), stride, 0, 0, w, h ) == 0.0f );
+
+    // White frame -> exact 1.0f.
+    fill_rgb888_rect( buf, stride, 0, 0, w, h, 255u, 255u, 255u );
+    CHECK( t, estimate_rgb888_luma_sparse( buf.data(), buf.size(), stride, 0, 0, w, h ) == 1.0f );
+
+    // Pure R / G / B verify BT.601 weights (77, 150, 29) / 256.
+    fill_rgb888_rect( buf, stride, 0, 0, w, h, 255u, 0u, 0u );
+    CHECK( t, std::fabs( estimate_rgb888_luma_sparse( buf.data(), buf.size(), stride, 0, 0, w, h ) -
+                         ( 77.0f / 256.0f ) ) < 1e-5f );
+    fill_rgb888_rect( buf, stride, 0, 0, w, h, 0u, 255u, 0u );
+    CHECK( t, std::fabs( estimate_rgb888_luma_sparse( buf.data(), buf.size(), stride, 0, 0, w, h ) -
+                         ( 150.0f / 256.0f ) ) < 1e-5f );
+    fill_rgb888_rect( buf, stride, 0, 0, w, h, 0u, 0u, 255u );
+    CHECK( t, std::fabs( estimate_rgb888_luma_sparse( buf.data(), buf.size(), stride, 0, 0, w, h ) -
+                         ( 29.0f / 256.0f ) ) < 1e-5f );
+
+    // Letterbox isolation: bright 200-gray bars outside [8, 56) x [16, 48), dark (4,4,4) inside.
+    fill_rgb888_rect( buf, stride, 0, 0, w, h, 200u, 200u, 200u );
+    fill_rgb888_rect( buf, stride, 8, 16, 48, 32, 4u, 4u, 4u );
+    const float dark_luma = estimate_rgb888_luma_sparse( buf.data(), buf.size(), stride, 8, 16, 48, 32 );
+    CHECK( t, std::fabs( dark_luma - ( 4.0f / 255.0f ) ) < 1e-5f );
+
+    // Feed real dark luma into FoaController -> triggers DarkFrame fallback.
+    FoaController ctrl;
+    const FoaConfig cfg {};
+    CHECK( t, ctrl.init( cfg ).ok() );
+    FoaStepInput in {};
+    in.now_us = 100000u;
+    in.target_valid = true;
+    in.target_confidence = 0.95f;
+    in.frame_luma = dark_luma;
+    in.target_pose = FoaPose { 0.6f, 0.4f, 0.5f };
+    FoaStepOutput out {};
+    CHECK( t, ctrl.step( in, out ).ok() );
+    CHECK( t, out.state == FoaState::FallbackFull && out.fallback_reason == FoaFallbackReason::DarkFrame );
+}
+
+void test_sparse_rgb888_luma_edge_cases( TestRun& t )
+{
+    using light_ai::vision::estimate_rgb888_luma_sparse;
+    using light_ai::vision::foa_luma_sample_coord;
+    using light_ai::vision::kFoaLumaGridAxis;
+
+    // Tiny 1x1 ROI works without OOB or division-by-zero.
+    const std::array<uint8_t, 3> one_px { 128u, 128u, 128u };
+    const float tiny_luma = estimate_rgb888_luma_sparse( one_px.data(), one_px.size(), 3u, 0, 0, 1, 1 );
+    CHECK( t, std::fabs( tiny_luma - ( 128.0f / 255.0f ) ) < 1e-5f );
+
+    // Invalid buffer / geometry returns clamped fallback_luma.
+    CHECK( t, estimate_rgb888_luma_sparse( nullptr, 100u, 30u, 0, 0, 4, 4, 0.42f ) == 0.42f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 2u, 3u, 0, 0, 1, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 2u, 0, 0, 1, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, -1, 0, 1, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, 0, -1, 1, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, 0, 0, 0, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, 0, 0, 1, 0, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, 0, 0, 2, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, 0, 0, 1, 2, 0.3f ) == 0.3f );
+    const std::array<uint8_t, 11> short_2x2 {};
+    CHECK( t, estimate_rgb888_luma_sparse( short_2x2.data(), short_2x2.size(), 6u, 0, 0, 2, 2, 0.3f ) == 0.3f );
+
+    // Overflow & non-finite / out-of-range fallback handling.
+    const int imax = std::numeric_limits<int>::max();
+    CHECK( t, estimate_rgb888_luma_sparse( one_px.data(), 3u, 3u, imax, 0, 1, 1, 0.3f ) == 0.3f );
+    CHECK( t, estimate_rgb888_luma_sparse( nullptr, 0u, 0u, 0, 0, 1, 1,
+                                           std::numeric_limits<float>::quiet_NaN() ) == 0.5f );
+    CHECK( t, estimate_rgb888_luma_sparse( nullptr, 0u, 0u, 0, 0, 1, 1, -2.0f ) == 0.0f );
+    CHECK( t, estimate_rgb888_luma_sparse( nullptr, 0u, 0u, 0, 0, 1, 1, 5.0f ) == 1.0f );
+
+    // Direct sample_coord clamping on negative/zero/extreme inputs.
+    CHECK( t, foa_luma_sample_coord( -1, 10, 0u ) == 0 );
+    CHECK( t, foa_luma_sample_coord( 5, 0, 0u ) == 0 );
+    CHECK( t, foa_luma_sample_coord( imax, 10, kFoaLumaGridAxis + 4u ) == imax );
+    CHECK( t, foa_luma_sample_coord( 10, 64, 0u ) >= 10 &&
+              foa_luma_sample_coord( 10, 64, kFoaLumaGridAxis - 1u ) < 74 &&
+              foa_luma_sample_coord( 10, 64, 0u ) < foa_luma_sample_coord( 10, 64, 7u ) );
+}
+
 }  // namespace
 
 void test_vision_foa_loop( TestRun& t )
@@ -486,4 +600,6 @@ void test_vision_foa_loop( TestRun& t )
     test_ac10_n4_damping_state_machine( t );
     test_ac10_n4_fallbacks_and_latency_gate( t );
     test_ac10_n4_multiaxis_oscillation_and_recovery( t );
+    test_sparse_rgb888_luma_values_and_letterbox( t );
+    test_sparse_rgb888_luma_edge_cases( t );
 }

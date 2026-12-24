@@ -694,4 +694,58 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
     return Status {};
 }
 
+int foa_luma_sample_coord( int origin, int extent, std::size_t idx ) noexcept
+{
+    if ( origin < 0 || extent <= 0 )
+        return 0;
+    const std::size_t clamped_idx = std::min( idx, kFoaLumaGridAxis - 1u );
+    const std::size_t span = static_cast<std::size_t>( extent );
+    const std::size_t offset = ( ( 2u * clamped_idx + 1u ) * span ) / ( 2u * kFoaLumaGridAxis );
+    const int max_off = std::numeric_limits<int>::max() - origin;
+    const int safe_off = ( offset > static_cast<std::size_t>( max_off ) ) ? max_off : static_cast<int>( offset );
+    return origin + safe_off;
+}
+
+float estimate_rgb888_luma_sparse( const uint8_t* data,
+                                   std::size_t size_bytes,
+                                   std::size_t stride_bytes,
+                                   int roi_left,
+                                   int roi_top,
+                                   int roi_w,
+                                   int roi_h,
+                                   float fallback_luma ) noexcept
+{
+    const float safe_fallback =
+        std::isfinite( fallback_luma ) ? std::clamp( fallback_luma, 0.0f, 1.0f ) : 0.5f;
+    if ( data == nullptr || size_bytes < 3u || stride_bytes < 3u )
+        return safe_fallback;
+    if ( roi_left < 0 || roi_top < 0 || roi_w <= 0 || roi_h <= 0 )
+        return safe_fallback;
+
+    const std::size_t roi_right = static_cast<std::size_t>( roi_left ) + static_cast<std::size_t>( roi_w );
+    const std::size_t roi_bottom = static_cast<std::size_t>( roi_top ) + static_cast<std::size_t>( roi_h );
+    if ( roi_right > stride_bytes / 3u || ( roi_bottom - 1u ) > ( size_bytes - 3u ) / stride_bytes )
+        return safe_fallback;
+    if ( roi_right * 3u > size_bytes - ( roi_bottom - 1u ) * stride_bytes )
+        return safe_fallback;
+
+    uint64_t luma_acc = 0u;
+    for ( std::size_t ry = 0u; ry < kFoaLumaGridAxis; ++ry )
+    {
+        const std::size_t y = static_cast<std::size_t>( foa_luma_sample_coord( roi_top, roi_h, ry ) );
+        const uint8_t* row = data + y * stride_bytes;
+        for ( std::size_t rx = 0u; rx < kFoaLumaGridAxis; ++rx )
+        {
+            const std::size_t x = static_cast<std::size_t>( foa_luma_sample_coord( roi_left, roi_w, rx ) );
+            const uint8_t* px = row + x * 3u;
+            luma_acc += 77uLL * static_cast<uint64_t>( px[0] ) +
+                        150uLL * static_cast<uint64_t>( px[1] ) +
+                        29uLL * static_cast<uint64_t>( px[2] );
+        }
+    }
+    const double denom = static_cast<double>( kFoaLumaGridAxis * kFoaLumaGridAxis ) * 256.0 * 255.0;
+    const double norm = static_cast<double>( luma_acc ) / denom;
+    return std::clamp( static_cast<float>( norm ), 0.0f, 1.0f );
+}
+
 }  // namespace light_ai::vision

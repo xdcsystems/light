@@ -20,6 +20,7 @@
 #include "core/status.hpp"
 #include "core/throw_on.hpp"
 #include "core/timings.hpp"
+#include "media/dma_sync.hpp"
 #include "npu/yolo_postprocess.hpp"
 #include "sys/cpu_affinity.hpp"
 
@@ -119,6 +120,43 @@ namespace
         const uint64_t kib = resident_pages * page_kib;
         const uint64_t hi = static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() );
         return static_cast<uint32_t>( std::min( kib, hi ) );
+    }
+
+    // Computes normalized BT.601 luma from the active letterbox region of view.tensor
+    // using read-only DMA_BUF_IOCTL_SYNC and per-row cache_drop on the 8 sampled rows.
+    float sample_frame_luma( const FrameView& view ) noexcept
+    {
+        const TensorRef& tn = view.tensor;
+        const LbGeom& lb = view.lb;
+        if ( tn.data == nullptr || tn.size < 3u || tn.stride_bytes < 3u )
+            return 0.5f;
+        if ( lb.left < 0 || lb.top < 0 || lb.w <= 0 || lb.h <= 0 )
+            return 0.5f;
+
+        const std::size_t size = static_cast<std::size_t>( tn.size );
+        const std::size_t stride = static_cast<std::size_t>( tn.stride_bytes );
+        const std::size_t roi_right = static_cast<std::size_t>( lb.left ) + static_cast<std::size_t>( lb.w );
+        const std::size_t roi_bottom = static_cast<std::size_t>( lb.top ) + static_cast<std::size_t>( lb.h );
+        if ( roi_right > stride / 3u || ( roi_bottom - 1u ) > ( size - 3u ) / stride )
+            return 0.5f;
+        if ( roi_right * 3u > size - ( roi_bottom - 1u ) * stride )
+            return 0.5f;
+
+        const uint8_t* base = static_cast<const uint8_t*>( tn.data );
+        const std::size_t roi_x_off = static_cast<std::size_t>( lb.left ) * 3u;
+        const std::size_t roi_row_bytes = static_cast<std::size_t>( lb.w ) * 3u;
+        const dma::DmaSync sync( tn.fd, false );
+        int prev_y = -1;
+        for ( std::size_t ry = 0u; ry < light_ai::vision::kFoaLumaGridAxis; ++ry )
+        {
+            const int y = light_ai::vision::foa_luma_sample_coord( lb.top, lb.h, ry );
+            if ( y == prev_y )
+                continue;
+            prev_y = y;
+            const std::size_t row_off = static_cast<std::size_t>( y ) * stride + roi_x_off;
+            dma::cache_drop( base + row_off, roi_row_bytes );
+        }
+        return light_ai::vision::estimate_rgb888_luma_sparse( base, size, stride, lb.left, lb.top, lb.w, lb.h, 0.5f );
     }
 
     bool select_foa_target( const DetList& dets,
@@ -311,7 +349,9 @@ void Pipeline::step_foa_from_frame( const FrameView& view, const int64_t pub_now
 
     light_ai::vision::FoaStepInput in {};
     in.now_us = now_u64;
-    in.frame_luma = 0.5f;
+    // Telemetry-only post-inference FOA step (consumes current-frame YOLO detections/tracks;
+    // pre-inference RGA foveated cropping awaits Y8 retina wiring in PR-INT-*).
+    in.frame_luma = sample_frame_luma( view );
     in.npu_overloaded = pool_.full();
     in.has_cycle_latency = ( view.cap_us > 0 && pub_now_us >= view.cap_us );
     in.cycle_latency_ms = in.has_cycle_latency ? static_cast<double>( pub_now_us - view.cap_us ) / 1000.0 : 0.0;
