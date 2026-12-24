@@ -139,6 +139,7 @@ void test_training_p2_curator( TestRun& t );
 void test_mpp_clip_encoder( TestRun& t );
 void test_sqlite( TestRun& t );
 void test_backup( TestRun& t );
+void test_voice_backup_worker( TestRun& t );
 void test_curiosity( TestRun& t );
 void test_bio_runtime_stage( TestRun& t );
 void test_thermal_sysfs( TestRun& t );

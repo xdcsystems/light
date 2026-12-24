@@ -478,6 +478,7 @@ add_executable(light-ai-voice
     src/audio/ec_index_calib_sprt.cpp
     src/speech/sqlite_wal_store.cpp
     src/speech/emmc_backup.cpp
+    src/speech/voice_backup_worker.cpp
     src/app/memory_index_bridge.cpp
     src/audio/vad_trigger.cpp
     src/audio/curiosity_client.cpp
