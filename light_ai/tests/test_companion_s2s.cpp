@@ -609,32 +609,33 @@ void test_kws_wake_debounce_and_fail_closed( TestRun& t )
     std::array<uint8_t, sizeof( float )> buf {};
     const KwsWakeConfig cfg { 0.5f, 1500000000uLL };
     KwsWakeState st {};
-    CHECK( t, !evaluate_kws_wake( nullptr, sizeof( float ), cfg, 1000uLL, st ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), 2u, cfg, 1000uLL, st ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), KwsWakeConfig { 0.0f, 1uLL }, 1000uLL, st ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), KwsWakeConfig { 1.1f, 1uLL }, 1000uLL, st ) );
+    constexpr auto fp32_dt = rknn_tensor::TensorDType::Fp32;
+    CHECK( t, !evaluate_kws_wake( nullptr, sizeof( float ), fp32_dt, cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), 2u, fp32_dt, cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, KwsWakeConfig { 0.0f, 1uLL }, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, KwsWakeConfig { 1.1f, 1uLL }, 1000uLL, st ) );
 
     const float nan_v = std::numeric_limits<float>::quiet_NaN();
     std::memcpy( buf.data(), &nan_v, sizeof( float ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 1000uLL, st ) );
     const float over_v = 1.01f;
     std::memcpy( buf.data(), &over_v, sizeof( float ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 1000uLL, st ) );
     const float neg_v = -0.1f;
     std::memcpy( buf.data(), &neg_v, sizeof( float ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 1000uLL, st ) );
     const float hit_v = 0.85f;
     std::memcpy( buf.data(), &hit_v, sizeof( float ) );
     // Zero timestamp fails closed and does not arm state.
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 0uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 0uLL, st ) );
     CHECK( t, !st.has_wake );
-    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), cfg, 2000000000uLL, st ) );
+    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 2000000000uLL, st ) );
     CHECK( t, st.has_wake && st.last_wake_ns == 2000000000uLL );
     // Non-monotonic regression and in-cooldown both fail closed without mutating last_wake_ns.
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 1999999999uLL, st ) );
-    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), cfg, 3000000000uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 1999999999uLL, st ) );
+    CHECK( t, !evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 3000000000uLL, st ) );
     CHECK( t, st.last_wake_ns == 2000000000uLL );
-    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), cfg, 3500000000uLL, st ) );
+    CHECK( t, evaluate_kws_wake( buf.data(), buf.size(), fp32_dt, cfg, 3500000000uLL, st ) );
     CHECK( t, st.last_wake_ns == 3500000000uLL );
 }
 
@@ -798,6 +799,7 @@ void test_voice_drain_steady_and_pause( TestRun& t )
     std::size_t skipped_steady = 0u;
     const auto pop_fn = [&ring]( AudioFrame& out ) noexcept { return ring.pop( out ); };
     const auto frame_cb = [&on_frame_steady]( AudioFrame& ) noexcept { ++on_frame_steady; };
+    const auto mel_ready = []( const AudioFrame&, const MelFrame& ) noexcept { return true; };
     const auto kws_cb = [&kws_steady]( const AudioFrame&, const MelFrame& ) noexcept { ++kws_steady; };
 
     for ( std::size_t tick = 0u; tick < 500u; ++tick )
@@ -807,7 +809,7 @@ void test_voice_drain_steady_and_pause( TestRun& t )
         src.seq = static_cast<uint64_t>( tick * 2u + 2u );
         ring.push_overwrite( src );
         std::size_t tick_skip = 0u;
-        drained_steady += drain_voice_capture_frames( pop_fn, mel, false, frame_cb, kws_cb, &tick_skip );
+        drained_steady += drain_voice_capture_frames( pop_fn, mel, false, frame_cb, mel_ready, kws_cb, &tick_skip );
         skipped_steady += tick_skip;
     }
     CHECK( t, ring.dropped_count() == 0uLL && ring.empty() );
@@ -823,7 +825,7 @@ void test_voice_drain_steady_and_pause( TestRun& t )
     const auto paused_frame_cb = [&paused_frames]( AudioFrame& ) noexcept { ++paused_frames; };
     const auto paused_kws_cb = [&paused_kws]( const AudioFrame&, const MelFrame& ) noexcept { ++paused_kws; };
     const std::size_t drained_paused =
-        drain_voice_capture_frames( pop_fn, mel, true, paused_frame_cb, paused_kws_cb, &paused_skip );
+        drain_voice_capture_frames( pop_fn, mel, true, paused_frame_cb, mel_ready, paused_kws_cb, &paused_skip );
     CHECK( t, drained_paused == kMaxCaptureDrainPerTick && paused_frames == kMaxCaptureDrainPerTick );
     CHECK( t, ring.empty() && paused_kws == 0u && paused_skip == 0u && mel.frames_emitted() == 998uLL );
 }
@@ -838,13 +840,14 @@ void test_voice_drain_backlog_and_kws_failure_cap( TestRun& t )
     src.pcm.fill( 1000 );
     const auto pop_fn = [&ring]( AudioFrame& out ) noexcept { return ring.pop( out ); };
     const auto noop_frame = []( AudioFrame& ) noexcept {};
+    const auto mel_ready = []( const AudioFrame&, const MelFrame& ) noexcept { return true; };
 
     // Warm up MelFrontend (2 hops).
     for ( std::size_t i = 0u; i < 2u; ++i )
         ring.push_overwrite( src );
     std::size_t warmup_kws = 0u;
     const auto warmup_cb = [&warmup_kws]( const AudioFrame&, const MelFrame& ) noexcept { ++warmup_kws; };
-    static_cast<void>( drain_voice_capture_frames( pop_fn, mel, false, noop_frame, warmup_cb ) );
+    static_cast<void>( drain_voice_capture_frames( pop_fn, mel, false, noop_frame, mel_ready, warmup_cb ) );
     CHECK( t, warmup_kws == 0u );
 
     // Full 128-frame ring + ongoing 2 frames/tick producer: net drain 14/tick clears within 10 ticks.
@@ -858,7 +861,7 @@ void test_voice_drain_backlog_and_kws_failure_cap( TestRun& t )
     {
         const std::size_t before = kws_attempts;
         std::size_t tick_skip = 0u;
-        static_cast<void>( drain_voice_capture_frames( pop_fn, mel, false, noop_frame, failing_kws_cb, &tick_skip ) );
+        static_cast<void>( drain_voice_capture_frames( pop_fn, mel, false, noop_frame, mel_ready, failing_kws_cb, &tick_skip ) );
         CHECK( t, ( kws_attempts - before ) <= kMaxKwsFramesPerTick );
         skipped_total += tick_skip;
         if ( tick < 9u )
@@ -878,7 +881,7 @@ void test_voice_drain_backlog_and_kws_failure_cap( TestRun& t )
     std::size_t zero_skip = 0u;
     const auto zero_cb = [&zero_kws]( const AudioFrame&, const MelFrame& ) noexcept { ++zero_kws; };
     const std::size_t drained_zero =
-        drain_voice_capture_frames( pop_fn, mel, false, noop_frame, zero_cb, &zero_skip, 0u );
+        drain_voice_capture_frames( pop_fn, mel, false, noop_frame, mel_ready, zero_cb, &zero_skip, 0u );
     CHECK( t, drained_zero == 6u && zero_kws == 0u && zero_skip == 6u );
 }
 

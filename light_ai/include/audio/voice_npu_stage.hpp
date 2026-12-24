@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 
+#include "audio/kws_mel_window.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "npu/rknn_tensor_attr.hpp"
@@ -94,6 +95,11 @@ struct VoiceNpuOps
                        const void* in_data, std::size_t in_bytes,
                        void* out_data, std::size_t out_cap, std::size_t& out_bytes ) noexcept = nullptr;
     Status ( *read_mem_available_kib )( const void* ctx, uint64_t& out_kib ) noexcept = nullptr;
+    // Optional only for SDK-free mock tests (contract validation is skipped and kws_io_contract()
+    // returns Errc::Absent). Mandatory for production backends (VoiceRknnBackend always wires it).
+    Status ( *query_slot_io )( const void* ctx, VoiceModelSlot slot,
+                               rknn_tensor::TensorAttrDesc& out_in,
+                               rknn_tensor::TensorAttrDesc& out_out ) noexcept = nullptr;
 };
 
 // Pure validation and /proc/meminfo parsing helpers (fail-closed, zero error-path mutation).
@@ -120,8 +126,16 @@ public:
     void stop() noexcept;
 
     // Runs always-on KWS inference on CORE_2. Fails closed without mutating out_bytes on error.
+    // Precondition: out_cap >= kws_io_contract().expected_out_bytes. On infer failure, out_data is unspecified.
     Status run_kws( const void* mel_data, std::size_t mel_bytes,
                     void* out_data, std::size_t out_cap, std::size_t& out_bytes ) noexcept;
+
+    // True when start() unloaded KWS due to an incompatible tensor contract while keeping ASR/TTS active.
+    bool kws_disabled() const noexcept;
+
+    // Returns the validated KWS I/O contract when ops.query_slot_io was provided.
+    // Fails closed with Errc::Absent without mutating out_contract when unavailable.
+    Status kws_io_contract( KwsIoContract& out_contract ) const noexcept;
 
     // Lazy-loads ASR INT8 after verifying MemAvailable >= min_mem_available_kib.
     Status ensure_asr_loaded() noexcept;
@@ -176,6 +190,8 @@ private:
     std::atomic<bool> vocos_priority_active_ { false };
     std::atomic<uint64_t> deferred_by_vocos_priority_ { 0u };
 
+    bool kws_disabled_ = false;
+    KwsIoContract kws_contract_ {};
     VoiceNpuStats stats_ {};
     bool started_ = false;
 };

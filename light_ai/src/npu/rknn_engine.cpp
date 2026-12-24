@@ -158,44 +158,10 @@ namespace
         return fd;
     }
 
-    rknn_tensor::TensorDType to_tensor_dtype( const rknn_tensor_type tp ) noexcept
-    {
-        switch ( tp )
-        {
-            case RKNN_TENSOR_INT8:
-                return rknn_tensor::TensorDType::Int8;
-            case RKNN_TENSOR_UINT8:
-                return rknn_tensor::TensorDType::Uint8;
-            case RKNN_TENSOR_FLOAT16:
-                return rknn_tensor::TensorDType::Fp16;
-            case RKNN_TENSOR_FLOAT32:
-                return rknn_tensor::TensorDType::Fp32;
-            default:
-                return rknn_tensor::TensorDType::Unknown;
-        }
-    }
-
-    rknn_tensor::TensorAttrDesc to_attr_desc( const rknn_tensor_attr& attr ) noexcept
-    {
-        rknn_tensor::TensorAttrDesc desc {};
-        desc.n_dims = attr.n_dims;
-        const uint32_t copy_dims = ( attr.n_dims < rknn_tensor::kMaxTensorDims ) ? attr.n_dims : rknn_tensor::kMaxTensorDims;
-        for ( uint32_t i = 0u; i < copy_dims; ++i )
-        {
-            desc.dims[i] = attr.dims[i];
-        }
-        desc.n_elems = attr.n_elems;
-        desc.size = attr.size;
-        desc.size_with_stride = attr.size_with_stride;
-        desc.w_stride = attr.w_stride;
-        desc.type = to_tensor_dtype( attr.type );
-        return desc;
-    }
-
     // Bytes per element; 0: unknown or sub-byte (INT4), no whole-byte size.
     uint32_t tensor_elem_bytes( const rknn_tensor_type tp ) noexcept
     {
-        if ( const uint32_t common = rknn_tensor::elem_bytes_for( to_tensor_dtype( tp ) ); common > 0u )
+        if ( const uint32_t common = rknn_tensor::elem_bytes_for( rknn_tensor::to_tensor_dtype( tp ) ); common > 0u )
             return common;
         switch ( tp )
         {
@@ -302,7 +268,7 @@ Status RknnEngine::prepare_input_attr( rknn_tensor_attr& out_attr,
                                        const InputLayout layout ) const
 {
     rknn_tensor_attr candidate = queried_in_attr_;
-    const rknn_tensor::TensorAttrDesc desc = to_attr_desc( candidate );
+    const rknn_tensor::TensorAttrDesc desc = rknn_tensor::to_attr_desc( candidate );
     rknn_tensor::TensorBytePlan plan {};
     if ( layout == InputLayout::GenericTensor )
     {

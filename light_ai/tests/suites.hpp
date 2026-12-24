@@ -129,6 +129,7 @@ void test_audio_ring_threads( TestRun& t );
 void test_mel_frontend( TestRun& t );
 void test_voice_sink_vocos_aec( TestRun& t );
 void test_companion_s2s( TestRun& t );
+void test_kws_contract( TestRun& t );
 void test_companion_s2s_threads( TestRun& t );
 void test_voice_latent_bank( TestRun& t );
 void test_voice_sprt_aec_reactive( TestRun& t );

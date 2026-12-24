@@ -169,3 +169,40 @@ private:
     InputLayout input_layout_ = InputLayout::Rgb888Image;
     const Log& log_;  // owned by main(); outlives every engine
 };
+
+namespace rknn_tensor
+{
+
+inline TensorDType to_tensor_dtype( const rknn_tensor_type type ) noexcept
+{
+    switch ( type )
+    {
+        case RKNN_TENSOR_INT8:
+            return TensorDType::Int8;
+        case RKNN_TENSOR_UINT8:
+            return TensorDType::Uint8;
+        case RKNN_TENSOR_FLOAT16:
+            return TensorDType::Fp16;
+        case RKNN_TENSOR_FLOAT32:
+            return TensorDType::Fp32;
+        default:
+            return TensorDType::Unknown;
+    }
+}
+
+inline TensorAttrDesc to_attr_desc( const rknn_tensor_attr& raw ) noexcept
+{
+    TensorAttrDesc desc {};
+    desc.n_dims = raw.n_dims;
+    const uint32_t copy_dims = ( raw.n_dims < kMaxTensorDims ) ? raw.n_dims : kMaxTensorDims;
+    for ( uint32_t i = 0u; i < copy_dims; ++i )
+        desc.dims[i] = raw.dims[i];
+    desc.n_elems = raw.n_elems;
+    desc.size = raw.size;
+    desc.size_with_stride = raw.size_with_stride;
+    desc.w_stride = raw.w_stride;
+    desc.type = to_tensor_dtype( raw.type );
+    return desc;
+}
+
+}  // namespace rknn_tensor
