@@ -899,7 +899,7 @@ inline std::string sha256_hex( const uint8_t* const data, const std::size_t len 
     }
     sha256_compress( h, tail.data() );
 
-    constexpr std::array<char, 16> kHex = {
+    constexpr std::array<char, 16> hex_digits = {
         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
     };
     std::string out( 64u, '0' );
@@ -908,7 +908,7 @@ inline std::string sha256_hex( const uint8_t* const data, const std::size_t len 
         for ( std::size_t nib = 0u; nib < 8u; ++nib )
         {
             const uint32_t shift = static_cast<uint32_t>( ( 7u - nib ) * 4u );
-            out[( i * 8u ) + nib] = kHex[( h[i] >> shift ) & 0xFu];
+            out[( i * 8u ) + nib] = hex_digits[( h[i] >> shift ) & 0xFu];
         }
     }
     return out;
@@ -930,7 +930,7 @@ inline const char* json_bool( const bool v ) noexcept
 
 inline void write_json_escaped( std::ostream& os, const std::string_view sv )
 {
-    constexpr std::array<char, 16> kHex = {
+    constexpr std::array<char, 16> hex_digits = {
         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
     };
     os << '"';
@@ -947,7 +947,7 @@ inline void write_json_escaped( std::ostream& os, const std::string_view sv )
             default:
                 if ( uc < 0x20u )
                 {
-                    os << "\\u00" << kHex[( uc >> 4u ) & 0xFu] << kHex[uc & 0xFu];
+                    os << "\\u00" << hex_digits[( uc >> 4u ) & 0xFu] << hex_digits[uc & 0xFu];
                 }
                 else
                 {
@@ -1069,7 +1069,7 @@ inline void write_p4_json( std::ostream& os, const P4Report& p4 )
     os << "\n    },\n"
        << "    \"threshold\": " << kP4PassThreshold << ",\n"
        << "    \"passed\": " << json_bool( p4.pass ) << ",\n"
-       << "    \"wilson_note\": \"deterministic repeated evaluation (identical calls); "
+       << R"(    "wilson_note": "deterministic repeated evaluation (identical calls); )"
        << "Wilson 95% CI is degenerate and not a stochastic sampling interval\"\n"
        << "  }\n";
 }
