@@ -361,24 +361,24 @@ void check_voice_npu_stage_serialized_core2( TestRun& t )
     CHECK_EQ( t, calls, 1u );
 
     // Multi-threaded TSan mutual-exclusion test on non-atomic counter under run_serialized_core2().
-    constexpr uint32_t kItersPerThread = 250u;
+    constexpr uint32_t iters_per_thread = 250u;
     std::array<std::thread, 3u> workers {};
     for ( auto& th : workers )
     {
         th = std::thread(
             [&stage, &counter]() noexcept
             {
-                for ( uint32_t i = 0u; i < kItersPerThread; ++i )
+                for ( uint32_t i = 0u; i < iters_per_thread; ++i )
                     (void)stage.run_serialized_core2( &mock_core2_cb, &counter );
             } );
     }
     for ( auto& th : workers )
         th.join();
-    CHECK_EQ( t, calls, 1u + ( 3u * kItersPerThread ) );
+    CHECK_EQ( t, calls, 1u + ( 3u * iters_per_thread ) );
 
     stage.stop();
     CHECK_EQ( t, stage.run_serialized_core2( &mock_core2_cb, &counter ).code(), Errc::Absent );
-    CHECK_EQ( t, calls, 1u + ( 3u * kItersPerThread ) );
+    CHECK_EQ( t, calls, 1u + ( 3u * iters_per_thread ) );
 }
 
 }  // namespace
