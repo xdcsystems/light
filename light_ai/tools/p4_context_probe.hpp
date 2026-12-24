@@ -122,11 +122,11 @@ inline bool is_exact_predefined_seeds( const std::vector<uint64_t>& seeds ) noex
 
 inline uint64_t fnv1a_update_u64( uint64_t h, const uint64_t bits ) noexcept
 {
-    constexpr uint64_t kFnvPrime = 1099511628211uLL;
+    constexpr uint64_t fnv_prime = 1099511628211uLL;
     for ( uint32_t b = 0u; b < 8u; ++b )
     {
         h ^= ( bits >> ( b * 8u ) ) & 0xFFuLL;
-        h *= kFnvPrime;
+        h *= fnv_prime;
     }
     return h;
 }

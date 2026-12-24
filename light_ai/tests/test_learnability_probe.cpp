@@ -658,7 +658,7 @@ void test_runaway_detection_and_p3_noise_silence( TestRun& t )
     ex.async_seed = 0x3333333333333333uLL;
     ex.noise_seed = 0x1111111111111111uLL;
     jrep.extra_seed_runs.push_back( ex );
-    learnability_probe::ProbeJsonMeta jmeta {};
+    const learnability_probe::ProbeJsonMeta jmeta {};
     std::ostringstream joss;
     learnability_probe::format_learnability_json( jrep, ncfg, jmeta, joss );
     const std::string jstr = joss.str();
