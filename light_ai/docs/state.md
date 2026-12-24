@@ -112,17 +112,16 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-OPS-03` (Next, Pre-Soak Ops):** Isolated OpenSSL 3.5 LTS (Apache-2.0, EOL 2030-04) in `/opt/light_ai/deps/lib`
-   (`--openssldir=/etc/ssl`) unblocking `light-ai-curiosity` before `PR-FIX-05a` & `PR-W5-03`.
-2. **`PR-FIX-05a/b` -> `PR-INT-01..N` -> `PR-W8-01..05` (Wave 8):** `curiosity` sanitizer/redirects, `frame_luma`/FOA, Wave 7 wiring, and
-   Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
-3. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
+1. **`PR-FIX-05a/b` (Next) -> `PR-INT-01..N` -> `PR-W8-01..05` (Wave 8):** `curiosity` sanitizer/redirects, `frame_luma`/FOA,
+   Wave 7 production wiring, and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
+2. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
    restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
 
 ## Recent PR Log (Gate 0 & Wave 7 on `feat/bio-ai`)
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-24 | `PR-OPS-03` | Isolated OpenSSL 3.5 LTS (`--only openssl3`, `--openssldir=/etc/ssl`), `audit_licenses.sh` & tests |
 | 2026-12-24 | `PR-OPS-02` | Soak drop-in `10-local-soak.conf.example`, NVMe retention deploy runbook & `MemoryMax=24M` |
 | 2026-12-24 | `PR-FIX-04b` | Real `biocore_time_scale` (`bio_dt_ms / wall_step_ms`, `0.025f` at 50 Hz) + unit test |
 | 2026-12-24 | `PR-FIX-04a` | Real `da_delta`/`run_slow_stdp` + `da_stdp_gate`, sleep `prune_streak`/scheduler & eMMC backup IPC |

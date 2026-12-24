@@ -57,8 +57,8 @@ file strictly under **150 lines**.
 | `PR-FIX-04a` | Done | Real `da_delta`/`run_slow_stdp` + honest `da_stdp_gate`, sleep `prune_streak`/scheduler & eMMC backup IPC |
 | `PR-FIX-04b` | Done | Real `biocore_time_scale` (`bio_dt_ms / wall_step_ms`, `0.025f` at 50 Hz) + unit test |
 | `PR-OPS-02` | Done | Drop-in `10-local-soak.conf` docs, `nvme_retention_cleanup.sh` + `clips` deploy, `MemoryMax=24M` |
-| `PR-OPS-03` | **Next** | Isolated OpenSSL 3.5 LTS (Apache-2.0, EOL 2030-04) in `/opt/light_ai/deps/lib` (`--openssldir=/etc/ssl`) |
-| `PR-FIX-05a/b` | Queued | `curiosity` `html_sanitizer`/redirects (`05a`, prereq `PR-OPS-03`); `frame_luma`/FOA (`05b`) |
+| `PR-OPS-03` | Done | Isolated OpenSSL 3.5 LTS (`--only openssl3`, `--openssldir=/etc/ssl`), `audit_licenses.sh` & tests |
+| `PR-FIX-05a/b` | **Next** | `curiosity` `html_sanitizer`/redirects (`05a`); `frame_luma`/FOA (`05b`) |
 | `PR-INT-01..N` | Queued | Production binary wiring of Wave 7 modules + `docs/state.md` wired/reserve matrix update |
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
 | `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |

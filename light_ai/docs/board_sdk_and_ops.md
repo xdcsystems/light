@@ -9,6 +9,11 @@ Never modify user-owned SDK source checkouts or `/usr/local` without explicit ap
 - **FFmpeg (`ffmpeg-rockchip`, LGPL-3.0 in `/opt/light_ai/deps`):**
   Built in isolation via [`scripts/build_deps_opt.sh`](../scripts/build_deps_opt.sh) (`./scripts/build_deps_opt.sh --only ffmpeg-lgpl --ffmpeg-src /path/to/ffmpeg-rockchip`) with `--enable-version3 --disable-gpl --disable-nonfree --enable-shared --disable-static --enable-rkmpp --enable-rkrga --enable-libdrm --enable-pic`.
   CMake pins `libav*` via `LIGHT_AI_DEPS_DIR=/opt/light_ai/deps` (`LIGHT_AI_DEPS_PKGCONF_DIR=/opt/light_ai/deps/lib/pkgconfig`) so distro FFmpeg 4.x and any `/usr/local/lib/libav*` cannot leak in.
+- **OpenSSL 3.5 LTS (Apache-2.0, EOL `2030-04-08`, in `/opt/light_ai/deps/lib`):**
+  Built in isolation via `./scripts/build_deps_opt.sh --only openssl3 --openssl-src <dir|tarball>` with
+  `--prefix=/opt/light_ai/deps --libdir=lib --openssldir=/etc/ssl`, `shared no-tests no-docs no-static-engine`,
+  and `-Wl,--disable-new-dtags -Wl,-rpath,/opt/light_ai/deps/lib` (`make install_sw`, `.a` removed, never touches
+  system `libssl1.1`). `light-ai-curiosity` loads `/opt/light_ai/deps/lib/libssl.so.3` via `dlopen`.
 - **MPP (`rockchip_mpp`):** `/usr/local` (`rockchip_mpp.pc`, headers `/usr/local/include/rockchip/`).
   Always include `<rockchip/...>`; bare `#include <rk_mpi.h>` does not compile.
 - **RGA (`librga`):** `airockchip/librga` 1.10.6_[3], prebuilt `librga.so` in `/usr/local/lib`, flat headers in `/usr/local/include/` (`<im2d.h>`, `<rga.h>`).
@@ -106,3 +111,16 @@ Read-only probe on `/proc/device-tree/model`: `Rockchip RK3588 CokePi Plus LP4 V
   5. Enable and verify the hourly timer:
          sudo -n systemctl enable --now light-ai-nvme-retention.timer
          systemctl list-timers light-ai-nvme-retention.timer
+
+## Isolated OpenSSL 3.5 LTS Deploy (`PR-OPS-03`)
+- Closes `light-ai-curiosity` exit 3 (`curiosity_openssl3_not_found`) without touching Debian 11 system `libssl1.1`.
+- Permissions: `/opt/light_ai/deps/lib` (`0755`) and `libssl.so.3`/`libcrypto.so.3` (`0755`) stay readable by non-root
+  `User=light-ai-curiosity` under `ProtectSystem=strict` and `MemoryDenyWriteExecute=yes` (non-executable `GNU_STACK`).
+  1. Build and install OpenSSL 3.5 LTS from a verified tarball (or unpacked source dir):
+         ./scripts/build_deps_opt.sh --only openssl3 --openssl-src /path/to/openssl-3.5.x.tar.gz \
+           --openssl-sha256 <64-hex-sha256>
+  2. Verify strict `DT_RPATH`, zero `RUNPATH`, and `audit_licenses.sh`:
+         bash scripts/audit_licenses.sh
+  3. Verify `light-ai-curiosity.service` (`RSS < 64M`, socket `/run/light_ai_curiosity/curiosity.sock` under `2750` dir)
+     and run the real loopback TLS test (no silent skip):
+         ./build/tests/light_ai_tests curiosity
