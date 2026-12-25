@@ -1249,6 +1249,30 @@ inline Status run_post_learn_runaway( const std::vector<uint8_t>& gen0_bytes,
     return {};
 }
 
+inline void check_learning_run_stop_flags( const LearningRunReport& run,
+                                           const bool reverse_direction,
+                                           P6aStopFlags& sf ) noexcept
+{
+    if ( !run.completed )
+    {
+        return;
+    }
+    const bool dir_ok = reverse_direction
+                            ? ( ( run.eval_end.w_b.mean > run.eval_0.w_b.mean ) &&
+                                ( run.eval_end.w_a.mean < run.eval_0.w_a.mean ) )
+                            : ( ( run.eval_end.w_a.mean > run.eval_0.w_a.mean ) &&
+                                ( run.eval_end.w_b.mean < run.eval_0.w_b.mean ) );
+    const double gap = reverse_direction
+                           ? ( run.eval_end.w_b.mean - run.eval_end.w_a.mean )
+                           : run.eval_end.weight_gap_a_minus_b;
+    const bool gap_ok = ( gap >= kExpectedGapMin ) && ( gap <= kExpectedGapMax );
+    sf.weight_direction_wrong = sf.weight_direction_wrong || !dir_ok;
+    sf.weight_gap_out_of_range = sf.weight_gap_out_of_range || !gap_ok;
+    sf.input_spikes_drift_gt_5pct = sf.input_spikes_drift_gt_5pct ||
+                                    ( run.input_spike_drift_a_frac > kMaxInputSpikeDriftFrac ) ||
+                                    ( run.input_spike_drift_b_frac > kMaxInputSpikeDriftFrac );
+}
+
 inline void finalize_p6a_verdict( P6aReport& rep ) noexcept
 {
     P6aStopFlags& sf = rep.stop_flags;
@@ -1267,30 +1291,8 @@ inline void finalize_p6a_verdict( P6aReport& rep ) noexcept
     sf.control_weights_changed = ( rep.control_da_zero.completed && !rep.control_da_zero.bit_exact_unchanged ) ||
                                  ( rep.control_gate_zero.completed && !rep.control_gate_zero.bit_exact_unchanged );
 
-    if ( rep.forward.completed )
-    {
-        const bool fwd_dir_ok = ( rep.forward.eval_end.w_a.mean > rep.forward.eval_0.w_a.mean ) &&
-                                ( rep.forward.eval_end.w_b.mean < rep.forward.eval_0.w_b.mean );
-        const double fwd_gap = rep.forward.eval_end.weight_gap_a_minus_b;
-        const bool fwd_gap_ok = ( fwd_gap >= kExpectedGapMin ) && ( fwd_gap <= kExpectedGapMax );
-        sf.weight_direction_wrong = sf.weight_direction_wrong || !fwd_dir_ok;
-        sf.weight_gap_out_of_range = sf.weight_gap_out_of_range || !fwd_gap_ok;
-        sf.input_spikes_drift_gt_5pct = sf.input_spikes_drift_gt_5pct ||
-                                        ( rep.forward.input_spike_drift_a_frac > kMaxInputSpikeDriftFrac ) ||
-                                        ( rep.forward.input_spike_drift_b_frac > kMaxInputSpikeDriftFrac );
-    }
-    if ( rep.reverse.completed )
-    {
-        const bool rev_dir_ok = ( rep.reverse.eval_end.w_b.mean > rep.reverse.eval_0.w_b.mean ) &&
-                                ( rep.reverse.eval_end.w_a.mean < rep.reverse.eval_0.w_a.mean );
-        const double rev_gap = rep.reverse.eval_end.w_b.mean - rep.reverse.eval_end.w_a.mean;
-        const bool rev_gap_ok = ( rev_gap >= kExpectedGapMin ) && ( rev_gap <= kExpectedGapMax );
-        sf.weight_direction_wrong = sf.weight_direction_wrong || !rev_dir_ok;
-        sf.weight_gap_out_of_range = sf.weight_gap_out_of_range || !rev_gap_ok;
-        sf.input_spikes_drift_gt_5pct = sf.input_spikes_drift_gt_5pct ||
-                                        ( rep.reverse.input_spike_drift_a_frac > kMaxInputSpikeDriftFrac ) ||
-                                        ( rep.reverse.input_spike_drift_b_frac > kMaxInputSpikeDriftFrac );
-    }
+    check_learning_run_stop_flags( rep.forward, false, sf );
+    check_learning_run_stop_flags( rep.reverse, true, sf );
 
     const bool any_stop = sf.flags_nonzero || sf.non_finite || sf.weight_out_of_bounds ||
                           sf.silence_spikes_nonzero || sf.runaway_not_stable ||
@@ -1524,7 +1526,7 @@ inline void write_learning_run_json( std::ostream& os, const LearningRunReport& 
     os << ",\"nonzero_flags\":" << lr.nonzero_flags
        << ",\"any_non_finite\":" << learnability_probe::json_bool( lr.any_non_finite )
        << ",\"weight_out_of_bounds\":" << learnability_probe::json_bool( lr.weight_out_of_bounds )
-       << ",\"final_weights_hash\":\"" << learnability_probe::format_seed_hex( lr.final_weights_hash ) << "\"}";
+       << R"(,"final_weights_hash":")" << learnability_probe::format_seed_hex( lr.final_weights_hash ) << "\"}";
 }
 
 inline void write_control_run_json( std::ostream& os, const ControlRunReport& cr )
@@ -1552,20 +1554,20 @@ inline void write_control_run_json( std::ostream& os, const ControlRunReport& cr
 
 inline void write_p6a_seeds_json( std::ostream& os, const P6aSeeds& s )
 {
-    os << "{\"gen0_seed\":\"" << learnability_probe::format_seed_hex( s.gen0_seed )
-       << "\",\"master_seed\":\"" << learnability_probe::format_seed_hex( s.master_seed )
-       << "\",\"eval_a_rng\":\"" << learnability_probe::format_seed_hex( s.eval_a_rng )
-       << "\",\"eval_a_async\":\"" << learnability_probe::format_seed_hex( s.eval_a_async )
-       << "\",\"eval_b_rng\":\"" << learnability_probe::format_seed_hex( s.eval_b_rng )
-       << "\",\"eval_b_async\":\"" << learnability_probe::format_seed_hex( s.eval_b_async )
-       << "\",\"fwd_rng\":\"" << learnability_probe::format_seed_hex( s.fwd_rng )
-       << "\",\"fwd_async\":\"" << learnability_probe::format_seed_hex( s.fwd_async )
-       << "\",\"rev_rng\":\"" << learnability_probe::format_seed_hex( s.rev_rng )
-       << "\",\"rev_async\":\"" << learnability_probe::format_seed_hex( s.rev_async )
-       << "\",\"ctrl_da_rng\":\"" << learnability_probe::format_seed_hex( s.ctrl_da_rng )
-       << "\",\"ctrl_da_async\":\"" << learnability_probe::format_seed_hex( s.ctrl_da_async )
-       << "\",\"ctrl_gate_rng\":\"" << learnability_probe::format_seed_hex( s.ctrl_gate_rng )
-       << "\",\"ctrl_gate_async\":\"" << learnability_probe::format_seed_hex( s.ctrl_gate_async ) << "\"}";
+    os << R"({"gen0_seed":")" << learnability_probe::format_seed_hex( s.gen0_seed )
+       << R"(","master_seed":")" << learnability_probe::format_seed_hex( s.master_seed )
+       << R"(","eval_a_rng":")" << learnability_probe::format_seed_hex( s.eval_a_rng )
+       << R"(","eval_a_async":")" << learnability_probe::format_seed_hex( s.eval_a_async )
+       << R"(","eval_b_rng":")" << learnability_probe::format_seed_hex( s.eval_b_rng )
+       << R"(","eval_b_async":")" << learnability_probe::format_seed_hex( s.eval_b_async )
+       << R"(","fwd_rng":")" << learnability_probe::format_seed_hex( s.fwd_rng )
+       << R"(","fwd_async":")" << learnability_probe::format_seed_hex( s.fwd_async )
+       << R"(","rev_rng":")" << learnability_probe::format_seed_hex( s.rev_rng )
+       << R"(","rev_async":")" << learnability_probe::format_seed_hex( s.rev_async )
+       << R"(","ctrl_da_rng":")" << learnability_probe::format_seed_hex( s.ctrl_da_rng )
+       << R"(","ctrl_da_async":")" << learnability_probe::format_seed_hex( s.ctrl_da_async )
+       << R"(","ctrl_gate_rng":")" << learnability_probe::format_seed_hex( s.ctrl_gate_rng )
+       << R"(","ctrl_gate_async":")" << learnability_probe::format_seed_hex( s.ctrl_gate_async ) << "\"}";
 }
 
 inline void write_stop_flags_json( std::ostream& os, const P6aStopFlags& sf )
