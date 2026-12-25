@@ -13,6 +13,9 @@
 #include "core/ipc_contracts.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
+#include "platform/unique_fd.hpp"
+
+class Log;
 
 namespace light_ai::sys
 {
@@ -20,16 +23,20 @@ namespace light_ai::sys
 
     bool is_valid_posix_shm_name( std::string_view name ) noexcept;
 
-    // Safe POSIX SHM create-or-open helper: creates with O_CREAT|O_EXCL|O_NOFOLLOW and resizes newly
-    // created segments; on EEXIST opens with O_NOFOLLOW and verifies S_ISREG, non-world-writable,
-    // euid ownership, and exact st_size == expected_bytes without ftruncate or unlink on failure.
+    // Safe POSIX SHM create-or-open helper: creates with O_CREAT|O_EXCL|O_NOFOLLOW and holds
+    // an exclusive non-blocking flock(2) on out_fd for the lifetime of the mapping. On EEXIST,
+    // verifies S_ISREG, non-world-writable, and euid ownership; if unlocked and size mismatches,
+    // unlinks the stale segment, logs one warning (when log != nullptr), and recreates it.
     Status open_or_create_shm_rw( const std::string& shm_name,
                                   std::size_t expected_bytes,
                                   uint32_t mode,
                                   void*& out_ptr,
-                                  bool& out_created ) noexcept;
+                                  platform::UniqueFd& out_fd,
+                                  bool& out_created,
+                                  const Log* log = nullptr ) noexcept;
     void close_shm_mapping( void*& ptr,
                             std::size_t& bytes,
+                            platform::UniqueFd& fd,
                             const std::string& shm_name,
                             bool unlink_on_exit ) noexcept;
 
@@ -41,7 +48,7 @@ namespace light_ai::sys
 
         // Creates/opens and maps the 40 KiB CoreIpcShm segment, initializes CL0 + rings if uninitialized,
         // bumps core_epoch, and records core_pid.
-        Status open( const std::string& shm_name, bool unlink_on_exit ) noexcept;
+        Status open( const std::string& shm_name, bool unlink_on_exit, const Log* log = nullptr ) noexcept;
         void close() noexcept;
 
         // Writes ONLY CL2 (light-ai-core cache line) with release ordering and acks voice_epoch.
@@ -85,6 +92,7 @@ namespace light_ai::sys
     private:
         std::string shm_name_ {};
         ipc::CoreIpcShm* shm_ = nullptr;
+        platform::UniqueFd shm_fd_ {};
         bool unlink_on_exit_ = false;
     };
 

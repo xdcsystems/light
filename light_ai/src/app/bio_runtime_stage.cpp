@@ -16,6 +16,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "app/bio_runtime_stage.hpp"
 #include "biocore/basal_ganglia.hpp"
@@ -269,20 +270,22 @@ namespace light_ai::app
     Status BioRuntimeStage::open_telemetry_shm() noexcept
     {
         void* ptr = nullptr;
+        platform::UniqueFd fd {};
         bool created = false;
         const Status st = sys::open_or_create_shm_rw(
-            cfg_.shm_name, kTelemetryShmBytes, 0640u, ptr, created );
+            cfg_.shm_name, kTelemetryShmBytes, 0640u, ptr, fd, created, &log_ );
         if ( !st.ok() )
             return st;
         static_cast<void>( created );
         shm_map_ = ptr;
         shm_bytes_ = kTelemetryShmBytes;
+        shm_fd_ = std::move( fd );
         return {};
     }
 
     void BioRuntimeStage::close_telemetry_shm() noexcept
     {
-        sys::close_shm_mapping( shm_map_, shm_bytes_, cfg_.shm_name, cfg_.unlink_shm_on_exit );
+        sys::close_shm_mapping( shm_map_, shm_bytes_, shm_fd_, cfg_.shm_name, cfg_.unlink_shm_on_exit );
     }
 
     Status BioRuntimeStage::recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
@@ -360,6 +363,11 @@ namespace light_ai::app
         {
             if ( rec_st.code() != Errc::Absent )
                 return rec_st;
+            if ( !cfg_.seed_genome_path.empty() )
+            {
+                log_.error() << "bio_runtime: bio_seed_genome not found: " << cfg_.seed_genome_path << '\n';
+                return make_status( Errc::Absent, "bio_runtime: configured bio_seed_genome not found" );
+            }
             const Status fresh_st = arm_fresh_backend_state();
             if ( !fresh_st.ok() )
                 return fresh_st;
@@ -369,24 +377,25 @@ namespace light_ai::app
         const uint16_t max_n = std::min<uint16_t>( biocore::kBioEngineWorstNeurons, cap_by_comps );
         const uint16_t max_c = static_cast<uint16_t>( max_n * cpn );
         const uint16_t max_s = biocore::kBioEngineWorstSynapses;
-        const Status eng_st = engine_.init( backend_, max_n, max_c, max_s );
-        if ( !eng_st.ok() )
+        const auto clear_loaded_bion = [this]() noexcept
         {
             active_bion_format_ = bion::BionFormatTag::Unknown;
             for ( auto& sec : tier1_raw_sections_ )
                 sec.clear();
+        };
+        const Status eng_st = engine_.init( backend_, max_n, max_c, max_s );
+        if ( !eng_st.ok() )
+        {
+            clear_loaded_bion();
             return eng_st;
         }
-        if ( has_horizon )
+        if ( !has_horizon )
+            return {};
+        const Status hz_st = engine_.configure_horizon( horizon_contract );
+        if ( !hz_st.ok() )
         {
-            const Status hz_st = engine_.configure_horizon( horizon_contract );
-            if ( !hz_st.ok() )
-            {
-                active_bion_format_ = bion::BionFormatTag::Unknown;
-                for ( auto& sec : tier1_raw_sections_ )
-                    sec.clear();
-                return hz_st;
-            }
+            clear_loaded_bion();
+            return hz_st;
         }
         return {};
     }
@@ -520,7 +529,7 @@ namespace light_ai::app
             return shm_st;
         if ( !cfg_.core_ipc_shm_name.empty() )
         {
-            const Status ipc_st = core_ipc_.open( cfg_.core_ipc_shm_name, cfg_.unlink_shm_on_exit );
+            const Status ipc_st = core_ipc_.open( cfg_.core_ipc_shm_name, cfg_.unlink_shm_on_exit, &log_ );
             if ( !ipc_st.ok() )
             {
                 close_telemetry_shm();
