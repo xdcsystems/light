@@ -58,36 +58,16 @@ bool write_report_file( const std::string& path, const std::string& json_text, s
     return true;
 }
 
-int run_smoke_cycle( const std::size_t cycle_idx,
-                     const light_ai::tools::VocosSmokeConfig& cfg,
-                     light_ai::audio::VoiceNpuStage& npu_stage,
-                     light_ai::audio::VocosRknnBackend& vocos,
-                     light_ai::audio::VocosIstft& istft,
-                     light_ai::tools::VocosSmokeReport& report,
-                     std::vector<double>& all_npu_ms,
-                     std::vector<double>& all_total_ms )
+void run_smoke_frames( const std::size_t cycle_idx,
+                       const light_ai::tools::VocosSmokeConfig& cfg,
+                       light_ai::audio::VocosRknnBackend& vocos,
+                       light_ai::audio::VocosIstft& istft,
+                       light_ai::tools::CycleReport& cyc,
+                       std::vector<double>& cyc_npu_ms,
+                       std::vector<double>& cyc_total_ms,
+                       std::vector<double>& all_npu_ms,
+                       std::vector<double>& all_total_ms )
 {
-    light_ai::tools::CycleReport cyc {};
-    cyc.cycle = cycle_idx + 1u;
-
-    const PerfClock::time_point t_load0 = PerfClock::now();
-    const Status load_st = vocos.load( cfg.model_path, npu_stage, false );
-    const PerfClock::time_point t_load1 = PerfClock::now();
-    cyc.load_ms = ms_between( t_load0, t_load1 );
-    if ( !load_st.ok() )
-    {
-        std::cerr << "vocos_npu_smoke: model load failed on cycle " << cyc.cycle << ": " << load_st << "\n";
-        return 2;
-    }
-    if ( cycle_idx == 0u )
-        report.contract = vocos.contract();
-
-    istft.reset();
-    std::vector<double> cyc_npu_ms;
-    std::vector<double> cyc_total_ms;
-    cyc_npu_ms.reserve( cfg.frames );
-    cyc_total_ms.reserve( cfg.frames );
-
     std::array<uint16_t, light_ai::audio::kLatentMelBins> mel_fp16 {};
     std::array<uint16_t, light_ai::audio::kVocosFreqBins> mag_fp16 {};
     std::array<uint16_t, light_ai::audio::kVocosFreqBins> phase_fp16 {};
@@ -127,6 +107,38 @@ int run_smoke_cycle( const std::size_t cycle_idx,
         }
         ++cyc.frames_completed;
     }
+}
+
+int run_smoke_cycle( const std::size_t cycle_idx,
+                     const light_ai::tools::VocosSmokeConfig& cfg,
+                     light_ai::audio::VoiceNpuStage& npu_stage,
+                     light_ai::audio::VocosRknnBackend& vocos,
+                     light_ai::audio::VocosIstft& istft,
+                     light_ai::tools::VocosSmokeReport& report,
+                     std::vector<double>& all_npu_ms,
+                     std::vector<double>& all_total_ms )
+{
+    light_ai::tools::CycleReport cyc {};
+    cyc.cycle = cycle_idx + 1u;
+
+    const PerfClock::time_point t_load0 = PerfClock::now();
+    const Status load_st = vocos.load( cfg.model_path, npu_stage, false );
+    const PerfClock::time_point t_load1 = PerfClock::now();
+    cyc.load_ms = ms_between( t_load0, t_load1 );
+    if ( !load_st.ok() )
+    {
+        std::cerr << "vocos_npu_smoke: model load failed on cycle " << cyc.cycle << ": " << load_st << "\n";
+        return 2;
+    }
+    if ( cycle_idx == 0u )
+        report.contract = vocos.contract();
+
+    istft.reset();
+    std::vector<double> cyc_npu_ms;
+    std::vector<double> cyc_total_ms;
+    cyc_npu_ms.reserve( cfg.frames );
+    cyc_total_ms.reserve( cfg.frames );
+    run_smoke_frames( cycle_idx, cfg, vocos, istft, cyc, cyc_npu_ms, cyc_total_ms, all_npu_ms, all_total_ms );
 
     const PerfClock::time_point t_unload0 = PerfClock::now();
     vocos.unload();
@@ -144,9 +156,50 @@ int run_smoke_cycle( const std::size_t cycle_idx,
     return 0;
 }
 
+light_ai::tools::VocosSmokeReport make_initial_report( const light_ai::tools::VocosSmokeConfig& cfg,
+                                                       const std::string& sha256_hex )
+{
+    light_ai::tools::VocosSmokeReport report {};
+    report.commit = LIGHT_AI_BUILD_COMMIT;
+    report.model_path = cfg.model_path;
+    report.model_sha256 = sha256_hex;
+    report.seed = cfg.seed;
+    report.frames_per_cycle = cfg.frames;
+    report.cycles_requested = cfg.cycles;
+    report.mem_before = light_ai::tools::sample_process_memory();
+    return report;
+}
+
+int finalize_and_write_report( const light_ai::tools::VocosSmokeConfig& cfg,
+                               light_ai::tools::VocosSmokeReport& report,
+                               const std::vector<double>& all_npu_ms,
+                               const std::vector<double>& all_total_ms,
+                               std::string& err )
+{
+    report.npu_overall = light_ai::tools::compute_latency_stats( all_npu_ms );
+    report.npu_istft_overall = light_ai::tools::compute_latency_stats( all_total_ms );
+    report.mem_end = light_ai::tools::sample_process_memory();
+    report.verdict = light_ai::tools::evaluate_vocos_smoke_verdict( report.cycles_requested, report.cycles_completed,
+                                                                    report.error_count, report.non_finite_samples,
+                                                                    report.npu_istft_overall.p99_ms );
+
+    const std::string json_text = light_ai::tools::format_vocos_smoke_report_json( report );
+    if ( !write_report_file( cfg.report_path, json_text, err ) )
+    {
+        std::cerr << "vocos_npu_smoke: " << err << "\n";
+        return 2;
+    }
+
+    std::cout << "vocos_npu_smoke: verdict=" << ( report.verdict.pass ? "PASS" : "FAIL" )
+              << " reason=" << report.verdict.reason << " npu_p99_ms=" << report.npu_overall.p99_ms
+              << " npu_istft_p99_ms=" << report.npu_istft_overall.p99_ms << " errors=" << report.error_count
+              << " non_finite=" << report.non_finite_samples << " report=" << cfg.report_path << "\n";
+    return report.verdict.pass ? 0 : 1;
+}
+
 }  // namespace
 
-int main( int argc, char** argv )
+int main( const int argc, char* const* const argv )
 {
     light_ai::tools::VocosSmokeConfig cfg {};
     std::string err;
@@ -169,7 +222,7 @@ int main( int argc, char** argv )
         return 2;
     }
 
-    Log log( std::cout, std::cerr, Log::Level::Info );
+    const Log log( std::cout, std::cerr, Log::Level::Info );
     pin_current_thread_to_little_cores( "vocos_npu_smoke", log );
 
     light_ai::audio::VoiceRknnBackend voice_backend( log );
@@ -185,15 +238,7 @@ int main( int argc, char** argv )
 
     light_ai::audio::VocosRknnBackend vocos( log );
     light_ai::audio::VocosIstft istft;
-
-    light_ai::tools::VocosSmokeReport report {};
-    report.commit = LIGHT_AI_BUILD_COMMIT;
-    report.model_path = cfg.model_path;
-    report.model_sha256 = sha256_hex;
-    report.seed = cfg.seed;
-    report.frames_per_cycle = cfg.frames;
-    report.cycles_requested = cfg.cycles;
-    report.mem_before = light_ai::tools::sample_process_memory();
+    light_ai::tools::VocosSmokeReport report = make_initial_report( cfg, sha256_hex );
 
     std::vector<double> all_npu_ms;
     std::vector<double> all_total_ms;
@@ -211,23 +256,5 @@ int main( int argc, char** argv )
     }
 
     npu_stage.stop();
-    report.npu_overall = light_ai::tools::compute_latency_stats( all_npu_ms );
-    report.npu_istft_overall = light_ai::tools::compute_latency_stats( all_total_ms );
-    report.mem_end = light_ai::tools::sample_process_memory();
-    report.verdict = light_ai::tools::evaluate_vocos_smoke_verdict( report.cycles_requested, report.cycles_completed,
-                                                                    report.error_count, report.non_finite_samples,
-                                                                    report.npu_istft_overall.p99_ms );
-
-    const std::string json_text = light_ai::tools::format_vocos_smoke_report_json( report );
-    if ( !write_report_file( cfg.report_path, json_text, err ) )
-    {
-        std::cerr << "vocos_npu_smoke: " << err << "\n";
-        return 2;
-    }
-
-    std::cout << "vocos_npu_smoke: verdict=" << ( report.verdict.pass ? "PASS" : "FAIL" )
-              << " reason=" << report.verdict.reason << " npu_p99_ms=" << report.npu_overall.p99_ms
-              << " npu_istft_p99_ms=" << report.npu_istft_overall.p99_ms << " errors=" << report.error_count
-              << " non_finite=" << report.non_finite_samples << " report=" << cfg.report_path << "\n";
-    return report.verdict.pass ? 0 : 1;
+    return finalize_and_write_report( cfg, report, all_npu_ms, all_total_ms, err );
 }

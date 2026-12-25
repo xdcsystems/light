@@ -1222,6 +1222,54 @@ inline Status finalize_learning_branch_eval_end( biocore::CpuNeonFp64Backend& ba
     return {};
 }
 
+inline Status run_learning_branch_eval0( biocore::CpuNeonFp64Backend& backend,
+                                         biocore::CpuRollbackState& work_snap,
+                                         const std::vector<double>& init_w_curr,
+                                         const std::vector<double>& current_w,
+                                         const P6aLayout& layout,
+                                         const P6aConfig& cfg,
+                                         const P6aSeeds& seeds,
+                                         const PerfClock::time_point t_start,
+                                         std::vector<double>& out_eval0_fa,
+                                         std::vector<double>& out_eval0_fb,
+                                         bool& out_timed_out,
+                                         bool& out_aborted,
+                                         LearningRunReport& rep )
+{
+    audit_all_weights( current_w, rep.any_non_finite, rep.weight_out_of_bounds );
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        rep.final_weights_hash = hash_weights_fnv1a( current_w );
+        return {};
+    }
+
+    const Status e0st = run_p6a_eval_point_raw(
+        backend, work_snap, init_w_curr, current_w, layout, cfg, seeds, 0u,
+        t_start, out_timed_out, &out_eval0_fa, &out_eval0_fb, rep.eval_0 );
+    if ( !e0st.ok() )
+    {
+        return e0st;
+    }
+    rep.nonzero_flags += rep.eval_0.nonzero_flags;
+    rep.any_non_finite = rep.any_non_finite || rep.eval_0.any_non_finite;
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        rep.final_weights_hash = hash_weights_fnv1a( current_w );
+        return {};
+    }
+    if ( out_timed_out )
+    {
+        rep.final_weights_hash = hash_weights_fnv1a( current_w );
+        return {};
+    }
+    rep.checkpoints.push_back( rep.eval_0 );
+    return {};
+}
+
 inline Status run_learning_branch( const std::vector<uint8_t>& gen0_bytes,
                                    const P6aLayout& layout,
                                    const P6aConfig& cfg,
@@ -1252,42 +1300,20 @@ inline Status run_learning_branch( const std::vector<uint8_t>& gen0_bytes,
         return pst;
     }
     std::vector<double> current_w = init_w_curr;
-    audit_all_weights( current_w, rep.any_non_finite, rep.weight_out_of_bounds );
-    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
-    {
-        rep.aborted_early = true;
-        out_aborted = true;
-        rep.final_weights_hash = hash_weights_fnv1a( current_w );
-        out = rep;
-        return {};
-    }
-
     std::vector<double> eval0_fa;
     std::vector<double> eval0_fb;
-    const Status e0st = run_p6a_eval_point_raw(
-        backend, work_snap, init_w_curr, current_w, layout, cfg, seeds, 0u,
-        t_start, out_timed_out, &eval0_fa, &eval0_fb, rep.eval_0 );
+    const Status e0st = run_learning_branch_eval0(
+        backend, work_snap, init_w_curr, current_w, layout, cfg, seeds,
+        t_start, eval0_fa, eval0_fb, out_timed_out, out_aborted, rep );
     if ( !e0st.ok() )
     {
         return e0st;
     }
-    rep.nonzero_flags += rep.eval_0.nonzero_flags;
-    rep.any_non_finite = rep.any_non_finite || rep.eval_0.any_non_finite;
-    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    if ( out_timed_out || out_aborted )
     {
-        rep.aborted_early = true;
-        out_aborted = true;
-        rep.final_weights_hash = hash_weights_fnv1a( current_w );
         out = rep;
         return {};
     }
-    if ( out_timed_out )
-    {
-        rep.final_weights_hash = hash_weights_fnv1a( current_w );
-        out = rep;
-        return {};
-    }
-    rep.checkpoints.push_back( rep.eval_0 );
 
     const CheckpointEvalCtx ctx {
         init_w_curr, eval0_fa, eval0_fb, layout, cfg, seeds, ( da_a < da_b ), t_start
@@ -1350,36 +1376,21 @@ inline Status run_one_control_step( biocore::CpuNeonFp64Backend& backend,
     return {};
 }
 
-inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
-                                  const P6aLayout& layout,
-                                  const P6aConfig& cfg,
-                                  const std::string& name,
-                                  const bool gate_enabled,
-                                  const double da_a,
-                                  const double da_b,
-                                  const uint64_t train_rng_seed,
-                                  const uint64_t train_async_seed,
-                                  const PerfClock::time_point t_start,
-                                  bool& out_timed_out,
-                                  bool& out_aborted,
-                                  ControlRunReport& out )
+inline Status run_control_pairs_loop( biocore::CpuNeonFp64Backend& backend,
+                                      biocore::CpuRollbackState& work_snap,
+                                      std::vector<double>& current_w,
+                                      const P6aLayout& layout,
+                                      const P6aConfig& cfg,
+                                      const bool gate_enabled,
+                                      const double da_a,
+                                      const double da_b,
+                                      const uint64_t train_rng_seed,
+                                      const uint64_t train_async_seed,
+                                      const PerfClock::time_point t_start,
+                                      bool& out_timed_out,
+                                      bool& out_aborted,
+                                      ControlRunReport& rep )
 {
-    ControlRunReport rep {};
-    rep.name = name;
-    rep.gate_enabled = gate_enabled;
-    rep.da_a = da_a;
-    rep.da_b = da_b;
-    rep.requested_pairs = cfg.control_pairs;
-
-    biocore::CpuNeonFp64Backend backend;
-    biocore::CpuRollbackState work_snap {};
-    std::vector<double> init_w_curr;
-    const Status pst = prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg, backend, work_snap, init_w_curr );
-    if ( !pst.ok() )
-    {
-        return pst;
-    }
-    std::vector<double> current_w = init_w_curr;
     uint64_t rng = train_rng_seed;
     uint64_t async_rng = train_async_seed;
     double sum_trial_ms = 0.0;
@@ -1418,22 +1429,74 @@ inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
             break;
         }
     }
+    if ( timed_trials > 0uLL )
+    {
+        rep.mean_trial_ms = sum_trial_ms / static_cast<double>( timed_trials );
+    }
+    return {};
+}
 
+inline void summarize_control_weight_deltas( const std::vector<double>& init_w_curr,
+                                             const std::vector<double>& current_w,
+                                             uint32_t& out_changed_synapses,
+                                             double& out_max_abs_delta ) noexcept
+{
+    uint32_t changed = 0u;
+    double max_abs = 0.0;
     for ( std::size_t s = 0u; s < init_w_curr.size(); ++s )
     {
         const uint64_t b0 = core::bit_cast<uint64_t>( init_w_curr[s] );
         const uint64_t b1 = core::bit_cast<uint64_t>( current_w[s] );
         if ( b0 != b1 )
         {
-            ++rep.changed_synapses;
+            ++changed;
         }
         const double d = std::abs( current_w[s] - init_w_curr[s] );
-        rep.max_abs_delta_all = std::max( rep.max_abs_delta_all, d );
+        max_abs = std::max( max_abs, d );
     }
-    if ( timed_trials > 0uLL )
+    out_changed_synapses = changed;
+    out_max_abs_delta = max_abs;
+}
+
+inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
+                                  const P6aLayout& layout,
+                                  const P6aConfig& cfg,
+                                  const std::string& name,
+                                  const bool gate_enabled,
+                                  const double da_a,
+                                  const double da_b,
+                                  const uint64_t train_rng_seed,
+                                  const uint64_t train_async_seed,
+                                  const PerfClock::time_point t_start,
+                                  bool& out_timed_out,
+                                  bool& out_aborted,
+                                  ControlRunReport& out )
+{
+    ControlRunReport rep {};
+    rep.name = name;
+    rep.gate_enabled = gate_enabled;
+    rep.da_a = da_a;
+    rep.da_b = da_b;
+    rep.requested_pairs = cfg.control_pairs;
+
+    biocore::CpuNeonFp64Backend backend;
+    biocore::CpuRollbackState work_snap {};
+    std::vector<double> init_w_curr;
+    const Status pst = prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg, backend, work_snap, init_w_curr );
+    if ( !pst.ok() )
     {
-        rep.mean_trial_ms = sum_trial_ms / static_cast<double>( timed_trials );
+        return pst;
     }
+    std::vector<double> current_w = init_w_curr;
+    const Status lst = run_control_pairs_loop(
+        backend, work_snap, current_w, layout, cfg, gate_enabled,
+        da_a, da_b, train_rng_seed, train_async_seed, t_start,
+        out_timed_out, out_aborted, rep );
+    if ( !lst.ok() )
+    {
+        return lst;
+    }
+    summarize_control_weight_deltas( init_w_curr, current_w, rep.changed_synapses, rep.max_abs_delta_all );
     rep.bit_exact_unchanged = ( rep.changed_synapses == 0u );
     rep.completed = !out_timed_out && !out_aborted;
     out = rep;
