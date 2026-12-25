@@ -150,6 +150,7 @@ run cannot open `/dev/shm/light_ai_core_ipc_v1` left by the `light-ai-core` serv
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-25 | `PR-FIX-06d` | Core replaces its own unused shared-memory segment of another size (lifetime `flock`, inode check) and refuses to start when the configured seed genome is missing (merge `a2e86c3`) |
 | 2026-12-25 | Smoke Gate, part 1 | PASS on the board with the installed `4145ec6` services and a temporary state: start of all four units, sleep after 60 s of rest, slot write, paired eMMC backup, restore from the backup after slot loss, clean stops, 0 restarts, 24.9 FPS, `dmesg` clean. First attempt stopped on a stale 32 KiB `CoreIpcShm` segment (now 40 KiB), fix in `PR-FIX-06d`. Part 2 (sound, S2S, AEC, barge-in) is open |
 | 2026-12-25 | `PR-VOCOS-01` | Vocos fed with 27 + 16 + 27 mel frames, one `CORE_2` call per 16 hops; NPU `p99` 5.33 ms of 10.67 ms (merge `161333c`) |
 | 2026-12-25 | `PR-PROBE-02..06d` merge | Probe tools, opt-in probe settings in the CPU backend, probe and Vocos tools added to the lint and tidy lists (merge `4145ec6`) |
