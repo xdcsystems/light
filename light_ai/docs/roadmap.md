@@ -66,6 +66,7 @@ file strictly under **150 lines**.
 | `PR-PROBE-01..06d` | Measured | Learnability probe, CPU only, merged (`4145ec6`); results in [`learnability.md`](learnability.md) |
 | `PR-PROBE-06` | Measured | Learning probe: CPU only, network copy, Variant V; parts 6a-6d pass on two seeds; next step is an owner decision |
 | `PR-INT-04` | Done | Wire `VocosRknnBackend` (`--vocos-model`, `CORE_2` serialized, fixed-grid hop pacing, barge-in dedup) |
+| `PR-SYN-01` | Approved by the owner (2026-12-25) | Move the probed synapse dynamics into the working code. Required before training phases 1-2, limit calibration and `PR-INT-09`; the `g_axial` value and input pattern need a separate owner decision |
 | `PR-INT-05..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1) |
 | `PR-FIX-06b` | Done | `.bion` checkpoints written outside the RT thread; thermal/sleep decoupling; sleep blocked by motion, not static detections |
 | `PR-FIX-06c` | Done | Single-use social reward, `e_ij` kept at zero RPE (CPU), eMMC backup directories and config templates |
@@ -81,3 +82,5 @@ file strictly under **150 lines**.
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
 | `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |
 | `PR-W5-04` | Queued | Signed Stage-2/3 300K release & final acceptance metrics sign-off |
+
+Order of the remaining work (approved 2026-12-25): board update and live sound check, `PR-GUARD-01`, `PR-TRAIN-00`, `PR-TEACH-01`, `PR-INT-05`, `PR-SYN-01`, training phases 0-2, `PR-INT-06..08`, `PR-INT-09`, `PR-SLEEP-01`, `PR-TRAIN-01`, training phases 3a-7, `PR-W8-01..05` (code may run in parallel with phases 3a-7), `PR-W5-03`, `PR-W5-04`. Wake-word acceptance runs in parallel and is due before phase 6 or `PR-W8-02`.
