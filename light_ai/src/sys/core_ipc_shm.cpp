@@ -118,6 +118,66 @@ namespace light_ai::sys
             }
         }
 
+        Status stat_shm_path( const std::string& shm_name, struct stat& out_st, bool& out_enoent ) noexcept
+        {
+            out_enoent = false;
+            constexpr const char shm_prefix[] = "/dev/shm";
+            constexpr std::size_t prefix_len = sizeof( shm_prefix ) - 1u;
+            std::array<char, prefix_len + 1u + static_cast<std::size_t>( NAME_MAX ) + 1u> path_buf {};
+            if ( shm_name.size() > ( path_buf.size() - prefix_len - 1u ) )
+                return make_status( Errc::Invalid, "core_ipc_shm: SHM path exceeds buffer" );
+            std::memcpy( path_buf.data(), shm_prefix, prefix_len );
+            std::memcpy( path_buf.data() + prefix_len, shm_name.data(), shm_name.size() );
+            path_buf[prefix_len + shm_name.size()] = '\0';
+
+            if ( ::lstat( path_buf.data(), &out_st ) != 0 )
+            {
+                const int err = errno;
+                if ( err == ENOENT )
+                {
+                    out_enoent = true;
+                    return {};
+                }
+                return errno_status( Errc::Failed, "core_ipc_shm: lstat SHM path failed", err );
+            }
+            return {};
+        }
+
+        Status verify_fd_matches_shm_path( const int fd,
+                                           const std::string& shm_name,
+                                           struct stat& out_fd_st,
+                                           bool& out_matches ) noexcept
+        {
+            out_matches = false;
+            if ( ::fstat( fd, &out_fd_st ) != 0 )
+            {
+                const int err = errno;
+                return errno_status( Errc::Failed, "core_ipc_shm: fstat failed", err );
+            }
+            if ( out_fd_st.st_nlink == 0u )
+                return {};
+            struct stat path_st {};
+            bool path_enoent = false;
+            const Status lst = stat_shm_path( shm_name, path_st, path_enoent );
+            if ( !lst.ok() )
+                return lst;
+            if ( path_enoent )
+                return {};
+            out_matches = S_ISREG( path_st.st_mode ) &&
+                          ( path_st.st_dev == out_fd_st.st_dev ) &&
+                          ( path_st.st_ino == out_fd_st.st_ino );
+            return {};
+        }
+
+        void unlink_if_own_shm_inode( const int fd, const std::string& shm_name ) noexcept
+        {
+            struct stat fd_st {};
+            bool matches = false;
+            const Status chk = verify_fd_matches_shm_path( fd, shm_name, fd_st, matches );
+            if ( chk.ok() && matches )
+                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+        }
+
         Status create_new_shm_fd( const std::string& shm_name,
                                   const std::size_t expected_bytes,
                                   const uint32_t mode,
@@ -149,69 +209,44 @@ namespace light_ai::sys
                 return {};
             }
             if ( lock_err != 0 )
-            {
-                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
                 return errno_status( Errc::Failed, "core_ipc_shm: flock new SHM failed", lock_err );
-            }
             struct stat st {};
-            if ( ::fstat( fd.get(), &st ) != 0 )
+            bool same_inode = false;
+            const Status ino_st = verify_fd_matches_shm_path( fd.get(), shm_name, st, same_inode );
+            if ( !ino_st.ok() )
             {
-                const int err = errno;
-                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
-                return errno_status( Errc::Failed, "core_ipc_shm: fstat failed", err );
+                unlink_if_own_shm_inode( fd.get(), shm_name );
+                return ino_st;
+            }
+            if ( !same_inode )
+            {
+                out_retry = true;
+                return {};
             }
             const Status st_chk = validate_shm_stat( st, expected_bytes, false, true );
             if ( !st_chk.ok() )
             {
-                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+                unlink_if_own_shm_inode( fd.get(), shm_name );
                 return st_chk;
             }
             const Status tr_st = ftruncate_exact( fd.get(), expected_bytes );
             if ( !tr_st.ok() )
             {
-                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+                unlink_if_own_shm_inode( fd.get(), shm_name );
                 return tr_st;
             }
             out_fd = std::move( fd );
             return {};
         }
 
-        Status verify_and_unlink_stale_shm( const std::string& shm_name,
-                                            const struct stat& fd_st,
-                                            const std::size_t expected_bytes,
-                                            const Log* const log,
-                                            bool& warned,
-                                            bool& out_retry ) noexcept
+        Status unlink_stale_shm_locked( const std::string& shm_name,
+                                        const struct stat& fd_st,
+                                        const std::size_t expected_bytes,
+                                        const Log* const log,
+                                        bool& warned,
+                                        bool& out_retry ) noexcept
         {
             out_retry = false;
-            constexpr const char shm_prefix[] = "/dev/shm";
-            constexpr std::size_t prefix_len = sizeof( shm_prefix ) - 1u;
-            std::array<char, prefix_len + 1u + static_cast<std::size_t>( NAME_MAX ) + 1u> path_buf {};
-            if ( shm_name.size() > ( path_buf.size() - prefix_len - 1u ) )
-                return make_status( Errc::Invalid, "core_ipc_shm: SHM path exceeds buffer" );
-            std::memcpy( path_buf.data(), shm_prefix, prefix_len );
-            std::memcpy( path_buf.data() + prefix_len, shm_name.data(), shm_name.size() );
-            path_buf[prefix_len + shm_name.size()] = '\0';
-
-            struct stat path_st {};
-            if ( ::lstat( path_buf.data(), &path_st ) != 0 )
-            {
-                const int err = errno;
-                if ( err == ENOENT )
-                {
-                    out_retry = true;
-                    return {};
-                }
-                return errno_status( Errc::Failed, "core_ipc_shm: lstat stale SHM failed", err );
-            }
-            const bool same_inode = S_ISREG( path_st.st_mode ) &&
-                                    ( path_st.st_dev == fd_st.st_dev ) &&
-                                    ( path_st.st_ino == fd_st.st_ino );
-            if ( !same_inode )
-            {
-                out_retry = true;
-                return {};
-            }
             if ( ::shm_unlink( shm_name.c_str() ) != 0 )
             {
                 const int err = errno;
@@ -252,26 +287,39 @@ namespace light_ai::sys
             }
             platform::UniqueFd fd( exist_fd );
             set_cloexec( fd.get() );
-            struct stat st {};
-            if ( ::fstat( fd.get(), &st ) != 0 )
+            struct stat pre_st {};
+            if ( ::fstat( fd.get(), &pre_st ) != 0 )
             {
                 const int err = errno;
                 return errno_status( Errc::Failed, "core_ipc_shm: fstat existing failed", err );
             }
-            const Status st_chk = validate_shm_stat( st, expected_bytes, false, true );
-            if ( !st_chk.ok() )
-                return st_chk;
+            const Status pre_chk = validate_shm_stat( pre_st, expected_bytes, false, true );
+            if ( !pre_chk.ok() )
+                return pre_chk;
             const int lock_err = try_flock_ex_nb( fd.get() );
             if ( lock_err == EWOULDBLOCK || lock_err == EAGAIN )
                 return make_status( Errc::Busy, "core_ipc_shm: SHM segment is in use by a live process" );
             if ( lock_err != 0 )
                 return errno_status( Errc::Failed, "core_ipc_shm: flock existing SHM failed", lock_err );
-            if ( st.st_size >= 0 && static_cast<std::size_t>( st.st_size ) == expected_bytes )
+            struct stat post_st {};
+            bool same_inode = false;
+            const Status ino_st = verify_fd_matches_shm_path( fd.get(), shm_name, post_st, same_inode );
+            if ( !ino_st.ok() )
+                return ino_st;
+            if ( !same_inode )
+            {
+                out_retry = true;
+                return {};
+            }
+            const Status post_chk = validate_shm_stat( post_st, expected_bytes, false, true );
+            if ( !post_chk.ok() )
+                return post_chk;
+            if ( post_st.st_size >= 0 && static_cast<std::size_t>( post_st.st_size ) == expected_bytes )
             {
                 out_fd = std::move( fd );
                 return {};
             }
-            return verify_and_unlink_stale_shm( shm_name, st, expected_bytes, log, warned, out_retry );
+            return unlink_stale_shm_locked( shm_name, post_st, expected_bytes, log, warned, out_retry );
         }
 
         Status open_shm_fd_rw( const std::string& shm_name,
@@ -282,7 +330,7 @@ namespace light_ai::sys
                                bool& out_created ) noexcept
         {
             bool warned = false;
-            for ( int attempt = 0; attempt < 4; ++attempt )
+            for ( int attempt = 0; attempt < 16; ++attempt )
             {
                 bool eexist = false;
                 bool retry = false;
@@ -349,7 +397,7 @@ namespace light_ai::sys
         if ( ptr == reinterpret_cast<void*>( -1 ) || ptr == nullptr )
         {
             if ( created )
-                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+                unlink_if_own_shm_inode( fd.get(), shm_name );
             return errno_status( Errc::NoMemory, "core_ipc_shm: mmap failed", mmap_err );
         }
         out_ptr = ptr;
@@ -371,8 +419,8 @@ namespace light_ai::sys
             ptr = nullptr;
             bytes = 0u;
         }
-        if ( was_mapped && unlink_on_exit && is_valid_posix_shm_name( shm_name ) )
-            static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+        if ( was_mapped && unlink_on_exit && is_valid_posix_shm_name( shm_name ) && fd.valid() )
+            unlink_if_own_shm_inode( fd.get(), shm_name );
         fd.reset();
     }
 

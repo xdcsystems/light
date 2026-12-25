@@ -4,6 +4,7 @@
 // sensory spike BG-mask isolation, thermal L3 freeze, CoreIpcShm host/client, and CuriosityClient.
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -2260,6 +2261,184 @@ namespace
         std::filesystem::remove_all( tmp_dir );
         std::filesystem::remove_all( bak_dir );
     }
+
+    struct ShmRaceStartGate
+    {
+        void wait_and_go() noexcept
+        {
+            static_cast<void>( ready.fetch_add( 1u, std::memory_order_acq_rel ) );
+            for ( int spin = 0; spin < 200000; ++spin )
+            {
+                if ( go.load( std::memory_order_acquire ) )
+                    return;
+                std::this_thread::yield();
+            }
+        }
+
+        void release_when_ready( const uint32_t expected ) noexcept
+        {
+            for ( int spin = 0; spin < 200000; ++spin )
+            {
+                if ( ready.load( std::memory_order_acquire ) >= expected )
+                    break;
+                std::this_thread::yield();
+            }
+            go.store( true, std::memory_order_release );
+        }
+
+        std::atomic<uint32_t> ready { 0u };
+        std::atomic<bool> go { false };
+    };
+
+    struct ShmRawRaceSlot
+    {
+        Status st {};
+        void* ptr = nullptr;
+        light_ai::platform::UniqueFd fd {};
+        bool created = false;
+    };
+
+    void verify_winner_inode_matches_dev_shm( TestRun& t,
+                                              const int fd,
+                                              const std::string& shm_name,
+                                              const std::size_t expected_bytes )
+    {
+        struct stat fd_st {};
+        CHECK_EQ( t, ::fstat( fd, &fd_st ), 0 );
+        CHECK( t, fd_st.st_nlink > 0u );
+        CHECK( t, S_ISREG( fd_st.st_mode ) );
+        CHECK_EQ( t, static_cast<std::size_t>( fd_st.st_size ), expected_bytes );
+
+        const std::string dev_path = "/dev/shm" + shm_name;
+        struct stat path_st {};
+        CHECK_EQ( t, ::lstat( dev_path.c_str(), &path_st ), 0 );
+        CHECK( t, S_ISREG( path_st.st_mode ) );
+        CHECK_EQ( t, path_st.st_dev, fd_st.st_dev );
+        CHECK_EQ( t, path_st.st_ino, fd_st.st_ino );
+    }
+
+    void run_shm_raw_race_round( TestRun& t,
+                                 const std::string& shm_name,
+                                 const std::size_t expected_bytes,
+                                 const bool with_stale )
+    {
+        static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+        if ( with_stale )
+            precreate_raw_shm( t, shm_name, 64u, 0x5Au );
+
+        ShmRaceStartGate gate {};
+        ShmRawRaceSlot slot_a {};
+        ShmRawRaceSlot slot_b {};
+        std::thread th_a( [&]() {
+            gate.wait_and_go();
+            slot_a.st = light_ai::sys::open_or_create_shm_rw(
+                shm_name, expected_bytes, 0660u, slot_a.ptr, slot_a.fd, slot_a.created, nullptr );
+        } );
+        std::thread th_b( [&]() {
+            gate.wait_and_go();
+            slot_b.st = light_ai::sys::open_or_create_shm_rw(
+                shm_name, expected_bytes, 0660u, slot_b.ptr, slot_b.fd, slot_b.created, nullptr );
+        } );
+        gate.release_when_ready( 2u );
+        th_a.join();
+        th_b.join();
+
+        const int ok_count = ( slot_a.st.ok() ? 1 : 0 ) + ( slot_b.st.ok() ? 1 : 0 );
+        CHECK_EQ( t, ok_count, 1 );
+        if ( ok_count == 1 )
+        {
+            const ShmRawRaceSlot& winner = slot_a.st.ok() ? slot_a : slot_b;
+            const ShmRawRaceSlot& loser = slot_a.st.ok() ? slot_b : slot_a;
+            CHECK_EQ( t, static_cast<int>( loser.st.code() ), static_cast<int>( Errc::Busy ) );
+            CHECK( t, winner.ptr != nullptr );
+            CHECK( t, winner.fd.valid() );
+            CHECK( t, loser.ptr == nullptr );
+            CHECK( t, !loser.fd.valid() );
+            if ( winner.fd.valid() )
+                verify_winner_inode_matches_dev_shm( t, winner.fd.get(), shm_name, expected_bytes );
+        }
+
+        std::size_t bytes_a = expected_bytes;
+        std::size_t bytes_b = expected_bytes;
+        light_ai::sys::close_shm_mapping( slot_a.ptr, bytes_a, slot_a.fd, shm_name, true );
+        light_ai::sys::close_shm_mapping( slot_b.ptr, bytes_b, slot_b.fd, shm_name, true );
+        static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+    }
+
+    void check_pr_fix_06d_shm_concurrent_launch_race( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string clean_name = "/light_ai_06d_race_cln_" + std::to_string( pid );
+        const std::string stale_name = "/light_ai_06d_race_stl_" + std::to_string( pid );
+        const std::size_t expected_bytes = sizeof( ipc::CoreIpcShm );
+
+        for ( int iter = 0; iter < 200; ++iter )
+            run_shm_raw_race_round( t, clean_name, expected_bytes, false );
+        for ( int iter = 0; iter < 200; ++iter )
+            run_shm_raw_race_round( t, stale_name, expected_bytes, true );
+    }
+
+    void run_host_race_round( TestRun& t, const std::string& shm_name, const bool with_stale )
+    {
+        static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+        if ( with_stale )
+            precreate_raw_shm( t, shm_name, 64u, 0x3Au );
+
+        ShmRaceStartGate gate {};
+        light_ai::sys::CoreIpcShmHost host_a;
+        light_ai::sys::CoreIpcShmHost host_b;
+        Status st_a {};
+        Status st_b {};
+        std::thread th_a( [&]() {
+            gate.wait_and_go();
+            st_a = host_a.open( shm_name, true );
+        } );
+        std::thread th_b( [&]() {
+            gate.wait_and_go();
+            st_b = host_b.open( shm_name, true );
+        } );
+        gate.release_when_ready( 2u );
+        th_a.join();
+        th_b.join();
+
+        const int ok_count = ( st_a.ok() ? 1 : 0 ) + ( st_b.ok() ? 1 : 0 );
+        CHECK_EQ( t, ok_count, 1 );
+        if ( ok_count == 1 )
+        {
+            const Status& loser_st = st_a.ok() ? st_b : st_a;
+            CHECK_EQ( t, static_cast<int>( loser_st.code() ), static_cast<int>( Errc::Busy ) );
+            light_ai::sys::CoreIpcShmHost& winner = st_a.ok() ? host_a : host_b;
+            const light_ai::sys::CoreIpcShmHost& loser = st_a.ok() ? host_b : host_a;
+            CHECK( t, winner.is_open() );
+            CHECK( t, !loser.is_open() );
+
+            winner.publish_core_state( 1234uLL, 2u, 1u, 0u );
+            light_ai::sys::CoreIpcShmClient client;
+            CHECK( t, client.try_attach( shm_name ) );
+            uint32_t bio_phase = 0u;
+            uint32_t thermal = 0u;
+            bool pause_cur = false;
+            bool pause_voice = false;
+            client.poll_core_state( bio_phase, thermal, pause_cur, pause_voice );
+            CHECK_EQ( t, bio_phase, 2u );
+            client.detach();
+        }
+        host_a.close();
+        host_b.close();
+        static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+    }
+
+    void check_pr_fix_06d_host_concurrent_launch_race( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string clean_name = "/light_ai_06d_hrace_cln_" + std::to_string( pid );
+        const std::string stale_name = "/light_ai_06d_hrace_stl_" + std::to_string( pid );
+
+        for ( int iter = 0; iter < 50; ++iter )
+            run_host_race_round( t, clean_name, false );
+        for ( int iter = 0; iter < 50; ++iter )
+            run_host_race_round( t, stale_name, true );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -2297,5 +2476,7 @@ void test_bio_runtime_stage( TestRun& t )
     check_pr_fix_06d_seed_genome_empty_starts_fresh( t );
     check_pr_fix_06d_seed_genome_absent_with_valid_slot( t );
     check_pr_fix_06d_seed_genome_absent_with_valid_backup( t );
+    check_pr_fix_06d_shm_concurrent_launch_race( t );
+    check_pr_fix_06d_host_concurrent_launch_race( t );
 }
 
