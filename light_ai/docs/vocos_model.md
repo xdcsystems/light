@@ -62,5 +62,6 @@ context. Converted with the same toolkit and settings, input `[1, 100, 54 + N]`,
 | 16 | 4.4 | 171 ms | 0.020 / 0.111 | `ccfcf4ec91ae0f02da063c7abd066f2037968c19d9d7ba714f861bb9d0a30f2b` |
 | 32 | 2.7 | 341 ms | 0.020 / 0.111 | `a0cf5efe1e5ccf0c9d0228806490633e643356ea0ddd067407719985b979005d` |
 
+The converted files, per-voice table, scripts and listening sample are in the [project Drive folder](https://drive.google.com/drive/folders/1-eCPlkOrRhfju9bXXla926b6dN-EaQL1) (owner access).
 These files do not fit the current one-frame contract; `PR-VOCOS-01` adds it. NPU time per call is not measured yet and decides `N`.
 No listening test and no Russian speech yet.

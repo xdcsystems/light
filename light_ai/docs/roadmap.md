@@ -70,6 +70,7 @@ file strictly under **150 lines**.
 | `PR-FIX-06b` | Done | `.bion` checkpoints written outside the RT thread; thermal/sleep decoupling; sleep blocked by motion, not static detections |
 | `PR-FIX-06c` | Done | Single-use social reward, `e_ij` kept at zero RPE (CPU), eMMC backup directories and config templates |
 | `PR-SMOKE-01` | Done | `light-ai-voice` and `soc_stress_gate.sh` run without a KWS model; `tools/vocos_npu_smoke` (NPU run still pending) |
+| `PR-VOCOS-01` | Planned | Vocos with neighbour frames, before `PR-INT-05`. Quality study and converted models are ready, do not repeat: [`vocos_model.md`](vocos_model.md), [models and full report](https://drive.google.com/drive/folders/1-eCPlkOrRhfju9bXXla926b6dN-EaQL1) (owner access) |
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
 | `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |
 | `PR-W5-04` | Queued | Signed Stage-2/3 300K release & final acceptance metrics sign-off |
