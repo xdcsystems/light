@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,7 @@ inline constexpr double kP6bMinRespDiffChange = 0.08;
 inline constexpr double kZ95 = 1.96;
 inline constexpr uint64_t kDefaultGen0Seed = 0x2026122400000001uLL;
 inline constexpr uint64_t kDefaultMasterSeed = 0xA0B1C2D3E4F50617uLL;
+inline constexpr uint64_t kP6cSeed2MasterSeed = 0x1111111111111111uLL;
 inline constexpr uint32_t kRef1000Pair = 1000u;
 inline constexpr double kRef1000FwdGap = 0.00685623;
 inline constexpr double kRef1000RevGap = -0.00693598;
@@ -103,6 +105,8 @@ struct P6aConfig
     double ref_1000_fwd_gap { kRef1000FwdGap };
     double ref_1000_rev_gap { kRef1000RevGap };
     double ref_1000_gap_tol { kRef1000GapTol };
+    uint32_t ref_check_pair { kRef1000Pair };
+    uint32_t test_timeout_after_pairs { 0u };
 };
 
 struct P6aLayout
@@ -263,9 +267,50 @@ struct P6aReport
 struct P6aJsonMeta
 {
     std::string commit { "unknown" };
+    std::string probe_name {};
     double duration_ms { 0.0 };
     double duration_sec { 0.0 };
 };
+
+inline bool should_check_ref_1000( const bool use_bion_file,
+                                   const uint64_t gen0_seed,
+                                   const uint64_t master_seed,
+                                   const uint32_t warmup_ticks,
+                                   const uint32_t ticks_per_trial,
+                                   const uint32_t train_pairs ) noexcept
+{
+    return !use_bion_file &&
+           ( gen0_seed == kDefaultGen0Seed ) &&
+           ( master_seed == kDefaultMasterSeed ) &&
+           ( warmup_ticks == learnability_probe::kDefaultWarmupTicks ) &&
+           ( ticks_per_trial == learnability_probe::kDefaultTicksPerTrial ) &&
+           ( train_pairs >= kRef1000Pair );
+}
+
+inline uint32_t count_exclusive_mode_flags( const bool p4_only,
+                                            const bool p6a_only,
+                                            const bool p6b_only ) noexcept
+{
+    return ( p4_only ? 1u : 0u ) + ( p6a_only ? 1u : 0u ) + ( p6b_only ? 1u : 0u );
+}
+
+inline int validate_exclusive_mode_flags_rc( const bool p4_only,
+                                             const bool p6a_only,
+                                             const bool p6b_only ) noexcept
+{
+    return ( count_exclusive_mode_flags( p4_only, p6a_only, p6b_only ) > 1u ) ? 2 : 0;
+}
+
+inline std::string_view resolve_probe_name( const P6aReport& rep,
+                                            const P6aJsonMeta& meta ) noexcept
+{
+    if ( !meta.probe_name.empty() )
+    {
+        return meta.probe_name;
+    }
+    return rep.is_p6b_mode ? std::string_view( "PR-PROBE-06b" )
+                           : std::string_view( "PR-PROBE-06a" );
+}
 
 struct SingleTrialResult
 {
@@ -1013,7 +1058,7 @@ inline Status run_intermediate_checkpoint( biocore::CpuNeonFp64Backend& backend,
     }
     ep.paired_diff_change = compute_paired_diff_stats( ctx.eval0_frac_a, ctx.eval0_frac_b, cp_fa, cp_fb );
     rep.checkpoints.push_back( ep );
-    if ( ctx.cfg.check_ref_1000 && pair_idx == kRef1000Pair )
+    if ( ctx.cfg.check_ref_1000 && pair_idx == ctx.cfg.ref_check_pair )
     {
         rep.ref_1000_checked = true;
         rep.ref_1000_matched = verify_ref_1000_point( ctx.cfg, ctx.is_reverse, ep );
@@ -1093,7 +1138,9 @@ inline Status run_learning_pairs_loop( biocore::CpuNeonFp64Backend& backend,
     TrialAccum acc {};
     for ( uint32_t p = 0u; p < ctx.cfg.train_pairs; ++p )
     {
-        if ( is_deadline_reached( ctx.t_start, ctx.cfg.timeout_sec ) )
+        const bool test_pair_timeout = ( ctx.cfg.test_timeout_after_pairs > 0u ) &&
+                                       ( rep.completed_pairs >= ctx.cfg.test_timeout_after_pairs );
+        if ( is_deadline_reached( ctx.t_start, ctx.cfg.timeout_sec ) || test_pair_timeout )
         {
             out_timed_out = true;
             break;
@@ -1156,7 +1203,7 @@ inline Status finalize_learning_branch_eval_end( biocore::CpuNeonFp64Backend& ba
     }
     rep.eval_end.paired_diff_change = compute_paired_diff_stats( ctx.eval0_frac_a, ctx.eval0_frac_b, end_fa, end_fb );
     rep.checkpoints.push_back( rep.eval_end );
-    if ( ctx.cfg.check_ref_1000 && rep.completed_pairs == kRef1000Pair && !rep.ref_1000_checked )
+    if ( ctx.cfg.check_ref_1000 && rep.completed_pairs == ctx.cfg.ref_check_pair && !rep.ref_1000_checked )
     {
         rep.ref_1000_checked = true;
         rep.ref_1000_matched = verify_ref_1000_point( ctx.cfg, ctx.is_reverse, rep.eval_end );
@@ -2052,7 +2099,7 @@ inline void write_criteria_json( std::ostream& os, const P6bCriteriaReport& c )
        << R"(","O3":")" << c.o3_resp_diff_change
        << R"(","O4":")" << c.o4_seed2_6d
        << R"(","O5":")" << c.o5_controls
-       << R"(","O6":")" << c.o6_safety << R"("}")";
+       << R"(","O6":")" << c.o6_safety << R"("})";
 }
 
 inline void write_silence_json( std::ostream& os, const PostLearnSilenceReport& sil )
@@ -2121,11 +2168,12 @@ inline void format_p6a_json( const P6aReport& rep,
                              const P6aJsonMeta& meta,
                              std::ostream& os )
 {
-    const char* const probe_name = rep.is_p6b_mode ? "PR-PROBE-06b" : "PR-PROBE-06a";
+    const std::string_view probe_name = resolve_probe_name( rep, meta );
     os << "{\n"
        << R"(  "schema_version": 1,)" << "\n"
-       << R"(  "probe": ")" << probe_name << R"(",)" << "\n"
-       << R"(  "commit": )";
+       << R"(  "probe": )";
+    learnability_probe::write_json_escaped( os, probe_name );
+    os << ",\n" << R"(  "commit": )";
     learnability_probe::write_json_escaped( os, meta.commit );
     os << ",\n" << R"(  "gen0_sha256": )";
     learnability_probe::write_json_escaped( os, rep.gen0_sha256 );
@@ -2251,7 +2299,7 @@ inline void format_p6a_text( std::ostream& os,
                              const P6aConfig& cfg,
                              const P6aJsonMeta& meta )
 {
-    const char* const title = rep.is_p6b_mode ? "PR-PROBE-06b" : "PR-PROBE-06a";
+    const std::string_view title = resolve_probe_name( rep, meta );
     os << title << " CPU STDP x Dopamine Probe (Variant V, in-memory gen-0 copy)\n";
     os << "verdict=" << rep.verdict << " overall_pass=" << ( rep.overall_pass ? 1 : 0 )
        << " incomplete=" << ( rep.incomplete ? 1 : 0 )

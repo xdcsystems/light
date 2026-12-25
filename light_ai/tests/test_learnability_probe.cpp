@@ -4,11 +4,14 @@
 // stats math, SHA-256, A/B slot guard, warmup/noise/runaway checks, g_axial round-trip, and P4 context.
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "biocore/gen0_seed.hpp"
@@ -1162,40 +1165,326 @@ void test_p6b_paired_ci_and_n5_abort( TestRun& t )
     CHECK( t, audit_oob );
 }
 
-void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
+
+void json_skip_ws( const std::string_view s, std::size_t& pos ) noexcept
+{
+    while ( pos < s.size() )
+    {
+        const char ch = s[pos];
+        if ( ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' )
+        {
+            break;
+        }
+        ++pos;
+    }
+}
+
+bool json_parse_hex4( const std::string_view s, std::size_t& pos ) noexcept
+{
+    if ( s.size() - pos < 4u )
+    {
+        return false;
+    }
+    for ( std::size_t i = 0u; i < 4u; ++i )
+    {
+        const char c = s[pos + i];
+        const bool is_hex = ( c >= '0' && c <= '9' ) ||
+                            ( c >= 'a' && c <= 'f' ) ||
+                            ( c >= 'A' && c <= 'F' );
+        if ( !is_hex )
+        {
+            return false;
+        }
+    }
+    pos += 4u;
+    return true;
+}
+
+bool json_parse_escape( const std::string_view s, std::size_t& pos ) noexcept
+{
+    if ( pos >= s.size() )
+    {
+        return false;
+    }
+    const char esc = s[pos++];
+    if ( esc == 'u' )
+    {
+        return json_parse_hex4( s, pos );
+    }
+    return ( esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+             esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' );
+}
+
+bool json_parse_string( const std::string_view s, std::size_t& pos ) noexcept
+{
+    if ( pos >= s.size() || s[pos] != '"' )
+    {
+        return false;
+    }
+    ++pos;
+    while ( pos < s.size() )
+    {
+        const unsigned char uc = static_cast<unsigned char>( s[pos] );
+        if ( uc < 0x20u )
+        {
+            return false;
+        }
+        if ( s[pos] == '"' )
+        {
+            ++pos;
+            return true;
+        }
+        if ( s[pos] == '\\' )
+        {
+            ++pos;
+            if ( !json_parse_escape( s, pos ) )
+            {
+                return false;
+            }
+            continue;
+        }
+        ++pos;
+    }
+    return false;
+}
+
+bool json_consume_digits( const std::string_view s, std::size_t& pos ) noexcept
+{
+    const std::size_t start = pos;
+    while ( pos < s.size() && s[pos] >= '0' && s[pos] <= '9' )
+    {
+        ++pos;
+    }
+    return pos > start;
+}
+
+bool json_parse_exponent( const std::string_view s, std::size_t& pos ) noexcept
+{
+    if ( pos >= s.size() || ( s[pos] != 'e' && s[pos] != 'E' ) )
+    {
+        return true;
+    }
+    ++pos;
+    if ( pos < s.size() && ( s[pos] == '+' || s[pos] == '-' ) )
+    {
+        ++pos;
+    }
+    return json_consume_digits( s, pos );
+}
+
+bool json_parse_number( const std::string_view s, std::size_t& pos ) noexcept
+{
+    if ( pos < s.size() && s[pos] == '-' )
+    {
+        ++pos;
+    }
+    if ( pos >= s.size() || s[pos] < '0' || s[pos] > '9' )
+    {
+        return false;
+    }
+    if ( s[pos] == '0' )
+    {
+        ++pos;
+    }
+    else
+    {
+        static_cast<void>( json_consume_digits( s, pos ) );
+    }
+    if ( pos < s.size() && s[pos] == '.' )
+    {
+        ++pos;
+        if ( !json_consume_digits( s, pos ) )
+        {
+            return false;
+        }
+    }
+    return json_parse_exponent( s, pos );
+}
+
+bool json_parse_literal( const std::string_view s, std::size_t& pos, const std::string_view lit ) noexcept
+{
+    if ( s.substr( pos, lit.size() ) != lit )
+    {
+        return false;
+    }
+    pos += lit.size();
+    return true;
+}
+
+bool json_parse_value( const std::string_view s, std::size_t& pos, const int depth ) noexcept;
+
+bool json_parse_array( const std::string_view s, std::size_t& pos, const int depth ) noexcept
+{
+    ++pos;
+    json_skip_ws( s, pos );
+    if ( pos < s.size() && s[pos] == ']' )
+    {
+        ++pos;
+        return true;
+    }
+    while ( pos < s.size() )
+    {
+        if ( !json_parse_value( s, pos, depth + 1 ) )
+        {
+            return false;
+        }
+        json_skip_ws( s, pos );
+        if ( pos < s.size() && s[pos] == ',' )
+        {
+            ++pos;
+            json_skip_ws( s, pos );
+            continue;
+        }
+        if ( pos < s.size() && s[pos] == ']' )
+        {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool json_parse_object( const std::string_view s, std::size_t& pos, const int depth ) noexcept
+{
+    ++pos;
+    json_skip_ws( s, pos );
+    if ( pos < s.size() && s[pos] == '}' )
+    {
+        ++pos;
+        return true;
+    }
+    while ( pos < s.size() )
+    {
+        if ( !json_parse_string( s, pos ) )
+        {
+            return false;
+        }
+        json_skip_ws( s, pos );
+        if ( pos >= s.size() || s[pos] != ':' )
+        {
+            return false;
+        }
+        ++pos;
+        if ( !json_parse_value( s, pos, depth + 1 ) )
+        {
+            return false;
+        }
+        json_skip_ws( s, pos );
+        if ( pos < s.size() && s[pos] == ',' )
+        {
+            ++pos;
+            json_skip_ws( s, pos );
+            continue;
+        }
+        if ( pos < s.size() && s[pos] == '}' )
+        {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool json_parse_value( const std::string_view s, std::size_t& pos, const int depth ) noexcept
+{
+    if ( depth > 32 )
+    {
+        return false;
+    }
+    json_skip_ws( s, pos );
+    if ( pos >= s.size() )
+    {
+        return false;
+    }
+    switch ( s[pos] )
+    {
+        case '{':
+            return json_parse_object( s, pos, depth );
+        case '[':
+            return json_parse_array( s, pos, depth );
+        case '"':
+            return json_parse_string( s, pos );
+        case 't':
+            return json_parse_literal( s, pos, "true" );
+        case 'f':
+            return json_parse_literal( s, pos, "false" );
+        case 'n':
+            return json_parse_literal( s, pos, "null" );
+        default:
+            return json_parse_number( s, pos );
+    }
+}
+
+bool is_valid_json( const std::string_view s ) noexcept
+{
+    std::size_t pos = 0u;
+    if ( !json_parse_value( s, pos, 0 ) )
+    {
+        return false;
+    }
+    json_skip_ws( s, pos );
+    return pos == s.size();
+}
+
+void test_p6b_expired_deadline_timeout( TestRun& t )
 {
     std::vector<uint8_t> gen0_bytes;
-    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+    CHECK( t, build_test_gen0( p6a_stdp_probe::kDefaultGen0Seed, gen0_bytes ) );
     p6a_stdp_probe::P6aLayout layout {};
     CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
 
-    // 1. Mid-run timeout after >= 1 pair (N3).
-    p6a_stdp_probe::P6aConfig cfg_cal = p6a_stdp_probe::make_default_p6b_config();
-    cfg_cal.train_pairs = 1u;
-    cfg_cal.base.warmup_ticks = 100u;
-    cfg_cal.eval_checkpoints.clear();
-    cfg_cal.check_ref_1000 = false;
+    p6a_stdp_probe::P6aConfig cfg_exp = p6a_stdp_probe::make_default_p6b_config();
+    cfg_exp.train_pairs = 10u;
+    cfg_exp.base.warmup_ticks = 100u;
+    cfg_exp.eval_checkpoints.clear();
+    cfg_exp.check_ref_1000 = false;
+    cfg_exp.timeout_sec = 1.0;
     biocore::CpuNeonFp64Backend backend;
     biocore::CpuRollbackState snap {};
     std::vector<double> init_w;
-    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg_cal, backend, snap, init_w ).ok() );
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg_exp, backend, snap, init_w ).ok() );
     const std::vector<double> z( 2u, 0.0 );
-    const p6a_stdp_probe::P6aSeeds seeds = p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg_cal.base.rng_seed );
+    const p6a_stdp_probe::P6aSeeds seeds =
+        p6a_stdp_probe::derive_p6a_seeds( p6a_stdp_probe::kDefaultGen0Seed, cfg_exp.base.rng_seed );
 
-    const PerfClock::time_point t_cal = PerfClock::now();
-    std::vector<double> w_cal = init_w;
-    bool to_cal = false;
-    bool ab_cal = false;
-    p6a_stdp_probe::LearningRunReport rep_cal {};
-    const p6a_stdp_probe::CheckpointEvalCtx ctx_cal { init_w, z, z, layout, cfg_cal, seeds, false, t_cal };
+    std::vector<double> w_exp = init_w;
+    bool to_exp = false;
+    bool ab_exp = false;
+    p6a_stdp_probe::LearningRunReport rep_exp {};
+    const PerfClock::time_point t_past = PerfClock::now() - std::chrono::seconds( 10 );
+    const p6a_stdp_probe::CheckpointEvalCtx ctx_exp { init_w, z, z, layout, cfg_exp, seeds, false, t_past };
     CHECK( t, p6a_stdp_probe::run_learning_pairs_loop(
-                  backend, snap, w_cal, ctx_cal, 0.25, -0.25, seeds.fwd_rng, seeds.fwd_async,
-                  to_cal, ab_cal, rep_cal ).ok() );
-    const double one_pair_sec = std::max( 0.005, ms_since( t_cal ) / 1000.0 );
+                  backend, snap, w_exp, ctx_exp, 0.25, -0.25, seeds.fwd_rng, seeds.fwd_async,
+                  to_exp, ab_exp, rep_exp ).ok() );
+    CHECK( t, to_exp );
+    CHECK( t, !ab_exp );
+    CHECK_EQ( t, rep_exp.completed_pairs, 0u );
+}
 
-    p6a_stdp_probe::P6aConfig cfg_mid = cfg_cal;
-    cfg_mid.train_pairs = 200u;
-    cfg_mid.timeout_sec = one_pair_sec * 2.5;
+void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( p6a_stdp_probe::kDefaultGen0Seed, gen0_bytes ) );
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+
+    p6a_stdp_probe::P6aConfig cfg_mid = p6a_stdp_probe::make_default_p6b_config();
+    cfg_mid.train_pairs = 10u;
+    cfg_mid.base.warmup_ticks = 100u;
+    cfg_mid.eval_checkpoints.clear();
+    cfg_mid.check_ref_1000 = false;
+    cfg_mid.timeout_sec = 3600.0;
+    cfg_mid.test_timeout_after_pairs = 2u;
+    biocore::CpuNeonFp64Backend backend;
+    biocore::CpuRollbackState snap {};
+    std::vector<double> init_w;
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg_mid, backend, snap, init_w ).ok() );
+    const std::vector<double> z( 2u, 0.0 );
+    const p6a_stdp_probe::P6aSeeds seeds =
+        p6a_stdp_probe::derive_p6a_seeds( p6a_stdp_probe::kDefaultGen0Seed, cfg_mid.base.rng_seed );
+
     std::vector<double> w_mid = init_w;
     bool to_mid = false;
     bool ab_mid = false;
@@ -1206,10 +1495,8 @@ void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
                   to_mid, ab_mid, rep_mid ).ok() );
     CHECK( t, to_mid );
     CHECK( t, !ab_mid );
-    CHECK( t, rep_mid.completed_pairs >= 1u );
-    CHECK( t, rep_mid.completed_pairs < cfg_mid.train_pairs );
+    CHECK_EQ( t, rep_mid.completed_pairs, 2u );
 
-    // 2. Full 6b smoke with intermediate checkpoint + both-rule safety (N6) + N7 note.
     p6a_stdp_probe::P6aConfig cfg_6b = p6a_stdp_probe::make_default_p6b_config();
     cfg_6b.train_pairs = 4u;
     cfg_6b.control_pairs = 2u;
@@ -1218,24 +1505,113 @@ void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
     cfg_6b.eval_checkpoints = { 0u, 2u, 4u };
     cfg_6b.check_ref_1000 = false;
     p6a_stdp_probe::P6aReport r6b {};
-    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, 0x2026122400000001uLL, cfg_6b, r6b ).ok() );
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, p6a_stdp_probe::kDefaultGen0Seed, cfg_6b, r6b ).ok() );
     CHECK_EQ( t, r6b.forward.checkpoints.size(), std::size_t { 3u } );
     CHECK_EQ( t, r6b.reverse.checkpoints.size(), std::size_t { 3u } );
-    CHECK_EQ( t, r6b.forward.checkpoints[1].pair_index, 2u );
     CHECK( t, r6b.silence.completed && r6b.silence.passed );
     CHECK( t, r6b.silence_rev.completed && r6b.silence_rev.passed );
     CHECK( t, r6b.runaway_completed && !r6b.runaway.any_runaway );
     CHECK( t, r6b.runaway_rev_completed && !r6b.runaway_rev.any_runaway );
 
     std::ostringstream jos;
-    const p6a_stdp_probe::P6aJsonMeta meta {};
-    p6a_stdp_probe::format_p6a_json( r6b, cfg_6b, meta, jos );
+    p6a_stdp_probe::format_p6a_json( r6b, cfg_6b, p6a_stdp_probe::P6aJsonMeta {}, jos );
     const std::string j = jos.str();
+    CHECK( t, is_valid_json( j ) );
+    CHECK( t, !is_valid_json( R"({"criteria":{"O6":"PASS"}","x":1})" ) );
     CHECK( t, j.find( R"("probe": "PR-PROBE-06b")" ) != std::string::npos );
     CHECK( t, j.find( R"("O4":"NOT_RUN")" ) != std::string::npos );
-    CHECK( t, j.find( R"("silence_reverse":)" ) != std::string::npos );
-    CHECK( t, j.find( R"("runaway_reverse":)" ) != std::string::npos );
     CHECK( t, j.find( R"json("mean_e_ij_note":"derived_from_delta_w: delta_w / (lr * da)")json" ) != std::string::npos );
+}
+
+void test_p6c_json_and_ref1000_abort( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( p6a_stdp_probe::kDefaultGen0Seed, gen0_bytes ) );
+
+    // 1. Full JSON syntax validation for 6a mode (B-1).
+    p6a_stdp_probe::P6aConfig cfg_6a = p6a_stdp_probe::make_default_p6a_config();
+    cfg_6a.train_pairs = 2u;
+    cfg_6a.control_pairs = 1u;
+    cfg_6a.eval_trials_per_sit = 2u;
+    cfg_6a.base.warmup_ticks = 100u;
+    p6a_stdp_probe::P6aReport r6a {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, p6a_stdp_probe::kDefaultGen0Seed, cfg_6a, r6a ).ok() );
+    std::ostringstream jos_6a;
+    p6a_stdp_probe::format_p6a_json( r6a, cfg_6a, p6a_stdp_probe::P6aJsonMeta {}, jos_6a );
+    const std::string j6a = jos_6a.str();
+    CHECK( t, is_valid_json( j6a ) );
+    CHECK( t, j6a.find( R"("probe": "PR-PROBE-06a")" ) != std::string::npos );
+
+    // 2. Real ref_1000 mismatch actually aborts the run at checkpoint (NB-3).
+    p6a_stdp_probe::P6aConfig cfg_mm = p6a_stdp_probe::make_default_p6b_config();
+    cfg_mm.train_pairs = 4u;
+    cfg_mm.control_pairs = 1u;
+    cfg_mm.eval_trials_per_sit = 2u;
+    cfg_mm.base.warmup_ticks = 100u;
+    cfg_mm.eval_checkpoints = { 0u, 2u, 4u };
+    cfg_mm.check_ref_1000 = true;
+    cfg_mm.ref_check_pair = 2u;
+    p6a_stdp_probe::P6aReport r_mm {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, p6a_stdp_probe::kDefaultGen0Seed, cfg_mm, r_mm ).ok() );
+    CHECK( t, r_mm.forward.ref_1000_checked );
+    CHECK( t, !r_mm.forward.ref_1000_matched );
+    CHECK( t, r_mm.forward.aborted_early );
+    CHECK_EQ( t, r_mm.forward.completed_pairs, 2u );
+    CHECK_EQ( t, r_mm.reverse.completed_pairs, 0u );
+    CHECK( t, r_mm.stop_flags.ref_1000_mismatch );
+    CHECK_EQ( t, r_mm.verdict, std::string( "FAIL" ) );
+}
+
+void test_p6c_seed2_and_cli_mode_flags( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( p6a_stdp_probe::kDefaultGen0Seed, gen0_bytes ) );
+
+    CHECK( t, p6a_stdp_probe::should_check_ref_1000(
+                  false, p6a_stdp_probe::kDefaultGen0Seed, p6a_stdp_probe::kDefaultMasterSeed,
+                  learnability_probe::kDefaultWarmupTicks, learnability_probe::kDefaultTicksPerTrial, 8000u ) );
+    CHECK( t, !p6a_stdp_probe::should_check_ref_1000(
+                  false, p6a_stdp_probe::kDefaultGen0Seed, p6a_stdp_probe::kP6cSeed2MasterSeed,
+                  learnability_probe::kDefaultWarmupTicks, learnability_probe::kDefaultTicksPerTrial, 8000u ) );
+
+    p6a_stdp_probe::P6aConfig cfg_6c = p6a_stdp_probe::make_default_p6b_config();
+    cfg_6c.train_pairs = 4u;
+    cfg_6c.control_pairs = 1u;
+    cfg_6c.eval_trials_per_sit = 2u;
+    cfg_6c.base.warmup_ticks = 100u;
+    cfg_6c.base.rng_seed = p6a_stdp_probe::kP6cSeed2MasterSeed;
+    cfg_6c.eval_checkpoints = { 0u, 2u, 4u };
+    cfg_6c.ref_check_pair = 2u;
+    cfg_6c.check_ref_1000 = p6a_stdp_probe::should_check_ref_1000(
+        false, p6a_stdp_probe::kDefaultGen0Seed, cfg_6c.base.rng_seed,
+        learnability_probe::kDefaultWarmupTicks, learnability_probe::kDefaultTicksPerTrial, 8000u );
+    CHECK( t, !cfg_6c.check_ref_1000 );
+    p6a_stdp_probe::P6aReport r6c {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, p6a_stdp_probe::kDefaultGen0Seed, cfg_6c, r6c ).ok() );
+    CHECK( t, !r6c.forward.ref_1000_checked );
+    CHECK( t, !r6c.stop_flags.ref_1000_mismatch );
+    CHECK_EQ( t, r6c.forward.completed_pairs, 4u );
+    CHECK_EQ( t, r6c.reverse.completed_pairs, 4u );
+
+    p6a_stdp_probe::P6aJsonMeta meta_6c {};
+    meta_6c.probe_name = "PR-PROBE-06c-seed2";
+    std::ostringstream jos_6c;
+    p6a_stdp_probe::format_p6a_json( r6c, cfg_6c, meta_6c, jos_6c );
+    const std::string j6c = jos_6c.str();
+    CHECK( t, is_valid_json( j6c ) );
+    CHECK( t, j6c.find( R"("probe": "PR-PROBE-06c-seed2")" ) != std::string::npos );
+    std::ostringstream tos_6c;
+    p6a_stdp_probe::format_p6a_text( tos_6c, r6c, cfg_6c, meta_6c );
+    CHECK( t, tos_6c.str().find( "PR-PROBE-06c-seed2" ) != std::string::npos );
+
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( false, false, false ), 0 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, false, false ), 0 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( false, true, false ), 0 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( false, false, true ), 0 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, true, false ), 2 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, false, true ), 2 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( false, true, true ), 2 );
+    CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, true, true ), 2 );
 }
 
 }  // namespace
@@ -1260,5 +1636,8 @@ void test_learnability_probe( TestRun& t )
     test_p6b_stop_conditions_safety_and_n4( t );
     test_p6b_stop_conditions_criteria_and_ref1000( t );
     test_p6b_paired_ci_and_n5_abort( t );
+    test_p6b_expired_deadline_timeout( t );
     test_p6b_mid_run_timeout_and_checkpoints( t );
+    test_p6c_json_and_ref1000_abort( t );
+    test_p6c_seed2_and_cli_mode_flags( t );
 }

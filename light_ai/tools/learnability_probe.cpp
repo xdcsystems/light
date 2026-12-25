@@ -42,6 +42,7 @@ struct CliOptions
     std::string bion_path;
     std::string json_out_path;
     std::string commit { "unknown" };
+    std::string probe_name {};
     uint64_t gen0_seed { 0x2026122400000001uLL };
     learnability_probe::ProbeConfig cfg {};
     bool use_bion_file { false };
@@ -316,14 +317,22 @@ bool apply_p6a_value_opt( const std::string_view arg, const std::string_view val
     {
         return parse_double_opt( val, out.p6a_timeout_sec ) && ( out.p6a_timeout_sec >= 0.0 );
     }
+    if ( arg == "--probe-name" )
+    {
+        if ( val.empty() )
+        {
+            return false;
+        }
+        out.probe_name = std::string( val );
+        return true;
+    }
     return false;
 }
 
-uint32_t count_exclusive_mode_flags( const CliOptions& opts ) noexcept
+int validate_exclusive_mode_flags( const CliOptions& opts ) noexcept
 {
-    return ( opts.p4_context_only ? 1u : 0u ) +
-           ( opts.p6a_stdp_only ? 1u : 0u ) +
-           ( opts.p6b_stdp_only ? 1u : 0u );
+    return p6a_stdp_probe::validate_exclusive_mode_flags_rc(
+        opts.p4_context_only, opts.p6a_stdp_only, opts.p6b_stdp_only );
 }
 
 bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
@@ -373,7 +382,7 @@ void print_usage( std::ostream& os )
        << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--skip-p3] [--skip-p4] "
        << "[--p4-context-only] [--p6a-stdp-only] [--p6b-stdp-only] [--master-seed <u64>] "
        << "[--p6a-train-pairs N] [--p6a-control-pairs N] "
-       << "[--p6a-eval-trials N] [--p6a-timeout-sec S] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
+       << "[--p6a-eval-trials N] [--p6a-timeout-sec S] [--probe-name <name>] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
 int load_or_build_gen0_bytes( const CliOptions& opts, std::vector<uint8_t>& out_bytes )
@@ -707,13 +716,9 @@ int run_p6a_stdp_only_mode( const CliOptions& opts )
     cfg.base.rng_seed = opts.master_seed;
     if ( opts.p6b_stdp_only )
     {
-        const bool default_seed1 = !opts.use_bion_file &&
-                                   ( opts.gen0_seed == p6a_stdp_probe::kDefaultGen0Seed ) &&
-                                   ( opts.master_seed == p6a_stdp_probe::kDefaultMasterSeed ) &&
-                                   ( cfg.base.warmup_ticks == learnability_probe::kDefaultWarmupTicks ) &&
-                                   ( cfg.base.ticks_per_trial == learnability_probe::kDefaultTicksPerTrial ) &&
-                                   ( cfg.train_pairs >= p6a_stdp_probe::kRef1000Pair );
-        cfg.check_ref_1000 = default_seed1;
+        cfg.check_ref_1000 = p6a_stdp_probe::should_check_ref_1000(
+            opts.use_bion_file, opts.gen0_seed, opts.master_seed,
+            cfg.base.warmup_ticks, cfg.base.ticks_per_trial, cfg.train_pairs );
     }
 
     p6a_stdp_probe::P6aReport rep {};
@@ -725,6 +730,7 @@ int run_p6a_stdp_only_mode( const CliOptions& opts )
     }
     p6a_stdp_probe::P6aJsonMeta meta {};
     meta.commit = opts.commit;
+    meta.probe_name = opts.probe_name;
     meta.duration_ms = ms_since( t0 );
     meta.duration_sec = meta.duration_ms / 1000.0;
     if ( !opts.json_out_path.empty() && !write_p6a_json_file( opts.json_out_path, rep, cfg, meta ) )
@@ -760,10 +766,11 @@ int main( const int argc, char* const* const argv )
         std::cerr << "error: refusing to write json output to production A/B slot path\n";
         return kExitBadCli;
     }
-    if ( count_exclusive_mode_flags( opts ) > 1u )
+    const int mode_rc = validate_exclusive_mode_flags( opts );
+    if ( mode_rc != kExitOk )
     {
         std::cerr << "error: only one of --p4-context-only, --p6a-stdp-only, --p6b-stdp-only may be specified\n";
-        return kExitBadCli;
+        return mode_rc;
     }
     if ( opts.p4_context_only )
     {
