@@ -917,4 +917,20 @@ Status step_voice_latent_bank( VoiceLatentContext& ctx,
     return run_producer_a_hop( ctx, s2s, now_ns, now_i64, log );
 }
 
+bool validate_voice_backup_config( const VoiceDaemonConfig& cfg, const Log& log ) noexcept
+{
+    const bool has_state = !cfg.bion_state_dir.empty();
+    const bool has_backup = !cfg.emmc_backup_dir.empty();
+    const bool has_episodic = !cfg.episodic_db_path.empty();
+    if ( has_state && has_backup && has_episodic )
+    {
+        return true;
+    }
+    log.warn() << "light-ai-voice: eMMC backup worker disabled (missing"
+               << ( has_state ? "" : " --bio-state-dir" )
+               << ( has_backup ? "" : " --bio-backup-dir" )
+               << ( has_episodic ? "" : " --episodic-db" ) << ")\n";
+    return false;
+}
+
 }  // namespace light_ai::audio

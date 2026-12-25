@@ -872,9 +872,8 @@ namespace light_ai::app
         const biocore::BgState& bg = backend_.bg_state();
         const bool conflict_brake =
             is_bg_conflict_brake( bg ) || last_arbiter_failed_ || ( last_arbiter_ok_ && last_arbiter_result_.stn_brake_fired );
-        const double raw_rpe = bg.rpe;
-        const bool gate_open = !frozen && !faulted() && !engine_.faulted() && !engine_busy && !self_voice &&
-                               !conflict_brake && std::isfinite( raw_rpe );
+        const bool gate_open =
+            !frozen && !faulted() && !engine_.faulted() && !engine_busy && !self_voice && !conflict_brake;
         if ( !gate_open )
         {
             cfg.da_delta = 0.0f;
@@ -883,8 +882,9 @@ namespace light_ai::app
             return cfg;
         }
 
-        const double clamped_da = std::clamp( raw_rpe, -biocore::kDaDeltaClampAbs, biocore::kDaDeltaClampAbs );
-        cfg.da_delta = static_cast<float>( clamped_da );
+        // Single reward owner (PR-FIX-06c, H15): BioEngine::pending_social_da_ supplies step da_delta;
+        // never feed bg.rpe back into FastStepConfig::da_delta.
+        cfg.da_delta = 0.0f;
         cfg.da_stdp_gate = 1u;
         const bool cadence_due = ( last_slow_stdp_ns_ == 0uLL ) ||
                                  ( mono_ns >= last_slow_stdp_ns_ && ( mono_ns - last_slow_stdp_ns_ ) >= kSlowStdpMinPeriodNs );
@@ -1162,6 +1162,8 @@ namespace light_ai::app
         ckpt_worker_.publish_staged( meta );
     }
 
+    // Note: export_retry_due() applies a shared export-failure backoff; after an export error,
+    // a subsequent emergency checkpoint request may wait up to retry_min_interval_ns before retrying.
     void BioRuntimeStage::service_async_checkpoint_requests() noexcept
     {
         const uint64_t now_ns = now_mono_ns();

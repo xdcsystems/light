@@ -1117,7 +1117,7 @@ namespace
         speech_elig[biocore::kBgChSpeechGate] = 1.0;
         CHECK( t, stage.note_bg_arbiter_input( speech_elig, 0.0, 0.0, false, false ) );
         client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
-        for ( uint64_t k = 0uLL; k < 8uLL; ++k )
+        for ( uint64_t k = 0uLL; k < 35uLL && !stage.last_speech_disinhibited(); ++k )
         {
             ipc::EventSocialReward ev {};
             ev.ts_mono_ns = mono_now_ns();
@@ -1126,8 +1126,8 @@ namespace
             ev.knowledge_id = 1u;
             static_cast<void>( ipc::ring_try_push(
                 client.shm()->voice_to_core, static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ), ev ) );
+            CHECK( t, wait_for_ticks( stage, stage.ticks_completed() + 1uLL, 2000 ) );
         }
-        CHECK( t, wait_for_ticks( stage, stage.ticks_completed() + 30uLL, 3000 ) );
         CHECK( t, stage.last_speech_disinhibited() );
         CHECK( t, stage.last_bg_directive() != core::BgActionDirective::kQuietWatch );
 
@@ -1436,6 +1436,254 @@ namespace
         std::filesystem::remove_all( state_dir, ec1 );
     }
 
+    biocore::BgArbiterInput make_pr_fix_06c_bg_input() noexcept
+    {
+        biocore::BgArbiterInput in {};
+        in.eligibility[biocore::kBgChSpeechGate] = 1.0;
+        in.dt_ms = 20.0;
+        return in;
+    }
+
+    bool backend_has_nonzero_elig( const biocore::CpuNeonFp64Backend& backend ) noexcept
+    {
+        const auto& elig = backend.e_ij_view();
+        for ( std::size_t idx = 0u; idx < backend.active_synapses(); ++idx )
+        {
+            if ( std::abs( elig[idx] ) > 1e-12 )
+                return true;
+        }
+        return false;
+    }
+
+    void prime_engine_eligibility( TestRun& t, biocore::BioEngine& engine )
+    {
+        const uint16_t drive_idx[4] = { 0u, 1u, 2u, 3u };
+        const float drive_cur[4] = { 45.0f, 45.0f, 45.0f, 45.0f };
+        const biocore::SensorySpikeBatch drive { drive_idx, 4u, drive_cur, 4u };
+        const biocore::FastStepConfig build_elig { 0.05, 10u, 0.0f, 1u, 0u, { 0u, 0u } };
+        biocore::FastStepMetrics metrics {};
+        for ( int step = 0; step < 8; ++step )
+            CHECK( t, engine.step_fused( build_elig, drive, metrics ).ok() );
+    }
+
+    void prime_backend_eligibility( TestRun& t, biocore::CpuNeonFp64Backend& backend )
+    {
+        const uint16_t drive_idx[4] = { 0u, 1u, 2u, 3u };
+        const float drive_cur[4] = { 45.0f, 45.0f, 45.0f, 45.0f };
+        const biocore::SensorySpikeBatch drive { drive_idx, 4u, drive_cur, 4u };
+        const biocore::FastStepConfig build_elig { 0.05, 10u, 0.0f, 1u, 0u, { 0u, 0u } };
+        biocore::FastStepMetrics metrics {};
+        for ( int step = 0; step < 8; ++step )
+            CHECK( t, backend.step_fused( build_elig, drive, -1, -1, metrics ).ok() );
+    }
+
+    ipc::EventSocialReward make_social_reward_event( const uint64_t episode_id, const int32_t da_q16 ) noexcept
+    {
+        ipc::EventSocialReward ev {};
+        ev.ts_mono_ns = episode_id * 1000uLL;
+        ev.episode_id = episode_id;
+        ev.da_social_q16 = da_q16;
+        ev.knowledge_id = 1u;
+        return ev;
+    }
+
+    void verify_steady_zero_da_ticks_and_bion_rpe( TestRun& t,
+                                                   biocore::BioEngine& engine,
+                                                   const biocore::CpuNeonFp64Backend& backend )
+    {
+        std::vector<double> w_locked( backend.active_synapses(), 0.0 );
+        for ( std::size_t idx = 0u; idx < w_locked.size(); ++idx )
+            w_locked[idx] = backend.synapse_weight( idx );
+        const auto go_locked = backend.bg_state().go;
+        const auto no_go_locked = backend.bg_state().no_go;
+
+        const biocore::BgArbiterConfig bg_cfg {};
+        const biocore::BgArbiterInput bg_in = make_pr_fix_06c_bg_input();
+        biocore::SbfTimingState sbf {};
+        biocore::BgArbiterStepResult bg_res {};
+        const biocore::FastStepConfig slow_zero { 0.05, 10u, 0.0f, 1u, 1u, { 0u, 0u } };
+        biocore::FastStepMetrics metrics {};
+        for ( int tick = 0; tick < 55; ++tick )
+        {
+            CHECK( t, engine.step_bg_arbiter_locked( bg_cfg, bg_in, sbf, bg_res, true ).ok() );
+            CHECK( t, engine.step_fused( slow_zero, biocore::SensorySpikeBatch {}, metrics ).ok() );
+        }
+        for ( std::size_t idx = 0u; idx < w_locked.size(); ++idx )
+            CHECK_EQ( t, backend.synapse_weight( idx ), w_locked[idx] );
+        for ( std::size_t ch = 0u; ch < biocore::kBgChannelCount; ++ch )
+        {
+            CHECK_EQ( t, backend.bg_state().go[ch], go_locked[ch] );
+            CHECK_EQ( t, backend.bg_state().no_go[ch], no_go_locked[ch] );
+        }
+
+        std::vector<uint8_t> bion_bytes;
+        CHECK( t, engine.export_bion_v15_locked( 1uLL, 1767225600000000000uLL, bion_bytes ).ok() );
+        biocore::CpuNeonFp64Backend reloaded {};
+        CHECK( t, reloaded.import_bion_v15( bion_bytes.data(), bion_bytes.size() ).ok() );
+        CHECK_EQ( t, reloaded.bg_state().rpe, 0.0 );
+    }
+
+    void check_pr_fix_06c_single_reward_and_bion_rpe( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::CpuNeonFp64Backend ref_backend {};
+        const biocore::BioBackendInitConfig icfg { 16u, 48u, 64u, 20u, nullptr };
+        CHECK( t, backend.init( icfg ).ok() );
+        CHECK( t, ref_backend.init( icfg ).ok() );
+        biocore::BioEngine engine {};
+        CHECK( t, engine.init( backend, 16u, 48u, 64u ).ok() );
+
+        prime_engine_eligibility( t, engine );
+        prime_backend_eligibility( t, ref_backend );
+        CHECK( t, backend_has_nonzero_elig( backend ) );
+
+        CHECK( t, engine.queue_social_reward( make_social_reward_event( 1uLL, 6554 ) ).ok() );
+        const float exact_da = engine.pending_social_reward_da();
+        CHECK_NEAR( t, exact_da, 0.10f, 1e-4f );
+
+        biocore::SbfTimingState sbf {};
+        biocore::BgArbiterStepResult bg_res {};
+        const double go_before = backend.bg_state().go[biocore::kBgChSpeechGate];
+        CHECK( t, engine.step_bg_arbiter_locked( biocore::BgArbiterConfig {}, make_pr_fix_06c_bg_input(), sbf, bg_res, true ).ok() );
+        CHECK( t, backend.bg_state().go[biocore::kBgChSpeechGate] > go_before );
+        CHECK_EQ( t, backend.bg_state().rpe, 0.0 );
+
+        const biocore::FastStepConfig slow_zero { 0.05, 10u, 0.0f, 1u, 1u, { 0u, 0u } };
+        const biocore::FastStepConfig slow_ref { 0.05, 10u, exact_da, 1u, 1u, { 0u, 0u } };
+        biocore::FastStepMetrics m_eng {};
+        biocore::FastStepMetrics m_ref {};
+        CHECK( t, engine.step_fused( slow_zero, biocore::SensorySpikeBatch {}, m_eng ).ok() );
+        CHECK( t, ref_backend.step_fused( slow_ref, biocore::SensorySpikeBatch {}, -1, -1, m_ref ).ok() );
+        CHECK( t, !engine.has_pending_social_reward() );
+        CHECK_EQ( t, backend.bg_state().rpe, 0.0 );
+
+        for ( std::size_t idx = 0u; idx < backend.active_synapses(); ++idx )
+        {
+            CHECK_EQ( t, backend.synapse_weight( idx ), ref_backend.synapse_weight( idx ) );
+            CHECK_EQ( t, backend.e_ij_view()[idx], 0.0 );
+        }
+        verify_steady_zero_da_ticks_and_bion_rpe( t, engine, backend );
+    }
+
+    void check_pr_fix_06c_legacy_bion_rpe_ignored( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend src {};
+        const biocore::BioBackendInitConfig icfg { 16u, 48u, 64u, 20u, nullptr };
+        CHECK( t, src.init( icfg ).ok() );
+        src.bg_state().rpe = 0.25;
+        std::vector<uint8_t> legacy_bytes;
+        CHECK( t, src.export_bion_v15( 2uLL, 1767225600000000000uLL, legacy_bytes ).ok() );
+
+        biocore::CpuNeonFp64Backend loaded {};
+        CHECK( t, loaded.import_bion_v15( legacy_bytes.data(), legacy_bytes.size() ).ok() );
+        CHECK_EQ( t, loaded.bg_state().rpe, 0.25 );
+
+        biocore::BioEngine engine {};
+        CHECK( t, engine.init( loaded, 16u, 48u, 64u ).ok() );
+        prime_engine_eligibility( t, engine );
+        CHECK( t, backend_has_nonzero_elig( loaded ) );
+
+        std::vector<double> w_before( loaded.active_synapses(), 0.0 );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            w_before[idx] = loaded.synapse_weight( idx );
+        const auto go_before = loaded.bg_state().go;
+        const auto no_go_before = loaded.bg_state().no_go;
+
+        biocore::SbfTimingState sbf {};
+        biocore::BgArbiterStepResult bg_res {};
+        CHECK( t, engine.step_bg_arbiter_locked( biocore::BgArbiterConfig {}, make_pr_fix_06c_bg_input(), sbf, bg_res, true ).ok() );
+        CHECK_EQ( t, loaded.bg_state().rpe, 0.0 );
+
+        const biocore::FastStepConfig slow_zero { 0.05, 10u, 0.0f, 1u, 1u, { 0u, 0u } };
+        biocore::FastStepMetrics metrics {};
+        CHECK( t, engine.step_fused( slow_zero, biocore::SensorySpikeBatch {}, metrics ).ok() );
+
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            CHECK_EQ( t, loaded.synapse_weight( idx ), w_before[idx] );
+        for ( std::size_t ch = 0u; ch < biocore::kBgChannelCount; ++ch )
+        {
+            CHECK_EQ( t, loaded.bg_state().go[ch], go_before[ch] );
+            CHECK_EQ( t, loaded.bg_state().no_go[ch], no_go_before[ch] );
+        }
+    }
+
+    void check_pr_fix_06c_closed_gate_wait( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        const biocore::BioBackendInitConfig icfg { 16u, 48u, 64u, 20u, nullptr };
+        CHECK( t, backend.init( icfg ).ok() );
+        biocore::BioEngine engine {};
+        CHECK( t, engine.init( backend, 16u, 48u, 64u ).ok() );
+        prime_engine_eligibility( t, engine );
+        CHECK( t, engine.queue_social_reward( make_social_reward_event( 2uLL, 6554 ) ).ok() );
+
+        std::vector<double> w_before( backend.active_synapses(), 0.0 );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            w_before[idx] = backend.synapse_weight( idx );
+        const double go_initial = backend.bg_state().go[biocore::kBgChSpeechGate];
+
+        const biocore::BgArbiterConfig bg_cfg {};
+        const biocore::BgArbiterInput bg_in = make_pr_fix_06c_bg_input();
+        biocore::SbfTimingState sbf {};
+        biocore::BgArbiterStepResult bg_res {};
+        const biocore::FastStepConfig closed_gate { 0.05, 10u, 0.0f, 0u, 1u, { 0u, 0u } };
+        biocore::FastStepMetrics metrics {};
+        double go_after_first = 0.0;
+        for ( int tick = 0; tick < 5; ++tick )
+        {
+            CHECK( t, engine.step_bg_arbiter_locked( bg_cfg, bg_in, sbf, bg_res, true ).ok() );
+            if ( tick == 0 )
+                go_after_first = backend.bg_state().go[biocore::kBgChSpeechGate];
+            CHECK_EQ( t, backend.bg_state().go[biocore::kBgChSpeechGate], go_after_first );
+            CHECK( t, engine.step_fused( closed_gate, biocore::SensorySpikeBatch {}, metrics ).ok() );
+            CHECK( t, engine.has_pending_social_reward() );
+        }
+        CHECK( t, go_after_first > go_initial );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            CHECK_EQ( t, backend.synapse_weight( idx ), w_before[idx] );
+
+        const biocore::FastStepConfig open_gate { 0.05, 10u, 0.0f, 1u, 1u, { 0u, 0u } };
+        CHECK( t, engine.step_bg_arbiter_locked( bg_cfg, bg_in, sbf, bg_res, true ).ok() );
+        CHECK_EQ( t, backend.bg_state().go[biocore::kBgChSpeechGate], go_after_first );
+        CHECK( t, engine.step_fused( open_gate, biocore::SensorySpikeBatch {}, metrics ).ok() );
+        CHECK( t, !engine.has_pending_social_reward() );
+        bool any_w_changed = false;
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            any_w_changed = any_w_changed || ( backend.synapse_weight( idx ) != w_before[idx] );
+        CHECK( t, any_w_changed );
+    }
+
+    void check_pr_fix_06c_invalid_step_retry( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        const biocore::BioBackendInitConfig icfg { 16u, 48u, 64u, 20u, nullptr };
+        CHECK( t, backend.init( icfg ).ok() );
+        biocore::BioEngine engine {};
+        CHECK( t, engine.init( backend, 16u, 48u, 64u ).ok() );
+        prime_engine_eligibility( t, engine );
+        CHECK( t, engine.queue_social_reward( make_social_reward_event( 3uLL, 6554 ) ).ok() );
+
+        const biocore::BgArbiterConfig bg_cfg {};
+        const biocore::BgArbiterInput bg_in = make_pr_fix_06c_bg_input();
+        biocore::SbfTimingState sbf {};
+        biocore::BgArbiterStepResult bg_res {};
+        const double go_before = backend.bg_state().go[biocore::kBgChSpeechGate];
+        CHECK( t, engine.step_bg_arbiter_locked( bg_cfg, bg_in, sbf, bg_res, true ).ok() );
+        const double go_after_first = backend.bg_state().go[biocore::kBgChSpeechGate];
+        CHECK( t, go_after_first > go_before );
+
+        const biocore::FastStepConfig open_gate { 0.05, 10u, 0.0f, 1u, 1u, { 0u, 0u } };
+        const biocore::SensorySpikeBatch bad_spikes { nullptr, 1u, nullptr, 1u };
+        biocore::FastStepMetrics metrics {};
+        const Status bad_st = engine.step_fused( open_gate, bad_spikes, metrics );
+        CHECK_EQ( t, static_cast<int>( bad_st.code() ), static_cast<int>( Errc::Invalid ) );
+        CHECK( t, engine.has_pending_social_reward() );
+
+        CHECK( t, engine.step_bg_arbiter_locked( bg_cfg, bg_in, sbf, bg_res, true ).ok() );
+        CHECK_EQ( t, backend.bg_state().go[biocore::kBgChSpeechGate], go_after_first );
+        CHECK( t, engine.step_fused( open_gate, biocore::SensorySpikeBatch {}, metrics ).ok() );
+        CHECK( t, !engine.has_pending_social_reward() );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -1455,5 +1703,9 @@ void test_bio_runtime_stage( TestRun& t )
     check_noalloc_rewrap_and_client_hardening( t );
     check_shm_size_and_safety( t );
     check_cold_boot_rtc_and_voice_stale_guard( t );
+    check_pr_fix_06c_single_reward_and_bion_rpe( t );
+    check_pr_fix_06c_legacy_bion_rpe_ignored( t );
+    check_pr_fix_06c_closed_gate_wait( t );
+    check_pr_fix_06c_invalid_step_retry( t );
 }
 

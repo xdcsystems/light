@@ -42,6 +42,10 @@ label_lang = ru
 # bio_step_ms = 20
 # bio_neurons = 16
 # allow_unlocked_mem = true
+# Opt-in autonomous sleep consolidation scheduler (default: false)
+# bio_sleep_scheduler = false
+# Periodic non-RT .bion checkpoint interval in seconds (0 = disabled; e.g. 3600 for 1 h)
+# bio_checkpoint_interval_sec = 0
 
 # Diagnostics (debug | info | warn | error | off)
 log_level = info

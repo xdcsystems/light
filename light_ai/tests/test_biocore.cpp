@@ -573,6 +573,60 @@ namespace
         CHECK( t, oversized.step_fused( step_neg_over, biocore::SensorySpikeBatch {}, -1, -1, m_b ).ok() );
         assert_weights_equal_and_elig_zero( t, clamped_ref, oversized );
     }
+    void check_da_stdp_preserves_elig_on_zero_rpe( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        const biocore::BioBackendInitConfig icfg { 16u, 80u, 64u, 20u, nullptr };
+        CHECK( t, backend.init( icfg ).ok() );
+
+        const uint16_t drive_idx[4] = { 0u, 1u, 2u, 3u };
+        const float drive_cur[4] = { 45.0f, 45.0f, 45.0f, 45.0f };
+        const biocore::SensorySpikeBatch drive { drive_idx, 4u, drive_cur, 4u };
+        const biocore::FastStepConfig build_elig { 0.05, 10u, 0.0f, 1u, 0u, { 0u, 0u } };
+        biocore::FastStepMetrics metrics {};
+        for ( int step = 0; step < 8; ++step )
+            CHECK( t, backend.step_fused( build_elig, drive, -1, -1, metrics ).ok() );
+        CHECK( t, has_nonzero_elig( backend ) );
+
+        std::vector<double> w_before( backend.active_synapses(), 0.0 );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            w_before[idx] = backend.synapse_weight( idx );
+
+        // 50 x 0.5 ms = 25 ms biotime with run_slow_stdp=1, da_stdp_gate=1, da_delta=0.0f:
+        // e_ij must survive (not be zeroed) and w_curr must remain unchanged.
+        const biocore::FastStepConfig zero_rpe_slow { 0.05, 10u, 0.0f, 1u, 1u, { 0u, 0u } };
+        for ( int step = 0; step < 50; ++step )
+            CHECK( t, backend.step_fused( zero_rpe_slow, biocore::SensorySpikeBatch {}, -1, -1, metrics ).ok() );
+        CHECK( t, has_nonzero_elig( backend ) );
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+            CHECK_EQ( t, backend.synapse_weight( idx ), w_before[idx] );
+
+        // Delayed non-zero reward after 25 ms biotime must change weights and then zero e_ij.
+        const biocore::FastStepConfig delayed_reward { 0.05, 10u, 0.25f, 1u, 1u, { 0u, 0u } };
+        CHECK( t, backend.step_fused( delayed_reward, biocore::SensorySpikeBatch {}, -1, -1, metrics ).ok() );
+        bool any_w_changed = false;
+        std::size_t changed_syn = 0u;
+        for ( std::size_t idx = 0u; idx < w_before.size(); ++idx )
+        {
+            CHECK_EQ( t, backend.e_ij_view()[idx], 0.0 );
+            if ( !any_w_changed && std::abs( backend.synapse_weight( idx ) - w_before[idx] ) > 1e-12 )
+            {
+                any_w_changed = true;
+                changed_syn = idx;
+            }
+        }
+        CHECK( t, any_w_changed );
+
+        // w_late smoothing must still run unconditionally when da_delta == 0.0f.
+        const double w_curr_target = backend.synapse_weight( changed_syn );
+        const double w_late_before = backend.w_late_view()[changed_syn];
+        const double gap_before = std::abs( w_curr_target - w_late_before );
+        CHECK( t, gap_before > 1e-12 );
+        for ( int step = 0; step < 20; ++step )
+            CHECK( t, backend.step_fused( zero_rpe_slow, biocore::SensorySpikeBatch {}, -1, -1, metrics ).ok() );
+        const double gap_after = std::abs( w_curr_target - backend.w_late_view()[changed_syn] );
+        CHECK( t, gap_after < gap_before );
+    }
 }  // namespace
 
 void test_biocore( TestRun& t )
@@ -585,5 +639,6 @@ void test_biocore( TestRun& t )
     check_layout_and_hines_guards( t );
     check_curator_config_and_clock_guards( t );
     check_g5_da_stdp_clamp_and_consume( t );
+    check_da_stdp_preserves_elig_on_zero_rpe( t );
     check_backend_and_roundtrip( t );
 }

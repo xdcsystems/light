@@ -15,6 +15,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "audio/voice_daemon_helpers.hpp"
 #include "check.hpp"
 #include "core/bion_format.hpp"
 #include "core/log.hpp"
@@ -281,6 +282,75 @@ void test_worker_shutdown_while_in_flight( TestRun& t )
     CHECK_EQ( t, st.last_completed_gen, 10uLL );
 }
 
+void test_validate_voice_backup_config_warnings( TestRun& t )
+{
+    const auto count_lines = []( const std::string& text ) -> std::size_t {
+        std::size_t n = 0u;
+        for ( const char ch : text )
+            n += ( ch == '\n' ) ? 1u : 0u;
+        return n;
+    };
+
+    // 0 of 3 keys set: one warning listing all three missing flags.
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const light_ai::audio::VoiceDaemonConfig cfg {};
+        CHECK( t, !light_ai::audio::validate_voice_backup_config( cfg, log ) );
+        const std::string err = err_s.str();
+        CHECK_EQ( t, count_lines( err ), static_cast<std::size_t>( 1u ) );
+        CHECK( t, err.find( "--bio-state-dir" ) != std::string::npos );
+        CHECK( t, err.find( "--bio-backup-dir" ) != std::string::npos );
+        CHECK( t, err.find( "--episodic-db" ) != std::string::npos );
+    }
+
+    // 1 of 3 keys set: one warning listing the two missing flags only.
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        light_ai::audio::VoiceDaemonConfig cfg {};
+        cfg.bion_state_dir = "/var/lib/light_ai/bion";
+        CHECK( t, !light_ai::audio::validate_voice_backup_config( cfg, log ) );
+        const std::string err = err_s.str();
+        CHECK_EQ( t, count_lines( err ), static_cast<std::size_t>( 1u ) );
+        CHECK( t, err.find( "--bio-state-dir" ) == std::string::npos );
+        CHECK( t, err.find( "--bio-backup-dir" ) != std::string::npos );
+        CHECK( t, err.find( "--episodic-db" ) != std::string::npos );
+    }
+
+    // 2 of 3 keys set: one warning listing only --episodic-db.
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        light_ai::audio::VoiceDaemonConfig cfg {};
+        cfg.bion_state_dir = "/var/lib/light_ai/bion";
+        cfg.emmc_backup_dir = "/var/backups/light_ai/bion";
+        CHECK( t, !light_ai::audio::validate_voice_backup_config( cfg, log ) );
+        const std::string err = err_s.str();
+        CHECK_EQ( t, count_lines( err ), static_cast<std::size_t>( 1u ) );
+        CHECK( t, err.find( "--bio-state-dir" ) == std::string::npos );
+        CHECK( t, err.find( "--bio-backup-dir" ) == std::string::npos );
+        CHECK( t, err.find( "--episodic-db" ) != std::string::npos );
+    }
+
+    // All 3 keys set: returns true with zero warnings.
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        light_ai::audio::VoiceDaemonConfig cfg {};
+        cfg.bion_state_dir = "/var/lib/light_ai/bion";
+        cfg.emmc_backup_dir = "/var/backups/light_ai/bion";
+        cfg.episodic_db_path = "/var/lib/light_ai/episodic.db";
+        CHECK( t, light_ai::audio::validate_voice_backup_config( cfg, log ) );
+        CHECK( t, err_s.str().empty() );
+        CHECK( t, out_s.str().empty() );
+    }
+}
+
 }  // namespace
 
 void test_voice_backup_worker( TestRun& t )
@@ -288,4 +358,5 @@ void test_voice_backup_worker( TestRun& t )
     test_worker_lifecycle_and_coalescing( t );
     test_worker_independent_sqlite_concurrent_backup( t );
     test_worker_shutdown_while_in_flight( t );
+    test_validate_voice_backup_config_warnings( t );
 }

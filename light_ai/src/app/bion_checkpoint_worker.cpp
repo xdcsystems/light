@@ -412,7 +412,7 @@ namespace light_ai::app
         try
         {
             log_->warn() << "bio_runtime: async " << kind_s << " .bion export failed (gen=" << gen_id
-                         << " code=" << static_cast<unsigned>( code_raw ) << " total_failures=" << total << ')';
+                         << " code=" << static_cast<unsigned>( code_raw ) << " total_failures=" << total << ")\n";
         }
         catch ( const std::exception& )
         {

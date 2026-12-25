@@ -736,6 +736,19 @@ void test_config( TestRun& t )
         CHECK( t, over.config().sources.size() == 1 && over.config().sources[0].uri == "/dev/video9" );
 
     }
+    // PR-FIX-06c: underscore INI forms for bio_sleep_scheduler and bio_checkpoint_interval_sec.
+    {
+        Cli def_bio;
+        CHECK( t, parse( def_bio, {} ) == Status::Run );
+        CHECK( t, !def_bio.config().bio.sleep_scheduler_enabled );
+        CHECK_EQ( t, def_bio.config().bio.checkpoint_interval_sec, 0u );
+
+        const TempIni bio_ini( "bio_sleep_scheduler = true\nbio_checkpoint_interval_sec = 3600\n" );
+        Cli bio_cli;
+        CHECK( t, parse( bio_cli, { "--config", bio_ini.path() } ) == Status::Run );
+        CHECK( t, bio_cli.config().bio.sleep_scheduler_enabled );
+        CHECK_EQ( t, bio_cli.config().bio.checkpoint_interval_sec, 3600u );
+    }
     check_ini_src_rot( t );
     {
         const TempIni unknown_key( "no_such_key = 1\n" );

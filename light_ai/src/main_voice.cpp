@@ -514,7 +514,7 @@ void start_backup_worker_if_configured( const VoiceDaemonConfig& cfg,
                                         light_ai::speech::VoiceBackupWorker& worker,
                                         const Log& log ) noexcept
 {
-    if ( cfg.bion_state_dir.empty() || cfg.emmc_backup_dir.empty() || cfg.episodic_db_path.empty() )
+    if ( !light_ai::audio::validate_voice_backup_config( cfg, log ) )
         return;
     try
     {
