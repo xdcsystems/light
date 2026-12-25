@@ -1034,6 +1034,7 @@ namespace light_ai::app
     {
         if ( shm_map_ == nullptr )
             return;
+        // Training/guard fields (offsets 392..500) stay zero-initialized until PR-GUARD-01a Part 2 / PR-TRAIN-00.
         ipc::TelemetrySnapshotShm snap {};
         snap.abi_magic = ipc::kTelemetryMagic;
         snap.abi_version = ipc::kTelemetryAbiVersion;

@@ -10,9 +10,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -348,6 +352,12 @@ namespace
         CHECK_EQ( t, out.ts_mono_ns, 111222333ULL );
     }
 
+    uint64_t test_now_mono_ns() noexcept
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return static_cast<uint64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>( now ).count() );
+    }
+
     void test_http_security_and_sse( TestRun& t )
     {
         const std::string shm_name = "/light_ai_telem_http_" + std::to_string( ::getpid() );
@@ -362,6 +372,7 @@ namespace
         ipc::TelemetrySnapshotShm src {};
         src.abi_magic = ipc::kTelemetryMagic;
         src.abi_version = ipc::kTelemetryAbiVersion;
+        src.ts_mono_ns = test_now_mono_ns();
         src.active_neurons = 256u;
         src.biocore_time_scale = 1.0f;
         auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
@@ -480,6 +491,7 @@ namespace
         ipc::TelemetrySnapshotShm src {};
         src.abi_magic = ipc::kTelemetryMagic;
         src.abi_version = ipc::kTelemetryAbiVersion;
+        src.ts_mono_ns = test_now_mono_ns();
         src.active_neurons = 256u;
         src.biocore_time_scale = 1.0f;
         ipc::seqlock_write( *static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map ), src );
@@ -644,6 +656,12 @@ namespace
             R"("bion_slot":{"active_slot":1,"horizon_reason":0,"gov_state":0,"ext_flags":127},)"
             R"("vision":{"dropped_frames":0,"stale_frames":0,"vision_to_brain_p99_ms":0.0000,)"
             R"("foa_clamp_events":0,"t_capture_ns":0,"t_brain_inject_ns":0},)"
+            R"("training":{"session_id":0,"lesson_seq":0,"w_curr_fnv1a":"0000000000000000","state":0,"trial_idx":0,)"
+            R"("slow_stdp_passes":0,"rewards_applied":0,"rewards_rejected":0,"nonfinite_mask":8,)"
+            R"("ion_drift_max":0.0000e+00,"w_min":0.0000,"w_p50":0.0000,"w_max":0.0000,"w_sat_frac":0.0000,)"
+            R"("dw_mean_rel":0.0000e+00,"dw_max_abs":0.0000e+00,"rate_hz_win":0.0000,"silence_bio_sec":0.0000,)"
+            R"("high_hz_bio_sec":0.0000,"last_da_applied":0.0000,"cma_free_kib":0,"mem_available_kib":0,)"
+            R"("cgroup_mem_kib":0,"safe_hold_reason":0},)"
             R"("cluster_spike_hz":[0.0000,0.0000,0.0000,1.2346,-42.5000,1.0000,0.0312,0.0938,)"
             R"(-0.0312,-0.0938,0.0000,0.0000,0.0000,0.0000,0.0000,1234.5677]})"
             "\n";
@@ -842,18 +860,57 @@ namespace
         snap.vision_brain_inject_mono_ns = std::numeric_limits<uint64_t>::max();
     }
 
-    // Worst-case ABI v3 JSON must stay well under kTxBufBytes - 64 B, and legacy ABI v2 SHM must fail closed.
+    void fill_worst_case_training( ipc::TelemetrySnapshotShm& snap )
+    {
+        constexpr uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        constexpr uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        constexpr float big_neg = -999999930368.0f;
+        snap.train_session_id = max_u64;
+        snap.train_lesson_seq = max_u64;
+        snap.w_curr_fnv1a = max_u64;
+        snap.train_state = max_u32;
+        snap.train_trial_idx = max_u32;
+        snap.slow_stdp_passes = max_u32;
+        snap.rewards_applied = max_u32;
+        snap.rewards_rejected = max_u32;
+        snap.nonfinite_mask = max_u32;
+        snap.ion_drift_max = big_neg;
+        snap.w_min = big_neg;
+        snap.w_p50 = big_neg;
+        snap.w_max = big_neg;
+        snap.w_sat_frac = big_neg;
+        snap.dw_mean_rel = big_neg;
+        snap.dw_max_abs = big_neg;
+        snap.rate_hz_win = big_neg;
+        snap.silence_bio_sec = big_neg;
+        snap.high_hz_bio_sec = big_neg;
+        snap.last_da_applied = big_neg;
+        snap.cma_free_kib = max_u32;
+        snap.mem_available_kib = max_u32;
+        snap.cgroup_mem_kib = max_u32;
+        snap.safe_hold_reason = max_u32;
+        snap.train_pad = 0u;
+    }
+
+    // Worst-case ABI v3 JSON (including all 25 training fields and age_ms) must stay well under kTxBufBytes - 64 B.
     void test_ext_json_worst_case_and_abi_v2_reject( TestRun& t )
     {
+        CHECK_EQ( t, telemetry::kJsonBufBytes, 6144u );
+        CHECK_EQ( t, telemetry::kTxBufBytes, 6144u );
         ipc::TelemetrySnapshotShm snap {};
         fill_worst_case_base( snap );
         fill_worst_case_ext( snap );
+        fill_worst_case_training( snap );
         telemetry::JsonBuf jb;
         CHECK( t, telemetry::append_telemetry_json_buf( snap, jb ) );
         CHECK( t, !jb.overflow );
         CHECK( t, jb.view().size() < ( telemetry::kTxBufBytes - 64u ) );
         const std::string_view sv = jb.view();
         CHECK( t, sv.size() >= 3u && sv.substr( sv.size() - 3u ) == "]}\n" );
+        telemetry::JsonBuf jb_age;
+        CHECK( t, telemetry::append_telemetry_json_buf( snap, std::numeric_limits<uint64_t>::max(), jb_age ) );
+        CHECK( t, !jb_age.overflow );
+        CHECK( t, jb_age.view().size() < ( telemetry::kTxBufBytes - 64u ) );
 
         const std::string shm_name = "/light_ai_telem_abiv2_" + std::to_string( ::getpid() );
         ScopedShm shm;
@@ -874,6 +931,529 @@ namespace
             CHECK_EQ( t, read_out.seq, 777u );
         }
     }
+
+    // PR-GUARD-01a G9: non-finite values still output as 0.0000 and set their bit in nonfinite_mask.
+    void test_training_json_and_nonfinite_mask_g9( TestRun& t )
+    {
+        CHECK_EQ( t, ipc::kTelemExtTraining, ( 1u << 9u ) );
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+
+        ipc::TelemetrySnapshotShm clean {};
+        clean.abi_magic = ipc::kTelemetryMagic;
+        clean.abi_version = ipc::kTelemetryAbiVersion;
+        clean.train_session_id = 42uLL;
+        clean.train_lesson_seq = 7uLL;
+        clean.w_curr_fnv1a = 0x123456789ABCDEF0uLL;
+        clean.train_state = 1u;
+        clean.train_trial_idx = 19u;
+        clean.slow_stdp_passes = 5u;
+        clean.rewards_applied = 4u;
+        clean.rewards_rejected = 1u;
+        clean.ion_drift_max = 0.0012f;
+        clean.w_min = 0.02f;
+        clean.w_p50 = 0.45f;
+        clean.w_max = 3.80f;
+        clean.w_sat_frac = 0.05f;
+        clean.dw_mean_rel = 0.01f;
+        clean.dw_max_abs = 0.03f;
+        clean.rate_hz_win = 12.5f;
+        clean.silence_bio_sec = 0.1f;
+        clean.high_hz_bio_sec = 0.2f;
+        clean.last_da_applied = 0.25f;
+        clean.cma_free_kib = 120000u;
+        clean.mem_available_kib = 900000u;
+        clean.cgroup_mem_kib = 450000u;
+        clean.safe_hold_reason = static_cast<uint32_t>( ipc::GuardStopReason::OverExcitation );
+        CHECK_EQ( t, telemetry::compute_nonfinite_mask( clean ), 0u );
+
+        std::string json;
+        telemetry::format_telemetry_json( clean, json );
+        CHECK( t, json.find( R"("session_id":42,"lesson_seq":7,"w_curr_fnv1a":"123456789abcdef0")" ) != std::string::npos );
+        CHECK( t, json.find( R"("nonfinite_mask":0,"ion_drift_max":1.2000e-03)" ) != std::string::npos );
+        CHECK( t, json.find( R"("cma_free_kib":120000,"mem_available_kib":900000,"cgroup_mem_kib":450000,"safe_hold_reason":4})" ) !=
+                          std::string::npos );
+
+        ipc::TelemetrySnapshotShm big_fin {};
+        big_fin.da_level = 1.0e12f;
+        CHECK_EQ( t, telemetry::compute_nonfinite_mask( big_fin ), 0u );
+
+        ipc::TelemetrySnapshotShm nf {};
+        nf.da_level = nan_v;
+        CHECK_EQ( t, telemetry::compute_nonfinite_mask( nf ), ipc::kNonFiniteNeuromod );
+        nf.da_level = 0.0f;
+        nf.ion_drift_max = inf_v;
+        nf.last_da_applied = -inf_v;
+        nf.nonfinite_mask = ipc::kNonFiniteTemps;
+        const uint32_t expect_mask = ipc::kNonFiniteTemps | ipc::kNonFiniteIonDriftMax | ipc::kNonFiniteLastDaApplied;
+        CHECK_EQ( t, telemetry::compute_nonfinite_mask( nf ), expect_mask );
+        telemetry::format_telemetry_json( nf, json );
+        CHECK( t, json.find( std::string( R"("nonfinite_mask":)" ) + std::to_string( expect_mask ) ) != std::string::npos );
+        CHECK( t, json.find( R"("ion_drift_max":0.0000e+00)" ) != std::string::npos );
+        CHECK( t, json.find( R"("last_da_applied":0.0000)" ) != std::string::npos );
+        CHECK( t, json.find( "nan" ) == std::string::npos && json.find( "inf" ) == std::string::npos );
+    }
+
+    // PR-GUARD-01a G8: /health and /api/v1/snapshot return age_ms and HTTP 503 "stale" when > 1000 ms (incl. kill -9 core).
+    void test_health_and_snapshot_staleness_g8( TestRun& t )
+    {
+        bool stale = false;
+        CHECK_EQ( t, telemetry::compute_snapshot_age_ms( 2000000000ULL, 1000000000ULL, stale ), 1000uLL );
+        CHECK( t, !stale );
+        CHECK_EQ( t, telemetry::compute_snapshot_age_ms( 2001000000ULL, 1000000000ULL, stale ), 1001uLL );
+        CHECK( t, stale );
+        CHECK_EQ( t, telemetry::compute_snapshot_age_ms( 1000000000ULL, 1005000000ULL, stale ), 0uLL );
+        CHECK( t, !stale );
+        CHECK_EQ( t, telemetry::compute_snapshot_age_ms( 500000000ULL, 0ULL, stale ), 500uLL );
+        CHECK( t, stale );
+
+        const std::string shm_name = "/light_ai_telem_g8_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+        {
+            return;
+        }
+        auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.write_timeout_ms = 500u;
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+        CHECK( t, srv.start().ok() );
+        const uint16_t port = srv.bound_port();
+
+        ipc::TelemetrySnapshotShm snap {};
+        snap.abi_magic = ipc::kTelemetryMagic;
+        snap.abi_version = ipc::kTelemetryAbiVersion;
+        const uint64_t now_ns = test_now_mono_ns();
+        snap.ts_mono_ns = ( now_ns > 50000000ULL ) ? ( now_ns - 50000000ULL ) : 1ULL;
+        ipc::seqlock_write( *box, snap );
+        const std::string health_req =
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n";
+        const std::string h_ok = send_http_and_pump( srv, port, health_req );
+        const std::string s_ok = send_http_and_pump( srv,
+                port,
+                "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n" );
+        CHECK( t, h_ok.find( "200 OK" ) != std::string::npos && h_ok.find( "\"age_ms\":" ) != std::string::npos );
+        CHECK( t, s_ok.find( "200 OK" ) != std::string::npos && s_ok.find( "\"age_ms\":" ) != std::string::npos );
+
+        snap.ts_mono_ns = ( now_ns > 1500000000ULL ) ? ( now_ns - 1500000000ULL ) : 1ULL;
+        ipc::seqlock_write( *box, snap );
+        const std::string h_st = send_http_and_pump( srv, port, health_req );
+        const std::string s_st = send_http_and_pump( srv,
+                port,
+                "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n" );
+        CHECK( t, h_st.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, h_st.find( "\"reason\":\"stale\"" ) != std::string::npos && h_st.find( "\"age_ms\":" ) != std::string::npos );
+        CHECK( t, s_st.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, s_st.find( "\"reason\":\"stale\"" ) != std::string::npos && s_st.find( "\"age_ms\":" ) != std::string::npos );
+
+        snap.ts_mono_ns = 0uLL;
+        ipc::seqlock_write( *box, snap );
+        const std::string h_z = send_http_and_pump( srv, port, health_req );
+        const std::string s_z = send_http_and_pump( srv,
+                port,
+                "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n" );
+        CHECK( t, h_z.find( "503 Service Unavailable" ) != std::string::npos && h_z.find( "\"reason\":\"stale\"" ) != std::string::npos );
+        CHECK( t, s_z.find( "503 Service Unavailable" ) != std::string::npos && s_z.find( "\"reason\":\"stale\"" ) != std::string::npos );
+    }
+
+    // GuardControlShm seqlock round-trip and GuardStopReason 1..17 contract.
+    void test_guard_control_shm_contract( TestRun& t )
+    {
+        ipc::SeqlockBox<ipc::GuardControlShm> box {};
+        ipc::GuardControlShm src {};
+        src.magic = ipc::kGuardMagic;
+        src.version = ipc::kGuardAbiVersion;
+        src.state = static_cast<uint32_t>( ipc::GuardState::Stop );
+        src.guard_beat_mono_ns = 123456789uLL;
+        src.host_beat_mono_ns = 123400000uLL;
+        src.session_id = 99uLL;
+        src.limits_crc32c = 0xAABBCCDDu;
+        src.latch = 1u;
+        src.reason = static_cast<uint32_t>( ipc::GuardStopReason::CorridorOther );
+        src.observed_value = 2.0e-9;
+        src.limit_value = 1.0e-9;
+        src.stop_mono_ns = 123456999uLL;
+        ipc::seqlock_write( box, src );
+
+        ipc::GuardControlShm dst {};
+        CHECK( t, ipc::seqlock_read( box, dst, 5 ) );
+        CHECK_EQ( t, dst.magic, ipc::kGuardMagic );
+        CHECK_EQ( t, dst.version, 1u );
+        CHECK_EQ( t, dst.state, 2u );
+        CHECK_EQ( t, dst.latch, 1u );
+        CHECK_EQ( t, dst.reason, 17u );
+        CHECK_EQ( t, dst.session_id, 99uLL );
+        CHECK_EQ( t, dst.limits_crc32c, 0xAABBCCDDu );
+        CHECK( t, dst.observed_value > dst.limit_value );
+        CHECK_EQ( t, static_cast<uint32_t>( ipc::GuardStopReason::NonFiniteOrInvariant ), 1u );
+        CHECK_EQ( t, static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ), 9u );
+        CHECK_EQ( t, static_cast<uint32_t>( ipc::GuardStopReason::CorridorOther ), 17u );
+    }
+
+    uint32_t expected_fuzzer_nf_mask( const ipc::TelemetrySnapshotShm& snap, const size_t cluster_idx ) noexcept
+    {
+        uint32_t mask = snap.nonfinite_mask;
+        if ( !std::isfinite( snap.da_level ) )
+            mask |= ipc::kNonFiniteNeuromod;
+        if ( !std::isfinite( snap.ion_drift_max ) )
+            mask |= ipc::kNonFiniteIonDriftMax;
+        if ( !std::isfinite( snap.w_p50 ) )
+            mask |= ipc::kNonFiniteWP50;
+        if ( !std::isfinite( snap.rate_hz_win ) )
+            mask |= ipc::kNonFiniteRateHzWin;
+        if ( !std::isfinite( snap.cluster_spike_hz[cluster_idx] ) )
+            mask |= ipc::kNonFiniteClusterHz;
+        return mask;
+    }
+
+    uint64_t expected_fuzzer_age_ms( const uint64_t now_ns, const uint64_t ts_mono_ns ) noexcept
+    {
+        if ( ts_mono_ns == 0uLL )
+        {
+            return now_ns / 1000000ULL;
+        }
+        if ( now_ns <= ts_mono_ns )
+        {
+            return 0uLL;
+        }
+        return ( now_ns - ts_mono_ns ) / 1000000ULL;
+    }
+
+    // Tier-2 50,000-iteration deterministic fuzzer for JSON formatting, G9 nonfinite_mask, and G8 staleness.
+    void test_telemetry_json_staleness_fuzzer_50k( TestRun& t )
+    {
+        uint64_t rng = 0x5EED1234ABCD5678uLL;
+        const auto next_u64 = [&rng]() noexcept -> uint64_t {
+            rng ^= rng >> 12u;
+            rng ^= rng << 25u;
+            rng ^= rng >> 27u;
+            return rng * 2685821657736338717uLL;
+        };
+        const float special[6] = {
+                0.0f, -123.45f, 1.0e12f, std::numeric_limits<float>::quiet_NaN(),
+                std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity() };
+        telemetry::JsonBuf jb;
+        bool all_ok = true;
+        for ( uint32_t iter = 0u; iter < 50000u; ++iter )
+        {
+            ipc::TelemetrySnapshotShm snap {};
+            snap.abi_magic = ipc::kTelemetryMagic;
+            snap.abi_version = ipc::kTelemetryAbiVersion;
+            const uint64_t r0 = next_u64();
+            const uint64_t r1 = next_u64();
+            const size_t cidx = static_cast<size_t>( iter & 15u );
+            snap.ts_mono_ns = ( ( r0 & 7uLL ) == 0uLL ) ? 0uLL : ( r0 & 0xFFFFFFFFFFFFULL );
+            snap.train_session_id = r1;
+            snap.nonfinite_mask = ( ( r0 & 16uLL ) != 0uLL ) ? ipc::kNonFiniteVision : 0u;
+            snap.da_level = special[r0 % 6u];
+            snap.ion_drift_max = special[( r0 >> 4u ) % 6u];
+            snap.w_p50 = special[( r0 >> 8u ) % 6u];
+            snap.rate_hz_win = special[( r0 >> 12u ) % 6u];
+            snap.cluster_spike_hz[cidx] = special[( r0 >> 16u ) % 6u];
+            const uint32_t expect_mask = expected_fuzzer_nf_mask( snap, cidx );
+            const uint32_t got_mask = telemetry::compute_nonfinite_mask( snap );
+            bool stale = false;
+            const uint64_t now_ns = r1 & 0xFFFFFFFFFFFFULL;
+            const uint64_t age_ms = telemetry::compute_snapshot_age_ms( now_ns, snap.ts_mono_ns, stale );
+            const uint64_t expect_age = expected_fuzzer_age_ms( now_ns, snap.ts_mono_ns );
+            const bool expect_stale = ( snap.ts_mono_ns == 0uLL ) || ( expect_age > telemetry::kStaleThresholdMs );
+            jb.clear();
+            const bool ok = telemetry::append_telemetry_json_buf( snap, age_ms, jb );
+            const std::string_view sv = jb.view();
+            const bool clean_tok = ( sv.find( "nan" ) == std::string_view::npos ) &&
+                                   ( sv.find( "inf" ) == std::string_view::npos );
+            if ( !ok || jb.overflow || ( got_mask != expect_mask ) || ( age_ms != expect_age ) ||
+                 ( stale != expect_stale ) || !clean_tok )
+            {
+                all_ok = false;
+                break;
+            }
+        }
+        CHECK( t, all_ok );
+    }
+
+    // Entry 035 + N5: scientific notation for ion_drift_max/dw_mean_rel/dw_max_abs, 16-hex string for w_curr_fnv1a,
+    // and age_ms growing inside /api/v1/stream SSE events when seq is frozen.
+    void test_entry035_sci_hex_and_sse_age( TestRun& t )
+    {
+        ipc::TelemetrySnapshotShm snap {};
+        snap.abi_magic = ipc::kTelemetryMagic;
+        snap.abi_version = ipc::kTelemetryAbiVersion;
+        snap.w_curr_fnv1a = 0xCAFEBABE12345678uLL;
+        snap.ion_drift_max = 2.0e-9f;
+        snap.dw_mean_rel = 1.5e-6f;
+        snap.dw_max_abs = 3.25e-5f;
+
+        std::string json;
+        telemetry::format_telemetry_json( snap, json );
+        CHECK( t, json.find( R"("w_curr_fnv1a":"cafebabe12345678")" ) != std::string::npos );
+        CHECK( t, json.find( R"("ion_drift_max":0.0000,)" ) == std::string::npos );
+
+        const auto check_sci_field = [&]( const char* key, const float expected )
+        {
+            const std::size_t pos = json.find( key );
+            CHECK( t, pos != std::string::npos );
+            if ( pos == std::string::npos )
+                return;
+            const char* const val_start = json.c_str() + pos + std::strlen( key );
+            char* end_ptr = nullptr;
+            const float parsed = std::strtof( val_start, &end_ptr );
+            CHECK( t, end_ptr != val_start );
+            const float rel_err = std::fabs( parsed - expected ) / std::fabs( expected );
+            CHECK( t, parsed != 0.0f && rel_err <= 1.0e-3f );
+        };
+        check_sci_field( R"("ion_drift_max":)", 2.0e-9f );
+        check_sci_field( R"("dw_mean_rel":)", 1.5e-6f );
+        check_sci_field( R"("dw_max_abs":)", 3.25e-5f );
+
+        // SSE stream must include growing age_ms when seq is frozen (simulating kill -9 core).
+        const std::string shm_name = "/light_ai_telem_e35_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+            return;
+        auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+
+        const uint64_t base_ms = ( test_now_mono_ns() / 1000000uLL ) + 10000uLL;
+        ipc::TelemetrySnapshotShm frozen {};
+        frozen.abi_magic = ipc::kTelemetryMagic;
+        frozen.abi_version = ipc::kTelemetryAbiVersion;
+        frozen.ts_mono_ns = base_ms * 1000000uLL;
+        frozen.da_level = 0.5f;
+        ipc::seqlock_write( *box, frozen );
+
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.sse_interval_ms = 200u;
+        cfg.write_timeout_ms = 500u;
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+        CHECK( t, srv.start().ok() );
+        const uint16_t port = srv.bound_port();
+        CHECK( t, port != 0u );
+
+        std::string resp;
+        const int fd = connect_loopback( port );
+        CHECK( t, fd >= 0 );
+        if ( fd >= 0 )
+        {
+            const std::string req =
+                "GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n";
+            static_cast<void>( ::send( fd, req.data(), req.size(), 0 ) );
+            std::array<char, 4096u> buf {};
+            for ( uint64_t off = 100uLL; off <= 1500uLL; off += 100uLL )
+            {
+                static_cast<void>( srv.step( base_ms + off, 5, -1 ) );
+                const ssize_t n = ::recv( fd, buf.data(), buf.size(), MSG_DONTWAIT );
+                if ( n > 0 )
+                {
+                    resp.append( buf.data(), static_cast<std::size_t>( n ) );
+                }
+            }
+            ::close( fd );
+        }
+
+        const std::size_t p1 = resp.find( R"("age_ms":)" );
+        const std::size_t p2 = ( p1 != std::string::npos ) ? resp.find( R"("age_ms":)", p1 + 9u ) : std::string::npos;
+        CHECK( t, p1 != std::string::npos );
+        CHECK( t, p2 != std::string::npos );
+        if ( p1 != std::string::npos && p2 != std::string::npos )
+        {
+            CHECK( t, resp.find( "event: telemetry\ndata: " ) != std::string::npos );
+            uint64_t a1 = 0uLL;
+            uint64_t a2 = 0uLL;
+            const auto r1 = std::from_chars( resp.data() + p1 + 9u, resp.data() + resp.size(), a1 );
+            const auto r2 = std::from_chars( resp.data() + p2 + 9u, resp.data() + resp.size(), a2 );
+            CHECK( t, r1.ec == std::errc{} );
+            CHECK( t, r2.ec == std::errc{} );
+            CHECK( t, a2 > a1 );
+        }
+    }
+
+    // Entry 039 B1 + N3: odd seqlock (Busy) and wrong ABI version (Invalid) must yield 503 + "reason":"stale"
+    // on BOTH /health and /api/v1/snapshot, and omit "age_ms" whenever age is unknown (Busy, Invalid, Absent, ts==0).
+    void test_g8_unreadable_shm_busy_invalid_and_unknown_age_b1_n3( TestRun& t )
+    {
+        const std::string health_req =
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n";
+        const std::string snap_req =
+            "GET /api/v1/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret_123\r\n\r\n";
+
+        // 1. Absent SHM: /health -> 200 ok without age_ms; /api/v1/snapshot -> 503 shm_unavailable without age_ms.
+        {
+            const std::string absent_name = "/light_ai_telem_b1abs_" + std::to_string( ::getpid() );
+            telemetry::TelemetryConfig cfg;
+            cfg.bind_host = "127.0.0.1";
+            cfg.port = 0u;
+            cfg.allow_ephemeral_port = true;
+            cfg.shm_name = absent_name;
+            cfg.write_timeout_ms = 500u;
+            std::ostringstream null_out;
+            const Log log( null_out, null_out, Log::Level::Warn );
+            telemetry::TelemetryShmReader reader( absent_name );
+            telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+            CHECK( t, srv.start().ok() );
+            const uint16_t port = srv.bound_port();
+
+            const std::string h_abs = send_http_and_pump( srv, port, health_req );
+            CHECK( t, h_abs.find( "200 OK" ) != std::string::npos );
+            CHECK( t, h_abs.find( R"("shm_attached":false)" ) != std::string::npos );
+            CHECK( t, h_abs.find( R"("age_ms":)" ) == std::string::npos );
+
+            const std::string s_abs = send_http_and_pump( srv, port, snap_req );
+            CHECK( t, s_abs.find( "503 Service Unavailable" ) != std::string::npos );
+            CHECK( t, s_abs.find( R"("error":"shm_unavailable")" ) != std::string::npos );
+            CHECK( t, s_abs.find( R"("age_ms":)" ) == std::string::npos );
+        }
+
+        // 2. Shared SHM for Busy (odd seqlock), Invalid (wrong ABI version), and ts_mono_ns == 0.
+        const std::string shm_name = "/light_ai_telem_b1unr_" + std::to_string( ::getpid() );
+        ScopedShm shm;
+        init_test_shm( shm, shm_name );
+        CHECK( t, shm.map != nullptr );
+        if ( shm.map == nullptr )
+            return;
+        auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm.map );
+
+        telemetry::TelemetryConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0u;
+        cfg.allow_ephemeral_port = true;
+        cfg.shm_name = shm_name;
+        cfg.write_timeout_ms = 500u;
+        std::ostringstream null_out;
+        const Log log( null_out, null_out, Log::Level::Warn );
+        telemetry::TelemetryShmReader reader( shm_name );
+        telemetry::TelemetryHttpServer srv( cfg, "tok_secret_123", reader, log );
+        CHECK( t, srv.start().ok() );
+        const uint16_t port = srv.bound_port();
+
+        // 2a. Odd seqlock (Busy — core killed mid-write).
+        ipc::atomic_store_release( box->words[0], 7u );
+        const std::string h_busy = send_http_and_pump( srv, port, health_req );
+        CHECK( t, h_busy.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, h_busy.find( R"("reason":"stale")" ) != std::string::npos );
+        CHECK( t, h_busy.find( R"("age_ms":)" ) == std::string::npos );
+
+        const std::string s_busy = send_http_and_pump( srv, port, snap_req );
+        CHECK( t, s_busy.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, s_busy.find( R"("reason":"stale")" ) != std::string::npos );
+        CHECK( t, s_busy.find( R"("age_ms":)" ) == std::string::npos );
+
+        // 2b. Wrong ABI version (Invalid).
+        ipc::TelemetrySnapshotShm bad_abi {};
+        bad_abi.abi_magic = ipc::kTelemetryMagic;
+        bad_abi.abi_version = 99u;
+        bad_abi.ts_mono_ns = test_now_mono_ns();
+        ipc::seqlock_write( *box, bad_abi );
+
+        const std::string h_inv = send_http_and_pump( srv, port, health_req );
+        CHECK( t, h_inv.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, h_inv.find( R"("reason":"stale")" ) != std::string::npos );
+        CHECK( t, h_inv.find( R"("age_ms":)" ) == std::string::npos );
+
+        const std::string s_inv = send_http_and_pump( srv, port, snap_req );
+        CHECK( t, s_inv.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, s_inv.find( R"("reason":"stale")" ) != std::string::npos );
+        CHECK( t, s_inv.find( R"("age_ms":)" ) == std::string::npos );
+
+        // 2c. Valid ABI but ts_mono_ns == 0 (unknown age -> stale without age_ms).
+        ipc::TelemetrySnapshotShm zero_ts {};
+        zero_ts.abi_magic = ipc::kTelemetryMagic;
+        zero_ts.abi_version = ipc::kTelemetryAbiVersion;
+        zero_ts.ts_mono_ns = 0uLL;
+        ipc::seqlock_write( *box, zero_ts );
+
+        const std::string h_zts = send_http_and_pump( srv, port, health_req );
+        CHECK( t, h_zts.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, h_zts.find( R"("reason":"stale")" ) != std::string::npos );
+        CHECK( t, h_zts.find( R"("age_ms":)" ) == std::string::npos );
+
+        const std::string s_zts = send_http_and_pump( srv, port, snap_req );
+        CHECK( t, s_zts.find( "503 Service Unavailable" ) != std::string::npos );
+        CHECK( t, s_zts.find( R"("reason":"stale")" ) != std::string::npos );
+        CHECK( t, s_zts.find( R"("age_ms":)" ) == std::string::npos );
+    }
+
+    // Entry 039 N6: table-driven field -> bit verification across every float field of TelemetrySnapshotShm.
+    void test_g9_nonfinite_table_all_floats_n6( TestRun& t )
+    {
+        struct FloatFieldRule
+        {
+            float ipc::TelemetrySnapshotShm::* member;
+            uint32_t expected_bit;
+        };
+        const std::array<FloatFieldRule, 34u> rules = { {
+            { &ipc::TelemetrySnapshotShm::da_level, ipc::kNonFiniteNeuromod },
+            { &ipc::TelemetrySnapshotShm::sht_level, ipc::kNonFiniteNeuromod },
+            { &ipc::TelemetrySnapshotShm::ne_level, ipc::kNonFiniteNeuromod },
+            { &ipc::TelemetrySnapshotShm::ach_level, ipc::kNonFiniteNeuromod },
+            { &ipc::TelemetrySnapshotShm::adenosine_level, ipc::kNonFiniteNeuromod },
+            { &ipc::TelemetrySnapshotShm::melatonin_level, ipc::kNonFiniteNeuromod },
+            { &ipc::TelemetrySnapshotShm::vision_fps, ipc::kNonFinitePerf },
+            { &ipc::TelemetrySnapshotShm::gpu_wall_ms, ipc::kNonFinitePerf },
+            { &ipc::TelemetrySnapshotShm::rt_p99_jitter_ms, ipc::kNonFinitePerf },
+            { &ipc::TelemetrySnapshotShm::biocore_time_scale, ipc::kNonFinitePerf },
+            { &ipc::TelemetrySnapshotShm::temp_soc_c, ipc::kNonFiniteTemps },
+            { &ipc::TelemetrySnapshotShm::temp_gpu_c, ipc::kNonFiniteTemps },
+            { &ipc::TelemetrySnapshotShm::temp_nvme_c, ipc::kNonFiniteTemps },
+            { &ipc::TelemetrySnapshotShm::inv_max_abs_vm, ipc::kNonFiniteInvariants },
+            { &ipc::TelemetrySnapshotShm::inv_max_abs_dv_dt, ipc::kNonFiniteInvariants },
+            { &ipc::TelemetrySnapshotShm::inv_min_ion_conc, ipc::kNonFiniteInvariants },
+            { &ipc::TelemetrySnapshotShm::t1_firing_rate_pct, ipc::kNonFiniteTier1 },
+            { &ipc::TelemetrySnapshotShm::bg_rpe, ipc::kNonFiniteBg },
+            { &ipc::TelemetrySnapshotShm::bg_theta_go, ipc::kNonFiniteBg },
+            { &ipc::TelemetrySnapshotShm::bg_stn_global, ipc::kNonFiniteBg },
+            { &ipc::TelemetrySnapshotShm::bg_mean_go, ipc::kNonFiniteBg },
+            { &ipc::TelemetrySnapshotShm::curator_voice_energy, ipc::kNonFiniteCurator },
+            { &ipc::TelemetrySnapshotShm::vision_to_brain_p99_ms, ipc::kNonFiniteVision },
+            { &ipc::TelemetrySnapshotShm::ion_drift_max, ipc::kNonFiniteIonDriftMax },
+            { &ipc::TelemetrySnapshotShm::w_min, ipc::kNonFiniteWMin },
+            { &ipc::TelemetrySnapshotShm::w_p50, ipc::kNonFiniteWP50 },
+            { &ipc::TelemetrySnapshotShm::w_max, ipc::kNonFiniteWMax },
+            { &ipc::TelemetrySnapshotShm::w_sat_frac, ipc::kNonFiniteWSatFrac },
+            { &ipc::TelemetrySnapshotShm::dw_mean_rel, ipc::kNonFiniteDwMeanRel },
+            { &ipc::TelemetrySnapshotShm::dw_max_abs, ipc::kNonFiniteDwMaxAbs },
+            { &ipc::TelemetrySnapshotShm::rate_hz_win, ipc::kNonFiniteRateHzWin },
+            { &ipc::TelemetrySnapshotShm::silence_bio_sec, ipc::kNonFiniteSilenceBioSec },
+            { &ipc::TelemetrySnapshotShm::high_hz_bio_sec, ipc::kNonFiniteHighHzBioSec },
+            { &ipc::TelemetrySnapshotShm::last_da_applied, ipc::kNonFiniteLastDaApplied },
+        } };
+        const std::array<float, 2u> bad_vals = {
+            std::numeric_limits<float>::quiet_NaN(),
+            -std::numeric_limits<float>::infinity(),
+        };
+        for ( const float bad : bad_vals )
+        {
+            for ( const FloatFieldRule& rule : rules )
+            {
+                ipc::TelemetrySnapshotShm snap {};
+                snap.*( rule.member ) = bad;
+                CHECK_EQ( t, telemetry::compute_nonfinite_mask( snap ), rule.expected_bit );
+            }
+            for ( std::size_t c = 0u; c < 16u; ++c )
+            {
+                ipc::TelemetrySnapshotShm snap {};
+                snap.cluster_spike_hz[c] = bad;
+                CHECK_EQ( t, telemetry::compute_nonfinite_mask( snap ), ipc::kNonFiniteClusterHz );
+            }
+        }
+    }
 }  // namespace
 
 void test_telemetry( TestRun& t )
@@ -890,4 +1470,11 @@ void test_telemetry( TestRun& t )
     test_json_buf_parity( t );
     test_rx_overflow_and_token_limit( t );
     test_ext_json_worst_case_and_abi_v2_reject( t );
+    test_training_json_and_nonfinite_mask_g9( t );
+    test_health_and_snapshot_staleness_g8( t );
+    test_guard_control_shm_contract( t );
+    test_telemetry_json_staleness_fuzzer_50k( t );
+    test_entry035_sci_hex_and_sse_age( t );
+    test_g8_unreadable_shm_busy_invalid_and_unknown_age_b1_n3( t );
+    test_g9_nonfinite_table_all_floats_n6( t );
 }

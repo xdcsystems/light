@@ -30,6 +30,11 @@ namespace core
         AuditGap = 8u,
         SpectralGateViolation = 9u,
         PlasticityFrozen = 10u,
+        SafeHold = 11u,
+        TrainingReward = 12u,
+        TrainingAbort = 13u,
+        LessonAccepted = 14u,
+        LessonRejected = 15u,
     };
 
     // Fixed 64-byte (1 cache line) chained-CRC32C audit record.

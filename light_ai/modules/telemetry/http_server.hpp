@@ -24,7 +24,7 @@ namespace telemetry
 {
     inline constexpr size_t kMaxConns = 16u;
     inline constexpr size_t kRxBufBytes = 8192u;
-    inline constexpr size_t kTxBufBytes = 4096u;
+    inline constexpr size_t kTxBufBytes = 6144u;
     inline constexpr size_t kMaxTokenBytes = 4096u;
 
     // Per-client state: fixed-capacity buffers only, so the request/SSE paths never touch the heap.
@@ -40,7 +40,7 @@ namespace telemetry
         bool close_after_tx = false;
     };
 
-    // Main-thread-only: not thread-safe. The object is large (~196 KiB of inline connection buffers), so construct it
+    // Main-thread-only: not thread-safe. The object is large (~228 KiB of inline connection buffers), so construct it
     // in main()'s frame or as a member of a long-lived owner, never on a small worker-thread stack.
     class TelemetryHttpServer : private NonMovable<TelemetryHttpServer>
     {
@@ -62,6 +62,8 @@ namespace telemetry
         void process_request( ClientConn& conn, uint64_t now_ms ) noexcept;
         void route_request( ClientConn& conn, std::string_view request, uint64_t now_ms ) noexcept;
         void dispatch_get( ClientConn& conn, std::string_view path, uint64_t now_ms ) noexcept;
+        void handle_health_get( ClientConn& conn, uint64_t now_ms ) noexcept;
+        void handle_snapshot_get( ClientConn& conn, uint64_t now_ms ) noexcept;
         void queue_response( ClientConn& conn, int code, std::string_view reason, std::string_view content_type,
                 std::string_view extra_headers, std::string_view body, bool keep_open, uint64_t now_ms ) noexcept;
         void emit_sse_tick( uint64_t now_ms ) noexcept;

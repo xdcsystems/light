@@ -518,38 +518,122 @@ namespace telemetry
         }
     }
 
-    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string_view path, const uint64_t now_ms ) noexcept
+    void TelemetryHttpServer::handle_health_get( ClientConn& conn, const uint64_t now_ms ) noexcept
     {
-        if ( path == "/health" )
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        const uint64_t now_mono_ns = now_ms * kNsPerMs;
+        const Status st = shm_reader_.read_snapshot( now_mono_ns, snap, attached );
+        JsonBuf body;
+        if ( !st.ok() )
         {
-            bool attached = shm_reader_.is_attached();
-            if ( !attached )
-            {
-                ipc::TelemetrySnapshotShm tmp {};
-                static_cast<void>( shm_reader_.read_snapshot( now_ms * kNsPerMs, tmp, attached ) );
-            }
-            queue_response( conn, 200, "OK", "application/json", {}, format_health_json_sv( attached ), false, now_ms );
-            return;
-        }
-        if ( path == "/api/v1/snapshot" )
-        {
-            ipc::TelemetrySnapshotShm snap {};
-            bool attached = false;
-            const Status st = shm_reader_.read_snapshot( now_ms * kNsPerMs, snap, attached );
-            JsonBuf body;
-            if ( !st.ok() || !append_telemetry_json_buf( snap, body ) )
+            const bool unreadable = ( st.code() != Errc::Absent );
+            const bool fit = append_health_json_buf( attached, unreadable, 0uLL, false, body );
+            if ( unreadable )
             {
                 queue_response( conn,
                         503,
                         "Service Unavailable",
                         "application/json",
                         "Retry-After: 1\r\n",
-                        "{\"error\":\"shm_unavailable\"}\n",
+                        fit ? body.view() : std::string_view( "{\"status\":\"stale\",\"reason\":\"stale\"}\n" ),
                         false,
                         now_ms );
                 return;
             }
-            queue_response( conn, 200, "OK", "application/json", {}, body.view(), false, now_ms );
+            queue_response( conn,
+                    200,
+                    "OK",
+                    "application/json",
+                    {},
+                    fit ? body.view() : format_health_json_sv( attached ),
+                    false,
+                    now_ms );
+            return;
+        }
+        bool stale = false;
+        const uint64_t age_ms = compute_snapshot_age_ms( now_mono_ns, snap.ts_mono_ns, stale );
+        const bool age_known = ( snap.ts_mono_ns != 0uLL );
+        const bool fit = append_health_json_buf( attached, stale, age_ms, age_known, body );
+        if ( stale )
+        {
+            queue_response( conn,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    "Retry-After: 1\r\n",
+                    fit ? body.view() : std::string_view( "{\"status\":\"stale\",\"reason\":\"stale\"}\n" ),
+                    false,
+                    now_ms );
+            return;
+        }
+        queue_response( conn, 200, "OK", "application/json", {}, fit ? body.view() : format_health_json_sv( attached ), false, now_ms );
+    }
+
+    void TelemetryHttpServer::handle_snapshot_get( ClientConn& conn, const uint64_t now_ms ) noexcept
+    {
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        const uint64_t now_mono_ns = now_ms * kNsPerMs;
+        const Status st = shm_reader_.read_snapshot( now_mono_ns, snap, attached );
+        if ( !st.ok() )
+        {
+            const bool unreadable = ( st.code() != Errc::Absent );
+            const std::string_view err_body = unreadable
+                                                  ? std::string_view( "{\"error\":\"stale\",\"reason\":\"stale\"}\n" )
+                                                  : std::string_view( "{\"error\":\"shm_unavailable\"}\n" );
+            queue_response( conn,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    "Retry-After: 1\r\n",
+                    err_body,
+                    false,
+                    now_ms );
+            return;
+        }
+        bool stale = false;
+        const uint64_t age_ms = compute_snapshot_age_ms( now_mono_ns, snap.ts_mono_ns, stale );
+        const bool age_known = ( snap.ts_mono_ns != 0uLL );
+        JsonBuf body;
+        if ( stale )
+        {
+            const bool fit = append_stale_error_json_buf( age_ms, age_known, body );
+            queue_response( conn,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    "Retry-After: 1\r\n",
+                    fit ? body.view() : std::string_view( "{\"error\":\"stale\",\"reason\":\"stale\"}\n" ),
+                    false,
+                    now_ms );
+            return;
+        }
+        if ( !append_telemetry_json_buf( snap, age_ms, body ) )
+        {
+            queue_response( conn,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    "Retry-After: 1\r\n",
+                    "{\"error\":\"shm_unavailable\"}\n",
+                    false,
+                    now_ms );
+            return;
+        }
+        queue_response( conn, 200, "OK", "application/json", {}, body.view(), false, now_ms );
+    }
+
+    void TelemetryHttpServer::dispatch_get( ClientConn& conn, const std::string_view path, const uint64_t now_ms ) noexcept
+    {
+        if ( path == "/health" )
+        {
+            handle_health_get( conn, now_ms );
+            return;
+        }
+        if ( path == "/api/v1/snapshot" )
+        {
+            handle_snapshot_get( conn, now_ms );
             return;
         }
         if ( path == "/api/v1/stream" )
@@ -693,8 +777,12 @@ namespace telemetry
         if ( st.ok() )
         {
             // append_telemetry_json_buf() ends with "]}\n"; one more '\n' terminates the SSE event ("]}\n\n").
+            bool stale = false;
+            const uint64_t age_ms = compute_snapshot_age_ms( now_ms * kNsPerMs, snap.ts_mono_ns, stale );
+            const bool age_known = ( snap.ts_mono_ns != 0uLL );
             frame.append( "event: telemetry\ndata: " );
-            static_cast<void>( append_telemetry_json_buf( snap, frame ) );
+            static_cast<void>( age_known ? append_telemetry_json_buf( snap, age_ms, frame )
+                                         : append_telemetry_json_buf( snap, frame ) );
             frame.append_char( '\n' );
         }
         else

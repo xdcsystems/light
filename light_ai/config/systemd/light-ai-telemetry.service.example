@@ -1,7 +1,6 @@
 [Unit]
 Description=light_ai Bio-AI Headless Telemetry HTTP/SSE (Read-Only SHM)
 After=light_ai.service
-Wants=light_ai.service
 StartLimitIntervalSec=120s
 StartLimitBurst=10
 

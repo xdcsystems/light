@@ -18,7 +18,7 @@ namespace core
         {
             return false;
         }
-        if ( ( rec.kind == 0u ) || ( rec.kind > static_cast<uint16_t>( AuditEventKind::PlasticityFrozen ) ) )
+        if ( ( rec.kind == 0u ) || ( rec.kind > static_cast<uint16_t>( AuditEventKind::LessonRejected ) ) )
         {
             return false;
         }

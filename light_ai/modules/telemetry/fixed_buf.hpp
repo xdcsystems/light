@@ -127,6 +127,77 @@ namespace telemetry
             return append( std::string_view( digits.data(), digits.size() ) );
         }
 
+        // Locale-free "%.4e" for one float (Entry 035: ion_drift_max, dw_mean_rel, dw_max_abs).
+        // Non-finite and zero values emit 0.0000e+00 without a leading '-'.
+        bool append_sci4( const float v ) noexcept
+        {
+            if ( !std::isfinite( v ) || v == 0.0f )
+            {
+                return append( "0.0000e+00" );
+            }
+            if ( v < 0.0f && !append_char( '-' ) )
+            {
+                return false;
+            }
+            const double x = std::fabs( static_cast<double>( v ) );
+            int exp10 = static_cast<int>( std::floor( std::log10( x ) ) );
+            double mant = x / std::pow( 10.0, static_cast<double>( exp10 ) );
+            if ( mant >= 10.0 )
+            {
+                mant /= 10.0;
+                ++exp10;
+            }
+            if ( mant < 1.0 )
+            {
+                mant *= 10.0;
+                --exp10;
+            }
+            uint64_t scaled = static_cast<uint64_t>( std::llrint( mant * 10000.0 ) );
+            if ( scaled >= 100000uLL )
+            {
+                scaled /= 10uLL;
+                ++exp10;
+            }
+            if ( !append_char( static_cast<char>( '0' + static_cast<char>( scaled / 10000uLL ) ) ) ||
+                 !append_char( '.' ) )
+            {
+                return false;
+            }
+            uint64_t frac = scaled % 10000uLL;
+            std::array<char, 4u> digits {};
+            for ( auto it = digits.rbegin(); it != digits.rend(); ++it )
+            {
+                *it = static_cast<char>( '0' + static_cast<char>( frac % 10uLL ) );
+                frac /= 10uLL;
+            }
+            if ( !append( std::string_view( digits.data(), digits.size() ) ) || !append_char( 'e' ) ||
+                 !append_char( ( exp10 < 0 ) ? '-' : '+' ) )
+            {
+                return false;
+            }
+            const uint32_t abs_exp = static_cast<uint32_t>( ( exp10 < 0 ) ? -exp10 : exp10 );
+            if ( abs_exp < 10u && !append_char( '0' ) )
+            {
+                return false;
+            }
+            return append_uint( abs_exp );
+        }
+
+        // Fixed 16-lowercase-hex-digit JSON string for u64 hashes (Entry 035: avoids JS/JSON 2^53 loss).
+        bool append_hex16_str( const uint64_t v ) noexcept
+        {
+            constexpr std::string_view hex_digits = "0123456789abcdef";
+            std::array<char, 18u> buf {};
+            buf[0] = '"';
+            buf[17] = '"';
+            for ( std::size_t i = 0u; i < 16u; ++i )
+            {
+                const unsigned shift = static_cast<unsigned>( ( 15u - i ) * 4u );
+                buf[1u + i] = hex_digits[static_cast<std::size_t>( ( v >> shift ) & 0xFuLL )];
+            }
+            return append( std::string_view( buf.data(), buf.size() ) );
+        }
+
         std::array<char, N> data {};
         size_t len = 0u;
         bool overflow = false;

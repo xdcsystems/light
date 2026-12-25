@@ -222,6 +222,11 @@ namespace
             CHECK( t, ( snap.ext_flags & ipc::kTelemExtVision ) != 0u );
             CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtTier1, 0u );
             CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtVoice, 0u );
+            CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtTraining, 0u );
+            CHECK_EQ( t, snap.train_session_id, 0uLL );
+            CHECK_EQ( t, snap.train_state, 0u );
+            CHECK_EQ( t, snap.nonfinite_mask, 0u );
+            CHECK_EQ( t, snap.safe_hold_reason, 0u );
             CHECK_EQ( t, snap.active_neurons, static_cast<uint16_t>( 16u ) );
             CHECK_EQ( t, static_cast<unsigned>( snap.thermal_level ), 1u );
             CHECK_EQ( t, static_cast<unsigned>( snap.gov_state ), 1u );

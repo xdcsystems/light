@@ -183,9 +183,9 @@ Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion, DriverD
 
 The standalone A55 HTTP/SSE telemetry daemon (`light-ai-telemetry`) exposes read-only, zero-PII Bio-AI snapshots from the 4 KiB POSIX seqlock SHM (`TelemetrySnapshotShm`, ABI v3):
 
-- `GET /health` -- liveness and SHM attach status (`{"status":"ok","shm_attached":true|false}`).
-- `GET /api/v1/snapshot` -- single ABI v3 JSON snapshot (Bearer token required when configured; `503` if SHM is unavailable). Includes neuromodulators, phases, topology, perf, temps, RSS, curiosity, Tier 0 invariants, Tier 1 AdEx/Hybrid Bridge, Basal Ganglia, `CuratorVoice`, social reward / `da_stdp_gate`, `light-ai-voice` (`CORE_2`/ALSA/VAD/barge-in), `.bion` A/B slot / `ext_flags`, and `cluster_spike_hz[16]`.
-- `GET /api/v1/stream` -- live Server-Sent Events (`event: telemetry`, up to 4 concurrent clients).
+- `GET /health` -- liveness, SHM attach status, and snapshot freshness (`{"status":"ok","shm_attached":true,"age_ms":...}`). Returns HTTP `503` with `"reason":"stale"` when snapshot age exceeds `1000 ms`, `ts_mono_ns == 0`, or SHM is unreadable (odd seqlock after `kill -9`, bad magic/ABI); omits `age_ms` whenever age is unknown.
+- `GET /api/v1/snapshot` -- single ABI v3 JSON snapshot with top-level `age_ms` (Bearer token required when configured; returns HTTP `503` with `"reason":"stale"` when stale or unreadable, or `"error":"shm_unavailable"` when SHM is absent). Includes neuromodulators, phases, topology, perf, temps, RSS, curiosity, Tier 0 invariants, Tier 1 AdEx/Hybrid Bridge, Basal Ganglia, `CuratorVoice`, social reward / `da_stdp_gate`, `light-ai-voice` (`CORE_2`/ALSA/VAD/barge-in), `.bion` A/B slot / `ext_flags`, the `training` guard/supervision block (`session_id`, `lesson_seq`, 16-hex-digit `w_curr_fnv1a`, `state`, `nonfinite_mask`, scientific-notation `ion_drift_max`/`dw_mean_rel`/`dw_max_abs`, weight/rate/memory telemetry, `safe_hold_reason`), and `cluster_spike_hz[16]`.
+- `GET /api/v1/stream` -- live Server-Sent Events (`event: telemetry`, up to 4 concurrent clients), including `age_ms` on each frame when `ts_mono_ns > 0` so host watchdogs detect a frozen `seq`.
 
 ```bash
 # Default bind_host is loopback (127.0.0.1:8088); access remotely via SSH tunnel

@@ -31,6 +31,32 @@ namespace ipc
     inline constexpr uint32_t kTelemExtVoice = 1u << 5u;
     inline constexpr uint32_t kTelemExtBionSlot = 1u << 6u;
     inline constexpr uint32_t kTelemExtVision = 1u << 7u;
+    // Bit 8 (1u << 8u) is reserved for PR-W8-01 predictor.
+    inline constexpr uint32_t kTelemExtTraining = 1u << 9u;
+    // Non-finite telemetry bitmask (PR-GUARD-01a G9): bits 0..8 cover base/ext groups, bits 9..19 cover training floats.
+    inline constexpr uint32_t kNonFiniteNeuromod = 1u << 0u;
+    inline constexpr uint32_t kNonFinitePerf = 1u << 1u;
+    inline constexpr uint32_t kNonFiniteTemps = 1u << 2u;
+    inline constexpr uint32_t kNonFiniteClusterHz = 1u << 3u;
+    inline constexpr uint32_t kNonFiniteInvariants = 1u << 4u;
+    inline constexpr uint32_t kNonFiniteTier1 = 1u << 5u;
+    inline constexpr uint32_t kNonFiniteBg = 1u << 6u;
+    inline constexpr uint32_t kNonFiniteCurator = 1u << 7u;
+    inline constexpr uint32_t kNonFiniteVision = 1u << 8u;
+    inline constexpr uint32_t kNonFiniteIonDriftMax = 1u << 9u;
+    inline constexpr uint32_t kNonFiniteWMin = 1u << 10u;
+    inline constexpr uint32_t kNonFiniteWP50 = 1u << 11u;
+    inline constexpr uint32_t kNonFiniteWMax = 1u << 12u;
+    inline constexpr uint32_t kNonFiniteWSatFrac = 1u << 13u;
+    inline constexpr uint32_t kNonFiniteDwMeanRel = 1u << 14u;
+    inline constexpr uint32_t kNonFiniteDwMaxAbs = 1u << 15u;
+    inline constexpr uint32_t kNonFiniteRateHzWin = 1u << 16u;
+    inline constexpr uint32_t kNonFiniteSilenceBioSec = 1u << 17u;
+    inline constexpr uint32_t kNonFiniteHighHzBioSec = 1u << 18u;
+    inline constexpr uint32_t kNonFiniteLastDaApplied = 1u << 19u;
+    inline constexpr uint32_t kGuardMagic = 0x4C475231u;           // "LGR1"
+    inline constexpr uint32_t kGuardAbiVersion = 1u;
+    inline constexpr char kDefaultGuardShmName[] = "/light_ai_guard_v1";
     inline constexpr uint32_t kCurioMagic = 0x43555231u;           // "CUR1"
     inline constexpr uint32_t kCurioMaxPayloadBytes = 30720u;      // Header(32B) + Payload <= 32 KiB
     inline constexpr uint32_t kRingPayloadMaxBytes = 248u;
@@ -748,16 +774,135 @@ namespace ipc
         uint32_t foa_clamp_events;
         uint64_t vision_capture_mono_ns;       // 0 sentinel = no frame yet; > 0 = CLOCK_MONOTONIC ns
         uint64_t vision_brain_inject_mono_ns;  // 0 sentinel when capture == 0; else >= vision_capture_mono_ns
-        uint32_t padding_to_4096[926];
+        // Training & guard supervision block (112 B, 8-byte aligned at offset 392; ABI stays v3, kTelemExtTraining = 1u << 9u).
+        // Fields populated in PR-GUARD-01a Part 2 or PR-TRAIN-00 are zero-initialized in Part 1.
+        uint64_t train_session_id;    // offset 392: session id, 0 outside training
+        uint64_t train_lesson_seq;    // offset 400: lesson sequence number
+        uint64_t w_curr_fnv1a;        // offset 408: FNV-1a hash of current weights
+        uint32_t train_state;         // offset 416: 0=none, 1=running, 2=hold, 3=done, 4=aborted
+        uint32_t train_trial_idx;     // offset 420: trial index
+        uint32_t slow_stdp_passes;    // offset 424: count of passes that mutated weights
+        uint32_t rewards_applied;     // offset 428: applied rewards
+        uint32_t rewards_rejected;    // offset 432: rejected rewards
+        uint32_t nonfinite_mask;      // offset 436: kNonFinite* bitmask (G9)
+        float ion_drift_max;          // offset 440: max ion drift
+        float w_min;                  // offset 444: min weight
+        float w_p50;                  // offset 448: median weight
+        float w_max;                  // offset 452: max weight
+        float w_sat_frac;             // offset 456: fraction of saturated weights
+        float dw_mean_rel;            // offset 460: mean relative weight delta since session start
+        float dw_max_abs;             // offset 464: max absolute single-weight delta
+        float rate_hz_win;            // offset 468: firing rate in last 100 ms bio-time window
+        float silence_bio_sec;        // offset 472: silence duration with stimulus present (s)
+        float high_hz_bio_sec;        // offset 476: >80 Hz duration (s)
+        float last_da_applied;        // offset 480: last applied reward DA
+        uint32_t cma_free_kib;        // offset 484: CmaFree (KiB)
+        uint32_t mem_available_kib;   // offset 488: MemAvailable (KiB)
+        uint32_t cgroup_mem_kib;      // offset 492: service memory.current (KiB)
+        uint32_t safe_hold_reason;    // offset 496: GuardStopReason code (0 = none, 1..17)
+        uint32_t train_pad;           // offset 500: alignment pad, always 0
+        uint32_t padding_to_4096[898];
     };
     static_assert( sizeof( TelemetrySnapshotShm ) == 4096 && offsetof( TelemetrySnapshotShm, seq ) == 0 );
     static_assert( offsetof( TelemetrySnapshotShm, ext_flags ) == 356u );
     static_assert( offsetof( TelemetrySnapshotShm, vision_dropped_frames ) == 360u );
     static_assert( offsetof( TelemetrySnapshotShm, vision_capture_mono_ns ) == 376u );
     static_assert( offsetof( TelemetrySnapshotShm, vision_brain_inject_mono_ns ) == 384u );
-    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 392u );
+    static_assert( offsetof( TelemetrySnapshotShm, train_session_id ) == 392u );
+    static_assert( offsetof( TelemetrySnapshotShm, train_lesson_seq ) == 400u );
+    static_assert( offsetof( TelemetrySnapshotShm, w_curr_fnv1a ) == 408u );
+    static_assert( offsetof( TelemetrySnapshotShm, train_state ) == 416u );
+    static_assert( offsetof( TelemetrySnapshotShm, train_trial_idx ) == 420u );
+    static_assert( offsetof( TelemetrySnapshotShm, slow_stdp_passes ) == 424u );
+    static_assert( offsetof( TelemetrySnapshotShm, rewards_applied ) == 428u );
+    static_assert( offsetof( TelemetrySnapshotShm, rewards_rejected ) == 432u );
+    static_assert( offsetof( TelemetrySnapshotShm, nonfinite_mask ) == 436u );
+    static_assert( offsetof( TelemetrySnapshotShm, ion_drift_max ) == 440u );
+    static_assert( offsetof( TelemetrySnapshotShm, w_min ) == 444u );
+    static_assert( offsetof( TelemetrySnapshotShm, w_p50 ) == 448u );
+    static_assert( offsetof( TelemetrySnapshotShm, w_max ) == 452u );
+    static_assert( offsetof( TelemetrySnapshotShm, w_sat_frac ) == 456u );
+    static_assert( offsetof( TelemetrySnapshotShm, dw_mean_rel ) == 460u );
+    static_assert( offsetof( TelemetrySnapshotShm, dw_max_abs ) == 464u );
+    static_assert( offsetof( TelemetrySnapshotShm, rate_hz_win ) == 468u );
+    static_assert( offsetof( TelemetrySnapshotShm, silence_bio_sec ) == 472u );
+    static_assert( offsetof( TelemetrySnapshotShm, high_hz_bio_sec ) == 476u );
+    static_assert( offsetof( TelemetrySnapshotShm, last_da_applied ) == 480u );
+    static_assert( offsetof( TelemetrySnapshotShm, cma_free_kib ) == 484u );
+    static_assert( offsetof( TelemetrySnapshotShm, mem_available_kib ) == 488u );
+    static_assert( offsetof( TelemetrySnapshotShm, cgroup_mem_kib ) == 492u );
+    static_assert( offsetof( TelemetrySnapshotShm, safe_hold_reason ) == 496u );
+    static_assert( offsetof( TelemetrySnapshotShm, train_pad ) == 500u );
+    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 504u );
     static_assert( sizeof( SeqlockBox<TelemetrySnapshotShm> ) == 4096 );
     static_assert( std::is_trivially_copyable_v<TelemetrySnapshotShm> );
+
+    enum class GuardState : uint32_t
+    {
+        Arming = 0u,
+        Run = 1u,
+        Stop = 2u,
+    };
+
+    enum class GuardStopReason : uint32_t
+    {
+        None = 0u,
+        NonFiniteOrInvariant = 1u,
+        IonDrift = 2u,
+        Silence = 3u,
+        OverExcitation = 4u,
+        Weights = 5u,
+        TelemetryStale = 6u,
+        ProcessExited = 7u,
+        HostHeartbeatLost = 8u,
+        GuardHeartbeatLost = 9u,
+        Temperature = 10u,
+        MemoryOrOom = 11u,
+        DiskWriteOrHash = 12u,
+        DoseMismatch = 13u,
+        SensorUnavailable = 14u,
+        Jitter = 15u,
+        OperatorCommand = 16u,
+        CorridorOther = 17u,
+    };
+
+    // Guard control SHM (/light_ai_guard_v1, 0640, group light-ai; sole writer: aurora-guard; read via SeqlockBox).
+    struct alignas( 64 ) GuardControlShm
+    {
+        uint32_t seq;                // offset 0: seqlock even/odd counter
+        uint32_t magic;              // offset 4: kGuardMagic ("LGR1")
+        uint32_t version;            // offset 8: kGuardAbiVersion (1)
+        uint32_t state;              // offset 12: GuardState (0=Arming, 1=Run, 2=Stop)
+        uint64_t guard_beat_mono_ns; // offset 16: CLOCK_MONOTONIC ns of last guard beat
+        uint64_t host_beat_mono_ns;  // offset 24: CLOCK_MONOTONIC ns of last host beat (written by guard)
+        uint64_t session_id;         // offset 32: active session id
+        uint32_t limits_crc32c;      // offset 40: CRC32C of loaded guard limits
+        uint32_t latch;              // offset 44: 0=clear, 1=latched stop
+        uint32_t reason;             // offset 48: GuardStopReason (0..17)
+        uint32_t pad0;               // offset 52: alignment pad, 0
+        double observed_value;       // offset 56: triggering observed value
+        double limit_value;          // offset 64: violated limit value
+        uint64_t stop_mono_ns;       // offset 72: CLOCK_MONOTONIC ns when stop latched
+        uint8_t pad_tail[48];        // offset 80..127: reserved zero padding
+    };
+    static_assert( sizeof( GuardControlShm ) == 128u && alignof( GuardControlShm ) == 64u );
+    static_assert( offsetof( GuardControlShm, seq ) == 0u );
+    static_assert( offsetof( GuardControlShm, magic ) == 4u );
+    static_assert( offsetof( GuardControlShm, version ) == 8u );
+    static_assert( offsetof( GuardControlShm, state ) == 12u );
+    static_assert( offsetof( GuardControlShm, guard_beat_mono_ns ) == 16u );
+    static_assert( offsetof( GuardControlShm, host_beat_mono_ns ) == 24u );
+    static_assert( offsetof( GuardControlShm, session_id ) == 32u );
+    static_assert( offsetof( GuardControlShm, limits_crc32c ) == 40u );
+    static_assert( offsetof( GuardControlShm, latch ) == 44u );
+    static_assert( offsetof( GuardControlShm, reason ) == 48u );
+    static_assert( offsetof( GuardControlShm, pad0 ) == 52u );
+    static_assert( offsetof( GuardControlShm, observed_value ) == 56u );
+    static_assert( offsetof( GuardControlShm, limit_value ) == 64u );
+    static_assert( offsetof( GuardControlShm, stop_mono_ns ) == 72u );
+    static_assert( offsetof( GuardControlShm, pad_tail ) == 80u );
+    static_assert( sizeof( SeqlockBox<GuardControlShm> ) == 128u );
+    static_assert( std::is_trivially_copyable_v<GuardControlShm> );
 
     // AF_UNIX SOCK_SEQPACKET (/run/light_ai_curiosity/curiosity.sock, 0660, SO_PEERCRED, <= 32 KiB)
     // crc32c covers CurioHeader bytes [0..24) concatenated with payload[0..payload_len).

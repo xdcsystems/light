@@ -369,10 +369,48 @@ namespace
 
         (void)::unlink( path.c_str() );
     }
+
+    // PR-GUARD-01a: AuditEventKind 11..15 (SafeHold..LessonRejected) must verify and chain cleanly; kind 16 rejected.
+    void test_audit_guard_event_kinds( TestRun& t )
+    {
+        CHECK_EQ( t, static_cast<uint16_t>( core::AuditEventKind::SafeHold ), 11u );
+        CHECK_EQ( t, static_cast<uint16_t>( core::AuditEventKind::TrainingReward ), 12u );
+        CHECK_EQ( t, static_cast<uint16_t>( core::AuditEventKind::TrainingAbort ), 13u );
+        CHECK_EQ( t, static_cast<uint16_t>( core::AuditEventKind::LessonAccepted ), 14u );
+        CHECK_EQ( t, static_cast<uint16_t>( core::AuditEventKind::LessonRejected ), 15u );
+
+        core::AuditLog log;
+        const core::AuditEventKind kinds[5] = {
+                core::AuditEventKind::SafeHold,
+                core::AuditEventKind::TrainingReward,
+                core::AuditEventKind::TrainingAbort,
+                core::AuditEventKind::LessonAccepted,
+                core::AuditEventKind::LessonRejected,
+        };
+        for ( size_t i = 0u; i < 5u; ++i )
+        {
+            CHECK( t, log.record( kinds[i], 1000uLL + i, i + 1uLL, i, static_cast<int64_t>( i ), 0u ) );
+        }
+        std::vector<core::AuditRecord> recs;
+        const auto sink = []( void* const ctx, const core::AuditRecord& rec ) noexcept -> Status {
+            auto* const out = static_cast<std::vector<core::AuditRecord>*>( ctx );
+            out->push_back( rec );
+            return Status();
+        };
+        CHECK( t, log.flush( sink, &recs, 16u ).ok() );
+        CHECK_EQ( t, recs.size(), 5u );
+        CHECK( t, core::verify_audit_chain( recs.data(), recs.size() ) );
+
+        core::AuditRecord bad_kind = recs[0];
+        bad_kind.kind = 16u;
+        bad_kind.crc32c = core::compute_audit_record_crc32c( bad_kind );
+        CHECK( t, !core::verify_audit_record( bad_kind ) );
+    }
 }  // namespace
 
 void test_audit_log( TestRun& t )
 {
+    test_audit_guard_event_kinds( t );
     check_layout_and_crc( t );
     check_capacity_drop_and_fail_closed_flush( t );
     check_file_sink_roundtrip_and_corruption( t );
