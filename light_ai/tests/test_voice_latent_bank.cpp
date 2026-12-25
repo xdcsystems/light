@@ -879,6 +879,412 @@ void check_producer_a_hop_pacing_and_barge_in_dedup( TestRun& t )
     light_ai::audio::shutdown_voice_s2s_context( s2s );
     static_cast<void>( ::unlink( path.c_str() ) );
 }
+struct WindowSynthMockState
+{
+    uint32_t calls = 0u;
+    uint32_t expected_slot = 0u;
+    uint32_t expected_phrase_len = 0u;
+    uint32_t expected_batch_n = 16u;
+    uint32_t fail_on_call = 0u;
+    bool inject_non_finite_output = false;
+    bool saw_neighbor_leak = false;
+    bool saw_bad_clamp = false;
+    bool saw_non_finite_input = false;
+    std::vector<uint32_t> center_slot_history;
+    std::vector<uint32_t> center_frame_history;
+};
+
+std::vector<uint8_t> build_tagged_bank_bytes( const uint32_t slot_count,
+                                              const uint32_t target_slot,
+                                              const uint16_t target_frames,
+                                              const uint32_t second_slot,
+                                              const uint16_t second_frames )
+{
+    std::vector<uint16_t> lengths( slot_count, 8u );
+    lengths[target_slot] = target_frames;
+    lengths[second_slot] = second_frames;
+
+    uint64_t total_frames = 0uLL;
+    for ( const uint16_t len : lengths )
+        total_frames += len;
+
+    const std::size_t meta_bytes = static_cast<std::size_t>( slot_count ) * sizeof( LatentSlotMeta );
+    const std::size_t mel_elems = static_cast<std::size_t>( total_frames ) * kLatentMelBins;
+    const std::size_t mel_bytes = mel_elems * sizeof( uint16_t );
+    std::vector<uint8_t> buf( sizeof( LatentBankHeader ) + meta_bytes + mel_bytes, 0u );
+
+    std::size_t cursor = sizeof( LatentBankHeader );
+    uint32_t offset_frames = 0u;
+    for ( uint32_t i = 0u; i < slot_count; ++i )
+    {
+        LatentSlotMeta m {};
+        m.topic_hash = 0x1000000000000000ULL + i;
+        m.slot_id = i;
+        m.mel_offset_frames = offset_frames;
+        m.base_score = 0.2f;
+        m.energy_norm = 0.5f;
+        m.frame_count = lengths[i];
+        m.base_gain_q15 = 32767u;
+        m.tone_tag = static_cast<uint8_t>( i % 5u );
+        m.scene_tag = static_cast<uint8_t>( i % 4u );
+        m.directive_mask = static_cast<uint8_t>( kSlotDirectiveSpeakRespond | kSlotDirectiveSpeakInitiate );
+        m.flags = kSlotFlagActive;
+        std::memcpy( buf.data() + cursor, &m, sizeof( LatentSlotMeta ) );
+        cursor += sizeof( LatentSlotMeta );
+        offset_frames += lengths[i];
+    }
+
+    std::vector<uint16_t> mels( mel_elems, kFp16Half );
+    uint32_t frame_base = 0u;
+    for ( uint32_t s_idx = 0u; s_idx < slot_count; ++s_idx )
+    {
+        for ( uint32_t f = 0u; f < lengths[s_idx]; ++f )
+        {
+            const std::size_t base = ( static_cast<std::size_t>( frame_base ) + f ) * kLatentMelBins;
+            mels[base] = float_to_fp16( static_cast<float>( s_idx + 1u ) );
+            mels[base + 1u] = float_to_fp16( static_cast<float>( f ) );
+        }
+        frame_base += lengths[s_idx];
+    }
+    std::memcpy( buf.data() + cursor, mels.data(), mel_bytes );
+
+    LatentBankHeader hdr {};
+    hdr.magic = kLatentBankMagic;
+    hdr.version = kLatentBankFormatVersion;
+    hdr.endian_marker = kLatentBankEndianMarker;
+    hdr.slot_count = slot_count;
+    hdr.mel_bins = kLatentMelBins;
+    hdr.max_frames = kLatentMaxFramesPerSlot;
+    hdr.flags = 0u;
+    hdr.total_mel_frames = total_frames;
+    hdr.created_epoch_s = 1700000000ULL;
+    hdr.crc32c_payload = core::crc32c( buf.data() + sizeof( LatentBankHeader ), buf.size() - sizeof( LatentBankHeader ) );
+    hdr.crc32c_header = core::crc32c( &hdr, offsetof( LatentBankHeader, crc32c_header ) );
+    std::memcpy( buf.data(), &hdr, sizeof( LatentBankHeader ) );
+    return buf;
+}
+
+Status validate_mock_window_input( WindowSynthMockState& st,
+                                   const uint16_t* const mel_frames_fp16,
+                                   const std::size_t frame_count ) noexcept
+{
+    for ( std::size_t i = 0u; i < frame_count * kLatentMelBins; ++i )
+    {
+        if ( !std::isfinite( fp16_to_float( mel_frames_fp16[i] ) ) )
+        {
+            st.saw_non_finite_input = true;
+            return make_status( Errc::Invalid, "mock_vocos_window_synth non-finite input" );
+        }
+    }
+
+    const uint32_t start_frame =
+        static_cast<uint32_t>( std::lround( fp16_to_float( mel_frames_fp16[( 27u * kLatentMelBins ) + 1u] ) ) );
+    for ( std::size_t t = 0u; t < frame_count; ++t )
+    {
+        const float slot_tag = fp16_to_float( mel_frames_fp16[t * kLatentMelBins] );
+        const float frame_tag = fp16_to_float( mel_frames_fp16[( t * kLatentMelBins ) + 1u] );
+        if ( static_cast<uint32_t>( std::lround( slot_tag ) ) != ( st.expected_slot + 1u ) )
+            st.saw_neighbor_leak = true;
+        const int64_t rel = static_cast<int64_t>( start_frame ) - 27LL + static_cast<int64_t>( t );
+        const int64_t exp_f = std::clamp<int64_t>( rel, 0LL, static_cast<int64_t>( st.expected_phrase_len - 1u ) );
+        if ( static_cast<int64_t>( std::lround( frame_tag ) ) != exp_f )
+            st.saw_bad_clamp = true;
+    }
+    return {};
+}
+
+void fill_mock_window_output( WindowSynthMockState& st,
+                              const uint16_t* const mel_frames_fp16,
+                              const std::size_t out_n,
+                              uint16_t* const out_mag_fp16,
+                              uint16_t* const out_phase_fp16 ) noexcept
+{
+    for ( std::size_t n = 0u; n < out_n; ++n )
+    {
+        const std::size_t src_t = 27u + n;
+        const float slot_tag = fp16_to_float( mel_frames_fp16[src_t * kLatentMelBins] );
+        const float frame_tag = fp16_to_float( mel_frames_fp16[( src_t * kLatentMelBins ) + 1u] );
+        st.center_slot_history.push_back( static_cast<uint32_t>( std::lround( slot_tag ) ) );
+        st.center_frame_history.push_back( static_cast<uint32_t>( std::lround( frame_tag ) ) );
+        const float mag_val = -2.0f + ( 0.25f * slot_tag );
+        const uint16_t mag_h = float_to_fp16( mag_val );
+        const uint16_t phase_h = float_to_fp16( 0.0f );
+        for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
+        {
+            out_mag_fp16[( n * kVocosFreqBins ) + k] = mag_h;
+            out_phase_fp16[( n * kVocosFreqBins ) + k] = phase_h;
+        }
+    }
+    if ( st.inject_non_finite_output )
+        out_mag_fp16[0] = kFp16QuietNan;
+}
+
+Status mock_vocos_window_synth( void* const ctx,
+                                const uint16_t* const mel_frames_fp16,
+                                const std::size_t frame_count,
+                                const float gain_scale,
+                                uint16_t* const out_mag_fp16,
+                                const std::size_t out_mag_elems,
+                                uint16_t* const out_phase_fp16,
+                                const std::size_t out_phase_elems ) noexcept
+{
+    auto* const st = static_cast<WindowSynthMockState*>( ctx );
+    if ( st == nullptr || mel_frames_fp16 == nullptr || out_mag_fp16 == nullptr || out_phase_fp16 == nullptr )
+        return make_status( Errc::Invalid, "mock_vocos_window_synth null" );
+    if ( !std::isfinite( gain_scale ) || gain_scale < 0.0f )
+        return make_status( Errc::Invalid, "mock_vocos_window_synth bad gain" );
+
+    ++st->calls;
+    const std::size_t out_n = st->expected_batch_n;
+    if ( frame_count != ( light_ai::audio::kVocosBatchTotalPad + out_n ) )
+        return make_status( Errc::Invalid, "mock_vocos_window_synth bad input frame_count" );
+    if ( out_mag_elems < ( out_n * kVocosFreqBins ) || out_phase_elems < ( out_n * kVocosFreqBins ) )
+        return make_status( Errc::Invalid, "mock_vocos_window_synth bad output elems" );
+
+    const Status in_st = validate_mock_window_input( *st, mel_frames_fp16, frame_count );
+    if ( !in_st.ok() )
+        return in_st;
+
+    if ( st->fail_on_call != 0u && st->calls == st->fail_on_call )
+        return make_status( Errc::Failed, "mock_vocos_window_synth injected failure" );
+
+    fill_mock_window_output( *st, mel_frames_fp16, out_n, out_mag_fp16, out_phase_fp16 );
+    return {};
+}
+
+void check_window_phrase_lengths_and_clamping( TestRun& t )
+{
+    const uint32_t batch_n = 16u;
+    const std::array<uint16_t, 5u> phrase_lens = { 1u, 15u, 16u, 17u, 53u };
+    const std::array<uint32_t, 5u> expected_calls = { 1u, 1u, 1u, 2u, 4u };
+
+    for ( std::size_t idx = 0u; idx < phrase_lens.size(); ++idx )
+    {
+        const uint16_t len = phrase_lens[idx];
+        const uint32_t target_slot = 5u;
+        const std::vector<uint8_t> raw = build_tagged_bank_bytes( 16u, target_slot, len, 6u, 12u );
+        VoiceLatentBank bank;
+        CHECK( t, bank.load_from_memory( raw.data(), raw.size() ).ok() );
+
+        const uint64_t now_ns = 1000000000ULL;
+        const LatentSteerRequest req = make_valid_request(
+            now_ns, 100u + static_cast<uint32_t>( idx ), ipc::ActionDirective::SpeakRespond,
+            static_cast<uint8_t>( target_slot % 5u ), static_cast<uint8_t>( target_slot % 4u ), 1u,
+            0x1000000000000000ULL + target_slot );
+        LatentSteerDecision dec {};
+        CHECK( t, bank.steer_and_begin( req, dec ).ok() );
+        CHECK_EQ( t, dec.slot_index, target_slot );
+        CHECK_EQ( t, dec.frame_count, static_cast<uint32_t>( len ) );
+
+        VocosIstft istft;
+        light_ai::audio::VocosBatchCache cache {};
+        WindowSynthMockState mock {};
+        mock.expected_slot = target_slot;
+        mock.expected_phrase_len = len;
+        mock.expected_batch_n = batch_n;
+
+        std::array<float, kVocosHopSize> hop {};
+        uint32_t hops = 0u;
+        bool done = false;
+        while ( !done && hops < 100u )
+        {
+            CHECK( t, light_ai::audio::synthesize_next_hop_window(
+                          bank, istft, cache, req.directive.gen_id, batch_n,
+                          &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done )
+                          .ok() );
+            ++hops;
+            CHECK_EQ( t, done, ( hops == len ) );
+        }
+        CHECK_EQ( t, hops, static_cast<uint32_t>( len ) );
+        CHECK_EQ( t, mock.calls, expected_calls[idx] );
+        CHECK( t, !mock.saw_neighbor_leak );
+        CHECK( t, !mock.saw_bad_clamp );
+        CHECK( t, !cache.valid );
+        CHECK( t, !bank.utterance_active() );
+        CHECK_EQ( t, bank.stats().frames_emitted, static_cast<uint64_t>( len ) );
+    }
+}
+
+light_ai::audio::CoreIpcVoiceTickState make_slot_speak_tick( const uint64_t ts_ns,
+                                                             const uint32_t gen_id,
+                                                             const uint32_t slot ) noexcept
+{
+    light_ai::audio::CoreIpcVoiceTickState st = make_speak_tick_state( ts_ns, gen_id );
+    st.curator_directive.tone_tag = static_cast<uint8_t>( slot % 5u );
+    st.curator_directive.scene_tag = static_cast<uint8_t>( slot % 4u );
+    st.curator_directive.topic_hash_hint = 0x1000000000000000ULL + slot;
+    return st;
+}
+
+void verify_post_barge_in_slot_b_and_thermal( TestRun& t,
+                                              light_ai::audio::VoiceLatentContext& latent,
+                                              light_ai::audio::VoiceS2sContext& s2s,
+                                              WindowSynthMockState& mock,
+                                              const uint32_t slot_b,
+                                              const uint64_t t_barge,
+                                              const Log& log )
+{
+    const uint64_t hop_ns = static_cast<uint64_t>( light_ai::audio::kVoiceVocosHopIntervalNs );
+    const uint64_t t_new = t_barge + 600000000ULL;
+    mock.expected_slot = slot_b;
+    mock.expected_phrase_len = 20u;
+    mock.center_slot_history.clear();
+
+    const light_ai::audio::CoreIpcVoiceTickState ipc_b = make_slot_speak_tick( t_new, 502u, slot_b );
+    light_ai::audio::sync_voice_arbiter_policy( s2s, ipc_b, false, static_cast<int64_t>( t_new ), log );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_b, false, t_new, log ).ok() );
+    CHECK_EQ( t, mock.calls, 2u );
+    CHECK( t, !mock.center_slot_history.empty() );
+    CHECK_EQ( t, mock.center_slot_history[0], slot_b + 1u );
+    CHECK( t, !mock.saw_neighbor_leak );
+
+    light_ai::audio::CoreIpcVoiceTickState thermal_st {};
+    thermal_st.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+    thermal_st.pause_voice = true;
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, thermal_st, false, t_new + hop_ns, log ).ok() );
+    CHECK( t, !latent.batch_cache.valid );
+}
+
+void check_window_barge_in_new_phrase_and_invalidation( TestRun& t )
+{
+    const uint32_t slot_a = 2u;
+    const uint32_t slot_b = 9u;
+    const std::vector<uint8_t> raw = build_tagged_bank_bytes( 16u, slot_a, 24u, slot_b, 20u );
+    std::ostringstream out_ss;
+    std::ostringstream err_ss;
+    const Log log( out_ss, err_ss );
+
+    const std::string path =
+        "/tmp/test_vlb_win_barge_" + std::to_string( static_cast<long long>( ::getpid() ) ) + ".vlb";
+    VoiceLatentBank writer;
+    CHECK( t, writer.load_from_memory( raw.data(), raw.size() ).ok() );
+    CHECK( t, writer.save_to_file( path ).ok() );
+
+    light_ai::audio::VoiceDaemonConfig cfg {};
+    cfg.enable_aec = false;
+    cfg.latent_bank_path = path;
+    VlbMockPcm dev {};
+    const light_ai::audio::PlaybackPcmOps ops = make_vlb_mock_ops( dev );
+    light_ai::audio::VoiceLatentContext latent {};
+    light_ai::audio::VoiceS2sContext s2s {};
+    CHECK( t, light_ai::audio::init_voice_latent_context( cfg, latent, log ).ok() );
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, s2s, log, &ops ).ok() );
+
+    WindowSynthMockState mock {};
+    mock.expected_slot = slot_a;
+    mock.expected_phrase_len = 24u;
+    mock.expected_batch_n = 16u;
+    latent.window_synth_fn = &mock_vocos_window_synth;
+    latent.window_batch_frames = 16u;
+    latent.synth_ctx = &mock;
+
+    const uint64_t hop_ns = static_cast<uint64_t>( light_ai::audio::kVoiceVocosHopIntervalNs );
+    const uint64_t t0 = 500000000000ULL;
+    const light_ai::audio::CoreIpcVoiceTickState ipc_a = make_slot_speak_tick( t0, 501u, slot_a );
+    light_ai::audio::CoreIpcVoiceTickState idle {};
+    idle.bio_phase = static_cast<uint32_t>( ipc::BioPhase::Awake );
+
+    // Run 3 hops of slot A (1 NPU call fills 16-frame cache; hops 2 & 3 use cache).
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_a, false, t0, log ).ok() );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle, false, t0 + hop_ns, log ).ok() );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle, false, t0 + ( 2ULL * hop_ns ), log ).ok() );
+    CHECK_EQ( t, mock.calls, 1u );
+    CHECK( t, latent.batch_cache.valid );
+
+    // Barge-in mid-batch invalidates cache immediately.
+    const uint64_t t_barge = t0 + ( 3ULL * hop_ns );
+    CHECK( t, light_ai::audio::step_voice_latent_bank( latent, s2s, idle, true, t_barge, log ).ok() );
+    CHECK( t, !latent.batch_cache.valid );
+    CHECK( t, !latent.bank.utterance_active() );
+
+    verify_post_barge_in_slot_b_and_thermal( t, latent, s2s, mock, slot_b, t_barge, log );
+
+    light_ai::audio::shutdown_voice_latent_context( latent, t_barge + 700000000ULL );
+    CHECK( t, latent.window_synth_fn == nullptr );
+    CHECK_EQ( t, latent.window_batch_frames, 0u );
+    light_ai::audio::shutdown_voice_s2s_context( s2s );
+    static_cast<void>( ::unlink( path.c_str() ) );
+}
+
+void check_window_errors_and_non_finite_guards( TestRun& t )
+{
+    const uint32_t slot = 4u;
+    const std::vector<uint8_t> raw = build_tagged_bank_bytes( 16u, slot, 20u, 7u, 10u );
+    VoiceLatentBank bank;
+    CHECK( t, bank.load_from_memory( raw.data(), raw.size() ).ok() );
+
+    const uint64_t now_ns = 2000000000ULL;
+    const LatentSteerRequest req = make_valid_request(
+        now_ns, 701u, ipc::ActionDirective::SpeakRespond,
+        static_cast<uint8_t>( slot % 5u ), static_cast<uint8_t>( slot % 4u ), 1u,
+        0x1000000000000000ULL + slot );
+    LatentSteerDecision dec {};
+    CHECK( t, bank.steer_and_begin( req, dec ).ok() );
+
+    VocosIstft istft;
+    light_ai::audio::VocosBatchCache cache {};
+    WindowSynthMockState mock {};
+    mock.expected_slot = slot;
+    mock.expected_phrase_len = 20u;
+    mock.expected_batch_n = 16u;
+    mock.fail_on_call = 1u;
+
+    // Error on 1st NPU call: cursor, out_hop, out_done unchanged.
+    std::array<float, kVocosHopSize> hop {};
+    hop.fill( 3.25f );
+    const std::array<float, kVocosHopSize> saved_hop = hop;
+    bool done = true;
+    CHECK( t, !light_ai::audio::synthesize_next_hop_window(
+                   bank, istft, cache, 701u, 16u, &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done )
+                   .ok() );
+    CHECK_EQ( t, bank.active_frame_cursor(), 0u );
+    CHECK( t, hop == saved_hop );
+    CHECK( t, done );
+    CHECK( t, !cache.valid );
+
+    // Allow 1st batch (16 hops) to succeed, then fail on 2nd NPU call (frame 16).
+    mock.fail_on_call = 3u;  // call 1 failed, call 2 succeeds for frames 0..15, call 3 fails at frame 16.
+    done = false;
+    for ( uint32_t h = 0u; h < 16u; ++h )
+    {
+        CHECK( t, light_ai::audio::synthesize_next_hop_window(
+                      bank, istft, cache, 701u, 16u, &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done )
+                      .ok() );
+        CHECK( t, !done );
+    }
+    CHECK_EQ( t, bank.active_frame_cursor(), 16u );
+    const std::array<float, kVocosHopSize> saved_hop2 = hop;
+    bool done2 = false;
+    CHECK( t, !light_ai::audio::synthesize_next_hop_window(
+                   bank, istft, cache, 701u, 16u, &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done2 )
+                   .ok() );
+    CHECK_EQ( t, bank.active_frame_cursor(), 16u );
+    CHECK( t, hop == saved_hop2 );
+    CHECK( t, !done2 );
+    CHECK( t, !cache.valid );
+
+    // Non-finite output from synth rejected by iSTFT without advancing cursor or mutating hop.
+    mock.fail_on_call = 0u;
+    mock.inject_non_finite_output = true;
+    CHECK( t, !light_ai::audio::synthesize_next_hop_window(
+                   bank, istft, cache, 701u, 16u, &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done2 )
+                   .ok() );
+    CHECK_EQ( t, bank.active_frame_cursor(), 16u );
+    CHECK( t, hop == saved_hop2 );
+    CHECK( t, !cache.valid );
+
+    // gen_id mismatch fails closed and invalidates cache.
+    mock.inject_non_finite_output = false;
+    CHECK( t, light_ai::audio::synthesize_next_hop_window(
+                  bank, istft, cache, 701u, 16u, &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done2 )
+                  .ok() );
+    CHECK( t, cache.valid );
+    CHECK( t, !light_ai::audio::synthesize_next_hop_window(
+                   bank, istft, cache, 999u, 16u, &mock_vocos_window_synth, &mock, hop.data(), hop.size(), done2 )
+                   .ok() );
+    CHECK( t, !cache.valid );
+}
+
 }  // namespace
 
 void test_voice_latent_bank( TestRun& t )
@@ -893,4 +1299,7 @@ void test_voice_latent_bank( TestRun& t )
     check_producer_a_barge_in_suppression_and_errors( t );
     check_core_ipc_curator_directive_roundtrip( t );
     check_producer_a_hop_pacing_and_barge_in_dedup( t );
+    check_window_phrase_lengths_and_clamping( t );
+    check_window_barge_in_new_phrase_and_invalidation( t );
+    check_window_errors_and_non_finite_guards( t );
 }

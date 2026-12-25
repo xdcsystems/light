@@ -33,7 +33,7 @@ void print_usage( std::ostream& out )
            "[--frames <N>] [--cycles <N>] [--seed <U64>]\n"
         << "  --model <path>   Path to Vocos RKNN model (required, runs on RKNN_NPU_CORE_2)\n"
         << "  --report <path>  Output JSON report path (required)\n"
-        << "  --frames <N>     Frames per cycle (default: 1000)\n"
+        << "  --frames <N>     Calls per cycle (default: 1000)\n"
         << "  --cycles <N>     Load/synthesize/unload cycles (default: 3)\n"
         << "  --seed <U64>     Deterministic Mel-100 RNG seed (optional)\n"
         << "Exit codes: 0=PASS, 1=FAIL, 2=bad CLI / model not found / load failed\n";
@@ -58,15 +58,36 @@ bool write_report_file( const std::string& path, const std::string& json_text, s
     return true;
 }
 
-void run_smoke_frames( const std::size_t cycle_idx,
-                       const light_ai::tools::VocosSmokeConfig& cfg,
-                       light_ai::audio::VocosRknnBackend& vocos,
-                       light_ai::audio::VocosIstft& istft,
-                       light_ai::tools::CycleReport& cyc,
-                       std::vector<double>& cyc_npu_ms,
-                       std::vector<double>& cyc_total_ms,
-                       std::vector<double>& all_npu_ms,
-                       std::vector<double>& all_total_ms )
+void record_hop_result( const double npu_ms,
+                        const double npu_per_frame_ms,
+                        const double total_ms,
+                        const std::array<float, light_ai::audio::kVocosHopSize>& pcm_hop,
+                        light_ai::tools::CycleReport& cyc,
+                        light_ai::tools::SmokeTimingSamples& cyc_samples,
+                        light_ai::tools::SmokeTimingSamples& all_samples )
+{
+    cyc_samples.npu_ms.push_back( npu_ms );
+    cyc_samples.npu_per_frame_ms.push_back( npu_per_frame_ms );
+    cyc_samples.total_ms.push_back( total_ms );
+    all_samples.npu_ms.push_back( npu_ms );
+    all_samples.npu_per_frame_ms.push_back( npu_per_frame_ms );
+    all_samples.total_ms.push_back( total_ms );
+
+    for ( const float s : pcm_hop )
+    {
+        if ( !std::isfinite( s ) )
+            ++cyc.non_finite_samples;
+    }
+    ++cyc.frames_completed;
+}
+
+void run_smoke_single_frames( const std::size_t cycle_idx,
+                              const light_ai::tools::VocosSmokeConfig& cfg,
+                              light_ai::audio::VocosRknnBackend& vocos,
+                              light_ai::audio::VocosIstft& istft,
+                              light_ai::tools::CycleReport& cyc,
+                              light_ai::tools::SmokeTimingSamples& cyc_samples,
+                              light_ai::tools::SmokeTimingSamples& all_samples )
 {
     std::array<uint16_t, light_ai::audio::kLatentMelBins> mel_fp16 {};
     std::array<uint16_t, light_ai::audio::kVocosFreqBins> mag_fp16 {};
@@ -92,20 +113,55 @@ void run_smoke_frames( const std::size_t cycle_idx,
             ++cyc.errors;
             continue;
         }
-
         const double npu_ms = ms_between( t0, t1 );
-        const double total_ms = ms_between( t0, t2 );
-        cyc_npu_ms.push_back( npu_ms );
-        cyc_total_ms.push_back( total_ms );
-        all_npu_ms.push_back( npu_ms );
-        all_total_ms.push_back( total_ms );
+        record_hop_result( npu_ms, npu_ms, ms_between( t0, t2 ), pcm_hop, cyc, cyc_samples, all_samples );
+    }
+}
 
-        for ( const float s : pcm_hop )
+void run_smoke_window_frames( const std::size_t cycle_idx,
+                              const light_ai::tools::VocosSmokeConfig& cfg,
+                              light_ai::audio::VocosRknnBackend& vocos,
+                              light_ai::audio::VocosIstft& istft,
+                              light_ai::tools::CycleReport& cyc,
+                              light_ai::tools::SmokeTimingSamples& cyc_samples,
+                              light_ai::tools::SmokeTimingSamples& all_samples )
+{
+    const light_ai::audio::VocosIoContract& contract = vocos.contract();
+    const std::size_t in_frames = contract.input_frames;
+    const std::size_t out_n = contract.output_frames;
+    std::vector<uint16_t> mel_window( in_frames * light_ai::audio::kLatentMelBins, 0u );
+    std::vector<uint16_t> mag_window( out_n * light_ai::audio::kVocosFreqBins, 0u );
+    std::vector<uint16_t> phase_window( out_n * light_ai::audio::kVocosFreqBins, 0u );
+    std::array<float, light_ai::audio::kVocosHopSize> pcm_hop {};
+
+    for ( std::size_t f = 0u; f < cfg.frames; ++f )
+    {
+        for ( std::size_t t = 0u; t < in_frames; ++t )
         {
-            if ( !std::isfinite( s ) )
-                ++cyc.non_finite_samples;
+            light_ai::tools::fill_deterministic_mel_fp16(
+                cfg.seed, cycle_idx, ( f * in_frames ) + t,
+                mel_window.data() + ( t * light_ai::audio::kLatentMelBins ) );
         }
-        ++cyc.frames_completed;
+        const PerfClock::time_point t0 = PerfClock::now();
+        const Status synth_st = vocos.synth_window( mel_window.data(), in_frames, 1.0f, mag_window.data(),
+                                                    mag_window.size(), phase_window.data(), phase_window.size() );
+        const PerfClock::time_point t1 = PerfClock::now();
+        if ( !synth_st.ok() )
+        {
+            ++cyc.errors;
+            continue;
+        }
+        const Status istft_st = istft.synthesize_mag_phase_fp16(
+            mag_window.data(), phase_window.data(), light_ai::audio::kVocosFreqBins, pcm_hop.data(), pcm_hop.size() );
+        const PerfClock::time_point t2 = PerfClock::now();
+        if ( !istft_st.ok() )
+        {
+            ++cyc.errors;
+            continue;
+        }
+        const double npu_ms = ms_between( t0, t1 );
+        const double per_frame_ms = npu_ms / static_cast<double>( out_n );
+        record_hop_result( npu_ms, per_frame_ms, ms_between( t0, t2 ), pcm_hop, cyc, cyc_samples, all_samples );
     }
 }
 
@@ -115,8 +171,7 @@ int run_smoke_cycle( const std::size_t cycle_idx,
                      light_ai::audio::VocosRknnBackend& vocos,
                      light_ai::audio::VocosIstft& istft,
                      light_ai::tools::VocosSmokeReport& report,
-                     std::vector<double>& all_npu_ms,
-                     std::vector<double>& all_total_ms )
+                     light_ai::tools::SmokeTimingSamples& all_samples )
 {
     light_ai::tools::CycleReport cyc {};
     cyc.cycle = cycle_idx + 1u;
@@ -134,19 +189,27 @@ int run_smoke_cycle( const std::size_t cycle_idx,
         report.contract = vocos.contract();
 
     istft.reset();
-    std::vector<double> cyc_npu_ms;
-    std::vector<double> cyc_total_ms;
-    cyc_npu_ms.reserve( cfg.frames );
-    cyc_total_ms.reserve( cfg.frames );
-    run_smoke_frames( cycle_idx, cfg, vocos, istft, cyc, cyc_npu_ms, cyc_total_ms, all_npu_ms, all_total_ms );
+    light_ai::tools::SmokeTimingSamples cyc_samples {};
+    cyc_samples.npu_ms.reserve( cfg.frames );
+    cyc_samples.npu_per_frame_ms.reserve( cfg.frames );
+    cyc_samples.total_ms.reserve( cfg.frames );
+    if ( vocos.contract().mode == light_ai::audio::VocosModelMode::ContextWindow )
+    {
+        run_smoke_window_frames( cycle_idx, cfg, vocos, istft, cyc, cyc_samples, all_samples );
+    }
+    else
+    {
+        run_smoke_single_frames( cycle_idx, cfg, vocos, istft, cyc, cyc_samples, all_samples );
+    }
 
     const PerfClock::time_point t_unload0 = PerfClock::now();
     vocos.unload();
     const PerfClock::time_point t_unload1 = PerfClock::now();
     cyc.unload_ms = ms_between( t_unload0, t_unload1 );
 
-    cyc.npu = light_ai::tools::compute_latency_stats( cyc_npu_ms );
-    cyc.npu_istft = light_ai::tools::compute_latency_stats( cyc_total_ms );
+    cyc.npu = light_ai::tools::compute_latency_stats( cyc_samples.npu_ms );
+    cyc.npu_per_frame = light_ai::tools::compute_latency_stats( cyc_samples.npu_per_frame_ms );
+    cyc.npu_istft = light_ai::tools::compute_latency_stats( cyc_samples.total_ms );
     cyc.mem_after = light_ai::tools::sample_process_memory();
 
     report.error_count += cyc.errors;
@@ -172,12 +235,12 @@ light_ai::tools::VocosSmokeReport make_initial_report( const light_ai::tools::Vo
 
 int finalize_and_write_report( const light_ai::tools::VocosSmokeConfig& cfg,
                                light_ai::tools::VocosSmokeReport& report,
-                               const std::vector<double>& all_npu_ms,
-                               const std::vector<double>& all_total_ms,
+                               const light_ai::tools::SmokeTimingSamples& all_samples,
                                std::string& err )
 {
-    report.npu_overall = light_ai::tools::compute_latency_stats( all_npu_ms );
-    report.npu_istft_overall = light_ai::tools::compute_latency_stats( all_total_ms );
+    report.npu_overall = light_ai::tools::compute_latency_stats( all_samples.npu_ms );
+    report.npu_per_frame_overall = light_ai::tools::compute_latency_stats( all_samples.npu_per_frame_ms );
+    report.npu_istft_overall = light_ai::tools::compute_latency_stats( all_samples.total_ms );
     report.mem_end = light_ai::tools::sample_process_memory();
     report.verdict = light_ai::tools::evaluate_vocos_smoke_verdict( report.cycles_requested, report.cycles_completed,
                                                                     report.error_count, report.non_finite_samples,
@@ -192,6 +255,7 @@ int finalize_and_write_report( const light_ai::tools::VocosSmokeConfig& cfg,
 
     std::cout << "vocos_npu_smoke: verdict=" << ( report.verdict.pass ? "PASS" : "FAIL" )
               << " reason=" << report.verdict.reason << " npu_p99_ms=" << report.npu_overall.p99_ms
+              << " npu_per_frame_p99_ms=" << report.npu_per_frame_overall.p99_ms
               << " npu_istft_p99_ms=" << report.npu_istft_overall.p99_ms << " errors=" << report.error_count
               << " non_finite=" << report.non_finite_samples << " report=" << cfg.report_path << "\n";
     return report.verdict.pass ? 0 : 1;
@@ -240,14 +304,14 @@ int main( const int argc, char* const* const argv )
     light_ai::audio::VocosIstft istft;
     light_ai::tools::VocosSmokeReport report = make_initial_report( cfg, sha256_hex );
 
-    std::vector<double> all_npu_ms;
-    std::vector<double> all_total_ms;
-    all_npu_ms.reserve( cfg.frames * cfg.cycles );
-    all_total_ms.reserve( cfg.frames * cfg.cycles );
+    light_ai::tools::SmokeTimingSamples all_samples {};
+    all_samples.npu_ms.reserve( cfg.frames * cfg.cycles );
+    all_samples.npu_per_frame_ms.reserve( cfg.frames * cfg.cycles );
+    all_samples.total_ms.reserve( cfg.frames * cfg.cycles );
 
     for ( std::size_t c = 0u; c < cfg.cycles; ++c )
     {
-        const int rc = run_smoke_cycle( c, cfg, npu_stage, vocos, istft, report, all_npu_ms, all_total_ms );
+        const int rc = run_smoke_cycle( c, cfg, npu_stage, vocos, istft, report, all_samples );
         if ( rc != 0 )
         {
             npu_stage.stop();
@@ -256,5 +320,5 @@ int main( const int argc, char* const* const argv )
     }
 
     npu_stage.stop();
-    return finalize_and_write_report( cfg, report, all_npu_ms, all_total_ms, err );
+    return finalize_and_write_report( cfg, report, all_samples, err );
 }

@@ -32,6 +32,11 @@ inline constexpr uint32_t kLatentInvalidSlot = 0xFFFFFFFFu;
 inline constexpr uint8_t kLatentMaxToneTag = 4u;
 inline constexpr uint8_t kLatentSceneAny = 0xFFu;
 
+inline constexpr uint32_t kVocosBatchContextPad = 27u;
+inline constexpr uint32_t kVocosBatchTotalPad = 2u * kVocosBatchContextPad;
+inline constexpr uint32_t kVocosBatchMaxFrames = 32u;
+inline constexpr uint32_t kVocosBatchMaxWindowFrames = kVocosBatchTotalPad + kVocosBatchMaxFrames;
+
 inline constexpr uint32_t kLatentFlagHasPlasticity = 1u << 0u;
 inline constexpr uint8_t kSlotFlagActive = 1u << 0u;
 inline constexpr uint8_t kSlotFlagQuarantined = 1u << 1u;
@@ -171,6 +176,44 @@ using VocosFrameSynthFn = Status ( * )( void* ctx,
                                         uint16_t* out_mag_513_fp16,
                                         uint16_t* out_phase_513_fp16 ) noexcept;
 
+// Callback mapping a (54 + N)-frame Mel-100 FP16 context window + gain scale into N frame-major
+// 513-bin FP16 log-mag and phase frames (output frame n corresponds to input frame 27 + n).
+using VocosWindowSynthFn = Status ( * )( void* ctx,
+                                         const uint16_t* mel_frames_fp16,
+                                         std::size_t frame_count,
+                                         float gain_scale,
+                                         uint16_t* out_mag_fp16,
+                                         std::size_t out_mag_elems,
+                                         uint16_t* out_phase_fp16,
+                                         std::size_t out_phase_elems ) noexcept;
+
+// Zero-heap fixed-capacity cache holding one synthesized N-frame Vocos batch (up to N = 32).
+// Must be reset on barge-in, thermal pause, new phrase, gen_id change, model unload, and error.
+struct VocosBatchCache
+{
+    void reset() noexcept
+    {
+        valid = false;
+        gen_id = 0u;
+        slot_index = kLatentInvalidSlot;
+        start_frame = 0u;
+        valid_frames = 0u;
+        batch_size = 0u;
+        utterance_seq = 0uLL;
+    }
+
+    std::array<uint16_t, static_cast<std::size_t>( kVocosBatchMaxWindowFrames ) * kLatentMelBins> mel_window_fp16 {};
+    std::array<uint16_t, static_cast<std::size_t>( kVocosBatchMaxFrames ) * kVocosFreqBins> mag_fp16 {};
+    std::array<uint16_t, static_cast<std::size_t>( kVocosBatchMaxFrames ) * kVocosFreqBins> phase_fp16 {};
+    uint64_t utterance_seq { 0uLL };
+    uint32_t gen_id { 0u };
+    uint32_t slot_index { kLatentInvalidSlot };
+    uint32_t start_frame { 0u };
+    uint32_t valid_frames { 0u };
+    uint32_t batch_size { 0u };
+    bool valid { false };
+};
+
 class VoiceLatentBank : private NonMovable<VoiceLatentBank>
 {
 public:
@@ -202,6 +245,19 @@ public:
     Status peek_mel_frame( uint32_t gen_id,
                            const uint16_t*& out_mel_100_fp16,
                            float& out_gain_scale ) noexcept;
+
+    // Peeks a (past_frames + batch_frames + future_frames) Mel-100 context window around the
+    // current frame cursor without advancing cursor or counters. Edge frames of the active phrase
+    // are repeated beyond phrase boundaries; neighboring slots never leak into the window.
+    // Zero mutation of out_window_fp16, out_valid_frames, or out_gain_scale on error.
+    Status peek_mel_window( uint32_t gen_id,
+                            uint32_t past_frames,
+                            uint32_t batch_frames,
+                            uint32_t future_frames,
+                            uint16_t* out_window_fp16,
+                            std::size_t out_cap_elems,
+                            uint32_t& out_valid_frames,
+                            float& out_gain_scale ) noexcept;
 
     // Commits the peeked Mel frame, advancing cursor/frames_emitted and closing gate on final frame.
     Status commit_mel_frame( uint32_t gen_id, bool& out_done ) noexcept;
@@ -240,6 +296,9 @@ public:
     bool loaded() const noexcept;
     uint32_t slot_count() const noexcept;
     bool utterance_active() const noexcept;
+    uint32_t active_slot() const noexcept;
+    uint32_t active_frame_cursor() const noexcept;
+    uint64_t active_utterance_seq() const noexcept;
     uint32_t last_played_slot() const noexcept;
     Status slot_meta( uint32_t slot_id, LatentSlotMeta& out_meta ) const noexcept;
     Status slot_plasticity( uint32_t slot_id, LatentSlotPlasticity& out_plast ) const noexcept;
@@ -279,5 +338,20 @@ Status synthesize_next_hop( VoiceLatentBank& bank,
                             float* out_hop_256,
                             std::size_t out_cap,
                             bool& out_done ) noexcept;
+
+// Zero-heap context-window step: calls synth_fn once per batch_frames (N in [1, 32]) with
+// 27 past + N + 27 future Mel frames, caches N (log-mag, phase) frames in cache, and emits
+// one 256-sample VocosIstft hop per call. Fail-closed with zero mutation of bank cursor,
+// out_hop_256, or out_done on error.
+Status synthesize_next_hop_window( VoiceLatentBank& bank,
+                                   VocosIstft& istft,
+                                   VocosBatchCache& cache,
+                                   uint32_t gen_id,
+                                   uint32_t batch_frames,
+                                   VocosWindowSynthFn synth_fn,
+                                   void* synth_ctx,
+                                   float* out_hop_256,
+                                   std::size_t out_cap,
+                                   bool& out_done ) noexcept;
 
 }  // namespace light_ai::audio

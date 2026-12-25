@@ -30,6 +30,22 @@ Status vocos_frame_synth_trampoline( void* const ctx,
     return self->synth_frame( mel_100_fp16, gain_scale, out_mag_513_fp16, out_phase_513_fp16 );
 }
 
+Status vocos_window_synth_trampoline( void* const ctx,
+                                      const uint16_t* const mel_frames_fp16,
+                                      const std::size_t frame_count,
+                                      const float gain_scale,
+                                      uint16_t* const out_mag_fp16,
+                                      const std::size_t out_mag_elems,
+                                      uint16_t* const out_phase_fp16,
+                                      const std::size_t out_phase_elems ) noexcept
+{
+    auto* const self = static_cast<VocosRknnBackend*>( ctx );
+    if ( self == nullptr )
+        return make_status( Errc::Invalid, "VocosRknnBackend context is null" );
+    return self->synth_window(
+        mel_frames_fp16, frame_count, gain_scale, out_mag_fp16, out_mag_elems, out_phase_fp16, out_phase_elems );
+}
+
 Status validate_engine_vocos_contract( const RknnEngine& eng, VocosIoContract& out_contract ) noexcept
 {
     const auto& out_attrs = eng.output_attrs();
@@ -86,6 +102,16 @@ Status vocos_serialized_run_cb( const void* const raw_ctx ) noexcept
         return make_status( Errc::Invalid, "VocosRknnSynthCall is null" );
     return call->backend->synth_frame_locked(
         call->mel_100_fp16, call->gain_scale, call->out_mag_513_fp16, call->out_phase_513_fp16 );
+}
+
+Status vocos_serialized_run_window_cb( const void* const raw_ctx ) noexcept
+{
+    const auto* const call = static_cast<const VocosRknnWindowSynthCall*>( raw_ctx );
+    if ( call == nullptr || call->backend == nullptr )
+        return make_status( Errc::Invalid, "VocosRknnWindowSynthCall is null" );
+    return call->backend->synth_window_locked( call->mel_frames_fp16, call->frame_count, call->gain_scale,
+                                               call->out_mag_fp16, call->out_mag_elems, call->out_phase_fp16,
+                                               call->out_phase_elems );
 }
 
 Status VocosRknnBackend::load( const std::string_view model_path,
@@ -191,6 +217,32 @@ Status VocosRknnBackend::synth_frame( const uint16_t* const mel_100_fp16,
     return npu_->run_serialized_core2( &vocos_serialized_run_cb, &call );
 }
 
+Status VocosRknnBackend::synth_window( const uint16_t* const mel_frames_fp16,
+                                       const std::size_t frame_count,
+                                       const float gain_scale,
+                                       uint16_t* const out_mag_fp16,
+                                       const std::size_t out_mag_elems,
+                                       uint16_t* const out_phase_fp16,
+                                       const std::size_t out_phase_elems ) noexcept
+{
+    if ( !loaded() )
+        return make_status( Errc::Absent, "VocosRknnBackend not loaded" );
+    if ( mel_frames_fp16 == nullptr || out_mag_fp16 == nullptr || out_phase_fp16 == nullptr )
+        return make_status( Errc::Invalid, "Vocos window synth buffer pointer is null" );
+    if ( !std::isfinite( gain_scale ) || gain_scale < 0.0f )
+        return make_status( Errc::Invalid, "Vocos gain_scale must be finite and non-negative" );
+    VocosRknnWindowSynthCall call {};
+    call.backend = this;
+    call.mel_frames_fp16 = mel_frames_fp16;
+    call.frame_count = frame_count;
+    call.gain_scale = gain_scale;
+    call.out_mag_fp16 = out_mag_fp16;
+    call.out_mag_elems = out_mag_elems;
+    call.out_phase_fp16 = out_phase_fp16;
+    call.out_phase_elems = out_phase_elems;
+    return npu_->run_serialized_core2( &vocos_serialized_run_window_cb, &call );
+}
+
 Status VocosRknnBackend::synth_frame_locked( const uint16_t* const mel_100_fp16,
                                              const float gain_scale,
                                              uint16_t* const out_mag_513_fp16,
@@ -198,6 +250,8 @@ Status VocosRknnBackend::synth_frame_locked( const uint16_t* const mel_100_fp16,
 {
     if ( !loaded() )
         return make_status( Errc::Absent, "VocosRknnBackend not loaded" );
+    if ( contract_.mode != VocosModelMode::SingleFrame )
+        return make_status( Errc::Unsupported, "Vocos context-window model requires synth_window" );
     RknnEngine& eng = *engine_;
     const TensorRef in_tensor = eng.input_tensor( 0 );
     if ( in_tensor.data == nullptr || in_tensor.size < contract_.expected_in_bytes )
@@ -236,9 +290,51 @@ Status VocosRknnBackend::synth_frame_locked( const uint16_t* const mel_100_fp16,
         contract_, gain_scale, out0_ptr, out0_bytes, out1_ptr, out1_bytes, out_mag_513_fp16, out_phase_513_fp16 );
 }
 
+Status VocosRknnBackend::synth_window_locked( const uint16_t* const mel_frames_fp16,
+                                              const std::size_t frame_count,
+                                              const float gain_scale,
+                                              uint16_t* const out_mag_fp16,
+                                              const std::size_t out_mag_elems,
+                                              uint16_t* const out_phase_fp16,
+                                              const std::size_t out_phase_elems ) noexcept
+{
+    if ( !loaded() )
+        return make_status( Errc::Absent, "VocosRknnBackend not loaded" );
+    if ( contract_.mode != VocosModelMode::ContextWindow )
+        return make_status( Errc::Unsupported, "Vocos single-frame model requires synth_frame" );
+    RknnEngine& eng = *engine_;
+    const TensorRef in_tensor = eng.input_tensor( 0 );
+    if ( in_tensor.data == nullptr || in_tensor.size < contract_.expected_in_bytes )
+        return make_status( Errc::Invalid, "Vocos input DMA buffer invalid" );
+
+    const Status pack_st = pack_vocos_mel_window(
+        contract_, mel_frames_fp16, frame_count, static_cast<uint8_t*>( in_tensor.data ), in_tensor.size );
+    if ( !pack_st.ok() )
+        return pack_st;
+    const Status run_st = run_vocos_engine_locked( eng, log_ );
+    if ( !run_st.ok() )
+        return run_st;
+
+    const Status s0_st = eng.sync_output( 0u );
+    if ( !s0_st.ok() )
+        return s0_st;
+    const auto& out_attrs = eng.output_attrs();
+    const auto* const out0_ptr = static_cast<const uint8_t*>( static_cast<const void*>( eng.output_data( 0u ) ) );
+    if ( out0_ptr == nullptr || out_attrs.empty() )
+        return make_status( Errc::Failed, "Vocos output 0 missing" );
+    const auto out0_bytes = static_cast<std::size_t>( out_attrs[0].size );
+    return unpack_vocos_mag_phase_window(
+        contract_, gain_scale, out0_ptr, out0_bytes, out_mag_fp16, out_mag_elems, out_phase_fp16, out_phase_elems );
+}
+
 VocosFrameSynthFn VocosRknnBackend::synth_fn() const noexcept
 {
     return &vocos_frame_synth_trampoline;
+}
+
+VocosWindowSynthFn VocosRknnBackend::window_synth_fn() const noexcept
+{
+    return &vocos_window_synth_trampoline;
 }
 
 }  // namespace light_ai::audio
