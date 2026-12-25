@@ -146,6 +146,24 @@ inline uint32_t rotr32( const uint32_t x, const uint32_t n ) noexcept
     return ( x >> n ) | ( x << ( 32u - n ) );
 }
 
+inline std::array<uint32_t, 64u> build_sha256_schedule( const uint8_t* const blk ) noexcept
+{
+    std::array<uint32_t, 64u> w {};
+    for ( std::size_t i = 0u; i < 16u; ++i )
+    {
+        const std::size_t j = i * 4u;
+        w[i] = ( static_cast<uint32_t>( blk[j] ) << 24u ) | ( static_cast<uint32_t>( blk[j + 1u] ) << 16u ) |
+               ( static_cast<uint32_t>( blk[j + 2u] ) << 8u ) | static_cast<uint32_t>( blk[j + 3u] );
+    }
+    for ( std::size_t i = 16u; i < 64u; ++i )
+    {
+        const uint32_t s0 = rotr32( w[i - 15u], 7u ) ^ rotr32( w[i - 15u], 18u ) ^ ( w[i - 15u] >> 3u );
+        const uint32_t s1 = rotr32( w[i - 2u], 17u ) ^ rotr32( w[i - 2u], 19u ) ^ ( w[i - 2u] >> 10u );
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    return w;
+}
+
 class Sha256Hasher
 {
 public:
@@ -208,19 +226,7 @@ public:
 private:
     void compress_block( const uint8_t* const blk ) noexcept
     {
-        std::array<uint32_t, 64u> w {};
-        for ( std::size_t i = 0u; i < 16u; ++i )
-        {
-            const std::size_t j = i * 4u;
-            w[i] = ( static_cast<uint32_t>( blk[j] ) << 24u ) | ( static_cast<uint32_t>( blk[j + 1u] ) << 16u ) |
-                   ( static_cast<uint32_t>( blk[j + 2u] ) << 8u ) | static_cast<uint32_t>( blk[j + 3u] );
-        }
-        for ( std::size_t i = 16u; i < 64u; ++i )
-        {
-            const uint32_t s0 = rotr32( w[i - 15u], 7u ) ^ rotr32( w[i - 15u], 18u ) ^ ( w[i - 15u] >> 3u );
-            const uint32_t s1 = rotr32( w[i - 2u], 17u ) ^ rotr32( w[i - 2u], 19u ) ^ ( w[i - 2u] >> 10u );
-            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-        }
+        const std::array<uint32_t, 64u> w = build_sha256_schedule( blk );
 
         uint32_t a = state_[0];
         uint32_t b = state_[1];

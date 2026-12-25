@@ -84,9 +84,10 @@ if [ -f "$FANOUT_BUILT" ] && [ -e "$FANOUT_INSTALLED" ]; then
     fi
 fi
 
+TEST_GATE_LOG="$BUILD_DIR/test_gate.log"
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
     echo "==> unit tests gate (SKIP_TESTS=1 to skip):"
-    bash "$PROJ_ROOT/scripts/test.sh" || {
+    ( set -o pipefail; bash "$PROJ_ROOT/scripts/test.sh" 2>&1 | tee "$TEST_GATE_LOG" ) || {
         echo "unit tests FAILED -- build rejected"
         exit 1
     }
@@ -99,4 +100,9 @@ if [ "${SKIP_TIDY:-0}" != "1" ]; then
         echo "tidy gate FAILED -- build rejected"
         exit 1
     }
+fi
+
+if [ "${SKIP_TESTS:-0}" != "1" ] && [ -f "$TEST_GATE_LOG" ]; then
+    echo "==> unit tests / TSan summary:"
+    grep -E 'passed|tsan:' "$TEST_GATE_LOG" || true
 fi
