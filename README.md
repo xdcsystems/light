@@ -13,7 +13,7 @@ Anyone can reproduce the system using documented off-the-shelf hardware and the 
 
 ## Architecture & Design Philosophy
 
-![light architecture: light_sensor (ESP32 + BH1750) sends lux over UDP port 5005 to light_control on an OpenWrt router, which drives smart dimmers over the local Tuya v3.3 protocol; light_ai on an RK3588 board processes camera video, and its link to the hub is planned](docs/images/architecture.svg)
+![light target architecture: light_sensor (ESP32 + BH1750) sends lux over UDP port 5005 to light_control on an OpenWrt router, which drives smart dimmers over the local Tuya v3.3 protocol; light_ai on an RK3588 board processes camera video and exchanges data with the hub over the LAN](docs/images/architecture.svg)
 
 ### Engineering & BOM Trade-Off Matrix
 
