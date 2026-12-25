@@ -290,6 +290,8 @@ namespace light_ai::app
     private:
         Status open_telemetry_shm() noexcept;
         void close_telemetry_shm() noexcept;
+        void cleanup_init_resources() noexcept;
+        Status start_checkpoint_worker();
         Status recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
                                       bool& out_has_horizon,
                                       bion::BionHorizonContract& out_horizon );

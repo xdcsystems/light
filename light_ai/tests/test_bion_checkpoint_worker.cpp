@@ -472,7 +472,7 @@ namespace
         CHECK( t, ab_writer.arm_fresh_state().ok() );
 
         biocore::CpuNeonFp64Backend backend {};
-        biocore::BioBackendInitConfig ncfg {};
+        const biocore::BioBackendInitConfig ncfg {};
         CHECK( t, backend.init( ncfg ).ok() );
 
         GateHookCtx gate {};
@@ -553,7 +553,7 @@ namespace
     void check_v15_and_v16_byte_parity_and_recovery( TestRun& t )
     {
         biocore::CpuNeonFp64Backend backend {};
-        biocore::BioBackendInitConfig ncfg {};
+        const biocore::BioBackendInitConfig ncfg {};
         CHECK( t, backend.init( ncfg ).ok() );
 
         const uint64_t gen = 7uLL;

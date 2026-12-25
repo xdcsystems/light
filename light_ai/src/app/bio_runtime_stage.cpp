@@ -447,6 +447,29 @@ namespace light_ai::app
         initialized_ = true;
     }
 
+    void BioRuntimeStage::cleanup_init_resources() noexcept
+    {
+        clear_memory_bridge_buffers();
+        core_ipc_.close();
+        close_telemetry_shm();
+    }
+
+    Status BioRuntimeStage::start_checkpoint_worker()
+    {
+        BionCheckpointWorkerConfig wcfg {};
+        wcfg.initial_buf_reserve_bytes = std::max<std::size_t>( kExportReserveBytes, bion_export_buf_.capacity() );
+        wcfg.retry_min_interval_ns = test_ckpt_retry_interval_ns_;
+        wcfg.v16_wrap.enabled = ( active_bion_format_ == bion::BionFormatTag::V16 );
+        wcfg.v16_wrap.tier1_raw_sections = &tier1_raw_sections_;
+        wcfg.v16_wrap.tier1_section_flags = tier1_section_flags_;
+        wcfg.v16_wrap.v16_reserve_bytes = std::max<std::size_t>( kExportReserveBytes, v16_reserve_bytes_ );
+        wcfg.write_fn = test_ckpt_write_fn_;
+        wcfg.write_ctx = test_ckpt_write_ctx_;
+        wcfg.done_fn = &bion_ckpt_done_thunk;
+        wcfg.done_ctx = this;
+        return ckpt_worker_.start( ab_writer_, wcfg, log_ );
+    }
+
     Status BioRuntimeStage::init()
     {
         if ( !cfg_.enabled )
@@ -479,37 +502,20 @@ namespace light_ai::app
             const Status eng_st = init_backend_and_engine();
             if ( !eng_st.ok() )
             {
-                clear_memory_bridge_buffers();
-                core_ipc_.close();
-                close_telemetry_shm();
+                cleanup_init_resources();
                 return eng_st;
             }
         }
         catch ( const std::exception& )
         {
-            clear_memory_bridge_buffers();
-            core_ipc_.close();
-            close_telemetry_shm();
+            cleanup_init_resources();
             throw;
         }
         next_gen_id_ = ab_writer_.active_generation_id();
-        BionCheckpointWorkerConfig wcfg {};
-        wcfg.initial_buf_reserve_bytes = std::max<std::size_t>( kExportReserveBytes, bion_export_buf_.capacity() );
-        wcfg.retry_min_interval_ns = test_ckpt_retry_interval_ns_;
-        wcfg.v16_wrap.enabled = ( active_bion_format_ == bion::BionFormatTag::V16 );
-        wcfg.v16_wrap.tier1_raw_sections = &tier1_raw_sections_;
-        wcfg.v16_wrap.tier1_section_flags = tier1_section_flags_;
-        wcfg.v16_wrap.v16_reserve_bytes = std::max<std::size_t>( kExportReserveBytes, v16_reserve_bytes_ );
-        wcfg.write_fn = test_ckpt_write_fn_;
-        wcfg.write_ctx = test_ckpt_write_ctx_;
-        wcfg.done_fn = &bion_ckpt_done_thunk;
-        wcfg.done_ctx = this;
-        const Status wk_st = ckpt_worker_.start( ab_writer_, wcfg, log_ );
+        const Status wk_st = start_checkpoint_worker();
         if ( !wk_st.ok() )
         {
-            clear_memory_bridge_buffers();
-            core_ipc_.close();
-            close_telemetry_shm();
+            cleanup_init_resources();
             return wk_st;
         }
         static_cast<void>( refresh_wall_clock_gate() );
