@@ -150,6 +150,7 @@ run cannot open `/dev/shm/light_ai_core_ipc_v1` left by the `light-ai-core` serv
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-25 | `PR-VOCOS-01` | Vocos fed with 27 + 16 + 27 mel frames, one `CORE_2` call per 16 hops; NPU `p99` 5.33 ms of 10.67 ms (merge `161333c`) |
 | 2026-12-25 | `PR-PROBE-02..06d` merge | Probe tools, opt-in probe settings in the CPU backend, probe and Vocos tools added to the lint and tidy lists (merge `4145ec6`) |
 | 2026-12-25 | `PR-SMOKE-01` | Voice daemon and stress gate without a KWS model; `tools/vocos_npu_smoke` (merge `edb7899`) |
 | 2026-12-25 | `PR-FIX-06c` | Single-use social reward, `e_ij` kept at zero RPE on CPU, eMMC backup directories and templates |
