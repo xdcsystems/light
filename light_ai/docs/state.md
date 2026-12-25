@@ -5,7 +5,7 @@ every PR.
 
 - **Pre-Bio-AI CV history (`#01-#85`, M1-M6):** archived untouched at [`archive/state_master_m1_m6.md`](archive/state_master_m1_m6.md).
 - **Roadmap & active PR queue:** see [`roadmap.md`](roadmap.md).
-- **Learnability probe measurements (`PR-PROBE-01..06b`):** see [`learnability.md`](learnability.md).
+- **Learnability probe measurements (`PR-PROBE-01..06c`):** see [`learnability.md`](learnability.md).
 
 ## Current Snapshot (`feat/bio-ai`, post-Gate 0 & Wave 7 `PR-W7-01a..06c`, `PR-OPS-01`, `PR-SEC-01`)
 
@@ -125,7 +125,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
-| 2026-12-24 | `PR-PROBE-01..06b` | Learnability probe on a side branch (not merged): P1-P3 pass with Variant V, P4 with context; learning parts 6a and 6b pass on seed 1 (2026-12-25) |
+| 2026-12-24 | `PR-PROBE-01..06c` | Learnability probe on a side branch (not merged): P1-P3 pass with Variant V, P4 with context; learning parts 6a and 6b pass on seed 1, 6c on seed 2 (2026-12-25) |
 | 2026-12-24 | `PR-INT-03` | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter & barge-in) |
 | 2026-12-24 | `PR-INT-02` | Wire `MemoryIndexBridge` into `BioRuntimeStage` (`light_ai`, 0 `libsqlite3`, 2-phase remap IPC) |
 | 2026-12-24 | `PR-INT-01` | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (STN/ACC brake, 0 ABI) |
