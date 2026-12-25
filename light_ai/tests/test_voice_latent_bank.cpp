@@ -964,6 +964,61 @@ std::vector<uint8_t> build_tagged_bank_bytes( const uint32_t slot_count,
     return buf;
 }
 
+Status validate_mock_window_input( WindowSynthMockState& st,
+                                   const uint16_t* const mel_frames_fp16,
+                                   const std::size_t frame_count ) noexcept
+{
+    for ( std::size_t i = 0u; i < frame_count * kLatentMelBins; ++i )
+    {
+        if ( !std::isfinite( fp16_to_float( mel_frames_fp16[i] ) ) )
+        {
+            st.saw_non_finite_input = true;
+            return make_status( Errc::Invalid, "mock_vocos_window_synth non-finite input" );
+        }
+    }
+
+    const uint32_t start_frame =
+        static_cast<uint32_t>( std::lround( fp16_to_float( mel_frames_fp16[( 27u * kLatentMelBins ) + 1u] ) ) );
+    for ( std::size_t t = 0u; t < frame_count; ++t )
+    {
+        const float slot_tag = fp16_to_float( mel_frames_fp16[t * kLatentMelBins] );
+        const float frame_tag = fp16_to_float( mel_frames_fp16[( t * kLatentMelBins ) + 1u] );
+        if ( static_cast<uint32_t>( std::lround( slot_tag ) ) != ( st.expected_slot + 1u ) )
+            st.saw_neighbor_leak = true;
+        const int64_t rel = static_cast<int64_t>( start_frame ) - 27LL + static_cast<int64_t>( t );
+        const int64_t exp_f = std::clamp<int64_t>( rel, 0LL, static_cast<int64_t>( st.expected_phrase_len - 1u ) );
+        if ( static_cast<int64_t>( std::lround( frame_tag ) ) != exp_f )
+            st.saw_bad_clamp = true;
+    }
+    return {};
+}
+
+void fill_mock_window_output( WindowSynthMockState& st,
+                              const uint16_t* const mel_frames_fp16,
+                              const std::size_t out_n,
+                              uint16_t* const out_mag_fp16,
+                              uint16_t* const out_phase_fp16 ) noexcept
+{
+    for ( std::size_t n = 0u; n < out_n; ++n )
+    {
+        const std::size_t src_t = 27u + n;
+        const float slot_tag = fp16_to_float( mel_frames_fp16[src_t * kLatentMelBins] );
+        const float frame_tag = fp16_to_float( mel_frames_fp16[( src_t * kLatentMelBins ) + 1u] );
+        st.center_slot_history.push_back( static_cast<uint32_t>( std::lround( slot_tag ) ) );
+        st.center_frame_history.push_back( static_cast<uint32_t>( std::lround( frame_tag ) ) );
+        const float mag_val = -2.0f + ( 0.25f * slot_tag );
+        const uint16_t mag_h = float_to_fp16( mag_val );
+        const uint16_t phase_h = float_to_fp16( 0.0f );
+        for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
+        {
+            out_mag_fp16[( n * kVocosFreqBins ) + k] = mag_h;
+            out_phase_fp16[( n * kVocosFreqBins ) + k] = phase_h;
+        }
+    }
+    if ( st.inject_non_finite_output )
+        out_mag_fp16[0] = kFp16QuietNan;
+}
+
 Status mock_vocos_window_synth( void* const ctx,
                                 const uint16_t* const mel_frames_fp16,
                                 const std::size_t frame_count,
@@ -986,50 +1041,14 @@ Status mock_vocos_window_synth( void* const ctx,
     if ( out_mag_elems < ( out_n * kVocosFreqBins ) || out_phase_elems < ( out_n * kVocosFreqBins ) )
         return make_status( Errc::Invalid, "mock_vocos_window_synth bad output elems" );
 
-    for ( std::size_t i = 0u; i < frame_count * kLatentMelBins; ++i )
-    {
-        if ( !std::isfinite( fp16_to_float( mel_frames_fp16[i] ) ) )
-        {
-            st->saw_non_finite_input = true;
-            return make_status( Errc::Invalid, "mock_vocos_window_synth non-finite input" );
-        }
-    }
-
-    const uint32_t start_frame =
-        static_cast<uint32_t>( std::lround( fp16_to_float( mel_frames_fp16[( 27u * kLatentMelBins ) + 1u] ) ) );
-    for ( std::size_t t = 0u; t < frame_count; ++t )
-    {
-        const float slot_tag = fp16_to_float( mel_frames_fp16[t * kLatentMelBins] );
-        const float frame_tag = fp16_to_float( mel_frames_fp16[( t * kLatentMelBins ) + 1u] );
-        if ( static_cast<uint32_t>( std::lround( slot_tag ) ) != ( st->expected_slot + 1u ) )
-            st->saw_neighbor_leak = true;
-        const int64_t rel = static_cast<int64_t>( start_frame ) - 27LL + static_cast<int64_t>( t );
-        const int64_t exp_f = std::clamp<int64_t>( rel, 0LL, static_cast<int64_t>( st->expected_phrase_len - 1u ) );
-        if ( static_cast<int64_t>( std::lround( frame_tag ) ) != exp_f )
-            st->saw_bad_clamp = true;
-    }
+    const Status in_st = validate_mock_window_input( *st, mel_frames_fp16, frame_count );
+    if ( !in_st.ok() )
+        return in_st;
 
     if ( st->fail_on_call != 0u && st->calls == st->fail_on_call )
         return make_status( Errc::Failed, "mock_vocos_window_synth injected failure" );
 
-    for ( std::size_t n = 0u; n < out_n; ++n )
-    {
-        const std::size_t src_t = 27u + n;
-        const float slot_tag = fp16_to_float( mel_frames_fp16[src_t * kLatentMelBins] );
-        const float frame_tag = fp16_to_float( mel_frames_fp16[( src_t * kLatentMelBins ) + 1u] );
-        st->center_slot_history.push_back( static_cast<uint32_t>( std::lround( slot_tag ) ) );
-        st->center_frame_history.push_back( static_cast<uint32_t>( std::lround( frame_tag ) ) );
-        const float mag_val = -2.0f + ( 0.25f * slot_tag );
-        const uint16_t mag_h = float_to_fp16( mag_val );
-        const uint16_t phase_h = float_to_fp16( 0.0f );
-        for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
-        {
-            out_mag_fp16[( n * kVocosFreqBins ) + k] = mag_h;
-            out_phase_fp16[( n * kVocosFreqBins ) + k] = phase_h;
-        }
-    }
-    if ( st->inject_non_finite_output )
-        out_mag_fp16[0] = kFp16QuietNan;
+    fill_mock_window_output( *st, mel_frames_fp16, out_n, out_mag_fp16, out_phase_fp16 );
     return {};
 }
 

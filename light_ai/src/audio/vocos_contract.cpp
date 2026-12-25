@@ -153,6 +153,74 @@ Status validate_vocos_context_window_contract( const rknn_tensor::TensorAttrDesc
     return {};
 }
 
+Status validate_vocos_single_frame_split_outputs( const rknn_tensor::TensorAttrDesc* const out_descs,
+                                                  VocosIoContract& next ) noexcept
+{
+    const Status o0_st = validate_exact_packed_tensor(
+        out_descs[0], static_cast<uint32_t>( kVocosFreqBins ), false, next.expected_out0_bytes );
+    if ( !o0_st.ok() )
+        return o0_st;
+    const Status o1_st = validate_exact_packed_tensor(
+        out_descs[1], static_cast<uint32_t>( kVocosFreqBins ), false, next.expected_out1_bytes );
+    if ( !o1_st.ok() )
+        return o1_st;
+    next.out0_n_dims = out_descs[0].n_dims;
+    next.out0_dims = out_descs[0].dims;
+    next.out1_n_dims = out_descs[1].n_dims;
+    next.out1_dims = out_descs[1].dims;
+    next.out0_dtype = out_descs[0].type;
+    next.out1_dtype = out_descs[1].type;
+    next.out_layout = VocosOutputLayout::SplitTwoTensors;
+    return {};
+}
+
+Status validate_vocos_single_frame_packed_output( const rknn_tensor::TensorAttrDesc& out_desc,
+                                                  VocosIoContract& next ) noexcept
+{
+    const Status packed_st = validate_exact_packed_tensor(
+        out_desc, static_cast<uint32_t>( 2u * kVocosFreqBins ), true, next.expected_out0_bytes );
+    if ( !packed_st.ok() )
+        return packed_st;
+    next.expected_out1_bytes = 0u;
+    next.out0_n_dims = out_desc.n_dims;
+    next.out0_dims = out_desc.dims;
+    next.out1_n_dims = 0u;
+    next.out0_dtype = out_desc.type;
+    next.out1_dtype = out_desc.type;
+    next.out_layout = VocosOutputLayout::PackedSingleTensor;
+    return {};
+}
+
+Status validate_vocos_single_frame_contract( const rknn_tensor::TensorAttrDesc& in_desc,
+                                             const rknn_tensor::TensorAttrDesc* const out_descs,
+                                             const std::size_t out_count,
+                                             VocosIoContract& out_contract ) noexcept
+{
+    std::size_t in_bytes = 0u;
+    const Status in_st =
+        validate_exact_packed_tensor( in_desc, static_cast<uint32_t>( kLatentMelBins ), false, in_bytes );
+    if ( !in_st.ok() )
+        return in_st;
+
+    VocosIoContract next {};
+    next.input_frames = 1u;
+    next.output_frames = 1u;
+    next.expected_in_bytes = in_bytes;
+    next.in_n_dims = in_desc.n_dims;
+    next.in_dims = in_desc.dims;
+    next.in_dtype = in_desc.type;
+    next.mode = VocosModelMode::SingleFrame;
+
+    const Status out_st = ( out_count == 2u ) ? validate_vocos_single_frame_split_outputs( out_descs, next )
+                                              : validate_vocos_single_frame_packed_output( out_descs[0], next );
+    if ( !out_st.ok() )
+        return out_st;
+
+    next.valid = true;
+    out_contract = next;
+    return {};
+}
+
 float read_vocos_elem( const uint8_t* const base,
                        const std::size_t idx,
                        const rknn_tensor::TensorDType dtype ) noexcept
@@ -234,6 +302,31 @@ Status validate_window_output_values( const uint8_t* const out0,
     return {};
 }
 
+void write_window_output_frames( const uint8_t* const out0,
+                                 const rknn_tensor::TensorDType dtype,
+                                 const std::size_t out_n,
+                                 const bool silent,
+                                 const float log_gain,
+                                 uint16_t* const out_mag_fp16,
+                                 uint16_t* const out_phase_fp16 ) noexcept
+{
+    for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
+    {
+        const std::size_t mag_row = k * out_n;
+        const std::size_t phase_row = ( kVocosFreqBins + k ) * out_n;
+        for ( std::size_t n = 0u; n < out_n; ++n )
+        {
+            const float mag_raw = read_vocos_elem( out0, mag_row + n, dtype );
+            const float phase_raw = read_vocos_elem( out0, phase_row + n, dtype );
+            const float mag_adj = silent ? kVocosMagClampMin : ( mag_raw + log_gain );
+            const float mag_clamped = std::clamp( mag_adj, kVocosMagClampMin, kVocosMagClampMax );
+            const std::size_t dst_idx = ( n * kVocosFreqBins ) + k;
+            out_mag_fp16[dst_idx] = float_to_fp16( mag_clamped );
+            out_phase_fp16[dst_idx] = float_to_fp16( phase_raw );
+        }
+    }
+}
+
 Status resolve_vocos_phase_base( const VocosIoContract& contract,
                                  const uint8_t* const out0,
                                  const std::size_t out0_bytes,
@@ -289,57 +382,7 @@ Status validate_vocos_io_contract( const rknn_tensor::TensorAttrDesc& in_desc,
         return validate_vocos_context_window_contract( in_desc, out_descs[0], out_contract );
     }
 
-    std::size_t in_bytes = 0u;
-    const Status in_st =
-        validate_exact_packed_tensor( in_desc, static_cast<uint32_t>( kLatentMelBins ), false, in_bytes );
-    if ( !in_st.ok() )
-        return in_st;
-
-    VocosIoContract next {};
-    next.input_frames = 1u;
-    next.output_frames = 1u;
-    next.expected_in_bytes = in_bytes;
-    next.in_n_dims = in_desc.n_dims;
-    next.in_dims = in_desc.dims;
-    next.in_dtype = in_desc.type;
-    next.mode = VocosModelMode::SingleFrame;
-
-    if ( out_count == 2u )
-    {
-        const Status o0_st = validate_exact_packed_tensor(
-            out_descs[0], static_cast<uint32_t>( kVocosFreqBins ), false, next.expected_out0_bytes );
-        if ( !o0_st.ok() )
-            return o0_st;
-        const Status o1_st = validate_exact_packed_tensor(
-            out_descs[1], static_cast<uint32_t>( kVocosFreqBins ), false, next.expected_out1_bytes );
-        if ( !o1_st.ok() )
-            return o1_st;
-        next.out0_n_dims = out_descs[0].n_dims;
-        next.out0_dims = out_descs[0].dims;
-        next.out1_n_dims = out_descs[1].n_dims;
-        next.out1_dims = out_descs[1].dims;
-        next.out0_dtype = out_descs[0].type;
-        next.out1_dtype = out_descs[1].type;
-        next.out_layout = VocosOutputLayout::SplitTwoTensors;
-        next.valid = true;
-        out_contract = next;
-        return {};
-    }
-
-    const Status packed_st = validate_exact_packed_tensor(
-        out_descs[0], static_cast<uint32_t>( 2u * kVocosFreqBins ), true, next.expected_out0_bytes );
-    if ( !packed_st.ok() )
-        return packed_st;
-    next.expected_out1_bytes = 0u;
-    next.out0_n_dims = out_descs[0].n_dims;
-    next.out0_dims = out_descs[0].dims;
-    next.out1_n_dims = 0u;
-    next.out0_dtype = out_descs[0].type;
-    next.out1_dtype = out_descs[0].type;
-    next.out_layout = VocosOutputLayout::PackedSingleTensor;
-    next.valid = true;
-    out_contract = next;
-    return {};
+    return validate_vocos_single_frame_contract( in_desc, out_descs, out_count, out_contract );
 }
 
 Status pack_vocos_mel_frame( const VocosIoContract& contract,
@@ -490,21 +533,7 @@ Status unpack_vocos_mag_phase_window( const VocosIoContract& contract,
     if ( !val_st.ok() )
         return val_st;
 
-    for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
-    {
-        const std::size_t mag_row = k * out_n;
-        const std::size_t phase_row = ( kVocosFreqBins + k ) * out_n;
-        for ( std::size_t n = 0u; n < out_n; ++n )
-        {
-            const float mag_raw = read_vocos_elem( out0, mag_row + n, contract.out0_dtype );
-            const float phase_raw = read_vocos_elem( out0, phase_row + n, contract.out0_dtype );
-            const float mag_adj = silent ? kVocosMagClampMin : ( mag_raw + log_gain );
-            const float mag_clamped = std::clamp( mag_adj, kVocosMagClampMin, kVocosMagClampMax );
-            const std::size_t dst_idx = ( n * kVocosFreqBins ) + k;
-            out_mag_fp16[dst_idx] = float_to_fp16( mag_clamped );
-            out_phase_fp16[dst_idx] = float_to_fp16( phase_raw );
-        }
-    }
+    write_window_output_frames( out0, contract.out0_dtype, out_n, silent, log_gain, out_mag_fp16, out_phase_fp16 );
     return {};
 }
 
