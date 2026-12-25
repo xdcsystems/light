@@ -1572,7 +1572,7 @@ namespace biocore
                                                      const bool allow_quarantined,
                                                      std::vector<uint8_t>& out_bytes ) const
     {
-        // Fail closed with zero mutation: out_bytes is replaced via std::move( tmp ) only on full success.
+        // Fail closed: validates before touching out_bytes, reuses capacity in place (zero RT alloc), clears on error.
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore cannot export uninitialized state" );
@@ -1624,28 +1624,34 @@ namespace biocore
             offset = bion::align_up_64( offset + sec_lens[i] );
         }
         hdr.total_file_bytes = offset;
-        std::vector<uint8_t> tmp;
+        const size_t total_len = static_cast<size_t>( offset );
         try
         {
-            tmp.assign( static_cast<size_t>( offset ), 0u );
+            if ( out_bytes.capacity() < total_len )
+            {
+                out_bytes.reserve( total_len );
+            }
+            out_bytes.resize( total_len );
         }
         catch ( const std::bad_alloc& )
         {
-            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );  // out_bytes stays untouched
+            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );
         }
+        std::memset( out_bytes.data(), 0, total_len );
 
-        if ( !write_bion_sections( hdr, contract, tmp ) )
+        if ( !write_bion_sections( hdr, contract, out_bytes ) )
         {
+            out_bytes.clear();
             return make_status( Errc::Invalid, "biocore .bion v15 section serialization failed" );
         }
 
-        const Status fin = bion::finalize_header_v15( hdr, tmp.data(), offset );
+        const Status fin = bion::finalize_header_v15( hdr, out_bytes.data(), offset );
         if ( !fin.ok() )
         {
+            out_bytes.clear();
             return fin;
         }
-        std::memcpy( tmp.data(), &hdr, sizeof( hdr ) );
-        out_bytes = std::move( tmp );
+        std::memcpy( out_bytes.data(), &hdr, sizeof( hdr ) );
         return {};
     }
 

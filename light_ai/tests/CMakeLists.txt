@@ -175,6 +175,7 @@ add_executable(light_ai_tests
     test_training_p2_curator.cpp
     test_telemetry.cpp
     test_bio_runtime_stage.cpp
+    test_bion_checkpoint_worker.cpp
     test_thermal_sysfs.cpp
     test_meminfo_preflight.cpp
     test_vision_telemetry_tracker.cpp
@@ -225,6 +226,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/bio_runtime_stage.cpp
+    ${LIGHT_AI_ROOT}/src/app/bion_checkpoint_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
@@ -322,6 +324,8 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_vision_latent_sdr.cpp
     test_vocos_contract.cpp
     test_voice_backup_worker.cpp
+    test_bio_runtime_stage.cpp
+    test_bion_checkpoint_worker.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
@@ -345,7 +349,14 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp
+    ${LIGHT_AI_ROOT}/src/app/bio_runtime_stage.cpp
+    ${LIGHT_AI_ROOT}/src/app/bion_checkpoint_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
+    ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
+    ${LIGHT_AI_ROOT}/src/sys/core_ipc_shm.cpp
+    ${LIGHT_AI_ROOT}/src/audio/curiosity_client.cpp
+    ${LIGHT_AI_ROOT}/modules/telemetry/shm_reader.cpp
+    ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
@@ -358,13 +369,14 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
 target_include_directories(light_ai_tests_tsan PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${LIGHT_AI_ROOT}/include
+    ${LIGHT_AI_ROOT}/modules/telemetry
 )
 target_compile_options(light_ai_tests_tsan PRIVATE -Wall -Wextra -fsanitize=thread -O1 -g)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     target_compile_options(light_ai_tests_tsan PRIVATE -march=armv8.2-a+dotprod+fp16+crc+rcpc+crypto)
 endif()
 target_link_options(light_ai_tests_tsan PRIVATE -fsanitize=thread)
-target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads rt ${CMAKE_DL_LIBS})
 # BioEngine threads suite: the biocore sources are compiled into the TSan binary itself (instrumented), with the
 # CPU flavour (BIOCORE_ENABLE_OPENCL=0) and the project FP flags; never linked against light_ai::biocore_cpu.
 foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend bion_ab_writer bio_backend
