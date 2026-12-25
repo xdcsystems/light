@@ -13,19 +13,7 @@ Anyone can reproduce the system using documented off-the-shelf hardware and the 
 
 ## Architecture & Design Philosophy
 
-```text
- [Tier 1: Real-Time MCU]           [Tier 2: Home Router Hub]             [Tier 3: Edge AI Brain ("Butler")]
-  ESP32 + BH1750 (~$6)              OpenWrt MIPS Router (~$15)            RK3588 ARM64 NPU SBC (~$100-150)
-  light_sensor/                     light_control/ + LuCI Web GUI         light_ai/
-  - Zero heap/static allocs  --UDP--> - Non-blocking UDP :5005    <--LAN--> - Zero-copy dma-buf (0 OpenCV/GSt)
-  - Zero raw pointers                 - UBus API + UCI settings             - V4L2/RTSP -> MPP -> RGA3 -> RKNN
-  - Real-time lux sensing             - Scenes & brightness curves          - YOLOv5s INT8 + async OSNet Re-ID
-                                      - Local Tuya v3.3 (AES-128)           - Mali G610 GLES -> MPP H.264
-                                        (no Tuya cloud)                     - 66.1 FPS (3-cam 2x2 + Re-ID)
-                                              |
-                                              v
-                                     Local Smart Dimmers / Lights
-```
+![light architecture: light_sensor (ESP32 + BH1750) sends lux over UDP port 5005 to light_control on an OpenWrt router, which drives smart dimmers over the local Tuya v3.3 protocol; light_ai on an RK3588 board processes camera video, and its link to the hub is planned](docs/images/architecture.svg)
 
 ### Engineering & BOM Trade-Off Matrix
 
