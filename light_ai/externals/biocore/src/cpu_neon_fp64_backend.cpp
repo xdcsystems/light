@@ -588,6 +588,7 @@ namespace biocore
             return;
         }
         const double rpe = std::clamp( raw_rpe, -kDaDeltaClampAbs, kDaDeltaClampAbs );
+        const bool consume_elig = ( rpe != 0.0 );
         for ( uint16_t s = 0u; s < active_synapses_; ++s )
         {
             if ( !is_bit_set( syn_active_.data(), s ) )
@@ -598,7 +599,13 @@ namespace biocore
             w_curr_[s] = da_apply( w_curr_[s], e_ij_[s], rpe, kDaStdpLearnRate, kWeightMin, kWeightMax, da_stdp_gate,
                                    syn_type_from_byte( syn_type_[s] ) );
             w_late_[s] = ( 0.999 * w_late_[s] ) + ( 0.001 * w_curr_[s] );
-            e_ij_[s] = 0.0;
+            // Intentional divergence from Mali biocore_slow_stdp (kernels/biocore_step.cl:1035), which still
+            // zeroes e_ij unconditionally when da_stdp_gate != 0 even at da_delta == 0. CPU preserves e_ij
+            // until a non-zero RPE arrives (PR-FIX-06c, H16); w_late smoothing stays unconditional.
+            if ( consume_elig )
+            {
+                e_ij_[s] = 0.0;
+            }
             tel.flags |= weight_invariant_flags( w_curr_[s] ) | weight_invariant_flags( w_late_[s] );
         }
     }

@@ -253,6 +253,7 @@ namespace biocore
             uint64_t pm_staging_step_idx_ { 0uLL };            // guarded by pm_slot_state_ 4-state FSM
             core::AuditLog* audit_log_ { nullptr };            // non-owning; guarded by commit_mutex_
             double pending_social_da_ { 0.0 };                 // guarded by commit_mutex_
+            double pending_social_bg_applied_da_ { 0.0 };      // guarded by commit_mutex_
             bool has_pending_social_da_ { false };             // guarded by commit_mutex_
         };
     }  // namespace BIOCORE_FLAVOUR_NS
