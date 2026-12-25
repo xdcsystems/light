@@ -516,3 +516,35 @@ target_include_directories(light-ai-voice SYSTEM PRIVATE ${RKNN_API_INCLUDE_DIR}
 target_link_libraries(light-ai-voice PRIVATE ${RKNN_RT_LIBRARY} pthread rt dl)
 target_compile_options(light-ai-voice PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 target_link_options(light-ai-voice PRIVATE "-Wl,-Map=${CMAKE_BINARY_DIR}/light-ai-voice.map")
+
+# Vocos RKNN NPU CORE_2 standalone smoke bench (PR-SMOKE-01): A55 pinned, reuses VoiceNpuStage + VocosRknnBackend + VocosIstft
+execute_process(
+    COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    RESULT_VARIABLE _vocos_git_rc
+    OUTPUT_VARIABLE _vocos_git_commit
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT _vocos_git_rc EQUAL 0 OR NOT _vocos_git_commit)
+    set(_vocos_git_commit "unknown")
+endif()
+add_executable(vocos_npu_smoke
+    tools/vocos_npu_smoke.cpp
+    src/audio/voice_npu_stage.cpp
+    src/audio/voice_rknn_backend.cpp
+    src/audio/vocos_contract.cpp
+    src/audio/vocos_istft.cpp
+    src/audio/vocos_rknn_backend.cpp
+    src/npu/rknn_engine.cpp
+    src/sys/cpu_affinity.cpp
+    src/sys/meminfo_preflight.cpp
+    src/core/status.cpp
+)
+target_compile_definitions(vocos_npu_smoke PRIVATE
+    LIGHT_AI_BUILD_COMMIT="${_vocos_git_commit}"
+)
+target_include_directories(vocos_npu_smoke PRIVATE include tools)
+target_include_directories(vocos_npu_smoke SYSTEM PRIVATE ${RKNN_API_INCLUDE_DIR})
+target_link_libraries(vocos_npu_smoke PRIVATE ${RKNN_RT_LIBRARY} pthread rt dl)
+target_compile_options(vocos_npu_smoke PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})

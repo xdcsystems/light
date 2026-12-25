@@ -933,4 +933,12 @@ bool validate_voice_backup_config( const VoiceDaemonConfig& cfg, const Log& log 
     return false;
 }
 
+bool apply_voice_kws_model_option( const std::string_view value, VoiceNpuConfig& cfg )
+{
+    if ( value.empty() )
+        return false;
+    cfg.kws_model_path = std::string( value );
+    return true;
+}
+
 }  // namespace light_ai::audio

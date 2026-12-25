@@ -100,8 +100,8 @@ uint32_t map_dialog_fsm( const light_ai::audio::VoiceState st ) noexcept
 
 void print_usage( std::ostream& os )
 {
-    os << "Usage: light-ai-voice --kws-model <path> [options]\n"
-       << "  --kws-model <path>        Always-on KWS .rknn model (required, pinned to NPU CORE_2)\n"
+    os << "Usage: light-ai-voice [--kws-model <path>] [options]\n"
+       << "  --kws-model <path>        Optional always-on KWS .rknn model (omit to disable KWS; NPU CORE_2)\n"
        << "  --asr-model <path>        Lazy-loaded ASR INT8 .rknn model (MemAvailable >= 1000 MiB)\n"
        << "  --tts-model <path>        Lazy-loaded TTS .rknn model (MemAvailable >= 1000 MiB)\n"
        << "  --device <alsa_dev>       ALSA capture device (default: auto)\n"
@@ -241,8 +241,7 @@ bool parse_value_option( std::string_view arg, std::string_view value, VoiceDaem
 {
     if ( arg == "--kws-model" )
     {
-        cfg.npu.kws_model_path = std::string( value );
-        return true;
+        return light_ai::audio::apply_voice_kws_model_option( value, cfg.npu );
     }
     if ( arg == "--asr-model" )
     {
@@ -729,7 +728,8 @@ int run_voice_runtime( VoiceDaemonConfig& cfg, SignalWaiter& waiter, const StopF
     light_ai::audio::KwsMelWindowRing kws_window;
     if ( npu.kws_disabled() )
     {
-        log.warn() << "light-ai-voice: running without always-on KWS (disabled at startup)\n";
+        if ( !cfg.npu.kws_model_path.empty() )
+            log.warn() << "light-ai-voice: running without always-on KWS (disabled at startup)\n";
     }
     else
     {
