@@ -35,3 +35,32 @@ The latency column applies to live input. `VoiceLatentBank` holds whole phrases 
 
 The one-frame model is suitable for checking load, speed and unload on the NPU, not for speech. Limits: one speaker, one sample, no
 listening test, no NPU timing. Context input needs a new `VocosIoContract` and a decision before Producer A starts speaking (`PR-INT-05`).
+
+## Full Context Gives Whole-Phrase Quality
+
+Measured on x86 on 2026-12-25, eight LibriTTS-R speakers (one phrase each, 3.3-6.2 s, English), same PESQ-WB method, reference is the
+original recording, edge frames repeated at both ends of a phrase:
+
+| Frames sent (past / future) | Mean PESQ-WB | Lowest | Highest |
+|---|---|---|---|
+| Whole phrase | 3.62 | 2.95 | 4.09 |
+| 0 / 0 | 1.23 | 1.12 | 1.32 |
+| 4 / 4 | 1.93 | 1.49 | 2.40 |
+| 8 / 8 | 2.52 | 2.00 | 3.18 |
+| 16 / 4 | 2.48 | 1.74 | 3.06 |
+| 16 / 8 | 2.92 | 2.39 | 3.52 |
+| 12 / 12 | 3.06 | 2.66 | 3.42 |
+| 27 / 27 | 3.64 | 3.07 | 4.09 |
+
+27 frames per side is the whole receptive field of the network (nine convolutions of width 7), so the result matches whole-phrase
+synthesis (largest output difference `0.0002`). One call can return `N` frames for `54 + N` input frames, which spreads the cost of the
+context. Converted with the same toolkit and settings, input `[1, 100, 54 + N]`, output `[1, 1026, N]`:
+
+| `N` | Input frames per output frame | Audio per call | Simulator vs PyTorch (log-magnitude / phase) | SHA-256 |
+|---|---|---|---|---|
+| 8 | 7.8 | 85 ms | 0.015 / 0.083 | `d16aad7f2f0f744d3c8dead40137ddb8095512f602b8324d219e95e4f6d41379` |
+| 16 | 4.4 | 171 ms | 0.020 / 0.111 | `ccfcf4ec91ae0f02da063c7abd066f2037968c19d9d7ba714f861bb9d0a30f2b` |
+| 32 | 2.7 | 341 ms | 0.020 / 0.111 | `a0cf5efe1e5ccf0c9d0228806490633e643356ea0ddd067407719985b979005d` |
+
+These files do not fit the current one-frame contract; `PR-VOCOS-01` adds it. NPU time per call is not measured yet and decides `N`.
+No listening test and no Russian speech yet.
