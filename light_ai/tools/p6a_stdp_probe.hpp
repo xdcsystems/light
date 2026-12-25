@@ -2000,7 +2000,8 @@ inline void write_learning_run_json( std::ostream& os, const LearningRunReport& 
        << R"(,"completed":)" << learnability_probe::json_bool( lr.completed )
        << R"(,"aborted_early":)" << learnability_probe::json_bool( lr.aborted_early )
        << R"(,"ref_1000_checked":)" << learnability_probe::json_bool( lr.ref_1000_checked )
-       << R"(,"ref_1000_matched":)" << learnability_probe::json_bool( lr.ref_1000_matched )
+       << R"(,"ref_1000_matched":)"
+       << ( lr.ref_1000_checked ? learnability_probe::json_bool( lr.ref_1000_matched ) : R"("NOT_RUN")" )
        << R"(,"eval_0":)";
     write_eval_point_json( os, lr.eval_0 );
     os << R"(,"eval_end":)";

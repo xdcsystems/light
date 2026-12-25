@@ -19,6 +19,7 @@
 #include "learnability_probe_lib.hpp"
 #include "p4_context_probe.hpp"
 #include "p6a_stdp_probe.hpp"
+#include "p6d_random_probe.hpp"
 #include "suites.hpp"
 
 namespace
@@ -1599,6 +1600,7 @@ void test_p6c_seed2_and_cli_mode_flags( TestRun& t )
     p6a_stdp_probe::format_p6a_json( r6c, cfg_6c, meta_6c, jos_6c );
     const std::string j6c = jos_6c.str();
     CHECK( t, is_valid_json( j6c ) );
+    CHECK( t, jos_6c.str().find( R"("ref_1000_matched":"NOT_RUN")" ) != std::string::npos );
     CHECK( t, j6c.find( R"("probe": "PR-PROBE-06c-seed2")" ) != std::string::npos );
     std::ostringstream tos_6c;
     p6a_stdp_probe::format_p6a_text( tos_6c, r6c, cfg_6c, meta_6c );
@@ -1612,6 +1614,184 @@ void test_p6c_seed2_and_cli_mode_flags( TestRun& t )
     CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, false, true ), 2 );
     CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( false, true, true ), 2 );
     CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, true, true ), 2 );
+}
+
+
+void test_p6d_da_sign_determinism( TestRun& t )
+{
+    uint64_t rng_a = p6d_random_probe::derive_p6d_da_sign_seed( p6a_stdp_probe::kDefaultMasterSeed );
+    uint64_t rng_b = p6d_random_probe::derive_p6d_da_sign_seed( p6a_stdp_probe::kDefaultMasterSeed );
+    uint64_t rng_2 = p6d_random_probe::derive_p6d_da_sign_seed( p6a_stdp_probe::kP6cSeed2MasterSeed );
+    uint32_t pos_a = 0u;
+    uint32_t neg_a = 0u;
+    uint32_t pos_b = 0u;
+    uint32_t neg_b = 0u;
+    uint32_t pos_2 = 0u;
+    uint32_t neg_2 = 0u;
+    uint32_t diff_seed2 = 0u;
+    for ( uint32_t i = 0u; i < 64u; ++i )
+    {
+        const double va = p6d_random_probe::draw_random_da( rng_a, 0.25, pos_a, neg_a );
+        const double vb = p6d_random_probe::draw_random_da( rng_b, 0.25, pos_b, neg_b );
+        const double v2 = p6d_random_probe::draw_random_da( rng_2, 0.25, pos_2, neg_2 );
+        CHECK_EQ( t, va, vb );
+        CHECK( t, std::fabs( va ) == 0.25 );
+        if ( va != v2 )
+        {
+            ++diff_seed2;
+        }
+    }
+    CHECK_EQ( t, pos_a, pos_b );
+    CHECK_EQ( t, neg_a, neg_b );
+    CHECK_EQ( t, pos_a + neg_a, 64u );
+    CHECK( t, pos_a > 0u && neg_a > 0u );
+    CHECK( t, pos_2 > 0u && neg_2 > 0u );
+    CHECK( t, diff_seed2 > 0u );
+}
+
+void test_p6d_da_situation_independence( TestRun& t )
+{
+    uint64_t rng_ab = p6d_random_probe::derive_p6d_da_sign_seed( p6a_stdp_probe::kDefaultMasterSeed );
+    uint64_t rng_ba = p6d_random_probe::derive_p6d_da_sign_seed( p6a_stdp_probe::kDefaultMasterSeed );
+    p6d_random_probe::RandomDaCounts c_ab {};
+    p6d_random_probe::RandomDaCounts c_ba {};
+    for ( uint32_t p = 0u; p < 200u; ++p )
+    {
+        const double da_ab_0 = p6d_random_probe::draw_random_da( rng_ab, 0.25, c_ab.a_pos, c_ab.a_neg );
+        const double da_ab_1 = p6d_random_probe::draw_random_da( rng_ab, 0.25, c_ab.b_pos, c_ab.b_neg );
+        const double da_ba_0 = p6d_random_probe::draw_random_da( rng_ba, 0.25, c_ba.b_pos, c_ba.b_neg );
+        const double da_ba_1 = p6d_random_probe::draw_random_da( rng_ba, 0.25, c_ba.a_pos, c_ba.a_neg );
+        CHECK_EQ( t, da_ab_0, da_ba_0 );
+        CHECK_EQ( t, da_ab_1, da_ba_1 );
+    }
+    CHECK_EQ( t, c_ab.a_pos + c_ab.a_neg, 200u );
+    CHECK_EQ( t, c_ab.b_pos + c_ab.b_neg, 200u );
+    CHECK( t, c_ab.a_pos > 50u && c_ab.a_pos < 150u );
+    CHECK( t, c_ab.b_pos > 50u && c_ab.b_pos < 150u );
+}
+
+void test_p6d_input_parity_vs_forward( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+
+    const uint64_t ms = p6a_stdp_probe::kDefaultMasterSeed;
+    const p6a_stdp_probe::P6aSeeds seeds = p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, ms );
+    const uint64_t da_seed = p6d_random_probe::derive_p6d_da_sign_seed( ms );
+    CHECK( t, da_seed != seeds.fwd_rng );
+    CHECK( t, da_seed != seeds.fwd_async );
+
+    p6d_random_probe::P6dConfig cfg = p6d_random_probe::make_default_p6d_config();
+    cfg.base.base.warmup_ticks = 100u;
+    cfg.base.train_pairs = 2u;
+    cfg.base.eval_trials_per_sit = 2u;
+    cfg.base.eval_checkpoints = { 0u, 2u };
+
+    p6d_random_probe::P6dSeedReport s_rand {};
+    bool to_r = false;
+    CHECK( t, p6d_random_probe::run_p6d_seed_branch(
+                  gen0_bytes, 0x2026122400000001uLL, layout, cfg, "seed1", ms, PerfClock::now(), to_r, s_rand ).ok() );
+
+    p6a_stdp_probe::LearningRunReport fwd_rep {};
+    bool to_f = false;
+    bool ab_f = false;
+    CHECK( t, p6a_stdp_probe::run_learning_branch(
+                  gen0_bytes, layout, cfg.base, seeds, "forward", p6a_stdp_probe::kDaPos, p6a_stdp_probe::kDaNeg,
+                  seeds.fwd_rng, seeds.fwd_async, PerfClock::now(), to_f, ab_f, nullptr, fwd_rep ).ok() );
+
+    CHECK_EQ( t, s_rand.seeds.fwd_rng, seeds.fwd_rng );
+    CHECK_EQ( t, s_rand.seeds.fwd_async, seeds.fwd_async );
+    CHECK_EQ( t, s_rand.run.eval_0.weights_hash, fwd_rep.eval_0.weights_hash );
+    CHECK_EQ( t, s_rand.run.eval_0.input_spikes_a.mean, fwd_rep.eval_0.input_spikes_a.mean );
+    CHECK_EQ( t, s_rand.run.eval_0.input_spikes_b.mean, fwd_rep.eval_0.input_spikes_b.mean );
+    CHECK_EQ( t, s_rand.run.eval_end.input_spikes_a.mean, fwd_rep.eval_end.input_spikes_a.mean );
+    CHECK_EQ( t, s_rand.run.eval_end.input_spikes_b.mean, fwd_rep.eval_end.input_spikes_b.mean );
+}
+
+p6d_random_probe::P6dSeedReport make_synthetic_p6d_seed( const double gap, const double resp, const bool completed )
+{
+    p6d_random_probe::P6dSeedReport s {};
+    s.run.completed = completed;
+    s.run.eval_end.weight_gap_a_minus_b = gap;
+    s.run.eval_end.paired_diff_change.change = resp;
+    s.silence.completed = completed;
+    s.silence.passed = completed;
+    s.runaway_completed = completed;
+    s.runaway.any_runaway = false;
+    s.timed_out = !completed;
+    return s;
+}
+
+void test_p6d_o4_thresholds_and_conjunction( TestRun& t )
+{
+    p6d_random_probe::P6dReport rep {};
+    rep.seed1 = make_synthetic_p6d_seed( 0.006, -0.04, true );
+    rep.seed2 = make_synthetic_p6d_seed( -0.006, 0.04, true );
+    p6d_random_probe::finalize_p6d_verdict( rep );
+    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "PASS" ) );
+    CHECK_EQ( t, rep.criteria.o6_safety, std::string( "PASS" ) );
+    CHECK_EQ( t, rep.verdict, std::string( "PASS" ) );
+
+    rep.seed2 = make_synthetic_p6d_seed( 0.006001, 0.01, true );
+    p6d_random_probe::finalize_p6d_verdict( rep );
+    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "FAIL" ) );
+    CHECK_EQ( t, rep.verdict, std::string( "FAIL" ) );
+
+    rep.seed1 = make_synthetic_p6d_seed( 0.001, 0.040001, true );
+    rep.seed2 = make_synthetic_p6d_seed( 0.001, 0.01, true );
+    p6d_random_probe::finalize_p6d_verdict( rep );
+    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "FAIL" ) );
+    CHECK_EQ( t, rep.verdict, std::string( "FAIL" ) );
+
+    rep.seed1 = make_synthetic_p6d_seed( 0.001, 0.01, true );
+    rep.seed2 = make_synthetic_p6d_seed( 0.0, 0.0, false );
+    p6d_random_probe::finalize_p6d_verdict( rep );
+    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "INCOMPLETE" ) );
+    CHECK_EQ( t, rep.verdict, std::string( "INCOMPLETE" ) );
+
+    rep.seed1 = make_synthetic_p6d_seed( 0.007, 0.0, true );
+    rep.seed2 = make_synthetic_p6d_seed( 0.0, 0.0, false );
+    p6d_random_probe::finalize_p6d_verdict( rep );
+    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "FAIL" ) );
+    CHECK_EQ( t, rep.verdict, std::string( "FAIL" ) );
+}
+
+void test_p6d_json_and_cli_conflicts( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+    p6d_random_probe::P6dConfig cfg = p6d_random_probe::make_default_p6d_config();
+    cfg.base.base.warmup_ticks = 100u;
+    cfg.base.train_pairs = 2u;
+    cfg.base.eval_trials_per_sit = 2u;
+    cfg.base.eval_checkpoints = { 0u, 2u };
+
+    p6d_random_probe::P6dReport rep {};
+    CHECK( t, p6d_random_probe::run_p6d_random_probe( gen0_bytes, 0x2026122400000001uLL, cfg, rep ).ok() );
+    p6a_stdp_probe::P6aJsonMeta meta {};
+    meta.commit = "test6d";
+    meta.probe_name = "PR-PROBE-06d";
+    const std::string j6d = p6d_random_probe::format_p6d_json( rep, cfg, meta );
+    CHECK( t, is_valid_json( j6d ) );
+    CHECK( t, j6d.find( "\"probe\":\"PR-PROBE-06d\"" ) != std::string::npos );
+    CHECK( t, j6d.find( "\"O1\":\"NOT_RUN\"" ) != std::string::npos );
+    CHECK( t, j6d.find( "\"O5\":\"NOT_RUN\"" ) != std::string::npos );
+    CHECK( t, j6d.find( "0xa0b1c2d3e4f50617" ) != std::string::npos );
+    CHECK( t, j6d.find( "0x1111111111111111" ) != std::string::npos );
+    CHECK( t, j6d.find( "\"da_counts\":" ) != std::string::npos );
+    CHECK_EQ( t, rep.seed1.checkpoint_weights_sha256.size(), rep.seed1.run.checkpoints.size() );
+    CHECK_EQ( t, rep.seed2.checkpoint_weights_sha256.size(), rep.seed2.run.checkpoints.size() );
+
+    std::ostringstream txt;
+    p6d_random_probe::format_p6d_text( txt, rep, cfg, meta );
+    CHECK( t, txt.str().find( "verdict=" ) != std::string::npos );
+
+    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( false, false, false, true ), 0 );
+    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( true, false, false, true ), 2 );
+    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( false, true, false, true ), 2 );
+    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( false, false, true, true ), 2 );
 }
 
 }  // namespace
@@ -1640,4 +1820,9 @@ void test_learnability_probe( TestRun& t )
     test_p6b_mid_run_timeout_and_checkpoints( t );
     test_p6c_json_and_ref1000_abort( t );
     test_p6c_seed2_and_cli_mode_flags( t );
+    test_p6d_da_sign_determinism( t );
+    test_p6d_da_situation_independence( t );
+    test_p6d_input_parity_vs_forward( t );
+    test_p6d_o4_thresholds_and_conjunction( t );
+    test_p6d_json_and_cli_conflicts( t );
 }

@@ -27,6 +27,7 @@
 #include "learnability_probe_lib.hpp"
 #include "p4_context_probe.hpp"
 #include "p6a_stdp_probe.hpp"
+#include "p6d_random_probe.hpp"
 
 namespace
 {
@@ -49,8 +50,10 @@ struct CliOptions
     bool p4_context_only { false };
     bool p6a_stdp_only { false };
     bool p6b_stdp_only { false };
+    bool p6d_random_only { false };
     bool p6a_train_pairs_set { false };
     uint64_t master_seed { p6a_stdp_probe::kDefaultMasterSeed };
+    uint64_t master_seed_2 { p6a_stdp_probe::kP6cSeed2MasterSeed };
     uint32_t p6a_train_pairs { p6a_stdp_probe::kDefaultTrainPairs };
     uint32_t p6a_control_pairs { p6a_stdp_probe::kDefaultControlPairs };
     uint32_t p6a_eval_trials { p6a_stdp_probe::kDefaultEvalTrialsPerSit };
@@ -220,6 +223,11 @@ bool apply_flag_opt( const std::string_view arg, CliOptions& out ) noexcept
         out.p6b_stdp_only = true;
         return true;
     }
+    if ( arg == "--p6d-random-only" )
+    {
+        out.p6d_random_only = true;
+        return true;
+    }
     if ( arg == "--skip-p3" )
     {
         out.cfg.skip_p3 = true;
@@ -300,6 +308,10 @@ bool apply_p6a_value_opt( const std::string_view arg, const std::string_view val
     {
         return gen0_cli::parse_u64( val, out.master_seed );
     }
+    if ( arg == "--master-seed-2" )
+    {
+        return gen0_cli::parse_u64( val, out.master_seed_2 );
+    }
     if ( arg == "--p6a-train-pairs" )
     {
         out.p6a_train_pairs_set = true;
@@ -331,8 +343,8 @@ bool apply_p6a_value_opt( const std::string_view arg, const std::string_view val
 
 int validate_exclusive_mode_flags( const CliOptions& opts ) noexcept
 {
-    return p6a_stdp_probe::validate_exclusive_mode_flags_rc(
-        opts.p4_context_only, opts.p6a_stdp_only, opts.p6b_stdp_only );
+    return p6d_random_probe::validate_exclusive_mode_flags_4_rc(
+        opts.p4_context_only, opts.p6a_stdp_only, opts.p6b_stdp_only, opts.p6d_random_only );
 }
 
 bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
@@ -380,7 +392,8 @@ void print_usage( std::ostream& os )
        << "[--async-input] [--async-spread X] [--async-max-delay-ms X] [--async-seed <u64>] "
        << "[--noise-sigma-na X] [--noise-tau-ms X] [--noise-update-ticks N] [--noise-pre-ticks N] "
        << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--skip-p3] [--skip-p4] "
-       << "[--p4-context-only] [--p6a-stdp-only] [--p6b-stdp-only] [--master-seed <u64>] "
+       << "[--p4-context-only] [--p6a-stdp-only] [--p6b-stdp-only] [--p6d-random-only] "
+       << "[--master-seed <u64>] [--master-seed-2 <u64>] "
        << "[--p6a-train-pairs N] [--p6a-control-pairs N] "
        << "[--p6a-eval-trials N] [--p6a-timeout-sec S] [--probe-name <name>] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
@@ -746,6 +759,68 @@ int run_p6a_stdp_only_mode( const CliOptions& opts )
     return kExitOk;
 }
 
+bool write_p6d_json_file( const std::string& path,
+                          const p6d_random_probe::P6dReport& rep,
+                          const p6d_random_probe::P6dConfig& cfg,
+                          const p6a_stdp_probe::P6aJsonMeta& meta )
+{
+    std::ofstream ofs( path, std::ios::binary | std::ios::trunc );
+    if ( !ofs.is_open() )
+    {
+        return false;
+    }
+    const std::string body = p6d_random_probe::format_p6d_json( rep, cfg, meta );
+    ofs.write( body.data(), static_cast<std::streamsize>( body.size() ) );
+    ofs.flush();
+    return ofs.good();
+}
+
+int run_p6d_random_only_mode( const CliOptions& opts )
+{
+    const PerfClock::time_point t0 = PerfClock::now();
+    std::vector<uint8_t> gen0_bytes;
+    const int load_rc = load_or_build_gen0_bytes( opts, gen0_bytes );
+    if ( load_rc != kExitOk )
+    {
+        return load_rc;
+    }
+    p6d_random_probe::P6dConfig cfg = p6d_random_probe::make_default_p6d_config();
+    cfg.base.base.warmup_ticks = opts.cfg.warmup_ticks;
+    cfg.base.base.ticks_per_trial = opts.cfg.ticks_per_trial;
+    cfg.master_seed_1 = opts.master_seed;
+    cfg.master_seed_2 = opts.master_seed_2;
+    if ( opts.p6a_train_pairs_set )
+    {
+        cfg.base.train_pairs = opts.p6a_train_pairs;
+    }
+    cfg.base.eval_trials_per_sit = opts.p6a_eval_trials;
+    cfg.base.timeout_sec = opts.p6a_timeout_sec;
+
+    p6d_random_probe::P6dReport rep {};
+    const Status st = p6d_random_probe::run_p6d_random_probe( gen0_bytes, opts.gen0_seed, cfg, rep );
+    if ( !st.ok() )
+    {
+        std::cerr << "error: p6d_random probe failed: " << st << "\n";
+        return kExitErr;
+    }
+    p6a_stdp_probe::P6aJsonMeta meta {};
+    meta.commit = opts.commit;
+    meta.probe_name = opts.probe_name.empty() ? std::string( "PR-PROBE-06d" ) : opts.probe_name;
+    meta.duration_ms = ms_since( t0 );
+    meta.duration_sec = meta.duration_ms / 1000.0;
+    if ( !opts.json_out_path.empty() && !write_p6d_json_file( opts.json_out_path, rep, cfg, meta ) )
+    {
+        std::cerr << "error: failed to write json report: " << opts.json_out_path << "\n";
+        return kExitErr;
+    }
+    p6d_random_probe::format_p6d_text( std::cout, rep, cfg, meta );
+    if ( opts.strict_exit && !rep.overall_pass )
+    {
+        return kExitErr;
+    }
+    return kExitOk;
+}
+
 }  // namespace
 
 int main( const int argc, char* const* const argv )
@@ -769,7 +844,7 @@ int main( const int argc, char* const* const argv )
     const int mode_rc = validate_exclusive_mode_flags( opts );
     if ( mode_rc != kExitOk )
     {
-        std::cerr << "error: only one of --p4-context-only, --p6a-stdp-only, --p6b-stdp-only may be specified\n";
+        std::cerr << "error: only one of --p4-context-only, --p6a-stdp-only, --p6b-stdp-only, --p6d-random-only may be specified\n";
         return mode_rc;
     }
     if ( opts.p4_context_only )
@@ -779,6 +854,10 @@ int main( const int argc, char* const* const argv )
     if ( opts.p6a_stdp_only || opts.p6b_stdp_only )
     {
         return run_p6a_stdp_only_mode( opts );
+    }
+    if ( opts.p6d_random_only )
+    {
+        return run_p6d_random_only_mode( opts );
     }
 
     const PerfClock::time_point t0 = PerfClock::now();
