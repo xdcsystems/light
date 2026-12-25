@@ -273,5 +273,46 @@ assert_eq "dmesg_steady_rc" "0" "$rc"
 assert_contains "dmesg_steady_nowrap" "$out" "dmesg_wraparound=0"
 assert_contains "dmesg_steady_noerr" "$out" "dmesg_errors=0"
 
+# 18. Optional KWS: without --kws-model -> dry-run omits flag and mock summary reports kws=disabled
+rc=0
+out="$(bash "$GATE_SCRIPT" --dry-run --nvme-dir "$TMP_ROOT/nk0" --log-dir "$TMP_ROOT/lk0")" || rc=$?
+assert_eq "no_kws_dry_rc" "0" "$rc"
+assert_contains "no_kws_dry_status" "$out" "kws=disabled"
+if echo "$out" | grep -q -- "--kws-model"; then
+    echo "FAIL [no_kws_dry_no_flag]: unexpected --kws-model in dry-run output" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+else
+    PASS_COUNT=$((PASS_COUNT + 1))
+fi
+rc=0
+out="$(bash "$GATE_SCRIPT" --mock-sysfs "$fx_steady" --nvme-dir "$TMP_ROOT/nk1" --log-dir "$TMP_ROOT/lk1")" || rc=$?
+assert_eq "no_kws_mock_rc" "0" "$rc"
+assert_contains "no_kws_mock_kws" "$out" "kws=disabled"
+
+# 19. Explicit readable --kws-model -> dry-run passes flag and mock summary reports kws=enabled
+fake_kws="$TMP_ROOT/fake_kws.rknn"
+printf "fake-rknn" > "$fake_kws"
+rc=0
+out="$(bash "$GATE_SCRIPT" --dry-run --kws-model "$fake_kws" --nvme-dir "$TMP_ROOT/nk2" --log-dir "$TMP_ROOT/lk2")" || rc=$?
+assert_eq "with_kws_dry_rc" "0" "$rc"
+assert_contains "with_kws_dry_status" "$out" "kws=enabled"
+assert_contains "with_kws_dry_flag" "$out" "--kws-model $fake_kws"
+rc=0
+out="$(bash "$GATE_SCRIPT" --mock-sysfs "$fx_steady" --kws-model "$fake_kws" --nvme-dir "$TMP_ROOT/nk3" --log-dir "$TMP_ROOT/lk3")" || rc=$?
+assert_eq "with_kws_mock_rc" "0" "$rc"
+assert_contains "with_kws_mock_kws" "$out" "kws=enabled"
+
+# 20. Unreadable or empty --kws-model -> fail closed with exit 2
+rc=0
+out="$(bash "$GATE_SCRIPT" --mock-sysfs "$fx_steady" --kws-model "$TMP_ROOT/missing_kws.rknn" \
+    --nvme-dir "$TMP_ROOT/nk4" --log-dir "$TMP_ROOT/lk4" 2>&1)" || rc=$?
+assert_eq "unreadable_kws_rc" "2" "$rc"
+assert_contains "unreadable_kws_err" "$out" "readable file"
+
+rc=0
+out="$(bash "$GATE_SCRIPT" --mock-sysfs "$fx_steady" --kws-model "" --nvme-dir "$TMP_ROOT/nk5" --log-dir "$TMP_ROOT/lk5" 2>&1)" || rc=$?
+assert_eq "empty_kws_rc" "2" "$rc"
+assert_contains "empty_kws_err" "$out" "non-empty"
+
 echo "test_soc_stress_gate: $PASS_COUNT passed, $FAIL_COUNT failed"
 [[ "$FAIL_COUNT" -eq 0 ]]

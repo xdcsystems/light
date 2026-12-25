@@ -133,6 +133,7 @@ int main( int argc, char** argv )
         { "companion_s2s", &test_companion_s2s },
         { "kws_contract", &test_kws_contract },
         { "vocos_contract", &test_vocos_contract },
+        { "vocos_npu_smoke", &test_vocos_npu_smoke },
         { "voice_latent_bank", &test_voice_latent_bank },
         { "voice_sprt_aec_reactive", &test_voice_sprt_aec_reactive },
         { "training_p0_p1", &test_training_p0_p1 },

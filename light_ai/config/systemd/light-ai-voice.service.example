@@ -14,6 +14,7 @@ User=light-ai-voice
 Group=light-ai
 SupplementaryGroups=audio video render light-ai-curiosity
 UMask=0007
+# Omit --kws-model (for example via a systemd drop-in override) to run without always-on KWS.
 ExecStart=/opt/light_ai/bin/light-ai-voice --kws-model /opt/light_ai/models/kws.rknn --bio-state-dir /var/lib/light_ai/bion --bio-backup-dir /var/backups/light_ai/bion --episodic-db /var/lib/light_ai/episodic.db
 AllowedCPUs=0-3
 CPUAffinity=0 1 2 3
@@ -43,7 +44,7 @@ AmbientCapabilities=CAP_IPC_LOCK CAP_SYS_NICE
 #   [Service]
 #   RestrictAddressFamilies=AF_UNIX AF_INET
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/var/lib/light_ai /var/backups/light_ai/bion /dev/shm -/run/light_ai_curiosity
+ReadWritePaths=/var/lib/light_ai -/var/backups/light_ai/bion /dev/shm -/run/light_ai_curiosity
 Restart=on-failure
 RestartSec=3s
 

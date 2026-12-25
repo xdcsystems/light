@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -27,6 +28,12 @@ struct VocosIoContract
     std::size_t expected_in_bytes = 0u;
     std::size_t expected_out0_bytes = 0u;
     std::size_t expected_out1_bytes = 0u;
+    uint32_t in_n_dims = 0u;
+    std::array<uint32_t, rknn_tensor::kMaxTensorDims> in_dims {};
+    uint32_t out0_n_dims = 0u;
+    std::array<uint32_t, rknn_tensor::kMaxTensorDims> out0_dims {};
+    uint32_t out1_n_dims = 0u;
+    std::array<uint32_t, rknn_tensor::kMaxTensorDims> out1_dims {};
     rknn_tensor::TensorDType in_dtype = rknn_tensor::TensorDType::Unknown;
     rknn_tensor::TensorDType out0_dtype = rknn_tensor::TensorDType::Unknown;
     rknn_tensor::TensorDType out1_dtype = rknn_tensor::TensorDType::Unknown;

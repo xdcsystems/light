@@ -12,12 +12,15 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <sstream>
+#include <string>
 
 #include "audio/kws_mel_window.hpp"
 #include "audio/voice_daemon_helpers.hpp"
 #include "audio/voice_npu_stage.hpp"
 #include "check.hpp"
 #include "core/fp16.hpp"
+#include "core/log.hpp"
 #include "suites.hpp"
 
 namespace
@@ -73,21 +76,33 @@ struct MockKwsCtx
     int load_calls = 0;
     int unload_calls = 0;
     int infer_calls = 0;
+    int kws_load_calls = 0;
+    int kws_unload_calls = 0;
+    mutable int kws_query_calls = 0;
+    bool fail_kws_load = false;
     std::size_t last_in_bytes = 0u;
 };
 
-Status mock_load( void* const ctx, const VoiceModelSlot, const char*,
+Status mock_load( void* const ctx, const VoiceModelSlot slot, const char*,
                   const unsigned, const int, const bool ) noexcept
 {
     auto* const m = static_cast<MockKwsCtx*>( ctx );
     ++m->load_calls;
+    if ( slot == VoiceModelSlot::Kws )
+    {
+        ++m->kws_load_calls;
+        if ( m->fail_kws_load )
+            return make_status( Errc::Absent, "mock KWS model load failure" );
+    }
     return {};
 }
 
-void mock_unload( void* const ctx, const VoiceModelSlot ) noexcept
+void mock_unload( void* const ctx, const VoiceModelSlot slot ) noexcept
 {
     auto* const m = static_cast<MockKwsCtx*>( ctx );
     ++m->unload_calls;
+    if ( slot == VoiceModelSlot::Kws )
+        ++m->kws_unload_calls;
 }
 
 Status mock_infer( void* const ctx, const VoiceModelSlot, const int,
@@ -111,10 +126,12 @@ Status mock_mem_ok( const void*, uint64_t& out_kib ) noexcept
     return {};
 }
 
-Status mock_query_io( const void* const ctx, const VoiceModelSlot,
+Status mock_query_io( const void* const ctx, const VoiceModelSlot slot,
                       TensorAttrDesc& out_in, TensorAttrDesc& out_out ) noexcept
 {
     const auto* const m = static_cast<const MockKwsCtx*>( ctx );
+    if ( slot == VoiceModelSlot::Kws )
+        ++m->kws_query_calls;
     out_in = m->in_desc;
     out_out = m->out_desc;
     return {};
@@ -585,6 +602,109 @@ void run_drain_mel_window_backlog( TestRun& t )
     }
 }
 
+
+struct Core2Counter
+{
+    int* hits = nullptr;
+};
+
+Status mock_serialized_cb( const void* const raw ) noexcept
+{
+    const auto* const c = static_cast<const Core2Counter*>( raw );
+    if ( c != nullptr && c->hits != nullptr )
+        ++( *c->hits );
+    return {};
+}
+
+void run_kws_omitted_and_explicit_load_fail( TestRun& t )
+{
+    // 1. Omitted --kws-model (empty path): start succeeds, 0 KWS load/query/unload, 1 warning logged,
+    //    run_kws fails without mutating output, ASR + run_serialized_core2 + stop/restart keep working.
+    MockKwsCtx ctx {};
+    ctx.reply_bytes[0] = 0x55u;
+    ctx.reply_len = 1u;
+
+    VoiceNpuOps ops {};
+    ops.ctx = &ctx;
+    ops.load = &mock_load;
+    ops.unload = &mock_unload;
+    ops.infer = &mock_infer;
+    ops.read_mem_available_kib = &mock_mem_ok;
+    ops.query_slot_io = &mock_query_io;
+
+    VoiceNpuConfig cfg {};
+    cfg.kws_model_path = "";
+    cfg.asr_model_path = "/opt/light_ai/models/asr.rknn";
+
+    std::ostringstream log_out;
+    std::ostringstream log_err;
+    Log log( log_out, log_err, Log::Level::Warn );
+
+    VoiceNpuStage stage;
+    CHECK( t, stage.start( cfg, ops, &log ).ok() );
+    CHECK( t, ctx.kws_load_calls == 0 && ctx.kws_query_calls == 0 && ctx.kws_unload_calls == 0 );
+    CHECK( t, stage.kws_disabled() && !stage.stats().kws_loaded );
+    CHECK( t, stage.state() == VoiceState::IdleListening );
+
+    const std::string warn_text = log_out.str() + log_err.str();
+    const std::size_t first_warn = warn_text.find( "KWS disabled" );
+    CHECK( t, first_warn != std::string::npos );
+    CHECK( t, warn_text.find( "KWS disabled", first_warn + 1u ) == std::string::npos );
+
+    KwsIoContract got {};
+    const Status c_st = stage.kws_io_contract( got );
+    CHECK( t, !c_st.ok() && c_st.code() == Errc::Absent && !got.valid );
+
+    std::array<uint8_t, 16u> in_buf {};
+    std::array<uint8_t, 8u> out_buf { 0xCCu, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    std::size_t out_bytes = 88u;
+    CHECK( t, !stage.run_kws( in_buf.data(), in_buf.size(), out_buf.data(), out_buf.size(), out_bytes ).ok() );
+    CHECK( t, ctx.infer_calls == 0 && out_bytes == 88u && out_buf[0] == 0xCCu );
+
+    // On-demand ASR and run_serialized_core2 work cleanly with KWS omitted.
+    CHECK( t, stage.run_asr( in_buf.data(), in_buf.size(), out_buf.data(), out_buf.size(), out_bytes ).ok() );
+    CHECK( t, ctx.load_calls == 1 && ctx.infer_calls == 1 && out_bytes == 1u );
+
+    int core2_hits = 0;
+    const Core2Counter core2_ctx { &core2_hits };
+    CHECK( t, stage.run_serialized_core2( &mock_serialized_cb, &core2_ctx ).ok() );
+    CHECK( t, core2_hits == 1 );
+
+    // stop() and restart without KWS still perform 0 KWS load/query/unload.
+    stage.stop();
+    CHECK( t, !stage.kws_disabled() && ctx.kws_unload_calls == 0 );
+    CHECK( t, stage.start( cfg, ops, &log ).ok() );
+    CHECK( t, stage.kws_disabled() && !stage.stats().kws_loaded );
+    CHECK( t, ctx.kws_load_calls == 0 && ctx.kws_query_calls == 0 && ctx.kws_unload_calls == 0 );
+    stage.stop();
+
+    // 2. Explicit --kws-model load failure must fail start() (must NOT silently disable KWS).
+    MockKwsCtx fail_ctx {};
+    fail_ctx.fail_kws_load = true;
+    VoiceNpuOps fail_ops = ops;
+    fail_ops.ctx = &fail_ctx;
+
+    VoiceNpuConfig explicit_cfg {};
+    explicit_cfg.kws_model_path = "/opt/light_ai/models/missing_kws.rknn";
+    const Status fail_st = stage.start( explicit_cfg, fail_ops, &log );
+    CHECK( t, !fail_st.ok() );
+    CHECK( t, fail_ctx.kws_load_calls == 1 && !stage.kws_disabled() && !stage.stats().kws_loaded );
+}
+
+void run_kws_cli_option_parsing( TestRun& t )
+{
+    VoiceNpuConfig cfg {};
+    cfg.kws_model_path = "/initial/kws.rknn";
+
+    // Empty value rejected without mutating cfg.kws_model_path.
+    CHECK( t, !light_ai::audio::apply_voice_kws_model_option( "", cfg ) );
+    CHECK( t, cfg.kws_model_path == "/initial/kws.rknn" );
+
+    // Non-empty path accepted.
+    CHECK( t, light_ai::audio::apply_voice_kws_model_option( "/opt/models/kws.rknn", cfg ) );
+    CHECK( t, cfg.kws_model_path == "/opt/models/kws.rknn" );
+}
+
 }  // namespace
 
 void test_kws_contract( TestRun& t )
@@ -597,4 +717,6 @@ void test_kws_contract( TestRun& t )
     run_kws_mel_window_ring( t );
     run_kws_mel_window_ring_fp32_wrap( t );
     run_drain_mel_window_backlog( t );
+    run_kws_omitted_and_explicit_load_fail( t );
+    run_kws_cli_option_parsing( t );
 }

@@ -178,6 +178,8 @@ Status validate_vocos_io_contract( const rknn_tensor::TensorAttrDesc& in_desc,
     VocosIoContract next {};
     next.input_frames = 1u;
     next.expected_in_bytes = in_bytes;
+    next.in_n_dims = in_desc.n_dims;
+    next.in_dims = in_desc.dims;
     next.in_dtype = in_desc.type;
 
     if ( out_count == 2u )
@@ -190,6 +192,10 @@ Status validate_vocos_io_contract( const rknn_tensor::TensorAttrDesc& in_desc,
             out_descs[1], static_cast<uint32_t>( kVocosFreqBins ), false, next.expected_out1_bytes );
         if ( !o1_st.ok() )
             return o1_st;
+        next.out0_n_dims = out_descs[0].n_dims;
+        next.out0_dims = out_descs[0].dims;
+        next.out1_n_dims = out_descs[1].n_dims;
+        next.out1_dims = out_descs[1].dims;
         next.out0_dtype = out_descs[0].type;
         next.out1_dtype = out_descs[1].type;
         next.out_layout = VocosOutputLayout::SplitTwoTensors;
@@ -203,6 +209,9 @@ Status validate_vocos_io_contract( const rknn_tensor::TensorAttrDesc& in_desc,
     if ( !packed_st.ok() )
         return packed_st;
     next.expected_out1_bytes = 0u;
+    next.out0_n_dims = out_descs[0].n_dims;
+    next.out0_dims = out_descs[0].dims;
+    next.out1_n_dims = 0u;
     next.out0_dtype = out_descs[0].type;
     next.out1_dtype = out_descs[0].type;
     next.out_layout = VocosOutputLayout::PackedSingleTensor;

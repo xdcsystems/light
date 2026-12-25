@@ -169,6 +169,7 @@ add_executable(light_ai_tests
     test_companion_s2s.cpp
     test_kws_contract.cpp
     test_vocos_contract.cpp
+    test_vocos_npu_smoke.cpp
     test_voice_latent_bank.cpp
     test_voice_sprt_aec_reactive.cpp
     test_training_p0_p1.cpp
