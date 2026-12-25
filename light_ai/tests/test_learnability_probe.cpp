@@ -1867,7 +1867,7 @@ void test_p6d_json_and_cli_conflicts( TestRun& t )
 void test_cleanup_json_and_criteria_regressions( TestRun& t )
 {
     // 190 N2 + N1 + N4: both skipped and non-skipped P3/P4 emit valid JSON.
-    learnability_probe::ProbeReport sk_rep {};
+    const learnability_probe::ProbeReport sk_rep {};
     learnability_probe::ProbeConfig sk_cfg {};
     sk_cfg.skip_p3 = true;
     sk_cfg.skip_p4 = true;
