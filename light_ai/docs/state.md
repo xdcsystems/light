@@ -61,7 +61,18 @@ Rerun on 2026-12-25, commit `f8cb938` (same tree as merge `edb7899`), 3 runs wit
 | 2 | `0.654`/`0.672 ms` | `0.652`/`0.676 ms` | `2.913`/`2.927 ms` | `0.720`/`0.741`/`1.011 ms` |
 | 3 | `0.656`/`0.673 ms` | `0.650`/`0.673 ms` | `2.913`/`2.927 ms` | `0.718`/`0.738`/`1.017 ms` |
 
-Same commit: `rga2_smoke` PASS (250 iterations). Live run with the camera, `--pool 2 --bio`, 10 s checkpoints: 1846 frames in 74.4 s
+Second rerun on 2026-12-25 before the probe branch was merged, commit `d230b81` (same tree as merge `4145ec6`), same procedure (39-40 C),
+all `RESULT: PASS failures=0`, `0/0` page faults on the stepping thread, `ion_drift=2.850e-14`, `dmesg` clean:
+
+| Run | Stage 1 `p50`/`p99` | Stage 1 + STDP `/40` `p50`/`p99` | CPU `p50`/`p99` | Stage 2 10k soak `p50`/`p99`/max |
+|---|---|---|---|---|
+| 1 | `0.662`/`0.676 ms` | `0.640`/`0.673 ms` | `2.911`/`2.921 ms` | `0.707`/`0.740`/`2.383 ms` |
+| 2 | `0.662`/`0.677 ms` | `0.650`/`0.676 ms` | `2.907`/`2.920 ms` | `0.709`/`0.738`/`2.389 ms` |
+| 3 | `0.658`/`0.666 ms` | `0.652`/`0.671 ms` | `2.910`/`2.922 ms` | `0.708`/`0.735`/`2.299 ms` |
+
+The Stage 2 maximum is about twice that of the first rerun in all three runs. The gate limits `p99` only; the cause was not investigated.
+
+On `f8cb938`: `rga2_smoke` PASS (250 iterations). Live run with the camera, `--pool 2 --bio`, 10 s checkpoints: 1846 frames in 74.4 s
 (24.8 FPS), 8 `.bion` checkpoints, no warnings, no new `dmesg` lines. The first attempt did not start (`SHM owner UID mismatch`): a root
 run cannot open `/dev/shm/light_ai_core_ipc_v1` left by the `light-ai-core` service; the rerun used a private `/dev/shm`.
 
@@ -139,10 +150,11 @@ run cannot open `/dev/shm/light_ai_core_ipc_v1` left by the `light-ai-core` serv
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-25 | `PR-PROBE-02..06d` merge | Probe tools, opt-in probe settings in the CPU backend, probe and Vocos tools added to the lint and tidy lists (merge `4145ec6`) |
 | 2026-12-25 | `PR-SMOKE-01` | Voice daemon and stress gate without a KWS model; `tools/vocos_npu_smoke` (merge `edb7899`) |
 | 2026-12-25 | `PR-FIX-06c` | Single-use social reward, `e_ij` kept at zero RPE on CPU, eMMC backup directories and templates |
 | 2026-12-25 | `PR-FIX-06b` | Async `.bion` checkpoint worker, thermal/sleep decoupling, motion-based sleep inactivity |
-| 2026-12-24 | `PR-PROBE-01..06d` | Learnability probe on a side branch (not merged): P1-P3 pass with Variant V, P4 with context; learning probe passes on two seeds, random-dopamine control shows no effect (2026-12-25) |
+| 2026-12-24 | `PR-PROBE-01..06d` | Learnability probe (merged 2026-12-25, `4145ec6`): P1-P3 pass with Variant V, P4 with context; learning probe passes on two seeds, random-dopamine control shows no effect (2026-12-25) |
 | 2026-12-24 | `PR-INT-03` | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter & barge-in) |
 | 2026-12-24 | `PR-INT-02` | Wire `MemoryIndexBridge` into `BioRuntimeStage` (`light_ai`, 0 `libsqlite3`, 2-phase remap IPC) |
 | 2026-12-24 | `PR-INT-01` | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (STN/ACC brake, 0 ABI) |

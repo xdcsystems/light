@@ -5,8 +5,8 @@ in-memory copy of gen-0, `.bion` A/B slots untouched. Jobs 185-190 ran with froz
 192, 194 and 196 are learning probes, see [part 6a](#learning-probe-pr-probe-06-part-6a-job-191),
 [part 6b](#learning-probe-pr-probe-06-part-6b-job-192), [part 6c](#learning-probe-pr-probe-06-part-6c-job-194) and
 [part 6d](#learning-probe-pr-probe-06-part-6d-job-196). Raw reports:
-`probe_*.{md,json}` in the bridge `outbox` folder of each job. The probe code lives on `feat/probe-02-decaying-syn-current` and is not
-merged into `feat/bio-ai`.
+`probe_*.{md,json}` in the bridge `outbox` folder of each job. The probe code was merged into `feat/bio-ai` on
+2026-12-25 (`4145ec6`).
 
 ## Common Setup (jobs 185-190)
 
@@ -234,7 +234,7 @@ See the limits below for what this does not show.
   not yet reward learning.
 - The largest change of a non-target weight (0.043) exceeds the mean change of the target weights (0.025..0.031).
 
-## Estimates for Training (x86, frozen weights, not a board result)
+## Estimates for Training (x86 with frozen weights unless noted)
 
 - With core constants (rate `0.02`, dopamine `<= 0.25`) a weight moves by about `4e-6` per 20 ms trial. Job 191 measured `3.4e-6..3.5e-6`.
 - With half of the inputs active, the group is silent at `w <= 0.70`, so there is nothing to reinforce; 0.86 is the planned start.
@@ -243,3 +243,7 @@ See the limits below for what this does not show.
 - P4 rule reversal on a numpy model: 500 updates per rule `0/40`, 1000 `4/40`, 2000 `40/40`. Relearning is slower than learning.
 - `PR-FIX-06c` changes how the CPU backend handles `e_ij`. Checked on x86 (not on the board) with the probe branch merged on top of
   `edb7899`: parts 6a and 6d at 1000 pairs give the same weight hashes as before, so the results above still hold.
+- Repeated on the board on 2026-12-25, commit `d230b81` (same tree as merge `4145ec6`), 1000 pairs per rule, both PASS, `dmesg` clean.
+  Part 6a (455.6 s, 70.6 ms per trial): gap `+0.006856` / `-0.006936`, hashes `0x34f0b658ba9ef5bb` / `0x8fbb2efb819a250f`, the same as
+  job 191. Part 6d (399.1 s): gap `-0.000053` on seed 1 (hash `0x54799c08c895c885`) and `-0.000067` on seed 2
+  (hash `0x490cf47c0f90dcf3`).
