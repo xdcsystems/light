@@ -645,6 +645,8 @@ void shutdown_voice_runtime( VoiceS2sContext& s2s,
 {
     light_ai::audio::shutdown_voice_latent_context( latent, now_mono_ns() );
     latent.synth_fn = nullptr;
+    latent.window_synth_fn = nullptr;
+    latent.window_batch_frames = 0u;
     latent.synth_ctx = nullptr;
     npu.set_vocos_priority_active( false );
     vocos_backend.unload();
@@ -680,6 +682,18 @@ void start_voice_latent_if_configured( const VoiceDaemonConfig& cfg,
         log.warn() << "light-ai-voice: Vocos RKNN load failed (" << vst << "), continuing without Producer A synth\n";
         return;
     }
+    const light_ai::audio::VocosIoContract& contract = vocos_backend.contract();
+    if ( contract.mode == light_ai::audio::VocosModelMode::ContextWindow )
+    {
+        latent.window_synth_fn = vocos_backend.window_synth_fn();
+        latent.window_batch_frames = static_cast<uint32_t>( contract.output_frames );
+        latent.synth_fn = nullptr;
+        latent.synth_ctx = &vocos_backend;
+        return;
+    }
+    log.warn() << "light-ai-voice: loaded single-frame Vocos model; unsuitable for speech\n";
+    latent.window_synth_fn = nullptr;
+    latent.window_batch_frames = 0u;
     latent.synth_fn = vocos_backend.synth_fn();
     latent.synth_ctx = &vocos_backend;
 }

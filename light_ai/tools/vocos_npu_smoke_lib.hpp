@@ -54,6 +54,13 @@ struct LatencyStats
     std::size_t count = 0u;
 };
 
+struct SmokeTimingSamples
+{
+    std::vector<double> npu_ms;
+    std::vector<double> npu_per_frame_ms;
+    std::vector<double> total_ms;
+};
+
 struct VocosSmokeVerdict
 {
     bool pass = false;
@@ -74,6 +81,7 @@ struct CycleReport
     double load_ms = 0.0;
     double unload_ms = 0.0;
     LatencyStats npu {};
+    LatencyStats npu_per_frame {};
     LatencyStats npu_istft {};
     std::size_t frames_completed = 0u;
     std::size_t errors = 0u;
@@ -92,6 +100,7 @@ struct VocosSmokeReport
     std::size_t cycles_completed = 0u;
     audio::VocosIoContract contract {};
     LatencyStats npu_overall {};
+    LatencyStats npu_per_frame_overall {};
     LatencyStats npu_istft_overall {};
     double p99_limit_ms = kVocosSmokeP99LimitMs;
     std::size_t error_count = 0u;
@@ -413,7 +422,12 @@ inline void write_io_contract_json( std::ostringstream& os, const audio::VocosIo
     const char* const layout_str = ( c.out_layout == audio::VocosOutputLayout::SplitTwoTensors )
                                        ? "split_two_tensors"
                                        : "packed_single_tensor";
+    const char* const mode_str =
+        ( c.mode == audio::VocosModelMode::ContextWindow ) ? "context_window" : "single_frame";
     os << R"(  "io_contract": {)" << "\n";
+    os << R"(    "mode": ")" << mode_str << R"(",)" << "\n";
+    os << R"(    "output_frames": )" << c.output_frames << ",\n";
+    os << R"(    "window_size": )" << c.input_frames << ",\n";
     os << R"(    "input": {"dtype": ")" << dtype_to_str( c.in_dtype ) << R"(", "shape": )";
     write_dims_json( os, c.in_n_dims, c.in_dims );
     os << R"(, "bytes": )" << c.expected_in_bytes << "},\n";
@@ -458,6 +472,8 @@ inline void write_cycles_json( std::ostringstream& os, const std::vector<CycleRe
         os << R"(, "frames_completed": )" << c.frames_completed << R"(, "errors": )" << c.errors
            << R"(, "non_finite_samples": )" << c.non_finite_samples << R"(, "npu": )";
         write_latency_json( os, c.npu );
+        os << R"(, "npu_per_frame": )";
+        write_latency_json( os, c.npu_per_frame );
         os << R"(, "npu_istft": )";
         write_latency_json( os, c.npu_istft );
         os << R"(, "memory_after_kib": )";
@@ -787,6 +803,9 @@ inline std::string format_vocos_smoke_report_json( const VocosSmokeReport& r )
     os << R"(  "latency_ms": {)" << "\n";
     os << R"(    "npu": )";
     detail::write_latency_json( os, r.npu_overall );
+    os << ",\n";
+    os << R"(    "npu_per_frame": )";
+    detail::write_latency_json( os, r.npu_per_frame_overall );
     os << ",\n";
     os << R"(    "npu_istft": )";
     detail::write_latency_json( os, r.npu_istft_overall );

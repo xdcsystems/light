@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -44,12 +45,25 @@ struct VocosRknnSynthCall
     uint16_t* out_phase_513_fp16 = nullptr;
 };
 
+struct VocosRknnWindowSynthCall
+{
+    VocosRknnBackend* backend = nullptr;
+    const uint16_t* mel_frames_fp16 = nullptr;
+    std::size_t frame_count = 0u;
+    float gain_scale = 1.0f;
+    uint16_t* out_mag_fp16 = nullptr;
+    std::size_t out_mag_elems = 0u;
+    uint16_t* out_phase_fp16 = nullptr;
+    std::size_t out_phase_elems = 0u;
+};
+
 Status vocos_serialized_load_cb( const void* raw_ctx ) noexcept;
 Status vocos_serialized_unload_cb( const void* raw_ctx ) noexcept;
 Status vocos_serialized_run_cb( const void* raw_ctx ) noexcept;
+Status vocos_serialized_run_window_cb( const void* raw_ctx ) noexcept;
 
 // Loads a single Vocos RKNN model pinned strictly to RKNN_NPU_CORE_2 (mask 4) before mlockall().
-// Entire CORE_2 RKNN lifecycle (load, synth_frame, unload) is serialized through
+// Entire CORE_2 RKNN lifecycle (load, synth_frame, synth_window, unload) is serialized through
 // VoiceNpuStage::run_serialized_core2() (trap #329). VoiceNpuStage must outlive VocosRknnBackend.
 class VocosRknnBackend : private NonMovable<VocosRknnBackend>
 {
@@ -63,19 +77,32 @@ public:
     bool loaded() const noexcept { return engine_.has_value() && contract_.valid && npu_ != nullptr; }
     const VocosIoContract& contract() const noexcept { return contract_; }
 
-    // Entry point serialized under VoiceNpuStage's single CORE_2 PiMutex.
+    // Single-frame entry point serialized under VoiceNpuStage's single CORE_2 PiMutex.
     Status synth_frame( const uint16_t* mel_100_fp16,
                         float gain_scale,
                         uint16_t* out_mag_513_fp16,
                         uint16_t* out_phase_513_fp16 ) noexcept;
 
+    // Context-window entry point serialized under VoiceNpuStage's single CORE_2 PiMutex.
+    Status synth_window( const uint16_t* mel_frames_fp16,
+                         std::size_t frame_count,
+                         float gain_scale,
+                         uint16_t* out_mag_fp16,
+                         std::size_t out_mag_elems,
+                         uint16_t* out_phase_fp16,
+                         std::size_t out_phase_elems ) noexcept;
+
     // Returns C-style VocosFrameSynthFn callback compatible with VoiceLatentContext::synth_fn.
     VocosFrameSynthFn synth_fn() const noexcept;
+
+    // Returns C-style VocosWindowSynthFn callback compatible with VoiceLatentContext::window_synth_fn.
+    VocosWindowSynthFn window_synth_fn() const noexcept;
 
 private:
     friend Status vocos_serialized_load_cb( const void* raw_ctx ) noexcept;
     friend Status vocos_serialized_unload_cb( const void* raw_ctx ) noexcept;
     friend Status vocos_serialized_run_cb( const void* raw_ctx ) noexcept;
+    friend Status vocos_serialized_run_window_cb( const void* raw_ctx ) noexcept;
 
     // Caller must hold VoiceNpuStage's CORE_2 PiMutex (or, for unload_locked, have stopped npu_).
     Status load_locked( const char* model_path, VoiceNpuStage& npu, bool require_dma32 ) noexcept;
@@ -84,6 +111,13 @@ private:
                                float gain_scale,
                                uint16_t* out_mag_513_fp16,
                                uint16_t* out_phase_513_fp16 ) noexcept;
+    Status synth_window_locked( const uint16_t* mel_frames_fp16,
+                                std::size_t frame_count,
+                                float gain_scale,
+                                uint16_t* out_mag_fp16,
+                                std::size_t out_mag_elems,
+                                uint16_t* out_phase_fp16,
+                                std::size_t out_phase_elems ) noexcept;
 
     const Log& log_;
     std::optional<RknnEngine> engine_;
