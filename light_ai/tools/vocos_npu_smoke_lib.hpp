@@ -534,10 +534,10 @@ inline bool parse_one_smoke_arg( const int argc,
 
 inline bool parse_vm_rss_line( const std::string_view line, uint64_t& out_kib ) noexcept
 {
-    constexpr std::string_view kKey = "VmRSS:";
-    if ( line.size() < kKey.size() || line.substr( 0u, kKey.size() ) != kKey )
+    constexpr std::string_view key = "VmRSS:";
+    if ( line.size() < key.size() || line.substr( 0u, key.size() ) != key )
         return false;
-    std::string_view rest = line.substr( kKey.size() );
+    std::string_view rest = line.substr( key.size() );
     while ( !rest.empty() && ( rest.front() == ' ' || rest.front() == '\t' ) )
         rest.remove_prefix( 1u );
     std::size_t num_end = 0u;

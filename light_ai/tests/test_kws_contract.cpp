@@ -638,7 +638,7 @@ void run_kws_omitted_and_explicit_load_fail( TestRun& t )
 
     std::ostringstream log_out;
     std::ostringstream log_err;
-    Log log( log_out, log_err, Log::Level::Warn );
+    const Log log( log_out, log_err, Log::Level::Warn );
 
     VoiceNpuStage stage;
     CHECK( t, stage.start( cfg, ops, &log ).ok() );

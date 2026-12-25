@@ -23,7 +23,6 @@
 namespace
 {
 
-using light_ai::audio::VocosIoContract;
 using light_ai::audio::VocosOutputLayout;
 using light_ai::tools::CycleReport;
 using light_ai::tools::LatencyStats;
