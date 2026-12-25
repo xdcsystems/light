@@ -1,9 +1,10 @@
-# Learnability Probe Results (`PR-PROBE-01..06a`)
+# Learnability Probe Results (`PR-PROBE-01..06b`)
 
 Board measurements that decide whether the 256-neuron BioCore network can be trained at all. All runs: CoolPi RK3588, CPU FP64 backend,
-in-memory copy of gen-0, `.bion` A/B slots untouched. Jobs 185-190 ran with frozen weights (`da_stdp_gate=0`, **no training**); job 191
-is the first learning probe, see [Learning Probe](#learning-probe-pr-probe-06-part-6a-job-191). Raw reports: `probe_*.{md,json}` in the
-bridge `outbox` folder of each job. The probe code lives on `feat/probe-02-decaying-syn-current` and is not merged into `feat/bio-ai`.
+in-memory copy of gen-0, `.bion` A/B slots untouched. Jobs 185-190 ran with frozen weights (`da_stdp_gate=0`, **no training**); jobs 191
+and 192 are learning probes, see [part 6a](#learning-probe-pr-probe-06-part-6a-job-191) and
+[part 6b](#learning-probe-pr-probe-06-part-6b-job-192). Raw reports: `probe_*.{md,json}` in the bridge `outbox` folder of each job. The
+probe code lives on `feat/probe-02-decaying-syn-current` and is not merged into `feat/bio-ai`.
 
 ## Common Setup (jobs 185-190)
 
@@ -104,9 +105,46 @@ Response is the fraction of readout neurons that fired, with a 95% CI.
 This shows that the weights move in the right direction. It does not show that the network learned to tell the situations apart: the
 response intervals before and after overlap, and the largest change of a non-target weight exceeds the mean target change (about 0.0034).
 
-Next: parts 6b and 6c (8000 pairs, two seeds) and 6d (random dopamine sign). Pass criteria were fixed before the runs: weight gap at
-least `0.03`; change of the response difference at least `0.08` with a 95% CI that excludes zero; with a random sign the gap stays within
-`0.006` and the response change within `0.04`; controls bit-exact; silence, `RUNAWAY`, flags and weight bounds as in 6a.
+## Learning Probe (`PR-PROBE-06`, part 6b, job 192)
+
+Verdict **PASS** on seed 1, no stop condition. Commit `4d58090` (2026-12-25), 2608.3 s, 70.8 ms per trial, `dmesg` clean. Same setup and
+seeds as 6a, 8000 pairs per rule. At pair 1000 the weight gaps and hashes match job 191 for both rules.
+
+Pass criteria were fixed before the run:
+
+| Criterion | Threshold | Forward | Reverse | Result |
+|---|---|---|---|---|
+| O1 weight direction | A up, B down; reverse opposite | A 0.890584, B 0.835450 | A 0.835201, B 0.889970 | PASS |
+| O2 weight gap A - B | magnitude at least 0.03, forecast 0.059 | +0.055133 | -0.054769 | PASS |
+| O3 change of response difference A - B, 95% CI | at least +0.08 / at most -0.08, CI without 0 | +0.1626 [0.1510, 0.1742] | -0.1579 [-0.1692, -0.1465] | PASS |
+| O4 random dopamine sign | gap within 0.006, change within 0.04 | - | - | NOT_RUN (part 6d) |
+| O5 controls, 200 pairs each | no weight changed, bit by bit | 0 changed | 0 changed | PASS |
+| O6 silence, `RUNAWAY`, flags, bounds, input drift | 0, STABLE, 0, `[0.01, 4.0]`, at most 5% | all met, drift 0.018% | all met, drift 0.048% | PASS |
+
+The O5 cells are the two controls (dopamine `0`, `da_stdp_gate=0`), not the two rules. The CI is paired: `dA` and `dB` are the changes of
+each evaluation trial, `SE = sqrt(var(dA)/200 + var(dB)/200)`, CI = change +-1.96 SE.
+
+| Rule | Pairs | Weight A | Weight B | Gap | Response A | Response B | Change of A - B, 95% CI | Largest / mean change, other 940 | Weights hash |
+|---|---|---|---|---|---|---|---|---|---|
+| both | 0 | 0.860000 | 0.860000 | 0 | 0.4950 | 0.4979 | 0 | 0 / 0 | `0xabc7466949134945` |
+| forward | 1000 | 0.863481 | 0.856625 | +0.006856 | 0.5090 | 0.4960 | +0.0160 [0.0119, 0.0200] | 0.00557 / 0.00028 | `0x34f0b658ba9ef5bb` |
+| forward | 2000 | 0.867108 | 0.853313 | +0.013795 | 0.5193 | 0.4836 | +0.0386 [0.0325, 0.0446] | 0.01055 / 0.00056 | `0x6a664af69e73491e` |
+| forward | 4000 | 0.874552 | 0.846982 | +0.027570 | 0.5410 | 0.4605 | +0.0833 [0.0747, 0.0919] | 0.02176 / 0.00111 | `0xc4a98a6143fd01f8` |
+| forward | 8000 | 0.890584 | 0.835450 | +0.055133 | 0.5798 | 0.4200 | +0.1626 [0.1510, 0.1742] | 0.04233 / 0.00221 | `0xe09965dec381b13d` |
+| reverse | 1000 | 0.856551 | 0.863487 | -0.006936 | 0.4886 | 0.5081 | -0.0167 [-0.0206, -0.0128] | 0.00575 / 0.00028 | `0x8fbb2efb819a250f` |
+| reverse | 2000 | 0.853208 | 0.867000 | -0.013792 | 0.4760 | 0.5183 | -0.0395 [-0.0455, -0.0336] | 0.01096 / 0.00056 | `0x4a5cf9902930af9c` |
+| reverse | 4000 | 0.846866 | 0.874306 | -0.027439 | 0.4567 | 0.5393 | -0.0798 [-0.0879, -0.0716] | 0.02179 / 0.00111 | `0x157c7f6ecdf90f75` |
+| reverse | 8000 | 0.835201 | 0.889970 | -0.054769 | 0.4155 | 0.5762 | -0.1579 [-0.1692, -0.1465] | 0.04325 / 0.00223 | `0x2507dcca2d66671d` |
+
+- Mean weight change per trial: `3.446e-6` forward, `3.423e-6` reverse. Mean `e_ij` derived from it: `0.000689` and `0.000685`.
+- Silence and `RUNAWAY` (0 / 6 / 7.5 nA, synchronous input) were checked on the final weights of both rules: 0 spikes, STABLE.
+- Gates pass. Board review: REQUEST_CHANGES with one blocking defect, a stray `"` after `criteria` makes the JSON report invalid. The
+  numbers are not affected, so 6b is not repeated; the fix goes into the part 6c patch.
+
+On seed 1 the network answers the two situations differently after training, and the sign follows the reward rule. The result counts only
+together with 6c (second seed) and 6d (random dopamine sign), which must show that the effect comes from the reward rule.
+
+Next: part 6c (same runs, probe master seed `0x1111111111111111`), then 6d (random dopamine sign, both seeds, 8000 pairs).
 
 ## Decisions (2026-12-24)
 
@@ -120,8 +158,9 @@ least `0.03`; change of the response difference at least `0.08` with a 95% CI th
 - Mali parity, soak and the 300K cortex were not tested with synaptic decay or `g_axial = 1.0`.
 - `P4` receives ready-made situation features; it does not show that the spiking network can produce them.
 - `RUNAWAY` uses synchronous input without OU noise, so it covers neither the async input of Variant V nor the noise of Variant G.
-- Jobs 185-190 used frozen weights. Job 191 confirms the direction of weight change on one seed and 1000 pairs, not a learned response.
-- Silence and `RUNAWAY` after learning were checked on the board only for the forward weights.
+- Jobs 185-190 used frozen weights. Jobs 191 and 192 cover one seed; seed 2 and the random-sign control are not measured yet.
+- The reward sign in jobs 191 and 192 is set by the situation, not by the answer of the network. This is not yet reward learning.
+- The largest change of a non-target weight (0.043) exceeds the mean change of the target weights (0.025..0.031).
 
 ## Estimates for Training (x86, frozen weights, not a board result)
 

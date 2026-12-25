@@ -63,7 +63,7 @@ file strictly under **150 lines**.
 | `PR-INT-01` | Done | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (`light_ai`, 0 ABI) |
 | `PR-INT-02` | Done | Wire `MemoryIndexBridge` (0 `libsqlite3`, 2-phase post-sleep Tier 1 remap + IPC) into `light_ai` |
 | `PR-INT-03` | Done | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter/barge-in) |
-| `PR-PROBE-01..05` | Measured | Learnability probe, CPU-only side branch, not merged; results in [`learnability.md`](learnability.md) |
+| `PR-PROBE-01..06b` | Measured | Learnability probe, CPU-only side branch, not merged; results in [`learnability.md`](learnability.md) |
 | `PR-PROBE-06` | Approved | Learning probe: CPU only, network copy, Variant V; next step, not started |
 | `PR-INT-04..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1, Vocos RKNN backend) |
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
