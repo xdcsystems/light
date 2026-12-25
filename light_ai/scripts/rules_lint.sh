@@ -249,6 +249,13 @@ for rel in ("tools/bion_inspect.cpp", "tools/ocl_precompile.cpp", "tools/rga2_sm
             "tools/adex_tier1_bench.cpp", "tools/training_harness.cpp", "tools/adex_bottleneck_parity.cpp",
             "tools/ec_calib_bench.cpp", "tools/vision_closed_loop_bench.cpp", "tools/gen0_seed_writer.cpp",
             "tools/sdr_gate.cpp",
+            "tools/learnability_probe.cpp",
+            "tools/learnability_probe_lib.hpp",
+            "tools/p4_context_probe.hpp",
+            "tools/p6a_stdp_probe.hpp",
+            "tools/p6d_random_probe.hpp",
+            "tools/vocos_npu_smoke.cpp",
+            "tools/vocos_npu_smoke_lib.hpp",
             "tools/dd_math/dd_oracle_vectors.hpp"):
     full = os.path.join(root, rel)
     if os.path.isfile(full):

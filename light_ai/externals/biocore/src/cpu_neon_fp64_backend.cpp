@@ -506,9 +506,52 @@ namespace biocore
         return {};
     }
 
+    Status CpuNeonFp64Backend::set_synaptic_decay_tau_ms( const double tau_ms ) noexcept
+    {
+        if ( !std::isfinite( tau_ms ) || tau_ms < 0.0 )
+        {
+            return make_status( Errc::Invalid, "biocore invalid tau_syn_ms" );
+        }
+        tau_syn_ms_ = ( tau_ms == 0.0 ) ? 0.0 : tau_ms;
+        return {};
+    }
+
+    Status CpuNeonFp64Backend::set_axial_conductance( const double g_axial ) noexcept
+    {
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore CPU backend not initialized" );
+        }
+        if ( !std::isfinite( g_axial ) || g_axial <= 0.0 )
+        {
+            return make_status( Errc::Invalid, "biocore invalid g_axial" );
+        }
+        g_axial_scalar_ = g_axial;
+        for ( uint16_t n = 0u; n < active_neurons_; ++n )
+        {
+            const size_t base = static_cast<size_t>( n ) * comps_per_neuron_;
+            for ( uint16_t lc = 1u; lc < comps_per_neuron_; ++lc )
+            {
+                g_axial_[base + lc] = g_axial;
+            }
+        }
+        return {};
+    }
+
     void CpuNeonFp64Backend::apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept
     {
-        std::fill( comp_i_syn_.begin(), comp_i_syn_.end(), 0.0 );
+        if ( tau_syn_ms_ == 0.0 )
+        {
+            std::fill( comp_i_syn_.begin(), comp_i_syn_.end(), 0.0 );
+        }
+        else
+        {
+            const double decay = std::exp( -cfg.dt_ms / tau_syn_ms_ );
+            for ( double& current : comp_i_syn_ )
+            {
+                current *= decay;
+            }
+        }
         const uint32_t ring_mask = delay_ring_depth_ - 1u;
 
         for ( uint16_t s = 0u; s < active_synapses_; ++s )
@@ -1284,6 +1327,11 @@ namespace biocore
         hash_pod( curator_.state(), fnv, crc );
         hash_pod( rng_state_, fnv, crc );
         hash_pod( bg_state_, fnv, crc );
+        if ( tau_syn_ms_ > 0.0 )
+        {
+            hash_pod( tau_syn_ms_, fnv, crc );
+            hash_vec( comp_i_syn_, fnv, crc );
+        }
 
         StateDigest digest{};
         digest.fnv1a_64 = fnv;
@@ -1369,6 +1417,8 @@ namespace biocore
             tmp.pre_trace.assign( pre_trace_.size(), 0.0 );
             tmp.d_ring.assign( d_ring_.size(), 0uLL );
             tmp.grn_matrix.assign( grn_matrix_.size(), 0.0 );
+            tmp.comp_i_syn.assign( comp_i_syn_.size(), 0.0 );
+            tmp.g_axial.assign( g_axial_.size(), 0.0 );
         }
         catch ( const std::bad_alloc& )
         {
@@ -1379,18 +1429,25 @@ namespace biocore
         return {};
     }
 
+    bool CpuNeonFp64Backend::rollback_sizes_match( const CpuRollbackState& snap ) const noexcept
+    {
+        const bool comp_ok = ( snap.v_m.size() == v_m_.size() ) && ( snap.gates.size() == gates_.size() ) &&
+                             ( snap.ion_pools.size() == ion_pools_.size() ) &&
+                             ( snap.comp_i_syn.size() == comp_i_syn_.size() ) &&
+                             ( snap.g_axial.size() == g_axial_.size() );
+        const bool neuron_ok = ( snap.neuron_prev_v.size() == neuron_prev_v_.size() ) &&
+                               ( snap.post_trace.size() == post_trace_.size() ) &&
+                               ( snap.firing_rate_ema.size() == firing_rate_ema_.size() );
+        const bool syn_ok = ( snap.w_curr.size() == w_curr_.size() ) && ( snap.w_late.size() == w_late_.size() ) &&
+                            ( snap.e_ij.size() == e_ij_.size() ) && ( snap.pre_trace.size() == pre_trace_.size() );
+        const bool misc_ok = ( snap.d_ring.size() == d_ring_.size() ) &&
+                             ( snap.grn_matrix.size() == grn_matrix_.size() );
+        return comp_ok && neuron_ok && syn_ok && misc_ok;
+    }
+
     void CpuNeonFp64Backend::capture_rollback_state( CpuRollbackState& out ) const noexcept
     {
-        const bool sizes_ok = ( out.v_m.size() == v_m_.size() ) && ( out.gates.size() == gates_.size() ) &&
-                              ( out.ion_pools.size() == ion_pools_.size() ) &&
-                              ( out.neuron_prev_v.size() == neuron_prev_v_.size() ) &&
-                              ( out.post_trace.size() == post_trace_.size() ) &&
-                              ( out.firing_rate_ema.size() == firing_rate_ema_.size() ) &&
-                              ( out.w_curr.size() == w_curr_.size() ) && ( out.w_late.size() == w_late_.size() ) &&
-                              ( out.e_ij.size() == e_ij_.size() ) && ( out.pre_trace.size() == pre_trace_.size() ) &&
-                              ( out.d_ring.size() == d_ring_.size() ) &&
-                              ( out.grn_matrix.size() == grn_matrix_.size() );
-        if ( !initialized_ || !sizes_ok )
+        if ( !initialized_ || !rollback_sizes_match( out ) )
         {
             out.valid = false;
             return;
@@ -1407,28 +1464,23 @@ namespace biocore
         std::copy_n( pre_trace_.data(), pre_trace_.size(), out.pre_trace.data() );
         std::copy_n( d_ring_.data(), d_ring_.size(), out.d_ring.data() );
         std::copy_n( grn_matrix_.data(), grn_matrix_.size(), out.grn_matrix.data() );
+        std::copy_n( comp_i_syn_.data(), comp_i_syn_.size(), out.comp_i_syn.data() );
+        std::copy_n( g_axial_.data(), g_axial_.size(), out.g_axial.data() );
         out.mods = mods_;
         out.bg_state = bg_state_;
         out.delay_ring_cursor = delay_ring_cursor_;
         out.grn_flags = grn_flags_;
         out.tick_count = tick_count_;
         out.last_dt_ms = last_dt_ms_;
+        out.tau_syn_ms = tau_syn_ms_;
+        out.g_axial_scalar = g_axial_scalar_;
         out.last_fused_k = last_fused_k_;
         out.valid = true;
     }
 
     Status CpuNeonFp64Backend::restore_rollback_state( const CpuRollbackState& snap ) noexcept
     {
-        const bool sizes_ok = ( snap.v_m.size() == v_m_.size() ) && ( snap.gates.size() == gates_.size() ) &&
-                              ( snap.ion_pools.size() == ion_pools_.size() ) &&
-                              ( snap.neuron_prev_v.size() == neuron_prev_v_.size() ) &&
-                              ( snap.post_trace.size() == post_trace_.size() ) &&
-                              ( snap.firing_rate_ema.size() == firing_rate_ema_.size() ) &&
-                              ( snap.w_curr.size() == w_curr_.size() ) && ( snap.w_late.size() == w_late_.size() ) &&
-                              ( snap.e_ij.size() == e_ij_.size() ) && ( snap.pre_trace.size() == pre_trace_.size() ) &&
-                              ( snap.d_ring.size() == d_ring_.size() ) &&
-                              ( snap.grn_matrix.size() == grn_matrix_.size() );
-        if ( !snap.valid || !sizes_ok )
+        if ( !snap.valid || !rollback_sizes_match( snap ) )
         {
             return make_status( Errc::Failed, "biocore restore_rollback_state: invalid or mismatched snapshot" );
         }
@@ -1444,6 +1496,8 @@ namespace biocore
         std::copy_n( snap.pre_trace.data(), pre_trace_.size(), pre_trace_.data() );
         std::copy_n( snap.d_ring.data(), d_ring_.size(), d_ring_.data() );
         std::copy_n( snap.grn_matrix.data(), grn_matrix_.size(), grn_matrix_.data() );
+        std::copy_n( snap.comp_i_syn.data(), comp_i_syn_.size(), comp_i_syn_.data() );
+        std::copy_n( snap.g_axial.data(), g_axial_.size(), g_axial_.data() );
         grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
         mods_ = snap.mods;
         bg_state_ = snap.bg_state;
@@ -1451,6 +1505,8 @@ namespace biocore
         grn_flags_ = snap.grn_flags;
         tick_count_ = snap.tick_count;
         last_dt_ms_ = snap.last_dt_ms;
+        tau_syn_ms_ = snap.tau_syn_ms;
+        g_axial_scalar_ = snap.g_axial_scalar;
         last_fused_k_ = snap.last_fused_k;
         initialized_ = true;
         ++init_generation_;
@@ -1911,6 +1967,10 @@ namespace biocore
         if ( !checked.ok() )
         {
             return checked;
+        }
+        if ( tmp.active_neurons_ > 0u && tmp.comps_per_neuron_ >= 2u )
+        {
+            tmp.g_axial_scalar_ = tmp.g_axial_[1u];
         }
         try
         {
