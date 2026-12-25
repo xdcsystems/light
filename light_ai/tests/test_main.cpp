@@ -144,6 +144,7 @@ int main( int argc, char** argv )
         { "voice_backup_worker", &test_voice_backup_worker },
         { "curiosity", &test_curiosity },
         { "bio_runtime_stage", &test_bio_runtime_stage },
+        { "bion_checkpoint_worker", &test_bion_checkpoint_worker },
         { "thermal_sysfs", &test_thermal_sysfs },
         { "meminfo_preflight", &test_meminfo_preflight },
         { "vision_telemetry_tracker", &test_vision_telemetry_tracker },

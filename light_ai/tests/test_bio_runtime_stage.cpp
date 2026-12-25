@@ -71,6 +71,22 @@ namespace
         return stage.snapshots_published() >= target;
     }
 
+    Status read_snapshot_retry( telemetry::TelemetryShmReader& reader,
+                                const uint64_t now_mono_ns,
+                                ipc::TelemetrySnapshotShm& snap,
+                                bool& attached ) noexcept
+    {
+        Status st {};
+        for ( int attempt = 0; attempt < 25; ++attempt )
+        {
+            st = reader.read_snapshot( now_mono_ns, snap, attached );
+            if ( st.ok() || st.code() != Errc::Busy )
+                return st;
+            std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+        }
+        return st;
+    }
+
     void check_disabled_and_validation( TestRun& t )
     {
         std::ostringstream out;
@@ -166,7 +182,7 @@ namespace
             telemetry::TelemetryShmReader reader( shm_name );
             ipc::TelemetrySnapshotShm snap {};
             bool attached = false;
-            CHECK( t, reader.read_snapshot( 2000000000uLL, snap, attached ).ok() );
+            CHECK( t, read_snapshot_retry( reader, 2000000000uLL, snap, attached ).ok() );
             CHECK( t, attached );
             CHECK_EQ( t, snap.abi_magic, ipc::kTelemetryMagic );
             CHECK_EQ( t, snap.abi_version, ipc::kTelemetryAbiVersion );
@@ -221,7 +237,7 @@ namespace
             const uint64_t ticks_frozen_a = stage.ticks_completed();
             CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 2uLL, 2000 ) );
             CHECK_EQ( t, stage.ticks_completed(), ticks_frozen_a );
-            CHECK( t, reader.read_snapshot( 3000000000uLL, snap, attached ).ok() );
+            CHECK( t, read_snapshot_retry( reader, 3000000000uLL, snap, attached ).ok() );
             CHECK_EQ( t, static_cast<unsigned>( snap.thermal_level ), 3u );
             CHECK_EQ( t, static_cast<unsigned>( snap.bio_phase ),
                       static_cast<unsigned>( ipc::BioPhase::DegradedFreeze ) );
@@ -806,13 +822,13 @@ namespace
         CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
         ipc::TelemetrySnapshotShm snap {};
         bool attached = false;
-        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, mono_now_ns(), snap, attached ).ok() );
         CHECK_EQ( t, snap.da_stdp_gate_active, 0u );
 
         // Switch voice back to Idle -> da_stdp_gate_active re-opens to 1.
         client.publish_voice_state( mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
         CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
-        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, mono_now_ns(), snap, attached ).ok() );
         CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
 
         // Trigger nocturnal sleep via poll_nightly_sleep_if_due (runs once per day and requests paired checkpoint).
@@ -821,8 +837,12 @@ namespace
         CHECK_EQ( t, stage.last_sleep_day_id(), t_2026_03h / 86400LL );
         CHECK( t, !stage.poll_nightly_sleep_if_due( t_2026_03h, now_far ) );
 
-        // Wait for RT thread to execute the requested periodic checkpoint and push CmdConsolidateEpisodes.
-        CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+        // Wait for background checkpoint worker to complete the requested periodic checkpoint and push CmdConsolidateEpisodes.
+        const auto ckpt_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( 5000 );
+        while ( stage.periodic_checkpoints_completed() < 1uLL && std::chrono::steady_clock::now() < ckpt_deadline )
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        }
         CHECK( t, stage.periodic_checkpoints_completed() >= 1uLL );
         uint32_t bio_phase = 0u;
         uint32_t thermal_level = 0u;
@@ -887,7 +907,7 @@ namespace
         telemetry::TelemetryShmReader reader( shm_name );
         ipc::TelemetrySnapshotShm snap {};
         bool attached = false;
-        CHECK( t, reader.read_snapshot( 2000000000uLL, snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, 2000000000uLL, snap, attached ).ok() );
         CHECK( t, attached );
         CHECK_NEAR( t, snap.biocore_time_scale, 0.025f, 1e-6f );
         std::string json;
@@ -1011,7 +1031,7 @@ namespace
         telemetry::TelemetryShmReader reader( shm_name );
         ipc::TelemetrySnapshotShm snap {};
         bool attached = false;
-        CHECK( t, reader.read_snapshot( 2000000000uLL, snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, 2000000000uLL, snap, attached ).ok() );
         CHECK( t, attached );
         CHECK_EQ( t, static_cast<unsigned>( snap.bg_conflict_brake ), 0u );
         CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
@@ -1023,7 +1043,7 @@ namespace
         CHECK_EQ( t, static_cast<unsigned>( stage.last_bg_directive() ),
                   static_cast<unsigned>( core::BgActionDirective::kQuietWatch ) );
         CHECK( t, !stage.last_speech_disinhibited() );
-        CHECK( t, reader.read_snapshot( 2500000000uLL, snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, 2500000000uLL, snap, attached ).ok() );
         CHECK_EQ( t, static_cast<unsigned>( snap.bg_conflict_brake ), 1u );
         CHECK_EQ( t, snap.da_stdp_gate_active, 0u );
 
@@ -1044,7 +1064,7 @@ namespace
         CHECK( t, stage.note_bg_arbiter_input( zero_elig, 0.0, 0.0, false, false ) );
         CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
         CHECK( t, !stage.last_stn_brake() );
-        CHECK( t, reader.read_snapshot( 3000000000uLL, snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, 3000000000uLL, snap, attached ).ok() );
         CHECK_EQ( t, static_cast<unsigned>( snap.bg_conflict_brake ), 0u );
         CHECK_EQ( t, snap.da_stdp_gate_active, 1u );
 
@@ -1142,7 +1162,7 @@ namespace
         telemetry::TelemetryShmReader reader( shm_name );
         ipc::TelemetrySnapshotShm snap {};
         bool attached = false;
-        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, mono_now_ns(), snap, attached ).ok() );
         CHECK( t, attached );
         CHECK( t, snap.bg_action != static_cast<uint8_t>( core::BgActionDirective::kQuietWatch ) );
         core::ThermalAction act3 {};
@@ -1159,7 +1179,7 @@ namespace
         CHECK( t, !stage.last_speech_disinhibited() );
         CHECK_EQ( t, static_cast<unsigned>( stage.last_bg_directive() ),
                   static_cast<unsigned>( core::BgActionDirective::kQuietWatch ) );
-        CHECK( t, reader.read_snapshot( mono_now_ns(), snap, attached ).ok() );
+        CHECK( t, read_snapshot_retry( reader, mono_now_ns(), snap, attached ).ok() );
         CHECK( t, attached );
         CHECK_EQ( t, static_cast<unsigned>( snap.bg_action ),
                   static_cast<unsigned>( core::BgActionDirective::kQuietWatch ) );

@@ -5,6 +5,8 @@
 
 #include "app/analytics_stage.hpp"
 #include "app/bio_runtime_stage.hpp"
+#include "app/maintenance_scheduler.hpp"
+#include "app/sleep_activity_detector.hpp"
 #include "app/preprocessor.hpp"
 #include "app/source_supervisor.hpp"
 #include "app/stream_output.hpp"
@@ -70,11 +72,14 @@ private:
     Step step( int& ok, Status& st ) noexcept;
     // step()'s exit for a failed frame (f.st): Fatal with st filled, else Skipped after step_done_perf( t0 ).
     Step fail_or_skip( const EncodedFrame& f, PerfClock::time_point t0, Status& st, bool count_drop ) noexcept;
-    void poll_thermal_if_due( PerfClock::time_point now ) noexcept;
+    void poll_maintenance_if_due( PerfClock::time_point now ) noexcept;
+    void poll_thermal_step( uint64_t mono_ns ) noexcept;
+    void poll_bio_maintenance_step( uint64_t mono_ns, light_ai::app::MaintenanceInputs& min_in ) noexcept;
     bool should_pace_thermal( PerfClock::time_point now, int& ok ) noexcept;
     void init_vision_stages( int model_w, int model_h ) noexcept;
-    void step_foa_from_frame( const FrameView& view, int64_t pub_now_us ) noexcept;
+    void step_foa_from_frame( const FrameView& view, int64_t pub_now_us, float frame_luma ) noexcept;
     void encode_and_push_vision_spikes( const FrameView& view, uint64_t capture_mono_ns ) noexcept;
+    void note_bio_vision_activity( const FrameView& view, int64_t pub_now_us, float frame_luma, bool luma_valid ) noexcept;
     // The per-step upkeep of idle_perf() and step_done_perf(): watchdog ping, RT fault sample; returns now.
     PerfClock::time_point common_perf() noexcept;
     void step_done_perf( PerfClock::time_point t0 ) noexcept;
@@ -108,7 +113,8 @@ private:
     core::VisionTelemetryTracker vision_telem_ {};
     light_ai::sys::ThermalSysfs thermal_gov_ {};
     core::ThermalAction last_thermal_action_ {};
-    PerfClock::time_point last_thermal_poll_ {};
+    light_ai::app::MaintenanceScheduler maint_sched_ {};
+    light_ai::app::VisualActivityDetector visual_activity_ {};
     PerfClock::time_point last_frame_dispatch_ {};
     bool thermal_polled_ = false;
     bool has_dispatched_frame_ = false;

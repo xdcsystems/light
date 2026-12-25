@@ -175,6 +175,11 @@ namespace biocore
             Status export_bion_v15_locked( uint64_t generation_id,
                                            uint64_t timestamp_ns,
                                            std::vector<uint8_t>& out ) noexcept;
+            // Zero-allocation RT export under commit_mutex_: fails closed with Errc::NoMemory if out
+            // capacity is smaller than the serialized snapshot.
+            Status export_bion_v15_locked_noalloc( uint64_t generation_id,
+                                                   uint64_t timestamp_ns,
+                                                   std::vector<uint8_t>& out ) noexcept;
 
             void request_abort() noexcept { abort_flag_.store( true, std::memory_order_release ); }
             void clear_abort() noexcept { abort_flag_.store( false, std::memory_order_release ); }

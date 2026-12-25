@@ -862,6 +862,20 @@ namespace biocore
             return backend_->export_bion_v15( generation_id, timestamp_ns, out );
         }
 
+        Status BioEngine::export_bion_v15_locked_noalloc( const uint64_t generation_id,
+                                                          const uint64_t timestamp_ns,
+                                                          std::vector<uint8_t>& out ) noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+                return make_status( Errc::Failed, "BioEngine::export_bion_v15_locked_noalloc lock failed" );
+            if ( !initialized_ || backend_ == nullptr )
+                return make_status( Errc::Failed, "BioEngine::export_bion_v15_locked_noalloc before init()" );
+            if ( horizon_configured_ )
+                return backend_->export_bion_v15_with_horizon_noalloc( generation_id, timestamp_ns, horizon_, out );
+            return backend_->export_bion_v15_noalloc( generation_id, timestamp_ns, out );
+        }
+
         Status BioEngine::run_sleep_consolidation() noexcept
         {
             SleepPhase expected = SleepPhase::kIdle;
