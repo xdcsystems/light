@@ -148,6 +148,7 @@ run cannot open `/dev/shm/light_ai_core_ipc_v1` left by the `light-ai-core` serv
 | 2026-12-24 | `PR-INT-01` | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (STN/ACC brake, 0 ABI) |
 | 2026-12-24 | `PR-FIX-05b` | Real sparse BT.601 `frame_luma` in `pipeline.cpp` + explicit telemetry-only FOA status |
 | 2026-12-24 | `PR-FIX-05a` | Curiosity HTML sanitizer suppressed-tag fix + RFC 3986 relative/protocol-relative redirects |
+| 2026-12-25 | `PR-OPS-02`, `PR-OPS-03` (board deploy) | Retention script, 24M unit and timer installed (first run `Result=success`); state directory on NVMe; OpenSSL 3.5.10 in `/opt/light_ai/deps`, `audit_licenses.sh` PASS, `curiosity` suite 371 checks / 0 failed. Installed service binaries are still the 2026-12-23 build; `light-ai-curiosity` not started yet |
 | 2026-12-24 | `PR-OPS-03` | Isolated OpenSSL 3.5 LTS (`--only openssl3`, `--openssldir=/etc/ssl`), `audit_licenses.sh` & tests |
 | 2026-12-24 | `PR-OPS-02` | Soak drop-in `10-local-soak.conf.example`, NVMe retention deploy runbook & `MemoryMax=24M` |
 | 2026-12-24 | `PR-FIX-04b` | Real `biocore_time_scale` (`bio_dt_ms / wall_step_ms`, `0.025f` at 50 Hz) + unit test |

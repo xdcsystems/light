@@ -96,6 +96,10 @@ Read-only probe on `/proc/device-tree/model`: `Rockchip RK3588 CokePi Plus LP4 V
 - **NVMe retention deploy runbook (`/var/lib/light_ai/clips` & `light-ai-nvme-retention.timer`):**
   - Do **not** create `/var/lib/light_ai/clips` via `tmpfiles.d`: `systemd-tmpfiles` runs before NVMe mount guards and would
     create the directory on eMMC `/` if NVMe is unmounted.
+  0. On the CoolPi `/` is on the eMMC, so the whole `/var/lib/light_ai` is a bind mount of an NVMe directory (`root:light-ai`, `0770`),
+     deployed 2026-12-25 with an `/etc/fstab` line `<nvme_state_dir> /var/lib/light_ai none bind,nofail,x-systemd.requires-mounts-for=<nvme_mount> 0 0`.
+     With `nofail` the board boots without the NVMe; then `/var/lib/light_ai` is the empty eMMC directory again, so check
+     `findmnt -T /var/lib/light_ai` before starting services.
   1. Verify `/var/lib/light_ai/clips` resolves to NVMe (refuses `/` and `/dev/mmcblk*`) by reusing `scripts/storage_guard.sh`:
          sudo -n bash -c 'set -euo pipefail; source ./scripts/storage_guard.sh; \
            STORAGE_GUARD_STRICT=1 storage_guard nvme-clips /var/lib/light_ai/clips'
