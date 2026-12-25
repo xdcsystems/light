@@ -1,9 +1,10 @@
-# Learnability Probe Results (`PR-PROBE-01..06c`)
+# Learnability Probe Results (`PR-PROBE-01..06d`)
 
 Board measurements that decide whether the 256-neuron BioCore network can be trained at all. All runs: CoolPi RK3588, CPU FP64 backend,
 in-memory copy of gen-0, `.bion` A/B slots untouched. Jobs 185-190 ran with frozen weights (`da_stdp_gate=0`, **no training**); jobs 191,
-192 and 194 are learning probes, see [part 6a](#learning-probe-pr-probe-06-part-6a-job-191),
-[part 6b](#learning-probe-pr-probe-06-part-6b-job-192) and [part 6c](#learning-probe-pr-probe-06-part-6c-job-194). Raw reports:
+192, 194 and 196 are learning probes, see [part 6a](#learning-probe-pr-probe-06-part-6a-job-191),
+[part 6b](#learning-probe-pr-probe-06-part-6b-job-192), [part 6c](#learning-probe-pr-probe-06-part-6c-job-194) and
+[part 6d](#learning-probe-pr-probe-06-part-6d-job-196). Raw reports:
 `probe_*.{md,json}` in the bridge `outbox` folder of each job. The probe code lives on `feat/probe-02-decaying-syn-current` and is not
 merged into `feat/bio-ai`.
 
@@ -177,10 +178,44 @@ Thresholds, CI formula and the meaning of the O5 cells are the same as in 6b.
 - Silence and `RUNAWAY` (0 / 6 / 7.5 nA, synchronous input) on the final weights of both rules: 0 spikes, STABLE.
 - Gates pass, board review APPROVE. The JSON defect from job 192 is fixed; the report parses.
 
-Both seeds now meet O1, O2, O3, O5 and O6. The result still depends on 6d: O4 must show that a random dopamine sign produces no such
-effect.
+Both seeds now meet O1, O2, O3, O5 and O6. The remaining criterion O4 is measured in part 6d.
 
-Next: part 6d (random dopamine sign, both seeds, 8000 pairs each).
+## Learning Probe (`PR-PROBE-06`, part 6d, job 196)
+
+Verdict **PASS** on both seeds, no stop condition. Commit `645f90c` (2026-12-25), 2542.2 s for both seeds, 70.5 ms per trial, `dmesg`
+clean. Negative control: same network, inputs and 8000 pairs as the forward runs of 6b and 6c, but the dopamine sign (+0.25 or -0.25) is
+drawn at random on every trial, independent of the situation. O1, O2, O3 and O5 do not apply here (`NOT_RUN`).
+
+| Criterion | Limit | Seed 1 | Seed 2 | Result |
+|---|---|---|---|---|
+| O4 weight gap A - B | within 0.006 | -0.000983 | +0.000352 | PASS |
+| O4 change of response difference A - B | within 0.04 | -0.0014 | +0.0024 | PASS |
+| O6 silence, `RUNAWAY`, flags, bounds, input drift | as in 6b | all met, drift 0% | all met, drift 0.006% | PASS |
+
+| Seed | Pairs | Weight A | Weight B | Gap | Response A | Response B | Change of A - B, 95% CI | Largest / mean change, other 940 | Weights hash |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 0.860000 | 0.860000 | 0 | 0.4950 | 0.4979 | 0 | 0 / 0 | `0xabc7466949134945` |
+| 1 | 1000 | 0.859918 | 0.859971 | -0.000053 | 0.4950 | 0.4979 | 0 | 0.00076 / 0.00002 | `0x54799c08c895c885` |
+| 1 | 2000 | 0.859679 | 0.860086 | -0.000407 | 0.4950 | 0.4979 | 0 | 0.00151 / 0.00003 | `0xfc373c1ec99cf9be` |
+| 1 | 4000 | 0.859391 | 0.860051 | -0.000660 | 0.4950 | 0.4988 | -0.0010 [-0.0019, -0.0000] | 0.00235 / 0.00004 | `0x9af2a784d6248918` |
+| 1 | 8000 | 0.859171 | 0.860154 | -0.000983 | 0.4950 | 0.4993 | -0.0014 [-0.0026, -0.0003] | 0.00349 / 0.00006 | `0xff4654e6fa32d4ab` |
+| 2 | 0 | 0.860000 | 0.860000 | 0 | 0.5026 | 0.5126 | 0 | 0 / 0 | `0xabc7466949134945` |
+| 2 | 1000 | 0.860125 | 0.860192 | -0.000067 | 0.5029 | 0.5133 | -0.0005 [-0.0014, 0.0005] | 0.00082 / 0.00002 | `0x490cf47c0f90dcf3` |
+| 2 | 2000 | 0.860142 | 0.860060 | +0.000081 | 0.5033 | 0.5129 | +0.0005 [-0.0005, 0.0014] | 0.00136 / 0.00003 | `0x681f6f0288acfad8` |
+| 2 | 4000 | 0.860105 | 0.860018 | +0.000087 | 0.5045 | 0.5133 | +0.0012 [-0.0003, 0.0027] | 0.00289 / 0.00005 | `0x1504c5403e6c3acd` |
+| 2 | 8000 | 0.860306 | 0.859954 | +0.000352 | 0.5062 | 0.5138 | +0.0024 [0.0004, 0.0044] | 0.00281 / 0.00006 | `0x143acf8817bfb1c7` |
+
+- Dopamine signs, plus / minus: seed 1 A 3901 / 4099, B 4033 / 3967; seed 2 A 4047 / 3953, B 3992 / 4008.
+- Both final intervals exclude zero, with opposite signs. The shift is 67 to 114 times smaller than in the forward runs and follows the
+  small random drift of the weights; the interval is reported only and is not part of O4.
+- Silence and `RUNAWAY` (0 / 6 / 7.5 nA, synchronous input) on the final weights of both seeds: 0 spikes, STABLE.
+- One clang-tidy autofix round, no logic change. Gates pass, board review APPROVE.
+
+### Conclusion of `PR-PROBE-06`
+
+O1-O6 are met on both seeds. When the dopamine sign depends on the situation, the network learns to answer the two situations
+differently; when the sign is random, it does not. The effect therefore comes from the reward rule, not from the input or from drift.
+See the limits below for what this does not show.
 
 ## Decisions (2026-12-24)
 
@@ -194,8 +229,9 @@ Next: part 6d (random dopamine sign, both seeds, 8000 pairs each).
 - Mali parity, soak and the 300K cortex were not tested with synaptic decay or `g_axial = 1.0`.
 - `P4` receives ready-made situation features; it does not show that the spiking network can produce them.
 - `RUNAWAY` uses synchronous input without OU noise, so it covers neither the async input of Variant V nor the noise of Variant G.
-- Jobs 185-190 used frozen weights. Jobs 191 and 192 cover seed 1, job 194 seed 2; the random-sign control (6d) is not measured yet.
-- The reward sign in jobs 191, 192 and 194 is set by the situation, not by the answer of the network. This is not yet reward learning.
+- Jobs 185-190 used frozen weights. The learning result covers one gen-0 network and two probe seeds (jobs 191, 192, 194, 196).
+- The reward sign in jobs 191, 192 and 194 is set by the situation, in job 196 at random, never by the answer of the network. This is
+  not yet reward learning.
 - The largest change of a non-target weight (0.043) exceeds the mean change of the target weights (0.025..0.031).
 
 ## Estimates for Training (x86, frozen weights, not a board result)
