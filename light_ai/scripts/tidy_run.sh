@@ -362,7 +362,7 @@ else
         echo "$bf"
       done
     fi
-    for t in tools/bion_inspect.cpp tools/ocl_precompile.cpp tools/rga2_smoke.cpp tools/training_harness.cpp tools/adex_bottleneck_parity.cpp tools/ec_calib_bench.cpp tools/vision_closed_loop_bench.cpp tools/gen0_seed_writer.cpp tools/sdr_gate.cpp; do [ -f "$t" ] && echo "$t"; done
+    for t in tools/bion_inspect.cpp tools/ocl_precompile.cpp tools/rga2_smoke.cpp tools/training_harness.cpp tools/adex_bottleneck_parity.cpp tools/ec_calib_bench.cpp tools/vision_closed_loop_bench.cpp tools/gen0_seed_writer.cpp tools/sdr_gate.cpp tools/learnability_probe.cpp; do [ -f "$t" ] && echo "$t"; done
     if [ "$BIOCORE_OCL" = 1 ]; then
       for ot in tools/biocore_mali_bench.cpp tools/adex_tier1_bench.cpp; do [ -f "$ot" ] && echo "$ot"; done
     fi
