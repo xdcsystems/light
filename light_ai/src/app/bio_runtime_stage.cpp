@@ -426,6 +426,7 @@ namespace light_ai::app
         periodic_ckpt_backup_req_.store( false, std::memory_order_release );
         periodic_retry_needed_.store( false, std::memory_order_release );
         last_submitted_periodic_seq_ = 0uLL;
+        last_export_fail_mono_ns_ = 0uLL;
         {
             const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
             if ( !memory_bridge_.empty() )
@@ -452,6 +453,37 @@ namespace light_ai::app
         clear_memory_bridge_buffers();
         core_ipc_.close();
         close_telemetry_shm();
+    }
+
+    void BioRuntimeStage::reserve_checkpoint_buffers()
+    {
+        const std::size_t est_v15 = backend_.estimate_bion_v15_bytes( true );
+        const std::size_t v15_bytes = std::max<std::size_t>( kExportReserveBytes, est_v15 );
+        bion_export_buf_.reserve( v15_bytes );
+        uint64_t v16_total = bion::kHeaderBytesV16;
+        if ( est_v15 > bion::kHeaderBytes )
+        {
+            v16_total += static_cast<uint64_t>( est_v15 - bion::kHeaderBytes );
+        }
+        for ( const std::vector<uint8_t>& sec : tier1_raw_sections_ )
+        {
+            v16_total = bion::align_up_64( v16_total + static_cast<uint64_t>( sec.size() ) );
+        }
+        v16_reserve_bytes_ =
+            std::max<std::size_t>( v16_reserve_bytes_, std::max<std::size_t>( v15_bytes, static_cast<std::size_t>( v16_total ) ) );
+    }
+
+    bool BioRuntimeStage::export_retry_due( const uint64_t now_mono_ns ) const noexcept
+    {
+        if ( last_export_fail_mono_ns_ == 0uLL )
+        {
+            return true;
+        }
+        if ( now_mono_ns < last_export_fail_mono_ns_ )
+        {
+            return false;
+        }
+        return ( now_mono_ns - last_export_fail_mono_ns_ ) >= test_ckpt_retry_interval_ns_;
     }
 
     Status BioRuntimeStage::start_checkpoint_worker()
@@ -497,7 +529,6 @@ namespace light_ai::app
         }
         try
         {
-            bion_export_buf_.reserve( kExportReserveBytes );
             init_memory_bridge();
             const Status eng_st = init_backend_and_engine();
             if ( !eng_st.ok() )
@@ -505,6 +536,7 @@ namespace light_ai::app
                 cleanup_init_resources();
                 return eng_st;
             }
+            reserve_checkpoint_buffers();
         }
         catch ( const std::exception& )
         {
@@ -1095,12 +1127,19 @@ namespace light_ai::app
         const uint64_t gen_id = next_gen_id_ + 1uLL;
         const uint64_t remap_seq = remap_prep_seq_atomic_.load( std::memory_order_acquire );
         const uint64_t cap_mono = now_mono_ns();
-        const Status exp_st = engine_.export_bion_v15_locked( gen_id, now_utc_ns(), *stage_buf );
+        const uint64_t ts_utc_ns = now_utc_ns();
+        const Status exp_st =
+            ( test_ckpt_export_fn_ != nullptr )
+                ? test_ckpt_export_fn_( gen_id, ts_utc_ns, *stage_buf, test_ckpt_export_ctx_ )
+                : engine_.export_bion_v15_locked_noalloc( gen_id, ts_utc_ns, *stage_buf );
         if ( !exp_st.ok() )
         {
+            last_export_fail_mono_ns_ = cap_mono;
             ckpt_worker_.cancel_staging();
+            ckpt_worker_.record_export_failure( kind, gen_id, exp_st.code() );
             return;
         }
+        last_export_fail_mono_ns_ = 0uLL;
         next_gen_id_ = gen_id;
         BionCheckpointRequestMeta meta {};
         meta.generation_id = gen_id;
@@ -1125,10 +1164,15 @@ namespace light_ai::app
 
     void BioRuntimeStage::service_async_checkpoint_requests() noexcept
     {
+        const uint64_t now_ns = now_mono_ns();
+        if ( !export_retry_due( now_ns ) )
+        {
+            return;
+        }
         const uint64_t em_seq = emergency_ckpt_req_seq_.load( std::memory_order_acquire );
         const bool em_new = ( em_seq > last_submitted_emergency_seq_ );
         const bool em_retry = emergency_retry_needed_.load( std::memory_order_acquire );
-        if ( em_new || ( em_retry && ckpt_worker_.retry_due( now_mono_ns() ) ) )
+        if ( em_new || ( em_retry && ckpt_worker_.retry_due( now_ns ) ) )
         {
             submit_async_checkpoint( BionCheckpointKind::Emergency, em_seq, false );
             return;
@@ -1136,7 +1180,7 @@ namespace light_ai::app
         const uint64_t per_seq = periodic_ckpt_req_seq_.load( std::memory_order_acquire );
         const bool per_new = ( per_seq > last_submitted_periodic_seq_ );
         const bool per_retry = periodic_retry_needed_.load( std::memory_order_acquire );
-        if ( per_new || ( per_retry && ckpt_worker_.retry_due( now_mono_ns() ) ) )
+        if ( per_new || ( per_retry && ckpt_worker_.retry_due( now_ns ) ) )
         {
             submit_async_checkpoint( BionCheckpointKind::Periodic, per_seq, true );
         }

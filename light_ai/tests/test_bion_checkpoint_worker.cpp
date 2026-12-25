@@ -881,6 +881,310 @@ namespace
         CHECK( t, barge.update_last_activity );
         CHECK( t, !barge.interrupt_sleep );
     }
+
+    struct ExportFailHookCtx
+    {
+        std::atomic<bool> fail_active { true };
+        std::atomic<uint32_t> attempts { 0u };
+        biocore::CpuNeonFp64Backend* fallback_backend = nullptr;
+    };
+
+    Status export_fail_hook( const uint64_t gen_id,
+                             const uint64_t ts_utc_ns,
+                             std::vector<uint8_t>& out_bytes,
+                             void* const ctx ) noexcept
+    {
+        auto* const st = static_cast<ExportFailHookCtx*>( ctx );
+        st->attempts.fetch_add( 1u, std::memory_order_acq_rel );
+        if ( st->fail_active.load( std::memory_order_acquire ) )
+        {
+            return make_status( Errc::Invalid, "injected export invariant failure" );
+        }
+        return st->fallback_backend->export_bion_v15_noalloc( gen_id, ts_utc_ns, out_bytes );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13a: Full-scale 384n/1152c/4096s dynamic reserve -> zero heap alloc
+    //           from the very first RT export
+    // -------------------------------------------------------------------------
+    void check_full_scale_384_zero_alloc_from_first_export( TestRun& t )
+    {
+        const std::string dir = make_temp_dir( "full384" );
+        const std::string shm = make_shm_name( "lai_t06b_384", "t" );
+        const std::string ipc = make_shm_name( "lai_i06b_384", "i" );
+        BioConfig cfg = make_test_bio_cfg( dir, shm, ipc );
+        cfg.neurons = 384;
+        cfg.comps_per_neuron = 3;
+        cfg.synapses = 4096;
+        cfg.step_ms = 20;
+
+        const StopFlag stop {};
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+
+        const std::size_t cap0 = stage.checkpoint_stage_buffer_capacity( 0u );
+        const std::size_t cap1 = stage.checkpoint_stage_buffer_capacity( 1u );
+        const uint8_t* const ptr0 = stage.checkpoint_stage_buffer_data( 0u );
+        const uint8_t* const ptr1 = stage.checkpoint_stage_buffer_data( 1u );
+        CHECK( t, cap0 >= 556800u );
+        CHECK( t, cap1 >= 556800u );
+        CHECK( t, ptr0 != nullptr );
+        CHECK( t, ptr1 != nullptr );
+
+        stage.request_periodic_checkpoint( false );
+        CHECK( t, wait_until( [&]() { return stage.periodic_checkpoints_completed() >= 1uLL; }, 4000 ) );
+        CHECK_EQ( t, stage.checkpoint_stage_buffer_data( 0u ), ptr0 );
+        CHECK_EQ( t, stage.checkpoint_stage_buffer_capacity( 0u ), cap0 );
+        CHECK_EQ( t, stage.checkpoint_stage_buffer_data( 1u ), ptr1 );
+        CHECK_EQ( t, stage.checkpoint_stage_buffer_capacity( 1u ), cap1 );
+
+        stage.request_emergency_checkpoint();
+        CHECK( t, wait_until( [&]() { return stage.consume_emergency_checkpoint_ack(); }, 4000 ) );
+        CHECK_EQ( t, stage.checkpoint_stage_buffer_data( 0u ), ptr0 );
+        CHECK_EQ( t, stage.checkpoint_stage_buffer_capacity( 0u ), cap0 );
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13b: Undersized buffer fails closed with Errc::NoMemory (no realloc)
+    // -------------------------------------------------------------------------
+    void check_full_scale_384_undersized_noalloc_fails_closed( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioBackendInitConfig ncfg {};
+        ncfg.active_neurons = 384u;
+        ncfg.active_compartments = 1152u;
+        ncfg.active_synapses = 4096u;
+        CHECK( t, backend.init( ncfg ).ok() );
+        CHECK_EQ( t, backend.estimate_bion_v15_bytes( false ), std::size_t { 556800u } );
+        CHECK_EQ( t, backend.estimate_bion_v15_bytes( true ), std::size_t { 556864u } );
+
+        std::vector<uint8_t> tiny;
+        tiny.reserve( 64u );
+        const uint8_t* const tiny_ptr = tiny.data();
+        const std::size_t tiny_cap = tiny.capacity();
+        const Status st = backend.export_bion_v15_noalloc( 1uLL, 1000uLL, tiny );
+        CHECK_EQ( t, st.code(), Errc::NoMemory );
+        CHECK_EQ( t, tiny.data(), tiny_ptr );
+        CHECK_EQ( t, tiny.capacity(), tiny_cap );
+        CHECK( t, tiny.empty() );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14: Persistent export error is rate-limited, logs off-RT, recovers
+    // -------------------------------------------------------------------------
+    void check_persistent_export_error_rate_limited_and_recovers( TestRun& t )
+    {
+        const std::string dir = make_temp_dir( "expfail" );
+        const std::string shm = make_shm_name( "lai_t06b_ef", "t" );
+        const std::string ipc = make_shm_name( "lai_i06b_ef", "i" );
+        BioConfig cfg = make_test_bio_cfg( dir, shm, ipc );
+        cfg.step_ms = 20;
+
+        biocore::CpuNeonFp64Backend fallback {};
+        biocore::BioBackendInitConfig fcfg {};
+        fcfg.active_neurons = 16u;
+        fcfg.active_compartments = 48u;
+        fcfg.active_synapses = 64u;
+        CHECK( t, fallback.init( fcfg ).ok() );
+
+        ExportFailHookCtx hook_ctx {};
+        hook_ctx.fallback_backend = &fallback;
+
+        const StopFlag stop {};
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        stage.set_checkpoint_write_hook_for_test( nullptr, nullptr, 120000000uLL );
+        stage.set_checkpoint_export_hook_for_test( &export_fail_hook, &hook_ctx );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+
+        light_ai::sys::CoreIpcShmClient client {};
+        CHECK( t, client.try_attach( ipc ) );
+
+        stage.request_periodic_checkpoint( true );
+        std::this_thread::sleep_for( std::chrono::milliseconds( 360 ) );
+        const uint32_t attempts_during_fail = hook_ctx.attempts.load( std::memory_order_acquire );
+        CHECK( t, attempts_during_fail >= 1u );
+        CHECK( t, attempts_during_fail <= 5u );
+        CHECK_EQ( t, stage.periodic_checkpoints_completed(), 0uLL );
+        CHECK( t, stage.checkpoint_exports_failed() >= 1uLL );
+
+        hook_ctx.fail_active.store( false, std::memory_order_release );
+        CHECK( t, wait_until( [&]() { return stage.periodic_checkpoints_completed() >= 1uLL; }, 4000 ) );
+        uint32_t bio_phase = 0u;
+        uint32_t thermal_level = 0u;
+        bool pause_curio = false;
+        bool pause_voice = false;
+        client.poll_core_state( bio_phase, thermal_level, pause_curio, pause_voice );
+        ipc::CmdConsolidateEpisodes cmd {};
+        CHECK( t, client.take_consolidate_episodes( cmd ) );
+        CHECK_EQ( t, static_cast<unsigned>( cmd.run_emmc_backup ), 1u );
+
+        client.detach();
+        CHECK( t, stage.shutdown().ok() );
+        CHECK( t, err.str().find( "async periodic .bion export failed" ) != std::string::npos );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: B1 — Emergency + Periodic back-to-back in both orders with
+    //          delayed worker both complete without dropping either request
+    // -------------------------------------------------------------------------
+    void check_b1_single_order( TestRun& t, const bool emergency_first )
+    {
+        const char* const tag = emergency_first ? "b1_em_per" : "b1_per_em";
+        const std::string dir = make_temp_dir( tag );
+        const std::string shm = make_shm_name( tag, "t" );
+        const std::string ipc = make_shm_name( tag, "i" );
+        BioConfig cfg = make_test_bio_cfg( dir, shm, ipc );
+        cfg.step_ms = 10;
+
+        GateHookCtx gate {};
+        const StopFlag stop {};
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        stage.set_checkpoint_write_hook_for_test( &gate_write_hook, &gate, 20000000uLL );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+
+        light_ai::sys::CoreIpcShmClient client {};
+        CHECK( t, client.try_attach( ipc ) );
+
+        if ( emergency_first )
+        {
+            stage.request_emergency_checkpoint();
+            stage.request_periodic_checkpoint( true );
+        }
+        else
+        {
+            stage.request_periodic_checkpoint( true );
+            stage.request_emergency_checkpoint();
+        }
+
+        {
+            std::unique_lock<light_ai::platform::PiMutex> lk( gate.mu );
+            while ( !gate.first_entered )
+            {
+                gate.entered_cv.wait( lk );
+            }
+        }
+        std::this_thread::sleep_for( std::chrono::milliseconds( 40 ) );
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( gate.mu );
+            gate.release_first = true;
+            gate.release_cv.notify_all();
+        }
+
+        bool got_em_ack = false;
+        CHECK( t, wait_until(
+                      [&]() {
+                          if ( !got_em_ack && stage.consume_emergency_checkpoint_ack() )
+                          {
+                              got_em_ack = true;
+                          }
+                          return got_em_ack && ( stage.periodic_checkpoints_completed() >= 1uLL );
+                      },
+                      4000 ) );
+        CHECK( t, got_em_ack );
+        CHECK( t, stage.periodic_checkpoints_completed() >= 1uLL );
+        uint32_t total_calls = 0u;
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( gate.mu );
+            total_calls = gate.calls;
+        }
+        CHECK( t, total_calls >= 2u );
+
+        uint32_t bio_phase = 0u;
+        uint32_t thermal_level = 0u;
+        bool pause_curio = false;
+        bool pause_voice = false;
+        client.poll_core_state( bio_phase, thermal_level, pause_curio, pause_voice );
+        ipc::CmdConsolidateEpisodes cmd {};
+        CHECK( t, client.take_consolidate_episodes( cmd ) );
+        CHECK_EQ( t, static_cast<unsigned>( cmd.run_emmc_backup ), 1u );
+
+        client.detach();
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    void check_b1_emergency_and_periodic_both_orders( TestRun& t )
+    {
+        check_b1_single_order( t, true );
+        check_b1_single_order( t, false );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: N5 — cancel_staging() wakes a thread blocked in submit_and_wait()
+    // -------------------------------------------------------------------------
+    void check_n5_cancel_staging_wakes_submit_and_wait( TestRun& t )
+    {
+        const std::string dir = make_temp_dir( "n5_cancel" );
+        biocore::BionAbConfig ab_cfg {};
+        ab_cfg.state_dir = dir;
+        biocore::BionAbWriter ab( ab_cfg );
+        CHECK( t, ab.arm_fresh_state().ok() );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::app::BionCheckpointWorker worker {};
+        light_ai::app::BionCheckpointWorkerConfig wcfg {};
+        wcfg.initial_buf_reserve_bytes = 4096u;
+        wcfg.lower_thread_priority = false;
+        CHECK( t, worker.start( ab, wcfg, log ).ok() );
+
+        std::vector<uint8_t>* stage_buf = nullptr;
+        CHECK( t, wait_until(
+                      [&]() {
+                          stage_buf = worker.try_acquire_stage_buffer();
+                          return stage_buf != nullptr;
+                      },
+                      2000 ) );
+        CHECK( t, worker.try_acquire_stage_buffer() == nullptr );
+
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioBackendInitConfig ncfg {};
+        ncfg.active_neurons = 16u;
+        ncfg.active_compartments = 48u;
+        ncfg.active_synapses = 64u;
+        CHECK( t, backend.init( ncfg ).ok() );
+        std::vector<uint8_t> sync_buf;
+        CHECK( t, backend.export_bion_v15( 1uLL, 1000uLL, sync_buf ).ok() );
+
+        std::atomic<bool> done { false };
+        Status sync_st = make_status( Errc::Failed, "not run" );
+        std::thread waiter( [&]() {
+            light_ai::app::BionCheckpointRequestMeta meta {};
+            meta.generation_id = 1uLL;
+            meta.kind = light_ai::app::BionCheckpointKind::Periodic;
+            sync_st = worker.submit_and_wait( meta, sync_buf );
+            done.store( true, std::memory_order_release );
+        } );
+
+        std::this_thread::sleep_for( std::chrono::milliseconds( 30 ) );
+        CHECK( t, !done.load( std::memory_order_acquire ) );
+        worker.cancel_staging();
+        CHECK( t, wait_until( [&]() { return done.load( std::memory_order_acquire ); }, 3000 ) );
+        waiter.join();
+        CHECK( t, sync_st.ok() );
+        worker.stop();
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
 }  // namespace
 
 void test_bion_checkpoint_worker( TestRun& t )
@@ -897,4 +1201,9 @@ void test_bion_checkpoint_worker( TestRun& t )
     check_sleep_dialog_defers_then_allows( t );
     check_sleep_stale_voice_does_not_block( t );
     check_sleep_dialog_does_not_interrupt( t );
+    check_full_scale_384_zero_alloc_from_first_export( t );
+    check_full_scale_384_undersized_noalloc_fails_closed( t );
+    check_persistent_export_error_rate_limited_and_recovers( t );
+    check_b1_emergency_and_periodic_both_orders( t );
+    check_n5_cancel_staging_wakes_submit_and_wait( t );
 }

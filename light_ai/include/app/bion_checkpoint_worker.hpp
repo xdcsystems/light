@@ -88,12 +88,14 @@ namespace light_ai::app
         void stop() noexcept;
 
         // Non-blocking, zero-alloc, zero-wait RT handoff:
-        // - Returns nullptr if mutex is briefly contended or both slots are occupied.
+        // - Returns nullptr if mutex is briefly contended or a pending/staging slot is occupied.
         // - Otherwise returns a pre-allocated buffer owned by the RT thread until publish_staged()
         //   or cancel_staging().
         std::vector<uint8_t>* try_acquire_stage_buffer() noexcept;
         void publish_staged( const BionCheckpointRequestMeta& meta ) noexcept;
         void cancel_staging() noexcept;
+        // Lock-free / try-lock RT notification of an export error so the worker logs it off the RT thread.
+        void record_export_failure( BionCheckpointKind kind, uint64_t generation_id, Errc code ) noexcept;
 
         // Blocks until no write is pending or in flight (call from shutdown() after RT thread stops).
         void wait_idle() noexcept;
@@ -125,6 +127,12 @@ namespace light_ai::app
         {
             return failed_.load( std::memory_order_acquire );
         }
+        uint64_t export_failed_count() const noexcept
+        {
+            return export_failed_.load( std::memory_order_acquire );
+        }
+        std::size_t stage_buffer_capacity( std::size_t slot ) const noexcept;
+        const uint8_t* stage_buffer_data( std::size_t slot ) const noexcept;
         bool ready_for_writes() const noexcept
         {
             return ready_for_writes_.load( std::memory_order_acquire );
@@ -148,6 +156,7 @@ namespace light_ai::app
         void log_write_outcome( const BionCheckpointRequestMeta& meta,
                                 const Status& wr_st,
                                 biocore::BionSlotId written_slot ) const noexcept;
+        void log_pending_export_failures() noexcept;
 
         biocore::BionAbWriter* ab_writer_ = nullptr;
         BionCheckpointWorkerConfig cfg_ {};
@@ -162,6 +171,7 @@ namespace light_ai::app
         bool staging_ = false;
         bool writing_ = false;
         bool has_pending_ = false;
+        bool has_pending_export_log_ = false;
         BionCheckpointRequestMeta pending_meta_ {};
         Status last_sync_status_ {};
 
@@ -177,6 +187,11 @@ namespace light_ai::app
         std::atomic<uint64_t> last_written_gen_ { 0uLL };
         std::atomic<uint64_t> completed_ { 0uLL };
         std::atomic<uint64_t> failed_ { 0uLL };
+        std::atomic<uint64_t> export_failed_ { 0uLL };
+        std::atomic<uint64_t> export_failed_logged_ { 0uLL };
+        std::atomic<uint64_t> last_export_fail_gen_ { 0uLL };
+        std::atomic<uint8_t> last_export_fail_kind_ { 0u };
+        std::atomic<uint8_t> last_export_fail_code_ { 0u };
         std::atomic<bool> ready_for_writes_ { false };
         std::atomic<bool> busy_ { false };
         std::atomic<uint64_t> last_fail_mono_ns_ { 0uLL };

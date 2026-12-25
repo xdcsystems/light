@@ -212,6 +212,25 @@ namespace light_ai::app
             return last_activity_mono_ns_.load( std::memory_order_acquire );
         }
         // Test-only hook (call before init()) to inject disk latency or I/O errors into the async worker.
+        using BionExportHookFn = Status ( * )( uint64_t gen_id,
+                                               uint64_t timestamp_utc_ns,
+                                               std::vector<uint8_t>& out_bytes,
+                                               void* ctx ) noexcept;
+        // Test-only hook (call before init()) to inject export failures on the RT thread.
+        void set_checkpoint_export_hook_for_test( BionExportHookFn fn, void* ctx ) noexcept
+        {
+            test_ckpt_export_fn_ = fn;
+            test_ckpt_export_ctx_ = ctx;
+        }
+        uint64_t checkpoint_exports_failed() const noexcept { return ckpt_worker_.export_failed_count(); }
+        std::size_t checkpoint_stage_buffer_capacity( const std::size_t slot ) const noexcept
+        {
+            return ckpt_worker_.stage_buffer_capacity( slot );
+        }
+        const uint8_t* checkpoint_stage_buffer_data( const std::size_t slot ) const noexcept
+        {
+            return ckpt_worker_.stage_buffer_data( slot );
+        }
         void set_checkpoint_write_hook_for_test( BionSlotWriteFn fn,
                                                  void* ctx,
                                                  uint64_t retry_min_interval_ns = 500000000uLL ) noexcept
@@ -292,6 +311,8 @@ namespace light_ai::app
         void close_telemetry_shm() noexcept;
         void cleanup_init_resources() noexcept;
         Status start_checkpoint_worker();
+        void reserve_checkpoint_buffers();
+        bool export_retry_due( uint64_t now_mono_ns ) const noexcept;
         Status recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
                                       bool& out_has_horizon,
                                       bion::BionHorizonContract& out_horizon );
@@ -347,6 +368,9 @@ namespace light_ai::app
         biocore::CpuNeonFp64Backend backend_ {};
         biocore::BioEngine engine_ {};
         biocore::BionAbWriter ab_writer_;
+        BionExportHookFn test_ckpt_export_fn_ = nullptr;
+        void* test_ckpt_export_ctx_ = nullptr;
+        uint64_t last_export_fail_mono_ns_ = 0uLL;
         BionSlotWriteFn test_ckpt_write_fn_ = nullptr;
         void* test_ckpt_write_ctx_ = nullptr;
         uint64_t test_ckpt_retry_interval_ns_ = 500000000uLL;

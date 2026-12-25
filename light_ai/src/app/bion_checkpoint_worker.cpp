@@ -79,6 +79,12 @@ namespace light_ai::app
         last_written_gen_.store( ab_writer.active_generation_id(), std::memory_order_release );
         completed_.store( 0uLL, std::memory_order_release );
         failed_.store( 0uLL, std::memory_order_release );
+        export_failed_.store( 0uLL, std::memory_order_release );
+        export_failed_logged_.store( 0uLL, std::memory_order_release );
+        last_export_fail_gen_.store( 0uLL, std::memory_order_release );
+        last_export_fail_kind_.store( 0u, std::memory_order_release );
+        last_export_fail_code_.store( 0u, std::memory_order_release );
+        has_pending_export_log_ = false;
         ready_for_writes_.store( ab_writer.ready_for_writes(), std::memory_order_release );
         busy_.store( false, std::memory_order_release );
         last_fail_mono_ns_.store( 0uLL, std::memory_order_release );
@@ -123,20 +129,12 @@ namespace light_ai::app
         {
             return nullptr;
         }
-        if ( stop_requested_ || staging_ || ( writing_ && has_pending_ ) )
+        if ( stop_requested_ || staging_ || has_pending_ )
         {
             mu_.unlock();
             return nullptr;
         }
-        uint8_t chosen = 0u;
-        if ( writing_ )
-        {
-            chosen = static_cast<uint8_t>( 1u - write_idx_ );
-        }
-        if ( !writing_ && has_pending_ )
-        {
-            chosen = static_cast<uint8_t>( 1u - pending_idx_ );
-        }
+        const uint8_t chosen = writing_ ? static_cast<uint8_t>( 1u - write_idx_ ) : 0u;
         stage_idx_ = chosen;
         staging_ = true;
         mu_.unlock();
@@ -162,8 +160,55 @@ namespace light_ai::app
 
     void BionCheckpointWorker::cancel_staging() noexcept
     {
+        bool notify = false;
+        {
+            const std::lock_guard<platform::PiMutex> lk( mu_ );
+            if ( staging_ )
+            {
+                staging_ = false;
+                notify = true;
+            }
+        }
+        if ( notify )
+        {
+            idle_cv_.notify_all();
+        }
+    }
+
+    void BionCheckpointWorker::record_export_failure( const BionCheckpointKind kind,
+                                                      const uint64_t generation_id,
+                                                      const Errc code ) noexcept
+    {
+        last_export_fail_kind_.store( static_cast<uint8_t>( kind ), std::memory_order_relaxed );
+        last_export_fail_gen_.store( generation_id, std::memory_order_relaxed );
+        last_export_fail_code_.store( static_cast<uint8_t>( code ), std::memory_order_relaxed );
+        export_failed_.fetch_add( 1uLL, std::memory_order_release );
+        if ( mu_.try_lock() )
+        {
+            has_pending_export_log_ = true;
+            mu_.unlock();
+            cv_.notify_one();
+        }
+    }
+
+    std::size_t BionCheckpointWorker::stage_buffer_capacity( const std::size_t slot ) const noexcept
+    {
+        if ( slot >= bufs_.size() )
+        {
+            return 0u;
+        }
         const std::lock_guard<platform::PiMutex> lk( mu_ );
-        staging_ = false;
+        return bufs_[slot].capacity();
+    }
+
+    const uint8_t* BionCheckpointWorker::stage_buffer_data( const std::size_t slot ) const noexcept
+    {
+        if ( slot >= bufs_.size() )
+        {
+            return nullptr;
+        }
+        const std::lock_guard<platform::PiMutex> lk( mu_ );
+        return bufs_[slot].data();
     }
 
     void BionCheckpointWorker::wait_idle() noexcept
@@ -346,6 +391,35 @@ namespace light_ai::app
         }
     }
 
+    void BionCheckpointWorker::log_pending_export_failures() noexcept
+    {
+        const uint64_t total = export_failed_.load( std::memory_order_acquire );
+        const uint64_t prev = export_failed_logged_.load( std::memory_order_relaxed );
+        if ( total <= prev )
+        {
+            return;
+        }
+        export_failed_logged_.store( total, std::memory_order_relaxed );
+        if ( log_ == nullptr )
+        {
+            return;
+        }
+        const uint64_t gen_id = last_export_fail_gen_.load( std::memory_order_relaxed );
+        const uint8_t kind_raw = last_export_fail_kind_.load( std::memory_order_relaxed );
+        const uint8_t code_raw = last_export_fail_code_.load( std::memory_order_relaxed );
+        const char* const kind_s =
+            ( kind_raw == static_cast<uint8_t>( BionCheckpointKind::Emergency ) ) ? "emergency" : "periodic";
+        try
+        {
+            log_->warn() << "bio_runtime: async " << kind_s << " .bion export failed (gen=" << gen_id
+                         << " code=" << static_cast<unsigned>( code_raw ) << " total_failures=" << total << ')';
+        }
+        catch ( const std::exception& )
+        {
+            // Non-fatal off-RT logging failure.
+        }
+    }
+
     void BionCheckpointWorker::worker_main() noexcept
     {
         apply_low_priority();
@@ -354,28 +428,50 @@ namespace light_ai::app
         {
             uint8_t idx = 0u;
             BionCheckpointRequestMeta meta {};
+            bool do_write = false;
+            bool do_export_log = false;
             {
                 std::unique_lock<platform::PiMutex> lk( mu_ );
-                while ( !has_pending_ && !stop_requested_ )
+                while ( !has_pending_ && !has_pending_export_log_ && !stop_requested_ )
                 {
                     cv_.wait( lk );
                 }
-                if ( !has_pending_ && stop_requested_ )
+                if ( has_pending_export_log_ )
+                {
+                    has_pending_export_log_ = false;
+                    do_export_log = true;
+                }
+                if ( has_pending_ )
+                {
+                    idx = pending_idx_;
+                    meta = pending_meta_;
+                    has_pending_ = false;
+                    write_idx_ = idx;
+                    writing_ = true;
+                    do_write = true;
+                }
+                if ( !do_write && !do_export_log && stop_requested_ )
                 {
                     keep_running = false;
                     continue;
                 }
-                idx = pending_idx_;
-                meta = pending_meta_;
-                has_pending_ = false;
-                write_idx_ = idx;
-                writing_ = true;
+            }
+
+            if ( do_export_log )
+            {
+                log_pending_export_failures();
+            }
+            if ( !do_write )
+            {
+                continue;
             }
 
             biocore::BionSlotId written_slot = biocore::BionSlotId::None;
             const Status wr_st = execute_write_locked_slot( idx, written_slot );
             record_write_outcome( meta, wr_st, written_slot );
+            log_pending_export_failures();
 
+            bool notify_idle = false;
             {
                 const std::lock_guard<platform::PiMutex> lk( mu_ );
                 last_sync_status_ = wr_st;
@@ -383,8 +479,12 @@ namespace light_ai::app
                 if ( !has_pending_ )
                 {
                     busy_.store( false, std::memory_order_release );
-                    idle_cv_.notify_all();
+                    notify_idle = true;
                 }
+            }
+            if ( notify_idle )
+            {
+                idle_cv_.notify_all();
             }
         }
     }
