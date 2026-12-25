@@ -1,10 +1,11 @@
-# Learnability Probe Results (`PR-PROBE-01..05`)
+# Learnability Probe Results (`PR-PROBE-01..06a`)
 
 Board measurements that decide whether the 256-neuron BioCore network can be trained at all. All runs: CoolPi RK3588, CPU FP64 backend,
-in-memory copy of gen-0, `da_stdp_gate=0`, `.bion` A/B slots untouched, **no training**. Raw reports: `probe_*.{md,json}` in the bridge
-`outbox` folder of each job. The probe code lives on `feat/probe-02-decaying-syn-current` and is not merged into `feat/bio-ai`.
+in-memory copy of gen-0, `.bion` A/B slots untouched. Jobs 185-190 ran with frozen weights (`da_stdp_gate=0`, **no training**); job 191
+is the first learning probe, see [Learning Probe](#learning-probe-pr-probe-06-part-6a-job-191). Raw reports: `probe_*.{md,json}` in the
+bridge `outbox` folder of each job. The probe code lives on `feat/probe-02-decaying-syn-current` and is not merged into `feat/bio-ai`.
 
-## Common Setup
+## Common Setup (jobs 185-190)
 
 - Seed `0x2026122400000001`, gen-0 SHA-256 `d002a5961597d9085caeac76f3db916eec512861ad507b072ee1f071431e2f9b`.
 - 256 neurons, 1024 synapses, 84 excitatory synapses onto the readout group; 100 trials per point, 1000 warm-up ticks, 400 ticks/trial.
@@ -68,6 +69,45 @@ from one shared state and could not be passed by construction.
 Code status at `0c5be76`: `build_sh` (incl. `clang-tidy`), `rules_lint`, `audit_licenses` and `board_probes` pass; board review
 APPROVE with 0 blocking findings. The reviewer asks for unit tests and a rebuilt TSAN run on this commit before any merge.
 
+## Learning Probe (`PR-PROBE-06`, part 6a, job 191)
+
+Verdict **PASS**, no stop condition. Commit `8f9cb57` (2026-12-25), 454.5 s, 70.7 ms per trial, CPU only, in-memory copy of gen-0.
+
+- Variant V, bias 6.0 nA, no noise. 84 target synapses (42 for situation A, 42 for B) start at `0.86`; 21 readout neurons.
+- One trial is 400 ticks with one dopamine pass. Forward rule: A `+0.25`, B `-0.25`; reverse rule: the opposite. A and B alternate.
+- Between trials the post-warm-up state is restored, `w_curr` is kept, `e_ij` is reset. Evaluation: `da_stdp_gate=0`, 200 trials per
+  situation, the same input noise before and after training. Every run starts from a fresh copy of gen-0.
+- Seeds: gen-0 `0x2026122400000001`, probe master `0xa0b1c2d3e4f50617`. One seed only.
+
+| Metric after 1000 pairs | Expected | Forward | Reverse |
+|---|---|---|---|
+| Weight A, mean [min, max] | up / down | 0.863481 [0.862945, 0.864018] | 0.856551 [0.856047, 0.856966] |
+| Weight B, mean [min, max] | down / up | 0.856625 [0.856162, 0.857097] | 0.863487 [0.863021, 0.864001] |
+| Weight gap A - B | magnitude 0.0035..0.015, forecast 0.0073 | +0.006856 | -0.006936 |
+| Weight change per trial | about 3.7e-6 | 3.43e-6 | 3.47e-6 |
+| Mean `e_ij` per trial (derived from the weight change) | - | 0.000686 | 0.000694 |
+| Response A before | - | 0.4950 [0.4811, 0.5089] | 0.4950 [0.4811, 0.5089] |
+| Response A after | - | 0.5090 [0.4949, 0.5232] | 0.4886 [0.4747, 0.5025] |
+| Response B before | - | 0.4979 [0.4828, 0.5129] | 0.4979 [0.4828, 0.5129] |
+| Response B after | - | 0.4960 [0.4808, 0.5111] | 0.5081 [0.4931, 0.5231] |
+| Response difference A - B, before -> after | still near zero | -0.0029 -> +0.0131 | -0.0029 -> -0.0195 |
+| Largest change among the other 940 synapses | reported | 0.005569 | 0.005750 |
+| Input spike drift A / B | at most 5% | 0.0061% / 0.0181% | 0% / 0.0060% |
+
+Response is the fraction of readout neurons that fired, with a 95% CI.
+
+- Controls, 200 pairs each: dopamine `0` and `da_stdp_gate=0` changed no weight, compared bit by bit.
+- With the forward weights: no spikes without stimulus, `RUNAWAY` STABLE at 0 / 6 / 7.5 nA with synchronous input, all flags `0`.
+- An independent x86 run of the same patch and seeds gave the same printed values, so board load affects only the run time.
+- Gates pass after one `clang-tidy` auto-fix round that did not change the logic; board review APPROVE with 0 blocking findings.
+
+This shows that the weights move in the right direction. It does not show that the network learned to tell the situations apart: the
+response intervals before and after overlap, and the largest change of a non-target weight exceeds the mean target change (about 0.0034).
+
+Next: parts 6b and 6c (8000 pairs, two seeds) and 6d (random dopamine sign). Pass criteria were fixed before the runs: weight gap at
+least `0.03`; change of the response difference at least `0.08` with a 95% CI that excludes zero; with a random sign the gap stays within
+`0.006` and the response change within `0.04`; controls bit-exact; silence, `RUNAWAY`, flags and weight bounds as in 6a.
+
 ## Decisions (2026-12-24)
 
 - **Variant V is the reference configuration.** `g_axial = 1.0` stays a probe-only CPU setting; production default is still `0.25`.
@@ -80,11 +120,12 @@ APPROVE with 0 blocking findings. The reviewer asks for unit tests and a rebuilt
 - Mali parity, soak and the 300K cortex were not tested with synaptic decay or `g_axial = 1.0`.
 - `P4` receives ready-made situation features; it does not show that the spiking network can produce them.
 - `RUNAWAY` uses synchronous input without OU noise, so it covers neither the async input of Variant V nor the noise of Variant G.
-- Weights were frozen everywhere: these runs show that weights are distinguishable, not that training moves them the right way.
+- Jobs 185-190 used frozen weights. Job 191 confirms the direction of weight change on one seed and 1000 pairs, not a learned response.
+- Silence and `RUNAWAY` after learning were checked on the board only for the forward weights.
 
 ## Estimates for Training (x86, frozen weights, not a board result)
 
-- With core constants (rate `0.02`, dopamine `<= 0.25`) a weight moves by about `4e-6` per 20 ms trial.
+- With core constants (rate `0.02`, dopamine `<= 0.25`) a weight moves by about `4e-6` per 20 ms trial. Job 191 measured `3.4e-6..3.5e-6`.
 - With half of the inputs active, the group is silent at `w <= 0.70`, so there is nothing to reinforce; 0.86 is the planned start.
 - `target_ticks = 60000` (3 s of network time) in `phase1_retina.ini` and `phase2_curator.ini` would move a weight by only
   `0.0003..0.002`, while `P2` resolves a shift of `0.04`. Revisit these durations before Phases 1 and 2.
