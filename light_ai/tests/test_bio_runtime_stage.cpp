@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -652,43 +653,13 @@ namespace
         CHECK( t, !light_ai::sys::is_valid_posix_shm_name( too_long ) );
 
         const uint64_t pid = static_cast<uint64_t>( ::getpid() );
-        const std::string under_name = "/light_ai_test_under_" + std::to_string( pid );
         const std::string over_name = "/light_ai_test_over_" + std::to_string( pid );
         const std::string fresh_name = "/light_ai_test_fresh_" + std::to_string( pid );
 
-        precreate_raw_shm( t, under_name, 64u, 0x5Au );
-        {
-            light_ai::sys::CoreIpcShmHost host;
-            CHECK( t, !host.open( under_name, true ).ok() );
-            CHECK( t, !host.is_open() );
-        }
-        verify_raw_shm_intact( t, under_name, 64u, 0u, 0x5Au );
-
-        {
-            const std::string tmp_dir = make_temp_state_dir( "shm_under" );
-            std::ostringstream out;
-            std::ostringstream err;
-            const Log log( out, err );
-            const StopFlag stop;
-            BioConfig cfg {};
-            cfg.enabled = true;
-            cfg.shm_name = under_name;
-            cfg.unlink_shm_on_exit = true;
-            cfg.state_dir = tmp_dir;
-            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
-            CHECK( t, !stage.init().ok() );
-            CHECK( t, !stage.initialized() );
-            std::filesystem::remove_all( tmp_dir );
-        }
-        verify_raw_shm_intact( t, under_name, 64u, 0u, 0x5Au );
-        static_cast<void>( ::shm_unlink( under_name.c_str() ) );
-
+        // Client attach never unlinks or resizes mismatched SHM segments.
         const std::size_t over_bytes = sizeof( ipc::CoreIpcShm ) * 2u;
         precreate_raw_shm( t, over_name, over_bytes, 0xA5u );
         {
-            light_ai::sys::CoreIpcShmHost host;
-            CHECK( t, !host.open( over_name, true ).ok() );
-            CHECK( t, !host.is_open() );
             light_ai::sys::CoreIpcShmClient client;
             CHECK( t, !client.try_attach( over_name ) );
         }
@@ -1947,6 +1918,348 @@ namespace
         for ( std::size_t idx = 0u; idx < 64u; ++idx )
             CHECK_EQ( t, backend.synapse_weight( idx ), ref_backend.synapse_weight( idx ) );
     }
+
+    std::size_t count_lines( const std::string& text )
+    {
+        std::size_t count = 0u;
+        for ( const char ch : text )
+        {
+            if ( ch == '\n' )
+                ++count;
+        }
+        return count;
+    }
+
+    void check_pr_fix_06d_shm_stale_replaced_case( TestRun& t,
+                                                   const std::string& shm_name,
+                                                   const std::size_t old_bytes,
+                                                   const uint8_t fill )
+    {
+        const std::size_t expected_bytes = sizeof( ipc::CoreIpcShm );
+        precreate_raw_shm( t, shm_name, old_bytes, fill );
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::sys::CoreIpcShmHost host;
+        CHECK( t, host.open( shm_name, true, &log ).ok() );
+        CHECK( t, host.is_open() );
+        CHECK_EQ( t, ipc::atomic_load_acquire( host.shm()->ctrl.abi_magic ), ipc::kIpcMagic );
+        CHECK_EQ( t, ipc::atomic_load_relaxed( host.shm()->ctrl.shm_bytes ), static_cast<uint32_t>( expected_bytes ) );
+        const std::string warn_text = err.str();
+        CHECK_EQ( t, count_lines( warn_text ), 1u );
+        CHECK( t, warn_text.find( std::to_string( old_bytes ) ) != std::string::npos );
+        CHECK( t, warn_text.find( std::to_string( expected_bytes ) ) != std::string::npos );
+        host.close();
+    }
+
+    void check_pr_fix_06d_shm_stale_smaller_and_larger_replaced( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        check_pr_fix_06d_shm_stale_replaced_case( t, "/light_ai_06d_small_" + std::to_string( pid ), 64u, 0x5Au );
+        check_pr_fix_06d_shm_stale_replaced_case(
+            t, "/light_ai_06d_large_" + std::to_string( pid ), sizeof( ipc::CoreIpcShm ) * 2u, 0xA5u );
+    }
+
+    void check_pr_fix_06d_shm_live_holder_refused( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string live_name = "/light_ai_06d_live_" + std::to_string( pid );
+
+        precreate_raw_shm( t, live_name, 64u, 0x5Au );
+        const int lock_fd = ::shm_open( live_name.c_str(), O_RDWR | O_CLOEXEC, 0 );
+        CHECK( t, lock_fd >= 0 );
+        if ( lock_fd >= 0 )
+        {
+            CHECK_EQ( t, ::flock( lock_fd, LOCK_EX | LOCK_NB ), 0 );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            light_ai::sys::CoreIpcShmHost host;
+            const Status st = host.open( live_name, true, &log );
+            CHECK( t, !st.ok() );
+            CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Busy ) );
+            CHECK( t, !host.is_open() );
+            CHECK_EQ( t, count_lines( err.str() ), 0u );
+            ::close( lock_fd );
+        }
+        verify_raw_shm_intact( t, live_name, 64u, 0u, 0x5Au );
+        static_cast<void>( ::shm_unlink( live_name.c_str() ) );
+
+        light_ai::sys::CoreIpcShmHost host1;
+        light_ai::sys::CoreIpcShmHost host2;
+        CHECK( t, host1.open( live_name, true ).ok() );
+        const Status st2 = host2.open( live_name, true );
+        CHECK( t, !st2.ok() );
+        CHECK_EQ( t, static_cast<int>( st2.code() ), static_cast<int>( Errc::Busy ) );
+        CHECK( t, !host2.is_open() );
+        host1.close();
+    }
+
+    void check_pr_fix_06d_shm_world_writable_refused( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string world_name = "/light_ai_06d_world_" + std::to_string( pid );
+
+        precreate_raw_shm( t, world_name, 64u, 0x3Cu );
+        const int chmod_fd = ::shm_open( world_name.c_str(), O_RDWR | O_CLOEXEC, 0 );
+        CHECK( t, chmod_fd >= 0 );
+        if ( chmod_fd >= 0 )
+        {
+            CHECK_EQ( t, ::fchmod( chmod_fd, 0666 ), 0 );
+            ::close( chmod_fd );
+        }
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::sys::CoreIpcShmHost host;
+        const Status st = host.open( world_name, true, &log );
+        CHECK( t, !st.ok() );
+        CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Invalid ) );
+        CHECK( t, !host.is_open() );
+        CHECK_EQ( t, count_lines( err.str() ), 0u );
+        verify_raw_shm_intact( t, world_name, 64u, 0u, 0x3Cu );
+        static_cast<void>( ::shm_unlink( world_name.c_str() ) );
+    }
+
+    void check_pr_fix_06d_telemetry_shm_replaced( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string tel_name = "/light_ai_06d_tel_" + std::to_string( pid );
+        const std::size_t tel_bytes = sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> );
+        const std::string tmp_dir = make_temp_state_dir( "06d_tel_rep" );
+
+        precreate_raw_shm( t, tel_name, 64u, 0x77u );
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.shm_name = tel_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = true;
+        cfg.state_dir = tmp_dir;
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.initialized() );
+        const std::string warn_text = err.str();
+        CHECK_EQ( t, count_lines( warn_text ), 1u );
+        CHECK( t, warn_text.find( "64" ) != std::string::npos );
+        CHECK( t, warn_text.find( std::to_string( tel_bytes ) ) != std::string::npos );
+        CHECK( t, stage.shutdown().ok() );
+        std::filesystem::remove_all( tmp_dir );
+    }
+
+    void check_pr_fix_06d_telemetry_shm_live_guard( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string tel_name = "/light_ai_06d_tel_lv_" + std::to_string( pid );
+        const std::string tmp_dir = make_temp_state_dir( "06d_tel_lv" );
+
+        precreate_raw_shm( t, tel_name, 64u, 0x77u );
+        const int lock_fd = ::shm_open( tel_name.c_str(), O_RDWR | O_CLOEXEC, 0 );
+        CHECK( t, lock_fd >= 0 );
+        if ( lock_fd >= 0 )
+        {
+            CHECK_EQ( t, ::flock( lock_fd, LOCK_EX | LOCK_NB ), 0 );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.shm_name = tel_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.unlink_shm_on_exit = true;
+            cfg.state_dir = tmp_dir;
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            const Status st = stage.init();
+            CHECK( t, !st.ok() );
+            CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Busy ) );
+            ::close( lock_fd );
+        }
+        verify_raw_shm_intact( t, tel_name, 64u, 0u, 0x77u );
+        static_cast<void>( ::shm_unlink( tel_name.c_str() ) );
+        std::filesystem::remove_all( tmp_dir );
+    }
+
+    void check_pr_fix_06d_client_reconnect_after_shm_replace( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string shm_name = "/light_ai_06d_reconn_" + std::to_string( pid );
+
+        light_ai::sys::CoreIpcShmHost host1;
+        light_ai::sys::CoreIpcShmClient client;
+        CHECK( t, host1.open( shm_name, false ).ok() );
+        CHECK( t, client.try_attach( shm_name ) );
+        host1.publish_core_state( 1000uLL, 1u, 2u, 0u );
+
+        uint32_t bio_phase = 0u;
+        uint32_t thermal = 0u;
+        bool pause_cur = false;
+        bool pause_voice = false;
+        client.poll_core_state( bio_phase, thermal, pause_cur, pause_voice );
+        CHECK_EQ( t, bio_phase, 1u );
+        CHECK( t, client.verify_or_reattach( 1000000000uLL ) );
+        host1.close();
+
+        // Replace on-disk SHM with a mismatched stale file while client stays mapped to old inode.
+        precreate_raw_shm( t, shm_name, sizeof( ipc::CoreIpcShm ) * 2u, 0xCCu );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        light_ai::sys::CoreIpcShmHost host2;
+        CHECK( t, host2.open( shm_name, true, &log ).ok() );
+        CHECK_EQ( t, count_lines( err.str() ), 1u );
+        host2.publish_core_state( 2000uLL, 3u, 1u, 0u );
+
+        CHECK( t, client.verify_or_reattach( 2000000000uLL ) );
+        CHECK( t, client.is_attached() );
+        client.poll_core_state( bio_phase, thermal, pause_cur, pause_voice );
+        CHECK_EQ( t, bio_phase, 3u );
+
+        client.detach();
+        host2.close();
+    }
+
+    void check_pr_fix_06d_seed_genome_absent_fail_closed( TestRun& t )
+    {
+        const std::string tmp_dir = make_temp_state_dir( "06d_seed_absent" );
+        const std::string missing_seed = tmp_dir + "/missing_gen0_seed.bion";
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = tmp_dir;
+        cfg.seed_genome_path = missing_seed;
+        cfg.shm_name = "/light_ai_06d_seed_abs_" + std::to_string( ::getpid() );
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = true;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        const Status st = stage.init();
+        CHECK( t, !st.ok() );
+        CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Absent ) );
+        CHECK( t, !stage.initialized() );
+        CHECK( t, err.str().find( missing_seed ) != std::string::npos );
+        CHECK( t, std::filesystem::is_empty( tmp_dir ) );
+        std::filesystem::remove_all( tmp_dir );
+    }
+
+    void check_pr_fix_06d_seed_genome_empty_starts_fresh( TestRun& t )
+    {
+        const std::string tmp_dir = make_temp_state_dir( "06d_seed_empty" );
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = tmp_dir;
+        cfg.seed_genome_path.clear();
+        cfg.shm_name = "/light_ai_06d_seed_emp_" + std::to_string( ::getpid() );
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = true;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.initialized() );
+        CHECK( t, stage.shutdown().ok() );
+        std::filesystem::remove_all( tmp_dir );
+    }
+
+    void check_pr_fix_06d_seed_genome_absent_with_valid_slot( TestRun& t )
+    {
+        const std::string tmp_dir = make_temp_state_dir( "06d_seed_slot" );
+        const std::string shm_name = "/light_ai_06d_seed_sl_" + std::to_string( ::getpid() );
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.shm_name = shm_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.unlink_shm_on_exit = true;
+            light_ai::app::BioRuntimeStage stage1( cfg, stop, log );
+            CHECK( t, stage1.init().ok() );
+            CHECK( t, stage1.shutdown().ok() );
+        }
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.seed_genome_path = tmp_dir + "/nonexistent_seed.bion";
+            cfg.shm_name = shm_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.unlink_shm_on_exit = true;
+            light_ai::app::BioRuntimeStage stage2( cfg, stop, log );
+            CHECK( t, stage2.init().ok() );
+            CHECK( t, stage2.initialized() );
+            CHECK( t, stage2.active_bion_generation() >= 1uLL );
+            CHECK( t, stage2.shutdown().ok() );
+        }
+        std::filesystem::remove_all( tmp_dir );
+    }
+
+    void check_pr_fix_06d_seed_genome_absent_with_valid_backup( TestRun& t )
+    {
+        const std::string tmp_dir = make_temp_state_dir( "06d_seed_bak" );
+        const std::string bak_dir = make_temp_state_dir( "06d_seed_bak_emmc" );
+        const std::string shm_name = "/light_ai_06d_seed_bk_" + std::to_string( ::getpid() );
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.shm_name = shm_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.unlink_shm_on_exit = true;
+            light_ai::app::BioRuntimeStage stage1( cfg, stop, log );
+            CHECK( t, stage1.init().ok() );
+            CHECK( t, stage1.shutdown().ok() );
+        }
+        const std::filesystem::path slot_a = std::filesystem::path( tmp_dir ) / "slot_A.bion";
+        CHECK( t, std::filesystem::exists( slot_a ) );
+        std::filesystem::create_directories( bak_dir );
+        std::filesystem::copy_file( slot_a, std::filesystem::path( bak_dir ) / "backup_gen1.bion" );
+        std::filesystem::remove( slot_a );
+        CHECK( t, std::filesystem::is_empty( tmp_dir ) );
+
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.emmc_backup_dir = bak_dir;
+            cfg.seed_genome_path = tmp_dir + "/nonexistent_seed.bion";
+            cfg.shm_name = shm_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.unlink_shm_on_exit = true;
+            light_ai::app::BioRuntimeStage stage2( cfg, stop, log );
+            CHECK( t, stage2.init().ok() );
+            CHECK( t, stage2.initialized() );
+            CHECK( t, stage2.active_bion_generation() >= 1uLL );
+            CHECK( t, stage2.shutdown().ok() );
+        }
+        std::filesystem::remove_all( tmp_dir );
+        std::filesystem::remove_all( bak_dir );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -1974,5 +2287,15 @@ void test_bio_runtime_stage( TestRun& t )
     check_pr_fix_06c_timeout_step_retry( t );
     check_pr_fix_06c_blowup_clears_arbiter_applied( t );
     check_pr_fix_06c_second_reward_while_gate_closed( t );
+    check_pr_fix_06d_shm_stale_smaller_and_larger_replaced( t );
+    check_pr_fix_06d_shm_live_holder_refused( t );
+    check_pr_fix_06d_shm_world_writable_refused( t );
+    check_pr_fix_06d_telemetry_shm_replaced( t );
+    check_pr_fix_06d_telemetry_shm_live_guard( t );
+    check_pr_fix_06d_client_reconnect_after_shm_replace( t );
+    check_pr_fix_06d_seed_genome_absent_fail_closed( t );
+    check_pr_fix_06d_seed_genome_empty_starts_fresh( t );
+    check_pr_fix_06d_seed_genome_absent_with_valid_slot( t );
+    check_pr_fix_06d_seed_genome_absent_with_valid_backup( t );
 }
 

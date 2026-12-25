@@ -32,6 +32,7 @@
 #include "core/stop_flag.hpp"
 #include "core/thermal_policy.hpp"
 #include "platform/joining_thread.hpp"
+#include "platform/unique_fd.hpp"
 #include "sys/core_ipc_shm.hpp"
 
 namespace light_ai::app
@@ -391,6 +392,7 @@ namespace light_ai::app
         sys::CoreIpcShmHost core_ipc_ {};
         void* shm_map_ = nullptr;
         std::size_t shm_bytes_ = 0u;
+        platform::UniqueFd shm_fd_ {};
         BionCheckpointWorker ckpt_worker_ {};
         JoiningThread rt_thread_ {};
         std::atomic<bool> local_stop_ { false };

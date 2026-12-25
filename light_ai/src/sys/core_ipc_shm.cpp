@@ -2,17 +2,22 @@
 // src/sys/core_ipc_shm.cpp
 // Cross-process POSIX SHM host/client wrapper for ipc::CoreIpcShm (40 KiB, ABI v3).
 
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <utility>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "core/log.hpp"
 #include "sys/core_ipc_shm.hpp"
 
 namespace light_ai::sys
@@ -81,69 +86,230 @@ namespace light_ai::sys
             return {};
         }
 
-        Status open_shm_fd_rw( const std::string& shm_name,
-                               const std::size_t expected_bytes,
-                               const uint32_t mode,
-                               int& out_fd,
-                               bool& out_created ) noexcept
+        int try_flock_ex_nb( const int fd ) noexcept
         {
+            for ( int attempt = 0; attempt < 16; ++attempt )
+            {
+                if ( ::flock( fd, LOCK_EX | LOCK_NB ) == 0 )
+                    return 0;
+                const int err = errno;
+                if ( err != EINTR )
+                    return err;
+            }
+            return EINTR;
+        }
+
+        void log_shm_replace_warning( const Log* const log,
+                                      const std::string& shm_name,
+                                      const std::size_t old_bytes,
+                                      const std::size_t new_bytes ) noexcept
+        {
+            if ( log == nullptr )
+                return;
+            try
+            {
+                log->warn() << "core_ipc_shm: replacing stale SHM " << shm_name
+                            << " (old_bytes=" << old_bytes
+                            << ", new_bytes=" << new_bytes << ")\n";
+            }
+            catch ( const std::exception& )
+            {
+                return;
+            }
+        }
+
+        Status create_new_shm_fd( const std::string& shm_name,
+                                  const std::size_t expected_bytes,
+                                  const uint32_t mode,
+                                  platform::UniqueFd& out_fd,
+                                  bool& out_eexist,
+                                  bool& out_retry ) noexcept
+        {
+            out_eexist = false;
+            out_retry = false;
             const int created_fd = ::shm_open( shm_name.c_str(),
                                                O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                                                static_cast<mode_t>( mode ) );
-            if ( created_fd >= 0 )
-            {
-                set_cloexec( created_fd );
-                struct stat st {};
-                if ( ::fstat( created_fd, &st ) != 0 )
-                {
-                    const int err = errno;
-                    ::close( created_fd );
-                    ::shm_unlink( shm_name.c_str() );
-                    return errno_status( Errc::Failed, "core_ipc_shm: fstat failed", err );
-                }
-                const Status st_chk = validate_shm_stat( st, expected_bytes, false, true );
-                if ( !st_chk.ok() )
-                {
-                    ::close( created_fd );
-                    ::shm_unlink( shm_name.c_str() );
-                    return st_chk;
-                }
-                const Status tr_st = ftruncate_exact( created_fd, expected_bytes );
-                if ( !tr_st.ok() )
-                {
-                    ::close( created_fd );
-                    ::shm_unlink( shm_name.c_str() );
-                    return tr_st;
-                }
-                out_fd = created_fd;
-                out_created = true;
-                return {};
-            }
-
-            const int create_err = errno;
-            if ( create_err != EEXIST )
-                return errno_status( Errc::Failed, "core_ipc_shm: shm_open create failed", create_err );
-
-            const int exist_fd = ::shm_open( shm_name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0 );
-            if ( exist_fd < 0 )
-                return errno_status( Errc::Failed, "core_ipc_shm: shm_open existing failed", errno );
-            set_cloexec( exist_fd );
-            struct stat st {};
-            if ( ::fstat( exist_fd, &st ) != 0 )
+            if ( created_fd < 0 )
             {
                 const int err = errno;
-                ::close( exist_fd );
-                return errno_status( Errc::Failed, "core_ipc_shm: fstat existing failed", err );
+                if ( err == EEXIST )
+                {
+                    out_eexist = true;
+                    return {};
+                }
+                return errno_status( Errc::Failed, "core_ipc_shm: shm_open create failed", err );
             }
-            const Status st_chk = validate_shm_stat( st, expected_bytes, true, true );
+            platform::UniqueFd fd( created_fd );
+            set_cloexec( fd.get() );
+            const int lock_err = try_flock_ex_nb( fd.get() );
+            if ( lock_err == EWOULDBLOCK || lock_err == EAGAIN )
+            {
+                out_retry = true;
+                return {};
+            }
+            if ( lock_err != 0 )
+            {
+                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+                return errno_status( Errc::Failed, "core_ipc_shm: flock new SHM failed", lock_err );
+            }
+            struct stat st {};
+            if ( ::fstat( fd.get(), &st ) != 0 )
+            {
+                const int err = errno;
+                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+                return errno_status( Errc::Failed, "core_ipc_shm: fstat failed", err );
+            }
+            const Status st_chk = validate_shm_stat( st, expected_bytes, false, true );
             if ( !st_chk.ok() )
             {
-                ::close( exist_fd );
+                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
                 return st_chk;
             }
-            out_fd = exist_fd;
-            out_created = false;
+            const Status tr_st = ftruncate_exact( fd.get(), expected_bytes );
+            if ( !tr_st.ok() )
+            {
+                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+                return tr_st;
+            }
+            out_fd = std::move( fd );
             return {};
+        }
+
+        Status verify_and_unlink_stale_shm( const std::string& shm_name,
+                                            const struct stat& fd_st,
+                                            const std::size_t expected_bytes,
+                                            const Log* const log,
+                                            bool& warned,
+                                            bool& out_retry ) noexcept
+        {
+            out_retry = false;
+            constexpr const char kShmPrefix[] = "/dev/shm";
+            constexpr std::size_t kPrefixLen = sizeof( kShmPrefix ) - 1u;
+            std::array<char, kPrefixLen + 1u + static_cast<std::size_t>( NAME_MAX ) + 1u> path_buf {};
+            if ( shm_name.size() > ( path_buf.size() - kPrefixLen - 1u ) )
+                return make_status( Errc::Invalid, "core_ipc_shm: SHM path exceeds buffer" );
+            std::memcpy( path_buf.data(), kShmPrefix, kPrefixLen );
+            std::memcpy( path_buf.data() + kPrefixLen, shm_name.data(), shm_name.size() );
+            path_buf[kPrefixLen + shm_name.size()] = '\0';
+
+            struct stat path_st {};
+            if ( ::lstat( path_buf.data(), &path_st ) != 0 )
+            {
+                const int err = errno;
+                if ( err == ENOENT )
+                {
+                    out_retry = true;
+                    return {};
+                }
+                return errno_status( Errc::Failed, "core_ipc_shm: lstat stale SHM failed", err );
+            }
+            const bool same_inode = S_ISREG( path_st.st_mode ) &&
+                                    ( path_st.st_dev == fd_st.st_dev ) &&
+                                    ( path_st.st_ino == fd_st.st_ino );
+            if ( !same_inode )
+            {
+                out_retry = true;
+                return {};
+            }
+            if ( ::shm_unlink( shm_name.c_str() ) != 0 )
+            {
+                const int err = errno;
+                if ( err != ENOENT )
+                    return errno_status( Errc::Failed, "core_ipc_shm: shm_unlink stale SHM failed", err );
+                out_retry = true;
+                return {};
+            }
+            if ( !warned )
+            {
+                const std::size_t old_bytes =
+                    ( fd_st.st_size > 0 ) ? static_cast<std::size_t>( fd_st.st_size ) : 0u;
+                log_shm_replace_warning( log, shm_name, old_bytes, expected_bytes );
+                warned = true;
+            }
+            out_retry = true;
+            return {};
+        }
+
+        Status open_existing_shm_fd( const std::string& shm_name,
+                                     const std::size_t expected_bytes,
+                                     const Log* const log,
+                                     bool& warned,
+                                     platform::UniqueFd& out_fd,
+                                     bool& out_retry ) noexcept
+        {
+            out_retry = false;
+            const int exist_fd = ::shm_open( shm_name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0 );
+            if ( exist_fd < 0 )
+            {
+                const int err = errno;
+                if ( err == ENOENT )
+                {
+                    out_retry = true;
+                    return {};
+                }
+                return errno_status( Errc::Failed, "core_ipc_shm: shm_open existing failed", err );
+            }
+            platform::UniqueFd fd( exist_fd );
+            set_cloexec( fd.get() );
+            struct stat st {};
+            if ( ::fstat( fd.get(), &st ) != 0 )
+            {
+                const int err = errno;
+                return errno_status( Errc::Failed, "core_ipc_shm: fstat existing failed", err );
+            }
+            const Status st_chk = validate_shm_stat( st, expected_bytes, false, true );
+            if ( !st_chk.ok() )
+                return st_chk;
+            const int lock_err = try_flock_ex_nb( fd.get() );
+            if ( lock_err == EWOULDBLOCK || lock_err == EAGAIN )
+                return make_status( Errc::Busy, "core_ipc_shm: SHM segment is in use by a live process" );
+            if ( lock_err != 0 )
+                return errno_status( Errc::Failed, "core_ipc_shm: flock existing SHM failed", lock_err );
+            if ( st.st_size >= 0 && static_cast<std::size_t>( st.st_size ) == expected_bytes )
+            {
+                out_fd = std::move( fd );
+                return {};
+            }
+            return verify_and_unlink_stale_shm( shm_name, st, expected_bytes, log, warned, out_retry );
+        }
+
+        Status open_shm_fd_rw( const std::string& shm_name,
+                               const std::size_t expected_bytes,
+                               const uint32_t mode,
+                               const Log* const log,
+                               platform::UniqueFd& out_fd,
+                               bool& out_created ) noexcept
+        {
+            bool warned = false;
+            for ( int attempt = 0; attempt < 4; ++attempt )
+            {
+                bool eexist = false;
+                bool retry = false;
+                const Status cr_st = create_new_shm_fd( shm_name, expected_bytes, mode, out_fd, eexist, retry );
+                if ( !cr_st.ok() )
+                    return cr_st;
+                if ( out_fd.valid() )
+                {
+                    out_created = true;
+                    return {};
+                }
+                if ( retry )
+                    continue;
+                if ( !eexist )
+                    return make_status( Errc::Failed, "core_ipc_shm: unexpected SHM open state" );
+                const Status ex_st = open_existing_shm_fd( shm_name, expected_bytes, log, warned, out_fd, retry );
+                if ( !ex_st.ok() )
+                    return ex_st;
+                if ( out_fd.valid() )
+                {
+                    out_created = false;
+                    return {};
+                }
+                if ( !retry )
+                    return make_status( Errc::Failed, "core_ipc_shm: unexpected SHM existing state" );
+            }
+            return make_status( Errc::Busy, "core_ipc_shm: SHM open retry limit exceeded" );
         }
     }  // namespace
 
@@ -164,34 +330,37 @@ namespace light_ai::sys
                                   const std::size_t expected_bytes,
                                   const uint32_t mode,
                                   void*& out_ptr,
-                                  bool& out_created ) noexcept
+                                  platform::UniqueFd& out_fd,
+                                  bool& out_created,
+                                  const Log* const log ) noexcept
     {
         if ( !is_valid_posix_shm_name( shm_name ) || expected_bytes == 0u ||
              expected_bytes > static_cast<std::size_t>( std::numeric_limits<off_t>::max() ) )
             return make_status( Errc::Invalid, "core_ipc_shm: invalid POSIX SHM name or size" );
 
-        int fd = -1;
+        platform::UniqueFd fd {};
         bool created = false;
-        const Status fd_st = open_shm_fd_rw( shm_name, expected_bytes, mode, fd, created );
+        const Status fd_st = open_shm_fd_rw( shm_name, expected_bytes, mode, log, fd, created );
         if ( !fd_st.ok() )
             return fd_st;
 
-        void* const ptr = ::mmap( nullptr, expected_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+        void* const ptr = ::mmap( nullptr, expected_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0 );
         const int mmap_err = errno;
-        ::close( fd );
         if ( ptr == reinterpret_cast<void*>( -1 ) || ptr == nullptr )
         {
             if ( created )
-                ::shm_unlink( shm_name.c_str() );
+                static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
             return errno_status( Errc::NoMemory, "core_ipc_shm: mmap failed", mmap_err );
         }
         out_ptr = ptr;
+        out_fd = std::move( fd );
         out_created = created;
         return {};
     }
 
     void close_shm_mapping( void*& ptr,
                             std::size_t& bytes,
+                            platform::UniqueFd& fd,
                             const std::string& shm_name,
                             const bool unlink_on_exit ) noexcept
     {
@@ -204,6 +373,7 @@ namespace light_ai::sys
         }
         if ( was_mapped && unlink_on_exit && is_valid_posix_shm_name( shm_name ) )
             static_cast<void>( ::shm_unlink( shm_name.c_str() ) );
+        fd.reset();
     }
 
     CoreIpcShmHost::~CoreIpcShmHost()
@@ -211,13 +381,16 @@ namespace light_ai::sys
         close();
     }
 
-    Status CoreIpcShmHost::open( const std::string& shm_name, const bool unlink_on_exit ) noexcept
+    Status CoreIpcShmHost::open( const std::string& shm_name,
+                                 const bool unlink_on_exit,
+                                 const Log* const log ) noexcept
     {
         if ( shm_ != nullptr )
             return make_status( Errc::Busy, "core_ipc_shm: host already open" );
         void* ptr = nullptr;
+        platform::UniqueFd fd {};
         bool created = false;
-        const Status st = open_or_create_shm_rw( shm_name, kCoreIpcBytes, 0660u, ptr, created );
+        const Status st = open_or_create_shm_rw( shm_name, kCoreIpcBytes, 0660u, ptr, fd, created, log );
         if ( !st.ok() )
             return st;
 
@@ -230,6 +403,7 @@ namespace light_ai::sys
 
         shm_name_ = shm_name;
         shm_ = mapped;
+        shm_fd_ = std::move( fd );
         unlink_on_exit_ = unlink_on_exit;
         return {};
     }
@@ -238,7 +412,7 @@ namespace light_ai::sys
     {
         void* ptr = shm_;
         std::size_t bytes = ( shm_ != nullptr ) ? kCoreIpcBytes : 0u;
-        close_shm_mapping( ptr, bytes, shm_name_, unlink_on_exit_ );
+        close_shm_mapping( ptr, bytes, shm_fd_, shm_name_, unlink_on_exit_ );
         shm_ = nullptr;
         unlink_on_exit_ = false;
     }
