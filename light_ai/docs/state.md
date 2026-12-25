@@ -52,6 +52,19 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 | Stage 1 | 256N/1280C/10240S, `k=10`, `dt=0.05 ms` | `0.675`/`0.687 ms` | `0/0` | `ion_drift=2.850e-14`, `vm diff=1.891e-05 mV` |
 | Stage 2 | 640x480 Y8 DMA-BUF, 10k soak, STDP `/40` | `0.726`/`0.749 ms` | `0/0` | `ion_drift=2.850e-14`, RSS `71580 KiB` (0 grow) |
 
+Rerun on 2026-12-25, commit `f8cb938` (same tree as merge `edb7899`), 3 runs with settled temperature (about 40 C), bridge stopped, all
+`RESULT: PASS failures=0`, `0/0` page faults, `ion_drift=2.850e-14`, 0 RSS growth, `dmesg` clean:
+
+| Run | Stage 1 `p50`/`p99` | Stage 1 + STDP `/40` `p50`/`p99` | CPU `p50`/`p99` | Stage 2 10k soak `p50`/`p99`/max |
+|---|---|---|---|---|
+| 1 | `0.657`/`0.674 ms` | `0.649`/`0.673 ms` | `2.917`/`2.928 ms` | `0.718`/`0.738`/`1.190 ms` |
+| 2 | `0.654`/`0.672 ms` | `0.652`/`0.676 ms` | `2.913`/`2.927 ms` | `0.720`/`0.741`/`1.011 ms` |
+| 3 | `0.656`/`0.673 ms` | `0.650`/`0.673 ms` | `2.913`/`2.927 ms` | `0.718`/`0.738`/`1.017 ms` |
+
+Same commit: `rga2_smoke` PASS (250 iterations). Live run with the camera, `--pool 2 --bio`, 10 s checkpoints: 1846 frames in 74.4 s
+(24.8 FPS), 8 `.bion` checkpoints, no warnings, no new `dmesg` lines. The first attempt did not start (`SHM owner UID mismatch`): a root
+run cannot open `/dev/shm/light_ai_core_ipc_v1` left by the `light-ai-core` service; the rerun used a private `/dev/shm`.
+
 ### Core Architectural & Domain Invariants
 
 - **Zero physical body & zero cerebellum (locked 2026-12-19):** Aurora has no actuators and no cerebellum. The 48N basal ganglia slice
@@ -62,7 +75,8 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
   `kCoolPiConservativeCortexCapBytes <= 890 MiB`, `W_hot <= 748.5 KiB < 768 KiB`. Sum of 5 systemd `MemoryMax` caps:
   `1150M + 1600M + 64M + 24M + 24M = 2,862 MiB <= 2,867.20 MiB`; `MemAvailable >= 600 MiB`; `CmaFree >= 150 MiB`.
 - **Ion conservation & DA-STDP parity:** `M_total_ref[4]` error `<= 1e-9` (measured `2.850e-14`). `da_delta` clamped to `[-0.25, +0.25]`;
-  `e_ij` consumed to `0.0` only when `da_stdp_gate != 0`; `homeo_scale` in `[0.5, 1.5]` identical on CPU and Mali (`GRN68` `[0..33]`).
+  `e_ij` consumed to `0.0` only when `da_stdp_gate != 0` (CPU since `PR-FIX-06c`: only at non-zero RPE; Mali
+  kernel unchanged); `homeo_scale` in `[0.5, 1.5]` identical on CPU and Mali (`GRN68` `[0..33]`).
 - **ODR flavour isolation:** `BIOCORE_OCL_MODE` / `flavour.hpp` isolates `biocore_cpu` vs `biocore` symbols and namespaces.
 - **Direct Thought-to-Voice (Textless):** Zero text-string TTS middleman in `light-ai-voice`; Producer A (`Vocos` FP16 on `CORE_2` +
   NEON iSTFT OLA + `16-64` Mel bank) and optional Producer B (Companion S2S over loopback/UDP with `VoiceProducerArbiter`, `SpeexDSP`
@@ -116,7 +130,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-INT-04..N` (Next, `01-03` done) -> `PR-W8-01..05` (Wave 8):** Wave 7 binary wiring (incl. `MppClipEncoder`, Y8 retina / FOA)
+1. **`PR-INT-05..N` (Next, `01-04` done) -> `PR-W8-01..05` (Wave 8):** Wave 7 binary wiring (incl. `MppClipEncoder`, Y8 retina / FOA)
    and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
 2. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
    restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
@@ -125,6 +139,9 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-25 | `PR-SMOKE-01` | Voice daemon and stress gate without a KWS model; `tools/vocos_npu_smoke` (merge `edb7899`) |
+| 2026-12-25 | `PR-FIX-06c` | Single-use social reward, `e_ij` kept at zero RPE on CPU, eMMC backup directories and templates |
+| 2026-12-25 | `PR-FIX-06b` | Async `.bion` checkpoint worker, thermal/sleep decoupling, motion-based sleep inactivity |
 | 2026-12-24 | `PR-PROBE-01..06d` | Learnability probe on a side branch (not merged): P1-P3 pass with Variant V, P4 with context; learning probe passes on two seeds, random-dopamine control shows no effect (2026-12-25) |
 | 2026-12-24 | `PR-INT-03` | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter & barge-in) |
 | 2026-12-24 | `PR-INT-02` | Wire `MemoryIndexBridge` into `BioRuntimeStage` (`light_ai`, 0 `libsqlite3`, 2-phase remap IPC) |

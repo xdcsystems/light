@@ -295,6 +295,7 @@ namespace biocore
             const Status rb_st = backend_->restore_rollback_state( rollback_ );
             faulted_.store( true, std::memory_order_release );
             pending_social_da_ = 0.0;
+            pending_social_bg_applied_da_ = 0.0;
             has_pending_social_da_ = false;
             uint32_t audit_flags = 0u;
             if ( !rb_st.ok() )
@@ -402,6 +403,7 @@ namespace biocore
             if ( consume_social )
             {
                 pending_social_da_ = 0.0;
+                pending_social_bg_applied_da_ = 0.0;
                 has_pending_social_da_ = false;
             }
             if ( horizon_configured_ )
@@ -843,9 +845,18 @@ namespace biocore
             BgArbiterInput eff_in = in;
             if ( use_backend_rpe )
             {
-                eff_in.rpe = has_pending_social_da_ ? pending_social_da_ : backend_->bg_state().rpe;
+                eff_in.rpe = has_pending_social_da_ ? ( pending_social_da_ - pending_social_bg_applied_da_ ) : 0.0;
             }
-            return bg_cognitive_arbiter_step( cfg, eff_in, backend_->bg_state(), sbf, out );
+            const Status st = bg_cognitive_arbiter_step( cfg, eff_in, backend_->bg_state(), sbf, out );
+            if ( st.ok() && use_backend_rpe )
+            {
+                backend_->bg_state().rpe = 0.0;
+                if ( has_pending_social_da_ )
+                {
+                    pending_social_bg_applied_da_ = pending_social_da_;
+                }
+            }
+            return st;
         }
 
         Status BioEngine::export_bion_v15_locked( const uint64_t generation_id,
@@ -860,6 +871,20 @@ namespace biocore
             if ( horizon_configured_ )
                 return backend_->export_bion_v15_with_horizon( generation_id, timestamp_ns, horizon_, out );
             return backend_->export_bion_v15( generation_id, timestamp_ns, out );
+        }
+
+        Status BioEngine::export_bion_v15_locked_noalloc( const uint64_t generation_id,
+                                                          const uint64_t timestamp_ns,
+                                                          std::vector<uint8_t>& out ) noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+                return make_status( Errc::Failed, "BioEngine::export_bion_v15_locked_noalloc lock failed" );
+            if ( !initialized_ || backend_ == nullptr )
+                return make_status( Errc::Failed, "BioEngine::export_bion_v15_locked_noalloc before init()" );
+            if ( horizon_configured_ )
+                return backend_->export_bion_v15_with_horizon_noalloc( generation_id, timestamp_ns, horizon_, out );
+            return backend_->export_bion_v15_noalloc( generation_id, timestamp_ns, out );
         }
 
         Status BioEngine::run_sleep_consolidation() noexcept

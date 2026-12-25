@@ -472,6 +472,55 @@ namespace
             CHECK_EQ( t, writer.write_next_slot( g1.data(), g1.size(), slot ).code(), Errc::Failed );
         }
     }
+
+    // H1: bion_ab_writer must discover canonical emmc_backup nested backup_*/state.bion snapshots,
+    // skip corrupt/incomplete/orphan-.tmp/symlink backup dirs fail-closed, and restore highest valid gen.
+    void check_nested_emmc_backup_dirs( TestRun& t, const std::filesystem::path& root )
+    {
+        const Dirs d( root / "nested_emmc" );
+        const std::vector<uint8_t> g4 = make_snapshot( 4uLL );
+        const std::vector<uint8_t> g6 = make_snapshot( 6uLL );
+        std::vector<uint8_t> g8_corrupt = make_snapshot( 8uLL );
+        g8_corrupt.back() ^= 0x5Au;
+        const std::vector<uint8_t> g10 = make_snapshot( 10uLL );
+        const std::vector<uint8_t> g11 = make_snapshot( 11uLL );
+
+        // Valid gen 4 and gen 6 nested snapshots.
+        std::filesystem::create_directories( d.backup / "backup_20261220_g4" );
+        write_raw_file( d.backup / "backup_20261220_g4" / "state.bion", g4 );
+        std::filesystem::create_directories( d.backup / "backup_20261221_g6" );
+        write_raw_file( d.backup / "backup_20261221_g6" / "state.bion", g6 );
+
+        // Corrupt higher gen 8 must be skipped in favor of valid gen 6.
+        std::filesystem::create_directories( d.backup / "backup_20261222_g8" );
+        write_raw_file( d.backup / "backup_20261222_g8" / "state.bion", g8_corrupt );
+
+        // Incomplete dir without state.bion and orphan .tmp staging dir must be ignored.
+        std::filesystem::create_directories( d.backup / "backup_20261223_g9" );
+        std::filesystem::create_directories( d.backup / "backup_20261224_g10.tmp" );
+        write_raw_file( d.backup / "backup_20261224_g10.tmp" / "state.bion", g10 );
+
+        // Symlinked backup dir must be rejected fail-closed.
+        const std::filesystem::path external_dir = root / "nested_emmc" / "external_g11";
+        std::filesystem::create_directories( external_dir );
+        write_raw_file( external_dir / "state.bion", g11 );
+        std::filesystem::create_directory_symlink( external_dir, d.backup / "backup_20261225_g11" );
+
+        // Corrupt both NVMe A and B slots to force eMMC backup recovery.
+        std::vector<uint8_t> bad_slot = make_snapshot( 9uLL );
+        bad_slot.back() ^= 0xFFu;
+        write_raw_file( d.slot_a(), bad_slot );
+        write_raw_file( d.slot_b(), bad_slot );
+
+        biocore::BionAbWriter writer( d.config() );
+        biocore::BionRecoveryResult rec{};
+        CHECK( t, writer.recover_latest( rec ).ok() );
+        CHECK_EQ( t, static_cast<uint8_t>( rec.source ), static_cast<uint8_t>( biocore::RecoverySource::EmmcBackup ) );
+        CHECK_EQ( t, rec.generation_id, 6uLL );
+        CHECK( t, rec.bytes == g6 );
+        CHECK( t, rec.loaded_path.find( "backup_20261221_g6/state.bion" ) != std::string::npos );
+        CHECK( t, read_raw_file( d.slot_a() ) == g6 );
+    }
 }  // namespace
 
 void test_biocore_ab( TestRun& t )
@@ -491,6 +540,7 @@ void test_biocore_ab( TestRun& t )
     check_nofollow_and_space_overflow( t, root );
     check_path_too_long_fails_closed( t, root );
     check_path_len_boundary( t, root );
+    check_nested_emmc_backup_dirs( t, root );
 
     std::filesystem::remove_all( root, ec );
 }

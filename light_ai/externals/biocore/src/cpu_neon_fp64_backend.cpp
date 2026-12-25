@@ -588,6 +588,7 @@ namespace biocore
             return;
         }
         const double rpe = std::clamp( raw_rpe, -kDaDeltaClampAbs, kDaDeltaClampAbs );
+        const bool consume_elig = ( rpe != 0.0 );
         for ( uint16_t s = 0u; s < active_synapses_; ++s )
         {
             if ( !is_bit_set( syn_active_.data(), s ) )
@@ -598,7 +599,13 @@ namespace biocore
             w_curr_[s] = da_apply( w_curr_[s], e_ij_[s], rpe, kDaStdpLearnRate, kWeightMin, kWeightMax, da_stdp_gate,
                                    syn_type_from_byte( syn_type_[s] ) );
             w_late_[s] = ( 0.999 * w_late_[s] ) + ( 0.001 * w_curr_[s] );
-            e_ij_[s] = 0.0;
+            // Intentional divergence from Mali biocore_slow_stdp (kernels/biocore_step.cl:1035), which still
+            // zeroes e_ij unconditionally when da_stdp_gate != 0 even at da_delta == 0. CPU preserves e_ij
+            // until a non-zero RPE arrives (PR-FIX-06c, H16); w_late smoothing stays unconditional.
+            if ( consume_elig )
+            {
+                e_ij_[s] = 0.0;
+            }
             tel.flags |= weight_invariant_flags( w_curr_[s] ) | weight_invariant_flags( w_late_[s] );
         }
     }
@@ -1451,11 +1458,40 @@ namespace biocore
         return {};
     }
 
+    std::size_t CpuNeonFp64Backend::estimate_bion_v15_bytes( const bool include_horizon ) const noexcept
+    {
+        if ( !initialized_ )
+        {
+            return 0u;
+        }
+        const size_t horizon_extra = include_horizon ? static_cast<size_t>( bion::kHorizonContractBytes ) : 0u;
+        const std::array<size_t, bion::kSecCount> sec_lens = { {
+            compute_topology_section_len( active_compartments_, active_synapses_ ),
+            compute_fast_section_len( active_neurons_, active_compartments_, active_synapses_, delay_ring_depth_ ),
+            mod_table_256nt_.size() * sizeof( double ),
+            compute_slow_section_len( active_neurons_ ) + horizon_extra,
+            grn_matrix_.size() * sizeof( double ),
+        } };
+        uint64_t offset = bion::kHeaderBytes;
+        for ( uint32_t i = 0u; i < bion::kSecCount; ++i )
+        {
+            offset = bion::align_up_64( offset + sec_lens[i] );
+        }
+        return static_cast<std::size_t>( offset );
+    }
+
     Status CpuNeonFp64Backend::export_bion_v15( const uint64_t generation_id,
                                                 const uint64_t timestamp_utc_ns,
                                                 std::vector<uint8_t>& out_bytes ) const
     {
-        return export_bion_v15_impl( generation_id, timestamp_utc_ns, nullptr, false, out_bytes );
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, nullptr, false, true, out_bytes );
+    }
+
+    Status CpuNeonFp64Backend::export_bion_v15_noalloc( const uint64_t generation_id,
+                                                        const uint64_t timestamp_utc_ns,
+                                                        std::vector<uint8_t>& out_bytes ) const noexcept
+    {
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, nullptr, false, false, out_bytes );
     }
 
     Status CpuNeonFp64Backend::export_bion_v15_with_horizon( const uint64_t generation_id,
@@ -1472,7 +1508,24 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "canonical export_bion_v15_with_horizon requires Normal snapshot_reason" );
         }
-        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, false, out_bytes );
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, false, true, out_bytes );
+    }
+
+    Status CpuNeonFp64Backend::export_bion_v15_with_horizon_noalloc( const uint64_t generation_id,
+                                                                     const uint64_t timestamp_utc_ns,
+                                                                     const bion::BionHorizonContract& contract,
+                                                                     std::vector<uint8_t>& out_bytes ) const noexcept
+    {
+        const Status vst = bion::validate_horizon_contract( contract );
+        if ( !vst.ok() )
+        {
+            return vst;
+        }
+        if ( contract.snapshot_reason != bion::kSnapshotNormal )
+        {
+            return make_status( Errc::Invalid, "canonical export_bion_v15_with_horizon requires Normal snapshot_reason" );
+        }
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, false, false, out_bytes );
     }
 
     Status CpuNeonFp64Backend::export_bion_v15_quarantined( const uint64_t generation_id,
@@ -1489,7 +1542,7 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "quarantined export requires non-Normal snapshot_reason" );
         }
-        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, true, out_bytes );
+        return export_bion_v15_impl( generation_id, timestamp_utc_ns, &contract, true, true, out_bytes );
     }
 
     Status CpuNeonFp64Backend::load_canonical_parity( const CanonicalParitySnapshot& snap ) noexcept
@@ -1570,9 +1623,12 @@ namespace biocore
                                                      const uint64_t timestamp_utc_ns,
                                                      const bion::BionHorizonContract* const contract,
                                                      const bool allow_quarantined,
-                                                     std::vector<uint8_t>& out_bytes ) const
+                                                     const bool allow_alloc,
+                                                     std::vector<uint8_t>& out_bytes ) const noexcept
     {
-        // Fail closed with zero mutation: out_bytes is replaced via std::move( tmp ) only on full success.
+        // Fail closed (N4): pre-resize validation/capacity checks leave out_bytes untouched; late serialization or
+        // finalize errors clear out_bytes. Callers must check Status::ok() before reading out_bytes. When
+        // allow_alloc is false (RT path), insufficient capacity returns Errc::NoMemory without allocating.
         if ( !initialized_ )
         {
             return make_status( Errc::Invalid, "biocore cannot export uninitialized state" );
@@ -1624,28 +1680,38 @@ namespace biocore
             offset = bion::align_up_64( offset + sec_lens[i] );
         }
         hdr.total_file_bytes = offset;
-        std::vector<uint8_t> tmp;
+        const size_t total_len = static_cast<size_t>( offset );
+        if ( !allow_alloc && ( out_bytes.capacity() < total_len ) )
+        {
+            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer capacity insufficient" );
+        }
         try
         {
-            tmp.assign( static_cast<size_t>( offset ), 0u );
+            if ( out_bytes.capacity() < total_len )
+            {
+                out_bytes.reserve( total_len );
+            }
+            out_bytes.resize( total_len );
         }
         catch ( const std::bad_alloc& )
         {
-            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );  // out_bytes stays untouched
+            return make_status( Errc::NoMemory, "biocore .bion v15 export buffer allocation failed" );
         }
+        std::memset( out_bytes.data(), 0, total_len );
 
-        if ( !write_bion_sections( hdr, contract, tmp ) )
+        if ( !write_bion_sections( hdr, contract, out_bytes ) )
         {
+            out_bytes.clear();
             return make_status( Errc::Invalid, "biocore .bion v15 section serialization failed" );
         }
 
-        const Status fin = bion::finalize_header_v15( hdr, tmp.data(), offset );
+        const Status fin = bion::finalize_header_v15( hdr, out_bytes.data(), offset );
         if ( !fin.ok() )
         {
+            out_bytes.clear();
             return fin;
         }
-        std::memcpy( tmp.data(), &hdr, sizeof( hdr ) );
-        out_bytes = std::move( tmp );
+        std::memcpy( out_bytes.data(), &hdr, sizeof( hdr ) );
         return {};
     }
 

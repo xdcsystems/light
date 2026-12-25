@@ -434,6 +434,56 @@ namespace
         return n.size() > suffix.size() && n.substr( n.size() - suffix.size() ) == suffix;
     }
 
+    bool is_completed_backup_dir_name( const char* const name ) noexcept
+    {
+        constexpr std::string_view prefix = "backup_";
+        constexpr std::string_view tmp_suffix = ".tmp";
+        const std::string_view n( name );
+        if ( n.size() <= prefix.size() || n.substr( 0u, prefix.size() ) != prefix )
+        {
+            return false;
+        }
+        const bool is_tmp = n.size() >= tmp_suffix.size() &&
+                            n.substr( n.size() - tmp_suffix.size() ) == tmp_suffix;
+        return !is_tmp;
+    }
+
+    // Resolves either a legacy flat *.bion file or a canonical emmc_backup directory (backup_*/state.bion).
+    // Symlinks, non-directories, and orphan backup_*.tmp staging dirs are skipped fail-closed.
+    Status resolve_backup_candidate_path( const std::string& backup_dir,
+                                          const char* const name,
+                                          PathBuf& out_candidate,
+                                          bool& out_skip ) noexcept
+    {
+        out_skip = true;
+        if ( has_bion_suffix( name ) )
+        {
+            out_skip = false;
+            return join_path_buf( backup_dir, name, out_candidate )
+                       ? Status{}
+                       : make_status( Errc::Failed, "emmc_backup_dir entry path too long" );
+        }
+        if ( !is_completed_backup_dir_name( name ) )
+        {
+            return {};
+        }
+        PathBuf entry_dir{};
+        if ( !join_path_buf( backup_dir, name, entry_dir ) )
+        {
+            out_skip = false;
+            return make_status( Errc::Failed, "emmc_backup_dir entry path too long" );
+        }
+        struct stat st{};
+        if ( ::lstat( entry_dir.data(), &st ) != 0 || !S_ISDIR( st.st_mode ) )
+        {
+            return {};
+        }
+        out_skip = false;
+        return join_path_buf( std::string_view( entry_dir.data() ), "state.bion", out_candidate )
+                   ? Status{}
+                   : make_status( Errc::Failed, "emmc_backup_dir state.bion path too long" );
+    }
+
     // NoMemory is fatal too: a transient OOM while reading a slot must never fall through to the gen-0 seed genome.
     bool is_fatal_slot_error( const Status& st ) noexcept
     {
@@ -489,16 +539,19 @@ namespace
                                 bion::BionReadScratch& scratch,
                                 BackupScanState& state ) noexcept
     {
-        if ( !has_bion_suffix( name ) )
+        PathBuf candidate{};
+        bool skip = true;
+        Status st = resolve_backup_candidate_path( backup_dir, name, candidate, skip );
+        if ( skip )
         {
             return;
         }
-        PathBuf candidate{};
         bion::BionFormatTag tag = bion::BionFormatTag::Unknown;
         uint64_t gen_id = 0uLL;
-        Status st = join_path_buf( backup_dir, name, candidate )
-                        ? try_load_validated_file( candidate.data(), expected_schema_hash, scratch.bytes, tag, gen_id )
-                        : make_status( Errc::Failed, "emmc_backup_dir entry path too long" );
+        if ( st.ok() )
+        {
+            st = try_load_validated_file( candidate.data(), expected_schema_hash, scratch.bytes, tag, gen_id );
+        }
         if ( st.ok() )
         {
             track_backup_format_max( tag, gen_id, state.has_v16, state.max_v16_gen, state.has_v15, state.max_v15_gen );

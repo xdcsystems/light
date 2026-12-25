@@ -241,3 +241,5 @@ See the limits below for what this does not show.
 - `target_ticks = 60000` (3 s of network time) in `phase1_retina.ini` and `phase2_curator.ini` would move a weight by only
   `0.0003..0.002`, while `P2` resolves a shift of `0.04`. Revisit these durations before Phases 1 and 2.
 - P4 rule reversal on a numpy model: 500 updates per rule `0/40`, 1000 `4/40`, 2000 `40/40`. Relearning is slower than learning.
+- `PR-FIX-06c` changes how the CPU backend handles `e_ij`. Checked on x86 (not on the board) with the probe branch merged on top of
+  `edb7899`: parts 6a and 6d at 1000 pairs give the same weight hashes as before, so the results above still hold.

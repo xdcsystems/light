@@ -92,8 +92,6 @@ Status validate_voice_npu_config( const VoiceNpuConfig& cfg ) noexcept
 {
     if ( cfg.npu_core_mask != kVoiceNpuCoreMask )
         return make_status( Errc::Invalid, "VoiceNpuStage must run strictly on RKNN_NPU_CORE_2 (4)" );
-    if ( cfg.kws_model_path.empty() )
-        return make_status( Errc::Invalid, "VoiceNpuConfig requires non-empty kws_model_path" );
     if ( cfg.input_slots < kVoiceMinInputSlots || cfg.input_slots > kVoiceMaxInputSlots )
         return make_status( Errc::Invalid, "VoiceNpuConfig input_slots must be in [1, 2]" );
     if ( cfg.min_mem_available_kib == 0u )
@@ -154,8 +152,57 @@ Status check_lazy_load_budget( uint64_t mem_available_kib, uint64_t min_required
     return {};
 }
 
-Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, const Log* log,
-                             light_ai::platform::EventFd* external_barge_in_efd ) noexcept
+namespace
+{
+
+Status load_optional_kws_slot( const VoiceNpuConfig& cfg,
+                               const VoiceNpuOps& ops,
+                               KwsIoContract& out_contract,
+                               bool& out_mismatch,
+                               Status& out_contract_st ) noexcept
+{
+    if ( cfg.kws_model_path.empty() )
+        return {};
+    const Status load_st = ops.load( ops.ctx, VoiceModelSlot::Kws, cfg.kws_model_path.c_str(),
+                                     kVoiceNpuCoreMask, cfg.input_slots, cfg.require_dma32 );
+    if ( !load_st.ok() )
+        return load_st;
+
+    out_contract_st = check_kws_contract( ops, out_contract, out_mismatch );
+    if ( !out_contract_st.ok() && !out_mismatch )
+    {
+        ops.unload( ops.ctx, VoiceModelSlot::Kws );
+        return out_contract_st;
+    }
+    if ( out_mismatch )
+        ops.unload( ops.ctx, VoiceModelSlot::Kws );
+    return {};
+}
+
+void log_kws_start_status( const Log* const log,
+                           const bool kws_omitted,
+                           const bool kws_mismatch,
+                           const Status& contract_st ) noexcept
+{
+    if ( log == nullptr )
+        return;
+    if ( kws_omitted )
+    {
+        log->warn() << "voice_npu: --kws-model not provided; KWS disabled, ASR/S2S/VAD remain active\n";
+        return;
+    }
+    if ( kws_mismatch )
+    {
+        log->warn() << "voice_npu: KWS disabled due to incompatible tensor contract: " << contract_st << '\n';
+        return;
+    }
+    log->info() << "voice_npu: KWS loaded strictly on RKNN_NPU_CORE_2\n";
+}
+
+}  // namespace
+
+Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, const Log* const log,
+                             light_ai::platform::EventFd* const external_barge_in_efd ) noexcept
 {
     const Status valid = validate_voice_npu_config( cfg );
     if ( !valid.ok() )
@@ -174,43 +221,33 @@ Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, 
         own_barge_in_efd_.drain();
     }
 
-    const Status load_st = ops.load( ops.ctx, VoiceModelSlot::Kws, cfg.kws_model_path.c_str(),
-                                     kVoiceNpuCoreMask, cfg.input_slots, cfg.require_dma32 );
-    if ( !load_st.ok() )
-        return load_st;
-
+    const bool kws_omitted = cfg.kws_model_path.empty();
     KwsIoContract contract {};
     bool kws_mismatch = false;
-    const Status contract_st = check_kws_contract( ops, contract, kws_mismatch );
-    if ( !contract_st.ok() && !kws_mismatch )
-    {
-        ops.unload( ops.ctx, VoiceModelSlot::Kws );
-        return contract_st;
-    }
-    if ( kws_mismatch )
-        ops.unload( ops.ctx, VoiceModelSlot::Kws );
+    Status contract_st {};
+    const Status kws_st = load_optional_kws_slot( cfg, ops, contract, kws_mismatch, contract_st );
+    if ( !kws_st.ok() )
+        return kws_st;
 
+    const bool disable_kws = kws_omitted || kws_mismatch;
     cfg_ = cfg;
     ops_ = ops;
     log_ = log;
-    kws_contract_ = kws_mismatch ? KwsIoContract {} : contract;
+    kws_contract_ = disable_kws ? KwsIoContract {} : contract;
     active_barge_in_efd_.store( external_barge_in_efd != nullptr ? external_barge_in_efd : &own_barge_in_efd_,
                                 std::memory_order_release );
     abort_req_.store( false, std::memory_order_release );
     abort_req_us_.store( 0, std::memory_order_release );
     stats_ = VoiceNpuStats {};
-    stats_.kws_loaded = !kws_mismatch;
-    kws_disabled_ = kws_mismatch;
+    stats_.kws_loaded = !disable_kws;
+    kws_disabled_ = disable_kws;
     vocos_priority_enabled_.store( cfg_.vocos_priority_enabled, std::memory_order_release );
     vocos_priority_active_.store( false, std::memory_order_release );
     deferred_by_vocos_priority_.store( 0u, std::memory_order_release );
     set_state_locked( VoiceState::IdleListening );
     started_ = true;
 
-    if ( log_ != nullptr && kws_mismatch )
-        log_->warn() << "voice_npu: KWS disabled due to incompatible tensor contract: " << contract_st << '\n';
-    if ( log_ != nullptr && !kws_mismatch )
-        log_->info() << "voice_npu: KWS loaded strictly on RKNN_NPU_CORE_2\n";
+    log_kws_start_status( log_, kws_omitted, kws_mismatch, contract_st );
     return {};
 }
 
@@ -501,6 +538,16 @@ void VoiceNpuStage::set_vocos_priority_active( const bool active ) noexcept
 bool VoiceNpuStage::vocos_priority_active() const noexcept
 {
     return vocos_priority_active_.load( std::memory_order_acquire );
+}
+
+Status VoiceNpuStage::run_serialized_core2( Status ( *const fn )( const void* ) noexcept, const void* const ctx ) noexcept
+{
+    if ( fn == nullptr )
+        return make_status( Errc::Invalid, "voice_npu_stage: null core2 callback" );
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ )
+        return make_status( Errc::Absent, "voice_npu_stage: not started" );
+    return fn( ctx );
 }
 
 void VoiceNpuStage::unload_tts() noexcept

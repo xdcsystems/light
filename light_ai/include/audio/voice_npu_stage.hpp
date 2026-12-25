@@ -130,7 +130,7 @@ public:
     Status run_kws( const void* mel_data, std::size_t mel_bytes,
                     void* out_data, std::size_t out_cap, std::size_t& out_bytes ) noexcept;
 
-    // True when start() unloaded KWS due to an incompatible tensor contract while keeping ASR/TTS active.
+    // True when KWS is disabled at startup (omitted --kws-model or incompatible tensor contract) while ASR/TTS stay active.
     bool kws_disabled() const noexcept;
 
     // Returns the validated KWS I/O contract when ops.query_slot_io was provided.
@@ -160,6 +160,10 @@ public:
     // Lock-free CORE_2 Vocos/TTS priority hint: defers ASR while Vocos synthesis is active.
     void set_vocos_priority_active( bool active ) noexcept;
     bool vocos_priority_active() const noexcept;
+
+    // Executes a bounded NPU CORE_2 callback under the stage's single PiMutex (prevents RKNN trap #329).
+    // Fails closed with Errc::Invalid if `fn` is null or Errc::Absent if stage is not started.
+    Status run_serialized_core2( Status ( *fn )( const void* ) noexcept, const void* ctx ) noexcept;
 
     // Explicitly releases lazy slots to reclaim RAM on memory pressure or utterance end.
     void unload_tts() noexcept;

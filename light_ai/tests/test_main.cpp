@@ -132,6 +132,8 @@ int main( int argc, char** argv )
         { "voice_sink_vocos_aec", &test_voice_sink_vocos_aec },
         { "companion_s2s", &test_companion_s2s },
         { "kws_contract", &test_kws_contract },
+        { "vocos_contract", &test_vocos_contract },
+        { "vocos_npu_smoke", &test_vocos_npu_smoke },
         { "voice_latent_bank", &test_voice_latent_bank },
         { "voice_sprt_aec_reactive", &test_voice_sprt_aec_reactive },
         { "training_p0_p1", &test_training_p0_p1 },
@@ -140,12 +142,15 @@ int main( int argc, char** argv )
         { "mpp_clip_encoder", &test_mpp_clip_encoder },
         { "sqlite", &test_sqlite },
         { "backup", &test_backup },
+        { "voice_backup_worker", &test_voice_backup_worker },
         { "curiosity", &test_curiosity },
         { "bio_runtime_stage", &test_bio_runtime_stage },
+        { "bion_checkpoint_worker", &test_bion_checkpoint_worker },
         { "thermal_sysfs", &test_thermal_sysfs },
         { "meminfo_preflight", &test_meminfo_preflight },
         { "vision_telemetry_tracker", &test_vision_telemetry_tracker },
         { "memory_bridge_reindex_waf", &test_memory_bridge_reindex_waf },
+        { "learnability_probe", &test_learnability_probe },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

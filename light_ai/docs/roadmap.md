@@ -65,7 +65,11 @@ file strictly under **150 lines**.
 | `PR-INT-03` | Done | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter/barge-in) |
 | `PR-PROBE-01..06d` | Measured | Learnability probe, CPU-only side branch, not merged; results in [`learnability.md`](learnability.md) |
 | `PR-PROBE-06` | Measured | Learning probe: CPU only, network copy, Variant V; parts 6a-6d pass on two seeds; next step is an owner decision |
-| `PR-INT-04..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1, Vocos RKNN backend) |
+| `PR-INT-04` | Done | Wire `VocosRknnBackend` (`--vocos-model`, `CORE_2` serialized, fixed-grid hop pacing, barge-in dedup) |
+| `PR-INT-05..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1) |
+| `PR-FIX-06b` | Done | `.bion` checkpoints written outside the RT thread; thermal/sleep decoupling; sleep blocked by motion, not static detections |
+| `PR-FIX-06c` | Done | Single-use social reward, `e_ij` kept at zero RPE (CPU), eMMC backup directories and config templates |
+| `PR-SMOKE-01` | Done | `light-ai-voice` and `soc_stress_gate.sh` run without a KWS model; `tools/vocos_npu_smoke` (NPU run still pending) |
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
 | `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |
 | `PR-W5-04` | Queued | Signed Stage-2/3 300K release & final acceptance metrics sign-off |

@@ -11,14 +11,16 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <exception>
 #include <fcntl.h>
 #include <limits>
 #include <string>
-#include <utility>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 #include "core/bion_format.hpp"
 #include "core/bion_format_v16.hpp"
@@ -199,12 +201,25 @@ bool copy_file_with_crc32c( const std::string& src_path,
     return true;
 }
 
-bool compute_file_crc32c( const std::string& path, uint64_t& out_bytes, uint32_t& out_crc ) noexcept
+constexpr uint8_t kReadOk = 0u;
+constexpr uint8_t kReadMissing = 1u;
+constexpr uint8_t kReadIoError = 2u;
+
+uint8_t classify_open_errno( const int err ) noexcept
+{
+    if ( err == ENOENT || err == ENOTDIR )
+    {
+        return kReadMissing;
+    }
+    return kReadIoError;
+}
+
+uint8_t compute_file_crc32c_status( const std::string& path, uint64_t& out_bytes, uint32_t& out_crc ) noexcept
 {
     const platform::UniqueFd fd( ::open( path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW ) );
     if ( !fd.valid() )
     {
-        return false;
+        return classify_open_errno( errno );
     }
     std::array<unsigned char, kCopyBufBytes> buf {};
     uint32_t crc = 0u;
@@ -220,7 +235,7 @@ bool compute_file_crc32c( const std::string& path, uint64_t& out_bytes, uint32_t
                 ++retries;
                 continue;
             }
-            return false;
+            return kReadIoError;
         }
         retries = 0;
         const size_t chunk = static_cast<size_t>( n );
@@ -229,7 +244,12 @@ bool compute_file_crc32c( const std::string& path, uint64_t& out_bytes, uint32_t
     }
     out_bytes = total;
     out_crc = crc;
-    return true;
+    return kReadOk;
+}
+
+bool compute_file_crc32c( const std::string& path, uint64_t& out_bytes, uint32_t& out_crc ) noexcept
+{
+    return compute_file_crc32c_status( path, out_bytes, out_crc ) == kReadOk;
 }
 
 bool append_sv( char*& ptr, const char* const end, const std::string_view sv ) noexcept
@@ -416,9 +436,13 @@ Status cleanup_orphan_backup_tmp_dirs( const std::string& backup_root_dir, uint3
     return Status {};
 }
 
-Status check_emmc_capacity_75pct( const std::string& backup_root_dir,
-                                  const uint64_t required_bytes,
-                                  bool& out_ok ) noexcept
+namespace
+{
+
+Status check_emmc_capacity_75pct_projected( const std::string& backup_root_dir,
+                                            const uint64_t required_bytes,
+                                            const uint64_t reclaimed_bytes,
+                                            bool& out_ok ) noexcept
 {
     if ( backup_root_dir.empty() )
     {
@@ -438,30 +462,676 @@ Status check_emmc_capacity_75pct( const std::string& backup_root_dir,
     }
     const uint64_t total_bytes = total_blocks * block_size;
     const uint64_t avail_bytes = ( avail_blocks <= total_blocks ) ? ( avail_blocks * block_size ) : 0u;
-    if ( avail_bytes < required_bytes )
+    const uint64_t raw_used = total_bytes - avail_bytes;
+    const uint64_t eff_used = ( raw_used > reclaimed_bytes ) ? ( raw_used - reclaimed_bytes ) : 0uLL;
+    const uint64_t eff_avail = total_bytes - eff_used;
+    if ( eff_avail < required_bytes || eff_used > ( std::numeric_limits<uint64_t>::max() - required_bytes ) )
     {
         out_ok = false;
         return Status {};
     }
-    const uint64_t used_bytes = total_bytes - avail_bytes;
-    if ( used_bytes > ( std::numeric_limits<uint64_t>::max() - required_bytes ) )
-    {
-        out_ok = false;
-        return Status {};
-    }
-    const uint64_t predicted_used = used_bytes + required_bytes;
+    const uint64_t predicted_used = eff_used + required_bytes;
     const uint64_t max_allowed_used = ( total_bytes / kEmmcBackupMaxUsedPctDen ) * kEmmcBackupMaxUsedPctNum;
-    out_ok = ( used_bytes <= max_allowed_used ) && ( predicted_used <= max_allowed_used );
+    out_ok = ( eff_used <= max_allowed_used ) && ( predicted_used <= max_allowed_used );
     return Status {};
+}
+
+}  // namespace
+
+Status check_emmc_capacity_75pct( const std::string& backup_root_dir,
+                                  const uint64_t required_bytes,
+                                  bool& out_ok ) noexcept
+{
+    return check_emmc_capacity_75pct_projected( backup_root_dir, required_bytes, 0uLL, out_ok );
 }
 
 namespace
 {
 
+constexpr size_t kMaxManifestReadBytes = 4096u;
+
+bool parse_completed_backup_dir_name( const std::string_view name,
+                                      uint32_t& out_date,
+                                      uint64_t& out_gen ) noexcept
+{
+    constexpr std::string_view prefix = "backup_";
+    constexpr std::string_view gen_sep = "_g";
+    if ( !has_prefix( name, prefix ) || has_suffix( name, ".tmp" ) )
+    {
+        return false;
+    }
+    // Expected exact format: backup_<YYYYMMDD>_g<u64>
+    if ( name.size() <= prefix.size() + 8u + gen_sep.size() )
+    {
+        return false;
+    }
+    const std::string_view date_sv = name.substr( prefix.size(), 8u );
+    if ( !is_safe_date_tag( date_sv ) )
+    {
+        return false;
+    }
+    if ( name.substr( prefix.size() + 8u, gen_sep.size() ) != gen_sep )
+    {
+        return false;
+    }
+    const std::string_view gen_sv = name.substr( prefix.size() + 8u + gen_sep.size() );
+    uint32_t date_val = 0u;
+    const std::from_chars_result d_res =
+        std::from_chars( date_sv.data(), date_sv.data() + date_sv.size(), date_val );
+    if ( d_res.ec != std::errc {} || d_res.ptr != date_sv.data() + date_sv.size() )
+    {
+        return false;
+    }
+    uint64_t gen_val = 0uLL;
+    const std::from_chars_result g_res =
+        std::from_chars( gen_sv.data(), gen_sv.data() + gen_sv.size(), gen_val );
+    if ( g_res.ec != std::errc {} || g_res.ptr != gen_sv.data() + gen_sv.size() )
+    {
+        return false;
+    }
+    out_date = date_val;
+    out_gen = gen_val;
+    return true;
+}
+
+uint8_t read_bounded_text_file_status( const std::string& path, std::string& out_text ) noexcept
+{
+    const platform::UniqueFd fd( ::open( path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW ) );
+    if ( !fd.valid() )
+    {
+        return classify_open_errno( errno );
+    }
+    struct stat st {};
+    if ( ::fstat( fd.get(), &st ) != 0 )
+    {
+        return kReadIoError;
+    }
+    if ( !S_ISREG( st.st_mode ) || st.st_size <= 0 ||
+         static_cast<uint64_t>( st.st_size ) > kMaxManifestReadBytes )
+    {
+        return kReadMissing;
+    }
+    std::array<char, kMaxManifestReadBytes> buf {};
+    size_t off = 0u;
+    const size_t target = static_cast<size_t>( st.st_size );
+    int retries = 0;
+    while ( off < target )
+    {
+        const ssize_t n = ::read( fd.get(), buf.data() + off, target - off );
+        if ( n > 0 )
+        {
+            off += static_cast<size_t>( n );
+            retries = 0;
+            continue;
+        }
+        if ( n < 0 && errno == EINTR && retries < kMaxEintrRetries )
+        {
+            ++retries;
+            continue;
+        }
+        return ( n == 0 ) ? kReadMissing : kReadIoError;
+    }
+    try
+    {
+        out_text.assign( buf.data(), off );
+    }
+    catch ( const std::exception& )
+    {
+        return kReadIoError;
+    }
+    return kReadOk;
+}
+
+bool parse_manifest_u64_field( const std::string_view json,
+                               const std::string_view key,
+                               uint64_t& out_val ) noexcept
+{
+    const size_t pos = json.find( key );
+    if ( pos == std::string_view::npos || pos == 0u ||
+         ( json[pos - 1u] != '{' && json[pos - 1u] != ',' ) )
+    {
+        return false;
+    }
+    const char* const start = json.data() + pos + key.size();
+    const char* const end = json.data() + json.size();
+    uint64_t val = 0uLL;
+    const std::from_chars_result res = std::from_chars( start, end, val );
+    if ( res.ec != std::errc {} || res.ptr == start || res.ptr >= end ||
+         ( *res.ptr != ',' && *res.ptr != '}' ) )
+    {
+        return false;
+    }
+    out_val = val;
+    return true;
+}
+
+bool parse_manifest_hex_u32_field( const std::string_view json,
+                                   const std::string_view key,
+                                   uint32_t& out_val ) noexcept
+{
+    const size_t pos = json.find( key );
+    if ( pos == std::string_view::npos || pos == 0u ||
+         ( json[pos - 1u] != '{' && json[pos - 1u] != ',' ) )
+    {
+        return false;
+    }
+    const char* const start = json.data() + pos + key.size();
+    const char* const end = json.data() + json.size();
+    uint32_t val = 0u;
+    const std::from_chars_result res = std::from_chars( start, end, val, 16 );
+    if ( res.ec != std::errc {} || res.ptr == start || res.ptr >= end || *res.ptr != '"' )
+    {
+        return false;
+    }
+    out_val = val;
+    return true;
+}
+
+uint8_t check_bion_magic_usable( const std::string& bion_path, bool& out_usable ) noexcept
+{
+    out_usable = false;
+    const platform::UniqueFd fd( ::open( bion_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW ) );
+    if ( !fd.valid() )
+    {
+        return classify_open_errno( errno );
+    }
+    std::array<uint8_t, 8u> magic {};
+    size_t off = 0u;
+    int retries = 0;
+    while ( off < magic.size() )
+    {
+        const ssize_t n = ::read( fd.get(), magic.data() + off, magic.size() - off );
+        if ( n > 0 )
+        {
+            off += static_cast<size_t>( n );
+            retries = 0;
+            continue;
+        }
+        if ( n < 0 && errno == EINTR && retries < kMaxEintrRetries )
+        {
+            ++retries;
+            continue;
+        }
+        return ( n == 0 ) ? kReadMissing : kReadIoError;
+    }
+    const bool v15 = ( std::memcmp( magic.data(), bion::kMagic.data(), 8u ) == 0 );
+    const bool v16 = ( std::memcmp( magic.data(), bion::kMagicV16.data(), 8u ) == 0 );
+    out_usable = v15 || v16;
+    return kReadOk;
+}
+
+BackupDirState classify_corrupt_with_bion_probe( const std::string& dir_path, bool& out_has_usable_bion ) noexcept
+{
+    try
+    {
+        const uint8_t bion_st = check_bion_magic_usable( dir_path + "/state.bion", out_has_usable_bion );
+        if ( bion_st == kReadIoError )
+        {
+            out_has_usable_bion = false;
+            return BackupDirState::Unknown;
+        }
+    }
+    catch ( const std::exception& )
+    {
+        out_has_usable_bion = false;
+        return BackupDirState::Unknown;
+    }
+    return BackupDirState::Corrupt;
+}
+
+BackupDirState classify_completed_backup_dir( const std::string& dir_path, bool& out_has_usable_bion ) noexcept
+{
+    out_has_usable_bion = false;
+    std::string manifest;
+    uint8_t manifest_st = kReadIoError;
+    try
+    {
+        manifest_st = read_bounded_text_file_status( dir_path + "/manifest.json", manifest );
+    }
+    catch ( const std::exception& )
+    {
+        return BackupDirState::Unknown;
+    }
+    if ( manifest_st == kReadIoError )
+    {
+        return BackupDirState::Unknown;
+    }
+    if ( manifest_st != kReadOk )
+    {
+        return classify_corrupt_with_bion_probe( dir_path, out_has_usable_bion );
+    }
+    const std::string_view msv( manifest );
+    uint64_t schema_ver = 0uLL;
+    uint64_t exp_bion_bytes = 0uLL;
+    uint32_t exp_bion_crc = 0u;
+    uint64_t exp_db_bytes = 0uLL;
+    uint32_t exp_db_crc = 0u;
+    if ( !parse_manifest_u64_field( msv, "\"schema_version\":", schema_ver ) ||
+         schema_ver != kEmmcBackupManifestVersion ||
+         !parse_manifest_u64_field( msv, "\"bion_bytes\":", exp_bion_bytes ) ||
+         !parse_manifest_hex_u32_field( msv, R"("bion_crc32c":"0x)", exp_bion_crc ) ||
+         !parse_manifest_u64_field( msv, "\"db_bytes\":", exp_db_bytes ) ||
+         !parse_manifest_hex_u32_field( msv, R"("db_crc32c":"0x)", exp_db_crc ) )
+    {
+        return classify_corrupt_with_bion_probe( dir_path, out_has_usable_bion );
+    }
+    uint64_t actual_bion_bytes = 0uLL;
+    uint32_t actual_bion_crc = 0u;
+    uint64_t actual_db_bytes = 0uLL;
+    uint32_t actual_db_crc = 0u;
+    uint8_t bion_st = kReadIoError;
+    uint8_t db_st = kReadIoError;
+    try
+    {
+        bion_st = compute_file_crc32c_status( dir_path + "/state.bion", actual_bion_bytes, actual_bion_crc );
+        db_st = compute_file_crc32c_status( dir_path + "/episodic.db", actual_db_bytes, actual_db_crc );
+    }
+    catch ( const std::exception& )
+    {
+        return BackupDirState::Unknown;
+    }
+    if ( bion_st == kReadIoError || db_st == kReadIoError )
+    {
+        return BackupDirState::Unknown;
+    }
+    const bool bion_ok = ( bion_st == kReadOk ) && ( actual_bion_bytes == exp_bion_bytes ) &&
+                         ( actual_bion_crc == exp_bion_crc );
+    out_has_usable_bion = bion_ok;
+    const bool db_ok =
+        ( db_st == kReadOk ) && ( actual_db_bytes == exp_db_bytes ) && ( actual_db_crc == exp_db_crc );
+    return ( bion_ok && db_ok ) ? BackupDirState::Valid : BackupDirState::Corrupt;
+}
+
+bool try_get_regular_child_bytes( const std::string& dir_path,
+                                  const char* const entry_name,
+                                  uint64_t& out_bytes ) noexcept
+{
+    out_bytes = 0uLL;
+    const std::string_view name( entry_name );
+    if ( name == "." || name == ".." )
+    {
+        return true;
+    }
+    try
+    {
+        const std::string child = dir_path + "/" + entry_name;
+        struct stat st {};
+        if ( ::lstat( child.c_str(), &st ) == 0 && S_ISREG( st.st_mode ) && st.st_size > 0 && st.st_nlink == 1 )
+        {
+            uint64_t sz = static_cast<uint64_t>( st.st_size );
+            if ( st.st_blocks > 0 )
+            {
+                const uint64_t alloc_bytes = static_cast<uint64_t>( st.st_blocks ) * 512uLL;
+                sz = std::min( sz, alloc_bytes );
+            }
+            out_bytes = sz;
+        }
+    }
+    catch ( const std::exception& )
+    {
+        return false;
+    }
+    return true;
+}
+
+uint64_t compute_dir_regular_bytes( const std::string& dir_path ) noexcept
+{
+    const platform::UniqueDir dir( ::opendir( dir_path.c_str() ) );
+    if ( !dir.valid() )
+    {
+        return 0uLL;
+    }
+    uint64_t total = 0uLL;
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const struct dirent* ent = ::readdir( dir.get() );
+    while ( ent != nullptr )
+    {
+        uint64_t child_bytes = 0uLL;
+        if ( !try_get_regular_child_bytes( dir_path, ent->d_name, child_bytes ) )
+        {
+            return total;
+        }
+        total = ( child_bytes > max_u64 - total ) ? max_u64 : ( total + child_bytes );
+        ent = ::readdir( dir.get() );
+    }
+    return total;
+}
+
+bool backup_dir_entry_less( const BackupDirEntry& a, const BackupDirEntry& b ) noexcept
+{
+    if ( a.generation_id != b.generation_id )
+    {
+        return a.generation_id < b.generation_id;
+    }
+    if ( a.date_yyyymmdd != b.date_yyyymmdd )
+    {
+        return a.date_yyyymmdd < b.date_yyyymmdd;
+    }
+    return a.name < b.name;
+}
+
+bool try_append_backup_dir_entry( const std::string& backup_root_dir,
+                                  const char* const entry_name,
+                                  std::vector<BackupDirEntry>& out_entries ) noexcept
+{
+    uint32_t date_val = 0u;
+    uint64_t gen_val = 0uLL;
+    if ( !parse_completed_backup_dir_name( std::string_view( entry_name ), date_val, gen_val ) )
+    {
+        return true;
+    }
+    try
+    {
+        const std::string full = backup_root_dir + "/" + entry_name;
+        struct stat st {};
+        if ( ::lstat( full.c_str(), &st ) != 0 )
+        {
+            return errno == ENOENT || errno == ENOTDIR;
+        }
+        if ( !S_ISDIR( st.st_mode ) )
+        {
+            return true;
+        }
+        BackupDirEntry item {};
+        item.name = entry_name;
+        item.full_path = full;
+        item.generation_id = gen_val;
+        item.size_bytes = compute_dir_regular_bytes( full );
+        item.date_yyyymmdd = date_val;
+        item.state = classify_completed_backup_dir( full, item.has_usable_bion );
+        out_entries.push_back( std::move( item ) );
+    }
+    catch ( const std::exception& )
+    {
+        return false;
+    }
+    return true;
+}
+
+bool list_completed_backup_dirs( const std::string& backup_root_dir,
+                                 std::vector<BackupDirEntry>& out_entries ) noexcept
+{
+    out_entries.clear();
+    const platform::UniqueDir dir( ::opendir( backup_root_dir.c_str() ) );
+    if ( !dir.valid() )
+    {
+        return false;
+    }
+    errno = 0;
+    const struct dirent* ent = ::readdir( dir.get() );
+    while ( ent != nullptr )
+    {
+        if ( !try_append_backup_dir_entry( backup_root_dir, ent->d_name, out_entries ) )
+        {
+            return false;
+        }
+        errno = 0;
+        ent = ::readdir( dir.get() );
+    }
+    if ( errno != 0 )
+    {
+        return false;
+    }
+    std::sort( out_entries.begin(), out_entries.end(), &backup_dir_entry_less );
+    return true;
+}
+
+Status eval_emmc_capacity( const EmmcBackupConfig& cfg,
+                           const uint64_t required_bytes,
+                           const uint64_t reclaimed_bytes,
+                           bool& out_ok ) noexcept
+{
+    if ( cfg.capacity_check_fn != nullptr )
+    {
+        return cfg.capacity_check_fn(
+            cfg.backup_root_dir, required_bytes, reclaimed_bytes, cfg.capacity_check_ctx, out_ok );
+    }
+    return check_emmc_capacity_75pct_projected( cfg.backup_root_dir, required_bytes, reclaimed_bytes, out_ok );
+}
+
+uint32_t count_valid_backups( const std::vector<BackupDirEntry>& entries ) noexcept
+{
+    return static_cast<uint32_t>( std::count_if( entries.begin(), entries.end(), []( const BackupDirEntry& e ) {
+        return e.state == BackupDirState::Valid;
+    } ) );
+}
+
+uint32_t count_usable_bion_backups( const std::vector<BackupDirEntry>& entries ) noexcept
+{
+    return static_cast<uint32_t>( std::count_if( entries.begin(), entries.end(), []( const BackupDirEntry& e ) {
+        return e.has_usable_bion;
+    } ) );
+}
+
+bool can_prune_entry( const BackupDirEntry& e,
+                      const BackupDirState target_state,
+                      const uint32_t valid_count,
+                      const uint32_t usable_bion_count ) noexcept
+{
+    if ( e.state != target_state )
+    {
+        return false;
+    }
+    if ( target_state == BackupDirState::Valid && valid_count <= 1u )
+    {
+        return false;
+    }
+    if ( e.has_usable_bion && usable_bion_count <= 1u )
+    {
+        return false;
+    }
+    return true;
+}
+
+uint64_t compute_eligible_reclaim_bytes( const std::vector<BackupDirEntry>& entries,
+                                         const uint32_t valid_count,
+                                         const uint32_t usable_bion_count ) noexcept
+{
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    uint64_t total = 0uLL;
+    uint32_t sim_valid = valid_count;
+    uint32_t sim_usable = usable_bion_count;
+    const std::array<BackupDirState, 2u> passes { BackupDirState::Corrupt, BackupDirState::Valid };
+    for ( const BackupDirState target_state : passes )
+    {
+        for ( const BackupDirEntry& e : entries )
+        {
+            if ( !can_prune_entry( e, target_state, sim_valid, sim_usable ) )
+            {
+                continue;
+            }
+            total = ( e.size_bytes > max_u64 - total ) ? max_u64 : ( total + e.size_bytes );
+            if ( target_state == BackupDirState::Valid )
+            {
+                --sim_valid;
+            }
+            if ( e.has_usable_bion )
+            {
+                --sim_usable;
+            }
+        }
+    }
+    return total;
+}
+
+constexpr uint8_t kRemoveIntact = 0u;
+constexpr uint8_t kRemoveComplete = 1u;
+constexpr uint8_t kRemovePartial = 2u;
+
+uint8_t remove_backup_dir_safely( const std::string& dir_path ) noexcept
+{
+    std::string removing_path;
+    try
+    {
+        removing_path = dir_path + ".removing.tmp";
+    }
+    catch ( const std::exception& )
+    {
+        return kRemoveIntact;
+    }
+    if ( ::rename( dir_path.c_str(), removing_path.c_str() ) != 0 )
+    {
+        return kRemoveIntact;
+    }
+    if ( remove_dir_flat_no_symlink( removing_path ) )
+    {
+        return kRemoveComplete;
+    }
+    return kRemovePartial;
+}
+
+Status prune_pass_for_capacity( const EmmcBackupConfig& cfg,
+                                const uint64_t required_bytes,
+                                const std::vector<BackupDirEntry>& entries,
+                                const BackupDirState target_state,
+                                uint32_t& valid_count,
+                                uint32_t& usable_bion_count,
+                                uint32_t& pruned,
+                                bool& out_cap_ok,
+                                bool& out_partial ) noexcept
+{
+    for ( const BackupDirEntry& e : entries )
+    {
+        if ( out_cap_ok )
+        {
+            break;
+        }
+        if ( !can_prune_entry( e, target_state, valid_count, usable_bion_count ) )
+        {
+            continue;
+        }
+        const uint8_t rm_res = remove_backup_dir_safely( e.full_path );
+        if ( rm_res == kRemoveIntact )
+        {
+            continue;
+        }
+        if ( target_state == BackupDirState::Valid )
+        {
+            --valid_count;
+        }
+        if ( e.has_usable_bion )
+        {
+            --usable_bion_count;
+        }
+        ++pruned;
+        const Status st = eval_emmc_capacity( cfg, required_bytes, 0uLL, out_cap_ok );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        if ( rm_res == kRemovePartial )
+        {
+            out_partial = true;
+            break;
+        }
+    }
+    return Status {};
+}
+
+Status pre_prune_for_capacity( const EmmcBackupConfig& cfg,
+                               const uint64_t required_bytes,
+                               uint32_t& out_pruned,
+                               bool& out_cap_ok ) noexcept
+{
+    out_pruned = 0u;
+    std::vector<BackupDirEntry> entries;
+    if ( !list_completed_backup_dirs( cfg.backup_root_dir, entries ) )
+    {
+        return make_status( Errc::Failed, "emmc_backup_list_failed" );
+    }
+    uint32_t valid_count = count_valid_backups( entries );
+    uint32_t usable_bion_count = count_usable_bion_backups( entries );
+    const uint64_t reclaimable = compute_eligible_reclaim_bytes( entries, valid_count, usable_bion_count );
+    bool projected_ok = false;
+    const Status proj_st = eval_emmc_capacity( cfg, required_bytes, reclaimable, projected_ok );
+    if ( !proj_st.ok() )
+    {
+        return proj_st;
+    }
+    if ( !projected_ok )
+    {
+        out_cap_ok = false;
+        return Status {};
+    }
+    uint32_t pruned = 0u;
+    bool hit_partial = false;
+    // Pass 1: reclaim Corrupt dirs first (never Unknown dirs or the last usable state.bion).
+    Status st = prune_pass_for_capacity( cfg,
+                                         required_bytes,
+                                         entries,
+                                         BackupDirState::Corrupt,
+                                         valid_count,
+                                         usable_bion_count,
+                                         pruned,
+                                         out_cap_ok,
+                                         hit_partial );
+    if ( st.ok() && !out_cap_ok && !hit_partial )
+    {
+        // Pass 2: reclaim oldest Valid backups until <= 75%, strictly preserving the last Valid/usable backup.
+        st = prune_pass_for_capacity( cfg,
+                                      required_bytes,
+                                      entries,
+                                      BackupDirState::Valid,
+                                      valid_count,
+                                      usable_bion_count,
+                                      pruned,
+                                      out_cap_ok,
+                                      hit_partial );
+    }
+    if ( pruned > 0u )
+    {
+        (void)fsync_dir_path( cfg.backup_root_dir );
+    }
+    out_pruned = pruned;
+    return st;
+}
+
+uint32_t prune_old_valid_backups( const EmmcBackupConfig& cfg, const std::string_view protected_name ) noexcept
+{
+    const uint32_t keep_limit =
+        ( cfg.max_retained_backups == 0u ) ? kEmmcDefaultMaxRetainedBackups : cfg.max_retained_backups;
+    std::vector<BackupDirEntry> entries;
+    if ( !list_completed_backup_dirs( cfg.backup_root_dir, entries ) )
+    {
+        return 0u;
+    }
+    uint32_t valid_count = count_valid_backups( entries );
+    uint32_t pruned = 0u;
+    for ( const BackupDirEntry& e : entries )
+    {
+        if ( valid_count <= keep_limit )
+        {
+            break;
+        }
+        if ( e.state != BackupDirState::Valid || e.name == protected_name )
+        {
+            continue;
+        }
+        const uint8_t rm_res = remove_backup_dir_safely( e.full_path );
+        if ( rm_res == kRemoveIntact )
+        {
+            continue;
+        }
+        --valid_count;
+        ++pruned;
+        if ( rm_res == kRemovePartial )
+        {
+            break;
+        }
+    }
+    if ( pruned > 0u )
+    {
+        (void)fsync_dir_path( cfg.backup_root_dir );
+    }
+    return pruned;
+}
+
 Status verify_emmc_backup_capacity( const EmmcBackupConfig& cfg,
                                     const SqliteWalStore& episodic_store,
-                                    const uint64_t bion_src_size ) noexcept
+                                    const uint64_t bion_src_size,
+                                    uint32_t& out_pre_pruned ) noexcept
 {
+    out_pre_pruned = 0u;
     if ( !cfg.enforce_used_limit_75pct )
     {
         return Status {};
@@ -477,7 +1147,7 @@ Status verify_emmc_backup_capacity( const EmmcBackupConfig& cfg,
         }
         const std::string src_wal = src_db + "-wal";
         struct stat wal_st {};
-        if ( ::stat( src_wal.c_str(), &wal_st ) == 0 && wal_st.st_size > 0 )
+        if ( ::lstat( src_wal.c_str(), &wal_st ) == 0 && S_ISREG( wal_st.st_mode ) && wal_st.st_size > 0 )
         {
             wal_src_size = static_cast<uint64_t>( wal_st.st_size );
         }
@@ -491,10 +1161,18 @@ Status verify_emmc_backup_capacity( const EmmcBackupConfig& cfg,
     }
     const uint64_t required_bytes = bion_src_size + db_src_size + wal_src_size + kManifestBufBytes;
     bool cap_ok = false;
-    const Status cap_st = check_emmc_capacity_75pct( cfg.backup_root_dir, required_bytes, cap_ok );
+    const Status cap_st = eval_emmc_capacity( cfg, required_bytes, 0uLL, cap_ok );
     if ( !cap_st.ok() )
     {
         return cap_st;
+    }
+    if ( !cap_ok )
+    {
+        const Status pre_st = pre_prune_for_capacity( cfg, required_bytes, out_pre_pruned, cap_ok );
+        if ( !pre_st.ok() )
+        {
+            return pre_st;
+        }
     }
     if ( !cap_ok )
     {
@@ -528,11 +1206,6 @@ Status run_paired_emmc_backup( const EmmcBackupConfig& cfg,
     {
         return make_status( Errc::Failed, "emmc_backup_bion_stat_failed" );
     }
-    const Status cap_st = verify_emmc_backup_capacity( cfg, episodic_store, bion_src_size );
-    if ( !cap_st.ok() )
-    {
-        return cap_st;
-    }
     std::string gen_str;
     if ( !format_u64_str( cfg.bion_generation_id, gen_str ) )
     {
@@ -553,6 +1226,12 @@ Status run_paired_emmc_backup( const EmmcBackupConfig& cfg,
     {
         return ckpt_st;
     }
+    uint32_t pre_pruned = 0u;
+    const Status cap_st = verify_emmc_backup_capacity( cfg, episodic_store, bion_src_size, pre_pruned );
+    if ( !cap_st.ok() )
+    {
+        return cap_st;
+    }
     if ( ::mkdir( tmp_dir.c_str(), kDirMode ) != 0 )
     {
         return make_status( Errc::Failed, "emmc_backup_mkdir_tmp_failed" );
@@ -568,6 +1247,8 @@ Status run_paired_emmc_backup( const EmmcBackupConfig& cfg,
         (void)remove_dir_flat_no_symlink( tmp_dir );
         return stage_st;
     }
+    const uint32_t post_pruned = prune_old_valid_backups( cfg, base_name );
+    tmp_res.pruned_count = pre_pruned + post_pruned;
     out_result = std::move( tmp_res );
     return Status {};
 }
@@ -656,7 +1337,8 @@ Status execute_consolidate_backup_cmd( const ipc::CmdConsolidateEpisodes& cmd,
                                        const int64_t epoch_sec,
                                        const bool enforce_used_limit_75pct,
                                        SqliteWalStore& episodic_store,
-                                       EmmcBackupResult& out_result ) noexcept
+                                       EmmcBackupResult& out_result,
+                                       const uint32_t max_retained_backups ) noexcept
 {
     if ( cmd.run_emmc_backup == 0u || cmd.bion_generation_id == 0uLL || bion_state_dir.empty() || emmc_backup_dir.empty() )
     {
@@ -703,6 +1385,7 @@ Status execute_consolidate_backup_cmd( const ipc::CmdConsolidateEpisodes& cmd,
     }
     cfg.bion_generation_id = cmd.bion_generation_id;
     cfg.enforce_used_limit_75pct = enforce_used_limit_75pct;
+    cfg.max_retained_backups = max_retained_backups;
     return run_paired_emmc_backup( cfg, episodic_store, out_result );
 }
 
