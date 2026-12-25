@@ -78,5 +78,17 @@ context. Converted with the same toolkit and settings, input `[1, 100, 54 + N]`,
 | 32 | 2.7 | 341 ms | 0.020 / 0.111 | `a0cf5efe1e5ccf0c9d0228806490633e643356ea0ddd067407719985b979005d` |
 
 The converted files, per-voice table, scripts and listening sample are in the [project Drive folder](https://drive.google.com/drive/folders/1-eCPlkOrRhfju9bXXla926b6dN-EaQL1) (owner access).
-These files do not fit the current one-frame contract; `PR-VOCOS-01` adds it. NPU time per call is not measured yet and decides `N`.
+These files do not fit the current one-frame contract; `PR-VOCOS-01` adds it.
+
+Measured on the board on 2026-12-25 (`RKNN_NPU_CORE_2`, FP32 input through `rknn_inputs_set`, A55 cores, bridge stopped, 39-40 C), three
+repeats of 1000 calls each, 0 non-finite values, `dmesg` clean. Differences are against PyTorch on six windows of real speech:
+
+| `N` | `p50` per call | Highest `p99` | Max | Audio time / `p99` | Largest log-magnitude / phase difference | RMS difference |
+|---|---|---|---|---|---|---|
+| 8 | 4.67-4.73 ms | 4.75 ms | 6.03 ms | 18x | 0.054 / 0.470 | 0.070 |
+| 16 | 5.06-5.11 ms | 5.14 ms | 6.45 ms | 33x | 0.101 / 0.586 | 0.082 |
+| 32 | 6.13-6.20 ms | 6.23 ms | 7.35 ms | 55x | 0.105 / 0.754 | 0.081 |
+
+Random noise with the RMS of `N = 16` added to the PyTorch output lowers the mean PESQ-WB from 3.62 to 3.57 (x86, same eight voices).
+`N = 16` is chosen for `PR-VOCOS-01`: almost the cost of 8, and less audio is discarded on barge-in than with 32.
 No listening test and no Russian speech yet.
