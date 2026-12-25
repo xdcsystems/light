@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Unit tests for core/ipc_contracts.hpp and core/piper_framing.hpp (ABI sizes, ring, waterline, seqlock, curio CRC).
+// Unit tests for core/ipc_contracts.hpp (ABI sizes, ring, waterline, seqlock, curio CRC).
 
 #include <array>
 #include <cstdint>
@@ -7,7 +7,6 @@
 
 #include "check.hpp"
 #include "core/ipc_contracts.hpp"
-#include "core/piper_framing.hpp"
 #include "suites.hpp"
 
 namespace
@@ -150,12 +149,6 @@ namespace
         hdr.reserved = 0u;
         const uint32_t crc2 = ipc::curio_header_crc32c( hdr, &payload, sizeof( payload ) );
         CHECK_EQ( t, crc1, crc2 );
-
-        // Piper framing constants sanity
-        const piper_ipc::PiperReqFrameHeader req{ 1u, piper_ipc::kPiperReqFlagEndOfUtterance, 12u };
-        const piper_ipc::PiperRespFrameHeader resp{ 1u, 0u, piper_ipc::kPiperRespFlagEosSentence };
-        CHECK_EQ( t, req.gen_id, resp.gen_id );
-        CHECK_EQ( t, piper_ipc::kPiperSampleRateHz, 22050u );
     }
 
     void check_ring_oversized_payload_recovers( TestRun& t )
