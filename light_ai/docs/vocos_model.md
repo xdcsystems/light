@@ -11,7 +11,8 @@ Prepared on 2026-12-25 for the Smoke Gate (`PR-SMOKE-01`). **Not run on the NPU 
   then 513 phase bins (`PackedSingleTensor`). ONNX opset 17.
 - Converter: `rknn-toolkit2 2.5.0`, `rk3588`, `float16`, `optimization_level=3`, no quantization.
 - Result: `vocos_mel24k_t1_fp16_rk3588.rknn`, 27.7 MB, SHA-256
-  `b73ea15649d2c9f14e07aab8f3310164d1e2ddad1d90d351210cf179cd78f88d`. The binary is not stored in the repository.
+  `b73ea15649d2c9f14e07aab8f3310164d1e2ddad1d90d351210cf179cd78f88d`. It belongs in `misc/`
+  with a `.sha256` file next to it; both are ignored by Git.
 - Simulator against ONNX, 21 speech frames: largest log-magnitude difference `0.030`, phase `0.021`, all values finite.
 
 ## One Frame per Call Is Not Enough for Speech
