@@ -1,6 +1,7 @@
 # Vocos Model for `VocosRknnBackend`
 
-Prepared on 2026-12-25 for the Smoke Gate (`PR-SMOKE-01`). **Not run on the NPU yet**: everything below was measured on x86.
+Prepared on 2026-12-25 for the Smoke Gate (`PR-SMOKE-01`). The one-frame model
+passed the NPU check on 2026-12-25, see [below](#npu-check-of-the-one-frame-model). All other numbers were measured on x86.
 
 ## Source and Conversion
 
@@ -14,6 +15,20 @@ Prepared on 2026-12-25 for the Smoke Gate (`PR-SMOKE-01`). **Not run on the NPU 
   `b73ea15649d2c9f14e07aab8f3310164d1e2ddad1d90d351210cf179cd78f88d`. It belongs in `misc/`
   with a `.sha256` file next to it; both are ignored by Git.
 - Simulator against ONNX, 21 speech frames: largest log-magnitude difference `0.030`, phase `0.021`, all values finite.
+
+## NPU Check of the One-Frame Model
+
+`tools/vocos_npu_smoke`, commit `4145ec6`, 2026-12-25, `RKNN_NPU_CORE_2`, RKNPU driver 0.9.8, A55 cores, bridge stopped, settled at 40 C.
+Three repeats of 3 cycles with 1000 frames, all **PASS**: 0 errors, 0 non-finite samples, `dmesg` clean. Limit: `p99` 10.67 ms.
+
+| Repeat | NPU `p50`/`p99`/max | NPU + iSTFT `p50`/`p99`/max |
+|---|---|---|
+| 1 | `2.802`/`2.855`/`2.960 ms` | `2.960`/`3.008`/`3.124 ms` |
+| 2 | `2.842`/`2.858`/`4.127 ms` | `2.993`/`3.009`/`4.277 ms` |
+| 3 | `2.843`/`2.859`/`2.979 ms` | `2.993`/`3.010`/`3.156 ms` |
+
+Load takes 76-93 ms, unload 23 ms. From the second cycle on about 27 MB of RSS and CMA stay allocated after unload; the third cycle adds
+nothing. Audio quality is not checked by this tool.
 
 ## One Frame per Call Is Not Enough for Speech
 
@@ -34,7 +49,7 @@ synthesized with the same math as `VocosIstft`; the last column is the mean spec
 The latency column applies to live input. `VoiceLatentBank` holds whole phrases in memory, so future frames are already available there.
 
 The one-frame model is suitable for checking load, speed and unload on the NPU, not for speech. Limits: one speaker, one sample, no
-listening test, no NPU timing. Context input needs a new `VocosIoContract` and a decision before Producer A starts speaking (`PR-INT-05`).
+listening test. Context input needs a new `VocosIoContract` and a decision before Producer A starts speaking (`PR-INT-05`).
 
 ## Full Context Gives Whole-Phrase Quality
 
