@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+# Example threshold profile for scripts/aurora_watch_host.py (PR-GUARD-01c).
+#
+# Format:
+#   [limits]
+#   <json.path> = <min>..<max>
+# Either <min> or <max> may be omitted (for example `..80.0` or `614400..`).
+# Unknown JSON paths, empty [limits], NaN/Inf, min > max, or duplicate keys
+# are rejected at startup (exit code 2). Missing or non-numeric fields at
+# runtime trigger an immediate fail-closed stop (exit code 3).
+#
+# Every numeric value below is sourced directly from the PR-GUARD-01 TZ,
+# the Aurora Bio-AI Master Plan / docs/state.md, include/core/thermal_policy.hpp,
+# externals/biocore/include/biocore/bio_invariant_telemetry.hpp, and
+# config/training/phase0..2*.ini. Fields without an explicit numeric limit in
+# those specifications are intentionally omitted.
+
+[limits]
+# Tier 0 BioCore invariants (bio_invariant_telemetry.hpp; TZ 4.5)
+invariants.flags = 0..0
+invariants.fault_count = 0..0
+invariants.max_abs_vm = 0..250.0
+invariants.max_abs_dv_dt = 0..1000.0
+invariants.min_ion_conc = 1e-5..
+
+# Ion conservation drift (docs/state.md, phase0..2*.ini, TZ 4.5)
+training.ion_drift_max = 0..1e-9
+
+# Biological silence and overexcitation duration counters (TZ G5, T11)
+training.silence_bio_sec = 0..0.5
+training.high_hz_bio_sec = 0..0.5
+
+# Synaptic weights and DA-STDP bounds (Master Plan Gate 0: [0.02, 3.8]; phase0..2*.ini; TZ T4, T15, 4.5)
+training.w_min = 0.02..3.8
+training.w_max = 0.02..3.8
+training.w_sat_frac = 0..0.10
+training.dw_max_abs = 0..0.05
+training.last_da_applied = -0.25..0.25
+topology.w_hot_bytes = 0..786432
+
+# Thermal L3 emergency ceiling (include/core/thermal_policy.hpp: 80.0 C / L3, phase0..2*.ini, TZ 4.5)
+temps_c.soc = ..80.0
+temps_c.gpu = ..80.0
+phases.thermal_level = 0..2
+
+# Real-time jitter ceiling (config/training/phase0..2*.ini: rt_p99_jitter_limit_ms = 2.0)
+perf.rt_p99_jitter_ms = 0..2.0
+
+# 4 GB RK3588 RAM & CMA floors / cgroup caps (docs/roadmap.md, docs/state.md, TZ 5.4)
+training.mem_available_kib = 614400..
+training.cma_free_kib = 153600..
+training.cgroup_mem_kib = ..1177600
+rss_kib.core = ..1177600
+rss_kib.voice = ..1638400
+rss_kib.telemetry = ..24576
+rss_kib.curiosity = ..65536
