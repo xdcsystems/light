@@ -397,7 +397,18 @@ void check_speex_aec_double_talk_and_erle_reset( TestRun& t )
     cfg.double_talk_ratio_max = 1.5f;
 
     AecErleStats st {};
-    // 1. Healthy cancellation (~20 dB ERLE): 0 resets
+    // 0. Cold start (not yet converged): low ERLE for 50 frames must NEVER trigger reset
+    mock_st.atten = 0.95;
+    for ( uint32_t f = 0u; f < 50u; ++f )
+    {
+        CHECK( t, aec.cancel_monitored( mic.data(), ref.data(), clean.data(), mic.size(), cfg, st ).ok() );
+        CHECK( t, !st.converged );
+        CHECK_EQ( t, st.collapsed_streak, 0u );
+        CHECK( t, !st.reset_triggered );
+    }
+    CHECK_EQ( t, mock_st.reset_calls, 0u );
+
+    // 1. Healthy cancellation (~20 dB ERLE): converges after 20 frames, 0 resets
     mock_st.atten = 0.1;
     for ( uint32_t f = 0u; f < 20u; ++f )
     {

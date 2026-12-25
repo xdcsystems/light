@@ -412,31 +412,14 @@ void trigger_voice_barge_in( light_ai::audio::VoiceNpuStage& npu,
 {
     if ( npu.state() == light_ai::audio::VoiceState::TtsSynthesizing )
         npu.request_barge_in();
+    if ( s2s.barge_in.last_telemetry.valid )
+        events.barge_in_telemetry = s2s.barge_in.last_telemetry;
+    s2s.barge_in.last_telemetry = {};
     light_ai::audio::abort_voice_latent_utterance( latent, mono_ns );
     npu.set_vocos_priority_active( false );
     light_ai::audio::abort_s2s_on_barge_in( s2s, to_i64_ns( mono_ns ) );
     events.barge_in = true;
     static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::BargeIn ) );
-}
-
-void handle_vad_wake_event( light_ai::audio::VoiceNpuStage& npu,
-                            VoiceS2sContext& s2s,
-                            VoiceLatentContext& latent,
-                            CuriosityClient& curio,
-                            const light_ai::platform::EventFd& vad_wake_efd,
-                            const uint64_t mono_ns,
-                            VoiceTickEvents& events ) noexcept
-{
-    vad_wake_efd.drain();
-    if ( is_voice_speaking( npu, s2s, latent ) )
-    {
-        // When full-duplex SpeexAec is active, defer barge-in to post-AEC clean_vad in process_audio_frames().
-        if ( s2s.active && s2s.aec.initialized() )
-            return;
-        trigger_voice_barge_in( npu, s2s, latent, curio, mono_ns, events );
-        return;
-    }
-    static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::VadSpeech ) );
 }
 
 void process_audio_frames( const VoiceDaemonConfig& cfg,
@@ -469,8 +452,8 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
         }
         const bool speaking = is_voice_speaking( npu, s2s, latent );
-        const bool want_barge_in =
-            light_ai::audio::should_trigger_post_aec_barge_in( s2s, speaking, aec_processed, clean_vad_active );
+        const bool want_barge_in = light_ai::audio::should_trigger_post_aec_barge_in(
+            s2s, speaking, aec_processed, clean_vad_active, cfg.barge_in, to_i64_ns( frame_ns ) );
         if ( !events.barge_in && want_barge_in )
             trigger_voice_barge_in( npu, s2s, latent, curio, frame_ns, events );
     };
@@ -505,6 +488,13 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
     std::size_t kws_skipped = 0u;
     static_cast<void>( light_ai::audio::drain_voice_capture_frames(
         pop_fn, mel, pause_voice, on_frame, on_mel, on_kws, &kws_skipped ) );
+    if ( events.barge_in && events.barge_in_telemetry.valid )
+    {
+        const light_ai::audio::BargeInTelemetry& bt = events.barge_in_telemetry;
+        log.info() << "light-ai-voice: barge-in residual_rms=" << bt.residual_rms
+                   << " expected_echo_rms=" << bt.expected_echo_rms << " gain_g=" << bt.gain_estimate
+                   << " erle_db=" << bt.erle_db << " speech_ms=" << bt.speech_elapsed_ms << '\n';
+    }
     if ( kws_skipped > 0u )
         log.debug() << "light-ai-voice: skipped " << kws_skipped << " KWS frames during backlog drain\n";
 }
@@ -592,6 +582,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 
     uint64_t last_attach_try_ns = 0uLL;
     KwsWakeState kws_state {};
+    bool no_aec_warned = false;
     bool prev_pause_curiosity = false;
 
     while ( !stop.requested() )
@@ -616,7 +607,8 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
 
         VoiceTickEvents events {};
         if ( ( fds[0].revents & POLLIN ) != 0 )
-            handle_vad_wake_event( npu, s2s, latent, curio, vad_wake_efd, mono_ns, events );
+            static_cast<void>( light_ai::audio::handle_voice_vad_wake_event(
+                is_voice_speaking( npu, s2s, latent ), curio, vad_wake_efd, mono_ns ) );
 
         process_audio_frames( cfg, capture, mel, kws_window, kws_out_dtype, kws_in_buf,
                               npu, s2s, latent, curio, ipc_st.pause_voice, kws_state, events, log );
@@ -626,6 +618,8 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
             light_ai::audio::step_voice_latent_bank( latent, s2s, ipc_st, events.barge_in, step_ns, log ) );
         npu.set_vocos_priority_active( latent.bank.utterance_active() );
         light_ai::audio::step_companion_s2s( s2s, ipc_st, events.barge_in, to_i64_ns( step_ns ), log, false );
+        light_ai::audio::note_speech_aec_unavailable_once(
+            is_voice_speaking( npu, s2s, latent ), s2s, no_aec_warned, log );
         if ( core_ipc.is_attached() )
             core_ipc.publish_voice_state(
                 step_ns, resolve_dialog_fsm( npu, s2s, latent ), events.barge_in, events.kws_wake );

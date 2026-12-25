@@ -38,9 +38,27 @@ constexpr int kVoicePollTimeoutMs = 20;                    // 50 Hz default poll
 constexpr int kVoicePollTimeoutS2sMs = 10;                 // 100 Hz Companion S2S poll cadence
 constexpr int kVoicePollTimeoutVocosMs = 5;                // 200 Hz poll cadence during active Producer A utterance
 constexpr std::size_t kMaxCaptureDrainPerTick = 16u;       // 800 frames/s drain ceiling (8x nominal capture rate)
-constexpr uint32_t kDefaultAecFilterLen = 1600u;           // 100 ms @ 16 kHz (SpeexDSP recommended tail)
-constexpr std::size_t kAecMaxRefQueueFrames = 8u;          // 80 ms bounded far-end lag cap (< 100 ms tail)
+constexpr uint32_t kDefaultAecFilterLen = 3200u;           // 200 ms @ 16 kHz (covers room delay + reverb tail)
+constexpr std::size_t kAecMaxRefQueueFrames = 8u;          // 80 ms bounded far-end lag cap (< 200 ms tail)
 constexpr uint32_t kAecRawFallbackBypassFrames = 15u;      // 150 ms consecutive bypasses before raw barge-in fallback
+constexpr uint32_t kAecRawFallbackConsecFrames = 3u;       // 30 ms consecutive raw mic hits above b_raw * G * ref_peak
+constexpr float kDefaultBargeInEchoRatio = 0.65f;          // b: post-AEC residual threshold vs G * ref_peak
+constexpr float kDefaultBargeInRawEchoRatio = 1.50f;       // b_raw: raw fallback threshold vs G * ref_peak (> 1.0)
+constexpr uint32_t kDefaultBargeInConsecFrames = 8u;       // n: 80 ms consecutive frames (<= 200 ms SLA)
+constexpr float kDefaultBargeInMinCleanRms = 500.0f;       // Residual RMS floor (S16_LE)
+constexpr std::size_t kBargeInRefPeakWindowFrames = 30u;   // 300 ms @ 10 ms/frame peak reference window
+constexpr float kDefaultBargeInGainMinRefRms = 250.0f;       // Minimum far-end RMS to update energy-ratio G
+constexpr float kDefaultBargeInGainEnergyAlpha = 0.003992f;  // 1 - exp(-0.01 / 2.5): ~2.5 s forgetting @ 10 ms/frame
+constexpr float kDefaultBargeInGainEnergyMinRefE = 1e-6f;    // Denominator floor for energy-ratio G
+constexpr uint32_t kDefaultBargeInWarmupFrames = 300u;       // ~3.0 s active-ref warmup before arming barge-in
+constexpr float kDefaultBargeInMinVerifiedErleDb = 4.5f;     // Closes 1..3.74 dB ERLE deadband for b = 0.65
+constexpr float kDefaultBargeInMicEchoVerifyRatio = 1.25f;   // Raw mic <= 1.25 * G * ref_peak confirms pure echo
+constexpr float kDefaultBargeInRhoEchoJumpThresh = 0.40f;    // Signed <clean, y_hat> corr threshold (2x volume jump)
+constexpr float kDefaultBargeInRhoEmaAlpha = 0.25f;          // Short EMA for residual/echo correlation
+constexpr float kDefaultBargeInRhoGainAlpha = 0.06f;         // Faster symmetric energy EMA on confirmed gain jump
+constexpr float kDefaultBargeInRhoMinYhatRms = 100.0f;       // Min AEC echo-estimate RMS for valid correlation
+constexpr float kDefaultBargeInGainMinRatio = 0.02f;         // Lower sanity clamp for acoustic gain G
+constexpr float kDefaultBargeInGainMaxRatio = 8.0f;          // Upper sanity clamp for acoustic gain G
 constexpr std::size_t kMaxKwsFramesPerTick = 4u;           // Bounds peak NPU CORE_2 KWS calls per poll tick (<= 200/s burst)
 
 static_assert( kVoiceS2sFrameIntervalNs > 0LL, "S2S frame interval must be positive" );
@@ -62,6 +80,26 @@ static_assert( kAudioFrameSamples == kSpeexAecFrameSamples,
                "AudioRing frame size must match SpeexAec frame size" );
 static_assert( kAecRawFallbackBypassFrames > 0u && kAecRawFallbackBypassFrames < 20u,
                "AEC raw barge-in fallback must be positive and below 200 ms SLA" );
+static_assert( kDefaultAecFilterLen >= kSpeexAecMinFilterLen && kDefaultAecFilterLen <= kSpeexAecMaxFilterLen,
+               "Default AEC filter length must lie within SpeexDSP bounds" );
+static_assert( kDefaultBargeInConsecFrames > 0u && kDefaultBargeInConsecFrames < 20u,
+               "Barge-in consecutive frames must be positive and below 200 ms SLA" );
+static_assert( kDefaultBargeInEchoRatio > 0.0f && kDefaultBargeInEchoRatio < 1.0f &&
+                   kDefaultBargeInRawEchoRatio > 1.0f && kDefaultBargeInRawEchoRatio > kDefaultBargeInEchoRatio,
+               "Barge-in echo ratios must satisfy 0 < b < 1 < b_raw" );
+static_assert( kBargeInRefPeakWindowFrames == 30u, "Ref peak window must span 300 ms @ 10 ms/frame" );
+static_assert( kAecRawFallbackConsecFrames > 0u &&
+                   ( kAecRawFallbackBypassFrames + kAecRawFallbackConsecFrames ) < 20u,
+               "Raw fallback bypass + consec frames must stay below 200 ms SLA" );
+static_assert( kDefaultBargeInMinVerifiedErleDb >= 3.75f && kDefaultBargeInMicEchoVerifyRatio > 1.0f,
+               "Verified ERLE floor (>= -20*log10(0.65) = 3.74 dB) and mic echo verify ratio must be valid" );
+static_assert( kDefaultBargeInGainEnergyAlpha > 0.0f && kDefaultBargeInGainEnergyAlpha <= 1.0f &&
+                   kDefaultBargeInWarmupFrames > 0u,
+               "Energy-ratio gain alpha and warmup frames must be valid" );
+static_assert( kDefaultBargeInRhoEchoJumpThresh > 0.0f && kDefaultBargeInRhoEchoJumpThresh < 1.0f &&
+                   kDefaultBargeInRhoEmaAlpha > 0.0f && kDefaultBargeInRhoEmaAlpha <= 1.0f &&
+                   kDefaultBargeInRhoGainAlpha > 0.0f && kDefaultBargeInRhoGainAlpha <= 1.0f,
+               "Gain-jump correlation parameters must be in valid ranges" );
 
 enum class VoiceCliStatus : uint8_t
 {
@@ -82,8 +120,62 @@ struct KwsWakeState
     bool has_wake = false;
 };
 
+struct BargeInEchoConfig
+{
+    float echo_ratio = kDefaultBargeInEchoRatio;
+    float raw_echo_ratio = kDefaultBargeInRawEchoRatio;
+    float unconverged_echo_ratio = kDefaultBargeInRawEchoRatio;
+    uint32_t consec_frames = kDefaultBargeInConsecFrames;
+    float min_clean_rms = kDefaultBargeInMinCleanRms;
+    float gain_min_ref_rms = kDefaultBargeInGainMinRefRms;
+    float gain_energy_alpha = kDefaultBargeInGainEnergyAlpha;
+    uint32_t warmup_frames = kDefaultBargeInWarmupFrames;
+    float gain_min_ratio = kDefaultBargeInGainMinRatio;
+    float gain_max_ratio = kDefaultBargeInGainMaxRatio;
+    float min_verified_erle_db = kDefaultBargeInMinVerifiedErleDb;
+    float mic_echo_verify_ratio = kDefaultBargeInMicEchoVerifyRatio;
+    float rho_echo_jump_thresh = kDefaultBargeInRhoEchoJumpThresh;
+    float rho_ema_alpha = kDefaultBargeInRhoEmaAlpha;
+    float rho_gain_alpha = kDefaultBargeInRhoGainAlpha;
+    float rho_min_yhat_rms = kDefaultBargeInRhoMinYhatRms;
+};
+
+struct BargeInTelemetry
+{
+    float residual_rms = 0.0f;
+    float expected_echo_rms = 0.0f;
+    float gain_estimate = 0.0f;
+    float erle_db = 0.0f;
+    uint64_t speech_elapsed_ms = 0uLL;
+    bool valid = false;
+};
+
+struct EchoRatioBargeInState
+{
+    std::array<float, kBargeInRefPeakWindowFrames> ref_rms_ring {};
+    std::size_t rms_ring_head = 0u;
+    std::size_t rms_ring_count = 0u;
+    uint32_t active_ref_frames = 0u;
+    uint32_t consec_hits = 0u;
+    float mic_energy_ema = 0.0f;
+    float ref_energy_ema = 0.0f;
+    float g_estimate = 0.0f;
+    float last_mic_rms = 0.0f;
+    float last_ref_rms = 0.0f;
+    float last_clean_rms = 0.0f;
+    float last_clean_yhat_rho = 0.0f;
+    float rho_ema = 0.0f;
+    float erle_verified_ema_db = 0.0f;
+    int64_t speech_start_ns = 0LL;
+    BargeInTelemetry last_telemetry {};
+    bool erle_ema_valid = false;
+    bool last_rho_valid = false;
+    bool g_valid = false;
+};
+
 struct VoiceTickEvents
 {
+    BargeInTelemetry barge_in_telemetry {};
     bool barge_in = false;
     bool kws_wake = false;
 };
@@ -106,6 +198,7 @@ struct VoiceDaemonConfig
     uint32_t s2s_jitter_depth = kCompanionJitterDefaultDepth;
     KwsWakeConfig kws_wake {};
     AecErleMonitorConfig aec_erle {};
+    BargeInEchoConfig barge_in {};
     uint32_t aec_filter_len = kDefaultAecFilterLen;
     bool allow_unlocked_mem = false;
     bool enable_companion_s2s = false;
@@ -134,6 +227,7 @@ struct VoiceS2sContext
     CompanionS2sReceiver rx {};
     std::array<float, kCompanionS2sMaxSamples> pcm_buf {};
     AecErleStats last_erle {};
+    EchoRatioBargeInState barge_in {};
     uint64_t aec_ref_dropped_slip = 0uLL;
     uint64_t aec_frames_processed = 0uLL;
     uint64_t aec_frames_bypassed = 0uLL;

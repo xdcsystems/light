@@ -1368,7 +1368,7 @@ void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
     CHECK( t, !init_voice_s2s_context( bad_cfg, bad_ctx, log, &pcm_ops, &aec_ops ).ok() );
     CHECK( t, !bad_ctx.active && !bad_ctx.sink.is_open() && !bad_ctx.aec.initialized() );
 
-    // Barge-in clears aec_ref_ring, resets SpeexAec filter, and resets clean_vad.
+    // Barge-in clears aec_ref_ring and resets clean_vad while preserving SpeexAec filter state.
     VoiceDaemonConfig cfg {};
     cfg.enable_companion_s2s = true;
     cfg.enable_aec = true;
@@ -1383,7 +1383,7 @@ void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
     (void)ctx.aec_ref_ring.push_overwrite( ref );
     (void)ctx.aec_ref_ring.push_overwrite( ref );
     abort_s2s_on_barge_in( ctx, 500000000LL );
-    CHECK( t, ctx.aec_ref_ring.empty() && aec_st.reset_calls >= 1u );
+    CHECK( t, ctx.aec_ref_ring.empty() && aec_st.reset_calls == 0u );
 
     // Cancel error path (invalid ERLE config -> cancel_monitored fails) leaves mic.pcm untouched.
     VoiceDaemonConfig bad_erle_cfg = cfg;
@@ -1397,9 +1397,7 @@ void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
     CHECK( t, !process_voice_aec_frame( ctx, bad_erle_cfg, mic, clean_vad ) );
     CHECK( t, clean_vad && mic.pcm[0] == 12345 );
 
-    // Post-AEC barge-in gating during PlayingB: transient empty ref ring MUST NOT trigger
-    // false barge-in on 1..(kAecRawFallbackBypassFrames-1) raw-VAD frames; recovers on AEC hit;
-    // falls back to raw VAD on kAecRawFallbackBypassFrames consecutive bypass frames (< 200 ms).
+    // Post-AEC barge-in gating: while G is not yet estimated, bypass frames never self-barge-in.
     clear_voice_aec_ref( ctx );
     ctx.aec_consec_bypass_speaking = 0u;
     for ( uint32_t i = 1u; i < kAecRawFallbackBypassFrames; ++i )
@@ -1407,13 +1405,36 @@ void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
         CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, false, true ) );
         CHECK( t, ctx.aec_consec_bypass_speaking == i );
     }
-    // Single processed AEC frame with clean_vad=false resets the bypass streak.
+    // Single processed AEC frame resets the bypass streak.
+    ctx.barge_in.last_ref_rms = 3000.0f;
+    ctx.barge_in.last_mic_rms = 1500.0f;
+    ctx.barge_in.last_clean_rms = 100.0f;
+    ctx.last_erle.last_erle_db = 18.0f;
     CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, true, false ) );
     CHECK( t, ctx.aec_consec_bypass_speaking == 0u );
-    // Processed AEC frame with clean_vad=true triggers barge-in immediately.
+
+    // Once G is valid (~0.5), n=8 consecutive clean frames > 0.65 * G * ref_peak trigger barge-in.
+    ctx.barge_in.g_estimate = 0.5f;
+    ctx.barge_in.g_valid = true;
+    ctx.barge_in.last_ref_rms = 3000.0f;
+    ctx.barge_in.last_mic_rms = 4500.0f;
+    ctx.barge_in.last_clean_rms = 3200.0f;
+    ctx.last_erle.last_erle_db = 2.0f;
+    for ( uint32_t i = 1u; i < kDefaultBargeInConsecFrames; ++i )
+    {
+        CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, true, true ) );
+    }
     CHECK( t, should_trigger_post_aec_barge_in( ctx, true, true, true ) );
-    // Persistent ref starvation reaches fallback threshold and triggers barge-in.
-    for ( uint32_t i = 1u; i < kAecRawFallbackBypassFrames; ++i )
+
+    // Persistent ref starvation during echo-only (raw_mic <= 1.5 * G * ref_peak) does NOT self-barge-in.
+    ctx.barge_in.last_mic_rms = 1500.0f;
+    for ( uint32_t i = 0u; i < 20u; ++i )
+    {
+        CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+    }
+    // Loud human speech above 1.5 * G * ref_peak during raw fallback requires kAecRawFallbackConsecFrames hits.
+    ctx.barge_in.last_mic_rms = 4500.0f;
+    for ( uint32_t i = 1u; i < kAecRawFallbackConsecFrames; ++i )
     {
         CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, false, true ) );
     }
@@ -1423,8 +1444,9 @@ void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
     CHECK( t, ctx.aec_consec_bypass_speaking == 0u );
 
     shutdown_voice_s2s_context( ctx );
-    // When AEC is not initialized, active speaking falls back immediately to raw VAD.
-    CHECK( t, should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+    // When AEC is unavailable (!initialized), barge-in is suppressed during playback to prevent self-interrupt.
+    CHECK( t, !should_trigger_post_aec_barge_in( ctx, true, false, true ) );
+    CHECK( t, !ctx.barge_in.last_telemetry.valid );
 }
 
 }  // namespace

@@ -238,8 +238,10 @@ void SpeexAec::destroy_state() noexcept
     frame_size_ = 0u;
     filter_length_ = 0u;
     erle_collapsed_streak_ = 0u;
+    erle_converge_streak_ = 0u;
     erle_reset_count_ = 0u;
     double_talk_frames_ = 0u;
+    erle_converged_ = false;
 }
 
 void SpeexAec::shutdown() noexcept
@@ -255,6 +257,8 @@ void SpeexAec::reset() noexcept
         ops_.state_reset( ops_.ctx, state_ );
     }
     erle_collapsed_streak_ = 0u;
+    erle_converge_streak_ = 0u;
+    erle_converged_ = false;
 }
 
 Status SpeexAec::cancel( const int16_t* const mic_in,
@@ -303,6 +307,16 @@ bool compute_erle_db_from_energy( const double mic_e, const double clean_e, floa
 
 }  // namespace
 
+float compute_rms_i16( const int16_t* const samples_in, const std::size_t samples ) noexcept
+{
+    if ( samples_in == nullptr || samples == 0u )
+        return 0.0f;
+    const double mean_sq = sum_energy_sq( samples_in, samples ) / static_cast<double>( samples );
+    if ( !std::isfinite( mean_sq ) || mean_sq <= 0.0 )
+        return 0.0f;
+    return static_cast<float>( std::sqrt( mean_sq ) );
+}
+
 bool compute_erle_db( const int16_t* const mic_in,
                       const int16_t* const clean_out,
                       const std::size_t samples,
@@ -313,6 +327,35 @@ bool compute_erle_db( const int16_t* const mic_in,
     return compute_erle_db_from_energy( sum_energy_sq( mic_in, samples ), sum_energy_sq( clean_out, samples ), out_erle_db );
 }
 
+void SpeexAec::update_erle_state( const double erle_db,
+                                  const AecErleMonitorConfig& cfg,
+                                  AecErleStats& stats ) noexcept
+{
+    if ( erle_db >= static_cast<double>( cfg.min_erle_db ) )
+    {
+        erle_collapsed_streak_ = 0u;
+        if ( !erle_converged_ )
+        {
+            ++erle_converge_streak_;
+            if ( erle_converge_streak_ >= cfg.converge_frames )
+                erle_converged_ = true;
+        }
+        return;
+    }
+    if ( !erle_converged_ )
+    {
+        erle_converge_streak_ = 0u;
+        return;
+    }
+    ++erle_collapsed_streak_;
+    if ( erle_collapsed_streak_ >= cfg.debounce_frames )
+    {
+        reset();
+        ++erle_reset_count_;
+        stats.reset_triggered = true;
+    }
+}
+
 Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
                                    const int16_t* const ref_in,
                                    int16_t* const clean_out,
@@ -321,7 +364,7 @@ Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
                                    AecErleStats& out_stats ) noexcept
 {
     if ( !std::isfinite( cfg.min_erle_db ) || cfg.min_erle_db < 0.0f || cfg.debounce_frames == 0u ||
-         !std::isfinite( cfg.min_ref_rms ) || cfg.min_ref_rms <= 0.0f ||
+         cfg.converge_frames == 0u || !std::isfinite( cfg.min_ref_rms ) || cfg.min_ref_rms <= 0.0f ||
          !std::isfinite( cfg.double_talk_ratio_max ) || cfg.double_talk_ratio_max <= 0.0f )
     {
         return make_status( Errc::Invalid, "speex_aec: invalid ERLE monitor config" );
@@ -344,6 +387,7 @@ Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
         erle_collapsed_streak_ = 0u;
         stats.reset_count = erle_reset_count_;
         stats.double_talk_frames = double_talk_frames_;
+        stats.converged = erle_converged_;
         out_stats = stats;
         return {};
     }
@@ -354,6 +398,7 @@ Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
                                ? static_cast<double>( erle_f )
                                : ( 10.0 * std::log10( ( mic_e + energy_eps ) / ( clean_e + energy_eps ) ) );
     stats.last_erle_db = static_cast<float>( erle_db );
+    stats.valid = true;
     const bool is_double_talk = ( mic_rms > ( ref_rms * static_cast<double>( cfg.double_talk_ratio_max ) ) );
     if ( is_double_talk )
     {
@@ -361,27 +406,16 @@ Status SpeexAec::cancel_monitored( const int16_t* const mic_in,
         stats.collapsed_streak = erle_collapsed_streak_;
         stats.reset_count = erle_reset_count_;
         stats.double_talk_frames = double_talk_frames_;
+        stats.converged = erle_converged_;
         out_stats = stats;
         return {};
     }
 
-    if ( erle_db < static_cast<double>( cfg.min_erle_db ) )
-    {
-        ++erle_collapsed_streak_;
-        if ( erle_collapsed_streak_ >= cfg.debounce_frames )
-        {
-            reset();
-            ++erle_reset_count_;
-            stats.reset_triggered = true;
-        }
-    }
-    else
-    {
-        erle_collapsed_streak_ = 0u;
-    }
+    update_erle_state( erle_db, cfg, stats );
     stats.collapsed_streak = erle_collapsed_streak_;
     stats.reset_count = erle_reset_count_;
     stats.double_talk_frames = double_talk_frames_;
+    stats.converged = erle_converged_;
     out_stats = stats;
     return {};
 }

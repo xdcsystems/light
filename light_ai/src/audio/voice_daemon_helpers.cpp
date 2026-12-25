@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -39,6 +40,260 @@ constexpr std::size_t kMaxS2sKeyFileBytes = 256u;
 constexpr unsigned int kS2sKeyDisallowedModeMask = 07177u;
 constexpr uint32_t kS2sKeyMaxEintrRetries = 64u;
 constexpr std::size_t kMaxIpv4TextBytes = 15u;
+
+void reset_barge_in_utterance_state( EchoRatioBargeInState& st ) noexcept
+{
+    st.ref_rms_ring.fill( 0.0f );
+    st.rms_ring_head = 0u;
+    st.rms_ring_count = 0u;
+    st.consec_hits = 0u;
+    st.last_mic_rms = 0.0f;
+    st.last_ref_rms = 0.0f;
+    st.last_clean_rms = 0.0f;
+    st.last_clean_yhat_rho = 0.0f;
+    st.rho_ema = 0.0f;
+    st.last_rho_valid = false;
+    st.speech_start_ns = 0LL;
+    st.last_telemetry = {};
+}
+
+void reset_barge_in_gain_state( EchoRatioBargeInState& st ) noexcept
+{
+    st.mic_energy_ema = 0.0f;
+    st.ref_energy_ema = 0.0f;
+    st.active_ref_frames = 0u;
+    st.consec_hits = 0u;
+    st.g_estimate = 0.0f;
+    st.last_clean_yhat_rho = 0.0f;
+    st.rho_ema = 0.0f;
+    st.erle_verified_ema_db = 0.0f;
+    st.erle_ema_valid = false;
+    st.last_rho_valid = false;
+    st.g_valid = false;
+}
+
+float ring_peak_rms( const std::array<float, kBargeInRefPeakWindowFrames>& ring, const std::size_t count ) noexcept
+{
+    if ( count == 0u )
+        return 0.0f;
+    const std::size_t n = std::min( count, ring.size() );
+    return *std::max_element( ring.begin(), ring.begin() + static_cast<std::ptrdiff_t>( n ) );
+}
+
+void push_ref_rms_ring( EchoRatioBargeInState& st, const float ref_rms ) noexcept
+{
+    st.ref_rms_ring[st.rms_ring_head] = ref_rms;
+    st.rms_ring_head = ( st.rms_ring_head + 1u ) % kBargeInRefPeakWindowFrames;
+    if ( st.rms_ring_count < kBargeInRefPeakWindowFrames )
+        ++st.rms_ring_count;
+}
+
+void update_clean_yhat_corr( EchoRatioBargeInState& st,
+                             const std::array<int16_t, kAudioFrameSamples>& mic_pcm,
+                             const std::array<int16_t, kAudioFrameSamples>& clean_pcm,
+                             const BargeInEchoConfig& cfg ) noexcept
+{
+    if ( !std::isfinite( cfg.rho_ema_alpha ) || cfg.rho_ema_alpha <= 0.0f || cfg.rho_ema_alpha > 1.0f ||
+         !std::isfinite( cfg.rho_min_yhat_rms ) || cfg.rho_min_yhat_rms <= 0.0f )
+    {
+        st.last_clean_yhat_rho = 0.0f;
+        st.last_rho_valid = false;
+        return;
+    }
+    double dot = 0.0;
+    double e_clean = 0.0;
+    double e_yhat = 0.0;
+    for ( std::size_t i = 0u; i < kAudioFrameSamples; ++i )
+    {
+        const double clean_s = static_cast<double>( clean_pcm[i] );
+        const double yhat_s = static_cast<double>( mic_pcm[i] ) - clean_s;
+        dot += clean_s * yhat_s;
+        e_clean += clean_s * clean_s;
+        e_yhat += yhat_s * yhat_s;
+    }
+    const double yhat_rms = std::sqrt( e_yhat / static_cast<double>( kAudioFrameSamples ) );
+    const double denom = std::sqrt( e_clean * e_yhat );
+    const bool valid =
+        ( yhat_rms >= static_cast<double>( cfg.rho_min_yhat_rms ) ) && ( denom > 1e-6 ) && std::isfinite( denom );
+    if ( !valid )
+    {
+        st.last_clean_yhat_rho = 0.0f;
+        st.last_rho_valid = false;
+        st.rho_ema *= ( 1.0f - cfg.rho_ema_alpha );
+        return;
+    }
+    const float rho = std::clamp( static_cast<float>( dot / denom ), -1.0f, 1.0f );
+    st.last_clean_yhat_rho = rho;
+    st.last_rho_valid = true;
+    st.rho_ema += cfg.rho_ema_alpha * ( rho - st.rho_ema );
+}
+
+void apply_energy_gain_ema( EchoRatioBargeInState& st, const BargeInEchoConfig& cfg, const float alpha ) noexcept
+{
+    const float decay = 1.0f - alpha;
+    const float mic_e = st.last_mic_rms * st.last_mic_rms;
+    const float ref_e = st.last_ref_rms * st.last_ref_rms;
+    st.mic_energy_ema = decay * st.mic_energy_ema + alpha * mic_e;
+    st.ref_energy_ema = decay * st.ref_energy_ema + alpha * ref_e;
+    if ( st.ref_energy_ema <= kDefaultBargeInGainEnergyMinRefE )
+        return;
+    const float g_raw = std::sqrt( st.mic_energy_ema / st.ref_energy_ema );
+    if ( !std::isfinite( g_raw ) )
+        return;
+    st.g_estimate = std::clamp( g_raw, cfg.gain_min_ratio, cfg.gain_max_ratio );
+    st.g_valid = ( st.active_ref_frames >= cfg.warmup_frames );
+}
+
+void update_barge_in_gain_estimate( EchoRatioBargeInState& st,
+                                    const BargeInEchoConfig& cfg,
+                                    const float ref_peak_rms,
+                                    const bool freeze_for_hit ) noexcept
+{
+    if ( st.last_ref_rms >= cfg.gain_min_ref_rms && st.active_ref_frames < std::numeric_limits<uint32_t>::max() )
+        ++st.active_ref_frames;
+    if ( ref_peak_rms < cfg.gain_min_ref_rms || freeze_for_hit || st.consec_hits > 0u )
+        return;
+    apply_energy_gain_ema( st, cfg, cfg.gain_energy_alpha );
+}
+
+bool try_suppress_gain_jump( EchoRatioBargeInState& st, const BargeInEchoConfig& cfg ) noexcept
+{
+    if ( !st.last_rho_valid || st.rho_ema < cfg.rho_echo_jump_thresh )
+        return false;
+    if ( st.last_ref_rms >= cfg.gain_min_ref_rms )
+        apply_energy_gain_ema( st, cfg, cfg.rho_gain_alpha );
+    st.consec_hits = 0u;
+    return true;
+}
+
+uint64_t compute_speech_elapsed_ms( const int64_t speech_start_ns, const int64_t now_ns ) noexcept
+{
+    if ( speech_start_ns <= 0LL || now_ns <= speech_start_ns )
+        return 0uLL;
+    return static_cast<uint64_t>( ( now_ns - speech_start_ns ) / 1000000LL );
+}
+
+BargeInTelemetry make_barge_in_telemetry( const float residual_rms,
+                                          const float expected_echo_rms,
+                                          const float gain_g,
+                                          const float erle_db,
+                                          const int64_t speech_start_ns,
+                                          const int64_t now_ns ) noexcept
+{
+    BargeInTelemetry tel {};
+    tel.residual_rms = residual_rms;
+    tel.expected_echo_rms = expected_echo_rms;
+    tel.gain_estimate = gain_g;
+    tel.erle_db = erle_db;
+    tel.speech_elapsed_ms = compute_speech_elapsed_ms( speech_start_ns, now_ns );
+    tel.valid = true;
+    return tel;
+}
+
+bool is_low_erle_unverified( const VoiceS2sContext& ctx,
+                             const BargeInEchoConfig& cfg,
+                             const float expected_echo ) noexcept
+{
+    if ( !ctx.aec.converged() )
+        return false;
+    if ( ctx.barge_in.last_mic_rms > cfg.mic_echo_verify_ratio * expected_echo )
+        return false;
+    const bool history_unverified =
+        !ctx.barge_in.erle_ema_valid || ( ctx.barge_in.erle_verified_ema_db < cfg.min_verified_erle_db );
+    const bool erle_valid =
+        ctx.last_erle.valid && ( ctx.barge_in.last_ref_rms >= cfg.gain_min_ref_rms ) &&
+        std::isfinite( ctx.last_erle.last_erle_db );
+    const bool erle_diverged = erle_valid && ( ctx.last_erle.last_erle_db <= 0.0f );
+    return history_unverified || erle_diverged;
+}
+
+void update_verified_erle_ema( EchoRatioBargeInState& st,
+                               const AecErleStats& erle,
+                               const BargeInEchoConfig& cfg,
+                               const bool freeze_for_hit ) noexcept
+{
+    if ( freeze_for_hit || st.consec_hits > 0u )
+        return;
+    if ( !erle.valid || st.last_ref_rms < cfg.gain_min_ref_rms || !std::isfinite( erle.last_erle_db ) )
+        return;
+    if ( !st.erle_ema_valid )
+    {
+        st.erle_verified_ema_db = erle.last_erle_db;
+        st.erle_ema_valid = true;
+        return;
+    }
+    st.erle_verified_ema_db += cfg.gain_energy_alpha * ( erle.last_erle_db - st.erle_verified_ema_db );
+}
+
+bool eval_aec_barge_in( VoiceS2sContext& ctx, const BargeInEchoConfig& cfg, const int64_t now_ns ) noexcept
+{
+    ctx.aec_consec_bypass_speaking = 0u;
+    push_ref_rms_ring( ctx.barge_in, ctx.barge_in.last_ref_rms );
+    const float ref_peak = ring_peak_rms( ctx.barge_in.ref_rms_ring, ctx.barge_in.rms_ring_count );
+    if ( !ctx.barge_in.g_valid )
+    {
+        update_barge_in_gain_estimate( ctx.barge_in, cfg, ref_peak, false );
+        update_verified_erle_ema( ctx.barge_in, ctx.last_erle, cfg, false );
+        ctx.barge_in.consec_hits = 0u;
+        return false;
+    }
+    const float expected_echo = ctx.barge_in.g_estimate * ref_peak;
+    // Clamp residual by raw mic RMS so stale AEC delay-line phantom output on a quiet mic never self-triggers.
+    const float effective_clean = std::min( ctx.barge_in.last_clean_rms, ctx.barge_in.last_mic_rms );
+    const bool converged = ctx.aec.converged();
+    const bool low_erle_unverified = is_low_erle_unverified( ctx, cfg, expected_echo );
+    const float active_ratio = ( !converged || low_erle_unverified ) ? cfg.unconverged_echo_ratio : cfg.echo_ratio;
+    const bool raw_hit = ( effective_clean >= cfg.min_clean_rms ) && ( effective_clean > cfg.echo_ratio * expected_echo );
+    const bool hit = ( effective_clean >= cfg.min_clean_rms ) && ( effective_clean > active_ratio * expected_echo );
+    update_barge_in_gain_estimate( ctx.barge_in, cfg, ref_peak, hit );
+    update_verified_erle_ema( ctx.barge_in, ctx.last_erle, cfg, raw_hit );
+    if ( hit && try_suppress_gain_jump( ctx.barge_in, cfg ) )
+        return false;
+    ctx.barge_in.consec_hits = hit ? ( ctx.barge_in.consec_hits + 1u ) : 0u;
+    if ( ctx.barge_in.consec_hits >= cfg.consec_frames )
+    {
+        ctx.barge_in.last_telemetry =
+            make_barge_in_telemetry( effective_clean, expected_echo, ctx.barge_in.g_estimate,
+                                     ctx.last_erle.last_erle_db, ctx.barge_in.speech_start_ns, now_ns );
+        ctx.barge_in.consec_hits = 0u;
+        return true;
+    }
+    return false;
+}
+
+bool eval_raw_fallback_barge_in( VoiceS2sContext& ctx,
+                                 const bool vad_active,
+                                 const BargeInEchoConfig& cfg,
+                                 const int64_t now_ns ) noexcept
+{
+    if ( ctx.aec_consec_bypass_speaking < kAecRawFallbackBypassFrames )
+        ++ctx.aec_consec_bypass_speaking;
+    if ( ctx.aec_consec_bypass_speaking < kAecRawFallbackBypassFrames )
+    {
+        ctx.barge_in.consec_hits = 0u;
+        return false;
+    }
+    const float ref_peak = ring_peak_rms( ctx.barge_in.ref_rms_ring, ctx.barge_in.rms_ring_count );
+    if ( !ctx.barge_in.g_valid || ref_peak < cfg.gain_min_ref_rms )
+    {
+        ctx.barge_in.consec_hits = 0u;
+        return false;
+    }
+    const float expected_echo = ctx.barge_in.g_estimate * ref_peak;
+    const float raw_thresh = cfg.raw_echo_ratio * expected_echo;
+    const bool raw_hit = vad_active && ( ctx.barge_in.last_mic_rms >= cfg.min_clean_rms ) &&
+                         ( ctx.barge_in.last_mic_rms > raw_thresh );
+    ctx.barge_in.consec_hits = raw_hit ? ( ctx.barge_in.consec_hits + 1u ) : 0u;
+    if ( ctx.barge_in.consec_hits >= kAecRawFallbackConsecFrames )
+    {
+        ctx.barge_in.last_telemetry =
+            make_barge_in_telemetry( ctx.barge_in.last_mic_rms, expected_echo, ctx.barge_in.g_estimate,
+                                     ctx.last_erle.last_erle_db, ctx.barge_in.speech_start_ns, now_ns );
+        ctx.barge_in.consec_hits = 0u;
+        return true;
+    }
+    return false;
+}
 
 int64_t saturating_add_i64( const int64_t base, const int64_t delta ) noexcept
 {
@@ -667,6 +922,7 @@ void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
     ctx.clean_vad.reset();
     ctx.jitter.reset();
     ctx.last_erle = AecErleStats {};
+    ctx.barge_in = EchoRatioBargeInState {};
     ctx.aec_ref_dropped_slip = 0uLL;
     ctx.aec_frames_processed = 0uLL;
     ctx.aec_frames_bypassed = 0uLL;
@@ -683,6 +939,13 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
                               bool& out_clean_vad_active ) noexcept
 {
     const bool raw_vad = ( frame.vad_active != 0u );
+    const float raw_mic_rms = ( frame.sample_count == kAudioFrameSamples )
+                                  ? compute_rms_i16( frame.pcm.data(), kAudioFrameSamples )
+                                  : 0.0f;
+    ctx.barge_in.last_mic_rms = raw_mic_rms;
+    ctx.barge_in.last_clean_rms = raw_mic_rms;
+    ctx.barge_in.last_ref_rms = 0.0f;
+
     if ( !ctx.active || !ctx.aec.initialized() || frame.sample_count != kAudioFrameSamples )
     {
         ++ctx.aec_frames_bypassed;
@@ -709,6 +972,9 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
         return false;
     }
 
+    const float ref_rms = compute_rms_i16( ref_frame.pcm.data(), kAudioFrameSamples );
+    ctx.barge_in.last_ref_rms = ref_rms;
+
     std::array<int16_t, kAudioFrameSamples> clean_pcm {};
     AecErleStats erle_stats {};
     const Status st = ctx.aec.cancel_monitored( frame.pcm.data(), ref_frame.pcm.data(), clean_pcm.data(),
@@ -720,8 +986,12 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
         return false;
     }
 
+    update_clean_yhat_corr( ctx.barge_in, frame.pcm, clean_pcm, cfg.barge_in );
     frame.pcm = clean_pcm;
     ctx.last_erle = erle_stats;
+    if ( erle_stats.reset_triggered )
+        reset_barge_in_gain_state( ctx.barge_in );
+    ctx.barge_in.last_clean_rms = compute_rms_i16( frame.pcm.data(), kAudioFrameSamples );
     ++ctx.aec_frames_processed;
 
     VadDecision clean_dec {};
@@ -736,29 +1006,88 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
     return true;
 }
 
+bool is_valid_barge_in_echo_config( const BargeInEchoConfig& cfg ) noexcept
+{
+    const bool floats_finite = std::isfinite( cfg.echo_ratio ) && std::isfinite( cfg.raw_echo_ratio ) &&
+                               std::isfinite( cfg.unconverged_echo_ratio ) && std::isfinite( cfg.min_clean_rms ) &&
+                               std::isfinite( cfg.gain_min_ref_rms ) && std::isfinite( cfg.gain_energy_alpha ) &&
+                               std::isfinite( cfg.gain_min_ratio ) && std::isfinite( cfg.gain_max_ratio ) &&
+                               std::isfinite( cfg.min_verified_erle_db ) &&
+                               std::isfinite( cfg.mic_echo_verify_ratio ) &&
+                               std::isfinite( cfg.rho_echo_jump_thresh ) && std::isfinite( cfg.rho_ema_alpha ) &&
+                               std::isfinite( cfg.rho_gain_alpha ) && std::isfinite( cfg.rho_min_yhat_rms );
+    if ( !floats_finite )
+        return false;
+    const bool ratios_ok = ( cfg.echo_ratio > 0.0f ) && ( cfg.echo_ratio < 1.0f ) && ( cfg.raw_echo_ratio > 1.0f ) &&
+                           ( cfg.unconverged_echo_ratio > 1.0f ) && ( cfg.mic_echo_verify_ratio > 1.0f ) &&
+                           ( cfg.min_verified_erle_db > 0.0f ) && ( cfg.min_clean_rms >= 0.0f ) &&
+                           ( cfg.gain_min_ref_rms > 0.0f );
+    const bool gain_ok = ( cfg.gain_min_ratio > 0.0f ) && ( cfg.gain_max_ratio >= cfg.gain_min_ratio ) &&
+                         ( cfg.gain_energy_alpha > 0.0f ) && ( cfg.gain_energy_alpha <= 1.0f ) &&
+                         ( cfg.consec_frames > 0u ) && ( cfg.warmup_frames > 0u );
+    const bool rho_ok = ( cfg.rho_echo_jump_thresh > 0.0f ) && ( cfg.rho_echo_jump_thresh < 1.0f ) &&
+                        ( cfg.rho_ema_alpha > 0.0f ) && ( cfg.rho_ema_alpha <= 1.0f ) &&
+                        ( cfg.rho_gain_alpha > 0.0f ) && ( cfg.rho_gain_alpha <= 1.0f ) &&
+                        ( cfg.rho_min_yhat_rms >= 0.0f );
+    return ratios_ok && gain_ok && rho_ok;
+}
+
 bool should_trigger_post_aec_barge_in( VoiceS2sContext& ctx,
                                        const bool speaking,
                                        const bool aec_processed,
-                                       const bool vad_active ) noexcept
+                                       const bool vad_active,
+                                       const BargeInEchoConfig& cfg,
+                                       const int64_t now_ns ) noexcept
 {
     if ( !speaking )
     {
         ctx.aec_consec_bypass_speaking = 0u;
+        reset_barge_in_utterance_state( ctx.barge_in );
         return false;
     }
-    if ( !ctx.active || !ctx.aec.initialized() )
+    if ( ctx.barge_in.speech_start_ns == 0LL && now_ns > 0LL )
+    {
+        ctx.barge_in.speech_start_ns = now_ns;
+        ctx.barge_in.last_telemetry = {};
+    }
+    if ( !ctx.active || !ctx.aec.initialized() || !is_valid_barge_in_echo_config( cfg ) )
     {
         ctx.aec_consec_bypass_speaking = 0u;
-        return vad_active;
+        ctx.barge_in.consec_hits = 0u;
+        ctx.barge_in.last_telemetry = {};
+        return false;
     }
     if ( aec_processed )
+        return eval_aec_barge_in( ctx, cfg, now_ns );
+    return eval_raw_fallback_barge_in( ctx, vad_active, cfg, now_ns );
+}
+
+void note_speech_aec_unavailable_once( const bool speaking,
+                                       const VoiceS2sContext& ctx,
+                                       bool& warned_for_utterance,
+                                       const Log& log ) noexcept
+{
+    if ( !speaking )
     {
-        ctx.aec_consec_bypass_speaking = 0u;
-        return vad_active;
+        warned_for_utterance = false;
+        return;
     }
-    if ( ctx.aec_consec_bypass_speaking < kAecRawFallbackBypassFrames )
-        ++ctx.aec_consec_bypass_speaking;
-    return vad_active && ( ctx.aec_consec_bypass_speaking >= kAecRawFallbackBypassFrames );
+    if ( ( ctx.active && ctx.aec.initialized() ) || warned_for_utterance )
+        return;
+    warned_for_utterance = true;
+    log.warn() << "light-ai-voice: AEC unavailable during speech; barge-in suppressed\n";
+}
+
+bool handle_voice_vad_wake_event( const bool speaking,
+                                  CuriosityClient& curio,
+                                  const platform::EventFd& vad_wake_efd,
+                                  const uint64_t mono_ns ) noexcept
+{
+    vad_wake_efd.drain();
+    if ( speaking )
+        return false;
+    static_cast<void>( curio.send_abort_all( mono_ns, CurioAbortReason::VadSpeech ) );
+    return true;
 }
 
 void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcept
@@ -769,9 +1098,9 @@ void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcep
     if ( st != ArbiterState::Suppressed && st != ArbiterState::BargeInCooldown )
         static_cast<void>( ctx.arbiter.trigger_barge_in( now_ns ) );
     clear_voice_aec_ref( ctx );
-    ctx.aec.reset();
     ctx.clean_vad.reset();
     ctx.aec_consec_bypass_speaking = 0u;
+    reset_barge_in_utterance_state( ctx.barge_in );
     ctx.jitter.reset();
     ctx.next_playout_ns = 0LL;
     ctx.barge_in_until_ns = saturating_add_i64( now_ns, kVoiceBargeInCooldownNs );
@@ -831,8 +1160,9 @@ void step_companion_s2s( VoiceS2sContext& ctx,
          st == ArbiterState::Suppressed )
     {
         clear_voice_aec_ref( ctx );
-        ctx.aec.reset();
         ctx.clean_vad.reset();
+        ctx.aec_consec_bypass_speaking = 0u;
+        reset_barge_in_utterance_state( ctx.barge_in );
         ctx.jitter.reset();
         ctx.next_playout_ns = 0LL;
         return;

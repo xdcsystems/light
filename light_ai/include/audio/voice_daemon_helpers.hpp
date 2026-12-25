@@ -14,6 +14,7 @@
 #include "core/log.hpp"
 #include "core/status.hpp"
 #include "npu/rknn_tensor_attr.hpp"
+#include "platform/event_fd.hpp"
 
 namespace light_ai::audio
 {
@@ -62,15 +63,39 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
                               AudioFrame& frame,
                               bool& out_clean_vad_active ) noexcept;
 
-// Evaluates post-AEC barge-in during active playback. When SpeexAec is initialized, suppresses
-// transient single-frame raw-VAD barge-in on far-end ref underrun (`aec_processed == false`),
-// falling back to raw VAD only after kAecRawFallbackBypassFrames consecutive bypass frames.
+// Validates BargeInEchoConfig parameters (finite floats, positive bounds, valid window sizes).
+bool is_valid_barge_in_echo_config( const BargeInEchoConfig& cfg ) noexcept;
+
+// Evaluates post-AEC barge-in during active playback using relative echo-ratio gating
+// (`rms_clean > b * G * max(rms_ref over 300 ms)` for `n` consecutive frames and `rms_clean >= 500`)
+// with online acoustic coupling gain `G` estimation. Suppresses barge-in while AEC is unavailable
+// (`!ctx.active || !ctx.aec.initialized()`), invalid config, or `!G_valid`, and elevates threshold to
+// `unconverged_echo_ratio` when AEC is unconverged or echo cancellation is unverified. When far-end
+// ref underruns reach `kAecRawFallbackBypassFrames`, requires `kAecRawFallbackConsecFrames` consecutive
+// raw mic hits above `b_raw * G * ref_peak`. Zero post-init heap allocation.
 bool should_trigger_post_aec_barge_in( VoiceS2sContext& ctx,
                                        bool speaking,
                                        bool aec_processed,
-                                       bool vad_active ) noexcept;
+                                       bool vad_active,
+                                       const BargeInEchoConfig& cfg = BargeInEchoConfig {},
+                                       int64_t now_ns = 0LL ) noexcept;
 
-// Immediately aborts active Companion S2S playout and resets jitter/AEC/clean_vad/playout cadence on barge-in.
+// Emits a single non-RT warning per utterance when own speech starts while AEC is unavailable.
+// Resets `warned_for_utterance` when `speaking` becomes false. Zero heap allocations.
+void note_speech_aec_unavailable_once( bool speaking,
+                                       const VoiceS2sContext& ctx,
+                                       bool& warned_for_utterance,
+                                       const Log& log ) noexcept;
+
+// Drains `vad_wake_efd`; suppresses raw VAD abort during own speech (returns false),
+// otherwise dispatches CuriosityClient::send_abort_all(VadSpeech) and returns true.
+bool handle_voice_vad_wake_event( bool speaking,
+                                  CuriosityClient& curio,
+                                  const platform::EventFd& vad_wake_efd,
+                                  uint64_t mono_ns ) noexcept;
+
+// Immediately aborts active Companion S2S playout and resets jitter/ref/clean_vad/playout cadence on barge-in
+// while keeping the converged SpeexAec filter and online gain G intact across phrases.
 void abort_s2s_on_barge_in( VoiceS2sContext& ctx, int64_t now_ns ) noexcept;
 
 // Expires elapsed barge-in cooldown, updates arbiter suppression policy, and applies barge-in abort.

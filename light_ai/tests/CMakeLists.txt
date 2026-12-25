@@ -166,6 +166,7 @@ add_executable(light_ai_tests
     test_audio_ring_vad.cpp
     test_mel_frontend.cpp
     test_voice_sink_vocos_aec.cpp
+    test_voice_aec_barge_in.cpp
     test_companion_s2s.cpp
     test_kws_contract.cpp
     test_vocos_contract.cpp
@@ -321,6 +322,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_bio_engine_threads.cpp
     test_audio_ring_vad.cpp
     test_voice_sink_vocos_aec.cpp
+    test_voice_aec_barge_in.cpp
     test_companion_s2s.cpp
     test_vision_latent_sdr.cpp
     test_vocos_contract.cpp
