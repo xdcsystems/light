@@ -184,14 +184,14 @@ namespace light_ai::sys
                                             bool& out_retry ) noexcept
         {
             out_retry = false;
-            constexpr const char kShmPrefix[] = "/dev/shm";
-            constexpr std::size_t kPrefixLen = sizeof( kShmPrefix ) - 1u;
-            std::array<char, kPrefixLen + 1u + static_cast<std::size_t>( NAME_MAX ) + 1u> path_buf {};
-            if ( shm_name.size() > ( path_buf.size() - kPrefixLen - 1u ) )
+            constexpr const char shm_prefix[] = "/dev/shm";
+            constexpr std::size_t prefix_len = sizeof( shm_prefix ) - 1u;
+            std::array<char, prefix_len + 1u + static_cast<std::size_t>( NAME_MAX ) + 1u> path_buf {};
+            if ( shm_name.size() > ( path_buf.size() - prefix_len - 1u ) )
                 return make_status( Errc::Invalid, "core_ipc_shm: SHM path exceeds buffer" );
-            std::memcpy( path_buf.data(), kShmPrefix, kPrefixLen );
-            std::memcpy( path_buf.data() + kPrefixLen, shm_name.data(), shm_name.size() );
-            path_buf[kPrefixLen + shm_name.size()] = '\0';
+            std::memcpy( path_buf.data(), shm_prefix, prefix_len );
+            std::memcpy( path_buf.data() + prefix_len, shm_name.data(), shm_name.size() );
+            path_buf[prefix_len + shm_name.size()] = '\0';
 
             struct stat path_st {};
             if ( ::lstat( path_buf.data(), &path_st ) != 0 )
