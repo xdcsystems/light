@@ -244,13 +244,24 @@ namespace biocore
         // range-checks into a temporary engine and swaps only on success: on any error the live state is untouched. A live
         // production connectome takes only a snapshot of its own size, a live smaller one only a snapshot below 256N: for
         // anything else reset() first. The export refuses a state the import would reject (NaN, out of range).
+        // Note (N4): on late serialization/finalize error, out_bytes may be cleared; callers must check Status::ok()
+        // before reading out_bytes. The *_noalloc variants fail closed with Errc::NoMemory without allocating or
+        // modifying out_bytes when out_bytes.capacity() < estimate_bion_v15_bytes(...).
+        std::size_t estimate_bion_v15_bytes( bool include_horizon ) const noexcept;
         Status export_bion_v15( uint64_t generation_id,
                                 uint64_t timestamp_utc_ns,
                                 std::vector<uint8_t>& out_bytes ) const;
+        Status export_bion_v15_noalloc( uint64_t generation_id,
+                                        uint64_t timestamp_utc_ns,
+                                        std::vector<uint8_t>& out_bytes ) const noexcept;
         Status export_bion_v15_with_horizon( uint64_t generation_id,
                                              uint64_t timestamp_utc_ns,
                                              const bion::BionHorizonContract& contract,
                                              std::vector<uint8_t>& out_bytes ) const;
+        Status export_bion_v15_with_horizon_noalloc( uint64_t generation_id,
+                                                     uint64_t timestamp_utc_ns,
+                                                     const bion::BionHorizonContract& contract,
+                                                     std::vector<uint8_t>& out_bytes ) const noexcept;
         // Quarantined post-mortem export (strictly snapshot_reason != Normal; never weakens canonical export).
         Status export_bion_v15_quarantined( uint64_t generation_id,
                                             uint64_t timestamp_utc_ns,
@@ -364,7 +375,8 @@ namespace biocore
                                      uint64_t timestamp_utc_ns,
                                      const bion::BionHorizonContract* contract,
                                      bool allow_quarantined,
-                                     std::vector<uint8_t>& out_bytes ) const;
+                                     bool allow_alloc,
+                                     std::vector<uint8_t>& out_bytes ) const noexcept;
         bool write_bion_sections( const bion::HeaderV15& hdr,
                                   const bion::BionHorizonContract* contract,
                                   std::vector<uint8_t>& out_bytes ) const noexcept;

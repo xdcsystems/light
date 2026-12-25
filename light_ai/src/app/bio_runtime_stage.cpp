@@ -236,6 +236,21 @@ namespace light_ai::app
         return ( now_mono_ns - last_activity_mono_ns ) >= min_idle_ns;
     }
 
+    namespace
+    {
+        void bion_ckpt_done_thunk( const BionCheckpointRequestMeta& meta,
+                                   const Status& write_status,
+                                   const biocore::BionSlotId written_slot,
+                                   void* const user_ctx ) noexcept
+        {
+            if ( user_ctx == nullptr )
+            {
+                return;
+            }
+            static_cast<BioRuntimeStage*>( user_ctx )->handle_checkpoint_write_done( meta, write_status, written_slot );
+        }
+    }  // namespace
+
     BioRuntimeStage::BioRuntimeStage( const BioConfig& cfg, const StopFlag& stop, const Log& log )
       : cfg_( cfg ), stop_( stop ), log_( log ), ab_writer_( make_ab_config( cfg ) )
     {
@@ -293,8 +308,7 @@ namespace light_ai::app
             if ( !imp_st.ok() )
                 return imp_st;
             const std::size_t reserve_bytes = std::max<std::size_t>( kExportReserveBytes, rec.bytes.size() + 65536u );
-            v16_reexport_buf_.reserve( reserve_bytes );
-            v16_scratch_buf_.reserve( reserve_bytes );
+            v16_reserve_bytes_ = reserve_bytes;
             tier1_raw_sections_ = std::move( staged_t1 );
             tier1_section_flags_ = staged_flags;
             active_bion_format_ = bion::BionFormatTag::V16;
@@ -382,8 +396,12 @@ namespace light_ai::app
         shutdown_done_ = false;
         consecutive_step_failures_ = 0u;
         faulted_.store( engine_.faulted(), std::memory_order_release );
-        emergency_ckpt_req_.store( false, std::memory_order_release );
+        emergency_ckpt_req_seq_.store( 0uLL, std::memory_order_release );
+        emergency_retry_needed_.store( false, std::memory_order_release );
+        last_submitted_emergency_seq_ = 0uLL;
         emergency_ckpt_ack_.store( false, std::memory_order_release );
+        voice_activity_.reset();
+        last_seen_voice_epoch_.store( 0u, std::memory_order_release );
         local_stop_.store( false, std::memory_order_release );
         last_activity_mono_ns_.store( t_init, std::memory_order_release );
         last_periodic_ckpt_ns_ = t_init;
@@ -404,8 +422,11 @@ namespace light_ai::app
         last_sbf_cmd_seq_ = 0u;
         ipc::seqlock_write( bg_arbiter_box_, BgArbiterRuntimeInput {} );
         ipc::seqlock_write( sbf_cmd_box_, SbfCommandInput {} );
-        periodic_ckpt_req_.store( false, std::memory_order_release );
+        periodic_ckpt_req_seq_.store( 0uLL, std::memory_order_release );
         periodic_ckpt_backup_req_.store( false, std::memory_order_release );
+        periodic_retry_needed_.store( false, std::memory_order_release );
+        last_submitted_periodic_seq_ = 0uLL;
+        last_export_fail_mono_ns_ = 0uLL;
         {
             const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
             if ( !memory_bridge_.empty() )
@@ -415,13 +436,70 @@ namespace light_ai::app
             committed_remap_gen_id_ = 0uLL;
             memory_bridge_ready_ = !memory_bridge_.empty();
             memory_remap_staged_ = false;
+            remap_prep_seq_ = 0uLL;
+            staged_remap_prep_seq_ = 0uLL;
         }
         last_remap_voice_epoch_.store( 0u, std::memory_order_release );
         remap_publish_pending_.store( false, std::memory_order_release );
         remap_has_committed_.store( false, std::memory_order_release );
         remap_commits_.store( 0uLL, std::memory_order_release );
         remap_publishes_.store( 0uLL, std::memory_order_release );
+        remap_prep_seq_atomic_.store( 0uLL, std::memory_order_release );
         initialized_ = true;
+    }
+
+    void BioRuntimeStage::cleanup_init_resources() noexcept
+    {
+        clear_memory_bridge_buffers();
+        core_ipc_.close();
+        close_telemetry_shm();
+    }
+
+    void BioRuntimeStage::reserve_checkpoint_buffers()
+    {
+        const std::size_t est_v15 = backend_.estimate_bion_v15_bytes( true );
+        const std::size_t v15_bytes = std::max<std::size_t>( kExportReserveBytes, est_v15 );
+        bion_export_buf_.reserve( v15_bytes );
+        uint64_t v16_total = bion::kHeaderBytesV16;
+        if ( est_v15 > bion::kHeaderBytes )
+        {
+            v16_total += static_cast<uint64_t>( est_v15 - bion::kHeaderBytes );
+        }
+        for ( const std::vector<uint8_t>& sec : tier1_raw_sections_ )
+        {
+            v16_total = bion::align_up_64( v16_total + static_cast<uint64_t>( sec.size() ) );
+        }
+        v16_reserve_bytes_ =
+            std::max<std::size_t>( v16_reserve_bytes_, std::max<std::size_t>( v15_bytes, static_cast<std::size_t>( v16_total ) ) );
+    }
+
+    bool BioRuntimeStage::export_retry_due( const uint64_t now_mono_ns ) const noexcept
+    {
+        if ( last_export_fail_mono_ns_ == 0uLL )
+        {
+            return true;
+        }
+        if ( now_mono_ns < last_export_fail_mono_ns_ )
+        {
+            return false;
+        }
+        return ( now_mono_ns - last_export_fail_mono_ns_ ) >= test_ckpt_retry_interval_ns_;
+    }
+
+    Status BioRuntimeStage::start_checkpoint_worker()
+    {
+        BionCheckpointWorkerConfig wcfg {};
+        wcfg.initial_buf_reserve_bytes = std::max<std::size_t>( kExportReserveBytes, bion_export_buf_.capacity() );
+        wcfg.retry_min_interval_ns = test_ckpt_retry_interval_ns_;
+        wcfg.v16_wrap.enabled = ( active_bion_format_ == bion::BionFormatTag::V16 );
+        wcfg.v16_wrap.tier1_raw_sections = &tier1_raw_sections_;
+        wcfg.v16_wrap.tier1_section_flags = tier1_section_flags_;
+        wcfg.v16_wrap.v16_reserve_bytes = std::max<std::size_t>( kExportReserveBytes, v16_reserve_bytes_ );
+        wcfg.write_fn = test_ckpt_write_fn_;
+        wcfg.write_ctx = test_ckpt_write_ctx_;
+        wcfg.done_fn = &bion_ckpt_done_thunk;
+        wcfg.done_ctx = this;
+        return ckpt_worker_.start( ab_writer_, wcfg, log_ );
     }
 
     Status BioRuntimeStage::init()
@@ -451,23 +529,26 @@ namespace light_ai::app
         }
         try
         {
-            bion_export_buf_.reserve( kExportReserveBytes );
             init_memory_bridge();
             const Status eng_st = init_backend_and_engine();
             if ( !eng_st.ok() )
             {
-                clear_memory_bridge_buffers();
-                core_ipc_.close();
-                close_telemetry_shm();
+                cleanup_init_resources();
                 return eng_st;
             }
+            reserve_checkpoint_buffers();
         }
         catch ( const std::exception& )
         {
-            clear_memory_bridge_buffers();
-            core_ipc_.close();
-            close_telemetry_shm();
+            cleanup_init_resources();
             throw;
+        }
+        next_gen_id_ = ab_writer_.active_generation_id();
+        const Status wk_st = start_checkpoint_worker();
+        if ( !wk_st.ok() )
+        {
+            cleanup_init_resources();
+            return wk_st;
         }
         static_cast<void>( refresh_wall_clock_gate() );
         const uint64_t t_init = now_mono_ns();
@@ -549,10 +630,21 @@ namespace light_ai::app
                 ++out_n;
             }
             payload.count = out_n;
-            if ( out_n > 0u )
-                last_activity_mono_ns_.store( now_mono_ns(), std::memory_order_release );
         }
         ipc::seqlock_write( spike_box_, payload );
+    }
+
+    void BioRuntimeStage::note_activity( const uint64_t mono_ns ) noexcept
+    {
+        uint64_t prev = last_activity_mono_ns_.load( std::memory_order_acquire );
+        while ( mono_ns > prev )
+        {
+            if ( last_activity_mono_ns_.compare_exchange_weak(
+                     prev, mono_ns, std::memory_order_release, std::memory_order_acquire ) )
+            {
+                return;
+            }
+        }
     }
 
     void BioRuntimeStage::note_thermal_action( const core::ThermalAction& action,
@@ -780,9 +872,9 @@ namespace light_ai::app
         const biocore::BgState& bg = backend_.bg_state();
         const bool conflict_brake =
             is_bg_conflict_brake( bg ) || last_arbiter_failed_ || ( last_arbiter_ok_ && last_arbiter_result_.stn_brake_fired );
-        const double raw_rpe = bg.rpe;
+        // Also hold gate closed if the arbiter paused earlier on this tick (sleep/thermal exit race).
         const bool gate_open = !frozen && !faulted() && !engine_.faulted() && !engine_busy && !self_voice &&
-                               !conflict_brake && std::isfinite( raw_rpe );
+                               !conflict_brake && !last_arbiter_paused_;
         if ( !gate_open )
         {
             cfg.da_delta = 0.0f;
@@ -791,8 +883,9 @@ namespace light_ai::app
             return cfg;
         }
 
-        const double clamped_da = std::clamp( raw_rpe, -biocore::kDaDeltaClampAbs, biocore::kDaDeltaClampAbs );
-        cfg.da_delta = static_cast<float>( clamped_da );
+        // Single reward owner (PR-FIX-06c, H15): BioEngine::pending_social_da_ supplies step da_delta;
+        // never feed bg.rpe back into FastStepConfig::da_delta.
+        cfg.da_delta = 0.0f;
         cfg.da_stdp_gate = 1u;
         const bool cadence_due = ( last_slow_stdp_ns_ == 0uLL ) ||
                                  ( mono_ns >= last_slow_stdp_ns_ && ( mono_ns - last_slow_stdp_ns_ ) >= kSlowStdpMinPeriodNs );
@@ -820,14 +913,16 @@ namespace light_ai::app
             core_ipc_.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
             voice_alive_cached_ = true;
             last_voice_dialog_fsm_ = dialog_fsm;
-            if ( kws_seq_seeded_ && kws_seq != last_seen_kws_seq_ )
-            {
-                last_activity_mono_ns_.store( mono_ns, std::memory_order_release );
-                if ( engine_.phase() != biocore::SleepPhase::kIdle )
-                    engine_.request_abort();
-            }
-            last_seen_kws_seq_ = kws_seq;
-            kws_seq_seeded_ = true;
+            VoiceActivityInput vin {};
+            vin.voice_alive = true;
+            vin.dialog_fsm = dialog_fsm;
+            vin.barge_in_seq = barge_seq;
+            vin.kws_wake_seq = kws_seq;
+            const VoiceActivityResult vres = voice_activity_.observe( vin );
+            if ( vres.update_last_activity )
+                note_activity( mono_ns );
+            if ( vres.interrupt_sleep && engine_.phase() != biocore::SleepPhase::kIdle )
+                engine_.request_abort();
 
             biocore::SocialRewardDrainStats stats {};
             static_cast<void>( engine_.drain_voice_social_rewards( core_ipc_.shm()->voice_to_core, 16u, stats ) );
@@ -845,7 +940,7 @@ namespace light_ai::app
         core_ipc_.publish_core_state( mono_ns, bio_phase, 0u, static_cast<uint32_t>( tlevel ) );
 
         const uint32_t v_epoch = ipc::atomic_load_acquire( core_ipc_.shm()->ctrl.voice_epoch );
-        if ( tlevel != last_pushed_thermal_level_ || v_epoch != last_seen_voice_epoch_ )
+        if ( tlevel != last_pushed_thermal_level_ || v_epoch != last_seen_voice_epoch_.load( std::memory_order_acquire ) )
         {
             ThermalRuntimeInput th {};
             ipc::ThermalPolicyUpdate upd {};
@@ -863,7 +958,7 @@ namespace light_ai::app
             if ( core_ipc_.push_thermal_policy( upd ) )
             {
                 last_pushed_thermal_level_ = tlevel;
-                last_seen_voice_epoch_ = v_epoch;
+                last_seen_voice_epoch_.store( v_epoch, std::memory_order_release );
             }
         }
         poll_memory_remap_ipc( mono_ns, v_epoch );
@@ -949,7 +1044,7 @@ namespace light_ai::app
         snap.rss_core_kib = rss_kib_.load( std::memory_order_acquire );
         const bool halted = faulted() || engine_.faulted() || frozen;
         snap.biocore_time_scale = compute_biocore_time_scale( step_cfg, cfg_.step_ms, halted );
-        snap.bion_generation_id = ab_writer_.active_generation_id();
+        snap.bion_generation_id = ckpt_worker_.active_generation_id();
         fill_cluster_spike_rates( backend_, counts.neurons, snap.cluster_spike_hz );
 
         fill_thermal_snapshot( snap );
@@ -966,7 +1061,7 @@ namespace light_ai::app
         fill_bg_and_curator_telemetry(
             backend_, last_arbiter_ok_, last_arbiter_failed_, arbiter_paused, last_arbiter_result_, snap );
 
-        snap.bion_active_slot = static_cast<uint8_t>( ab_writer_.active_slot() );
+        snap.bion_active_slot = static_cast<uint8_t>( ckpt_worker_.active_slot() );
         if ( engine_.horizon_configured() )
             snap.bion_horizon_reason = static_cast<uint8_t>( std::min<uint32_t>( engine_.horizon_contract().snapshot_reason, 255u ) );
 
@@ -979,26 +1074,119 @@ namespace light_ai::app
         snapshots_published_.fetch_add( 1uLL, std::memory_order_release );
     }
 
-    void BioRuntimeStage::handle_periodic_checkpoint_request() noexcept
+    void BioRuntimeStage::handle_checkpoint_write_done( const BionCheckpointRequestMeta& meta,
+                                                        const Status& write_status,
+                                                        const biocore::BionSlotId written_slot ) noexcept
     {
-        if ( !periodic_ckpt_req_.exchange( false, std::memory_order_acq_rel ) )
+        static_cast<void>( written_slot );
+        const bool ok = write_status.ok();
+        commit_or_discard_memory_remap( ok, ok, meta.generation_id, now_mono_ns(), meta.remap_prep_seq );
+        if ( !ok )
+        {
+            if ( meta.kind == BionCheckpointKind::Emergency )
+                emergency_retry_needed_.store( true, std::memory_order_release );
+            if ( meta.kind == BionCheckpointKind::Periodic )
+            {
+                if ( meta.run_emmc_backup )
+                    periodic_ckpt_backup_req_.store( true, std::memory_order_release );
+                periodic_retry_needed_.store( true, std::memory_order_release );
+            }
             return;
-        const bool want_backup = periodic_ckpt_backup_req_.exchange( false, std::memory_order_acq_rel );
-        bool wrote = false;
-        const Status ck_st = write_checkpoint_slot( wrote );
-        commit_or_discard_memory_remap( ck_st.ok(), wrote, ab_writer_.active_generation_id(), now_mono_ns() );
-        if ( !ck_st.ok() || !wrote )
+        }
+        if ( meta.kind == BionCheckpointKind::Emergency )
+        {
+            emergency_retry_needed_.store( false, std::memory_order_release );
+            emergency_ckpt_ack_.store( true, std::memory_order_release );
             return;
+        }
+        if ( meta.kind != BionCheckpointKind::Periodic )
+            return;
+        if ( !periodic_ckpt_backup_req_.load( std::memory_order_acquire ) )
+            periodic_retry_needed_.store( false, std::memory_order_release );
+        if ( meta.run_emmc_backup && core_ipc_.is_open() && wall_clock_synced_.load( std::memory_order_acquire ) )
+        {
+            ipc::CmdConsolidateEpisodes cmd {};
+            cmd.ts_mono_ns = now_mono_ns();
+            cmd.bion_generation_id = meta.generation_id;
+            cmd.backup_pages_per_step = kDefaultBackupPagesPerStep;
+            cmd.run_emmc_backup = 1u;
+            cmd.run_fts_optimize = 0u;
+            static_cast<void>( core_ipc_.push_consolidate_episodes( cmd ) );
+        }
         periodic_ckpt_count_.fetch_add( 1uLL, std::memory_order_release );
-        if ( !want_backup || !core_ipc_.is_open() || !wall_clock_synced_.load( std::memory_order_acquire ) )
+    }
+
+    void BioRuntimeStage::submit_async_checkpoint( const BionCheckpointKind kind,
+                                                   const uint64_t target_req_seq,
+                                                   const bool consume_backup ) noexcept
+    {
+        if ( faulted() || engine_.faulted() || !ckpt_worker_.ready_for_writes() )
             return;
-        ipc::CmdConsolidateEpisodes cmd {};
-        cmd.ts_mono_ns = now_mono_ns();
-        cmd.bion_generation_id = ab_writer_.active_generation_id();
-        cmd.backup_pages_per_step = kDefaultBackupPagesPerStep;
-        cmd.run_emmc_backup = 1u;
-        cmd.run_fts_optimize = 0u;
-        static_cast<void>( core_ipc_.push_consolidate_episodes( cmd ) );
+        std::vector<uint8_t>* const stage_buf = ckpt_worker_.try_acquire_stage_buffer();
+        if ( stage_buf == nullptr )
+            return;
+        const uint64_t gen_id = next_gen_id_ + 1uLL;
+        const uint64_t remap_seq = remap_prep_seq_atomic_.load( std::memory_order_acquire );
+        const uint64_t cap_mono = now_mono_ns();
+        const uint64_t ts_utc_ns = now_utc_ns();
+        const Status exp_st =
+            ( test_ckpt_export_fn_ != nullptr )
+                ? test_ckpt_export_fn_( gen_id, ts_utc_ns, *stage_buf, test_ckpt_export_ctx_ )
+                : engine_.export_bion_v15_locked_noalloc( gen_id, ts_utc_ns, *stage_buf );
+        if ( !exp_st.ok() )
+        {
+            last_export_fail_mono_ns_ = cap_mono;
+            ckpt_worker_.cancel_staging();
+            ckpt_worker_.record_export_failure( kind, gen_id, exp_st.code() );
+            return;
+        }
+        last_export_fail_mono_ns_ = 0uLL;
+        next_gen_id_ = gen_id;
+        BionCheckpointRequestMeta meta {};
+        meta.generation_id = gen_id;
+        meta.request_seq = target_req_seq;
+        meta.capture_mono_ns = cap_mono;
+        meta.remap_prep_seq = remap_seq;
+        meta.kind = kind;
+        if ( kind == BionCheckpointKind::Emergency )
+        {
+            last_submitted_emergency_seq_ = target_req_seq;
+            emergency_retry_needed_.store( false, std::memory_order_release );
+        }
+        if ( kind == BionCheckpointKind::Periodic )
+        {
+            last_submitted_periodic_seq_ = target_req_seq;
+            periodic_retry_needed_.store( false, std::memory_order_release );
+            meta.run_emmc_backup =
+                consume_backup ? periodic_ckpt_backup_req_.exchange( false, std::memory_order_acq_rel ) : false;
+        }
+        ckpt_worker_.publish_staged( meta );
+    }
+
+    // Note: export_retry_due() applies a shared export-failure backoff; after an export error,
+    // a subsequent emergency checkpoint request may wait up to retry_min_interval_ns before retrying.
+    void BioRuntimeStage::service_async_checkpoint_requests() noexcept
+    {
+        const uint64_t now_ns = now_mono_ns();
+        if ( !export_retry_due( now_ns ) )
+        {
+            return;
+        }
+        const uint64_t em_seq = emergency_ckpt_req_seq_.load( std::memory_order_acquire );
+        const bool em_new = ( em_seq > last_submitted_emergency_seq_ );
+        const bool em_retry = emergency_retry_needed_.load( std::memory_order_acquire );
+        if ( em_new || ( em_retry && ckpt_worker_.retry_due( now_ns ) ) )
+        {
+            submit_async_checkpoint( BionCheckpointKind::Emergency, em_seq, false );
+            return;
+        }
+        const uint64_t per_seq = periodic_ckpt_req_seq_.load( std::memory_order_acquire );
+        const bool per_new = ( per_seq > last_submitted_periodic_seq_ );
+        const bool per_retry = periodic_retry_needed_.load( std::memory_order_acquire );
+        if ( per_new || ( per_retry && ckpt_worker_.retry_due( now_ns ) ) )
+        {
+            submit_async_checkpoint( BionCheckpointKind::Periodic, per_seq, true );
+        }
     }
 
     float BioRuntimeStage::step_bio_once( const biocore::FastStepConfig& step_cfg,
@@ -1038,9 +1226,7 @@ namespace light_ai::app
         }
         if ( engine_.faulted() )
             faulted_.store( true, std::memory_order_release );
-        if ( emergency_ckpt_req_.exchange( false, std::memory_order_acq_rel ) && write_final_checkpoint().ok() )
-            emergency_ckpt_ack_.store( true, std::memory_order_release );
-        handle_periodic_checkpoint_request();
+        service_async_checkpoint_requests();
         return step_wall_ms;
     }
 
@@ -1162,7 +1348,7 @@ namespace light_ai::app
     {
         if ( run_emmc_backup )
             periodic_ckpt_backup_req_.store( true, std::memory_order_release );
-        periodic_ckpt_req_.store( true, std::memory_order_release );
+        periodic_ckpt_req_seq_.fetch_add( 1uLL, std::memory_order_acq_rel );
     }
 
     bool BioRuntimeStage::poll_periodic_checkpoint_if_due( const uint64_t now_mono ) noexcept
@@ -1202,60 +1388,26 @@ namespace light_ai::app
 
     Status BioRuntimeStage::write_final_checkpoint() noexcept
     {
-        bool wrote = false;
-        return write_checkpoint_slot( wrote );
-    }
-
-    Status BioRuntimeStage::write_checkpoint_slot( bool& out_wrote ) noexcept
-    {
-        out_wrote = false;
-        if ( faulted() || engine_.faulted() || !ab_writer_.ready_for_writes() )
+        if ( faulted() || engine_.faulted() || !ckpt_worker_.ready_for_writes() )
             return {};
-        const uint64_t next_gen = ab_writer_.active_generation_id() + 1uLL;
-        biocore::BionSlotId written_slot = biocore::BionSlotId::None;
-        try
-        {
-            const Status exp_st = engine_.export_bion_v15_locked( next_gen, now_utc_ns(), bion_export_buf_ );
-            if ( !exp_st.ok() )
-                return exp_st;
-            const uint8_t* write_ptr = bion_export_buf_.data();
-            std::size_t write_len = bion_export_buf_.size();
-            if ( active_bion_format_ == bion::BionFormatTag::V16 )
-            {
-                bion::Tier1SectionBlobs blobs {};
-                blobs.csr_data = tier1_raw_sections_[0].empty() ? nullptr : tier1_raw_sections_[0].data();
-                blobs.csr_bytes = tier1_raw_sections_[0].size();
-                blobs.adex_data = tier1_raw_sections_[1].empty() ? nullptr : tier1_raw_sections_[1].data();
-                blobs.adex_bytes = tier1_raw_sections_[1].size();
-                blobs.shadow_data = tier1_raw_sections_[2].empty() ? nullptr : tier1_raw_sections_[2].data();
-                blobs.shadow_bytes = tier1_raw_sections_[2].size();
-                const Status rw_st = bion::rewrap_v15_to_v16_preserving_flags_noalloc(
-                    bion_export_buf_.data(), bion_export_buf_.size(), blobs, tier1_section_flags_, v16_scratch_buf_,
-                    v16_reexport_buf_ );
-                if ( !rw_st.ok() )
-                    return rw_st;
-                write_ptr = v16_reexport_buf_.data();
-                write_len = v16_reexport_buf_.size();
-            }
-            const Status wr_st = ab_writer_.write_next_slot( write_ptr, write_len, written_slot );
-            if ( !wr_st.ok() )
-                return wr_st;
-            out_wrote = true;
-        }
-        catch ( const std::exception& )
-        {
-            return make_status( Errc::NoMemory, "bio_runtime: exception during final .bion export" );
-        }
+        const uint64_t gen_id = std::max( next_gen_id_, ckpt_worker_.active_generation_id() ) + 1uLL;
+        const uint64_t remap_seq = remap_prep_seq_atomic_.load( std::memory_order_acquire );
+        const Status exp_st = engine_.export_bion_v15_locked( gen_id, now_utc_ns(), bion_export_buf_ );
+        if ( !exp_st.ok() )
+            return exp_st;
+        next_gen_id_ = gen_id;
+        BionCheckpointRequestMeta meta {};
+        meta.generation_id = gen_id;
+        meta.request_seq = 0uLL;
+        meta.capture_mono_ns = now_mono_ns();
+        meta.remap_prep_seq = remap_seq;
+        meta.kind = BionCheckpointKind::Final;
+        meta.run_emmc_backup = false;
+        const Status wr_st = ckpt_worker_.submit_and_wait( meta, bion_export_buf_ );
+        if ( !wr_st.ok() )
+            return wr_st;
         publish_snapshot(
             now_mono_ns(), last_inject_ns_, last_step_wall_ms_, last_da_stdp_gate_, biocore::FastStepConfig {} );
-        try
-        {
-            log_.info() << "bio: checkpointed .bion v" << static_cast<unsigned>( active_bion_format_ ) << " generation "
-                        << next_gen << " to slot " << static_cast<unsigned>( written_slot ) << '\n';
-        }
-        catch ( const std::exception& )
-        {
-        }
         return {};
     }
 
@@ -1265,10 +1417,11 @@ namespace light_ai::app
             return {};
         shutdown_done_ = true;
 
-        // 1. Stop RT bio loop before draining post-mortem or writing final .bion checkpoint.
+        // 1. Stop RT bio loop, then wait for any in-flight async checkpoint write to finish.
         local_stop_.store( true, std::memory_order_release );
         rt_thread_.join();
         running_.store( false, std::memory_order_release );
+        ckpt_worker_.wait_idle();
 
         // 2. Drain any staged quarantined post-mortem snapshot off the RT path.
         Status final_st {};
@@ -1291,10 +1444,12 @@ namespace light_ai::app
                 final_st = pm_st;
         }
 
-        // 3. Write final atomic .bion A/B checkpoint (skipped if engine is faulted).
+        // 3. Write final atomic .bion A/B checkpoint via worker (skipped if engine is faulted),
+        //    then stop and join the checkpoint worker thread before closing IPC/SHM.
         const Status ckpt_st = write_final_checkpoint();
         if ( !ckpt_st.ok() && final_st.ok() )
             final_st = ckpt_st;
+        ckpt_worker_.stop();
 
         // 4. Atomically mark bridge not ready, discard/clear under single lock, and close IPC/SHM.
         {
@@ -1429,6 +1584,9 @@ namespace light_ai::app
         }
         staged_remap_count_ = static_cast<uint32_t>( count );
         memory_remap_staged_ = true;
+        ++remap_prep_seq_;
+        staged_remap_prep_seq_ = remap_prep_seq_;
+        remap_prep_seq_atomic_.store( remap_prep_seq_, std::memory_order_release );
         return {};
     }
 
@@ -1471,7 +1629,8 @@ namespace light_ai::app
     void BioRuntimeStage::commit_or_discard_memory_remap( const bool ckpt_ok,
                                                           const bool wrote,
                                                           const uint64_t gen_id,
-                                                          const uint64_t mono_ns ) noexcept
+                                                          const uint64_t mono_ns,
+                                                          const uint64_t snap_remap_prep_seq ) noexcept
     {
         const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
         if ( memory_bridge_.empty() )
@@ -1480,7 +1639,7 @@ namespace light_ai::app
             memory_remap_staged_ = false;
             return;
         }
-        if ( !memory_remap_staged_ )
+        if ( !memory_remap_staged_ || snap_remap_prep_seq < staged_remap_prep_seq_ )
             return;
         if ( !ckpt_ok || !wrote )
         {
@@ -1510,7 +1669,7 @@ namespace light_ai::app
             remap_has_committed_.store( true, std::memory_order_release );
             remap_publish_pending_.store( true, std::memory_order_release );
             if ( publish_committed_memory_remap_locked( mono_ns ) )
-                last_remap_voice_epoch_.store( last_seen_voice_epoch_, std::memory_order_release );
+                last_remap_voice_epoch_.store( last_seen_voice_epoch_.load( std::memory_order_acquire ), std::memory_order_release );
         }
     }
 

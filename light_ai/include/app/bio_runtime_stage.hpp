@@ -16,7 +16,9 @@
 #include <type_traits>
 #include <vector>
 
+#include "app/bion_checkpoint_worker.hpp"
 #include "app/memory_index_bridge.hpp"
+#include "app/sleep_activity_detector.hpp"
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_engine.hpp"
 #include "biocore/bion_ab_writer.hpp"
@@ -131,6 +133,8 @@ namespace light_ai::app
     static_assert( offsetof( SbfCommandInput, seq ) == 0u );
     static_assert( std::is_trivially_copyable_v<SbfCommandInput> );
 
+    struct BioRuntimeStageTestPeer;
+
     class BioRuntimeStage : private NonMovable<BioRuntimeStage>
     {
     public:
@@ -200,7 +204,48 @@ namespace light_ai::app
         bool poll_periodic_checkpoint_if_due( uint64_t now_mono_ns ) noexcept;
         void request_periodic_checkpoint( bool run_emmc_backup ) noexcept;
         bool thermal_frozen() const noexcept { return thermal_freeze_idle_.load( std::memory_order_acquire ); }
-        void request_emergency_checkpoint() noexcept { emergency_ckpt_req_.store( true, std::memory_order_release ); }
+        void request_emergency_checkpoint() noexcept
+        {
+            emergency_ckpt_req_seq_.fetch_add( 1uLL, std::memory_order_acq_rel );
+        }
+        void note_activity( uint64_t mono_ns ) noexcept;
+        uint64_t last_activity_mono_ns() const noexcept
+        {
+            return last_activity_mono_ns_.load( std::memory_order_acquire );
+        }
+        // Test-only hook (call before init()) to inject disk latency or I/O errors into the async worker.
+        using BionExportHookFn = Status ( * )( uint64_t gen_id,
+                                               uint64_t timestamp_utc_ns,
+                                               std::vector<uint8_t>& out_bytes,
+                                               void* ctx ) noexcept;
+        // Test-only hook (call before init()) to inject export failures on the RT thread.
+        void set_checkpoint_export_hook_for_test( BionExportHookFn fn, void* ctx ) noexcept
+        {
+            test_ckpt_export_fn_ = fn;
+            test_ckpt_export_ctx_ = ctx;
+        }
+        uint64_t checkpoint_exports_failed() const noexcept { return ckpt_worker_.export_failed_count(); }
+        std::size_t checkpoint_stage_buffer_capacity( const std::size_t slot ) const noexcept
+        {
+            return ckpt_worker_.stage_buffer_capacity( slot );
+        }
+        const uint8_t* checkpoint_stage_buffer_data( const std::size_t slot ) const noexcept
+        {
+            return ckpt_worker_.stage_buffer_data( slot );
+        }
+        void set_checkpoint_write_hook_for_test( BionSlotWriteFn fn,
+                                                 void* ctx,
+                                                 uint64_t retry_min_interval_ns = 500000000uLL ) noexcept
+        {
+            test_ckpt_write_fn_ = fn;
+            test_ckpt_write_ctx_ = ctx;
+            test_ckpt_retry_interval_ns_ = retry_min_interval_ns;
+        }
+        uint64_t checkpoint_writes_failed() const noexcept { return ckpt_worker_.failed_count(); }
+        bool checkpoint_worker_busy() const noexcept { return ckpt_worker_.is_busy(); }
+        void handle_checkpoint_write_done( const BionCheckpointRequestMeta& meta,
+                                           const Status& write_status,
+                                           biocore::BionSlotId written_slot ) noexcept;
         bool consume_emergency_checkpoint_ack() noexcept { return emergency_ckpt_ack_.exchange( false, std::memory_order_acq_rel ); }
         uint64_t slow_stdp_runs() const noexcept { return slow_stdp_runs_.load( std::memory_order_acquire ); }
         uint64_t periodic_checkpoints_completed() const noexcept
@@ -233,9 +278,9 @@ namespace light_ai::app
             return last_sbf_coincidence_.load( std::memory_order_acquire );
         }
         bion::BionFormatTag active_bion_format() const noexcept { return active_bion_format_; }
-        // Control-thread / post-shutdown read-only accessors (never mutated by the RT loop).
-        biocore::BionSlotId active_bion_slot() const noexcept { return ab_writer_.active_slot(); }
-        uint64_t active_bion_generation() const noexcept { return ab_writer_.active_generation_id(); }
+        // Thread-safe atomic accessors backed by BionCheckpointWorker (ab_writer_ owned exclusively by worker).
+        biocore::BionSlotId active_bion_slot() const noexcept { return ckpt_worker_.active_slot(); }
+        uint64_t active_bion_generation() const noexcept { return ckpt_worker_.active_generation_id(); }
         const std::string& last_postmortem_path() const noexcept { return last_pm_path_; }
 
         // MemoryIndexBridge (0 libsqlite3 in light_ai): episode registration, trust/modality lookup,
@@ -264,8 +309,14 @@ namespace light_ai::app
         }
 
     private:
+        friend struct BioRuntimeStageTestPeer;
+
         Status open_telemetry_shm() noexcept;
         void close_telemetry_shm() noexcept;
+        void cleanup_init_resources() noexcept;
+        Status start_checkpoint_worker();
+        void reserve_checkpoint_buffers();
+        bool export_retry_due( uint64_t now_mono_ns ) const noexcept;
         Status recover_bion_snapshot( const biocore::BionRecoveryResult& rec,
                                       bool& out_has_horizon,
                                       bion::BionHorizonContract& out_horizon );
@@ -276,8 +327,10 @@ namespace light_ai::app
                              std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
                              std::array<float, kMaxSensorySpikes>& cur_buf,
                              bool& out_step_ok ) noexcept;
-        void handle_periodic_checkpoint_request() noexcept;
-        Status write_checkpoint_slot( bool& out_wrote ) noexcept;
+        void service_async_checkpoint_requests() noexcept;
+        void submit_async_checkpoint( BionCheckpointKind kind,
+                                      uint64_t target_req_seq,
+                                      bool consume_backup ) noexcept;
         void sleep_until_monotonic_ns( uint64_t target_ns ) noexcept;
         void run_rt_loop() noexcept;
         std::size_t read_sanitized_spikes( uint16_t active_neurons,
@@ -286,7 +339,11 @@ namespace light_ai::app
         void record_rt_jitter_ms( float wake_jitter_ms ) noexcept;
         biocore::FastStepConfig make_tick_step_config( uint64_t mono_ns, bool& out_slow_stdp_due ) const noexcept;
         void init_memory_bridge();
-        void commit_or_discard_memory_remap( bool ckpt_ok, bool wrote, uint64_t gen_id, uint64_t mono_ns ) noexcept;
+        void commit_or_discard_memory_remap( bool ckpt_ok,
+                                             bool wrote,
+                                             uint64_t gen_id,
+                                             uint64_t mono_ns,
+                                             uint64_t snap_remap_prep_seq ) noexcept;
         void poll_memory_remap_ipc( uint64_t mono_ns, uint32_t voice_epoch ) noexcept;
         void clear_memory_bridge_buffers() noexcept;
         bool publish_committed_memory_remap_locked( uint64_t mono_ns ) noexcept;
@@ -315,10 +372,15 @@ namespace light_ai::app
         biocore::CpuNeonFp64Backend backend_ {};
         biocore::BioEngine engine_ {};
         biocore::BionAbWriter ab_writer_;
+        BionExportHookFn test_ckpt_export_fn_ = nullptr;
+        void* test_ckpt_export_ctx_ = nullptr;
+        uint64_t last_export_fail_mono_ns_ = 0uLL;
+        BionSlotWriteFn test_ckpt_write_fn_ = nullptr;
+        void* test_ckpt_write_ctx_ = nullptr;
+        uint64_t test_ckpt_retry_interval_ns_ = 500000000uLL;
         bion::BionFormatTag active_bion_format_ = bion::BionFormatTag::Unknown;
         std::vector<uint8_t> bion_export_buf_ {};
-        std::vector<uint8_t> v16_reexport_buf_ {};
-        std::vector<uint8_t> v16_scratch_buf_ {};
+        std::size_t v16_reserve_bytes_ = 0u;
         std::array<std::vector<uint8_t>, 3> tier1_raw_sections_ {};
         std::array<uint32_t, 3> tier1_section_flags_ {};
         ipc::SeqlockBox<VisionTelemetryInput> vision_box_ {};
@@ -329,6 +391,7 @@ namespace light_ai::app
         sys::CoreIpcShmHost core_ipc_ {};
         void* shm_map_ = nullptr;
         std::size_t shm_bytes_ = 0u;
+        BionCheckpointWorker ckpt_worker_ {};
         JoiningThread rt_thread_ {};
         std::atomic<bool> local_stop_ { false };
         std::atomic<bool> running_ { false };
@@ -337,7 +400,9 @@ namespace light_ai::app
         std::atomic<bool> sleep_deferred_rtc_ { true };
         std::atomic<uint8_t> thermal_level_ { 0u };
         std::atomic<bool> thermal_freeze_idle_ { false };
-        std::atomic<bool> emergency_ckpt_req_ { false };
+        std::atomic<uint64_t> emergency_ckpt_req_seq_ { 0uLL };
+        std::atomic<bool> emergency_retry_needed_ { false };
+        uint64_t last_submitted_emergency_seq_ = 0uLL;
         std::atomic<bool> emergency_ckpt_ack_ { false };
         std::atomic<uint64_t> ticks_completed_ { 0uLL };
         std::atomic<uint64_t> snapshots_published_ { 0uLL };
@@ -363,7 +428,7 @@ namespace light_ai::app
         std::atomic<float> last_sbf_coincidence_ { 0.0f };
         uint32_t last_sbf_cmd_seq_ = 0u;
         uint64_t last_consumed_spike_capture_ns_ = 0uLL;
-        uint32_t last_seen_voice_epoch_ = 0u;
+        std::atomic<uint32_t> last_seen_voice_epoch_ { 0u };
         uint32_t sr_popped_ = 0u;
         uint32_t sr_accepted_ = 0u;
         uint32_t sr_clamped_ = 0u;
@@ -377,12 +442,14 @@ namespace light_ai::app
         uint64_t last_slow_stdp_ns_ = 0uLL;
         uint32_t last_voice_dialog_fsm_ = 0u;
         bool voice_alive_cached_ = false;
-        uint32_t last_seen_kws_seq_ = 0u;
-        bool kws_seq_seeded_ = false;
+        VoiceActivityDetector voice_activity_ {};
         std::atomic<uint64_t> last_activity_mono_ns_ { 0uLL };
         std::atomic<uint64_t> slow_stdp_runs_ { 0uLL };
-        std::atomic<bool> periodic_ckpt_req_ { false };
+        std::atomic<uint64_t> periodic_ckpt_req_seq_ { 0uLL };
         std::atomic<bool> periodic_ckpt_backup_req_ { false };
+        std::atomic<bool> periodic_retry_needed_ { false };
+        uint64_t last_submitted_periodic_seq_ = 0uLL;
+        uint64_t next_gen_id_ = 0uLL;
         std::atomic<uint64_t> periodic_ckpt_count_ { 0uLL };
         uint64_t last_periodic_ckpt_ns_ = 0uLL;
         std::atomic<int64_t> last_sleep_day_id_ { -1LL };
@@ -398,6 +465,9 @@ namespace light_ai::app
         std::atomic<uint32_t> last_remap_voice_epoch_ { 0u };
         bool memory_bridge_ready_ = false;
         bool memory_remap_staged_ = false;
+        uint64_t remap_prep_seq_ = 0uLL;
+        uint64_t staged_remap_prep_seq_ = 0uLL;
+        std::atomic<uint64_t> remap_prep_seq_atomic_ { 0uLL };
         std::atomic<bool> remap_publish_pending_ { false };
         std::atomic<bool> remap_has_committed_ { false };
         std::atomic<uint64_t> remap_commits_ { 0uLL };

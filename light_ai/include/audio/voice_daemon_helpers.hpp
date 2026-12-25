@@ -196,4 +196,11 @@ std::size_t drain_voice_capture_frames( PopFn&& pop_frame,
     return drained;
 }
 
+// Checks whether all three paired eMMC backup flags (--bio-state-dir, --bio-backup-dir, --episodic-db)
+// are configured. If any flag is missing, logs one warning listing the missing keys and returns false.
+bool validate_voice_backup_config( const VoiceDaemonConfig& cfg, const Log& log ) noexcept;
+
+// Applies an explicit --kws-model CLI value; rejects empty strings so omitted vs empty are distinct.
+bool apply_voice_kws_model_option( std::string_view value, VoiceNpuConfig& cfg );
+
 }  // namespace light_ai::audio

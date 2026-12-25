@@ -124,8 +124,10 @@ namespace
 
     // Computes normalized BT.601 luma from the active letterbox region of view.tensor
     // using read-only DMA_BUF_IOCTL_SYNC and per-row cache_drop on the 8 sampled rows.
-    float sample_frame_luma( const FrameView& view ) noexcept
+    float sample_frame_luma( const FrameView& view, bool* const out_valid = nullptr ) noexcept
     {
+        if ( out_valid != nullptr )
+            *out_valid = false;
         const TensorRef& tn = view.tensor;
         const LbGeom& lb = view.lb;
         if ( tn.data == nullptr || tn.size < 3u || tn.stride_bytes < 3u )
@@ -156,6 +158,8 @@ namespace
             const std::size_t row_off = static_cast<std::size_t>( y ) * stride + roi_x_off;
             dma::cache_drop( base + row_off, roi_row_bytes );
         }
+        if ( out_valid != nullptr )
+            *out_valid = true;
         return light_ai::vision::estimate_rgb888_luma_sparse( base, size, stride, lb.left, lb.top, lb.w, lb.h, 0.5f );
     }
 
@@ -266,7 +270,8 @@ Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
   , bio_( cfg_.bio, stop_, log_ )
 {
     t_.set_pool( pool_.size() );
-    (void)thermal_gov_.init();
+    if ( const Status th_st = thermal_gov_.init(); !th_st.ok() )
+        log_.warn() << "thermal: init failed (maintenance continues without thermal governor): " << th_st << '\n';
 
     const RknnEngine& eng = pool_.engine( 0 );
     validate_yolo_model( eng, log_ );
@@ -338,7 +343,7 @@ void Pipeline::init_vision_stages( const int model_w, const int model_h ) noexce
     }
 }
 
-void Pipeline::step_foa_from_frame( const FrameView& view, const int64_t pub_now_us ) noexcept
+void Pipeline::step_foa_from_frame( const FrameView& view, const int64_t pub_now_us, const float frame_luma ) noexcept
 {
     if ( !foa_enabled_ || view.src_idx != 0 || pub_now_us <= 0 || view.src_w <= 0 || view.src_h <= 0 )
         return;
@@ -351,7 +356,7 @@ void Pipeline::step_foa_from_frame( const FrameView& view, const int64_t pub_now
     in.now_us = now_u64;
     // Telemetry-only post-inference FOA step (consumes current-frame YOLO detections/tracks;
     // pre-inference RGA foveated cropping awaits Y8 retina wiring in PR-INT-*).
-    in.frame_luma = sample_frame_luma( view );
+    in.frame_luma = frame_luma;
     in.npu_overloaded = pool_.full();
     in.has_cycle_latency = ( view.cap_us > 0 && pub_now_us >= view.cap_us );
     in.cycle_latency_ms = in.has_cycle_latency ? static_cast<double>( pub_now_us - view.cap_us ) / 1000.0 : 0.0;
@@ -416,6 +421,8 @@ void Pipeline::reset_source( int src ) noexcept
     analytics_.reset_source_analytics( src );
     output_.reset_source( src );
     perf_.source_reset( src );
+    if ( src >= 0 )
+        visual_activity_.reset_source( static_cast<std::size_t>( src ) );
 }
 
 void Pipeline::drain_done_slots( int& ok ) noexcept
@@ -480,19 +487,11 @@ void Pipeline::sync_and_orient( int src, int fd_src, int& ok ) noexcept
         reset_source( src );
 }
 
-void Pipeline::poll_thermal_if_due( const PerfClock::time_point now ) noexcept
+void Pipeline::poll_thermal_step( const uint64_t mono_ns ) noexcept
 {
-    if ( !thermal_gov_.initialized() )
-        return;
-    if ( bio_.enabled() && bio_.consume_emergency_checkpoint_ack() )
-        thermal_gov_.ack_emergency_checkpoint();
-    if ( thermal_polled_ && ms_between( last_thermal_poll_, now ) < 1000.0 )
-        return;
-    last_thermal_poll_ = now;
-    thermal_polled_ = true;
-    const uint64_t mono_ns = static_cast<uint64_t>( std::max<int64_t>( 0, steady_us( now ) ) ) * 1000uLL;
     const core::ThermalAction act = thermal_gov_.poll_once( mono_ns );
     last_thermal_action_ = act;
+    thermal_polled_ = true;
     if ( act.level_changed )
     {
         try
@@ -504,20 +503,43 @@ void Pipeline::poll_thermal_if_due( const PerfClock::time_point now ) noexcept
         }
         catch ( const std::exception& ) {}
     }
-    if ( bio_.enabled() )
-    {
-        const uint32_t rss_kib = read_self_rss_kib();
-        if ( rss_kib > 0u )
-            bio_.set_rss_kib( rss_kib );
-        bio_.note_thermal_action( act, thermal_gov_.last_sample() );
-        if ( act.request_bion_checkpoint )
-            bio_.request_emergency_checkpoint();
-        static_cast<void>( bio_.poll_periodic_checkpoint_if_due( mono_ns ) );
-        struct timespec wall_ts {};
-        const int64_t epoch_sec =
-            ( ::clock_gettime( CLOCK_REALTIME, &wall_ts ) == 0 ) ? static_cast<int64_t>( wall_ts.tv_sec ) : 0LL;
-        static_cast<void>( bio_.poll_nightly_sleep_if_due( epoch_sec, mono_ns ) );
-    }
+    if ( !bio_.enabled() )
+        return;
+    bio_.note_thermal_action( act, thermal_gov_.last_sample() );
+    if ( act.request_bion_checkpoint )
+        bio_.request_emergency_checkpoint();
+}
+
+void Pipeline::poll_bio_maintenance_step( const uint64_t mono_ns, light_ai::app::MaintenanceInputs& min_in ) noexcept
+{
+    const uint32_t rss_kib = read_self_rss_kib();
+    if ( rss_kib > 0u )
+        bio_.set_rss_kib( rss_kib );
+    min_in.thermal_frozen = last_thermal_action_.freeze_biocore_idle;
+    if ( !light_ai::app::can_run_non_emergency_bio_ops( min_in ) )
+        return;
+    static_cast<void>( bio_.poll_periodic_checkpoint_if_due( mono_ns ) );
+    struct timespec wall_ts {};
+    const int64_t epoch_sec =
+        ( ::clock_gettime( CLOCK_REALTIME, &wall_ts ) == 0 ) ? static_cast<int64_t>( wall_ts.tv_sec ) : 0LL;
+    static_cast<void>( bio_.poll_nightly_sleep_if_due( epoch_sec, mono_ns ) );
+}
+
+void Pipeline::poll_maintenance_if_due( const PerfClock::time_point now ) noexcept
+{
+    if ( thermal_gov_.initialized() && bio_.enabled() && bio_.consume_emergency_checkpoint_ack() )
+        thermal_gov_.ack_emergency_checkpoint();
+    const uint64_t mono_ns = static_cast<uint64_t>( std::max<int64_t>( 0, steady_us( now ) ) ) * 1000uLL;
+    light_ai::app::MaintenanceInputs min_in {};
+    min_in.now_mono_ns = mono_ns;
+    min_in.thermal_initialized = thermal_gov_.initialized();
+    min_in.thermal_frozen = last_thermal_action_.freeze_biocore_idle;
+    min_in.bio_enabled = bio_.enabled();
+    const light_ai::app::MaintenanceActions due = maint_sched_.poll_if_due( min_in );
+    if ( due.run_thermal_poll )
+        poll_thermal_step( mono_ns );
+    if ( due.run_bio_maintenance )
+        poll_bio_maintenance_step( mono_ns, min_in );
 }
 
 bool Pipeline::should_pace_thermal( const PerfClock::time_point now, int& ok ) noexcept
@@ -552,7 +574,7 @@ PerfClock::time_point Pipeline::common_perf() noexcept
 {
     const auto now = clk::now();
     watchdog_.ping_if_healthy( !bio_.faulted(), now );
-    poll_thermal_if_due( now );
+    poll_maintenance_if_due( now );
     sample_rt_faults_if_due( perf_, now );
     return now;
 }
@@ -714,6 +736,36 @@ Status Pipeline::run()
     return fatal_st;
 }
 
+void Pipeline::note_bio_vision_activity( const FrameView& view,
+                                         const int64_t pub_now_us,
+                                         const float frame_luma,
+                                         const bool luma_valid ) noexcept
+{
+    const core::VisionTelemetrySummary vis = vision_telem_.record_frame( view.cap_us, pub_now_us );
+    if ( view.src_idx >= 0 )
+    {
+        const TrajList& trajs = analytics_.trajs();
+        const std::size_t traj_n =
+            ( trajs.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( trajs.n ), trajs.d.size() ) : 0u;
+        const light_ai::app::VisualActivityResult vact = visual_activity_.observe(
+            static_cast<std::size_t>( view.src_idx ), trajs.d.data(), traj_n, view.src_w, view.src_h, frame_luma,
+            luma_valid );
+        if ( vact.active )
+        {
+            const uint64_t act_ns = ( view.cap_us > 0 )
+                                        ? ( static_cast<uint64_t>( view.cap_us ) * 1000uLL )
+                                        : ( static_cast<uint64_t>( std::max<int64_t>( 0, pub_now_us ) ) * 1000uLL );
+            bio_.note_activity( act_ns );
+        }
+    }
+    if ( view.cap_us <= 0 )
+        return;
+    const uint64_t cap_ns = static_cast<uint64_t>( view.cap_us ) * 1000uLL;
+    bio_.note_vision_frame( cap_ns, vis.dropped_frames, vis.stale_frames, vis.vision_to_brain_p99_ms, foa_clamp_events_,
+                            vis.vision_fps );
+    encode_and_push_vision_spikes( view, cap_ns );
+}
+
 int Pipeline::publish_oldest() noexcept
 {
     if ( !pool_.collect( res_ ) )
@@ -739,20 +791,13 @@ int Pipeline::publish_oldest() noexcept
         const int64_t pub_now_us = steady_us( clk::now() );
         if ( res_.job.dq_us >= 0 && pub_now_us >= res_.job.dq_us )
             perf_.publish_latency( res_.job.src_idx, static_cast<double>( pub_now_us - res_.job.dq_us ) / 1000.0 );
-        step_foa_from_frame( view, pub_now_us );
+        bool luma_valid = false;
+        const float frame_luma = ( foa_enabled_ || bio_.enabled() ) ? sample_frame_luma( view, &luma_valid ) : 0.5f;
+        step_foa_from_frame( view, pub_now_us, frame_luma );
         enc_ms = output_.publish_frame( res_.job.frame, view, analytics_.dets(), analytics_.trajs(),
                                         analytics_.tracker( res_.job.src_idx ), sources_.size(), defer_enc );
         if ( bio_.enabled() )
-        {
-            const core::VisionTelemetrySummary vis = vision_telem_.record_frame( view.cap_us, pub_now_us );
-            if ( view.cap_us > 0 )
-            {
-                const uint64_t cap_ns = static_cast<uint64_t>( view.cap_us ) * 1000uLL;
-                bio_.note_vision_frame( cap_ns, vis.dropped_frames, vis.stale_frames, vis.vision_to_brain_p99_ms,
-                                        foa_clamp_events_, vis.vision_fps );
-                encode_and_push_vision_spikes( view, cap_ns );
-            }
-        }
+            note_bio_vision_activity( view, pub_now_us, frame_luma, luma_valid );
     }
     if ( !res_.npu_ok )
         vision_telem_.note_drop();

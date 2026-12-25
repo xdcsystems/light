@@ -591,6 +591,87 @@ namespace
         CHECK( t, rejected( { "--bio-checkpoint-interval-sec", "4294967296" } ) );
         CHECK( t, rejected( { "--bio-sleep-min-inactivity-sec", "+" } ) );
     }
+
+    // The registry: lookup by full name, usage lists every option once.
+    void check_option_registry( TestRun& t )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const OptionRegistry reg( log );
+        CHECK( t, reg.find( "--pool" ) != nullptr && reg.find( "--pool" )->opt.needs_value );
+        CHECK( t, reg.find( "--net" ) != nullptr && !reg.find( "--net" )->opt.needs_value );
+        CHECK( t, reg.find( "--poo" ) == nullptr && reg.find( "pool" ) == nullptr && reg.find( "" ) == nullptr );
+        std::ostringstream usage;
+        reg.print_usage( usage );
+        const std::string text = usage.str();
+        int lines = 0;
+        for ( const char ch : text )
+            lines += ( ch == '\n' ) ? 1 : 0;
+        CHECK( t, lines == 2 + OptionRegistry::kOptionCount );
+        CHECK( t, text.find( "  --net-src <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --cpu-draw - " ) != std::string::npos );
+        CHECK( t, text.find( "  --label-lang <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --log-level <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --rtsp-jitter-ms <value> - " ) != std::string::npos );
+        CHECK( t, text.find( "  --rtsp-transport <value> - " ) != std::string::npos );
+    }
+
+    // Config file: flat key = value through the same registry; '_' and '-' are equivalent.
+    void check_config_file( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        {
+            const TempIni ini( "frames = 50\nnet = true\nnet_port = 4321\n--conf = 0.6\ndevice = /dev/video5\n" );
+            Cli cli;
+            CHECK( t, parse( cli, { "--config", ini.path() } ) == Status::Run );
+            const Config& c = cli.config();
+            CHECK( t, c.frames == 50 && c.stream.enabled && c.stream.port == 4321 );
+            CHECK_NEAR( t, c.infer.conf_thr, 0.6f, 1e-6f );
+            CHECK( t, c.sources.size() == 1 && c.sources[0].uri == "/dev/video5" );
+
+            // Precedence: defaults < config file < CLI; CLI sources replace the file's sources.
+            Cli over;
+            CHECK( t, parse( over, { "--frames", "7", "--config", ini.path(), "--device", "/dev/video9" } ) == Status::Run );
+            CHECK( t, over.config().frames == 7 && over.config().stream.port == 4321 );
+            CHECK( t, over.config().sources.size() == 1 && over.config().sources[0].uri == "/dev/video9" );
+        }
+        // PR-FIX-06c: underscore INI forms for bio_sleep_scheduler and bio_checkpoint_interval_sec.
+        {
+            Cli def_bio;
+            CHECK( t, parse( def_bio, {} ) == Status::Run );
+            CHECK( t, !def_bio.config().bio.sleep_scheduler_enabled );
+            CHECK_EQ( t, def_bio.config().bio.checkpoint_interval_sec, 0u );
+
+            const TempIni bio_ini( "bio_sleep_scheduler = true\nbio_checkpoint_interval_sec = 3600\n" );
+            Cli bio_cli;
+            CHECK( t, parse( bio_cli, { "--config", bio_ini.path() } ) == Status::Run );
+            CHECK( t, bio_cli.config().bio.sleep_scheduler_enabled );
+            CHECK_EQ( t, bio_cli.config().bio.checkpoint_interval_sec, 3600u );
+        }
+        check_ini_src_rot( t );
+        {
+            const TempIni unknown_key( "no_such_key = 1\n" );
+            CHECK( t, rejected( { "--config", unknown_key.path() } ) );
+        }
+        {
+            const TempIni section( "[net]\nport = 1\n" );
+            CHECK( t, rejected( { "--config", section.path() } ) );
+        }
+        {
+            const TempIni flag_off( "net = false\n" );  // a file can only turn a flag on
+            CHECK( t, rejected( { "--config", flag_off.path() } ) );
+        }
+        {
+            const TempIni bad_value( "pool = 4\n" );
+            CHECK( t, rejected( { "--config", bad_value.path() } ) );
+        }
+        {
+            const TempIni nested( "config = other.ini\n" );
+            CHECK( t, rejected( { "--config", nested.path() } ) );
+        }
+        CHECK( t, rejected( { "--config", "light_ai_tests_missing.ini" } ) );
+    }
 }  // namespace
 
 void test_config( TestRun& t )
@@ -696,66 +777,6 @@ void test_config( TestRun& t )
         CHECK( t, parse( cli, { "--no-such-option", "--config", "missing.ini", "--help" } ) == Status::Help );
     }
 
-    // The registry: lookup by full name, usage lists every option once.
-    {
-        std::ostringstream out;
-        std::ostringstream err;
-        const Log log( out, err );
-        const OptionRegistry reg( log );
-        CHECK( t, reg.find( "--pool" ) != nullptr && reg.find( "--pool" )->opt.needs_value );
-        CHECK( t, reg.find( "--net" ) != nullptr && !reg.find( "--net" )->opt.needs_value );
-        CHECK( t, reg.find( "--poo" ) == nullptr && reg.find( "pool" ) == nullptr && reg.find( "" ) == nullptr );
-        std::ostringstream usage;
-        reg.print_usage( usage );
-        const std::string text = usage.str();
-        int lines = 0;
-        for ( const char ch : text )
-            lines += ( ch == '\n' ) ? 1 : 0;
-        CHECK( t, lines == 2 + OptionRegistry::kOptionCount );
-        CHECK( t, text.find( "  --net-src <value> - " ) != std::string::npos );
-        CHECK( t, text.find( "  --cpu-draw - " ) != std::string::npos );
-        CHECK( t, text.find( "  --label-lang <value> - " ) != std::string::npos );
-        CHECK( t, text.find( "  --log-level <value> - " ) != std::string::npos );
-        CHECK( t, text.find( "  --rtsp-jitter-ms <value> - " ) != std::string::npos );
-        CHECK( t, text.find( "  --rtsp-transport <value> - " ) != std::string::npos );
-    }
-    // Config file: flat key = value through the same registry; '_' and '-' are equivalent.
-    {
-        const TempIni ini( "frames = 50\nnet = true\nnet_port = 4321\n--conf = 0.6\ndevice = /dev/video5\n" );
-        Cli cli;
-        CHECK( t, parse( cli, { "--config", ini.path() } ) == Status::Run );
-        const Config& c = cli.config();
-        CHECK( t, c.frames == 50 && c.stream.enabled && c.stream.port == 4321 );
-        CHECK_NEAR( t, c.infer.conf_thr, 0.6f, 1e-6f );
-        CHECK( t, c.sources.size() == 1 && c.sources[0].uri == "/dev/video5" );
-
-        // Precedence: defaults < config file < CLI; CLI sources replace the file's sources.
-        Cli over;
-        CHECK( t, parse( over, { "--frames", "7", "--config", ini.path(), "--device", "/dev/video9" } ) == Status::Run );
-        CHECK( t, over.config().frames == 7 && over.config().stream.port == 4321 );
-        CHECK( t, over.config().sources.size() == 1 && over.config().sources[0].uri == "/dev/video9" );
-
-    }
-    check_ini_src_rot( t );
-    {
-        const TempIni unknown_key( "no_such_key = 1\n" );
-        CHECK( t, rejected( { "--config", unknown_key.path() } ) );
-    }
-    {
-        const TempIni section( "[net]\nport = 1\n" );
-        CHECK( t, rejected( { "--config", section.path() } ) );
-    }
-    {
-        const TempIni flag_off( "net = false\n" );  // a file can only turn a flag on
-        CHECK( t, rejected( { "--config", flag_off.path() } ) );
-    }
-    {
-        const TempIni bad_value( "pool = 4\n" );
-        CHECK( t, rejected( { "--config", bad_value.path() } ) );
-    }
-    {
-        const TempIni nested( "config = other.ini\n" );
-        CHECK( t, rejected( { "--config", nested.path() } ) );
-    }
-    CHECK( t, rejected( { "--config", "light_ai_tests_missing.ini" } ) );
+    check_option_registry( t );
+    check_config_file( t );
 }

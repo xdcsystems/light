@@ -19,6 +19,7 @@ LOG_DIR=""
 CACHE_DIR="${TMPDIR:-$PROJ_ROOT/build}/biocore_ocl_cache"
 LIGHT_AI_ARGS=""
 KWS_MODEL=""
+KWS_MODEL_SET=0
 MALI_MODE="hybrid"
 MALI_CPU="4"
 NVME_BLOCK_MIB=64
@@ -45,7 +46,7 @@ Options:
   --log-dir <dir>            Output directory for logs and summary.txt
   --cache-dir <dir>          OpenCL kernel cache directory for Mali benchmark
   --light-ai-args "<args>"   Extra space-separated arguments for light_ai alongside --pool 2
-  --kws-model <path>         KWS RKNN model path for light-ai-voice (required in live mode)
+  --kws-model <path>         Optional KWS RKNN model path for light-ai-voice (omit for kws=disabled)
   --mali-mode <hybrid|tier1> Mali benchmark mode (default: hybrid)
   --mali-cpu <n>             CPU core for taskset pinning of Mali benchmark (default: 4)
   --nvme-block-mib <N>       Scratch I/O file size in MiB (default: 64)
@@ -89,7 +90,8 @@ while [[ $# -gt 0 ]]; do
             LIGHT_AI_ARGS="$2"; shift 2 ;;
         --kws-model)
             [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
-            KWS_MODEL="$2"; shift 2 ;;
+            [[ -n "$2" ]] || { echo "ERROR: --kws-model requires a non-empty path" >&2; exit 2; }
+            KWS_MODEL="$2"; KWS_MODEL_SET=1; shift 2 ;;
         --mali-mode)
             [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
             MALI_MODE="$2"; shift 2 ;;
@@ -146,12 +148,22 @@ if [[ -n "$LIGHT_AI_ARGS" ]]; then
     set +f
 fi
 
+KWS_STATUS="disabled"
+if [[ "$KWS_MODEL_SET" -eq 1 ]]; then
+    KWS_STATUS="enabled"
+fi
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "mode=dry_run"
     echo "duration_s=$DURATION_S"
     echo "sample_interval_s=$SAMPLE_INTERVAL_S"
+    echo "kws=$KWS_STATUS"
     echo "light_ai_cmd=$LIGHT_AI_BIN --pool 2 ${LIGHT_AI_EXTRA_ARGS[*]:-}"
-    echo "voice_cmd=$VOICE_BIN --kws-model ${KWS_MODEL:-<required>}"
+    if [[ "$KWS_MODEL_SET" -eq 1 ]]; then
+        echo "voice_cmd=$VOICE_BIN --kws-model $KWS_MODEL"
+    else
+        echo "voice_cmd=$VOICE_BIN"
+    fi
     if [[ "$MALI_MODE" == "hybrid" ]]; then
         echo "mali_cmd=taskset -c $MALI_CPU $MALI_BIN --cache-dir $CACHE_DIR --hybrid"
     else
@@ -277,8 +289,9 @@ evaluate_gates() {
     local summary_path="$5"
     local extra_fail_csv="$6"
     local wrap_flag="$7"
+    local kws_status="${8:-disabled}"
     python3 - "$mode" "$samples_path" "$mali_log_path" "$dmesg_path" \
-        "$summary_path" "$extra_fail_csv" "$wrap_flag" <<'PY'
+        "$summary_path" "$extra_fail_csv" "$wrap_flag" "$kws_status" <<'PY'
 import math
 import re
 import sys
@@ -291,7 +304,8 @@ import sys
     summary_path,
     extra_fail_csv,
     wrap_flag,
-) = sys.argv[1:8]
+    kws_status,
+) = sys.argv[1:9]
 
 failures = []
 if extra_fail_csv:
@@ -448,6 +462,7 @@ def fmt_f(v):
 lines = [
     f"mode={mode}",
     f"status={status}",
+    f"kws={kws_status}",
     f"samples={sample_rows}",
     f"mali_p50_ms={fmt_f(p50)}",
     f"mali_p95_ms={fmt_f(p95)}",
@@ -604,7 +619,11 @@ if [[ -n "$MOCK_SYSFS" ]]; then
     else
         : > "$DMESG_LOG"
     fi
-    evaluate_gates "mock_sysfs" "$SAMPLES_FILE" "$MALI_LOG" "$DMESG_LOG" "$SUMMARY_FILE" "" "$WRAP_FLAG"
+    if [[ "$KWS_MODEL_SET" -eq 1 && ! -r "$KWS_MODEL" ]]; then
+        echo "ERROR: --kws-model must point to a readable file" >&2
+        exit 2
+    fi
+    evaluate_gates "mock_sysfs" "$SAMPLES_FILE" "$MALI_LOG" "$DMESG_LOG" "$SUMMARY_FILE" "" "$WRAP_FLAG" "$KWS_STATUS"
     exit $?
 fi
 
@@ -612,7 +631,9 @@ fi
 [[ -x "$LIGHT_AI_BIN" ]] || { echo "ERROR: missing executable $LIGHT_AI_BIN" >&2; exit 2; }
 [[ -x "$VOICE_BIN" ]] || { echo "ERROR: missing executable $VOICE_BIN" >&2; exit 2; }
 [[ -x "$MALI_BIN" ]] || { echo "ERROR: missing executable $MALI_BIN" >&2; exit 2; }
-[[ -n "$KWS_MODEL" && -r "$KWS_MODEL" ]] || { echo "ERROR: --kws-model must point to a readable file" >&2; exit 2; }
+if [[ "$KWS_MODEL_SET" -eq 1 ]]; then
+    [[ -n "$KWS_MODEL" && -r "$KWS_MODEL" ]] || { echo "ERROR: --kws-model must point to a readable file" >&2; exit 2; }
+fi
 [[ -r /proc/meminfo ]] || { echo "ERROR: /proc/meminfo is not readable" >&2; exit 2; }
 command -v taskset >/dev/null 2>&1 || { echo "ERROR: taskset is required for pinned A76 Mali execution" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required for telemetry and gate evaluation" >&2; exit 2; }
@@ -693,7 +714,11 @@ LIGHT_AI_PID=$!
 CHILD_PIDS+=("$LIGHT_AI_PID")
 
 # 2. Voice NPU daemon (sole owner of CORE_2)
-launch_bg "$LOG_DIR/voice.log" "$VOICE_BIN" --kws-model "$KWS_MODEL"
+VOICE_ARGS=()
+if [[ "$KWS_MODEL_SET" -eq 1 ]]; then
+    VOICE_ARGS+=(--kws-model "$KWS_MODEL")
+fi
+launch_bg "$LOG_DIR/voice.log" "$VOICE_BIN" ${VOICE_ARGS[@]+"${VOICE_ARGS[@]}"}
 VOICE_PID=$!
 CHILD_PIDS+=("$VOICE_PID")
 
@@ -855,5 +880,5 @@ EXTRA_CSV=""
 if [[ "${#EXTRA_FAILURES[@]}" -gt 0 ]]; then
     EXTRA_CSV="$(IFS=,; echo "${EXTRA_FAILURES[*]}")"
 fi
-evaluate_gates "live" "$SAMPLES_FILE" "$MALI_LOG" "$DMESG_LOG" "$SUMMARY_FILE" "$EXTRA_CSV" "$WRAP_FLAG"
+evaluate_gates "live" "$SAMPLES_FILE" "$MALI_LOG" "$DMESG_LOG" "$SUMMARY_FILE" "$EXTRA_CSV" "$WRAP_FLAG" "$KWS_STATUS"
 exit $?
