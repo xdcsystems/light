@@ -34,7 +34,7 @@ namespace
 
 constexpr int kExitOk = 0;
 constexpr int kExitErr = 1;
-constexpr int kExitBadCli = 2;
+constexpr int kExitBadCli = learnability_probe::kExitBadCli;
 constexpr std::size_t kMaxBionLoadBytes = 64u * 1024u * 1024u;
 constexpr std::size_t kMaxDoubleTokenLen = 63u;
 
@@ -466,7 +466,8 @@ void print_p2_section( std::ostream& os, const learnability_probe::P2Report& p2 
 
 void print_p3_section( std::ostream& os, const learnability_probe::P3Report& p3 )
 {
-    os << "[P3] Subthreshold Bias Sweep (0..8.5 nA; only < 8.0 nA counts for PASS; P1+P2 repeated):\n";
+    os << "[P3] Subthreshold Bias Sweep (0..8.5 nA; only < 8.0 nA counts for PASS; P1+P2 repeated):\n"
+       << "  note: silent checks measurement-window no_stim_spikes only (excludes no_stim_pre_window_spikes)\n";
     for ( const auto& pt : p3.sweep )
     {
         const char* const info_tag = pt.informational_only ? " [info]" : "";
@@ -576,8 +577,9 @@ void print_report( std::ostream& os,
                    const learnability_probe::ProbeJsonMeta& meta )
 {
     os << std::fixed << std::setprecision( 4 );
-    os << "PR-PROBE-03 Learnability Probe (da_stdp_gate=0, CPU-only, A/B slots untouched)\n";
+    os << "Learnability Probe (da_stdp_gate=0, CPU-only, A/B slots untouched)\n";
     os << "Meta: commit=" << meta.commit << " seed=" << meta.seed
+       << " rng_seed=" << learnability_probe::format_seed_hex( cfg.rng_seed )
        << " gen0_sha256=" << meta.gen0_sha256
        << " tau_syn_ms=" << cfg.tau_syn_ms
        << " g_axial=" << cfg.axial_conductance
@@ -772,7 +774,23 @@ bool write_p6d_json_file( const std::string& path,
     const std::string body = p6d_random_probe::format_p6d_json( rep, cfg, meta );
     ofs.write( body.data(), static_cast<std::streamsize>( body.size() ) );
     ofs.flush();
+    ofs.close();
     return ofs.good();
+}
+
+bool any_extra_seed_failed( const std::vector<learnability_probe::ExtraSeedRun>& runs ) noexcept
+{
+    return std::any_of( runs.cbegin(), runs.cend(), []( const learnability_probe::ExtraSeedRun& r ) {
+        return !r.p1.pass || !r.p2.pass;
+    } );
+}
+
+bool full_probe_failed( const CliOptions& opts, const learnability_probe::ProbeReport& rep ) noexcept
+{
+    const bool p3_failed = !opts.cfg.skip_p3 && !rep.p3.pass;
+    const bool p4_failed = !opts.cfg.skip_p4 && !rep.p4.pass;
+    const bool extra_failed = any_extra_seed_failed( rep.extra_seed_runs );
+    return !rep.p1.pass || !rep.p2.pass || p3_failed || p4_failed || rep.runaway.any_runaway || extra_failed;
 }
 
 int run_p6d_random_only_mode( const CliOptions& opts )
@@ -889,10 +907,7 @@ int main( const int argc, char* const* const argv )
         return kExitErr;
     }
     print_report( std::cout, rep, opts.cfg, meta );
-    const bool p3_failed = !opts.cfg.skip_p3 && !rep.p3.pass;
-    const bool p4_failed = !opts.cfg.skip_p4 && !rep.p4.pass;
-    if ( opts.strict_exit &&
-         ( !rep.p1.pass || !rep.p2.pass || p3_failed || p4_failed || rep.runaway.any_runaway ) )
+    if ( opts.strict_exit && full_probe_failed( opts, rep ) )
     {
         return kExitErr;
     }

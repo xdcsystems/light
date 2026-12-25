@@ -129,7 +129,7 @@ inline int validate_exclusive_mode_flags_4_rc( const bool p4_only,
 {
     const uint32_t count = p6a_stdp_probe::count_exclusive_mode_flags( p4_only, p6a_only, p6b_only ) +
                            ( p6d_only ? 1u : 0u );
-    return ( count > 1u ) ? 2 : 0;
+    return ( count > 1u ) ? learnability_probe::kExitBadCli : 0;
 }
 
 inline std::string hash_weights_sha256( const std::vector<double>& weights )
@@ -235,7 +235,8 @@ inline Status run_random_pairs_loop( biocore::CpuNeonFp64Backend& backend,
                                      std::vector<std::string>& cp_sha256,
                                      bool& out_timed_out,
                                      bool& out_aborted,
-                                     p6a_stdp_probe::LearningRunReport& rep )
+                                     p6a_stdp_probe::LearningRunReport& rep,
+                                     const uint32_t test_timeout_after_pairs = 0u )
 {
     std::vector<double> prev_w = current_w;
     uint64_t da_sign_rng = da_sign_seed;
@@ -244,8 +245,8 @@ inline Status run_random_pairs_loop( biocore::CpuNeonFp64Backend& backend,
     p6a_stdp_probe::TrialAccum acc {};
     for ( uint32_t p = 0u; p < ctx.cfg.train_pairs; ++p )
     {
-        const bool test_pair_timeout = ( ctx.cfg.test_timeout_after_pairs > 0u ) &&
-                                       ( rep.completed_pairs >= ctx.cfg.test_timeout_after_pairs );
+        const bool test_pair_timeout = ( test_timeout_after_pairs > 0u ) &&
+                                       ( rep.completed_pairs >= test_timeout_after_pairs );
         if ( p6a_stdp_probe::is_deadline_reached( ctx.t_start, ctx.cfg.timeout_sec ) || test_pair_timeout )
         {
             out_timed_out = true;
@@ -278,12 +279,19 @@ inline Status run_random_pairs_loop( biocore::CpuNeonFp64Backend& backend,
     return {};
 }
 
+inline bool p6d_seed_has_input_drift_breach( const P6dSeedReport& s ) noexcept
+{
+    if ( !s.run.completed )
+    {
+        return false;
+    }
+    return !( s.run.input_spike_drift_a_frac <= p6a_stdp_probe::kMaxInputSpikeDriftFrac ) ||
+           !( s.run.input_spike_drift_b_frac <= p6a_stdp_probe::kMaxInputSpikeDriftFrac );
+}
+
 inline void evaluate_p6d_seed_criteria( P6dSeedReport& s ) noexcept
 {
-    const bool drift_breach =
-        s.run.completed &&
-        ( !( s.run.input_spike_drift_a_frac <= p6a_stdp_probe::kMaxInputSpikeDriftFrac ) ||
-          !( s.run.input_spike_drift_b_frac <= p6a_stdp_probe::kMaxInputSpikeDriftFrac ) );
+    const bool drift_breach = p6d_seed_has_input_drift_breach( s );
     const bool silence_breach =
         s.silence.completed &&
         ( !s.silence.passed || s.silence.flags != 0u || s.silence.any_non_finite );
@@ -458,16 +466,6 @@ inline Status run_p6d_seed_branch( const std::vector<uint8_t>& gen0_bytes,
     return {};
 }
 
-inline bool p6d_seed_has_input_drift_breach( const P6dSeedReport& s ) noexcept
-{
-    if ( !s.run.completed )
-    {
-        return false;
-    }
-    return !( s.run.input_spike_drift_a_frac <= p6a_stdp_probe::kMaxInputSpikeDriftFrac ) ||
-           !( s.run.input_spike_drift_b_frac <= p6a_stdp_probe::kMaxInputSpikeDriftFrac );
-}
-
 inline void accumulate_p6d_seed_stop_flags( const P6dSeedReport& s, P6dStopFlags& sf ) noexcept
 {
     const bool runaway_flags = s.runaway_completed && runaway_has_nonzero_flags( s.runaway );
@@ -517,7 +515,7 @@ inline void finalize_p6d_verdict( P6dReport& rep )
 
     const bool o4_failed = ( rep.seed1.o4_verdict == "FAIL" ) || ( rep.seed2.o4_verdict == "FAIL" );
     const bool o4_passed = rep.seed1.o4_pass && rep.seed2.o4_pass;
-    rep.criteria.o4_seed2_6d = p6d_tri_verdict( o4_failed, o4_passed );
+    rep.criteria.o4_6d_dual_seed = p6d_tri_verdict( o4_failed, o4_passed );
 
     const bool o6_failed = rep.seed1.o6_failed || rep.seed2.o6_failed;
     const bool o6_passed = rep.seed1.o6_pass && rep.seed2.o6_pass;
@@ -525,7 +523,7 @@ inline void finalize_p6d_verdict( P6dReport& rep )
 
     const bool any_fail = o4_failed || o6_failed;
     const bool any_incomplete =
-        ( rep.criteria.o4_seed2_6d == "INCOMPLETE" ) || ( rep.criteria.o6_safety == "INCOMPLETE" );
+        ( rep.criteria.o4_6d_dual_seed == "INCOMPLETE" ) || ( rep.criteria.o6_safety == "INCOMPLETE" );
     rep.incomplete = !any_fail && any_incomplete;
     rep.overall_pass = !any_fail && !rep.incomplete && o4_passed && o6_passed;
     rep.verdict = p6d_tri_verdict( any_fail, !rep.incomplete );
@@ -605,6 +603,34 @@ inline void write_p6d_checkpoints_json( std::ostream& os, const P6dSeedReport& s
     os << "]";
 }
 
+inline void write_p6d_o4_json( std::ostream& os, const P6dSeedReport& s )
+{
+    if ( !s.run.completed )
+    {
+        os << R"(,"o4":{"abs_weight_gap":null,"weight_gap_pass":null,"resp_diff_change":null)"
+           << R"(,"ci95_low":null,"ci95_high":null,"abs_resp_diff_change":null,"resp_diff_pass":null)"
+           << R"(,"seed_verdict":)";
+        learnability_probe::write_json_escaped( os, s.o4_verdict );
+        os << "}";
+        return;
+    }
+    os << R"(,"o4":{"abs_weight_gap":)";
+    p6a_stdp_probe::write_json_num_prec( os, std::fabs( s.run.eval_end.weight_gap_a_minus_b ), 8 );
+    os << R"(,"weight_gap_pass":)" << learnability_probe::json_bool( s.o4_gap_ok )
+       << R"(,"resp_diff_change":)";
+    p6a_stdp_probe::write_json_num_prec( os, s.run.eval_end.paired_diff_change.change, 6 );
+    os << R"(,"ci95_low":)";
+    p6a_stdp_probe::write_json_num_prec( os, s.run.eval_end.paired_diff_change.ci95_low, 6 );
+    os << R"(,"ci95_high":)";
+    p6a_stdp_probe::write_json_num_prec( os, s.run.eval_end.paired_diff_change.ci95_high, 6 );
+    os << R"(,"abs_resp_diff_change":)";
+    p6a_stdp_probe::write_json_num_prec( os, std::fabs( s.run.eval_end.paired_diff_change.change ), 6 );
+    os << R"(,"resp_diff_pass":)" << learnability_probe::json_bool( s.o4_resp_ok )
+       << R"(,"seed_verdict":)";
+    learnability_probe::write_json_escaped( os, s.o4_verdict );
+    os << "}";
+}
+
 inline void write_p6d_seed_json( std::ostream& os, const P6dSeedReport& s )
 {
     os << "{\"label\":";
@@ -629,21 +655,8 @@ inline void write_p6d_seed_json( std::ostream& os, const P6dSeedReport& s )
     p6a_stdp_probe::write_eval_point_json( os, s.run.eval_end );
     os << ",";
     write_p6d_checkpoints_json( os, s );
-    os << R"(,"o4":{"abs_weight_gap":)";
-    p6a_stdp_probe::write_json_num_prec( os, std::fabs( s.run.eval_end.weight_gap_a_minus_b ), 8 );
-    os << ",\"weight_gap_pass\":" << learnability_probe::json_bool( s.o4_gap_ok )
-       << ",\"resp_diff_change\":";
-    p6a_stdp_probe::write_json_num_prec( os, s.run.eval_end.paired_diff_change.change, 6 );
-    os << ",\"ci95_low\":";
-    p6a_stdp_probe::write_json_num_prec( os, s.run.eval_end.paired_diff_change.ci95_low, 6 );
-    os << ",\"ci95_high\":";
-    p6a_stdp_probe::write_json_num_prec( os, s.run.eval_end.paired_diff_change.ci95_high, 6 );
-    os << ",\"abs_resp_diff_change\":";
-    p6a_stdp_probe::write_json_num_prec( os, std::fabs( s.run.eval_end.paired_diff_change.change ), 6 );
-    os << ",\"resp_diff_pass\":" << learnability_probe::json_bool( s.o4_resp_ok )
-       << ",\"seed_verdict\":";
-    learnability_probe::write_json_escaped( os, s.o4_verdict );
-    os << "},\"silence\":";
+    write_p6d_o4_json( os, s );
+    os << R"(,"silence":)";
     p6a_stdp_probe::write_silence_json( os, s.silence );
     os << ",\"runaway\":";
     p6a_stdp_probe::write_runaway_obj_json( os, s.runaway );
@@ -686,7 +699,9 @@ inline std::string format_p6d_json( const P6dReport& rep,
     p6a_stdp_probe::write_json_num_prec( os, cfg.base.base.axial_conductance, 4 );
     os << ",\"tau_syn_ms\":";
     p6a_stdp_probe::write_json_num_prec( os, cfg.base.base.tau_syn_ms, 4 );
-    os << ",\"train_pairs\":" << cfg.base.train_pairs
+    os << R"(,"warmup_ticks":)" << cfg.base.base.warmup_ticks
+       << R"(,"ticks_per_trial":)" << cfg.base.base.ticks_per_trial
+       << ",\"train_pairs\":" << cfg.base.train_pairs
        << ",\"eval_trials_per_sit\":" << cfg.base.eval_trials_per_sit
        << ",\"timeout_sec\":";
     p6a_stdp_probe::write_json_num_prec( os, cfg.base.timeout_sec, 2 );
@@ -763,7 +778,7 @@ inline void format_p6d_text( std::ostream& os,
        << "[criteria] O1=" << rep.criteria.o1_weight_direction
        << " O2=" << rep.criteria.o2_weight_gap
        << " O3=" << rep.criteria.o3_resp_diff_change
-       << " O4=" << rep.criteria.o4_seed2_6d
+       << " O4=" << rep.criteria.o4_6d_dual_seed
        << " O5=" << rep.criteria.o5_controls
        << " O6=" << rep.criteria.o6_safety << "\n";
     format_p6d_seed_text( os, rep.seed1 );

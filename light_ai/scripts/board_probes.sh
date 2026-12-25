@@ -6,6 +6,9 @@
 # Uses in-memory gen-0 copy, Variant V (g_axial=1.0, tau_syn_ms=5 ms, async +-30% / 0-5 ms,
 # bias 6 nA, OU noise OFF) via scripts/a76_slot.sh (BUILD_ON_A76=auto|1|0) and writes atomic
 # learnability_p6d_random_seed1_seed2.{json,md} into BOARD_PROBE_OUT_DIR.
+# BOARD_PROBE_OUT_DIR defaults to $BUILD_DIR/board_probes for CoolPi bridge collection
+# (bridge archives reports to outbox/<job>/board_probes/ before cleanup); override
+# BOARD_PROBE_OUT_DIR to a directory outside build/ for permanent local storage.
 # Never overwrites seed1/seed2 6b/6c reports; never touches production A/B slots.
 set -euo pipefail
 
@@ -40,23 +43,31 @@ SEED1="${PROBE_P6D_SEED1:-0xa0b1c2d3e4f50617}"
 SEED2="${PROBE_P6D_SEED2:-0x1111111111111111}"
 WARMUP_TICKS="${PROBE_WARMUP_TICKS:-1000}"
 TICKS_PER_TRIAL="${PROBE_TICKS_PER_TRIAL:-400}"
-TRAIN_PAIRS="${PROBE_P6B_TRAIN_PAIRS:-8000}"
-CONTROL_PAIRS="${PROBE_P6B_CONTROL_PAIRS:-200}"
-EVAL_TRIALS="${PROBE_P6B_EVAL_TRIALS:-200}"
-TIMEOUT_SEC="${PROBE_P6B_TIMEOUT_SEC:-3300}"
+TRAIN_PAIRS="${PROBE_TRAIN_PAIRS:-${PROBE_P6B_TRAIN_PAIRS:-8000}}"
+CONTROL_PAIRS="${PROBE_CONTROL_PAIRS:-${PROBE_P6B_CONTROL_PAIRS:-200}}"
+EVAL_TRIALS="${PROBE_EVAL_TRIALS:-${PROBE_P6B_EVAL_TRIALS:-200}}"
+TIMEOUT_SEC="${PROBE_TIMEOUT_SEC:-${PROBE_P6B_TIMEOUT_SEC:-3300}}"
 
 GEN0_SEED_LC="$(printf '%s' "$GEN0_SEED" | tr '[:upper:]' '[:lower:]')"
 MASTER_SEED_LC="$(printf '%s' "$MASTER_SEED" | tr '[:upper:]' '[:lower:]')"
 SEED1_LC="$(printf '%s' "$SEED1" | tr '[:upper:]' '[:lower:]')"
 SEED2_LC="$(printf '%s' "$SEED2" | tr '[:upper:]' '[:lower:]')"
 IS_CANONICAL_BASE=0
-if [ "$GEN0_SEED_LC" = "0x2026122400000001" ] && [ "$TRAIN_PAIRS" = "8000" ] && [ "$EVAL_TRIALS" = "200" ]; then
+if [ "$GEN0_SEED_LC" = "0x2026122400000001" ] && [ "$TRAIN_PAIRS" = "8000" ] && [ "$CONTROL_PAIRS" = "200" ] \
+   && [ "$EVAL_TRIALS" = "200" ] && [ "$WARMUP_TICKS" = "1000" ] && [ "$TICKS_PER_TRIAL" = "400" ] \
+   && [ "$TIMEOUT_SEC" = "3300" ]; then
     IS_CANONICAL_BASE=1
 fi
 SAFE_GEN0="$(printf '%s' "$GEN0_SEED_LC" | tr -cd '0-9a-fx')"
 [ -z "$SAFE_GEN0" ] && SAFE_GEN0="custom"
 SAFE_PAIRS="$(printf '%s' "$TRAIN_PAIRS" | tr -cd '0-9')"
 [ -z "$SAFE_PAIRS" ] && SAFE_PAIRS="custom"
+SAFE_EVAL="$(printf '%s' "$EVAL_TRIALS" | tr -cd '0-9')"
+[ -z "$SAFE_EVAL" ] && SAFE_EVAL="custom"
+SAFE_SEED1="$(printf '%s' "$SEED1_LC" | tr -cd '0-9a-fx')"
+[ -z "$SAFE_SEED1" ] && SAFE_SEED1="custom"
+SAFE_SEED2="$(printf '%s' "$SEED2_LC" | tr -cd '0-9a-fx')"
+[ -z "$SAFE_SEED2" ] && SAFE_SEED2="custom"
 
 case "${PROBE_PART}:${MASTER_SEED_LC}" in
     6d:*)
@@ -65,8 +76,8 @@ case "${PROBE_PART}:${MASTER_SEED_LC}" in
             REPORT_STEM="learnability_p6d_random_seed1_seed2"
             PROBE_JSON_NAME="PR-PROBE-06d"
         else
-            SEED_LABEL="Custom 6d (gen0=${SAFE_GEN0}, pairs=${SAFE_PAIRS})"
-            REPORT_STEM="learnability_p6d_random_custom_${SAFE_GEN0}_${SAFE_PAIRS}p"
+            SEED_LABEL="Custom 6d (gen0=${SAFE_GEN0}, s1=${SAFE_SEED1}, s2=${SAFE_SEED2}, pairs=${SAFE_PAIRS}, eval=${SAFE_EVAL})"
+            REPORT_STEM="learnability_p6d_random_custom_${SAFE_GEN0}_${SAFE_SEED1}_${SAFE_SEED2}_${SAFE_PAIRS}p_${SAFE_EVAL}e"
             PROBE_JSON_NAME="PR-PROBE-06d-custom"
         fi
         ;;
@@ -76,8 +87,8 @@ case "${PROBE_PART}:${MASTER_SEED_LC}" in
             REPORT_STEM="learnability_p6c_stdp_seed2"
             PROBE_JSON_NAME="PR-PROBE-06c-seed2"
         else
-            SEED_LABEL="Custom 6c (gen0=${SAFE_GEN0}, pairs=${SAFE_PAIRS})"
-            REPORT_STEM="learnability_p6c_stdp_custom_${SAFE_GEN0}_${SAFE_PAIRS}p"
+            SEED_LABEL="Custom 6c (gen0=${SAFE_GEN0}, pairs=${SAFE_PAIRS}, eval=${SAFE_EVAL})"
+            REPORT_STEM="learnability_p6c_stdp_custom_${SAFE_GEN0}_${SAFE_PAIRS}p_${SAFE_EVAL}e"
             PROBE_JSON_NAME="PR-PROBE-06c-custom"
         fi
         ;;
@@ -87,8 +98,8 @@ case "${PROBE_PART}:${MASTER_SEED_LC}" in
             REPORT_STEM="learnability_p6b_stdp_seed1"
             PROBE_JSON_NAME="PR-PROBE-06b"
         else
-            SEED_LABEL="Custom 6b (gen0=${SAFE_GEN0}, pairs=${SAFE_PAIRS})"
-            REPORT_STEM="learnability_p6b_stdp_custom_${SAFE_GEN0}_${SAFE_PAIRS}p"
+            SEED_LABEL="Custom 6b (gen0=${SAFE_GEN0}, pairs=${SAFE_PAIRS}, eval=${SAFE_EVAL})"
+            REPORT_STEM="learnability_p6b_stdp_custom_${SAFE_GEN0}_${SAFE_PAIRS}p_${SAFE_EVAL}e"
             PROBE_JSON_NAME="PR-PROBE-06b-custom"
         fi
         ;;
@@ -96,7 +107,7 @@ case "${PROBE_PART}:${MASTER_SEED_LC}" in
         SAFE_SEED="$(printf '%s' "$MASTER_SEED_LC" | tr -cd '0-9a-fx')"
         [ -z "$SAFE_SEED" ] && SAFE_SEED="custom"
         SEED_LABEL="Custom Seed ${SAFE_SEED}"
-        REPORT_STEM="learnability_p${PROBE_PART}_stdp_${SAFE_SEED}_${SAFE_PAIRS}p"
+        REPORT_STEM="learnability_p${PROBE_PART}_stdp_${SAFE_SEED}_${SAFE_PAIRS}p_${SAFE_EVAL}e"
         PROBE_JSON_NAME="PR-PROBE-0${PROBE_PART}-${SAFE_SEED}"
         ;;
 esac

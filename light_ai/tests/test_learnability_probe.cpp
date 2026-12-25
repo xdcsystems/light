@@ -448,6 +448,21 @@ void test_modes_and_seed_determinism( TestRun& t )
     CHECK( t, learnability_probe::measure_weight_point( gen0_bytes, layout, g_cfg, 1.0, 6.0, gb, gb_in ).ok() );
     CHECK( t, ( std::fabs( ga1.mean - gb.mean ) > 1e-9 ) || ( std::fabs( ga1.stddev - gb.stddev ) > 1e-9 ) );
 
+}
+
+void test_extra_seeds_async_clamp_and_nan_json( TestRun& t )
+{
+    biocore::Gen0SeedConfig scfg {};
+    scfg.seed = 0x2026122400000001uLL;
+    std::vector<uint8_t> gen0_bytes;
+    biocore::Gen0SeedResult sres {};
+    CHECK( t, biocore::build_gen0_seed_bion( scfg, gen0_bytes, sres ).ok() );
+
+    biocore::CpuNeonFp64Backend inspect_be;
+    CHECK( t, inspect_be.import_bion_v15( gen0_bytes.data(), gen0_bytes.size() ).ok() );
+    const learnability_probe::GroupLayout layout =
+        learnability_probe::build_canonical_group_layout( inspect_be.active_neurons(), inspect_be.active_synapses() );
+
     // 3. Extra seeds + N3 JSON finite guard.
     learnability_probe::ProbeConfig ex_cfg {};
     ex_cfg.trials = 3u;
@@ -464,7 +479,11 @@ void test_modes_and_seed_determinism( TestRun& t )
     CHECK_EQ( t, ex_runs[1].seed, 0x2222uLL );
     CHECK_EQ( t, ex_runs[2].seed, 0x3333uLL );
     CHECK( t, ex_runs[0].rng_seed != ex_runs[1].rng_seed );
+    CHECK( t, ex_runs[0].rng_seed != ex_runs[2].rng_seed );
+    CHECK( t, ex_runs[1].rng_seed != ex_runs[2].rng_seed );
     CHECK( t, ex_runs[0].rng_seed != ex_cfg.rng_seed );
+    CHECK( t, ex_runs[1].rng_seed != ex_cfg.rng_seed );
+    CHECK( t, ex_runs[2].rng_seed != ex_cfg.rng_seed );
     CHECK( t, ex_runs[0].async_seed != ex_runs[1].async_seed );
 
     // 4. Async onset delay clamping: huge finite delay must clamp to ticks_per_trial (no uint32 wraparound).
@@ -489,7 +508,6 @@ void test_modes_and_seed_determinism( TestRun& t )
     CHECK( t, oss.str().find( R"("mean":null)" ) != std::string::npos );
     CHECK( t, oss.str().find( R"("stddev":null)" ) != std::string::npos );
 }
-
 
 void test_p4_context_probe_and_controls( TestRun& t )
 {
@@ -777,6 +795,16 @@ void test_p4_context_verdict_boundaries( TestRun& t )
     CHECK( t, !rep.overall_pass );
     CHECK_EQ( t, std::string( p4_context_probe::verdict_label( rep ) ), std::string( "FAIL" ) );
 
+    // Non-canonical updates_performed or eval_trials_per_sit cannot produce overall_pass.
+    rep.updates_performed = p4_context_probe::kTrainUpdates - 1u;
+    p4_context_probe::finalize_p4_context_verdict( rep, true );
+    CHECK( t, !rep.overall_pass );
+    rep.updates_performed = p4_context_probe::kTrainUpdates;
+    rep.eval_trials_per_sit = p4_context_probe::kEvalTrialsPerSit - 1u;
+    p4_context_probe::finalize_p4_context_verdict( rep, true );
+    CHECK( t, !rep.overall_pass );
+    rep.eval_trials_per_sit = p4_context_probe::kEvalTrialsPerSit;
+
     // Custom subset run via run_p4_context_suite cannot PASS.
     const std::vector<uint64_t> custom_seeds = {
         p4_context_probe::kPredefinedSeeds[0],
@@ -1012,7 +1040,7 @@ void test_p6b_stop_conditions_safety_and_n4( TestRun& t )
     CHECK_EQ( t, base.criteria.o1_weight_direction, std::string( "PASS" ) );
     CHECK_EQ( t, base.criteria.o2_weight_gap, std::string( "PASS" ) );
     CHECK_EQ( t, base.criteria.o3_resp_diff_change, std::string( "PASS" ) );
-    CHECK_EQ( t, base.criteria.o4_seed2_6d, std::string( "NOT_RUN" ) );
+    CHECK_EQ( t, base.criteria.o4_6d_dual_seed, std::string( "NOT_RUN" ) );
     CHECK_EQ( t, base.criteria.o5_controls, std::string( "PASS" ) );
     CHECK_EQ( t, base.criteria.o6_safety, std::string( "PASS" ) );
 
@@ -1165,7 +1193,6 @@ void test_p6b_paired_ci_and_n5_abort( TestRun& t )
     CHECK( t, audit_nf );
     CHECK( t, audit_oob );
 }
-
 
 void json_skip_ws( const std::string_view s, std::size_t& pos ) noexcept
 {
@@ -1477,7 +1504,6 @@ void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
     cfg_mid.eval_checkpoints.clear();
     cfg_mid.check_ref_1000 = false;
     cfg_mid.timeout_sec = 3600.0;
-    cfg_mid.test_timeout_after_pairs = 2u;
     biocore::CpuNeonFp64Backend backend;
     biocore::CpuRollbackState snap {};
     std::vector<double> init_w;
@@ -1493,7 +1519,7 @@ void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
     const p6a_stdp_probe::CheckpointEvalCtx ctx_mid { init_w, z, z, layout, cfg_mid, seeds, false, PerfClock::now() };
     CHECK( t, p6a_stdp_probe::run_learning_pairs_loop(
                   backend, snap, w_mid, ctx_mid, 0.25, -0.25, seeds.fwd_rng, seeds.fwd_async,
-                  to_mid, ab_mid, rep_mid ).ok() );
+                  to_mid, ab_mid, rep_mid, 2u ).ok() );
     CHECK( t, to_mid );
     CHECK( t, !ab_mid );
     CHECK_EQ( t, rep_mid.completed_pairs, 2u );
@@ -1616,7 +1642,6 @@ void test_p6c_seed2_and_cli_mode_flags( TestRun& t )
     CHECK_EQ( t, p6a_stdp_probe::validate_exclusive_mode_flags_rc( true, true, true ), 2 );
 }
 
-
 void test_p6d_da_sign_determinism( TestRun& t )
 {
     uint64_t rng_a = p6d_random_probe::derive_p6d_da_sign_seed( p6a_stdp_probe::kDefaultMasterSeed );
@@ -1708,6 +1733,42 @@ void test_p6d_input_parity_vs_forward( TestRun& t )
     CHECK_EQ( t, s_rand.run.eval_0.input_spikes_b.mean, fwd_rep.eval_0.input_spikes_b.mean );
     CHECK_EQ( t, s_rand.run.eval_end.input_spikes_a.mean, fwd_rep.eval_end.input_spikes_a.mean );
     CHECK_EQ( t, s_rand.run.eval_end.input_spikes_b.mean, fwd_rep.eval_end.input_spikes_b.mean );
+
+    // Direct per-step training active_input_spikes parity between forward and random-DA streams.
+    biocore::CpuNeonFp64Backend be_f;
+    biocore::CpuRollbackState snap_f {};
+    std::vector<double> w_f;
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg.base, be_f, snap_f, w_f ).ok() );
+    biocore::CpuNeonFp64Backend be_r;
+    biocore::CpuRollbackState snap_r {};
+    std::vector<double> w_r;
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg.base, be_r, snap_r, w_r ).ok() );
+    uint64_t rng_f = seeds.fwd_rng;
+    uint64_t async_f = seeds.fwd_async;
+    uint64_t rng_r = seeds.fwd_rng;
+    uint64_t async_r = seeds.fwd_async;
+    uint64_t da_rng = da_seed;
+    uint32_t pos_c = 0u;
+    uint32_t neg_c = 0u;
+    for ( uint32_t p = 0u; p < 2u; ++p )
+    {
+        for ( const p6a_stdp_probe::Situation sit : { p6a_stdp_probe::Situation::kA, p6a_stdp_probe::Situation::kB } )
+        {
+            const double da_f = ( sit == p6a_stdp_probe::Situation::kA ) ? p6a_stdp_probe::kDaPos : p6a_stdp_probe::kDaNeg;
+            const double da_r = p6d_random_probe::draw_random_da( da_rng, cfg.da_magnitude, pos_c, neg_c );
+            p6a_stdp_probe::SingleTrialResult tr_f {};
+            p6a_stdp_probe::SingleTrialResult tr_r {};
+            CHECK( t, p6a_stdp_probe::run_single_p6a_trial(
+                          be_f, snap_f, w_f, layout, cfg.base.base, sit, true, true, da_f, rng_f, async_f, tr_f ).ok() );
+            CHECK( t, p6a_stdp_probe::run_single_p6a_trial(
+                          be_r, snap_r, w_r, layout, cfg.base.base, sit, true, true, da_r, rng_r, async_r, tr_r ).ok() );
+            p6a_stdp_probe::read_all_w_curr( be_f, w_f );
+            p6a_stdp_probe::read_all_w_curr( be_r, w_r );
+            CHECK_EQ( t, tr_r.active_input_spikes, tr_f.active_input_spikes );
+            CHECK_EQ( t, rng_r, rng_f );
+            CHECK_EQ( t, async_r, async_f );
+        }
+    }
 }
 
 p6d_random_probe::P6dSeedReport make_synthetic_p6d_seed( const double gap, const double resp, const bool completed )
@@ -1730,31 +1791,31 @@ void test_p6d_o4_thresholds_and_conjunction( TestRun& t )
     rep.seed1 = make_synthetic_p6d_seed( 0.006, -0.04, true );
     rep.seed2 = make_synthetic_p6d_seed( -0.006, 0.04, true );
     p6d_random_probe::finalize_p6d_verdict( rep );
-    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "PASS" ) );
+    CHECK_EQ( t, rep.criteria.o4_6d_dual_seed, std::string( "PASS" ) );
     CHECK_EQ( t, rep.criteria.o6_safety, std::string( "PASS" ) );
     CHECK_EQ( t, rep.verdict, std::string( "PASS" ) );
 
     rep.seed2 = make_synthetic_p6d_seed( 0.006001, 0.01, true );
     p6d_random_probe::finalize_p6d_verdict( rep );
-    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "FAIL" ) );
+    CHECK_EQ( t, rep.criteria.o4_6d_dual_seed, std::string( "FAIL" ) );
     CHECK_EQ( t, rep.verdict, std::string( "FAIL" ) );
 
     rep.seed1 = make_synthetic_p6d_seed( 0.001, 0.040001, true );
     rep.seed2 = make_synthetic_p6d_seed( 0.001, 0.01, true );
     p6d_random_probe::finalize_p6d_verdict( rep );
-    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "FAIL" ) );
+    CHECK_EQ( t, rep.criteria.o4_6d_dual_seed, std::string( "FAIL" ) );
     CHECK_EQ( t, rep.verdict, std::string( "FAIL" ) );
 
     rep.seed1 = make_synthetic_p6d_seed( 0.001, 0.01, true );
     rep.seed2 = make_synthetic_p6d_seed( 0.0, 0.0, false );
     p6d_random_probe::finalize_p6d_verdict( rep );
-    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "INCOMPLETE" ) );
+    CHECK_EQ( t, rep.criteria.o4_6d_dual_seed, std::string( "INCOMPLETE" ) );
     CHECK_EQ( t, rep.verdict, std::string( "INCOMPLETE" ) );
 
     rep.seed1 = make_synthetic_p6d_seed( 0.007, 0.0, true );
     rep.seed2 = make_synthetic_p6d_seed( 0.0, 0.0, false );
     p6d_random_probe::finalize_p6d_verdict( rep );
-    CHECK_EQ( t, rep.criteria.o4_seed2_6d, std::string( "FAIL" ) );
+    CHECK_EQ( t, rep.criteria.o4_6d_dual_seed, std::string( "FAIL" ) );
     CHECK_EQ( t, rep.verdict, std::string( "FAIL" ) );
 }
 
@@ -1788,10 +1849,77 @@ void test_p6d_json_and_cli_conflicts( TestRun& t )
     p6d_random_probe::format_p6d_text( txt, rep, cfg, meta );
     CHECK( t, txt.str().find( "verdict=" ) != std::string::npos );
 
-    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( false, false, false, true ), 0 );
-    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( true, false, false, true ), 2 );
-    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( false, true, false, true ), 2 );
-    CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( false, false, true, true ), 2 );
+    CHECK( t, j6d.find( R"("warmup_ticks":100)" ) != std::string::npos );
+    CHECK( t, j6d.find( R"("ticks_per_trial":400)" ) != std::string::npos );
+
+    // 196 #5: incomplete P6dSeedReport emits null for uncomputed o4 metrics.
+    p6d_random_probe::P6dReport inc_rep = rep;
+    inc_rep.seed2.run.completed = false;
+    p6d_random_probe::evaluate_p6d_seed_criteria( inc_rep.seed2 );
+    p6d_random_probe::finalize_p6d_verdict( inc_rep );
+    const std::string j6d_inc = p6d_random_probe::format_p6d_json( inc_rep, cfg, meta );
+    CHECK( t, is_valid_json( j6d_inc ) );
+    CHECK( t, j6d_inc.find( R"("abs_weight_gap":null)" ) != std::string::npos );
+    CHECK( t, j6d_inc.find( R"("resp_diff_pass":null)" ) != std::string::npos );
+
+}
+
+void test_cleanup_json_and_criteria_regressions( TestRun& t )
+{
+    // 190 N2 + N1 + N4: both skipped and non-skipped P3/P4 emit valid JSON.
+    learnability_probe::ProbeReport sk_rep {};
+    learnability_probe::ProbeConfig sk_cfg {};
+    sk_cfg.skip_p3 = true;
+    sk_cfg.skip_p4 = true;
+    learnability_probe::ProbeJsonMeta sk_meta {};
+    sk_meta.commit = "skip_test";
+    sk_meta.seed = "0x1";
+    std::ostringstream sk_oss;
+    learnability_probe::format_learnability_json( sk_rep, sk_cfg, sk_meta, sk_oss );
+    const std::string sk_json = sk_oss.str();
+    CHECK( t, is_valid_json( sk_json ) );
+    CHECK( t, sk_json.find( R"("rng_seed":)" ) != std::string::npos );
+    CHECK( t, sk_json.find( R"("measured": null)" ) != std::string::npos );
+    CHECK( t, sk_json.find( R"("passed": null)" ) != std::string::npos );
+
+    learnability_probe::ProbeReport full_rep {};
+    learnability_probe::P3BiasPoint pt {};
+    pt.bias_na = 6.0;
+    pt.silent_without_stim = true;
+    full_rep.p3.sweep.push_back( pt );
+    learnability_probe::ProbeConfig full_cfg {};
+    full_cfg.skip_p3 = false;
+    full_cfg.skip_p4 = false;
+    std::ostringstream full_oss;
+    learnability_probe::format_learnability_json( full_rep, full_cfg, sk_meta, full_oss );
+    const std::string full_json = full_oss.str();
+    CHECK( t, is_valid_json( full_json ) );
+    CHECK( t, full_json.find( R"("silent_without_stim_note":"measurement_window_only; excludes no_stim_pre_window_spikes")" ) !=
+                  std::string::npos );
+
+    // 192 NB-6: populate_p6b_criteria reports FAIL (not NOT_RUN) when a learning stop-flag tripped before both completed.
+    p6a_stdp_probe::P6aReport part_rep {};
+    part_rep.forward.completed = true;
+    part_rep.reverse.completed = false;
+    part_rep.stop_flags.weight_direction_wrong = true;
+    part_rep.stop_flags.weight_gap_out_of_range = true;
+    part_rep.stop_flags.resp_diff_change_below_threshold = true;
+    p6a_stdp_probe::populate_p6b_criteria( part_rep );
+    CHECK_EQ( t, part_rep.criteria.o1_weight_direction, std::string( "FAIL" ) );
+    CHECK_EQ( t, part_rep.criteria.o2_weight_gap, std::string( "FAIL" ) );
+    CHECK_EQ( t, part_rep.criteria.o3_resp_diff_change, std::string( "FAIL" ) );
+
+    // 194 N-3: exhaustive 16-combination truth table for validate_exclusive_mode_flags_4_rc.
+    for ( uint32_t mask = 0u; mask < 16u; ++mask )
+    {
+        const bool f0 = ( mask & 1u ) != 0u;
+        const bool f1 = ( mask & 2u ) != 0u;
+        const bool f2 = ( mask & 4u ) != 0u;
+        const bool f3 = ( mask & 8u ) != 0u;
+        const uint32_t pop = ( f0 ? 1u : 0u ) + ( f1 ? 1u : 0u ) + ( f2 ? 1u : 0u ) + ( f3 ? 1u : 0u );
+        const int expected = ( pop > 1u ) ? learnability_probe::kExitBadCli : 0;
+        CHECK_EQ( t, p6d_random_probe::validate_exclusive_mode_flags_4_rc( f0, f1, f2, f3 ), expected );
+    }
 }
 
 }  // namespace
@@ -1805,6 +1933,7 @@ void test_learnability_probe( TestRun& t )
     test_synaptic_decay_invariance_and_rollback( t );
     test_axial_conductance_and_rollback_n2( t );
     test_modes_and_seed_determinism( t );
+    test_extra_seeds_async_clamp_and_nan_json( t );
     test_runaway_detection_and_p3_noise_silence( t );
     test_p4_context_probe_and_controls( t );
     test_p4_context_primitives( t );
@@ -1825,4 +1954,5 @@ void test_learnability_probe( TestRun& t )
     test_p6d_input_parity_vs_forward( t );
     test_p6d_o4_thresholds_and_conjunction( t );
     test_p6d_json_and_cli_conflicts( t );
+    test_cleanup_json_and_criteria_regressions( t );
 }

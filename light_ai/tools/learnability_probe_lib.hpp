@@ -25,6 +25,7 @@
 namespace learnability_probe
 {
 
+inline constexpr int kExitBadCli = 2;
 inline constexpr uint32_t kDefaultTrials = 100u;
 inline constexpr uint32_t kDefaultWarmupTicks = 1000u;
 inline constexpr uint32_t kDefaultTicksPerTrial = 400u;
@@ -1799,6 +1800,7 @@ inline void write_p3_point_json( std::ostream& os, const P3BiasPoint& pt )
        << R"(,"no_stim_input_spikes":)" << pt.no_stim_input_spikes
        << R"(,"no_stim_pre_window_spikes":)" << pt.no_stim_pre_window_spikes
        << R"(,"silent_without_stim":)" << json_bool( pt.silent_without_stim )
+       << R"(,"silent_without_stim_note":"measurement_window_only; excludes no_stim_pre_window_spikes")"
        << R"(,"p1_pass":)" << json_bool( pt.p1.pass )
        << R"(,"p1_non_decreasing":)" << json_bool( pt.p1.non_decreasing )
        << R"(,"p2_pass":)" << json_bool( pt.p2.pass )
@@ -1817,6 +1819,16 @@ inline void write_p3_point_json( std::ostream& os, const P3BiasPoint& pt )
 
 inline void write_p3_json( std::ostream& os, const P3Report& p3, const bool skipped )
 {
+    if ( skipped )
+    {
+        os << R"(  "p3": {)" << "\n"
+           << R"(    "skipped": true,)" << "\n"
+           << R"(    "measured": null,)" << "\n"
+           << R"(    "threshold": "exists bias_na < 8.0 nA with silent_without_stim && p2.pass",)" << "\n"
+           << R"(    "passed": null)" << "\n"
+           << "  },\n";
+        return;
+    }
     os << "  \"p3\": {\n"
        << "    \"skipped\": " << json_bool( skipped ) << ",\n"
        << "    \"measured\": {\n"
@@ -1853,6 +1865,18 @@ inline void write_p4_sit_json( std::ostream& os, const P4SituationStats& sit )
 
 inline void write_p4_json( std::ostream& os, const P4Report& p4, const bool skipped )
 {
+    if ( skipped )
+    {
+        os << R"(  "p4": {)" << "\n"
+           << R"(    "skipped": true,)" << "\n"
+           << R"(    "measured": null,)" << "\n"
+           << R"(    "threshold": )";
+        write_json_number( os, kP4PassThreshold );
+        os << ",\n"
+           << R"(    "passed": null)" << "\n"
+           << "  },\n";
+        return;
+    }
     os << "  \"p4\": {\n"
        << "    \"skipped\": " << json_bool( skipped ) << ",\n"
        << "    \"measured\": {\n"
@@ -1999,6 +2023,8 @@ inline void format_learnability_json( const ProbeReport& rep,
     write_json_escaped( os, meta.gen0_sha256 );
     os << ",\n  \"seed\": ";
     write_json_escaped( os, meta.seed );
+    os << ",\n" << R"(  "rng_seed": )";
+    write_json_escaped( os, format_seed_hex( cfg.rng_seed ) );
     os << ",\n  \"duration_sec\": ";
     write_json_number( os, meta.duration_sec );
     os << ",\n  \"duration_ms\": ";

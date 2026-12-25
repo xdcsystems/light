@@ -170,7 +170,9 @@ inline void finalize_p4_context_verdict( P4ContextReport& rep,
     rep.overall_pass = exact_predefined_seeds &&
                        ( !rep.control_invalid ) &&
                        ( rep.context_pass_count == kPredefinedSeedCount ) &&
-                       ( rep.seeds.size() == kPredefinedSeedCount );
+                       ( rep.seeds.size() == kPredefinedSeedCount ) &&
+                       ( rep.updates_performed == kTrainUpdates ) &&
+                       ( rep.eval_trials_per_sit == kEvalTrialsPerSit );
 }
 
 inline const char* verdict_label( const P4ContextReport& rep ) noexcept
@@ -289,6 +291,8 @@ inline void update_context_weights( ContextWeights& weights,
     }
 }
 
+// Training intentionally falls back to a random channel when BG emits no valid channel
+// (exploration/bootstrap), whereas evaluation returns Errc::Invalid to flag broken BG routing.
 inline uint32_t choose_training_action( const core::BgActionDirective directive, uint64_t& rng ) noexcept
 {
     const bool random_explore = learnability_probe::splitmix64_unit_open01( rng ) < kExploreProb;

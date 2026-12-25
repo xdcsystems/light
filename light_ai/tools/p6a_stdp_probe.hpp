@@ -106,7 +106,6 @@ struct P6aConfig
     double ref_1000_rev_gap { kRef1000RevGap };
     double ref_1000_gap_tol { kRef1000GapTol };
     uint32_t ref_check_pair { kRef1000Pair };
-    uint32_t test_timeout_after_pairs { 0u };
 };
 
 struct P6aLayout
@@ -232,7 +231,7 @@ struct P6bCriteriaReport
     std::string o1_weight_direction { "NOT_RUN" };
     std::string o2_weight_gap { "NOT_RUN" };
     std::string o3_resp_diff_change { "NOT_RUN" };
-    std::string o4_seed2_6d { "NOT_RUN" };
+    std::string o4_6d_dual_seed { "NOT_RUN" };
     std::string o5_controls { "NOT_RUN" };
     std::string o6_safety { "NOT_RUN" };
 };
@@ -298,7 +297,7 @@ inline int validate_exclusive_mode_flags_rc( const bool p4_only,
                                              const bool p6a_only,
                                              const bool p6b_only ) noexcept
 {
-    return ( count_exclusive_mode_flags( p4_only, p6a_only, p6b_only ) > 1u ) ? 2 : 0;
+    return ( count_exclusive_mode_flags( p4_only, p6a_only, p6b_only ) > 1u ) ? learnability_probe::kExitBadCli : 0;
 }
 
 inline std::string_view resolve_probe_name( const P6aReport& rep,
@@ -1048,6 +1047,7 @@ inline Status run_intermediate_checkpoint( biocore::CpuNeonFp64Backend& backend,
     rep.any_non_finite = rep.any_non_finite || ep.any_non_finite;
     if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
     {
+        rep.checkpoints.push_back( ep );
         rep.aborted_early = true;
         out_aborted = true;
         return {};
@@ -1130,7 +1130,8 @@ inline Status run_learning_pairs_loop( biocore::CpuNeonFp64Backend& backend,
                                        const uint64_t train_async_seed,
                                        bool& out_timed_out,
                                        bool& out_aborted,
-                                       LearningRunReport& rep )
+                                       LearningRunReport& rep,
+                                       const uint32_t test_timeout_after_pairs = 0u )
 {
     std::vector<double> prev_w = current_w;
     uint64_t rng = train_rng_seed;
@@ -1138,8 +1139,8 @@ inline Status run_learning_pairs_loop( biocore::CpuNeonFp64Backend& backend,
     TrialAccum acc {};
     for ( uint32_t p = 0u; p < ctx.cfg.train_pairs; ++p )
     {
-        const bool test_pair_timeout = ( ctx.cfg.test_timeout_after_pairs > 0u ) &&
-                                       ( rep.completed_pairs >= ctx.cfg.test_timeout_after_pairs );
+        const bool test_pair_timeout = ( test_timeout_after_pairs > 0u ) &&
+                                       ( rep.completed_pairs >= test_timeout_after_pairs );
         if ( is_deadline_reached( ctx.t_start, ctx.cfg.timeout_sec ) || test_pair_timeout )
         {
             out_timed_out = true;
@@ -1193,6 +1194,7 @@ inline Status finalize_learning_branch_eval_end( biocore::CpuNeonFp64Backend& ba
     rep.any_non_finite = rep.any_non_finite || rep.eval_end.any_non_finite;
     if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
     {
+        rep.checkpoints.push_back( rep.eval_end );
         rep.aborted_early = true;
         out_aborted = true;
         return {};
@@ -1705,10 +1707,13 @@ inline void populate_p6b_criteria( P6aReport& rep )
     const bool safety_failed = sf.flags_nonzero || sf.non_finite || sf.weight_out_of_bounds ||
                                sf.silence_spikes_nonzero || sf.runaway_not_stable ||
                                sf.input_spikes_drift_gt_5pct;
-    rep.criteria.o1_weight_direction = criterion_status_str( both_lr, !sf.weight_direction_wrong );
-    rep.criteria.o2_weight_gap = criterion_status_str( both_lr, !sf.weight_gap_out_of_range );
-    rep.criteria.o3_resp_diff_change = criterion_status_str( both_lr, !sf.resp_diff_change_below_threshold );
-    rep.criteria.o4_seed2_6d = "NOT_RUN";
+    rep.criteria.o1_weight_direction =
+        criterion_status_str( both_lr || sf.weight_direction_wrong, !sf.weight_direction_wrong );
+    rep.criteria.o2_weight_gap =
+        criterion_status_str( both_lr || sf.weight_gap_out_of_range, !sf.weight_gap_out_of_range );
+    rep.criteria.o3_resp_diff_change =
+        criterion_status_str( both_lr || sf.resp_diff_change_below_threshold, !sf.resp_diff_change_below_threshold );
+    rep.criteria.o4_6d_dual_seed = "NOT_RUN";
     rep.criteria.o5_controls = criterion_status_str( both_ctrl || sf.control_weights_changed, !sf.control_weights_changed );
     rep.criteria.o6_safety = criterion_status_str( safety_done || safety_failed, safety_ok );
 }
@@ -2098,7 +2103,7 @@ inline void write_criteria_json( std::ostream& os, const P6bCriteriaReport& c )
     os << R"({"O1":")" << c.o1_weight_direction
        << R"(","O2":")" << c.o2_weight_gap
        << R"(","O3":")" << c.o3_resp_diff_change
-       << R"(","O4":")" << c.o4_seed2_6d
+       << R"(","O4":")" << c.o4_6d_dual_seed
        << R"(","O5":")" << c.o5_controls
        << R"(","O6":")" << c.o6_safety << R"("})";
 }
@@ -2156,7 +2161,9 @@ inline void write_p6a_config_json( std::ostream& os, const P6aConfig& cfg )
     os << R"(,"noise_enabled":)" << learnability_probe::json_bool( cfg.base.noise_enabled )
        << R"(,"init_target_weight":)";
     write_json_num_prec( os, cfg.init_target_weight, 4 );
-    os << R"(,"train_pairs":)" << cfg.train_pairs
+    os << R"(,"warmup_ticks":)" << cfg.base.warmup_ticks
+       << R"(,"ticks_per_trial":)" << cfg.base.ticks_per_trial
+       << R"(,"train_pairs":)" << cfg.train_pairs
        << R"(,"control_pairs":)" << cfg.control_pairs
        << R"(,"eval_trials_per_sit":)" << cfg.eval_trials_per_sit
        << R"(,"timeout_sec":)";
@@ -2333,7 +2340,7 @@ inline void format_p6a_text( std::ostream& os,
        << "O1 (weight direction: fwd w_A up/w_B down, rev opposite): " << rep.criteria.o1_weight_direction << "\n"
        << "O2 (weight gap threshold with rule sign): " << rep.criteria.o2_weight_gap << "\n"
        << "O3 (paired delta(resp_A-resp_B) >= +0.08 fwd, <= -0.08 rev, 95% CI excl 0): " << rep.criteria.o3_resp_diff_change << "\n"
-       << "O4 (6d cross-seed criterion): " << rep.criteria.o4_seed2_6d << "\n"
+       << "O4 (6d cross-seed criterion): " << rep.criteria.o4_6d_dual_seed << "\n"
        << "O5 (controls da=0 and gate=0 bit-exact unchanged): " << rep.criteria.o5_controls << "\n"
        << "O6 (silence=0, RUNAWAY STABLE fwd+rev, flags=0, w in [0.01,4.0], finite, drift<=5%): " << rep.criteria.o6_safety << "\n";
     format_learning_run_text( os, rep.forward );
