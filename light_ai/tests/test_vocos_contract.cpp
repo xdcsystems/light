@@ -381,6 +381,164 @@ void check_voice_npu_stage_serialized_core2( TestRun& t )
     CHECK_EQ( t, calls, 1u + ( 3u * iters_per_thread ) );
 }
 
+void check_context_window_contract_validation( TestRun& t )
+{
+    using light_ai::audio::kVocosContextTotalPad;
+    using light_ai::audio::VocosModelMode;
+    using light_ai::audio::VocosOutputLayout;
+
+    // Valid N = 1, 8, 16, 32 in FP16 and FP32.
+    const std::array<uint32_t, 4u> valid_ns = { 1u, 8u, 16u, 32u };
+    for ( const uint32_t n : valid_ns )
+    {
+        const uint32_t in_t = static_cast<uint32_t>( kVocosContextTotalPad ) + n;
+        const TensorAttrDesc in_fp16 = make_desc_3d( 1u, 100u, in_t, TensorDType::Fp16 );
+        const TensorAttrDesc out_fp16 = make_desc_3d( 1u, 1026u, n, TensorDType::Fp16 );
+        VocosIoContract c {};
+        CHECK( t, light_ai::audio::validate_vocos_io_contract( in_fp16, &out_fp16, 1u, c ).ok() );
+        CHECK( t, c.valid );
+        CHECK( t, c.mode == VocosModelMode::ContextWindow );
+        CHECK( t, c.out_layout == VocosOutputLayout::PackedSingleTensor );
+        CHECK_EQ( t, c.input_frames, static_cast<std::size_t>( in_t ) );
+        CHECK_EQ( t, c.output_frames, static_cast<std::size_t>( n ) );
+        CHECK_EQ( t, c.expected_in_bytes, static_cast<std::size_t>( 100u * in_t * 2u ) );
+        CHECK_EQ( t, c.expected_out0_bytes, static_cast<std::size_t>( 1026u * n * 2u ) );
+    }
+
+    // FP32 window contract (N = 16).
+    const TensorAttrDesc in_f32 = make_desc_3d( 1u, 100u, 70u, TensorDType::Fp32 );
+    const TensorAttrDesc out_f32 = make_desc_3d( 1u, 1026u, 16u, TensorDType::Fp32 );
+    VocosIoContract c_f32 {};
+    CHECK( t, light_ai::audio::validate_vocos_io_contract( in_f32, &out_f32, 1u, c_f32 ).ok() );
+    CHECK( t, c_f32.mode == VocosModelMode::ContextWindow );
+    CHECK_EQ( t, c_f32.expected_in_bytes, static_cast<std::size_t>( 100u * 70u * 4u ) );
+    CHECK_EQ( t, c_f32.expected_out0_bytes, static_cast<std::size_t>( 1026u * 16u * 4u ) );
+
+    // Reject mismatches, out-of-range N, 2-output split, padded stride; zero mutation on error.
+    VocosIoContract sentinel = c_f32;
+    const VocosIoContract saved = sentinel;
+    const TensorAttrDesc out_n8 = make_desc_3d( 1u, 1026u, 8u, TensorDType::Fp32 );
+    CHECK( t, !light_ai::audio::validate_vocos_io_contract( in_f32, &out_n8, 1u, sentinel ).ok() );
+    CHECK( t, vocos_contract_equal( sentinel, saved ) );
+
+    const TensorAttrDesc in_n0 = make_desc_3d( 1u, 100u, 54u, TensorDType::Fp16 );
+    const TensorAttrDesc out_n1 = make_desc_3d( 1u, 1026u, 1u, TensorDType::Fp16 );
+    CHECK( t, !light_ai::audio::validate_vocos_io_contract( in_n0, &out_n1, 1u, sentinel ).ok() );
+
+    const TensorAttrDesc in_n33 = make_desc_3d( 1u, 100u, 87u, TensorDType::Fp16 );
+    const TensorAttrDesc out_n33 = make_desc_3d( 1u, 1026u, 33u, TensorDType::Fp16 );
+    CHECK( t, !light_ai::audio::validate_vocos_io_contract( in_n33, &out_n33, 1u, sentinel ).ok() );
+
+    const std::array<TensorAttrDesc, 2u> split_outs = {
+        make_desc_3d( 1u, 513u, 16u, TensorDType::Fp16 ),
+        make_desc_3d( 1u, 513u, 16u, TensorDType::Fp16 ),
+    };
+    const TensorAttrDesc in_n16 = make_desc_3d( 1u, 100u, 70u, TensorDType::Fp16 );
+    CHECK( t, !light_ai::audio::validate_vocos_io_contract( in_n16, split_outs.data(), 2u, sentinel ).ok() );
+
+    TensorAttrDesc padded = make_desc_3d( 1u, 1026u, 16u, TensorDType::Fp16 );
+    padded.size_with_stride = padded.size + 64u;
+    CHECK( t, !light_ai::audio::validate_vocos_io_contract( in_n16, &padded, 1u, sentinel ).ok() );
+    CHECK( t, vocos_contract_equal( sentinel, saved ) );
+}
+
+void check_context_window_pack_asymmetric_layout( TestRun& t )
+{
+    const uint32_t out_n = 16u;
+    const uint32_t in_t = 54u + out_n;
+    const TensorAttrDesc in_fp16 = make_desc_3d( 1u, 100u, in_t, TensorDType::Fp16 );
+    const TensorAttrDesc out_fp16 = make_desc_3d( 1u, 1026u, out_n, TensorDType::Fp16 );
+    VocosIoContract c_fp16 {};
+    CHECK( t, light_ai::audio::validate_vocos_io_contract( in_fp16, &out_fp16, 1u, c_fp16 ).ok() );
+
+    // Asymmetric pattern: unique value per (b, t) so transposed axes fail immediately.
+    std::vector<uint16_t> mel_frames( static_cast<std::size_t>( in_t ) * kLatentMelBins, 0u );
+    for ( std::size_t frame = 0u; frame < in_t; ++frame )
+    {
+        for ( std::size_t b = 0u; b < kLatentMelBins; ++b )
+        {
+            const float v = ( static_cast<float>( b ) * 0.25f ) - ( static_cast<float>( frame ) * 0.0625f ) + 0.125f;
+            mel_frames[( frame * kLatentMelBins ) + b] = float_to_fp16( v );
+        }
+    }
+
+    std::vector<uint8_t> dst( c_fp16.expected_in_bytes, 0xAAu );
+    CHECK( t, light_ai::audio::pack_vocos_mel_window( c_fp16, mel_frames.data(), in_t, dst.data(), dst.size() ).ok() );
+    for ( std::size_t b = 0u; b < kLatentMelBins; ++b )
+    {
+        for ( std::size_t frame = 0u; frame < in_t; ++frame )
+        {
+            const std::size_t idx = ( b * in_t ) + frame;
+            uint16_t got = 0u;
+            std::memcpy( &got, dst.data() + ( idx * sizeof( uint16_t ) ), sizeof( uint16_t ) );
+            CHECK_EQ( t, got, mel_frames[( frame * kLatentMelBins ) + b] );
+        }
+    }
+
+    // Non-finite mel value rejects without mutating dst.
+    const std::vector<uint8_t> saved_dst = dst;
+    mel_frames[( 35u * kLatentMelBins ) + 77u] = 0x7E00u;  // FP16 NaN
+    CHECK( t, !light_ai::audio::pack_vocos_mel_window( c_fp16, mel_frames.data(), in_t, dst.data(), dst.size() ).ok() );
+    CHECK( t, dst == saved_dst );
+
+    // Single-frame pack must reject ContextWindow contract.
+    CHECK( t, !light_ai::audio::pack_vocos_mel_frame( c_fp16, mel_frames.data(), dst.data(), dst.size() ).ok() );
+}
+
+void check_context_window_unpack_asymmetric_layout( TestRun& t )
+{
+    const uint32_t out_n = 16u;
+    const uint32_t in_t = 54u + out_n;
+    const TensorAttrDesc in_f32 = make_desc_3d( 1u, 100u, in_t, TensorDType::Fp32 );
+    const TensorAttrDesc out_f32 = make_desc_3d( 1u, 1026u, out_n, TensorDType::Fp32 );
+    VocosIoContract c_f32 {};
+    CHECK( t, light_ai::audio::validate_vocos_io_contract( in_f32, &out_f32, 1u, c_f32 ).ok() );
+
+    // Band-major output: log-mag at [k * N + n], phase at [(513 + k) * N + n].
+    std::vector<float> raw( static_cast<std::size_t>( 2u * kVocosFreqBins ) * out_n, 0.0f );
+    for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
+    {
+        for ( std::size_t n = 0u; n < out_n; ++n )
+        {
+            raw[( k * out_n ) + n] = -4.0f + ( static_cast<float>( k ) * 0.01f ) - ( static_cast<float>( n ) * 0.15f );
+            raw[( ( kVocosFreqBins + k ) * out_n ) + n] =
+                -2.0f + ( static_cast<float>( n ) * 0.25f ) - ( static_cast<float>( k ) * 0.002f );
+        }
+    }
+
+    const std::size_t out_elems = static_cast<std::size_t>( out_n ) * kVocosFreqBins;
+    std::vector<uint16_t> mag_out( out_elems, 0x1234u );
+    std::vector<uint16_t> phase_out( out_elems, 0x5678u );
+    const auto* const raw_bytes = static_cast<const uint8_t*>( static_cast<const void*>( raw.data() ) );
+    CHECK( t, light_ai::audio::unpack_vocos_mag_phase_window(
+                  c_f32, 1.0f, raw_bytes, raw.size() * sizeof( float ),
+                  mag_out.data(), mag_out.size(), phase_out.data(), phase_out.size() )
+                  .ok() );
+
+    for ( std::size_t n = 0u; n < out_n; ++n )
+    {
+        for ( std::size_t k = 0u; k < kVocosFreqBins; k += 37u )
+        {
+            const std::size_t dst_idx = ( n * kVocosFreqBins ) + k;
+            const float exp_m = raw[( k * out_n ) + n];
+            const float exp_p = raw[( ( kVocosFreqBins + k ) * out_n ) + n];
+            CHECK_NEAR( t, fp16_to_float( mag_out[dst_idx] ), exp_m, 2e-2f );
+            CHECK_NEAR( t, fp16_to_float( phase_out[dst_idx] ), exp_p, 2e-2f );
+        }
+    }
+
+    // Non-finite output value rejects without mutating caller buffers.
+    const std::vector<uint16_t> saved_mag = mag_out;
+    const std::vector<uint16_t> saved_phase = phase_out;
+    raw[( ( kVocosFreqBins + 200u ) * out_n ) + 11u] = std::numeric_limits<float>::infinity();
+    CHECK( t, !light_ai::audio::unpack_vocos_mag_phase_window(
+                   c_f32, 1.0f, raw_bytes, raw.size() * sizeof( float ),
+                   mag_out.data(), mag_out.size(), phase_out.data(), phase_out.size() )
+                   .ok() );
+    CHECK( t, mag_out == saved_mag );
+    CHECK( t, phase_out == saved_phase );
+}
+
 }  // namespace
 
 void test_vocos_contract( TestRun& t )
@@ -392,4 +550,7 @@ void test_vocos_contract( TestRun& t )
     check_split_tensor_unpack_and_bad_out1( t );
     check_vocos_grid_and_poll_timeout( t );
     check_voice_npu_stage_serialized_core2( t );
+    check_context_window_contract_validation( t );
+    check_context_window_pack_asymmetric_layout( t );
+    check_context_window_unpack_asymmetric_layout( t );
 }

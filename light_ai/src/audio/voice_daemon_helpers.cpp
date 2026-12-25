@@ -224,12 +224,17 @@ Status open_voice_aec( const VoiceDaemonConfig& cfg,
     return {};
 }
 
+bool has_producer_a_synth( const VoiceLatentContext& ctx ) noexcept
+{
+    return ( ctx.window_synth_fn != nullptr && ctx.window_batch_frames > 0u ) || ( ctx.synth_fn != nullptr );
+}
+
 Status try_begin_producer_a_utterance( VoiceLatentContext& ctx,
                                        const CoreIpcVoiceTickState& ipc_st,
                                        const uint64_t now_ns,
                                        const Log& log ) noexcept
 {
-    if ( ctx.synth_fn == nullptr )
+    if ( !has_producer_a_synth( ctx ) )
         return make_status( Errc::Absent, "vocos_synth_unavailable" );
     LatentSteerRequest req {};
     req.directive = ipc_st.curator_directive;
@@ -249,6 +254,7 @@ Status try_begin_producer_a_utterance( VoiceLatentContext& ctx,
     }
     ctx.active_gen_id = ipc_st.curator_directive.gen_id;
     ctx.next_hop_ns = 0LL;
+    ctx.batch_cache.reset();
     ctx.istft.reset();
     return {};
 }
@@ -279,8 +285,13 @@ Status run_producer_a_hop( VoiceLatentContext& ctx,
         return {};
 
     bool done = false;
-    const Status hop_st = synthesize_next_hop( ctx.bank, ctx.istft, ctx.active_gen_id, ctx.synth_fn, ctx.synth_ctx,
-                                               ctx.hop_buf.data(), ctx.hop_buf.size(), done );
+    const bool use_window = ( ctx.window_synth_fn != nullptr && ctx.window_batch_frames > 0u );
+    const Status hop_st =
+        use_window ? synthesize_next_hop_window( ctx.bank, ctx.istft, ctx.batch_cache, ctx.active_gen_id,
+                                                 ctx.window_batch_frames, ctx.window_synth_fn, ctx.synth_ctx,
+                                                 ctx.hop_buf.data(), ctx.hop_buf.size(), done )
+                   : synthesize_next_hop( ctx.bank, ctx.istft, ctx.active_gen_id, ctx.synth_fn, ctx.synth_ctx,
+                                          ctx.hop_buf.data(), ctx.hop_buf.size(), done );
     if ( !hop_st.ok() )
     {
         abort_voice_latent_utterance( ctx, now_ns );
@@ -300,6 +311,7 @@ Status run_producer_a_hop( VoiceLatentContext& ctx,
     if ( done )
     {
         static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );
+        ctx.batch_cache.reset();
         ctx.istft.reset();
         ctx.active_gen_id = 0u;
         ctx.next_hop_ns = 0LL;
@@ -843,6 +855,7 @@ Status init_voice_latent_context( const VoiceDaemonConfig& cfg,
         const Status st = ctx.bank.load_from_file( cfg.latent_bank_path );
         if ( !st.ok() )
             return st;
+        ctx.batch_cache.reset();
         ctx.istft.reset();
         ctx.hop_buf.fill( 0.0f );
         ctx.next_hop_ns = 0LL;
@@ -861,6 +874,7 @@ Status init_voice_latent_context( const VoiceDaemonConfig& cfg,
 void abort_voice_latent_utterance( VoiceLatentContext& ctx, const uint64_t now_ns ) noexcept
 {
     ctx.bank.abort_utterance( now_ns );
+    ctx.batch_cache.reset();
     ctx.istft.reset();
     ctx.next_hop_ns = 0LL;
     ctx.active_gen_id = 0u;
@@ -871,6 +885,8 @@ void shutdown_voice_latent_context( VoiceLatentContext& ctx, const uint64_t now_
     abort_voice_latent_utterance( ctx, now_ns );
     ctx.hop_buf.fill( 0.0f );
     ctx.synth_fn = nullptr;
+    ctx.window_synth_fn = nullptr;
+    ctx.window_batch_frames = 0u;
     ctx.synth_ctx = nullptr;
     ctx.active = false;
 }
@@ -908,7 +924,7 @@ Status step_voice_latent_bank( VoiceLatentContext& ctx,
     }
     if ( !ctx.bank.utterance_active() )
         return {};
-    if ( ctx.synth_fn == nullptr )
+    if ( !has_producer_a_synth( ctx ) )
     {
         abort_voice_latent_utterance( ctx, now_ns );
         static_cast<void>( s2s.arbiter.finish_producer_a( now_i64 ) );

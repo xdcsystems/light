@@ -148,10 +148,13 @@ struct VoiceLatentContext
 {
     VoiceLatentBank bank {};
     VocosIstft istft {};
+    VocosBatchCache batch_cache {};
     std::array<float, kVocosHopSize> hop_buf {};
     VocosFrameSynthFn synth_fn = nullptr;
+    VocosWindowSynthFn window_synth_fn = nullptr;
     void* synth_ctx = nullptr;
     int64_t next_hop_ns = 0LL;
+    uint32_t window_batch_frames = 0u;
     uint32_t active_gen_id = 0u;
     bool active = false;
 };

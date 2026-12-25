@@ -216,6 +216,24 @@ void run_mel_sha256_memory_and_json_tests( TestRun& t )
     CHECK( t, json.find( "\"delta_cma_free_kib\": -200" ) != std::string::npos );
     CHECK( t, json.find( "\"delta_vm_rss_kib\": 500" ) != std::string::npos );
     CHECK( t, json.find( "\"verdict\": \"PASS\"" ) != std::string::npos );
+    CHECK( t, json.find( "\"mode\": \"single_frame\"" ) != std::string::npos );
+    CHECK( t, json.find( "\"output_frames\": 1" ) != std::string::npos );
+    CHECK( t, json.find( "\"window_size\": 1" ) != std::string::npos );
+    CHECK( t, json.find( "\"npu_per_frame\":" ) != std::string::npos );
+
+    // Context-window N=16 report includes mode, output_frames, window_size, and npu_per_frame.
+    VocosSmokeReport rw = r;
+    rw.contract.mode = light_ai::audio::VocosModelMode::ContextWindow;
+    rw.contract.input_frames = 70u;
+    rw.contract.output_frames = 16u;
+    rw.contract.in_dims = { 1u, 100u, 70u, 0u };
+    rw.contract.out0_dims = { 1u, 1026u, 16u, 0u };
+    rw.npu_per_frame_overall = { 0.30, 0.31, 0.32, 0.35, 1000u };
+    const std::string json_w = light_ai::tools::format_vocos_smoke_report_json( rw );
+    CHECK( t, json_w.find( "\"mode\": \"context_window\"" ) != std::string::npos );
+    CHECK( t, json_w.find( "\"output_frames\": 16" ) != std::string::npos );
+    CHECK( t, json_w.find( "\"window_size\": 70" ) != std::string::npos );
+    CHECK( t, json_w.find( "\"npu_per_frame\": {\"count\": 1000, \"p50_ms\": 0.3000" ) != std::string::npos );
 }
 
 }  // namespace

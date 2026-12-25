@@ -703,6 +703,64 @@ Status VoiceLatentBank::peek_mel_frame( const uint32_t gen_id,
     return {};
 }
 
+Status VoiceLatentBank::peek_mel_window( const uint32_t gen_id,
+                                         const uint32_t past_frames,
+                                         const uint32_t batch_frames,
+                                         const uint32_t future_frames,
+                                         uint16_t* const out_window_fp16,
+                                         const std::size_t out_cap_elems,
+                                         uint32_t& out_valid_frames,
+                                         float& out_gain_scale ) noexcept
+{
+    if ( !loaded_ || !utterance_active_ || active_slot_ >= slot_count_ || gen_id != active_gen_id_ )
+    {
+        leak_blocked_count_ = saturating_inc_u64( leak_blocked_count_ );
+        return make_status( Errc::Invalid, "voice latent bank gate closed or gen_id mismatch" );
+    }
+    if ( batch_frames == 0u || out_window_fp16 == nullptr )
+        return make_status( Errc::Invalid, "voice latent bank peek_mel_window invalid arguments" );
+
+    const std::size_t total_frames =
+        static_cast<std::size_t>( past_frames ) + static_cast<std::size_t>( batch_frames ) +
+        static_cast<std::size_t>( future_frames );
+    const std::size_t required_elems = total_frames * kLatentMelBins;
+    if ( out_cap_elems < required_elems )
+        return make_status( Errc::Invalid, "voice latent bank window output buffer too small" );
+
+    const LatentSlotMeta& meta = slot_meta_[active_slot_];
+    if ( active_frame_cursor_ >= meta.frame_count )
+    {
+        utterance_active_ = false;
+        active_slot_ = kLatentInvalidSlot;
+        leak_blocked_count_ = saturating_inc_u64( leak_blocked_count_ );
+        return make_status( Errc::Invalid, "voice latent bank utterance already exhausted" );
+    }
+
+    const std::size_t slot_end_frame = static_cast<std::size_t>( meta.mel_offset_frames ) + meta.frame_count;
+    if ( ( slot_end_frame * kLatentMelBins ) > mel_pool_.size() )
+    {
+        utterance_active_ = false;
+        active_slot_ = kLatentInvalidSlot;
+        return make_status( Errc::Invalid, "voice latent bank mel pool bounds error" );
+    }
+
+    const int64_t last_frame = static_cast<int64_t>( meta.frame_count - 1u );
+    const int64_t base_cursor = static_cast<int64_t>( active_frame_cursor_ ) - static_cast<int64_t>( past_frames );
+    for ( std::size_t t = 0u; t < total_frames; ++t )
+    {
+        const int64_t rel = base_cursor + static_cast<int64_t>( t );
+        const uint32_t clamped = static_cast<uint32_t>( std::clamp<int64_t>( rel, 0LL, last_frame ) );
+        const std::size_t src_elem = ( static_cast<std::size_t>( meta.mel_offset_frames ) + clamped ) * kLatentMelBins;
+        std::memcpy( out_window_fp16 + ( t * kLatentMelBins ), mel_pool_.data() + src_elem,
+                     kLatentMelBins * sizeof( uint16_t ) );
+    }
+
+    const uint32_t remaining = static_cast<uint32_t>( meta.frame_count ) - active_frame_cursor_;
+    out_valid_frames = std::min( batch_frames, remaining );
+    out_gain_scale = active_gain_scale_;
+    return {};
+}
+
 Status VoiceLatentBank::commit_mel_frame( const uint32_t gen_id, bool& out_done ) noexcept
 {
     if ( !loaded_ || !utterance_active_ || active_slot_ >= slot_count_ || gen_id != active_gen_id_ )
@@ -887,6 +945,21 @@ bool VoiceLatentBank::utterance_active() const noexcept
     return utterance_active_;
 }
 
+uint32_t VoiceLatentBank::active_slot() const noexcept
+{
+    return utterance_active_ ? active_slot_ : kLatentInvalidSlot;
+}
+
+uint32_t VoiceLatentBank::active_frame_cursor() const noexcept
+{
+    return utterance_active_ ? active_frame_cursor_ : 0u;
+}
+
+uint64_t VoiceLatentBank::active_utterance_seq() const noexcept
+{
+    return utterance_active_ ? utterances_started_ : 0uLL;
+}
+
 uint32_t VoiceLatentBank::last_played_slot() const noexcept
 {
     return last_played_slot_;
@@ -971,6 +1044,95 @@ Status synthesize_next_hop( VoiceLatentBank& bank,
         return istft_st;
     }
     return bank.commit_mel_frame( gen_id, out_done );
+}
+
+Status synthesize_next_hop_window( VoiceLatentBank& bank,
+                                   VocosIstft& istft,
+                                   VocosBatchCache& cache,
+                                   const uint32_t gen_id,
+                                   const uint32_t batch_frames,
+                                   const VocosWindowSynthFn synth_fn,
+                                   void* const synth_ctx,
+                                   float* const out_hop_256,
+                                   const std::size_t out_cap,
+                                   bool& out_done ) noexcept
+{
+    if ( synth_fn == nullptr || out_hop_256 == nullptr || out_cap < kVocosHopSize || batch_frames == 0u ||
+         batch_frames > kVocosBatchMaxFrames )
+    {
+        cache.reset();
+        return make_status( Errc::Invalid, "synthesize_next_hop_window invalid arguments" );
+    }
+
+    const uint32_t cur_slot = bank.active_slot();
+    const uint32_t cur_cursor = bank.active_frame_cursor();
+    const uint64_t cur_seq = bank.active_utterance_seq();
+    const bool cache_hit = bank.utterance_active() && cache.valid && cache.gen_id == gen_id &&
+                           cache.slot_index == cur_slot && cache.utterance_seq == cur_seq &&
+                           cache.batch_size == batch_frames && cur_cursor >= cache.start_frame &&
+                           ( cur_cursor - cache.start_frame ) < cache.valid_frames;
+
+    std::size_t frame_offset = 0u;
+    uint32_t valid_frames = cache.valid_frames;
+    if ( cache_hit )
+    {
+        frame_offset = static_cast<std::size_t>( cur_cursor - cache.start_frame );
+    }
+    else
+    {
+        cache.reset();
+        float gain_scale = 0.0f;
+        const Status peek_st = bank.peek_mel_window( gen_id, kVocosBatchContextPad, batch_frames,
+                                                     kVocosBatchContextPad, cache.mel_window_fp16.data(),
+                                                     cache.mel_window_fp16.size(), valid_frames, gain_scale );
+        if ( !peek_st.ok() )
+            return peek_st;
+
+        const std::size_t input_frames = static_cast<std::size_t>( kVocosBatchTotalPad ) + batch_frames;
+        const std::size_t out_elems = static_cast<std::size_t>( batch_frames ) * kVocosFreqBins;
+        const Status synth_st = synth_fn( synth_ctx, cache.mel_window_fp16.data(), input_frames, gain_scale,
+                                          cache.mag_fp16.data(), out_elems, cache.phase_fp16.data(), out_elems );
+        if ( !synth_st.ok() )
+            return synth_st;
+    }
+
+    std::array<float, kVocosHopSize> tmp_hop {};
+    const std::size_t bin_offset = frame_offset * kVocosFreqBins;
+    const Status istft_st = istft.synthesize_mag_phase_fp16(
+        cache.mag_fp16.data() + bin_offset, cache.phase_fp16.data() + bin_offset, kVocosFreqBins,
+        tmp_hop.data(), tmp_hop.size() );
+    if ( !istft_st.ok() )
+    {
+        cache.reset();
+        return istft_st;
+    }
+
+    bool done = false;
+    const Status commit_st = bank.commit_mel_frame( gen_id, done );
+    if ( !commit_st.ok() )
+    {
+        cache.reset();
+        return commit_st;
+    }
+
+    std::memcpy( out_hop_256, tmp_hop.data(), kVocosHopSize * sizeof( float ) );
+    out_done = done;
+    if ( done || ( frame_offset + 1u ) >= valid_frames )
+    {
+        cache.reset();
+        return {};
+    }
+    if ( !cache_hit )
+    {
+        cache.utterance_seq = cur_seq;
+        cache.gen_id = gen_id;
+        cache.slot_index = cur_slot;
+        cache.start_frame = cur_cursor;
+        cache.valid_frames = valid_frames;
+        cache.batch_size = batch_frames;
+        cache.valid = true;
+    }
+    return {};
 }
 
 }  // namespace light_ai::audio

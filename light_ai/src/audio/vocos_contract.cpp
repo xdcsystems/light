@@ -41,23 +41,15 @@ bool is_packed_vocos_output_shape( const rknn_tensor::TensorAttrDesc& desc ) noe
     return desc.n_dims == 3u && desc.dims[1] == 2u && desc.dims[2] == static_cast<uint32_t>( kVocosFreqBins );
 }
 
-Status validate_exact_packed_tensor( const rknn_tensor::TensorAttrDesc& desc,
-                                     const uint32_t expected_elems,
-                                     const bool allow_packed_2x513,
-                                     std::size_t& out_bytes ) noexcept
+bool is_context_window_input_candidate( const rknn_tensor::TensorAttrDesc& desc ) noexcept
 {
-    const Status batch_st = rknn_tensor::validate_batch_one( desc );
-    if ( !batch_st.ok() )
-        return batch_st;
-    if ( !is_vocos_float_dtype( desc.type ) )
-        return make_status( Errc::Unsupported, "Vocos tensor dtype must be FP16 or FP32" );
-    if ( desc.n_dims < 2u || desc.n_dims > 3u )
-        return make_status( Errc::Invalid, "Vocos tensor n_dims must be 2 or 3" );
-    const bool shape_ok = allow_packed_2x513 ? is_packed_vocos_output_shape( desc )
-                                             : is_unpacked_1d_shape( desc, expected_elems );
-    if ( !shape_ok )
-        return make_status( Errc::Invalid, "Vocos tensor shape unsupported" );
+    return desc.n_dims == 3u && desc.dims[1] == static_cast<uint32_t>( kLatentMelBins ) && desc.dims[2] > 1u;
+}
 
+Status validate_tensor_bytes_exact( const rknn_tensor::TensorAttrDesc& desc,
+                                    const uint32_t expected_elems,
+                                    std::size_t& out_bytes ) noexcept
+{
     uint32_t elems = 0u;
     const Status elems_st = rknn_tensor::compute_tensor_elems( desc, elems );
     if ( !elems_st.ok() )
@@ -76,6 +68,91 @@ Status validate_exact_packed_tensor( const rknn_tensor::TensorAttrDesc& desc,
     return {};
 }
 
+Status validate_exact_packed_tensor( const rknn_tensor::TensorAttrDesc& desc,
+                                     const uint32_t expected_elems,
+                                     const bool allow_packed_2x513,
+                                     std::size_t& out_bytes ) noexcept
+{
+    const Status batch_st = rknn_tensor::validate_batch_one( desc );
+    if ( !batch_st.ok() )
+        return batch_st;
+    if ( !is_vocos_float_dtype( desc.type ) )
+        return make_status( Errc::Unsupported, "Vocos tensor dtype must be FP16 or FP32" );
+    if ( desc.n_dims < 2u || desc.n_dims > 3u )
+        return make_status( Errc::Invalid, "Vocos tensor n_dims must be 2 or 3" );
+    const bool shape_ok = allow_packed_2x513 ? is_packed_vocos_output_shape( desc )
+                                             : is_unpacked_1d_shape( desc, expected_elems );
+    if ( !shape_ok )
+        return make_status( Errc::Invalid, "Vocos tensor shape unsupported" );
+    return validate_tensor_bytes_exact( desc, expected_elems, out_bytes );
+}
+
+Status validate_window_tensor_3d( const rknn_tensor::TensorAttrDesc& desc,
+                                  const uint32_t expected_dim1,
+                                  const uint32_t expected_dim2,
+                                  std::size_t& out_bytes ) noexcept
+{
+    const Status batch_st = rknn_tensor::validate_batch_one( desc );
+    if ( !batch_st.ok() )
+        return batch_st;
+    if ( !is_vocos_float_dtype( desc.type ) )
+        return make_status( Errc::Unsupported, "Vocos window tensor dtype must be FP16 or FP32" );
+    if ( desc.n_dims != 3u || desc.dims[1] != expected_dim1 || desc.dims[2] != expected_dim2 )
+        return make_status( Errc::Invalid, "Vocos window tensor shape unsupported" );
+    return validate_tensor_bytes_exact( desc, expected_dim1 * expected_dim2, out_bytes );
+}
+
+Status validate_vocos_context_window_contract( const rknn_tensor::TensorAttrDesc& in_desc,
+                                               const rknn_tensor::TensorAttrDesc& out_desc,
+                                               VocosIoContract& out_contract ) noexcept
+{
+    const std::size_t in_t = static_cast<std::size_t>( in_desc.dims[2] );
+    const std::size_t min_in_t = kVocosContextTotalPad + kVocosWindowMinOutputFrames;
+    if ( in_t < min_in_t || in_t > kVocosWindowMaxInputFrames )
+        return make_status( Errc::Invalid, "Vocos context window input frames out of [55, 86]" );
+
+    if ( out_desc.n_dims != 3u || out_desc.dims[1] != static_cast<uint32_t>( 2u * kVocosFreqBins ) )
+        return make_status( Errc::Invalid, "Vocos context window output shape must be [1, 1026, N]" );
+
+    const std::size_t out_n = static_cast<std::size_t>( out_desc.dims[2] );
+    if ( out_n < kVocosWindowMinOutputFrames || out_n > kVocosWindowMaxOutputFrames )
+        return make_status( Errc::Invalid, "Vocos context window output frames out of [1, 32]" );
+    if ( in_t != ( kVocosContextTotalPad + out_n ) )
+        return make_status( Errc::Invalid, "Vocos context window input/output frame count mismatch" );
+
+    std::size_t in_bytes = 0u;
+    const Status in_st = validate_window_tensor_3d(
+        in_desc, static_cast<uint32_t>( kLatentMelBins ), static_cast<uint32_t>( in_t ), in_bytes );
+    if ( !in_st.ok() )
+        return in_st;
+
+    std::size_t out_bytes = 0u;
+    const Status out_st = validate_window_tensor_3d(
+        out_desc, static_cast<uint32_t>( 2u * kVocosFreqBins ), static_cast<uint32_t>( out_n ), out_bytes );
+    if ( !out_st.ok() )
+        return out_st;
+
+    VocosIoContract next {};
+    next.input_frames = in_t;
+    next.output_frames = out_n;
+    next.expected_in_bytes = in_bytes;
+    next.expected_out0_bytes = out_bytes;
+    next.expected_out1_bytes = 0u;
+    next.in_n_dims = in_desc.n_dims;
+    next.in_dims = in_desc.dims;
+    next.out0_n_dims = out_desc.n_dims;
+    next.out0_dims = out_desc.dims;
+    next.out1_n_dims = 0u;
+    next.in_dtype = in_desc.type;
+    next.out0_dtype = out_desc.type;
+    next.out1_dtype = out_desc.type;
+    next.out_layout = VocosOutputLayout::PackedSingleTensor;
+    next.mode = VocosModelMode::ContextWindow;
+    next.valid = true;
+    out_contract = next;
+    return {};
+}
+
 float read_vocos_elem( const uint8_t* const base,
                        const std::size_t idx,
                        const rknn_tensor::TensorDType dtype ) noexcept
@@ -89,6 +166,20 @@ float read_vocos_elem( const uint8_t* const base,
     float val = 0.0f;
     std::memcpy( &val, base + ( idx * sizeof( float ) ), sizeof( float ) );
     return val;
+}
+
+void write_vocos_elem( uint8_t* const dst,
+                       const std::size_t idx,
+                       const rknn_tensor::TensorDType dtype,
+                       const uint16_t fp16_val ) noexcept
+{
+    if ( dtype == rknn_tensor::TensorDType::Fp16 )
+    {
+        std::memcpy( dst + ( idx * sizeof( uint16_t ) ), &fp16_val, sizeof( uint16_t ) );
+        return;
+    }
+    const float f32_val = fp16_to_float( fp16_val );
+    std::memcpy( dst + ( idx * sizeof( float ) ), &f32_val, sizeof( float ) );
 }
 
 Status decode_vocos_bins( const uint8_t* const mag_base,
@@ -117,6 +208,28 @@ Status decode_vocos_bins( const uint8_t* const mag_base,
             return make_status( Errc::Invalid, "Vocos phase overflows FP16" );
         tmp_mag[i] = float_to_fp16( mag_clamped );
         tmp_phase[i] = phase_fp16;
+    }
+    return {};
+}
+
+Status validate_window_output_values( const uint8_t* const out0,
+                                      const rknn_tensor::TensorDType dtype,
+                                      const std::size_t out_n ) noexcept
+{
+    for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
+    {
+        const std::size_t mag_row = k * out_n;
+        const std::size_t phase_row = ( kVocosFreqBins + k ) * out_n;
+        for ( std::size_t n = 0u; n < out_n; ++n )
+        {
+            const float mag_raw = read_vocos_elem( out0, mag_row + n, dtype );
+            const float phase_raw = read_vocos_elem( out0, phase_row + n, dtype );
+            if ( !std::isfinite( mag_raw ) || !std::isfinite( phase_raw ) )
+                return make_status( Errc::Invalid, "Vocos window output contains non-finite value" );
+            const uint16_t phase_fp16 = float_to_fp16( phase_raw );
+            if ( !std::isfinite( fp16_to_float( phase_fp16 ) ) )
+                return make_status( Errc::Invalid, "Vocos window phase overflows FP16" );
+        }
     }
     return {};
 }
@@ -169,6 +282,13 @@ Status validate_vocos_io_contract( const rknn_tensor::TensorAttrDesc& in_desc,
     if ( !gen_st.ok() )
         return gen_st;
 
+    if ( is_context_window_input_candidate( in_desc ) )
+    {
+        if ( out_count != 1u )
+            return make_status( Errc::Invalid, "Vocos context window model must expose 1 packed output" );
+        return validate_vocos_context_window_contract( in_desc, out_descs[0], out_contract );
+    }
+
     std::size_t in_bytes = 0u;
     const Status in_st =
         validate_exact_packed_tensor( in_desc, static_cast<uint32_t>( kLatentMelBins ), false, in_bytes );
@@ -177,10 +297,12 @@ Status validate_vocos_io_contract( const rknn_tensor::TensorAttrDesc& in_desc,
 
     VocosIoContract next {};
     next.input_frames = 1u;
+    next.output_frames = 1u;
     next.expected_in_bytes = in_bytes;
     next.in_n_dims = in_desc.n_dims;
     next.in_dims = in_desc.dims;
     next.in_dtype = in_desc.type;
+    next.mode = VocosModelMode::SingleFrame;
 
     if ( out_count == 2u )
     {
@@ -227,6 +349,8 @@ Status pack_vocos_mel_frame( const VocosIoContract& contract,
 {
     if ( !contract.valid || mel_100_fp16 == nullptr || dst == nullptr )
         return make_status( Errc::Invalid, "Vocos mel pack invalid arguments" );
+    if ( contract.mode != VocosModelMode::SingleFrame )
+        return make_status( Errc::Unsupported, "Vocos single-frame pack requires SingleFrame contract" );
     if ( !is_vocos_float_dtype( contract.in_dtype ) )
         return make_status( Errc::Unsupported, "Vocos input dtype unsupported" );
     const std::size_t elem_bytes = static_cast<std::size_t>( rknn_tensor::elem_bytes_for( contract.in_dtype ) );
@@ -252,6 +376,46 @@ Status pack_vocos_mel_frame( const VocosIoContract& contract,
     return {};
 }
 
+Status pack_vocos_mel_window( const VocosIoContract& contract,
+                              const uint16_t* const mel_frames_fp16,
+                              const std::size_t frame_count,
+                              uint8_t* const dst,
+                              const std::size_t dst_cap ) noexcept
+{
+    if ( !contract.valid || mel_frames_fp16 == nullptr || dst == nullptr )
+        return make_status( Errc::Invalid, "Vocos window mel pack invalid arguments" );
+    if ( contract.mode != VocosModelMode::ContextWindow )
+        return make_status( Errc::Unsupported, "Vocos window pack requires ContextWindow contract" );
+    if ( frame_count != contract.input_frames || frame_count < ( kVocosContextTotalPad + kVocosWindowMinOutputFrames ) ||
+         frame_count > kVocosWindowMaxInputFrames )
+        return make_status( Errc::Invalid, "Vocos window frame count mismatch" );
+    if ( !is_vocos_float_dtype( contract.in_dtype ) )
+        return make_status( Errc::Unsupported, "Vocos window input dtype unsupported" );
+
+    const std::size_t elem_bytes = static_cast<std::size_t>( rknn_tensor::elem_bytes_for( contract.in_dtype ) );
+    const std::size_t req_in_bytes = kLatentMelBins * frame_count * elem_bytes;
+    if ( dst_cap < req_in_bytes || dst_cap < contract.expected_in_bytes )
+        return make_status( Errc::Invalid, "Vocos window input buffer too small" );
+
+    const std::size_t total_elems = frame_count * kLatentMelBins;
+    for ( std::size_t i = 0u; i < total_elems; ++i )
+    {
+        if ( !std::isfinite( fp16_to_float( mel_frames_fp16[i] ) ) )
+            return make_status( Errc::Invalid, "Vocos window mel input contains non-finite value" );
+    }
+
+    for ( std::size_t b = 0u; b < kLatentMelBins; ++b )
+    {
+        const std::size_t dst_row = b * frame_count;
+        for ( std::size_t t = 0u; t < frame_count; ++t )
+        {
+            const uint16_t val = mel_frames_fp16[( t * kLatentMelBins ) + b];
+            write_vocos_elem( dst, dst_row + t, contract.in_dtype, val );
+        }
+    }
+    return {};
+}
+
 Status unpack_vocos_mag_phase( const VocosIoContract& contract,
                                const float gain_scale,
                                const uint8_t* const out0,
@@ -263,6 +427,8 @@ Status unpack_vocos_mag_phase( const VocosIoContract& contract,
 {
     if ( !contract.valid || out0 == nullptr || out_mag_513_fp16 == nullptr || out_phase_513_fp16 == nullptr )
         return make_status( Errc::Invalid, "Vocos unpack invalid arguments" );
+    if ( contract.mode != VocosModelMode::SingleFrame )
+        return make_status( Errc::Unsupported, "Vocos single-frame unpack requires SingleFrame contract" );
     if ( !std::isfinite( gain_scale ) || gain_scale < 0.0f )
         return make_status( Errc::Invalid, "Vocos gain_scale must be finite and non-negative" );
     if ( !is_vocos_float_dtype( contract.out0_dtype ) || !is_vocos_float_dtype( contract.out1_dtype ) )
@@ -282,6 +448,63 @@ Status unpack_vocos_mag_phase( const VocosIoContract& contract,
 
     std::memcpy( out_mag_513_fp16, tmp_mag.data(), kVocosFreqBins * sizeof( uint16_t ) );
     std::memcpy( out_phase_513_fp16, tmp_phase.data(), kVocosFreqBins * sizeof( uint16_t ) );
+    return {};
+}
+
+Status unpack_vocos_mag_phase_window( const VocosIoContract& contract,
+                                      const float gain_scale,
+                                      const uint8_t* const out0,
+                                      const std::size_t out0_bytes,
+                                      uint16_t* const out_mag_fp16,
+                                      const std::size_t out_mag_elems,
+                                      uint16_t* const out_phase_fp16,
+                                      const std::size_t out_phase_elems ) noexcept
+{
+    if ( !contract.valid || out0 == nullptr || out_mag_fp16 == nullptr || out_phase_fp16 == nullptr )
+        return make_status( Errc::Invalid, "Vocos window unpack invalid arguments" );
+    if ( contract.mode != VocosModelMode::ContextWindow )
+        return make_status( Errc::Unsupported, "Vocos window unpack requires ContextWindow contract" );
+    if ( !std::isfinite( gain_scale ) || gain_scale < 0.0f )
+        return make_status( Errc::Invalid, "Vocos gain_scale must be finite and non-negative" );
+    if ( !is_vocos_float_dtype( contract.out0_dtype ) )
+        return make_status( Errc::Unsupported, "Vocos window output dtype unsupported" );
+
+    const std::size_t out_n = contract.output_frames;
+    if ( out_n < kVocosWindowMinOutputFrames || out_n > kVocosWindowMaxOutputFrames )
+        return make_status( Errc::Invalid, "Vocos window output_frames out of range" );
+    const std::size_t elem_bytes = static_cast<std::size_t>( rknn_tensor::elem_bytes_for( contract.out0_dtype ) );
+    const std::size_t req_out_bytes = ( 2u * kVocosFreqBins ) * out_n * elem_bytes;
+    if ( out0_bytes < req_out_bytes || out0_bytes < contract.expected_out0_bytes )
+        return make_status( Errc::Invalid, "Vocos window output byte size too small" );
+
+    const std::size_t req_elems = out_n * kVocosFreqBins;
+    if ( out_mag_elems < req_elems || out_phase_elems < req_elems )
+        return make_status( Errc::Invalid, "Vocos window caller output buffer too small" );
+
+    const bool silent = ( gain_scale == 0.0f );
+    const float log_gain = silent ? 0.0f : std::log( gain_scale );
+    if ( !std::isfinite( log_gain ) )
+        return make_status( Errc::Invalid, "Vocos gain_scale log is non-finite" );
+
+    const Status val_st = validate_window_output_values( out0, contract.out0_dtype, out_n );
+    if ( !val_st.ok() )
+        return val_st;
+
+    for ( std::size_t k = 0u; k < kVocosFreqBins; ++k )
+    {
+        const std::size_t mag_row = k * out_n;
+        const std::size_t phase_row = ( kVocosFreqBins + k ) * out_n;
+        for ( std::size_t n = 0u; n < out_n; ++n )
+        {
+            const float mag_raw = read_vocos_elem( out0, mag_row + n, contract.out0_dtype );
+            const float phase_raw = read_vocos_elem( out0, phase_row + n, contract.out0_dtype );
+            const float mag_adj = silent ? kVocosMagClampMin : ( mag_raw + log_gain );
+            const float mag_clamped = std::clamp( mag_adj, kVocosMagClampMin, kVocosMagClampMax );
+            const std::size_t dst_idx = ( n * kVocosFreqBins ) + k;
+            out_mag_fp16[dst_idx] = float_to_fp16( mag_clamped );
+            out_phase_fp16[dst_idx] = float_to_fp16( phase_raw );
+        }
+    }
     return {};
 }
 
