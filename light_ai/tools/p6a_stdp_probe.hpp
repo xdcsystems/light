@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "biocore/cpu_neon_fp64_backend.hpp"
@@ -35,6 +36,18 @@ inline constexpr uint32_t kDefaultEvalTrialsPerSit = 200u;
 inline constexpr uint32_t kExpectedExcReadoutCount = 21u;
 inline constexpr uint32_t kExpectedSynapsesPerSit = 42u;
 inline constexpr uint32_t kExpectedOtherSynapses = 940u;
+inline constexpr uint32_t kDefaultP6bTrainPairs = 8000u;
+inline constexpr double kP6bMinWeightGap = 0.03;
+inline constexpr double kP6bMinRespDiffChange = 0.08;
+inline constexpr double kZ95 = 1.96;
+inline constexpr uint64_t kDefaultGen0Seed = 0x2026122400000001uLL;
+inline constexpr uint64_t kDefaultMasterSeed = 0xA0B1C2D3E4F50617uLL;
+inline constexpr uint32_t kRef1000Pair = 1000u;
+inline constexpr double kRef1000FwdGap = 0.00685623;
+inline constexpr double kRef1000RevGap = -0.00693598;
+inline constexpr double kRef1000GapTol = 1e-7;
+inline constexpr uint64_t kRef1000FwdHash = 0x34F0B658BA9EF5BBuLL;
+inline constexpr uint64_t kRef1000RevHash = 0x8FBB2EFB819A250FuLL;
 
 inline constexpr uint64_t kSaltEvalARng = 0x1029384756AFBECDULL;
 inline constexpr uint64_t kSaltEvalAAsync = 0x213A495867BCDE01ULL;
@@ -82,6 +95,14 @@ struct P6aConfig
     double init_target_weight { kInitTargetWeight };
     double da_magnitude { kDaPos };
     double timeout_sec { kDefaultTimeoutSec };
+    bool is_p6b_mode { false };
+    std::vector<uint32_t> eval_checkpoints {};
+    bool check_ref_1000 { false };
+    uint64_t ref_1000_fwd_hash { kRef1000FwdHash };
+    uint64_t ref_1000_rev_hash { kRef1000RevHash };
+    double ref_1000_fwd_gap { kRef1000FwdGap };
+    double ref_1000_rev_gap { kRef1000RevGap };
+    double ref_1000_gap_tol { kRef1000GapTol };
 };
 
 struct P6aLayout
@@ -102,6 +123,15 @@ struct WeightSummary
     double max_val { 0.0 };
 };
 
+struct PairedDiffStats
+{
+    double change { 0.0 };
+    double se { 0.0 };
+    double ci95_low { 0.0 };
+    double ci95_high { 0.0 };
+    bool excludes_zero { false };
+};
+
 struct EvalPointReport
 {
     uint32_t pair_index { 0u };
@@ -111,6 +141,10 @@ struct EvalPointReport
     learnability_probe::SampleStats resp_frac_a {};
     learnability_probe::SampleStats resp_frac_b {};
     double resp_diff_a_minus_b { 0.0 };
+    PairedDiffStats paired_diff_change {};
+    double max_other_synapse_delta { 0.0 };
+    double mean_other_synapse_delta { 0.0 };
+    uint64_t weights_hash { 0u };
     learnability_probe::SampleStats input_spikes_a {};
     learnability_probe::SampleStats input_spikes_b {};
     uint32_t nonzero_flags { 0u };
@@ -126,7 +160,9 @@ struct LearningRunReport
     uint32_t completed_pairs { 0u };
     EvalPointReport eval_0 {};
     EvalPointReport eval_end {};
+    std::vector<EvalPointReport> checkpoints {};
     double max_other_synapse_delta { 0.0 };
+    double mean_other_synapse_delta { 0.0 };
     double mean_e_ij_per_trial { 0.0 };
     double mean_delta_w_per_trial { 0.0 };
     double input_spike_drift_a_frac { 0.0 };
@@ -135,6 +171,9 @@ struct LearningRunReport
     uint32_t nonzero_flags { 0u };
     bool any_non_finite { false };
     bool weight_out_of_bounds { false };
+    bool ref_1000_checked { false };
+    bool ref_1000_matched { true };
+    bool aborted_early { false };
     bool completed { false };
     uint64_t final_weights_hash { 0u };
 };
@@ -178,12 +217,25 @@ struct P6aStopFlags
     bool control_weights_changed { false };
     bool weight_direction_wrong { false };
     bool weight_gap_out_of_range { false };
+    bool resp_diff_change_below_threshold { false };
+    bool ref_1000_mismatch { false };
     bool input_spikes_drift_gt_5pct { false };
     bool timeout_exceeded { false };
 };
 
+struct P6bCriteriaReport
+{
+    std::string o1_weight_direction { "NOT_RUN" };
+    std::string o2_weight_gap { "NOT_RUN" };
+    std::string o3_resp_diff_change { "NOT_RUN" };
+    std::string o4_seed2_6d { "NOT_RUN" };
+    std::string o5_controls { "NOT_RUN" };
+    std::string o6_safety { "NOT_RUN" };
+};
+
 struct P6aReport
 {
+    bool is_p6b_mode { false };
     std::string gen0_sha256 {};
     P6aSeeds seeds {};
     uint32_t exc_readout_count { 0u };
@@ -197,7 +249,11 @@ struct P6aReport
     PostLearnSilenceReport silence {};
     learnability_probe::RunawayCheckReport runaway {};
     bool runaway_completed { false };
+    PostLearnSilenceReport silence_rev {};
+    learnability_probe::RunawayCheckReport runaway_rev {};
+    bool runaway_rev_completed { false };
     P6aStopFlags stop_flags {};
+    P6bCriteriaReport criteria {};
     double mean_trial_ms { 0.0 };
     bool incomplete { false };
     bool overall_pass { false };
@@ -252,6 +308,16 @@ inline P6aConfig make_default_p6a_config()
     cfg.base.dt_ms = learnability_probe::kDefaultDtMs;
     cfg.base.input_current_na = learnability_probe::kDefaultInputCurrentNa;
     cfg.base.jitter_frac = learnability_probe::kDefaultJitterFrac;
+    return cfg;
+}
+
+inline P6aConfig make_default_p6b_config()
+{
+    P6aConfig cfg = make_default_p6a_config();
+    cfg.is_p6b_mode = true;
+    cfg.train_pairs = kDefaultP6bTrainPairs;
+    cfg.eval_checkpoints = { 0u, 1000u, 2000u, 4000u, 8000u };
+    cfg.check_ref_1000 = true;
     return cfg;
 }
 
@@ -647,22 +713,130 @@ inline Status prepare_p6a_warmed_snapshot( const std::vector<uint8_t>& gen0_byte
     return {};
 }
 
-inline Status run_p6a_eval_point( biocore::CpuNeonFp64Backend& backend,
-                                  biocore::CpuRollbackState& work_snap,
-                                  const std::vector<double>& current_w_curr,
-                                  const P6aLayout& layout,
-                                  const P6aConfig& cfg,
-                                  const P6aSeeds& seeds,
-                                  const uint32_t pair_index,
-                                  const PerfClock::time_point t_start,
-                                  bool& out_timed_out,
-                                  EvalPointReport& out )
+inline PairedDiffStats compute_paired_diff_stats( const std::vector<double>& base_a,
+                                                  const std::vector<double>& base_b,
+                                                  const std::vector<double>& cur_a,
+                                                  const std::vector<double>& cur_b )
+{
+    PairedDiffStats st {};
+    const std::size_t n = std::min( std::min( base_a.size(), cur_a.size() ),
+                                    std::min( base_b.size(), cur_b.size() ) );
+    if ( n == 0u )
+    {
+        return st;
+    }
+    std::vector<double> da( n, 0.0 );
+    std::vector<double> db( n, 0.0 );
+    for ( std::size_t i = 0u; i < n; ++i )
+    {
+        da[i] = cur_a[i] - base_a[i];
+        db[i] = cur_b[i] - base_b[i];
+    }
+    const learnability_probe::SampleStats sa = learnability_probe::compute_sample_stats( da );
+    const learnability_probe::SampleStats sb = learnability_probe::compute_sample_stats( db );
+    const double n_d = static_cast<double>( n );
+    const double var_a = sa.stddev * sa.stddev;
+    const double var_b = sb.stddev * sb.stddev;
+    st.change = sa.mean - sb.mean;
+    st.se = std::sqrt( ( var_a / n_d ) + ( var_b / n_d ) );
+    st.ci95_low = st.change - ( kZ95 * st.se );
+    st.ci95_high = st.change + ( kZ95 * st.se );
+    st.excludes_zero = ( st.ci95_low > 0.0 ) || ( st.ci95_high < 0.0 );
+    return st;
+}
+
+inline void compute_other_synapse_deltas( const std::vector<double>& init_w,
+                                          const std::vector<double>& cur_w,
+                                          const std::vector<uint32_t>& other_syns,
+                                          double& out_max,
+                                          double& out_mean ) noexcept
+{
+    double mx = 0.0;
+    double sum = 0.0;
+    for ( const uint32_t s : other_syns )
+    {
+        const double d = std::abs( cur_w[s] - init_w[s] );
+        mx = std::max( mx, d );
+        sum += d;
+    }
+    out_max = mx;
+    out_mean = other_syns.empty() ? 0.0 : ( sum / static_cast<double>( other_syns.size() ) );
+}
+
+inline bool is_eval_checkpoint( const std::vector<uint32_t>& checkpoints, const uint32_t pair_idx ) noexcept
+{
+    return std::find( checkpoints.begin(), checkpoints.end(), pair_idx ) != checkpoints.end();
+}
+
+inline bool has_runtime_safety_breach( const uint32_t nonzero_flags,
+                                       const bool any_non_finite,
+                                       const bool weight_oob ) noexcept
+{
+    return ( nonzero_flags != 0u ) || any_non_finite || weight_oob;
+}
+
+inline bool verify_ref_1000_point( const P6aConfig& cfg,
+                                   const bool is_reverse,
+                                   const EvalPointReport& ep ) noexcept
+{
+    const uint64_t expected_hash = is_reverse ? cfg.ref_1000_rev_hash : cfg.ref_1000_fwd_hash;
+    const double expected_gap = is_reverse ? cfg.ref_1000_rev_gap : cfg.ref_1000_fwd_gap;
+    const bool hash_ok = ( ep.weights_hash == expected_hash );
+    const bool gap_ok = std::abs( ep.weight_gap_a_minus_b - expected_gap ) <= cfg.ref_1000_gap_tol;
+    return hash_ok && gap_ok;
+}
+
+inline Status run_eval_one_sit( biocore::CpuNeonFp64Backend& backend,
+                                biocore::CpuRollbackState& work_snap,
+                                const std::vector<double>& current_w_curr,
+                                const P6aLayout& layout,
+                                const learnability_probe::ProbeConfig& cfg,
+                                const Situation sit,
+                                const double n_exc,
+                                uint64_t& rng,
+                                uint64_t& async_rng,
+                                std::vector<double>& frac_out,
+                                std::vector<double>& in_out,
+                                EvalPointReport& rep )
+{
+    SingleTrialResult tr {};
+    const Status st = run_single_p6a_trial(
+        backend, work_snap, current_w_curr, layout, cfg, sit,
+        false, false, 0.0, rng, async_rng, tr );
+    if ( !st.ok() )
+    {
+        return st;
+    }
+    frac_out.push_back( static_cast<double>( tr.responded_exc_readout ) / n_exc );
+    in_out.push_back( static_cast<double>( tr.active_input_spikes ) );
+    rep.nonzero_flags += tr.nonzero_flags;
+    rep.any_non_finite = rep.any_non_finite || tr.any_non_finite;
+    return {};
+}
+
+inline Status run_p6a_eval_point_raw( biocore::CpuNeonFp64Backend& backend,
+                                      biocore::CpuRollbackState& work_snap,
+                                      const std::vector<double>& init_w_curr,
+                                      const std::vector<double>& current_w_curr,
+                                      const P6aLayout& layout,
+                                      const P6aConfig& cfg,
+                                      const P6aSeeds& seeds,
+                                      const uint32_t pair_index,
+                                      const PerfClock::time_point t_start,
+                                      bool& out_timed_out,
+                                      std::vector<double>* const out_frac_a,
+                                      std::vector<double>* const out_frac_b,
+                                      EvalPointReport& out )
 {
     EvalPointReport rep {};
     rep.pair_index = pair_index;
     rep.w_a = summarize_synapse_weights( current_w_curr, layout.synapses_a );
     rep.w_b = summarize_synapse_weights( current_w_curr, layout.synapses_b );
     rep.weight_gap_a_minus_b = rep.w_a.mean - rep.w_b.mean;
+    rep.weights_hash = hash_weights_fnv1a( current_w_curr );
+    compute_other_synapse_deltas(
+        init_w_curr, current_w_curr, layout.other_synapses,
+        rep.max_other_synapse_delta, rep.mean_other_synapse_delta );
 
     std::vector<double> frac_a;
     std::vector<double> frac_b;
@@ -687,31 +861,30 @@ inline Status run_p6a_eval_point( biocore::CpuNeonFp64Backend& backend,
             out = rep;
             return {};
         }
-        SingleTrialResult tr_a {};
-        const Status sta = run_single_p6a_trial(
+        const Status sta = run_eval_one_sit(
             backend, work_snap, current_w_curr, layout, cfg.base, Situation::kA,
-            false, false, 0.0, rng_a, async_a, tr_a );
+            n_exc, rng_a, async_a, frac_a, in_a, rep );
         if ( !sta.ok() )
         {
             return sta;
         }
-        frac_a.push_back( static_cast<double>( tr_a.responded_exc_readout ) / n_exc );
-        in_a.push_back( static_cast<double>( tr_a.active_input_spikes ) );
-        rep.nonzero_flags += tr_a.nonzero_flags;
-        rep.any_non_finite = rep.any_non_finite || tr_a.any_non_finite;
-
-        SingleTrialResult tr_b {};
-        const Status stb = run_single_p6a_trial(
+        if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, false ) )
+        {
+            out = rep;
+            return {};
+        }
+        const Status stb = run_eval_one_sit(
             backend, work_snap, current_w_curr, layout, cfg.base, Situation::kB,
-            false, false, 0.0, rng_b, async_b, tr_b );
+            n_exc, rng_b, async_b, frac_b, in_b, rep );
         if ( !stb.ok() )
         {
             return stb;
         }
-        frac_b.push_back( static_cast<double>( tr_b.responded_exc_readout ) / n_exc );
-        in_b.push_back( static_cast<double>( tr_b.active_input_spikes ) );
-        rep.nonzero_flags += tr_b.nonzero_flags;
-        rep.any_non_finite = rep.any_non_finite || tr_b.any_non_finite;
+        if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, false ) )
+        {
+            out = rep;
+            return {};
+        }
     }
 
     rep.resp_frac_a = learnability_probe::compute_sample_stats( frac_a );
@@ -719,6 +892,14 @@ inline Status run_p6a_eval_point( biocore::CpuNeonFp64Backend& backend,
     rep.resp_diff_a_minus_b = rep.resp_frac_a.mean - rep.resp_frac_b.mean;
     rep.input_spikes_a = learnability_probe::compute_sample_stats( in_a );
     rep.input_spikes_b = learnability_probe::compute_sample_stats( in_b );
+    if ( out_frac_a != nullptr )
+    {
+        *out_frac_a = std::move( frac_a );
+    }
+    if ( out_frac_b != nullptr )
+    {
+        *out_frac_b = std::move( frac_b );
+    }
     out = rep;
     return {};
 }
@@ -743,19 +924,6 @@ inline void accumulate_trial_e_ij( const std::vector<double>& w_before,
     acc.sum_dw += std::abs( mean_dw );
     acc.sum_e_ij += ( mean_dw / denom );
     ++acc.e_ij_trials;
-}
-
-inline double compute_max_other_delta( const std::vector<double>& init_w,
-                                       const std::vector<double>& final_w,
-                                       const std::vector<uint32_t>& other_syns ) noexcept
-{
-    double mx = 0.0;
-    for ( const uint32_t s : other_syns )
-    {
-        const double d = std::abs( final_w[s] - init_w[s] );
-        mx = std::max( mx, d );
-    }
-    return mx;
 }
 
 inline double compute_rel_drift( const double before_val, const double after_val ) noexcept
@@ -800,46 +968,151 @@ inline Status run_one_train_step( biocore::CpuNeonFp64Backend& backend,
     return {};
 }
 
+struct CheckpointEvalCtx
+{
+    const std::vector<double>& init_w_curr;
+    const std::vector<double>& eval0_frac_a;
+    const std::vector<double>& eval0_frac_b;
+    const P6aLayout& layout;
+    const P6aConfig& cfg;
+    const P6aSeeds& seeds;
+    bool is_reverse { false };
+    PerfClock::time_point t_start {};
+};
+
+inline Status run_intermediate_checkpoint( biocore::CpuNeonFp64Backend& backend,
+                                           biocore::CpuRollbackState& work_snap,
+                                           const std::vector<double>& current_w,
+                                           const CheckpointEvalCtx& ctx,
+                                           const uint32_t pair_idx,
+                                           bool& out_timed_out,
+                                           bool& out_aborted,
+                                           LearningRunReport& rep )
+{
+    std::vector<double> cp_fa;
+    std::vector<double> cp_fb;
+    EvalPointReport ep {};
+    const Status st = run_p6a_eval_point_raw(
+        backend, work_snap, ctx.init_w_curr, current_w, ctx.layout, ctx.cfg, ctx.seeds,
+        pair_idx, ctx.t_start, out_timed_out, &cp_fa, &cp_fb, ep );
+    if ( !st.ok() )
+    {
+        return st;
+    }
+    rep.nonzero_flags += ep.nonzero_flags;
+    rep.any_non_finite = rep.any_non_finite || ep.any_non_finite;
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        return {};
+    }
+    if ( out_timed_out )
+    {
+        return {};
+    }
+    ep.paired_diff_change = compute_paired_diff_stats( ctx.eval0_frac_a, ctx.eval0_frac_b, cp_fa, cp_fb );
+    rep.checkpoints.push_back( ep );
+    if ( ctx.cfg.check_ref_1000 && pair_idx == kRef1000Pair )
+    {
+        rep.ref_1000_checked = true;
+        rep.ref_1000_matched = verify_ref_1000_point( ctx.cfg, ctx.is_reverse, ep );
+        if ( !rep.ref_1000_matched )
+        {
+            rep.aborted_early = true;
+            out_aborted = true;
+        }
+    }
+    return {};
+}
+
+inline Status run_learning_pair_step( biocore::CpuNeonFp64Backend& backend,
+                                      biocore::CpuRollbackState& work_snap,
+                                      std::vector<double>& current_w,
+                                      std::vector<double>& prev_w,
+                                      const CheckpointEvalCtx& ctx,
+                                      const double da_a,
+                                      const double da_b,
+                                      const uint32_t pair_idx,
+                                      uint64_t& rng,
+                                      uint64_t& async_rng,
+                                      TrialAccum& acc,
+                                      bool& out_timed_out,
+                                      bool& out_aborted,
+                                      LearningRunReport& rep )
+{
+    const Status sta = run_one_train_step(
+        backend, work_snap, current_w, prev_w, ctx.layout, ctx.cfg.base, Situation::kA, da_a, rng, async_rng, acc, rep );
+    if ( !sta.ok() )
+    {
+        return sta;
+    }
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        return {};
+    }
+    const Status stb = run_one_train_step(
+        backend, work_snap, current_w, prev_w, ctx.layout, ctx.cfg.base, Situation::kB, da_b, rng, async_rng, acc, rep );
+    if ( !stb.ok() )
+    {
+        return stb;
+    }
+    rep.completed_pairs = pair_idx;
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        return {};
+    }
+    if ( rep.completed_pairs < ctx.cfg.train_pairs &&
+         is_eval_checkpoint( ctx.cfg.eval_checkpoints, rep.completed_pairs ) )
+    {
+        return run_intermediate_checkpoint(
+            backend, work_snap, current_w, ctx, rep.completed_pairs, out_timed_out, out_aborted, rep );
+    }
+    return {};
+}
+
 inline Status run_learning_pairs_loop( biocore::CpuNeonFp64Backend& backend,
                                        biocore::CpuRollbackState& work_snap,
-                                       const std::vector<double>& init_w_curr,
                                        std::vector<double>& current_w,
-                                       const P6aLayout& layout,
-                                       const P6aConfig& cfg,
+                                       const CheckpointEvalCtx& ctx,
                                        const double da_a,
                                        const double da_b,
                                        const uint64_t train_rng_seed,
                                        const uint64_t train_async_seed,
-                                       const PerfClock::time_point t_start,
                                        bool& out_timed_out,
+                                       bool& out_aborted,
                                        LearningRunReport& rep )
 {
     std::vector<double> prev_w = current_w;
     uint64_t rng = train_rng_seed;
     uint64_t async_rng = train_async_seed;
     TrialAccum acc {};
-    for ( uint32_t p = 0u; p < cfg.train_pairs; ++p )
+    for ( uint32_t p = 0u; p < ctx.cfg.train_pairs; ++p )
     {
-        if ( is_deadline_reached( t_start, cfg.timeout_sec ) )
+        if ( is_deadline_reached( ctx.t_start, ctx.cfg.timeout_sec ) )
         {
             out_timed_out = true;
             break;
         }
-        const Status sta = run_one_train_step(
-            backend, work_snap, current_w, prev_w, layout, cfg.base, Situation::kA, da_a, rng, async_rng, acc, rep );
-        if ( !sta.ok() )
+        const Status pst = run_learning_pair_step(
+            backend, work_snap, current_w, prev_w, ctx, da_a, da_b, p + 1u,
+            rng, async_rng, acc, out_timed_out, out_aborted, rep );
+        if ( !pst.ok() )
         {
-            return sta;
+            return pst;
         }
-        const Status stb = run_one_train_step(
-            backend, work_snap, current_w, prev_w, layout, cfg.base, Situation::kB, da_b, rng, async_rng, acc, rep );
-        if ( !stb.ok() )
+        if ( out_timed_out || out_aborted )
         {
-            return stb;
+            break;
         }
-        rep.completed_pairs = p + 1u;
     }
-    rep.max_other_synapse_delta = compute_max_other_delta( init_w_curr, current_w, layout.other_synapses );
+    compute_other_synapse_deltas(
+        ctx.init_w_curr, current_w, ctx.layout.other_synapses,
+        rep.max_other_synapse_delta, rep.mean_other_synapse_delta );
     if ( acc.e_ij_trials > 0uLL )
     {
         rep.mean_e_ij_per_trial = acc.sum_e_ij / static_cast<double>( acc.e_ij_trials );
@@ -849,6 +1122,54 @@ inline Status run_learning_pairs_loop( biocore::CpuNeonFp64Backend& backend,
     {
         rep.mean_trial_ms = acc.sum_trial_ms / static_cast<double>( acc.timed_trials );
     }
+    return {};
+}
+
+inline Status finalize_learning_branch_eval_end( biocore::CpuNeonFp64Backend& backend,
+                                                 biocore::CpuRollbackState& work_snap,
+                                                 const std::vector<double>& current_w,
+                                                 const CheckpointEvalCtx& ctx,
+                                                 bool& out_timed_out,
+                                                 bool& out_aborted,
+                                                 LearningRunReport& rep )
+{
+    std::vector<double> end_fa;
+    std::vector<double> end_fb;
+    const Status e1st = run_p6a_eval_point_raw(
+        backend, work_snap, ctx.init_w_curr, current_w, ctx.layout, ctx.cfg, ctx.seeds,
+        rep.completed_pairs, ctx.t_start, out_timed_out, &end_fa, &end_fb, rep.eval_end );
+    if ( !e1st.ok() )
+    {
+        return e1st;
+    }
+    rep.nonzero_flags += rep.eval_end.nonzero_flags;
+    rep.any_non_finite = rep.any_non_finite || rep.eval_end.any_non_finite;
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        return {};
+    }
+    if ( out_timed_out )
+    {
+        return {};
+    }
+    rep.eval_end.paired_diff_change = compute_paired_diff_stats( ctx.eval0_frac_a, ctx.eval0_frac_b, end_fa, end_fb );
+    rep.checkpoints.push_back( rep.eval_end );
+    if ( ctx.cfg.check_ref_1000 && rep.completed_pairs == kRef1000Pair && !rep.ref_1000_checked )
+    {
+        rep.ref_1000_checked = true;
+        rep.ref_1000_matched = verify_ref_1000_point( ctx.cfg, ctx.is_reverse, rep.eval_end );
+        if ( !rep.ref_1000_matched )
+        {
+            rep.aborted_early = true;
+            out_aborted = true;
+            return {};
+        }
+    }
+    rep.input_spike_drift_a_frac = compute_rel_drift( rep.eval_0.input_spikes_a.mean, rep.eval_end.input_spikes_a.mean );
+    rep.input_spike_drift_b_frac = compute_rel_drift( rep.eval_0.input_spikes_b.mean, rep.eval_end.input_spikes_b.mean );
+    rep.completed = true;
     return {};
 }
 
@@ -863,6 +1184,7 @@ inline Status run_learning_branch( const std::vector<uint8_t>& gen0_bytes,
                                    const uint64_t train_async_seed,
                                    const PerfClock::time_point t_start,
                                    bool& out_timed_out,
+                                   bool& out_aborted,
                                    std::vector<double>* const out_final_weights,
                                    LearningRunReport& out )
 {
@@ -882,25 +1204,48 @@ inline Status run_learning_branch( const std::vector<uint8_t>& gen0_bytes,
     }
     std::vector<double> current_w = init_w_curr;
     audit_all_weights( current_w, rep.any_non_finite, rep.weight_out_of_bounds );
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        rep.final_weights_hash = hash_weights_fnv1a( current_w );
+        out = rep;
+        return {};
+    }
 
-    const Status e0st = run_p6a_eval_point(
-        backend, work_snap, current_w, layout, cfg, seeds, 0u, t_start, out_timed_out, rep.eval_0 );
+    std::vector<double> eval0_fa;
+    std::vector<double> eval0_fb;
+    const Status e0st = run_p6a_eval_point_raw(
+        backend, work_snap, init_w_curr, current_w, layout, cfg, seeds, 0u,
+        t_start, out_timed_out, &eval0_fa, &eval0_fb, rep.eval_0 );
     if ( !e0st.ok() )
     {
         return e0st;
     }
     rep.nonzero_flags += rep.eval_0.nonzero_flags;
     rep.any_non_finite = rep.any_non_finite || rep.eval_0.any_non_finite;
+    if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+    {
+        rep.aborted_early = true;
+        out_aborted = true;
+        rep.final_weights_hash = hash_weights_fnv1a( current_w );
+        out = rep;
+        return {};
+    }
     if ( out_timed_out )
     {
         rep.final_weights_hash = hash_weights_fnv1a( current_w );
         out = rep;
         return {};
     }
+    rep.checkpoints.push_back( rep.eval_0 );
 
+    const CheckpointEvalCtx ctx {
+        init_w_curr, eval0_fa, eval0_fb, layout, cfg, seeds, ( da_a < da_b ), t_start
+    };
     const Status lst = run_learning_pairs_loop(
-        backend, work_snap, init_w_curr, current_w, layout, cfg, da_a, da_b,
-        train_rng_seed, train_async_seed, t_start, out_timed_out, rep );
+        backend, work_snap, current_w, ctx, da_a, da_b,
+        train_rng_seed, train_async_seed, out_timed_out, out_aborted, rep );
     if ( !lst.ok() )
     {
         return lst;
@@ -910,25 +1255,17 @@ inline Status run_learning_branch( const std::vector<uint8_t>& gen0_bytes,
     {
         *out_final_weights = current_w;
     }
-    if ( out_timed_out )
+    if ( out_timed_out || out_aborted )
     {
         out = rep;
         return {};
     }
-    const Status e1st = run_p6a_eval_point(
-        backend, work_snap, current_w, layout, cfg, seeds, rep.completed_pairs, t_start, out_timed_out, rep.eval_end );
-    if ( !e1st.ok() )
+    const Status fend_st = finalize_learning_branch_eval_end(
+        backend, work_snap, current_w, ctx, out_timed_out, out_aborted, rep );
+    if ( !fend_st.ok() )
     {
-        return e1st;
+        return fend_st;
     }
-    rep.nonzero_flags += rep.eval_end.nonzero_flags;
-    rep.any_non_finite = rep.any_non_finite || rep.eval_end.any_non_finite;
-    if ( !out_timed_out )
-    {
-        rep.input_spike_drift_a_frac = compute_rel_drift( rep.eval_0.input_spikes_a.mean, rep.eval_end.input_spikes_a.mean );
-        rep.input_spike_drift_b_frac = compute_rel_drift( rep.eval_0.input_spikes_b.mean, rep.eval_end.input_spikes_b.mean );
-    }
-    rep.completed = !out_timed_out;
     out = rep;
     return {};
 }
@@ -975,6 +1312,7 @@ inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
                                   const uint64_t train_async_seed,
                                   const PerfClock::time_point t_start,
                                   bool& out_timed_out,
+                                  bool& out_aborted,
                                   ControlRunReport& out )
 {
     ControlRunReport rep {};
@@ -1012,6 +1350,11 @@ inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
         {
             return sta;
         }
+        if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+        {
+            out_aborted = true;
+            break;
+        }
         const Status stb = run_one_control_step(
             backend, work_snap, current_w, layout, cfg.base, Situation::kB,
             gate_enabled, da_b, rng, async_rng, sum_trial_ms, timed_trials, rep );
@@ -1020,6 +1363,11 @@ inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
             return stb;
         }
         rep.completed_pairs = p + 1u;
+        if ( has_runtime_safety_breach( rep.nonzero_flags, rep.any_non_finite, rep.weight_out_of_bounds ) )
+        {
+            out_aborted = true;
+            break;
+        }
     }
 
     for ( std::size_t s = 0u; s < init_w_curr.size(); ++s )
@@ -1038,7 +1386,7 @@ inline Status run_control_branch( const std::vector<uint8_t>& gen0_bytes,
         rep.mean_trial_ms = sum_trial_ms / static_cast<double>( timed_trials );
     }
     rep.bit_exact_unchanged = ( rep.changed_synapses == 0u );
-    rep.completed = !out_timed_out;
+    rep.completed = !out_timed_out && !out_aborted;
     out = rep;
     return {};
 }
@@ -1251,8 +1599,13 @@ inline Status run_post_learn_runaway( const std::vector<uint8_t>& gen0_bytes,
 
 inline void check_learning_run_stop_flags( const LearningRunReport& run,
                                            const bool reverse_direction,
+                                           const bool is_p6b_mode,
                                            P6aStopFlags& sf ) noexcept
 {
+    if ( run.ref_1000_checked && !run.ref_1000_matched )
+    {
+        sf.ref_1000_mismatch = true;
+    }
     if ( !run.completed )
     {
         return;
@@ -1262,63 +1615,117 @@ inline void check_learning_run_stop_flags( const LearningRunReport& run,
                                 ( run.eval_end.w_a.mean < run.eval_0.w_a.mean ) )
                             : ( ( run.eval_end.w_a.mean > run.eval_0.w_a.mean ) &&
                                 ( run.eval_end.w_b.mean < run.eval_0.w_b.mean ) );
-    const double gap = reverse_direction
-                           ? ( run.eval_end.w_b.mean - run.eval_end.w_a.mean )
-                           : run.eval_end.weight_gap_a_minus_b;
-    const bool gap_ok = ( gap >= kExpectedGapMin ) && ( gap <= kExpectedGapMax );
+    const double signed_gap = reverse_direction
+                                  ? ( run.eval_end.w_b.mean - run.eval_end.w_a.mean )
+                                  : run.eval_end.weight_gap_a_minus_b;
+    const bool gap_ok = is_p6b_mode
+                            ? ( signed_gap >= kP6bMinWeightGap )
+                            : ( ( signed_gap >= kExpectedGapMin ) && ( signed_gap <= kExpectedGapMax ) );
     sf.weight_direction_wrong = sf.weight_direction_wrong || !dir_ok;
     sf.weight_gap_out_of_range = sf.weight_gap_out_of_range || !gap_ok;
+    if ( is_p6b_mode )
+    {
+        const PairedDiffStats& pd = run.eval_end.paired_diff_change;
+        const bool o3_ok = reverse_direction
+                               ? ( ( pd.change <= -kP6bMinRespDiffChange ) && ( pd.ci95_high < 0.0 ) )
+                               : ( ( pd.change >= kP6bMinRespDiffChange ) && ( pd.ci95_low > 0.0 ) );
+        sf.resp_diff_change_below_threshold = sf.resp_diff_change_below_threshold || !o3_ok;
+    }
     sf.input_spikes_drift_gt_5pct = sf.input_spikes_drift_gt_5pct ||
-                                    ( run.input_spike_drift_a_frac > kMaxInputSpikeDriftFrac ) ||
-                                    ( run.input_spike_drift_b_frac > kMaxInputSpikeDriftFrac );
+                                    !( run.input_spike_drift_a_frac <= kMaxInputSpikeDriftFrac ) ||
+                                    !( run.input_spike_drift_b_frac <= kMaxInputSpikeDriftFrac );
 }
 
-inline void finalize_p6a_verdict( P6aReport& rep ) noexcept
+inline std::string criterion_status_str( const bool ran, const bool passed )
+{
+    if ( !ran )
+    {
+        return "NOT_RUN";
+    }
+    return passed ? "PASS" : "FAIL";
+}
+
+inline void populate_p6b_criteria( P6aReport& rep )
+{
+    const P6aStopFlags& sf = rep.stop_flags;
+    const bool both_lr = rep.forward.completed && rep.reverse.completed;
+    const bool both_ctrl = rep.control_da_zero.completed && rep.control_gate_zero.completed;
+    const bool safety_done = rep.silence.completed && rep.runaway_completed &&
+                             rep.silence_rev.completed && rep.runaway_rev_completed && both_lr;
+    const bool safety_ok = !sf.flags_nonzero && !sf.non_finite && !sf.weight_out_of_bounds &&
+                           !sf.silence_spikes_nonzero && !sf.runaway_not_stable &&
+                           !sf.input_spikes_drift_gt_5pct;
+    const bool safety_failed = sf.flags_nonzero || sf.non_finite || sf.weight_out_of_bounds ||
+                               sf.silence_spikes_nonzero || sf.runaway_not_stable ||
+                               sf.input_spikes_drift_gt_5pct;
+    rep.criteria.o1_weight_direction = criterion_status_str( both_lr, !sf.weight_direction_wrong );
+    rep.criteria.o2_weight_gap = criterion_status_str( both_lr, !sf.weight_gap_out_of_range );
+    rep.criteria.o3_resp_diff_change = criterion_status_str( both_lr, !sf.resp_diff_change_below_threshold );
+    rep.criteria.o4_seed2_6d = "NOT_RUN";
+    rep.criteria.o5_controls = criterion_status_str( both_ctrl || sf.control_weights_changed, !sf.control_weights_changed );
+    rep.criteria.o6_safety = criterion_status_str( safety_done || safety_failed, safety_ok );
+}
+
+inline void finalize_p6a_verdict( P6aReport& rep )
 {
     P6aStopFlags& sf = rep.stop_flags;
     sf.flags_nonzero = ( rep.forward.nonzero_flags != 0u ) || ( rep.reverse.nonzero_flags != 0u ) ||
                        ( rep.control_da_zero.nonzero_flags != 0u ) || ( rep.control_gate_zero.nonzero_flags != 0u ) ||
-                       ( rep.silence.flags != 0u );
+                       ( rep.silence.flags != 0u ) || ( rep.silence_rev.flags != 0u );
     sf.non_finite = rep.forward.any_non_finite || rep.reverse.any_non_finite ||
                     rep.control_da_zero.any_non_finite || rep.control_gate_zero.any_non_finite ||
-                    rep.silence.any_non_finite;
+                    rep.silence.any_non_finite || rep.silence_rev.any_non_finite;
     // Weight bounds [0.01, 4.0] cover all 1024 synapses (non-target 940 synapses may legitimately
-    // plasticize under global DA x STDP; max_other_synapse_delta is a reported diagnostic, not a stop flag).
+    // plasticize under global DA x STDP; max/mean_other_synapse_delta are reported diagnostics).
     sf.weight_out_of_bounds = rep.forward.weight_out_of_bounds || rep.reverse.weight_out_of_bounds ||
                               rep.control_da_zero.weight_out_of_bounds || rep.control_gate_zero.weight_out_of_bounds;
-    sf.silence_spikes_nonzero = rep.silence.completed && !rep.silence.passed;
-    sf.runaway_not_stable = rep.runaway_completed && rep.runaway.any_runaway;
+    sf.silence_spikes_nonzero = ( rep.silence.completed && !rep.silence.passed ) ||
+                                ( rep.silence_rev.completed && !rep.silence_rev.passed );
+    sf.runaway_not_stable = ( rep.runaway_completed && rep.runaway.any_runaway ) ||
+                            ( rep.runaway_rev_completed && rep.runaway_rev.any_runaway );
     sf.control_weights_changed = ( rep.control_da_zero.completed && !rep.control_da_zero.bit_exact_unchanged ) ||
                                  ( rep.control_gate_zero.completed && !rep.control_gate_zero.bit_exact_unchanged );
 
-    check_learning_run_stop_flags( rep.forward, false, sf );
-    check_learning_run_stop_flags( rep.reverse, true, sf );
+    check_learning_run_stop_flags( rep.forward, false, rep.is_p6b_mode, sf );
+    check_learning_run_stop_flags( rep.reverse, true, rep.is_p6b_mode, sf );
+    populate_p6b_criteria( rep );
 
     const bool any_stop = sf.flags_nonzero || sf.non_finite || sf.weight_out_of_bounds ||
                           sf.silence_spikes_nonzero || sf.runaway_not_stable ||
                           sf.control_weights_changed || sf.weight_direction_wrong ||
-                          sf.weight_gap_out_of_range || sf.input_spikes_drift_gt_5pct;
+                          sf.weight_gap_out_of_range || sf.resp_diff_change_below_threshold ||
+                          sf.ref_1000_mismatch || sf.input_spikes_drift_gt_5pct;
     const bool all_done = rep.forward.completed && rep.reverse.completed &&
                           rep.control_da_zero.completed && rep.control_gate_zero.completed &&
-                          rep.silence.completed && rep.runaway_completed;
+                          rep.silence.completed && rep.runaway_completed &&
+                          rep.silence_rev.completed && rep.runaway_rev_completed;
     rep.incomplete = sf.timeout_exceeded || !all_done;
+    // N4: A triggered stop condition MUST produce FAIL and never be masked by INCOMPLETE.
+    if ( any_stop )
+    {
+        rep.overall_pass = false;
+        rep.verdict = "FAIL";
+        return;
+    }
     if ( rep.incomplete )
     {
         rep.overall_pass = false;
         rep.verdict = "INCOMPLETE";
         return;
     }
-    rep.overall_pass = !any_stop;
-    rep.verdict = rep.overall_pass ? "PASS" : "FAIL";
+    rep.overall_pass = true;
+    rep.verdict = "PASS";
 }
 
-inline Status run_post_learn_safety( const std::vector<uint8_t>& gen0_bytes,
-                                     const P6aLayout& layout,
-                                     const P6aConfig& cfg,
-                                     const std::vector<double>& learned_w,
-                                     const PerfClock::time_point t_start,
-                                     bool& timed_out,
-                                     P6aReport& rep )
+inline Status run_post_learn_safety_one( const std::vector<uint8_t>& gen0_bytes,
+                                         const P6aLayout& layout,
+                                         const P6aConfig& cfg,
+                                         const std::vector<double>& learned_w,
+                                         const PerfClock::time_point t_start,
+                                         bool& timed_out,
+                                         PostLearnSilenceReport& out_silence,
+                                         learnability_probe::RunawayCheckReport& out_runaway,
+                                         bool& out_runaway_completed )
 {
     if ( timed_out || learned_w.empty() )
     {
@@ -1329,7 +1736,7 @@ inline Status run_post_learn_safety( const std::vector<uint8_t>& gen0_bytes,
         timed_out = true;
         return {};
     }
-    const Status sst = run_post_learn_silence( gen0_bytes, layout, cfg.base, learned_w, rep.silence );
+    const Status sst = run_post_learn_silence( gen0_bytes, layout, cfg.base, learned_w, out_silence );
     if ( !sst.ok() )
     {
         return sst;
@@ -1339,12 +1746,12 @@ inline Status run_post_learn_safety( const std::vector<uint8_t>& gen0_bytes,
         timed_out = true;
         return {};
     }
-    const Status rw_st = run_post_learn_runaway( gen0_bytes, layout, cfg.base, learned_w, rep.runaway );
+    const Status rw_st = run_post_learn_runaway( gen0_bytes, layout, cfg.base, learned_w, out_runaway );
     if ( !rw_st.ok() )
     {
         return rw_st;
     }
-    rep.runaway_completed = true;
+    out_runaway_completed = true;
     return {};
 }
 
@@ -1352,34 +1759,48 @@ inline Status run_p6a_controls_and_safety( const std::vector<uint8_t>& gen0_byte
                                            const P6aLayout& layout,
                                            const P6aConfig& cfg,
                                            const std::vector<double>& learned_fwd_weights,
+                                           const std::vector<double>& learned_rev_weights,
                                            const PerfClock::time_point t_start,
                                            bool& timed_out,
+                                           bool& aborted,
                                            P6aReport& rep )
 {
-    if ( !timed_out )
+    if ( !timed_out && !aborted )
     {
         const Status c1st = run_control_branch(
             gen0_bytes, layout, cfg, "control_da_zero", true, 0.0, 0.0,
-            rep.seeds.ctrl_da_rng, rep.seeds.ctrl_da_async, t_start, timed_out, rep.control_da_zero );
+            rep.seeds.ctrl_da_rng, rep.seeds.ctrl_da_async, t_start, timed_out, aborted, rep.control_da_zero );
         if ( !c1st.ok() )
         {
             return c1st;
         }
     }
-    if ( !timed_out )
+    if ( !timed_out && !aborted )
     {
         const Status c2st = run_control_branch(
             gen0_bytes, layout, cfg, "control_gate_zero", false, cfg.da_magnitude, -cfg.da_magnitude,
-            rep.seeds.ctrl_gate_rng, rep.seeds.ctrl_gate_async, t_start, timed_out, rep.control_gate_zero );
+            rep.seeds.ctrl_gate_rng, rep.seeds.ctrl_gate_async, t_start, timed_out, aborted, rep.control_gate_zero );
         if ( !c2st.ok() )
         {
             return c2st;
         }
     }
-    const Status sf_st = run_post_learn_safety( gen0_bytes, layout, cfg, learned_fwd_weights, t_start, timed_out, rep );
-    if ( !sf_st.ok() )
+    if ( !aborted )
     {
-        return sf_st;
+        const Status sf_fwd = run_post_learn_safety_one(
+            gen0_bytes, layout, cfg, learned_fwd_weights, t_start, timed_out,
+            rep.silence, rep.runaway, rep.runaway_completed );
+        if ( !sf_fwd.ok() )
+        {
+            return sf_fwd;
+        }
+        const Status sf_rev = run_post_learn_safety_one(
+            gen0_bytes, layout, cfg, learned_rev_weights, t_start, timed_out,
+            rep.silence_rev, rep.runaway_rev, rep.runaway_rev_completed );
+        if ( !sf_rev.ok() )
+        {
+            return sf_rev;
+        }
     }
     rep.stop_flags.timeout_exceeded = timed_out;
     const double f_ms = rep.forward.mean_trial_ms;
@@ -1415,6 +1836,7 @@ inline Status run_p6a_stdp_probe( const std::vector<uint8_t>& gen0_bytes,
     }
 
     P6aReport rep {};
+    rep.is_p6b_mode = cfg.is_p6b_mode;
     rep.gen0_sha256 = learnability_probe::sha256_hex( gen0_bytes.data(), gen0_bytes.size() );
     rep.seeds = derive_p6a_seeds( gen0_seed, cfg.base.rng_seed );
     rep.exc_readout_count = static_cast<uint32_t>( layout.exc_readout_neurons.size() );
@@ -1423,27 +1845,29 @@ inline Status run_p6a_stdp_probe( const std::vector<uint8_t>& gen0_bytes,
     rep.other_synapses_count = static_cast<uint32_t>( layout.other_synapses.size() );
 
     bool timed_out = false;
+    bool aborted = false;
     std::vector<double> learned_fwd_weights;
+    std::vector<double> learned_rev_weights;
 
     const Status fst = run_learning_branch(
         gen0_bytes, layout, cfg, rep.seeds, "forward", cfg.da_magnitude, -cfg.da_magnitude,
-        rep.seeds.fwd_rng, rep.seeds.fwd_async, t_start, timed_out, &learned_fwd_weights, rep.forward );
+        rep.seeds.fwd_rng, rep.seeds.fwd_async, t_start, timed_out, aborted, &learned_fwd_weights, rep.forward );
     if ( !fst.ok() )
     {
         return fst;
     }
-    if ( !timed_out )
+    if ( !timed_out && !aborted )
     {
         const Status rst = run_learning_branch(
             gen0_bytes, layout, cfg, rep.seeds, "reverse", -cfg.da_magnitude, cfg.da_magnitude,
-            rep.seeds.rev_rng, rep.seeds.rev_async, t_start, timed_out, nullptr, rep.reverse );
+            rep.seeds.rev_rng, rep.seeds.rev_async, t_start, timed_out, aborted, &learned_rev_weights, rep.reverse );
         if ( !rst.ok() )
         {
             return rst;
         }
     }
     const Status cs_st = run_p6a_controls_and_safety(
-        gen0_bytes, layout, cfg, learned_fwd_weights, t_start, timed_out, rep );
+        gen0_bytes, layout, cfg, learned_fwd_weights, learned_rev_weights, t_start, timed_out, aborted, rep );
     if ( !cs_st.ok() )
     {
         return cs_st;
@@ -1474,82 +1898,117 @@ inline void write_weight_summary_json( std::ostream& os, const WeightSummary& ws
     os << "}";
 }
 
+inline void write_paired_diff_json( std::ostream& os, const PairedDiffStats& pd )
+{
+    os << R"({"change":)";
+    write_json_num_prec( os, pd.change, 6 );
+    os << R"(,"se":)";
+    write_json_num_prec( os, pd.se, 6 );
+    os << R"(,"ci95_low":)";
+    write_json_num_prec( os, pd.ci95_low, 6 );
+    os << R"(,"ci95_high":)";
+    write_json_num_prec( os, pd.ci95_high, 6 );
+    os << R"(,"excludes_zero":)" << learnability_probe::json_bool( pd.excludes_zero ) << "}";
+}
+
 inline void write_eval_point_json( std::ostream& os, const EvalPointReport& ep )
 {
-    os << "{\"pair_index\":" << ep.pair_index << ",\"w_a\":";
+    os << R"({"pair_index":)" << ep.pair_index << R"(,"w_a":)";
     write_weight_summary_json( os, ep.w_a );
-    os << ",\"w_b\":";
+    os << R"(,"w_b":)";
     write_weight_summary_json( os, ep.w_b );
-    os << ",\"weight_gap_a_minus_b\":";
+    os << R"(,"weight_gap_a_minus_b":)";
     write_json_num_prec( os, ep.weight_gap_a_minus_b, 8 );
-    os << ",\"resp_frac_a\":";
+    os << R"(,"resp_frac_a":)";
     learnability_probe::write_stats_json( os, ep.resp_frac_a );
-    os << ",\"resp_frac_b\":";
+    os << R"(,"resp_frac_b":)";
     learnability_probe::write_stats_json( os, ep.resp_frac_b );
-    os << ",\"resp_diff_a_minus_b\":";
+    os << R"(,"resp_diff_a_minus_b":)";
     write_json_num_prec( os, ep.resp_diff_a_minus_b, 6 );
-    os << ",\"input_spikes_a\":";
+    os << R"(,"paired_diff_change":)";
+    write_paired_diff_json( os, ep.paired_diff_change );
+    os << R"(,"max_other_synapse_delta":)";
+    write_json_num_prec( os, ep.max_other_synapse_delta, 9 );
+    os << R"(,"mean_other_synapse_delta":)";
+    write_json_num_prec( os, ep.mean_other_synapse_delta, 9 );
+    os << R"(,"weights_hash":")" << learnability_probe::format_seed_hex( ep.weights_hash ) << R"(",)"
+       << R"("input_spikes_a":)";
     learnability_probe::write_stats_json( os, ep.input_spikes_a );
-    os << ",\"input_spikes_b\":";
+    os << R"(,"input_spikes_b":)";
     learnability_probe::write_stats_json( os, ep.input_spikes_b );
-    os << ",\"nonzero_flags\":" << ep.nonzero_flags
-       << ",\"any_non_finite\":" << learnability_probe::json_bool( ep.any_non_finite ) << "}";
+    os << R"(,"nonzero_flags":)" << ep.nonzero_flags
+       << R"(,"any_non_finite":)" << learnability_probe::json_bool( ep.any_non_finite ) << "}";
 }
 
 inline void write_learning_run_json( std::ostream& os, const LearningRunReport& lr )
 {
-    os << "{\"name\":";
+    os << R"({"name":)";
     learnability_probe::write_json_escaped( os, lr.name );
-    os << ",\"da_a\":";
+    os << R"(,"da_a":)";
     write_json_num_prec( os, lr.da_a, 4 );
-    os << ",\"da_b\":";
+    os << R"(,"da_b":)";
     write_json_num_prec( os, lr.da_b, 4 );
-    os << ",\"requested_pairs\":" << lr.requested_pairs
-       << ",\"completed_pairs\":" << lr.completed_pairs
-       << ",\"completed\":" << learnability_probe::json_bool( lr.completed )
-       << ",\"eval_0\":";
+    os << R"(,"requested_pairs":)" << lr.requested_pairs
+       << R"(,"completed_pairs":)" << lr.completed_pairs
+       << R"(,"completed":)" << learnability_probe::json_bool( lr.completed )
+       << R"(,"aborted_early":)" << learnability_probe::json_bool( lr.aborted_early )
+       << R"(,"ref_1000_checked":)" << learnability_probe::json_bool( lr.ref_1000_checked )
+       << R"(,"ref_1000_matched":)" << learnability_probe::json_bool( lr.ref_1000_matched )
+       << R"(,"eval_0":)";
     write_eval_point_json( os, lr.eval_0 );
-    os << ",\"eval_end\":";
+    os << R"(,"eval_end":)";
     write_eval_point_json( os, lr.eval_end );
-    os << ",\"max_other_synapse_delta\":";
+    os << R"(,"checkpoints":[)";
+    for ( std::size_t i = 0u; i < lr.checkpoints.size(); ++i )
+    {
+        if ( i > 0u )
+        {
+            os << ",";
+        }
+        write_eval_point_json( os, lr.checkpoints[i] );
+    }
+    os << R"(],"max_other_synapse_delta":)";
     write_json_num_prec( os, lr.max_other_synapse_delta, 9 );
-    os << ",\"mean_e_ij_per_trial\":";
+    os << R"(,"mean_other_synapse_delta":)";
+    write_json_num_prec( os, lr.mean_other_synapse_delta, 9 );
+    os << R"(,"mean_e_ij_per_trial":)";
     write_json_num_prec( os, lr.mean_e_ij_per_trial, 9 );
-    os << ",\"mean_delta_w_per_trial\":";
+    os << R"json(,"mean_e_ij_note":"derived_from_delta_w: delta_w / (lr * da)")json"
+       << R"(,"mean_delta_w_per_trial":)";
     write_json_num_prec( os, lr.mean_delta_w_per_trial, 9 );
-    os << ",\"input_spike_drift_a_frac\":";
+    os << R"(,"input_spike_drift_a_frac":)";
     write_json_num_prec( os, lr.input_spike_drift_a_frac, 6 );
-    os << ",\"input_spike_drift_b_frac\":";
+    os << R"(,"input_spike_drift_b_frac":)";
     write_json_num_prec( os, lr.input_spike_drift_b_frac, 6 );
-    os << ",\"mean_trial_ms\":";
+    os << R"(,"mean_trial_ms":)";
     write_json_num_prec( os, lr.mean_trial_ms, 4 );
-    os << ",\"nonzero_flags\":" << lr.nonzero_flags
-       << ",\"any_non_finite\":" << learnability_probe::json_bool( lr.any_non_finite )
-       << ",\"weight_out_of_bounds\":" << learnability_probe::json_bool( lr.weight_out_of_bounds )
+    os << R"(,"nonzero_flags":)" << lr.nonzero_flags
+       << R"(,"any_non_finite":)" << learnability_probe::json_bool( lr.any_non_finite )
+       << R"(,"weight_out_of_bounds":)" << learnability_probe::json_bool( lr.weight_out_of_bounds )
        << R"(,"final_weights_hash":")" << learnability_probe::format_seed_hex( lr.final_weights_hash ) << "\"}";
 }
 
 inline void write_control_run_json( std::ostream& os, const ControlRunReport& cr )
 {
-    os << "{\"name\":";
+    os << R"({"name":)";
     learnability_probe::write_json_escaped( os, cr.name );
-    os << ",\"gate_enabled\":" << learnability_probe::json_bool( cr.gate_enabled )
-       << ",\"da_a\":";
+    os << R"(,"gate_enabled":)" << learnability_probe::json_bool( cr.gate_enabled )
+       << R"(,"da_a":)";
     write_json_num_prec( os, cr.da_a, 4 );
-    os << ",\"da_b\":";
+    os << R"(,"da_b":)";
     write_json_num_prec( os, cr.da_b, 4 );
-    os << ",\"requested_pairs\":" << cr.requested_pairs
-       << ",\"completed_pairs\":" << cr.completed_pairs
-       << ",\"completed\":" << learnability_probe::json_bool( cr.completed )
-       << ",\"max_abs_delta_all\":";
+    os << R"(,"requested_pairs":)" << cr.requested_pairs
+       << R"(,"completed_pairs":)" << cr.completed_pairs
+       << R"(,"completed":)" << learnability_probe::json_bool( cr.completed )
+       << R"(,"max_abs_delta_all":)";
     write_json_num_prec( os, cr.max_abs_delta_all, 12 );
-    os << ",\"changed_synapses\":" << cr.changed_synapses
-       << ",\"bit_exact_unchanged\":" << learnability_probe::json_bool( cr.bit_exact_unchanged )
-       << ",\"mean_trial_ms\":";
+    os << R"(,"changed_synapses":)" << cr.changed_synapses
+       << R"(,"bit_exact_unchanged":)" << learnability_probe::json_bool( cr.bit_exact_unchanged )
+       << R"(,"mean_trial_ms":)";
     write_json_num_prec( os, cr.mean_trial_ms, 4 );
-    os << ",\"nonzero_flags\":" << cr.nonzero_flags
-       << ",\"any_non_finite\":" << learnability_probe::json_bool( cr.any_non_finite )
-       << ",\"weight_out_of_bounds\":" << learnability_probe::json_bool( cr.weight_out_of_bounds ) << "}";
+    os << R"(,"nonzero_flags":)" << cr.nonzero_flags
+       << R"(,"any_non_finite":)" << learnability_probe::json_bool( cr.any_non_finite )
+       << R"(,"weight_out_of_bounds":)" << learnability_probe::json_bool( cr.weight_out_of_bounds ) << "}";
 }
 
 inline void write_p6a_seeds_json( std::ostream& os, const P6aSeeds& s )
@@ -1572,41 +2031,89 @@ inline void write_p6a_seeds_json( std::ostream& os, const P6aSeeds& s )
 
 inline void write_stop_flags_json( std::ostream& os, const P6aStopFlags& sf )
 {
-    os << "{\"flags_nonzero\":" << learnability_probe::json_bool( sf.flags_nonzero )
-       << ",\"non_finite\":" << learnability_probe::json_bool( sf.non_finite )
-       << ",\"weight_out_of_bounds\":" << learnability_probe::json_bool( sf.weight_out_of_bounds )
-       << ",\"silence_spikes_nonzero\":" << learnability_probe::json_bool( sf.silence_spikes_nonzero )
-       << ",\"runaway_not_stable\":" << learnability_probe::json_bool( sf.runaway_not_stable )
-       << ",\"control_weights_changed\":" << learnability_probe::json_bool( sf.control_weights_changed )
-       << ",\"weight_direction_wrong\":" << learnability_probe::json_bool( sf.weight_direction_wrong )
-       << ",\"weight_gap_out_of_range\":" << learnability_probe::json_bool( sf.weight_gap_out_of_range )
-       << ",\"input_spikes_drift_gt_5pct\":" << learnability_probe::json_bool( sf.input_spikes_drift_gt_5pct )
-       << ",\"timeout_exceeded\":" << learnability_probe::json_bool( sf.timeout_exceeded ) << "}";
+    os << R"({"flags_nonzero":)" << learnability_probe::json_bool( sf.flags_nonzero )
+       << R"(,"non_finite":)" << learnability_probe::json_bool( sf.non_finite )
+       << R"(,"weight_out_of_bounds":)" << learnability_probe::json_bool( sf.weight_out_of_bounds )
+       << R"(,"silence_spikes_nonzero":)" << learnability_probe::json_bool( sf.silence_spikes_nonzero )
+       << R"(,"runaway_not_stable":)" << learnability_probe::json_bool( sf.runaway_not_stable )
+       << R"(,"control_weights_changed":)" << learnability_probe::json_bool( sf.control_weights_changed )
+       << R"(,"weight_direction_wrong":)" << learnability_probe::json_bool( sf.weight_direction_wrong )
+       << R"(,"weight_gap_out_of_range":)" << learnability_probe::json_bool( sf.weight_gap_out_of_range )
+       << R"(,"resp_diff_change_below_threshold":)" << learnability_probe::json_bool( sf.resp_diff_change_below_threshold )
+       << R"(,"ref_1000_mismatch":)" << learnability_probe::json_bool( sf.ref_1000_mismatch )
+       << R"(,"input_spikes_drift_gt_5pct":)" << learnability_probe::json_bool( sf.input_spikes_drift_gt_5pct )
+       << R"(,"timeout_exceeded":)" << learnability_probe::json_bool( sf.timeout_exceeded ) << "}";
+}
+
+inline void write_criteria_json( std::ostream& os, const P6bCriteriaReport& c )
+{
+    os << R"({"O1":")" << c.o1_weight_direction
+       << R"(","O2":")" << c.o2_weight_gap
+       << R"(","O3":")" << c.o3_resp_diff_change
+       << R"(","O4":")" << c.o4_seed2_6d
+       << R"(","O5":")" << c.o5_controls
+       << R"(","O6":")" << c.o6_safety << R"("}")";
+}
+
+inline void write_silence_json( std::ostream& os, const PostLearnSilenceReport& sil )
+{
+    os << R"({ "bias_na": )";
+    write_json_num_prec( os, sil.bias_na, 4 );
+    os << R"(, "all_neuron_spikes": )" << sil.all_neuron_spikes
+       << R"(, "exc_readout_spikes": )" << sil.exc_readout_spikes
+       << R"(, "flags": )" << sil.flags
+       << R"(, "any_non_finite": )" << learnability_probe::json_bool( sil.any_non_finite )
+       << R"(, "passed": )" << learnability_probe::json_bool( sil.passed )
+       << R"(, "completed": )" << learnability_probe::json_bool( sil.completed ) << " }";
+}
+
+inline void write_runaway_obj_json( std::ostream& os, const learnability_probe::RunawayCheckReport& rw )
+{
+    os << R"({ "any_runaway": )" << learnability_probe::json_bool( rw.any_runaway )
+       << R"(, "verdict": ")" << ( rw.any_runaway ? "RUNAWAY_DETECTED" : "STABLE" ) << R"(", "regimes": [)";
+    for ( std::size_t i = 0u; i < rw.regimes.size(); ++i )
+    {
+        if ( i > 0u )
+        {
+            os << ",";
+        }
+        const learnability_probe::RunawayRegimeReport& reg = rw.regimes[i];
+        os << R"({"bias_na":)";
+        write_json_num_prec( os, reg.bias_na, 2 );
+        os << R"(,"w_mean":)";
+        write_json_num_prec( os, reg.weight, 6 );
+        os << R"(,"stim_spikes":)" << reg.stim_spikes
+           << R"(,"post_spikes":)" << reg.post_spikes
+           << R"(,"tail_spikes":)" << reg.tail_spikes
+           << R"(,"flags":)" << reg.invariant_flags
+           << R"(,"runaway":)" << learnability_probe::json_bool( reg.runaway ) << "}";
+    }
+    os << "] }";
 }
 
 inline void write_p6a_config_json( std::ostream& os, const P6aConfig& cfg )
 {
-    os << "{\"g_axial\":";
+    os << R"({"g_axial":)";
     write_json_num_prec( os, cfg.base.axial_conductance, 4 );
-    os << ",\"tau_syn_ms\":";
+    os << R"(,"tau_syn_ms":)";
     write_json_num_prec( os, cfg.base.tau_syn_ms, 4 );
-    os << ",\"bias_na\":";
+    os << R"(,"bias_na":)";
     write_json_num_prec( os, cfg.base.p2_bias_na, 4 );
-    os << ",\"input_current_na\":";
+    os << R"(,"input_current_na":)";
     write_json_num_prec( os, cfg.base.input_current_na, 4 );
-    os << ",\"async_spread\":";
+    os << R"(,"async_spread":)";
     write_json_num_prec( os, cfg.base.async_current_spread, 4 );
-    os << ",\"async_max_delay_ms\":";
+    os << R"(,"async_max_delay_ms":)";
     write_json_num_prec( os, cfg.base.async_max_delay_ms, 4 );
-    os << ",\"noise_enabled\":" << learnability_probe::json_bool( cfg.base.noise_enabled )
-       << ",\"init_target_weight\":";
+    os << R"(,"noise_enabled":)" << learnability_probe::json_bool( cfg.base.noise_enabled )
+       << R"(,"init_target_weight":)";
     write_json_num_prec( os, cfg.init_target_weight, 4 );
-    os << ",\"train_pairs\":" << cfg.train_pairs
-       << ",\"control_pairs\":" << cfg.control_pairs
-       << ",\"eval_trials_per_sit\":" << cfg.eval_trials_per_sit
-       << ",\"timeout_sec\":";
+    os << R"(,"train_pairs":)" << cfg.train_pairs
+       << R"(,"control_pairs":)" << cfg.control_pairs
+       << R"(,"eval_trials_per_sit":)" << cfg.eval_trials_per_sit
+       << R"(,"timeout_sec":)";
     write_json_num_prec( os, cfg.timeout_sec, 2 );
-    os << "}";
+    os << R"(,"is_p6b_mode":)" << learnability_probe::json_bool( cfg.is_p6b_mode ) << "}";
 }
 
 inline void format_p6a_json( const P6aReport& rep,
@@ -1614,84 +2121,129 @@ inline void format_p6a_json( const P6aReport& rep,
                              const P6aJsonMeta& meta,
                              std::ostream& os )
 {
+    const char* const probe_name = rep.is_p6b_mode ? "PR-PROBE-06b" : "PR-PROBE-06a";
     os << "{\n"
-       << "  \"schema_version\": 1,\n"
-       << "  \"probe\": \"PR-PROBE-06a\",\n"
-       << "  \"commit\": ";
+       << R"(  "schema_version": 1,)" << "\n"
+       << R"(  "probe": ")" << probe_name << R"(",)" << "\n"
+       << R"(  "commit": )";
     learnability_probe::write_json_escaped( os, meta.commit );
-    os << ",\n  \"gen0_sha256\": ";
+    os << ",\n" << R"(  "gen0_sha256": )";
     learnability_probe::write_json_escaped( os, rep.gen0_sha256 );
-    os << ",\n  \"verdict\": ";
+    os << ",\n" << R"(  "verdict": )";
     learnability_probe::write_json_escaped( os, rep.verdict );
-    os << ",\n  \"overall_pass\": " << learnability_probe::json_bool( rep.overall_pass ) << ",\n"
-       << "  \"incomplete\": " << learnability_probe::json_bool( rep.incomplete ) << ",\n"
-       << "  \"duration_ms\": ";
+    os << ",\n" << R"(  "overall_pass": )" << learnability_probe::json_bool( rep.overall_pass ) << ",\n"
+       << R"(  "incomplete": )" << learnability_probe::json_bool( rep.incomplete ) << ",\n"
+       << R"(  "duration_ms": )";
     write_json_num_prec( os, meta.duration_ms, 3 );
-    os << ",\n  \"duration_sec\": ";
+    os << ",\n" << R"(  "duration_sec": )";
     write_json_num_prec( os, meta.duration_sec, 4 );
-    os << ",\n  \"mean_trial_ms\": ";
+    os << ",\n" << R"(  "mean_trial_ms": )";
     write_json_num_prec( os, rep.mean_trial_ms, 4 );
-    os << ",\n  \"config\": ";
+    os << ",\n" << R"(  "config": )";
     write_p6a_config_json( os, cfg );
-    os << ",\n  \"layout\": { \"exc_readout\": " << rep.exc_readout_count
-       << ", \"synapses_a\": " << rep.synapses_a_count
-       << ", \"synapses_b\": " << rep.synapses_b_count
-       << ", \"other_synapses\": " << rep.other_synapses_count << " },\n"
-       << "  \"seeds\": ";
+    os << ",\n" << R"(  "layout": { "exc_readout": )" << rep.exc_readout_count
+       << R"(, "synapses_a": )" << rep.synapses_a_count
+       << R"(, "synapses_b": )" << rep.synapses_b_count
+       << R"(, "other_synapses": )" << rep.other_synapses_count << " },\n"
+       << R"(  "seeds": )";
     write_p6a_seeds_json( os, rep.seeds );
-    os << ",\n  \"forward\": ";
+    os << ",\n" << R"(  "criteria": )";
+    write_criteria_json( os, rep.criteria );
+    os << ",\n" << R"(  "forward": )";
     write_learning_run_json( os, rep.forward );
-    os << ",\n  \"reverse\": ";
+    os << ",\n" << R"(  "reverse": )";
     write_learning_run_json( os, rep.reverse );
-    os << ",\n  \"control_da_zero\": ";
+    os << ",\n" << R"(  "control_da_zero": )";
     write_control_run_json( os, rep.control_da_zero );
-    os << ",\n  \"control_gate_zero\": ";
+    os << ",\n" << R"(  "control_gate_zero": )";
     write_control_run_json( os, rep.control_gate_zero );
-    os << ",\n  \"silence\": { \"bias_na\": ";
-    write_json_num_prec( os, rep.silence.bias_na, 4 );
-    os << ", \"all_neuron_spikes\": " << rep.silence.all_neuron_spikes
-       << ", \"exc_readout_spikes\": " << rep.silence.exc_readout_spikes
-       << ", \"flags\": " << rep.silence.flags
-       << ", \"any_non_finite\": " << learnability_probe::json_bool( rep.silence.any_non_finite )
-       << ", \"passed\": " << learnability_probe::json_bool( rep.silence.passed )
-       << ", \"completed\": " << learnability_probe::json_bool( rep.silence.completed ) << " },\n";
+    os << ",\n" << R"(  "silence": )";
+    write_silence_json( os, rep.silence );
+    os << ",\n" << R"(  "silence_reverse": )";
+    write_silence_json( os, rep.silence_rev );
+    os << ",\n";
     learnability_probe::write_runaway_json( os, rep.runaway );
-    os << ",\n  \"stop_flags\": ";
+    os << ",\n" << R"(  "runaway_reverse": )";
+    write_runaway_obj_json( os, rep.runaway_rev );
+    os << ",\n" << R"(  "stop_flags": )";
     write_stop_flags_json( os, rep.stop_flags );
     os << "\n}\n";
+}
+
+inline void format_eval_point_text( std::ostream& os, const EvalPointReport& ep )
+{
+    os << "  pair=" << ep.pair_index
+       << " w_A=" << std::setprecision( 6 ) << ep.w_a.mean
+       << " [" << ep.w_a.min_val << ", " << ep.w_a.max_val << "]"
+       << " w_B=" << ep.w_b.mean
+       << " [" << ep.w_b.min_val << ", " << ep.w_b.max_val << "]"
+       << " gap=" << ep.weight_gap_a_minus_b
+       << " hash=" << learnability_probe::format_seed_hex( ep.weights_hash ) << "\n";
+    os << "    resp_A=" << std::setprecision( 4 ) << ep.resp_frac_a.mean
+       << " [" << ep.resp_frac_a.ci95_low << ", " << ep.resp_frac_a.ci95_high << "]"
+       << " resp_B=" << ep.resp_frac_b.mean
+       << " [" << ep.resp_frac_b.ci95_low << ", " << ep.resp_frac_b.ci95_high << "]"
+       << " diff=" << ep.resp_diff_a_minus_b
+       << " paired_d=" << ep.paired_diff_change.change
+       << " [" << ep.paired_diff_change.ci95_low << ", " << ep.paired_diff_change.ci95_high << "]"
+       << " excl0=" << ( ep.paired_diff_change.excludes_zero ? 1 : 0 ) << "\n";
+    os << "    other940_max_delta=" << std::setprecision( 8 ) << ep.max_other_synapse_delta
+       << " other940_mean_delta=" << ep.mean_other_synapse_delta << "\n";
 }
 
 inline void format_learning_run_text( std::ostream& os, const LearningRunReport& lr )
 {
     os << "\n[" << lr.name << "] da_a=" << std::fixed << std::setprecision( 2 ) << lr.da_a
        << " da_b=" << lr.da_b << " pairs=" << lr.completed_pairs << "/" << lr.requested_pairs
-       << " completed=" << ( lr.completed ? 1 : 0 ) << "\n";
-    os << "  eval_0   w_A=" << std::setprecision( 6 ) << lr.eval_0.w_a.mean
-       << " [" << lr.eval_0.w_a.min_val << ", " << lr.eval_0.w_a.max_val << "]"
-       << " w_B=" << lr.eval_0.w_b.mean
-       << " [" << lr.eval_0.w_b.min_val << ", " << lr.eval_0.w_b.max_val << "]"
-       << " gap=" << lr.eval_0.weight_gap_a_minus_b << "\n";
-    os << "  eval_0   resp_A=" << std::setprecision( 4 ) << lr.eval_0.resp_frac_a.mean
-       << " [" << lr.eval_0.resp_frac_a.ci95_low << ", " << lr.eval_0.resp_frac_a.ci95_high << "]"
-       << " resp_B=" << lr.eval_0.resp_frac_b.mean
-       << " [" << lr.eval_0.resp_frac_b.ci95_low << ", " << lr.eval_0.resp_frac_b.ci95_high << "]"
-       << " diff=" << lr.eval_0.resp_diff_a_minus_b << "\n";
-    os << "  eval_end w_A=" << std::setprecision( 6 ) << lr.eval_end.w_a.mean
-       << " [" << lr.eval_end.w_a.min_val << ", " << lr.eval_end.w_a.max_val << "]"
-       << " w_B=" << lr.eval_end.w_b.mean
-       << " [" << lr.eval_end.w_b.min_val << ", " << lr.eval_end.w_b.max_val << "]"
-       << " gap=" << lr.eval_end.weight_gap_a_minus_b << "\n";
-    os << "  eval_end resp_A=" << std::setprecision( 4 ) << lr.eval_end.resp_frac_a.mean
-       << " [" << lr.eval_end.resp_frac_a.ci95_low << ", " << lr.eval_end.resp_frac_a.ci95_high << "]"
-       << " resp_B=" << lr.eval_end.resp_frac_b.mean
-       << " [" << lr.eval_end.resp_frac_b.ci95_low << ", " << lr.eval_end.resp_frac_b.ci95_high << "]"
-       << " diff=" << lr.eval_end.resp_diff_a_minus_b << "\n";
+       << " completed=" << ( lr.completed ? 1 : 0 )
+       << " aborted=" << ( lr.aborted_early ? 1 : 0 )
+       << " final_hash=" << learnability_probe::format_seed_hex( lr.final_weights_hash ) << "\n";
+    if ( lr.ref_1000_checked )
+    {
+        os << "  ref_1000_check=" << ( lr.ref_1000_matched ? "MATCH" : "MISMATCH" ) << "\n";
+    }
+    if ( !lr.checkpoints.empty() )
+    {
+        for ( const EvalPointReport& ep : lr.checkpoints )
+        {
+            format_eval_point_text( os, ep );
+        }
+    }
+    else
+    {
+        format_eval_point_text( os, lr.eval_0 );
+        format_eval_point_text( os, lr.eval_end );
+    }
     os << "  max_other_delta=" << std::setprecision( 8 ) << lr.max_other_synapse_delta
-       << " mean_e_ij=" << lr.mean_e_ij_per_trial
+       << " mean_other_delta=" << lr.mean_other_synapse_delta
+       << " mean_e_ij=" << lr.mean_e_ij_per_trial << " (derived: delta_w/(lr*da))"
        << " mean_dw=" << lr.mean_delta_w_per_trial
        << " in_drift_A=" << std::setprecision( 4 ) << ( lr.input_spike_drift_a_frac * 100.0 ) << "%"
        << " in_drift_B=" << ( lr.input_spike_drift_b_frac * 100.0 ) << "%"
        << " trial_ms=" << std::setprecision( 3 ) << lr.mean_trial_ms << "\n";
+}
+
+inline void format_safety_text( std::ostream& os,
+                                const char* const label,
+                                const PostLearnSilenceReport& sil,
+                                const learnability_probe::RunawayCheckReport& rw )
+{
+    os << "[post_learn_silence_" << label << "] bias_na=" << std::setprecision( 2 ) << sil.bias_na
+       << " all_spikes=" << sil.all_neuron_spikes
+       << " exc_readout_spikes=" << sil.exc_readout_spikes
+       << " flags=" << sil.flags
+       << " passed=" << ( sil.passed ? 1 : 0 ) << "\n";
+    os << "[post_learn_runaway_" << label << "] " << ( rw.any_runaway ? "UNSTABLE" : "STABLE" )
+       << " regimes=" << rw.regimes.size() << "\n";
+    for ( const learnability_probe::RunawayRegimeReport& reg : rw.regimes )
+    {
+        os << "  bias=" << std::setprecision( 2 ) << reg.bias_na
+           << " w_mean=" << std::setprecision( 4 ) << reg.weight
+           << " stim=" << reg.stim_spikes << " post=" << reg.post_spikes
+           << " tail10ms=" << reg.tail_spikes
+           << " max_vm=" << std::setprecision( 2 ) << reg.max_abs_vm_mv
+           << " flags=" << reg.invariant_flags << " " << ( reg.runaway ? "UNSTABLE" : "STABLE" ) << "\n";
+    }
 }
 
 inline void format_p6a_text( std::ostream& os,
@@ -1699,7 +2251,8 @@ inline void format_p6a_text( std::ostream& os,
                              const P6aConfig& cfg,
                              const P6aJsonMeta& meta )
 {
-    os << "PR-PROBE-06a CPU STDP x Dopamine Probe (Variant V, in-memory gen-0 copy)\n";
+    const char* const title = rep.is_p6b_mode ? "PR-PROBE-06b" : "PR-PROBE-06a";
+    os << title << " CPU STDP x Dopamine Probe (Variant V, in-memory gen-0 copy)\n";
     os << "verdict=" << rep.verdict << " overall_pass=" << ( rep.overall_pass ? 1 : 0 )
        << " incomplete=" << ( rep.incomplete ? 1 : 0 )
        << " duration_sec=" << std::fixed << std::setprecision( 3 ) << meta.duration_sec
@@ -1727,6 +2280,13 @@ inline void format_p6a_text( std::ostream& os,
        << learnability_probe::format_seed_hex( rep.seeds.ctrl_da_async ) << ")"
        << " ctrl_gate=(" << learnability_probe::format_seed_hex( rep.seeds.ctrl_gate_rng ) << ","
        << learnability_probe::format_seed_hex( rep.seeds.ctrl_gate_async ) << ")\n";
+    os << "\n[criteria]\n"
+       << "O1 (weight direction: fwd w_A up/w_B down, rev opposite): " << rep.criteria.o1_weight_direction << "\n"
+       << "O2 (weight gap threshold with rule sign): " << rep.criteria.o2_weight_gap << "\n"
+       << "O3 (paired delta(resp_A-resp_B) >= +0.08 fwd, <= -0.08 rev, 95% CI excl 0): " << rep.criteria.o3_resp_diff_change << "\n"
+       << "O4 (6d cross-seed criterion): " << rep.criteria.o4_seed2_6d << "\n"
+       << "O5 (controls da=0 and gate=0 bit-exact unchanged): " << rep.criteria.o5_controls << "\n"
+       << "O6 (silence=0, RUNAWAY STABLE fwd+rev, flags=0, w in [0.01,4.0], finite, drift<=5%): " << rep.criteria.o6_safety << "\n";
     format_learning_run_text( os, rep.forward );
     format_learning_run_text( os, rep.reverse );
     os << "\n[control_da_zero] pairs=" << rep.control_da_zero.completed_pairs << "/"
@@ -1739,22 +2299,8 @@ inline void format_p6a_text( std::ostream& os,
        << " changed=" << rep.control_gate_zero.changed_synapses
        << " max_delta=" << std::setprecision( 12 ) << rep.control_gate_zero.max_abs_delta_all
        << " bit_exact=" << ( rep.control_gate_zero.bit_exact_unchanged ? 1 : 0 ) << "\n";
-    os << "[post_learn_silence] bias_na=" << std::setprecision( 2 ) << rep.silence.bias_na
-       << " all_spikes=" << rep.silence.all_neuron_spikes
-       << " exc_readout_spikes=" << rep.silence.exc_readout_spikes
-       << " flags=" << rep.silence.flags
-       << " passed=" << ( rep.silence.passed ? 1 : 0 ) << "\n";
-    os << "[post_learn_runaway] " << ( rep.runaway.any_runaway ? "UNSTABLE" : "STABLE" )
-       << " regimes=" << rep.runaway.regimes.size() << "\n";
-    for ( const learnability_probe::RunawayRegimeReport& reg : rep.runaway.regimes )
-    {
-        os << "  bias=" << std::setprecision( 2 ) << reg.bias_na
-           << " w_mean=" << std::setprecision( 4 ) << reg.weight
-           << " stim=" << reg.stim_spikes << " post=" << reg.post_spikes
-           << " tail10ms=" << reg.tail_spikes
-           << " max_vm=" << std::setprecision( 2 ) << reg.max_abs_vm_mv
-           << " flags=" << reg.invariant_flags << " " << ( reg.runaway ? "UNSTABLE" : "STABLE" ) << "\n";
-    }
+    format_safety_text( os, "fwd", rep.silence, rep.runaway );
+    format_safety_text( os, "rev", rep.silence_rev, rep.runaway_rev );
 }
 
 }  // namespace p6a_stdp_probe

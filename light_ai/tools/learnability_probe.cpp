@@ -47,6 +47,9 @@ struct CliOptions
     bool use_bion_file { false };
     bool p4_context_only { false };
     bool p6a_stdp_only { false };
+    bool p6b_stdp_only { false };
+    bool p6a_train_pairs_set { false };
+    uint64_t master_seed { p6a_stdp_probe::kDefaultMasterSeed };
     uint32_t p6a_train_pairs { p6a_stdp_probe::kDefaultTrainPairs };
     uint32_t p6a_control_pairs { p6a_stdp_probe::kDefaultControlPairs };
     uint32_t p6a_eval_trials { p6a_stdp_probe::kDefaultEvalTrialsPerSit };
@@ -211,6 +214,11 @@ bool apply_flag_opt( const std::string_view arg, CliOptions& out ) noexcept
         out.p6a_stdp_only = true;
         return true;
     }
+    if ( arg == "--p6b-stdp-only" )
+    {
+        out.p6b_stdp_only = true;
+        return true;
+    }
     if ( arg == "--skip-p3" )
     {
         out.cfg.skip_p3 = true;
@@ -287,8 +295,13 @@ bool apply_mode_value_opt( const std::string_view arg, const std::string_view va
 
 bool apply_p6a_value_opt( const std::string_view arg, const std::string_view val, CliOptions& out )
 {
+    if ( arg == "--master-seed" )
+    {
+        return gen0_cli::parse_u64( val, out.master_seed );
+    }
     if ( arg == "--p6a-train-pairs" )
     {
+        out.p6a_train_pairs_set = true;
         return parse_u32_opt( val, out.p6a_train_pairs );
     }
     if ( arg == "--p6a-control-pairs" )
@@ -304,6 +317,13 @@ bool apply_p6a_value_opt( const std::string_view arg, const std::string_view val
         return parse_double_opt( val, out.p6a_timeout_sec ) && ( out.p6a_timeout_sec >= 0.0 );
     }
     return false;
+}
+
+uint32_t count_exclusive_mode_flags( const CliOptions& opts ) noexcept
+{
+    return ( opts.p4_context_only ? 1u : 0u ) +
+           ( opts.p6a_stdp_only ? 1u : 0u ) +
+           ( opts.p6b_stdp_only ? 1u : 0u );
 }
 
 bool parse_cli( const int argc, const char* const* const argv, CliOptions& out )
@@ -351,7 +371,8 @@ void print_usage( std::ostream& os )
        << "[--async-input] [--async-spread X] [--async-max-delay-ms X] [--async-seed <u64>] "
        << "[--noise-sigma-na X] [--noise-tau-ms X] [--noise-update-ticks N] [--noise-pre-ticks N] "
        << "[--noise-seed <u64>] [--extra-seeds s1,s2,s3] [--skip-p3] [--skip-p4] "
-       << "[--p4-context-only] [--p6a-stdp-only] [--p6a-train-pairs N] [--p6a-control-pairs N] "
+       << "[--p4-context-only] [--p6a-stdp-only] [--p6b-stdp-only] [--master-seed <u64>] "
+       << "[--p6a-train-pairs N] [--p6a-control-pairs N] "
        << "[--p6a-eval-trials N] [--p6a-timeout-sec S] [--json-out <path>] [--commit <sha>] [--strict-exit]\n";
 }
 
@@ -671,14 +692,29 @@ int run_p6a_stdp_only_mode( const CliOptions& opts )
     {
         return load_rc;
     }
-    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6a_config();
-    cfg.train_pairs = opts.p6a_train_pairs;
+    p6a_stdp_probe::P6aConfig cfg = opts.p6b_stdp_only
+                                        ? p6a_stdp_probe::make_default_p6b_config()
+                                        : p6a_stdp_probe::make_default_p6a_config();
+    if ( opts.p6a_train_pairs_set || !opts.p6b_stdp_only )
+    {
+        cfg.train_pairs = opts.p6a_train_pairs;
+    }
     cfg.control_pairs = opts.p6a_control_pairs;
     cfg.eval_trials_per_sit = opts.p6a_eval_trials;
     cfg.timeout_sec = opts.p6a_timeout_sec;
     cfg.base.warmup_ticks = opts.cfg.warmup_ticks;
     cfg.base.ticks_per_trial = opts.cfg.ticks_per_trial;
-    cfg.base.rng_seed = opts.cfg.rng_seed;
+    cfg.base.rng_seed = opts.master_seed;
+    if ( opts.p6b_stdp_only )
+    {
+        const bool default_seed1 = !opts.use_bion_file &&
+                                   ( opts.gen0_seed == p6a_stdp_probe::kDefaultGen0Seed ) &&
+                                   ( opts.master_seed == p6a_stdp_probe::kDefaultMasterSeed ) &&
+                                   ( cfg.base.warmup_ticks == learnability_probe::kDefaultWarmupTicks ) &&
+                                   ( cfg.base.ticks_per_trial == learnability_probe::kDefaultTicksPerTrial ) &&
+                                   ( cfg.train_pairs >= p6a_stdp_probe::kRef1000Pair );
+        cfg.check_ref_1000 = default_seed1;
+    }
 
     p6a_stdp_probe::P6aReport rep {};
     const Status st = p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, opts.gen0_seed, cfg, rep );
@@ -724,11 +760,16 @@ int main( const int argc, char* const* const argv )
         std::cerr << "error: refusing to write json output to production A/B slot path\n";
         return kExitBadCli;
     }
+    if ( count_exclusive_mode_flags( opts ) > 1u )
+    {
+        std::cerr << "error: only one of --p4-context-only, --p6a-stdp-only, --p6b-stdp-only may be specified\n";
+        return kExitBadCli;
+    }
     if ( opts.p4_context_only )
     {
         return run_p4_context_only_mode( opts );
     }
-    if ( opts.p6a_stdp_only )
+    if ( opts.p6a_stdp_only || opts.p6b_stdp_only )
     {
         return run_p6a_stdp_only_mode( opts );
     }

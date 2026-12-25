@@ -817,10 +817,11 @@ void test_p6a_layout_and_weight_direction( TestRun& t )
         p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg.base.rng_seed );
     const PerfClock::time_point t_start = PerfClock::now();
     bool timed_out = false;
+    bool aborted = false;
     p6a_stdp_probe::LearningRunReport fwd {};
     CHECK( t, p6a_stdp_probe::run_learning_branch(
                   gen0_bytes, layout, cfg, seeds, "forward", 0.25, -0.25,
-                  seeds.fwd_rng, seeds.fwd_async, t_start, timed_out, nullptr, fwd ).ok() );
+                  seeds.fwd_rng, seeds.fwd_async, t_start, timed_out, aborted, nullptr, fwd ).ok() );
     CHECK( t, !timed_out );
     CHECK( t, fwd.completed );
     CHECK( t, fwd.eval_end.w_a.mean > fwd.eval_0.w_a.mean );
@@ -832,7 +833,7 @@ void test_p6a_layout_and_weight_direction( TestRun& t )
     p6a_stdp_probe::LearningRunReport rev {};
     CHECK( t, p6a_stdp_probe::run_learning_branch(
                   gen0_bytes, layout, cfg, seeds, "reverse", -0.25, 0.25,
-                  seeds.rev_rng, seeds.rev_async, t_start, timed_out, nullptr, rev ).ok() );
+                  seeds.rev_rng, seeds.rev_async, t_start, timed_out, aborted, nullptr, rev ).ok() );
     CHECK( t, !timed_out );
     CHECK( t, rev.completed );
     CHECK( t, rev.eval_end.w_b.mean > rev.eval_0.w_b.mean );
@@ -857,11 +858,12 @@ void test_p6a_controls_bit_exact_unchanged( TestRun& t )
         p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg.base.rng_seed );
     const PerfClock::time_point t_start = PerfClock::now();
     bool timed_out = false;
+    bool aborted = false;
 
     p6a_stdp_probe::ControlRunReport c_da {};
     CHECK( t, p6a_stdp_probe::run_control_branch(
                   gen0_bytes, layout, cfg, "control_da_zero", true, 0.0, 0.0,
-                  seeds.ctrl_da_rng, seeds.ctrl_da_async, t_start, timed_out, c_da ).ok() );
+                  seeds.ctrl_da_rng, seeds.ctrl_da_async, t_start, timed_out, aborted, c_da ).ok() );
     CHECK( t, !timed_out );
     CHECK( t, c_da.completed );
     CHECK( t, c_da.bit_exact_unchanged );
@@ -871,7 +873,7 @@ void test_p6a_controls_bit_exact_unchanged( TestRun& t )
     p6a_stdp_probe::ControlRunReport c_gate {};
     CHECK( t, p6a_stdp_probe::run_control_branch(
                   gen0_bytes, layout, cfg, "control_gate_zero", false, 0.25, -0.25,
-                  seeds.ctrl_gate_rng, seeds.ctrl_gate_async, t_start, timed_out, c_gate ).ok() );
+                  seeds.ctrl_gate_rng, seeds.ctrl_gate_async, t_start, timed_out, aborted, c_gate ).ok() );
     CHECK( t, !timed_out );
     CHECK( t, c_gate.completed );
     CHECK( t, c_gate.bit_exact_unchanged );
@@ -965,6 +967,277 @@ void test_p6a_seed_determinism_and_timeout( TestRun& t )
     CHECK( t, jos.str().find( "\"mean_e_ij_per_trial\"" ) != std::string::npos );
 }
 
+p6a_stdp_probe::P6aReport make_passing_p6b_report()
+{
+    p6a_stdp_probe::P6aReport rep {};
+    rep.is_p6b_mode = true;
+    rep.forward.completed = true;
+    rep.forward.eval_0.w_a.mean = 0.86;
+    rep.forward.eval_0.w_b.mean = 0.86;
+    rep.forward.eval_end.w_a.mean = 0.88;
+    rep.forward.eval_end.w_b.mean = 0.84;
+    rep.forward.eval_end.weight_gap_a_minus_b = 0.04;
+    rep.forward.eval_end.paired_diff_change = { 0.12, 0.02, 0.0808, 0.1592, true };
+    rep.reverse.completed = true;
+    rep.reverse.eval_0.w_a.mean = 0.86;
+    rep.reverse.eval_0.w_b.mean = 0.86;
+    rep.reverse.eval_end.w_a.mean = 0.84;
+    rep.reverse.eval_end.w_b.mean = 0.88;
+    rep.reverse.eval_end.weight_gap_a_minus_b = -0.04;
+    rep.reverse.eval_end.paired_diff_change = { -0.12, 0.02, -0.1592, -0.0808, true };
+    rep.control_da_zero.completed = true;
+    rep.control_da_zero.bit_exact_unchanged = true;
+    rep.control_gate_zero.completed = true;
+    rep.control_gate_zero.bit_exact_unchanged = true;
+    rep.silence.completed = true;
+    rep.silence.passed = true;
+    rep.runaway_completed = true;
+    rep.silence_rev.completed = true;
+    rep.silence_rev.passed = true;
+    rep.runaway_rev_completed = true;
+    return rep;
+}
+
+void test_p6b_stop_conditions_safety_and_n4( TestRun& t )
+{
+    // Baseline PASS.
+    p6a_stdp_probe::P6aReport base = make_passing_p6b_report();
+    p6a_stdp_probe::finalize_p6a_verdict( base );
+    CHECK( t, base.overall_pass );
+    CHECK_EQ( t, base.verdict, std::string( "PASS" ) );
+    CHECK_EQ( t, base.criteria.o1_weight_direction, std::string( "PASS" ) );
+    CHECK_EQ( t, base.criteria.o2_weight_gap, std::string( "PASS" ) );
+    CHECK_EQ( t, base.criteria.o3_resp_diff_change, std::string( "PASS" ) );
+    CHECK_EQ( t, base.criteria.o4_seed2_6d, std::string( "NOT_RUN" ) );
+    CHECK_EQ( t, base.criteria.o5_controls, std::string( "PASS" ) );
+    CHECK_EQ( t, base.criteria.o6_safety, std::string( "PASS" ) );
+
+    // Safety stop flags (N3 + N6 reverse silence/runaway).
+    p6a_stdp_probe::P6aReport r_flag = make_passing_p6b_report();
+    r_flag.forward.nonzero_flags = 1u;
+    p6a_stdp_probe::finalize_p6a_verdict( r_flag );
+    CHECK_EQ( t, r_flag.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_flag.stop_flags.flags_nonzero );
+
+    p6a_stdp_probe::P6aReport r_nan = make_passing_p6b_report();
+    r_nan.reverse.any_non_finite = true;
+    p6a_stdp_probe::finalize_p6a_verdict( r_nan );
+    CHECK_EQ( t, r_nan.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_nan.stop_flags.non_finite );
+
+    p6a_stdp_probe::P6aReport r_oob = make_passing_p6b_report();
+    r_oob.forward.weight_out_of_bounds = true;
+    p6a_stdp_probe::finalize_p6a_verdict( r_oob );
+    CHECK_EQ( t, r_oob.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_oob.stop_flags.weight_out_of_bounds );
+
+    p6a_stdp_probe::P6aReport r_sil_rev = make_passing_p6b_report();
+    r_sil_rev.silence_rev.passed = false;
+    p6a_stdp_probe::finalize_p6a_verdict( r_sil_rev );
+    CHECK_EQ( t, r_sil_rev.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_sil_rev.stop_flags.silence_spikes_nonzero );
+
+    p6a_stdp_probe::P6aReport r_rw_rev = make_passing_p6b_report();
+    r_rw_rev.runaway_rev.any_runaway = true;
+    p6a_stdp_probe::finalize_p6a_verdict( r_rw_rev );
+    CHECK_EQ( t, r_rw_rev.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_rw_rev.stop_flags.runaway_not_stable );
+
+    // N4: stop condition + timeout MUST be FAIL, not INCOMPLETE.
+    p6a_stdp_probe::P6aReport r_n4 = make_passing_p6b_report();
+    r_n4.forward.completed = false;
+    r_n4.forward.weight_out_of_bounds = true;
+    r_n4.stop_flags.timeout_exceeded = true;
+    p6a_stdp_probe::finalize_p6a_verdict( r_n4 );
+    CHECK( t, r_n4.incomplete );
+    CHECK_EQ( t, r_n4.verdict, std::string( "FAIL" ) );
+}
+
+void test_p6b_stop_conditions_criteria_and_ref1000( TestRun& t )
+{
+    p6a_stdp_probe::P6aReport r_ctrl = make_passing_p6b_report();
+    r_ctrl.control_gate_zero.bit_exact_unchanged = false;
+    p6a_stdp_probe::finalize_p6a_verdict( r_ctrl );
+    CHECK_EQ( t, r_ctrl.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_ctrl.stop_flags.control_weights_changed );
+
+    p6a_stdp_probe::P6aReport r_dir = make_passing_p6b_report();
+    r_dir.forward.eval_end.w_a.mean = 0.85;
+    p6a_stdp_probe::finalize_p6a_verdict( r_dir );
+    CHECK_EQ( t, r_dir.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_dir.stop_flags.weight_direction_wrong );
+
+    p6a_stdp_probe::P6aReport r_gap = make_passing_p6b_report();
+    r_gap.forward.eval_end.weight_gap_a_minus_b = 0.025;
+    p6a_stdp_probe::finalize_p6a_verdict( r_gap );
+    CHECK_EQ( t, r_gap.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_gap.stop_flags.weight_gap_out_of_range );
+
+    p6a_stdp_probe::P6aReport r_o3_mag = make_passing_p6b_report();
+    r_o3_mag.forward.eval_end.paired_diff_change = { 0.07, 0.01, 0.0504, 0.0896, true };
+    p6a_stdp_probe::finalize_p6a_verdict( r_o3_mag );
+    CHECK_EQ( t, r_o3_mag.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_o3_mag.stop_flags.resp_diff_change_below_threshold );
+
+    p6a_stdp_probe::P6aReport r_o3_ci = make_passing_p6b_report();
+    r_o3_ci.reverse.eval_end.paired_diff_change = { -0.10, 0.06, -0.2176, 0.0176, false };
+    p6a_stdp_probe::finalize_p6a_verdict( r_o3_ci );
+    CHECK_EQ( t, r_o3_ci.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_o3_ci.stop_flags.resp_diff_change_below_threshold );
+
+    p6a_stdp_probe::P6aReport r_ref = make_passing_p6b_report();
+    r_ref.forward.completed = false;
+    r_ref.forward.ref_1000_checked = true;
+    r_ref.forward.ref_1000_matched = false;
+    p6a_stdp_probe::finalize_p6a_verdict( r_ref );
+    CHECK_EQ( t, r_ref.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_ref.stop_flags.ref_1000_mismatch );
+
+    p6a_stdp_probe::P6aReport r_drift = make_passing_p6b_report();
+    r_drift.reverse.input_spike_drift_b_frac = 0.06;
+    p6a_stdp_probe::finalize_p6a_verdict( r_drift );
+    CHECK_EQ( t, r_drift.verdict, std::string( "FAIL" ) );
+    CHECK( t, r_drift.stop_flags.input_spikes_drift_gt_5pct );
+}
+
+void test_p6b_paired_ci_and_n5_abort( TestRun& t )
+{
+    const std::vector<double> base_a = { 0.1, 0.2, 0.3, 0.4 };
+    const std::vector<double> base_b = { 0.1, 0.2, 0.3, 0.4 };
+    const std::vector<double> cur_a = { 0.3, 0.4, 0.5, 0.6 };
+    const std::vector<double> cur_b = { 0.0, 0.1, 0.2, 0.3 };
+    const p6a_stdp_probe::PairedDiffStats pd =
+        p6a_stdp_probe::compute_paired_diff_stats( base_a, base_b, cur_a, cur_b );
+    CHECK( t, std::fabs( pd.change - 0.3 ) < 1e-12 );
+    CHECK( t, std::fabs( pd.se ) < 1e-12 );
+    CHECK( t, pd.excludes_zero );
+
+    // Non-zero variance paired CI check: dA={0.2,0.4}, dB={0.0,0.0} -> mean=0.3, var(dA)=0.02, se=sqrt(0.01)=0.1.
+    const std::vector<double> b2 = { 0.0, 0.0 };
+    const std::vector<double> c2a = { 0.2, 0.4 };
+    const p6a_stdp_probe::PairedDiffStats pd2 =
+        p6a_stdp_probe::compute_paired_diff_stats( b2, b2, c2a, b2 );
+    CHECK( t, std::fabs( pd2.change - 0.3 ) < 1e-12 );
+    CHECK( t, std::fabs( pd2.se - 0.1 ) < 1e-12 );
+    CHECK( t, std::fabs( pd2.ci95_low - ( 0.3 - 0.196 ) ) < 1e-12 );
+    CHECK( t, std::fabs( pd2.ci95_high - ( 0.3 + 0.196 ) ) < 1e-12 );
+    CHECK( t, pd2.excludes_zero );
+
+    // N5 immediate abort on weight out of bounds inside run_learning_pairs_loop.
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+    p6a_stdp_probe::P6aConfig cfg = p6a_stdp_probe::make_default_p6b_config();
+    cfg.train_pairs = 10u;
+    cfg.eval_trials_per_sit = 2u;
+    cfg.base.warmup_ticks = 100u;
+    cfg.check_ref_1000 = false;
+
+    biocore::CpuNeonFp64Backend backend;
+    biocore::CpuRollbackState snap {};
+    std::vector<double> init_w;
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg, backend, snap, init_w ).ok() );
+    std::vector<double> bad_w = init_w;
+    bad_w[layout.other_synapses[0]] = 5.0;
+    const std::vector<double> z( 2u, 0.0 );
+    const p6a_stdp_probe::P6aSeeds seeds = p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg.base.rng_seed );
+    const p6a_stdp_probe::CheckpointEvalCtx ctx { init_w, z, z, layout, cfg, seeds, false, PerfClock::now() };
+    bool timed_out = false;
+    bool aborted = false;
+    p6a_stdp_probe::LearningRunReport rep {};
+    CHECK( t, p6a_stdp_probe::run_learning_pairs_loop(
+                  backend, snap, bad_w, ctx, 0.25, -0.25, seeds.fwd_rng, seeds.fwd_async,
+                  timed_out, aborted, rep ).ok() );
+    CHECK( t, aborted );
+    CHECK( t, rep.aborted_early );
+    CHECK( t, ( rep.nonzero_flags != 0u ) || rep.weight_out_of_bounds || rep.any_non_finite );
+    CHECK_EQ( t, rep.completed_pairs, 0u );
+
+    bool audit_nf = false;
+    bool audit_oob = false;
+    const std::vector<double> bad_vec = { 0.5, 4.5, std::numeric_limits<double>::quiet_NaN() };
+    p6a_stdp_probe::audit_all_weights( bad_vec, audit_nf, audit_oob );
+    CHECK( t, audit_nf );
+    CHECK( t, audit_oob );
+}
+
+void test_p6b_mid_run_timeout_and_checkpoints( TestRun& t )
+{
+    std::vector<uint8_t> gen0_bytes;
+    CHECK( t, build_test_gen0( 0x2026122400000001uLL, gen0_bytes ) );
+    p6a_stdp_probe::P6aLayout layout {};
+    CHECK( t, p6a_stdp_probe::build_p6a_layout( 256u, 1024u, layout ).ok() );
+
+    // 1. Mid-run timeout after >= 1 pair (N3).
+    p6a_stdp_probe::P6aConfig cfg_cal = p6a_stdp_probe::make_default_p6b_config();
+    cfg_cal.train_pairs = 1u;
+    cfg_cal.base.warmup_ticks = 100u;
+    cfg_cal.eval_checkpoints.clear();
+    cfg_cal.check_ref_1000 = false;
+    biocore::CpuNeonFp64Backend backend;
+    biocore::CpuRollbackState snap {};
+    std::vector<double> init_w;
+    CHECK( t, p6a_stdp_probe::prepare_p6a_warmed_snapshot( gen0_bytes, layout, cfg_cal, backend, snap, init_w ).ok() );
+    const std::vector<double> z( 2u, 0.0 );
+    const p6a_stdp_probe::P6aSeeds seeds = p6a_stdp_probe::derive_p6a_seeds( 0x2026122400000001uLL, cfg_cal.base.rng_seed );
+
+    const PerfClock::time_point t_cal = PerfClock::now();
+    std::vector<double> w_cal = init_w;
+    bool to_cal = false;
+    bool ab_cal = false;
+    p6a_stdp_probe::LearningRunReport rep_cal {};
+    const p6a_stdp_probe::CheckpointEvalCtx ctx_cal { init_w, z, z, layout, cfg_cal, seeds, false, t_cal };
+    CHECK( t, p6a_stdp_probe::run_learning_pairs_loop(
+                  backend, snap, w_cal, ctx_cal, 0.25, -0.25, seeds.fwd_rng, seeds.fwd_async,
+                  to_cal, ab_cal, rep_cal ).ok() );
+    const double one_pair_sec = std::max( 0.005, ms_since( t_cal ) / 1000.0 );
+
+    p6a_stdp_probe::P6aConfig cfg_mid = cfg_cal;
+    cfg_mid.train_pairs = 200u;
+    cfg_mid.timeout_sec = one_pair_sec * 2.5;
+    std::vector<double> w_mid = init_w;
+    bool to_mid = false;
+    bool ab_mid = false;
+    p6a_stdp_probe::LearningRunReport rep_mid {};
+    const p6a_stdp_probe::CheckpointEvalCtx ctx_mid { init_w, z, z, layout, cfg_mid, seeds, false, PerfClock::now() };
+    CHECK( t, p6a_stdp_probe::run_learning_pairs_loop(
+                  backend, snap, w_mid, ctx_mid, 0.25, -0.25, seeds.fwd_rng, seeds.fwd_async,
+                  to_mid, ab_mid, rep_mid ).ok() );
+    CHECK( t, to_mid );
+    CHECK( t, !ab_mid );
+    CHECK( t, rep_mid.completed_pairs >= 1u );
+    CHECK( t, rep_mid.completed_pairs < cfg_mid.train_pairs );
+
+    // 2. Full 6b smoke with intermediate checkpoint + both-rule safety (N6) + N7 note.
+    p6a_stdp_probe::P6aConfig cfg_6b = p6a_stdp_probe::make_default_p6b_config();
+    cfg_6b.train_pairs = 4u;
+    cfg_6b.control_pairs = 2u;
+    cfg_6b.eval_trials_per_sit = 2u;
+    cfg_6b.base.warmup_ticks = 100u;
+    cfg_6b.eval_checkpoints = { 0u, 2u, 4u };
+    cfg_6b.check_ref_1000 = false;
+    p6a_stdp_probe::P6aReport r6b {};
+    CHECK( t, p6a_stdp_probe::run_p6a_stdp_probe( gen0_bytes, 0x2026122400000001uLL, cfg_6b, r6b ).ok() );
+    CHECK_EQ( t, r6b.forward.checkpoints.size(), std::size_t { 3u } );
+    CHECK_EQ( t, r6b.reverse.checkpoints.size(), std::size_t { 3u } );
+    CHECK_EQ( t, r6b.forward.checkpoints[1].pair_index, 2u );
+    CHECK( t, r6b.silence.completed && r6b.silence.passed );
+    CHECK( t, r6b.silence_rev.completed && r6b.silence_rev.passed );
+    CHECK( t, r6b.runaway_completed && !r6b.runaway.any_runaway );
+    CHECK( t, r6b.runaway_rev_completed && !r6b.runaway_rev.any_runaway );
+
+    std::ostringstream jos;
+    const p6a_stdp_probe::P6aJsonMeta meta {};
+    p6a_stdp_probe::format_p6a_json( r6b, cfg_6b, meta, jos );
+    const std::string j = jos.str();
+    CHECK( t, j.find( R"("probe": "PR-PROBE-06b")" ) != std::string::npos );
+    CHECK( t, j.find( R"("O4":"NOT_RUN")" ) != std::string::npos );
+    CHECK( t, j.find( R"("silence_reverse":)" ) != std::string::npos );
+    CHECK( t, j.find( R"("runaway_reverse":)" ) != std::string::npos );
+    CHECK( t, j.find( R"json("mean_e_ij_note":"derived_from_delta_w: delta_w / (lr * da)")json" ) != std::string::npos );
+}
+
 }  // namespace
 
 void test_learnability_probe( TestRun& t )
@@ -984,4 +1257,8 @@ void test_learnability_probe( TestRun& t )
     test_p6a_controls_bit_exact_unchanged( t );
     test_p6a_w_curr_carryover_and_e_ij_reset( t );
     test_p6a_seed_determinism_and_timeout( t );
+    test_p6b_stop_conditions_safety_and_n4( t );
+    test_p6b_stop_conditions_criteria_and_ref1000( t );
+    test_p6b_paired_ci_and_n5_abort( t );
+    test_p6b_mid_run_timeout_and_checkpoints( t );
 }
