@@ -133,6 +133,8 @@ namespace light_ai::app
     static_assert( offsetof( SbfCommandInput, seq ) == 0u );
     static_assert( std::is_trivially_copyable_v<SbfCommandInput> );
 
+    struct BioRuntimeStageTestPeer;
+
     class BioRuntimeStage : private NonMovable<BioRuntimeStage>
     {
     public:
@@ -307,6 +309,8 @@ namespace light_ai::app
         }
 
     private:
+        friend struct BioRuntimeStageTestPeer;
+
         Status open_telemetry_shm() noexcept;
         void close_telemetry_shm() noexcept;
         void cleanup_init_resources() noexcept;

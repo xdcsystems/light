@@ -872,8 +872,9 @@ namespace light_ai::app
         const biocore::BgState& bg = backend_.bg_state();
         const bool conflict_brake =
             is_bg_conflict_brake( bg ) || last_arbiter_failed_ || ( last_arbiter_ok_ && last_arbiter_result_.stn_brake_fired );
-        const bool gate_open =
-            !frozen && !faulted() && !engine_.faulted() && !engine_busy && !self_voice && !conflict_brake;
+        // Also hold gate closed if the arbiter paused earlier on this tick (sleep/thermal exit race).
+        const bool gate_open = !frozen && !faulted() && !engine_.faulted() && !engine_busy && !self_voice &&
+                               !conflict_brake && !last_arbiter_paused_;
         if ( !gate_open )
         {
             cfg.da_delta = 0.0f;
