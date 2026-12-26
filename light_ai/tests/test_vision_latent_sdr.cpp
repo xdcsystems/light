@@ -498,14 +498,14 @@ void check_scene_coco80_distinct_bins( TestRun& t )
     }
 
     // Explicit Entry 097 collision pairs (cls vs cls + 64) must remain strictly separated.
-    constexpr std::array<std::pair<int, int>, 5u> kPairs { {
+    constexpr std::array<std::pair<int, int>, 5u> collision_pairs { {
         { 0, 64 },   // person vs mouse
         { 2, 66 },   // car vs keyboard
         { 3, 67 },   // motorcycle vs cell phone
         { 9, 73 },   // traffic light vs book
         { 15, 79 },  // cat vs toothbrush
     } };
-    for ( const auto& pr : kPairs )
+    for ( const auto& pr : collision_pairs )
     {
         DetList dets {};
         dets.push( Detection { 10.0f, 10.0f, 20.0f, 20.0f, pr.first, 0.9f } );
@@ -604,8 +604,8 @@ void check_scene_bounds_grid_and_tracks( TestRun& t )
     }
 
     // Invalid frame dimensions (w <= 0 or h <= 0) zero-fill all 256 elements fail-closed.
-    constexpr std::array<std::pair<int, int>, 3u> kBadDims { { { 0, 480 }, { 640, 0 }, { -640, -480 } } };
-    for ( const auto& dims : kBadDims )
+    constexpr std::array<std::pair<int, int>, 3u> bad_dims { { { 0, 480 }, { 640, 0 }, { -640, -480 } } };
+    for ( const auto& dims : bad_dims )
     {
         emb.fill( 9.0f );
         light_ai::vision::build_scene_feature_vector( dets, full_trajs, dims.first, dims.second, emb );
