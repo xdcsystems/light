@@ -72,6 +72,276 @@ void reset_barge_in_gain_state( EchoRatioBargeInState& st ) noexcept
     st.g_valid = false;
 }
 
+void clear_barge_in_resync_transient_state( EchoRatioBargeInState& st ) noexcept
+{
+    st.consec_hits = 0u;
+    st.last_clean_yhat_rho = 0.0f;
+    st.rho_ema = 0.0f;
+    st.erle_verified_ema_db = 0.0f;
+    st.erle_ema_valid = false;
+    st.last_rho_valid = false;
+}
+
+void ref_stage_push_frame( AecRefSampleFifo& fifo, const AudioFrame& frame ) noexcept
+{
+    for ( std::size_t i = 0u; i < kAudioFrameSamples; ++i )
+    {
+        const std::size_t tail = ( fifo.head + fifo.count ) % kAecRefStageCapSamples;
+        fifo.buf[tail] = frame.pcm[i];
+        ++fifo.count;
+    }
+}
+
+bool ref_stage_peek_all_zero( const AecRefSampleFifo& fifo, const std::size_t count ) noexcept
+{
+    for ( std::size_t i = 0u; i < count; ++i )
+    {
+        if ( fifo.buf[( fifo.head + i ) % kAecRefStageCapSamples] != 0 )
+            return false;
+    }
+    return true;
+}
+
+void ref_stage_drop_n( AecRefSampleFifo& fifo, const std::size_t count ) noexcept
+{
+    const std::size_t n = std::min( count, fifo.count );
+    fifo.head = ( fifo.head + n ) % kAecRefStageCapSamples;
+    fifo.count -= n;
+}
+
+void ref_stage_prepend_zeros( AecRefSampleFifo& fifo, const std::size_t count ) noexcept
+{
+    const std::size_t room = kAecRefStageCapSamples - fifo.count;
+    const std::size_t n = std::min( count, room );
+    for ( std::size_t i = 0u; i < n; ++i )
+    {
+        fifo.head = ( fifo.head + kAecRefStageCapSamples - 1u ) % kAecRefStageCapSamples;
+        fifo.buf[fifo.head] = 0;
+        ++fifo.count;
+    }
+}
+
+void ref_stage_pop_n( AecRefSampleFifo& fifo, int16_t* const dst, const std::size_t count ) noexcept
+{
+    for ( std::size_t i = 0u; i < count; ++i )
+    {
+        dst[i] = fifo.buf[fifo.head];
+        fifo.head = ( fifo.head + 1u ) % kAecRefStageCapSamples;
+        --fifo.count;
+    }
+}
+
+void resync_voice_aec( VoiceS2sContext& ctx, const uint64_t pb_reopen_epoch ) noexcept
+{
+    ++ctx.aec_sync.resync_epoch;
+    ctx.aec.reset();
+    clear_barge_in_resync_transient_state( ctx.barge_in );
+    ctx.aec_sync.ref_stage = AecRefSampleFifo {};
+    ctx.aec_sync.delay_est_valid = false;
+    ctx.aec_sync.initial_align_pending = true;
+    ctx.aec_sync.delay_est_samples = 0.0f;
+    ctx.aec_sync.consec_zero_ref_frames = 0u;
+    uint64_t trimmed = 0uLL;
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+        AudioFrame discard {};
+        const int target_pre_pop =
+            static_cast<int>( ctx.sink.is_continuous() ? ( kAecTargetRefQueueFrames + 1u ) : kAecTargetRefQueueFrames );
+        while ( ctx.aec_ref_ring.size() > target_pre_pop && ctx.aec_ref_ring.pop( discard ) )
+            ++trimmed;
+        if ( ctx.sink.is_continuous() )
+        {
+            AudioFrame zero_ref {};
+            zero_ref.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+            while ( ctx.aec_ref_ring.size() < target_pre_pop )
+            {
+                zero_ref.seq = ctx.aec_ref_ring.pushed_count();
+                ctx.aec_ref_ring.push_overwrite( zero_ref );
+            }
+        }
+    }
+    ctx.aec_ref_dropped_slip += trimmed;
+    if ( pb_reopen_epoch != 0uLL )
+        ctx.aec_sync.last_pb_reopen_epoch = pb_reopen_epoch;
+}
+
+void update_aec_subframe_lag( VoiceS2sContext& ctx,
+                              const AudioFrame& frame,
+                              const PlaybackTimingSnapshot& pb_snap,
+                              const std::size_t ring_frames ) noexcept
+{
+    if ( pb_snap.last_writei_ns <= 0LL || frame.timestamp_ns <= 0LL )
+        return;
+    // B4: Never update lag or trigger one-shot align while hardware delay is invalid (< 0) in continuous mode.
+    if ( pb_snap.continuous && pb_snap.delay_frames_48k < 0LL )
+        return;
+    const int64_t dt_ns = frame.timestamp_ns - pb_snap.last_writei_ns;
+    if ( dt_ns < -kAecMaxTimeDeltaNs || dt_ns > kAecMaxTimeDeltaNs )
+        return;
+    // Sub-frame lag estimate (16 kHz samples, 1 sample = 62500 ns):
+    //   raw_lag_samples = Q_16k + (frame.timestamp_ns - pb_snap.last_writei_ns) / 62500.0 - pb_delay_16k
+    // Q_16k + dt_16k is continuous across 10 ms frame boundaries (+160 push cancels -160 dt jump).
+    // Smoothed with EMA (alpha = kAecLagEmaAlpha) to suppress OS scheduler jitter.
+    const double q_16k = static_cast<double>( ( ring_frames * kAudioFrameSamples ) + ctx.aec_sync.ref_stage.count ) -
+                         static_cast<double>( kAudioFrameSamples );
+    const double dt_16k = static_cast<double>( dt_ns ) / kAecSamplePeriodNs;
+    constexpr double max_hw_delay_16k =
+        static_cast<double>( ( kAecMaxRefQueueFrames - kAecTargetRefQueueFrames - 1u ) * kAudioFrameSamples );
+    const double pb_delay_16k =
+        ( pb_snap.delay_frames_48k > 0LL )
+            ? std::min( static_cast<double>( pb_snap.delay_frames_48k ) / 3.0, max_hw_delay_16k )
+            : 0.0;
+    const float raw_lag = static_cast<float>( q_16k + dt_16k - pb_delay_16k );
+    if ( !std::isfinite( raw_lag ) )
+        return;
+    ctx.aec_sync.last_raw_q_16k = static_cast<float>( q_16k );
+    ctx.aec_sync.last_raw_dt_16k = static_cast<float>( dt_16k );
+    ctx.aec_sync.last_raw_pb_delay_16k = static_cast<float>( pb_delay_16k );
+    if ( !ctx.aec_sync.delay_est_valid )
+    {
+        ctx.aec_sync.delay_est_samples = raw_lag;
+        ctx.aec_sync.delay_est_valid = true;
+        return;
+    }
+    ctx.aec_sync.delay_est_samples += kAecLagEmaAlpha * ( raw_lag - ctx.aec_sync.delay_est_samples );
+}
+
+void ref_stage_fill_to_min( VoiceS2sContext& ctx, const std::size_t min_samples ) noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+    AudioFrame pulled {};
+    while ( ctx.aec_sync.ref_stage.count < min_samples &&
+            ( ctx.aec_sync.ref_stage.count + kAudioFrameSamples ) <= kAecRefStageCapSamples &&
+            ctx.aec_ref_ring.pop( pulled ) )
+    {
+        if ( pulled.sample_count == kAudioFrameSamples )
+            ref_stage_push_frame( ctx.aec_sync.ref_stage, pulled );
+    }
+}
+
+void log_aec_align_event( const VoiceS2sContext& ctx, const Log* const log ) noexcept
+{
+    if ( log == nullptr )
+        return;
+    try
+    {
+        log->info() << "light-ai-voice: aec_align shift=" << ctx.aec_sync.last_align_shift_samples
+                    << " applied=" << ctx.aec_sync.last_align_applied_samples
+                    << " clamped=" << ( ctx.aec_sync.last_align_clamped ? 1 : 0 )
+                    << " delay_est=" << ctx.aec_sync.delay_est_samples
+                    << " raw_q=" << ctx.aec_sync.last_raw_q_16k
+                    << " raw_dt=" << ctx.aec_sync.last_raw_dt_16k
+                    << " raw_delay=" << ctx.aec_sync.last_raw_pb_delay_16k << '\n';
+    }
+    catch ( const std::exception& )
+    {
+        // Preserve noexcept guarantee on test ostream failure.
+    }
+}
+
+void log_aec_servo_step( const VoiceS2sContext& ctx, const int delta, const float lag_err, const Log* const log ) noexcept
+{
+    if ( log == nullptr )
+        return;
+    try
+    {
+        log->info() << "light-ai-voice: aec_servo step=" << delta
+                    << " drift_total=" << ctx.aec_sync.drift_adjust_samples
+                    << " lag_err=" << lag_err
+                    << " delay_est=" << ctx.aec_sync.delay_est_samples
+                    << " raw_q=" << ctx.aec_sync.last_raw_q_16k
+                    << " raw_dt=" << ctx.aec_sync.last_raw_dt_16k
+                    << " raw_delay=" << ctx.aec_sync.last_raw_pb_delay_16k << '\n';
+    }
+    catch ( const std::exception& )
+    {
+        // Preserve noexcept guarantee on test ostream failure.
+    }
+}
+
+void apply_one_shot_initial_align( VoiceS2sContext& ctx, const Log* const log ) noexcept
+{
+    // Filter is freshly reset on startup/resync: snap lag directly to kAecTargetLagSamples (-160 = -10 ms)
+    // in one sample-accurate step instead of slewing +/-1 sample/frame over seconds.
+    // Does not touch drift_adjust_samples so telemetry tracks pure clock drift.
+    ctx.aec_sync.initial_align_pending = false;
+    const float lag_err = ctx.aec_sync.delay_est_samples - kAecTargetLagSamples;
+    const int64_t shift = static_cast<int64_t>( std::llround( static_cast<double>( lag_err ) ) );
+    int64_t applied = 0LL;
+    bool clamped = false;
+    if ( shift < 0LL )
+    {
+        const std::size_t want_pad = static_cast<std::size_t>( -shift );
+        const std::size_t room = kAecRefStageCapSamples - ctx.aec_sync.ref_stage.count;
+        const std::size_t pad = std::min( want_pad, room );
+        ref_stage_prepend_zeros( ctx.aec_sync.ref_stage, pad );
+        ctx.aec_sync.delay_est_samples += static_cast<float>( pad );
+        applied = -static_cast<int64_t>( pad );
+        clamped = ( pad < want_pad );
+    }
+    if ( shift > 0LL )
+    {
+        const std::size_t want_drop = static_cast<std::size_t>( shift );
+        ref_stage_fill_to_min( ctx, want_drop + kAudioFrameSamples );
+        const std::size_t max_drop = ( ctx.aec_sync.ref_stage.count > kAudioFrameSamples )
+                                         ? ( ctx.aec_sync.ref_stage.count - kAudioFrameSamples )
+                                         : 0u;
+        const std::size_t drop = std::min( want_drop, max_drop );
+        ref_stage_drop_n( ctx.aec_sync.ref_stage, drop );
+        ctx.aec_sync.delay_est_samples -= static_cast<float>( drop );
+        applied = static_cast<int64_t>( drop );
+        clamped = ( drop < want_drop );
+    }
+    ctx.aec_sync.last_align_shift_samples = shift;
+    ctx.aec_sync.last_align_applied_samples = applied;
+    ctx.aec_sync.last_align_clamped = clamped;
+    ++ctx.aec_sync.initial_align_count;
+    log_aec_align_event( ctx, log );
+}
+
+bool pop_aec_ref_with_servo( VoiceS2sContext& ctx,
+                             std::array<int16_t, kAudioFrameSamples>& ref_pcm,
+                             bool& is_zero_ref_out,
+                             const Log* const log ) noexcept
+{
+    ref_stage_fill_to_min( ctx, kAudioFrameSamples + 1u );
+    if ( ctx.aec_sync.ref_stage.count < kAudioFrameSamples )
+    {
+        is_zero_ref_out = false;
+        return false;
+    }
+    if ( ctx.aec_sync.initial_align_pending && ctx.aec_sync.delay_est_valid )
+    {
+        apply_one_shot_initial_align( ctx, log );
+    }
+    is_zero_ref_out = ref_stage_peek_all_zero( ctx.aec_sync.ref_stage, kAudioFrameSamples );
+    if ( is_zero_ref_out && ctx.aec_sync.delay_est_valid )
+    {
+        const float lag_err = ctx.aec_sync.delay_est_samples - kAecTargetLagSamples;
+        if ( lag_err > kAecDriftDeadbandSamples && ctx.aec_sync.ref_stage.count >= ( kAudioFrameSamples + 1u ) &&
+             ref_stage_peek_all_zero( ctx.aec_sync.ref_stage, kAudioFrameSamples + 1u ) )
+        {
+            ref_stage_drop_n( ctx.aec_sync.ref_stage, 1u );
+            ref_stage_pop_n( ctx.aec_sync.ref_stage, ref_pcm.data(), kAudioFrameSamples );
+            --ctx.aec_sync.drift_adjust_samples;
+            ctx.aec_sync.delay_est_samples -= 1.0f;
+            log_aec_servo_step( ctx, -1, lag_err, log );
+            return true;
+        }
+        if ( lag_err < -kAecDriftDeadbandSamples )
+        {
+            ref_pcm[0] = 0;
+            ref_stage_pop_n( ctx.aec_sync.ref_stage, ref_pcm.data() + 1u, kAudioFrameSamples - 1u );
+            ++ctx.aec_sync.drift_adjust_samples;
+            ctx.aec_sync.delay_est_samples += 1.0f;
+            log_aec_servo_step( ctx, 1, lag_err, log );
+            return true;
+        }
+    }
+    ref_stage_pop_n( ctx.aec_sync.ref_stage, ref_pcm.data(), kAudioFrameSamples );
+    return true;
+}
+
 float ring_peak_rms( const std::array<float, kBargeInRefPeakWindowFrames>& ring, const std::size_t count ) noexcept
 {
     if ( count == 0u )
@@ -173,7 +443,8 @@ uint64_t compute_speech_elapsed_ms( const int64_t speech_start_ns, const int64_t
     return static_cast<uint64_t>( ( now_ns - speech_start_ns ) / 1000000LL );
 }
 
-BargeInTelemetry make_barge_in_telemetry( const float residual_rms,
+BargeInTelemetry make_barge_in_telemetry( const VoiceS2sContext& ctx,
+                                          const float residual_rms,
                                           const float expected_echo_rms,
                                           const float gain_g,
                                           const float erle_db,
@@ -186,6 +457,11 @@ BargeInTelemetry make_barge_in_telemetry( const float residual_rms,
     tel.gain_estimate = gain_g;
     tel.erle_db = erle_db;
     tel.speech_elapsed_ms = compute_speech_elapsed_ms( speech_start_ns, now_ns );
+    tel.delay_est_samples = ctx.aec_sync.delay_est_samples;
+    tel.drift_adjust_samples = ctx.aec_sync.drift_adjust_samples;
+    tel.resync_epoch = ctx.aec_sync.resync_epoch;
+    tel.playback_xrun = ctx.sink.xrun_count();
+    tel.capture_loss = ctx.aec_sync.capture_loss_count;
     tel.valid = true;
     return tel;
 }
@@ -253,7 +529,7 @@ bool eval_aec_barge_in( VoiceS2sContext& ctx, const BargeInEchoConfig& cfg, cons
     if ( ctx.barge_in.consec_hits >= cfg.consec_frames )
     {
         ctx.barge_in.last_telemetry =
-            make_barge_in_telemetry( effective_clean, expected_echo, ctx.barge_in.g_estimate,
+            make_barge_in_telemetry( ctx, effective_clean, expected_echo, ctx.barge_in.g_estimate,
                                      ctx.last_erle.last_erle_db, ctx.barge_in.speech_start_ns, now_ns );
         ctx.barge_in.consec_hits = 0u;
         return true;
@@ -287,7 +563,7 @@ bool eval_raw_fallback_barge_in( VoiceS2sContext& ctx,
     if ( ctx.barge_in.consec_hits >= kAecRawFallbackConsecFrames )
     {
         ctx.barge_in.last_telemetry =
-            make_barge_in_telemetry( ctx.barge_in.last_mic_rms, expected_echo, ctx.barge_in.g_estimate,
+            make_barge_in_telemetry( ctx, ctx.barge_in.last_mic_rms, expected_echo, ctx.barge_in.g_estimate,
                                      ctx.last_erle.last_erle_db, ctx.barge_in.speech_start_ns, now_ns );
         ctx.barge_in.consec_hits = 0u;
         return true;
@@ -576,6 +852,25 @@ Status run_producer_a_hop( VoiceLatentContext& ctx,
     return {};
 }
 
+bool write_s2s_playout_frame( VoiceS2sContext& ctx,
+                              const std::size_t n_out,
+                              const int64_t now_ns,
+                              const Log& log ) noexcept
+{
+    if ( n_out == 0u )
+        return true;
+    const Status wst = ctx.arbiter.write_producer_b( ctx.pcm_buf.data(), n_out, now_ns );
+    if ( wst.ok() )
+        return true;
+    if ( wst.code() == Errc::Busy )
+    {
+        ++ctx.s2s_frames_dropped_busy;
+        return false;
+    }
+    log.warn() << "light-ai-voice: S2S playback write failed: " << wst << '\n';
+    return false;
+}
+
 void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& log ) noexcept
 {
     if ( !can_play_producer_b( ctx.arbiter.state() ) )
@@ -593,17 +888,8 @@ void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& 
     {
         case CompanionPopResult::AudioFrame:
         case CompanionPopResult::UnderrunFade:
-            if ( n_out > 0u )
-            {
-                const Status wst = ctx.arbiter.write_producer_b( ctx.pcm_buf.data(), n_out, now_ns );
-                if ( !wst.ok() )
-                {
-                    if ( wst.code() != Errc::Busy )
-                        log.warn() << "light-ai-voice: S2S playback write failed: " << wst << '\n';
-                    return;
-                }
-            }
-            ctx.next_playout_ns = advance_s2s_playout_ns( ctx.next_playout_ns, now_ns );
+            if ( write_s2s_playout_frame( ctx, n_out, now_ns, log ) )
+                ctx.next_playout_ns = advance_s2s_playout_ns( ctx.next_playout_ns, now_ns );
             return;
         case CompanionPopResult::EndOfStream:
         case CompanionPopResult::IdleTimeout:
@@ -862,8 +1148,9 @@ Status init_voice_s2s_context( const VoiceDaemonConfig& cfg,
         return vst;
 
     const Status sst = ( ops_override != nullptr )
-                           ? ctx.sink.open( cfg.playback, *ops_override, &ctx.aec_ref_ring, &ctx.aec_ref_mu )
-                           : ctx.sink.open_system( cfg.playback, &ctx.aec_ref_ring, &ctx.aec_ref_mu );
+                           ? ctx.sink.open( cfg.playback, *ops_override, &ctx.aec_ref_ring, &ctx.aec_ref_mu, &log )
+                           : ctx.sink.open_system( cfg.playback, &ctx.aec_ref_ring, &ctx.aec_ref_mu,
+                                                   "libasound.so.2", &log );
     if ( !sst.ok() )
     {
         shutdown_voice_s2s_context( ctx );
@@ -923,9 +1210,11 @@ void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
     ctx.jitter.reset();
     ctx.last_erle = AecErleStats {};
     ctx.barge_in = EchoRatioBargeInState {};
+    ctx.aec_sync = AecSyncState {};
     ctx.aec_ref_dropped_slip = 0uLL;
     ctx.aec_frames_processed = 0uLL;
     ctx.aec_frames_bypassed = 0uLL;
+    ctx.s2s_frames_dropped_busy = 0uLL;
     ctx.aec_consec_bypass_speaking = 0u;
     ctx.barge_in_until_ns = 0LL;
     ctx.next_playout_ns = 0LL;
@@ -933,10 +1222,82 @@ void shutdown_voice_s2s_context( VoiceS2sContext& ctx ) noexcept
     ctx.active = false;
 }
 
+bool detect_capture_discontinuity( VoiceS2sContext& ctx, const AudioFrame& frame ) noexcept
+{
+    const bool mic_xrun = ( frame.flags & kAudioFlagRecoveredXrun ) != 0u;
+    const bool mic_seq_gap =
+        ( frame.seq > 0uLL ) && ctx.aec_sync.has_last_mic_seq && ( frame.seq != ( ctx.aec_sync.last_mic_seq + 1uLL ) );
+    if ( mic_seq_gap )
+    {
+        const uint64_t lost =
+            ( frame.seq > ctx.aec_sync.last_mic_seq ) ? ( frame.seq - ctx.aec_sync.last_mic_seq - 1uLL ) : 1uLL;
+        ctx.aec_sync.capture_loss_count += lost;
+    }
+    if ( mic_xrun && !mic_seq_gap )
+        ++ctx.aec_sync.capture_loss_count;
+    if ( frame.seq > 0uLL )
+    {
+        ctx.aec_sync.last_mic_seq = frame.seq;
+        ctx.aec_sync.has_last_mic_seq = true;
+    }
+    return mic_xrun || mic_seq_gap;
+}
+
+std::size_t read_atomic_pb_snap_and_trim_ring( VoiceS2sContext& ctx,
+                                               PlaybackTimingSnapshot& pb_snap_out,
+                                               uint64_t& slipped_out ) noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+    pb_snap_out = ctx.sink.timing_snapshot_under_ref_lock();
+    AudioFrame discard {};
+    while ( ctx.aec_ref_ring.size() > static_cast<int>( kAecMaxRefQueueFrames ) && ctx.aec_ref_ring.pop( discard ) )
+        ++slipped_out;
+    return static_cast<std::size_t>( std::max( ctx.aec_ref_ring.size(), 0 ) );
+}
+
+std::size_t sync_aec_discontinuities( VoiceS2sContext& ctx,
+                                      const AudioFrame& frame,
+                                      PlaybackTimingSnapshot& pb_snap_out ) noexcept
+{
+    uint64_t slipped = 0uLL;
+    std::size_t ring_frames = read_atomic_pb_snap_and_trim_ring( ctx, pb_snap_out, slipped );
+    ctx.aec_ref_dropped_slip += slipped;
+
+    const bool pb_reopened = pb_snap_out.continuous && ( pb_snap_out.reopen_epoch != 0uLL ) &&
+                             ( ctx.aec_sync.last_pb_reopen_epoch != 0uLL ) &&
+                             ( pb_snap_out.reopen_epoch != ctx.aec_sync.last_pb_reopen_epoch );
+    if ( ctx.aec_sync.last_pb_reopen_epoch == 0uLL && pb_snap_out.reopen_epoch != 0uLL )
+        ctx.aec_sync.last_pb_reopen_epoch = pb_snap_out.reopen_epoch;
+
+    const bool capture_disc = detect_capture_discontinuity( ctx, frame );
+    if ( pb_reopened || capture_disc || ( slipped > 0uLL ) )
+    {
+        resync_voice_aec( ctx, pb_snap_out.reopen_epoch );
+        const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+        pb_snap_out = ctx.sink.timing_snapshot_under_ref_lock();
+        ring_frames = static_cast<std::size_t>( std::max( ctx.aec_ref_ring.size(), 0 ) );
+    }
+    return ring_frames;
+}
+
+bool should_bypass_silent_ref( VoiceS2sContext& ctx, const bool is_zero_ref, const bool speaking ) noexcept
+{
+    if ( !is_zero_ref )
+    {
+        ctx.aec_sync.consec_zero_ref_frames = 0u;
+        return false;
+    }
+    if ( ctx.aec_sync.consec_zero_ref_frames < std::numeric_limits<uint32_t>::max() )
+        ++ctx.aec_sync.consec_zero_ref_frames;
+    return !speaking && ( ctx.aec_sync.consec_zero_ref_frames >= kAecSilentRefBypassFrames );
+}
+
 bool process_voice_aec_frame( VoiceS2sContext& ctx,
                               const VoiceDaemonConfig& cfg,
                               AudioFrame& frame,
-                              bool& out_clean_vad_active ) noexcept
+                              bool& out_clean_vad_active,
+                              const bool speaking,
+                              const Log* const log ) noexcept
 {
     const bool raw_vad = ( frame.vad_active != 0u );
     const float raw_mic_rms = ( frame.sample_count == kAudioFrameSamples )
@@ -953,31 +1314,36 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
         return false;
     }
 
-    AudioFrame ref_frame {};
-    bool have_ref = false;
-    uint64_t slipped = 0uLL;
-    {
-        const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
-        AudioFrame discard {};
-        while ( ctx.aec_ref_ring.size() > static_cast<int>( kAecMaxRefQueueFrames ) && ctx.aec_ref_ring.pop( discard ) )
-            ++slipped;
-        have_ref = ctx.aec_ref_ring.pop( ref_frame );
-    }
-    ctx.aec_ref_dropped_slip += slipped;
+    PlaybackTimingSnapshot pb_snap {};
+    const std::size_t ring_frames = sync_aec_discontinuities( ctx, frame, pb_snap );
+    update_aec_subframe_lag( ctx, frame, pb_snap, ring_frames );
 
-    if ( !have_ref || ref_frame.sample_count != kAudioFrameSamples )
+    std::array<int16_t, kAudioFrameSamples> ref_pcm {};
+    bool is_zero_ref = false;
+    if ( !pop_aec_ref_with_servo( ctx, ref_pcm, is_zero_ref, log ) )
+    {
+        if ( speaking && !ctx.aec_sync.ref_underrun_resynced )
+        {
+            ctx.aec_sync.ref_underrun_resynced = true;
+            resync_voice_aec( ctx, pb_snap.reopen_epoch );
+        }
+        ++ctx.aec_frames_bypassed;
+        out_clean_vad_active = raw_vad;
+        return false;
+    }
+    ctx.aec_sync.ref_underrun_resynced = false;
+
+    if ( should_bypass_silent_ref( ctx, is_zero_ref, speaking ) )
     {
         ++ctx.aec_frames_bypassed;
         out_clean_vad_active = raw_vad;
         return false;
     }
 
-    const float ref_rms = compute_rms_i16( ref_frame.pcm.data(), kAudioFrameSamples );
-    ctx.barge_in.last_ref_rms = ref_rms;
-
+    ctx.barge_in.last_ref_rms = is_zero_ref ? 0.0f : compute_rms_i16( ref_pcm.data(), kAudioFrameSamples );
     std::array<int16_t, kAudioFrameSamples> clean_pcm {};
     AecErleStats erle_stats {};
-    const Status st = ctx.aec.cancel_monitored( frame.pcm.data(), ref_frame.pcm.data(), clean_pcm.data(),
+    const Status st = ctx.aec.cancel_monitored( frame.pcm.data(), ref_pcm.data(), clean_pcm.data(),
                                                 kAudioFrameSamples, cfg.aec_erle, erle_stats );
     if ( !st.ok() )
     {
@@ -1097,7 +1463,8 @@ void abort_s2s_on_barge_in( VoiceS2sContext& ctx, const int64_t now_ns ) noexcep
     const ArbiterState st = ctx.arbiter.state();
     if ( st != ArbiterState::Suppressed && st != ArbiterState::BargeInCooldown )
         static_cast<void>( ctx.arbiter.trigger_barge_in( now_ns ) );
-    clear_voice_aec_ref( ctx );
+    if ( !ctx.sink.is_continuous() )
+        clear_voice_aec_ref( ctx );
     ctx.clean_vad.reset();
     ctx.aec_consec_bypass_speaking = 0u;
     reset_barge_in_utterance_state( ctx.barge_in );
@@ -1159,7 +1526,8 @@ void step_companion_s2s( VoiceS2sContext& ctx,
     if ( is_companion_suppressed( policy ) || st == ArbiterState::BargeInCooldown ||
          st == ArbiterState::Suppressed )
     {
-        clear_voice_aec_ref( ctx );
+        if ( !ctx.sink.is_continuous() )
+            clear_voice_aec_ref( ctx );
         ctx.clean_vad.reset();
         ctx.aec_consec_bypass_speaking = 0u;
         reset_barge_in_utterance_state( ctx.barge_in );

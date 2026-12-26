@@ -775,6 +775,11 @@ bool AlsaCapture::poll_and_read_step( uint32_t& staged_frames, bool& pending_xru
         return true;
     if ( wait_rc < 0 )
     {
+        if ( staged_frames > 0u )
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+            ++stats_.staged_frames_resets;
+        }
         staged_frames = 0u;
         return handle_read_error( wait_rc, pending_xrun, rec_state, active_device );
     }
@@ -787,7 +792,14 @@ bool AlsaCapture::poll_and_read_step( uint32_t& staged_frames, bool& pending_xru
     if ( got < 0 )
     {
         if ( got != -EAGAIN && got != -EINTR )
+        {
+            if ( staged_frames > 0u )
+            {
+                const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+                ++stats_.staged_frames_resets;
+            }
             staged_frames = 0u;
+        }
         return handle_read_error( got, pending_xrun, rec_state, active_device );
     }
     if ( got == 0 )

@@ -13,10 +13,12 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <vector>
 
 #include "audio/alsa_playback.hpp"
+#include "core/log.hpp"
 #include "audio/resampler_24k.hpp"
 #include "audio/speex_aec.hpp"
 #include "audio/vocos_istft.hpp"
@@ -163,6 +165,13 @@ struct MockPlaybackState
     int inject_estrpipe_count = 0;
     int inject_eintr_count = 0;
     int inject_delay_error = 0;
+    int inject_open_fail_count = 0;
+    int64_t mock_now_ns = 1000000000LL;
+    int inject_resume_error = 0;
+    bool simulate_ag052_toggle = false;
+    bool output_muted = false;
+    bool wrote_since_open = false;
+    bool stream_stopped = false;
     int sleep_ms_per_write = 0;
     std::size_t hw_buffer_frames = 2048u;
     std::size_t advance_per_write = 0u;
@@ -267,6 +276,11 @@ int mock_pb_open( const void* const ctx, void** const pcm_out, const char* const
     }
     const std::lock_guard<std::mutex> lk( st->mu );
     ++st->open_calls;
+    if ( st->inject_open_fail_count > 0 )
+    {
+        --st->inject_open_fail_count;
+        return -EBUSY;
+    }
     *pcm_out = st;
     return 0;
 }
@@ -302,6 +316,13 @@ int mock_pb_set_params( const void* const ctx,
         return -EINVAL;
     }
     st->last_channels = channels;
+    st->output_muted = false;
+    st->wrote_since_open = false;
+    st->stream_stopped = false;
+    st->rewind_pending_advance = false;
+    st->dma_write_frame = 0u;
+    st->dma_read_frame = 0u;
+    ensure_dma_ring_locked( *st );
     return 0;
 }
 
@@ -314,6 +335,11 @@ int mock_pb_prepare( const void* const ctx, void* const pcm )
     }
     const std::lock_guard<std::mutex> lk( st->mu );
     ++st->prepare_calls;
+    if ( st->simulate_ag052_toggle && st->wrote_since_open && st->stream_stopped )
+    {
+        st->output_muted = !st->output_muted;
+        st->stream_stopped = false;
+    }
     st->rewind_pending_advance = false;
     st->dma_write_frame = 0u;
     st->dma_read_frame = 0u;
@@ -346,11 +372,19 @@ long mock_pb_writei( const void* const ctx, void* const pcm, const void* const b
     if ( st->inject_epipe_count > 0 )
     {
         --st->inject_epipe_count;
+        if ( st->wrote_since_open )
+        {
+            st->stream_stopped = true;
+        }
         return -EPIPE;
     }
     if ( st->inject_estrpipe_count > 0 )
     {
         --st->inject_estrpipe_count;
+        if ( st->wrote_since_open )
+        {
+            st->stream_stopped = true;
+        }
         return -ESTRPIPE;
     }
     if ( !apply_rewind_advance_locked( *st ) )
@@ -360,8 +394,19 @@ long mock_pb_writei( const void* const ctx, void* const pcm, const void* const b
     const auto* const src = static_cast<const int16_t*>( buffer );
     const std::size_t ch = std::max<std::size_t>( st->last_channels, 1u );
     const std::size_t total = static_cast<std::size_t>( size ) * ch;
-    st->pending_samples.insert( st->pending_samples.end(), src, src + total );
-    write_dma_ring_locked( *st, src, static_cast<std::size_t>( size ) );
+    st->wrote_since_open = true;
+    st->stream_stopped = false;
+    if ( st->simulate_ag052_toggle && st->output_muted )
+    {
+        const std::vector<int16_t> zeros( total, 0 );
+        st->pending_samples.insert( st->pending_samples.end(), zeros.begin(), zeros.end() );
+        write_dma_ring_locked( *st, zeros.data(), static_cast<std::size_t>( size ) );
+    }
+    else
+    {
+        st->pending_samples.insert( st->pending_samples.end(), src, src + total );
+        write_dma_ring_locked( *st, src, static_cast<std::size_t>( size ) );
+    }
     const std::size_t pending_frames = st->pending_samples.size() / ch;
     if ( pending_frames > st->hw_buffer_frames )
     {
@@ -381,6 +426,10 @@ int mock_pb_drop( const void* const ctx, void* const pcm )
     {
         const std::lock_guard<std::mutex> lk( st->mu );
         ++st->drop_calls;
+        if ( st->wrote_since_open )
+        {
+            st->stream_stopped = true;
+        }
         st->pending_samples.clear();
         st->rewind_pending_advance = false;
     }
@@ -394,6 +443,10 @@ int mock_pb_drain( const void* const ctx, void* const pcm )
     {
         const std::lock_guard<std::mutex> lk( st->mu );
         ++st->drain_calls;
+        if ( st->wrote_since_open )
+        {
+            st->stream_stopped = true;
+        }
         const std::size_t ch = std::max<std::size_t>( st->last_channels, 1u );
         commit_played_locked( *st, st->pending_samples.size() / ch );
         drain_period_tail_locked( *st );
@@ -451,6 +504,10 @@ int mock_pb_resume( const void* const ctx, void* const pcm )
     }
     const std::lock_guard<std::mutex> lk( st->mu );
     ++st->resume_calls;
+    if ( st->inject_resume_error != 0 )
+    {
+        return st->inject_resume_error;
+    }
     return 0;
 }
 
@@ -469,6 +526,15 @@ light_ai::audio::PlaybackPcmOps make_mock_pb_ops( MockPlaybackState& st, const b
     ops.delay = with_rewind ? &mock_pb_delay : nullptr;
     ops.rewind = with_rewind ? &mock_pb_rewind : nullptr;
     ops.resume = &mock_pb_resume;
+    ops.now_ns = []( const void* const ctx ) noexcept -> int64_t {
+        if ( ctx == nullptr )
+        {
+            return 0LL;
+        }
+        const MockPlaybackState* const state = static_cast<const MockPlaybackState*>( ctx );
+        const std::lock_guard<std::mutex> lk( state->mu );
+        return state->mock_now_ns;
+    };
     return ops;
 }
 
@@ -745,7 +811,9 @@ void check_alsa_playback_and_barge_in( TestRun& t )
     CHECK_EQ( t, mock.delay_calls, 1 );
     CHECK_EQ( t, mock.rewind_calls, 1 );
     CHECK_EQ( t, mock.drain_calls, 1 );
-    CHECK_EQ( t, mock.drop_calls, 1 );
+    CHECK_EQ( t, mock.drop_calls, 0 );
+    CHECK_EQ( t, mock.open_calls, 2 );
+    CHECK_EQ( t, mock.close_calls, 1 );
     CHECK_EQ( t, sink.barge_in_count(), 1uLL );
     const std::size_t margin_f = static_cast<std::size_t>( light_ai::audio::kPlaybackRewindMarginFrames );
     const std::size_t expected_f = margin_f + 360u + light_ai::audio::kPlaybackDrainSilenceTotalFrames;
@@ -762,7 +830,7 @@ void check_alsa_playback_and_barge_in( TestRun& t )
     CHECK( t, !sink.barge_in_latched() );
     CHECK( t, sink.write_24k_float( tone_a.data(), tone_a.size() ).ok() );
     sink.close();
-    CHECK_EQ( t, mock.close_calls, 1 );
+    CHECK_EQ( t, mock.close_calls, 2 );
 }
 
 void check_alsa_xrun_and_suspend_recovery( TestRun& t )
@@ -782,7 +850,9 @@ void check_alsa_xrun_and_suspend_recovery( TestRun& t )
     chunk.fill( 0.5f );
     CHECK( t, sink.write_24k_float( chunk.data(), chunk.size() ).ok() );
     CHECK_EQ( t, sink.xrun_count(), 2uLL );
-    CHECK_EQ( t, mock.prepare_calls, 3 );  // 1 open + 2 -EPIPE recoveries
+    CHECK_EQ( t, mock.prepare_calls, 1 );  // 1 initial open; -EPIPE recoveries reopen without prepare
+    CHECK_EQ( t, mock.open_calls, 3 );
+    CHECK_EQ( t, mock.close_calls, 2 );
 
     // -ESTRPIPE uses snd_pcm_resume() and counts as xrun recovery.
     mock.inject_estrpipe_count = 1;
@@ -790,12 +860,12 @@ void check_alsa_xrun_and_suspend_recovery( TestRun& t )
     CHECK_EQ( t, mock.resume_calls, 1 );
     CHECK_EQ( t, sink.xrun_count(), 3uLL );
 
-    // Fallback barge-in when delay/rewind are unavailable still drops stale audio and drains real fade + silence.
+    // Fallback barge-in when delay/rewind are unavailable drops stale audio directly and reopens without double cycle.
     CHECK( t, sink.barge_in_abort().ok() );
-    CHECK_EQ( t, mock.drain_calls, 1 );
-    CHECK_EQ( t, mock.played_samples.size(), 240u + light_ai::audio::kPlaybackDrainSilenceTotalFrames );
-    check_fade_in_played( t, mock.played_samples, 1u, 0u, 240u, 16384 );
-    CHECK_EQ( t, mock.played_samples.back(), 0 );
+    CHECK_EQ( t, mock.drop_calls, 1 );
+    CHECK_EQ( t, mock.drain_calls, 0 );
+    CHECK_EQ( t, mock.open_calls, 4 );
+    CHECK_EQ( t, mock.close_calls, 3 );
     sink.close();
 }
 
@@ -939,7 +1009,9 @@ void check_barge_in_period_silence_and_margin( TestRun& t )
 
     // BL-1.2: rewind margin prevents -EPIPE XRUN even when HW pointer advances 32 frames before writei.
     CHECK_EQ( t, sink.xrun_count(), 0uLL );
-    CHECK_EQ( t, mock.prepare_calls, 2 );
+    CHECK_EQ( t, mock.prepare_calls, 1 );
+    CHECK_EQ( t, mock.open_calls, 2 );
+    CHECK_EQ( t, mock.close_calls, 1 );
     // BL-1.1 + NB-6: drain finishes on period boundary with pure silence (no stale DMA sine residue)
     // and continuous stitch between played sine margin and fade start.
     CHECK( t, !mock.played_samples.empty() );
@@ -969,7 +1041,9 @@ void check_barge_in_delay_epipe_and_speex_unloaded( TestRun& t )
     CHECK( t, mock.played_samples.empty() );
     CHECK_EQ( t, mock.drop_calls, 1 );
     CHECK_EQ( t, mock.drain_calls, 0 );
-    CHECK_EQ( t, mock.prepare_calls, 2 );
+    CHECK_EQ( t, mock.prepare_calls, 1 );
+    CHECK_EQ( t, mock.open_calls, 2 );
+    CHECK_EQ( t, mock.close_calls, 1 );
     sink.close();
 
     // NB-A: latency_us above kPlaybackMaxLatencyUs is rejected.
@@ -1018,13 +1092,20 @@ void run_barge_in_hop_case( TestRun& t,
     const std::size_t pre_pending = mock.pending_samples.size();
     CHECK( t, sink.barge_in_abort().ok() );
     CHECK_EQ( t, sink.xrun_count(), 0uLL );
+    if ( !with_rewind )
+    {
+        CHECK_EQ( t, mock.played_samples.size(), pre_played );
+        CHECK_EQ( t, mock.drop_calls, 1 );
+        CHECK_EQ( t, mock.open_calls, 2 );
+        CHECK_EQ( t, mock.close_calls, 1 );
+        sink.close();
+        return;
+    }
     CHECK( t, mock.played_samples.size() > pre_played );
-    const std::size_t aligned_len = with_rewind ? mock.played_samples.size()
-                                                : ( mock.played_samples.size() - pre_played );
-    CHECK_EQ( t, aligned_len % mock.period_frames, 0u );
+    CHECK_EQ( t, mock.played_samples.size() % mock.period_frames, 0u );
 
     const std::size_t margin_f = static_cast<std::size_t>( light_ai::audio::kPlaybackRewindMarginFrames );
-    const std::size_t kept = with_rewind ? std::min( pre_pending, margin_f ) : 0u;
+    const std::size_t kept = std::min( pre_pending, margin_f );
     const std::size_t tail_start = pre_played + kept + 240u;
     CHECK( t, mock.played_samples.size() > tail_start );
     bool all_zero = true;
@@ -1052,6 +1133,215 @@ void check_barge_in_ring_wrap_sweep( TestRun& t )
     run_barge_in_hop_case( t, 10u, true, 448u );
 }
 
+
+bool play_tone_phrase_audible( light_ai::audio::AlsaPlaybackSink& sink,
+                               const MockPlaybackState& mock,
+                               const bool do_drain )
+{
+    std::array<float, 240u> tone {};
+    tone.fill( 0.5f );
+    const std::size_t before = mock.played_samples.size();
+    if ( !sink.write_24k_float( tone.data(), tone.size() ).ok() )
+    {
+        return false;
+    }
+    if ( do_drain && !sink.drain().ok() )
+    {
+        return false;
+    }
+    int peak = 0;
+    for ( std::size_t i = before; i < mock.played_samples.size(); ++i )
+    {
+        peak = std::max( peak, std::abs( static_cast<int>( mock.played_samples[i] ) ) );
+    }
+    return peak > 8000;
+}
+
+void check_ag052_six_phrases( TestRun& t )
+{
+    MockPlaybackState mock {};
+    mock.simulate_ag052_toggle = true;
+    light_ai::audio::AlsaPlaybackConfig cfg {};
+    cfg.channels = 1u;
+    cfg.fade_samples = 240u;
+
+    light_ai::audio::AlsaPlaybackSink sink {};
+    CHECK( t, sink.open( cfg, make_mock_pb_ops( mock, true ) ).ok() );
+    for ( int phrase = 0; phrase < 6; ++phrase )
+    {
+        CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+    }
+    CHECK( t, !mock.output_muted );
+    CHECK_EQ( t, mock.prepare_calls, 1 );
+    CHECK_EQ( t, mock.open_calls, 7 );
+    CHECK_EQ( t, mock.close_calls, 6 );
+    sink.close();
+}
+
+void check_ag052_barge_in_reopen( TestRun& t )
+{
+    for ( int mode = 0; mode < 2; ++mode )
+    {
+        const bool with_rewind = ( mode == 0 );
+        MockPlaybackState mock {};
+        mock.simulate_ag052_toggle = true;
+        light_ai::audio::AlsaPlaybackConfig cfg {};
+        cfg.channels = 1u;
+        cfg.fade_samples = 240u;
+
+        light_ai::audio::AlsaPlaybackSink sink {};
+        CHECK( t, sink.open( cfg, make_mock_pb_ops( mock, with_rewind ) ).ok() );
+        std::array<float, 240u> tone {};
+        tone.fill( 0.5f );
+        for ( int iter = 0; iter < 2; ++iter )
+        {
+            CHECK( t, sink.write_24k_float( tone.data(), tone.size() ).ok() );
+            CHECK( t, sink.barge_in_abort().ok() );
+            CHECK( t, sink.barge_in_latched() );
+            sink.clear_barge_in();
+            CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+        }
+        CHECK( t, !mock.output_muted );
+        CHECK_EQ( t, mock.prepare_calls, 1 );
+        sink.close();
+    }
+}
+
+void check_ag052_xrun_suspend_reopen( TestRun& t )
+{
+    MockPlaybackState mock {};
+    mock.simulate_ag052_toggle = true;
+    mock.inject_resume_error = -EIO;
+    light_ai::audio::AlsaPlaybackConfig cfg {};
+    cfg.channels = 1u;
+    cfg.fade_samples = 240u;
+
+    light_ai::audio::AlsaPlaybackSink sink {};
+    CHECK( t, sink.open( cfg, make_mock_pb_ops( mock, true ) ).ok() );
+    CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+
+    mock.inject_epipe_count = 1;
+    CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+    CHECK( t, !mock.output_muted );
+
+    mock.inject_estrpipe_count = 1;
+    CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+    CHECK( t, !mock.output_muted );
+    CHECK_EQ( t, sink.xrun_count(), 2uLL );
+    CHECK_EQ( t, mock.prepare_calls, 1 );
+    sink.close();
+}
+
+void check_ag052_reopen_failure_and_cap( TestRun& t )
+{
+    MockPlaybackState mock {};
+    mock.simulate_ag052_toggle = true;
+    light_ai::audio::AlsaPlaybackConfig cfg {};
+    cfg.channels = 1u;
+    cfg.fade_samples = 240u;
+
+    std::ostringstream log_out;
+    std::ostringstream log_err;
+    const Log log( log_out, log_err );
+    light_ai::audio::AlsaPlaybackSink sink {};
+    CHECK( t, sink.open( cfg, make_mock_pb_ops( mock, true ), nullptr, nullptr, &log ).ok() );
+    std::array<float, 240u> tone {};
+    tone.fill( 0.5f );
+    CHECK( t, sink.write_24k_float( tone.data(), tone.size() ).ok() );
+
+    // Single transient open() failure on drain(): logs error, stays logically open (reopen_pending), next phrase recovers.
+    mock.inject_open_fail_count = 1;
+    CHECK( t, !sink.drain().ok() );
+    CHECK( t, sink.is_open() );
+    CHECK( t, sink.reopen_pending() );
+    CHECK( t, log_err.str().find( "reopen failed" ) != std::string::npos );
+    CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+    CHECK( t, sink.is_open() );
+    CHECK( t, !sink.reopen_pending() );
+
+    // Persistent open() failure across an entire phrase: non-blocking backoff + per-phrase cap (3), then next phrase recovers.
+    mock.inject_open_fail_count = 100;
+    CHECK( t, sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    CHECK( t, !sink.drain().ok() );
+    CHECK( t, sink.is_open() && sink.reopen_pending() );
+    const int opens_after_drain = mock.open_calls;
+
+    // Immediate first retry on next phrase (attempt 2/3), then skipped during 200 ms non-blocking backoff.
+    CHECK( t, !sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    CHECK_EQ( t, mock.open_calls - opens_after_drain, 1 );
+    for ( int chunk = 0; chunk < 10; ++chunk )
+    {
+        mock.mock_now_ns += 15000000LL;  // +15 ms each (< 200 ms total)
+        CHECK( t, !sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    }
+    CHECK_EQ( t, mock.open_calls - opens_after_drain, 1 );
+
+    // After backoff expires (>= 200 ms), attempt 3/3 fires and hits per-phrase cap.
+    mock.mock_now_ns += light_ai::audio::kPlaybackReopenBackoffNs;
+    CHECK( t, !sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    CHECK_EQ( t, mock.open_calls - opens_after_drain, 2 );
+    for ( int chunk = 0; chunk < 5; ++chunk )
+    {
+        mock.mock_now_ns += light_ai::audio::kPlaybackReopenBackoffNs;
+        CHECK( t, !sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    }
+    CHECK_EQ( t, mock.open_calls - opens_after_drain, 2 );
+
+    // End of failed phrase resets per-utterance retry budget; next phrase recovers audibly immediately.
+    CHECK( t, !sink.drain().ok() );
+    mock.inject_open_fail_count = 0;
+    CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+    CHECK( t, sink.is_open() && !sink.reopen_pending() );
+
+    // Barge-in abort + clear_barge_in on a pending sink also resets budget for the next phrase.
+    mock.inject_open_fail_count = 100;
+    CHECK( t, sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    CHECK( t, !sink.drain().ok() );
+    CHECK( t, !sink.barge_in_abort().ok() );
+    sink.clear_barge_in();
+    mock.inject_open_fail_count = 0;
+    CHECK( t, play_tone_phrase_audible( sink, mock, true ) );
+    CHECK( t, sink.is_open() && !sink.reopen_pending() );
+
+    sink.close();
+    CHECK( t, !sink.is_open() && !sink.reopen_pending() );
+}
+
+void check_ag052_reopen_preserves_state( TestRun& t )
+{
+    MockPlaybackState mock {};
+    mock.simulate_ag052_toggle = true;
+    light_ai::audio::AudioRing aec_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    light_ai::audio::AlsaPlaybackConfig cfg {};
+    cfg.channels = 1u;
+    cfg.fade_samples = 240u;
+
+    light_ai::audio::AlsaPlaybackSink sink {};
+    CHECK( t, sink.open( cfg, make_mock_pb_ops( mock, true ), &aec_ring, &ref_mu ).ok() );
+
+    std::array<float, 240u> tone {};
+    tone.fill( 0.5f );
+    mock.inject_epipe_count = 1;
+    CHECK( t, sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    const uint64_t frames_before = sink.frames_written_48k();
+    const uint64_t ref_before = aec_ring.pushed_count();
+    CHECK( t, frames_before > 0uLL );
+    CHECK( t, ref_before > 0uLL );
+    CHECK_EQ( t, sink.xrun_count(), 1uLL );
+
+    CHECK( t, sink.barge_in_abort().ok() );
+    CHECK( t, sink.barge_in_latched() );
+    CHECK_EQ( t, sink.barge_in_count(), 1uLL );
+    CHECK_EQ( t, sink.xrun_count(), 1uLL );
+    CHECK( t, sink.frames_written_48k() >= frames_before );
+
+    sink.clear_barge_in();
+    CHECK( t, sink.write_24k_float( tone.data(), tone.size() ).ok() );
+    CHECK( t, aec_ring.pushed_count() > ref_before );
+    sink.close();
+}
+
 }  // namespace
 
 void test_voice_sink_vocos_aec( TestRun& t )
@@ -1069,4 +1359,9 @@ void test_voice_sink_vocos_aec( TestRun& t )
     check_barge_in_ring_wrap_sweep( t );
     check_barge_in_latency_and_cancel( t );
     check_edge_cases_and_concurrency( t );
+    check_ag052_six_phrases( t );
+    check_ag052_barge_in_reopen( t );
+    check_ag052_xrun_suspend_reopen( t );
+    check_ag052_reopen_failure_and_cap( t );
+    check_ag052_reopen_preserves_state( t );
 }
