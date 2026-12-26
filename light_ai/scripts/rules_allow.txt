@@ -14,3 +14,28 @@ src/source/net_rtsp_source.cpp nolint misc-const-correctness
 src/sys/rpath_verify.cpp nolint misc-const-correctness
 tests/test_main.cpp nolint misc-const-correctness
 tests/tsan_main.cpp nolint misc-const-correctness
+
+# polling-sleep / bare-thread sites (PR-THR-01; CONTRIBUTING, Long-lived threads). The reason sits at the site.
+# Allowed for good: thread wrappers, spin hint, RT time grid, thermal pacing, bounded driver retries, shutdown drain,
+# fallbacks.
+include/platform/joining_thread.hpp bare-thread thread
+include/platform/joining_thread.hpp bare-thread thread
+include/platform/stack_thread.hpp bare-thread pthread_create
+include/platform/log_sink.hpp polling-sleep yield
+include/platform/log_sink.hpp polling-sleep sleep_for
+include/app/source_supervisor.hpp polling-sleep sleep_for
+include/app/source_supervisor.hpp polling-sleep sleep_for
+include/media/dma_sync.hpp polling-sleep nanosleep
+modules/guard/guard_daemon.cpp polling-sleep nanosleep
+src/app/bio_runtime_stage.cpp polling-sleep clock_nanosleep
+src/app/pipeline.cpp polling-sleep sleep_for
+src/app/pipeline.cpp polling-sleep sleep_for
+src/audio/alsa_capture.cpp polling-sleep sleep_for
+src/net/h264_encoder.cpp polling-sleep sleep_for
+src/source/net_rtsp_source.cpp polling-sleep sleep_for
+# Older than the rule, to be removed by PR-THR-01 (docs/roadmap.md): no-source wait, stop slices, USB back-off, curiosity.
+include/app/source_supervisor.hpp polling-sleep sleep_for
+include/core/stop_flag.hpp polling-sleep sleep_for
+src/audio/alsa_capture.cpp polling-sleep sleep_for
+modules/curiosity/curiosity_ipc.cpp bare-thread thread
+modules/curiosity/curiosity_ipc.hpp bare-thread thread

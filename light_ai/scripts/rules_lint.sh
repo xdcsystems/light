@@ -8,6 +8,9 @@
 # Also enforces:
 #   no-cyrillic        directive U7: zero U+0400..U+04FF in any tracked text file (git ls-files -z)
 #   no-evolution-leak  forbids references to third_party/bioneuroncore/evolution/ or orchestrator_evolution outside modules/seed_evolve/
+#   polling-sleep      every sleep / yield call in src/, include/, the first-party modules and externals/biocore/ (not in
+#                      tests/, tools/): threads block on an event; the allowed sleeps are in the allowlist
+#   bare-thread        std::thread, std::jthread, std::async, pthread_create there: use JoiningThread or StackThread
 #   piper-isolation    forbids #include from light_ai include/ inside modules/piper_worker/ except "core/piper_framing.hpp"
 # Allowlist: <root>/scripts/rules_allow.txt, one line per allowed finding: "<path> <rule> [<detail>]".
 # Exit 0 clean, 1 findings, 2 usage.
@@ -61,6 +64,11 @@ PIPER_DOMAINS = (
     "net/", "render/",
 )
 
+SLEEP = re.compile(r'\b(sleep_for|sleep_until|usleep|nanosleep|clock_nanosleep|sched_yield)\s*\('
+                   r'|\bthis_thread\s*::\s*(yield)\s*\(|(?<!\w)::\s*(sleep)\s*\(')
+THREAD = re.compile(r'\bstd\s*::\s*(thread|jthread|async)\b(?!\s*::)|\b(pthread_create)\s*\(')
+STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+
 findings = []  # (path, line, rule, detail, message)
 NEVER = ("nolint-range", "nolint-blanket", "no-cyrillic", "no-evolution-leak", "piper-isolation")
 
@@ -101,6 +109,16 @@ def check_nolint(rel, n, text):
             add(rel, n, "nolint-reason", ",".join(custom), "a NOLINT of a project rule needs ': <reason>' after it")
 
 
+def check_threads(rel, n, text):
+    code = STRING.sub('""', text).split("//", 1)[0]
+    for m in SLEEP.finditer(code):
+        add(rel, n, "polling-sleep", next(g for g in m.groups() if g),
+            "a thread blocks on an event, it does not poll with a sleep (CONTRIBUTING, Long-lived threads)")
+    for m in THREAD.finditer(code):
+        add(rel, n, "bare-thread", next(g for g in m.groups() if g),
+            "use JoiningThread or StackThread, started once (CONTRIBUTING, Long-lived threads)")
+
+
 def check_file(rel, path):
     if rel.endswith(".h"):
         add(rel, 1, "header-ext", "", "headers use .hpp, no .h (CONTRIBUTING, Header extensions)")
@@ -133,6 +151,8 @@ def check_file(rel, path):
                     add(rel, n, "core-include", target, "core/ includes only core/*")
             if "NOLINT" in text:
                 check_nolint(rel, n, text)
+            if not rel.startswith(("tests/", "tools/")):
+                check_threads(rel, n, text)
 
 
 def check_piper_isolation(rel, path):

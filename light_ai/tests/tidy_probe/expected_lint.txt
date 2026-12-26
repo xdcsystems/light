@@ -14,6 +14,12 @@ src/sdk.cpp:4: sdk-include: mpp_frame.h -- use <rockchip/...>
 src/sdk.cpp:5: sdk-include: vpu_api.h -- use <rockchip/...>
 src/sdk.cpp:11: sdk-include: rk_venc_cfg.h -- use <rockchip/...>
 src/sdk.cpp:12: sdk-include: vpu.h -- use <rockchip/...>
+src/threads.cpp:5: polling-sleep: sleep_for -- a thread blocks on an event, it does not poll with a sleep (CONTRIBUTING, Long-lived threads)
+src/threads.cpp:6: polling-sleep: yield -- a thread blocks on an event, it does not poll with a sleep (CONTRIBUTING, Long-lived threads)
+src/threads.cpp:7: polling-sleep: nanosleep -- a thread blocks on an event, it does not poll with a sleep (CONTRIBUTING, Long-lived threads)
+src/threads.cpp:8: polling-sleep: sleep -- a thread blocks on an event, it does not poll with a sleep (CONTRIBUTING, Long-lived threads)
+src/threads.cpp:9: bare-thread: thread -- use JoiningThread or StackThread, started once (CONTRIBUTING, Long-lived threads)
+src/threads.cpp:10: bare-thread: pthread_create -- use JoiningThread or StackThread, started once (CONTRIBUTING, Long-lived threads)
 src/x.cpp:3: banned-include: gst/gst.h -- no GStreamer, no OpenCV
 src/x.cpp:3: include-order: gst/gst.h -- system and SDK headers first, project headers last
 src/x.cpp:4: line-length -- 141 columns > 140
