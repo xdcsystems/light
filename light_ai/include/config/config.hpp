@@ -119,6 +119,8 @@ struct BioConfig
     bool guard_required = false;                      // --bio-guard-required: 1 = guard SHM & slot write lock (G1..G4)
     std::string guard_shm_name = "/light_ai_guard_v1";  // --bio-guard-shm-name: GuardControlShm POSIX name (G2)
     uint32_t expected_genome_crc32c = 0u;             // --bio-expected-genome-crc32c: pinned genome CRC32C (G12)
+    std::string meminfo_path = "/proc/meminfo";       // internal/test override for /proc/meminfo
+    std::string cgroup_mem_path {};                   // internal/test override for cgroup v2 memory.current
 };
 
 struct Config

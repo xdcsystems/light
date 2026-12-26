@@ -122,6 +122,7 @@ namespace biocore
             dropped_postmortem_count_.store( 0uLL, std::memory_order_relaxed );
             last_delta_mol_.fill( 0.0 );
             last_run_logged_delta_ = false;
+            last_da_applied_.store( 0.0f, std::memory_order_release );
             initialized_ = true;
             return {};
         }
@@ -400,6 +401,10 @@ namespace biocore
                 return st;
             }
             out = local_metrics;
+            if ( std::isfinite( eff_cfg.da_delta ) && eff_cfg.da_delta != 0.0f )
+            {
+                last_da_applied_.store( eff_cfg.da_delta, std::memory_order_release );
+            }
             if ( consume_social )
             {
                 pending_social_da_ = 0.0;
@@ -889,11 +894,21 @@ namespace biocore
 
         Status BioEngine::run_sleep_consolidation() noexcept
         {
+            return run_sleep_consolidation( nullptr, nullptr );
+        }
+
+        Status BioEngine::run_sleep_consolidation( const SleepAllowFn allow_fn, const void* const allow_ctx ) noexcept
+        {
             SleepPhase expected = SleepPhase::kIdle;
             if ( !phase_.compare_exchange_strong( expected, SleepPhase::kPausing,
-                                                  std::memory_order_acq_rel, std::memory_order_acquire ) )
+                                                  std::memory_order_seq_cst, std::memory_order_acquire ) )
             {
                 return make_status( Errc::Busy, "BioEngine::run_sleep_consolidation already running" );
+            }
+            if ( allow_fn != nullptr && !allow_fn( allow_ctx ) )
+            {
+                phase_.store( SleepPhase::kIdle, std::memory_order_release );
+                return make_status( Errc::Failed, "BioEngine::run_sleep_consolidation refused after phase capture" );
             }
             {
                 const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
@@ -918,6 +933,31 @@ namespace biocore
             const Status st = run_phases();
             phase_.store( SleepPhase::kIdle, std::memory_order_release );
             return st;
+        }
+
+        bool BioEngine::try_snapshot_synapse_weights( double* const out_weights,
+                                                      uint8_t* const out_active,
+                                                      const std::size_t capacity,
+                                                      std::size_t& out_count ) const noexcept
+        {
+            if ( capacity > 0u && ( out_weights == nullptr || out_active == nullptr ) )
+            {
+                return false;
+            }
+            const light_ai::platform::PosixTryLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() || !initialized_ || backend_ == nullptr )
+            {
+                return false;
+            }
+            const std::size_t total =
+                std::min<std::size_t>( static_cast<std::size_t>( backend_->active_synapses() ), capacity );
+            for ( std::size_t s = 0u; s < total; ++s )
+            {
+                out_weights[s] = backend_->synapse_weight( s );
+                out_active[s] = backend_->synapse_active( s ) ? 1u : 0u;
+            }
+            out_count = total;
+            return true;
         }
 
         void BioEngine::clear_pending_social_da() noexcept
@@ -1074,6 +1114,51 @@ namespace biocore
                 {
                     ++out_stats.rejected;
                 }
+            }
+            return out_stats.popped;
+        }
+
+        uint32_t BioEngine::discard_voice_social_rewards( ipc::MpmcRing256<64>& ring, const uint32_t max_msgs,
+                                                          const uint64_t ts_mono_ns,
+                                                          SocialRewardDrainStats& out_stats ) noexcept
+        {
+            out_stats = SocialRewardDrainStats {};
+            const uint32_t budget = std::min( max_msgs, kMaxVoiceRingDrainPerCall );
+            std::array<SocialRewardDecodeResult, kMaxVoiceRingDrainPerCall> batch {};
+            std::array<uint64_t, kMaxVoiceRingDrainPerCall> hdr_packed {};
+            uint8_t buf[ipc::kRingPayloadMaxBytes] {};
+            uint32_t count = 0u;
+            for ( uint32_t i = 0u; i < budget; ++i )
+            {
+                uint16_t msg_type = 0u;
+                uint16_t msg_len = 0u;
+                if ( !ipc::ring_try_pop( ring, msg_type, msg_len, buf ) )
+                {
+                    break;
+                }
+                batch[count] = decode_event_social_reward( msg_type, msg_len, buf );
+                hdr_packed[count] = ( static_cast<uint64_t>( msg_type ) << 16u ) | static_cast<uint64_t>( msg_len );
+                ++count;
+            }
+            out_stats.popped = count;
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                out_stats.rejected = count;
+                return count;
+            }
+            pending_social_da_ = 0.0;
+            pending_social_bg_applied_da_ = 0.0;
+            has_pending_social_da_ = false;
+            for ( uint32_t i = 0u; i < count; ++i )
+            {
+                const uint64_t ev_ts = ( batch[i].ts_mono_ns != 0uLL ) ? batch[i].ts_mono_ns : ts_mono_ns;
+                const uint64_t payload_a = batch[i].ok ? batch[i].knowledge_id : hdr_packed[i];
+                const SocialRewardReject reason =
+                    batch[i].ok ? SocialRewardReject::kGuardHeldOrArming : batch[i].reject_reason;
+                record_audit_locked( core::AuditEventKind::SocialRewardRejected, ev_ts, batch[i].episode_id,
+                                     payload_a, batch[i].raw_q16, static_cast<uint32_t>( reason ), 0u );
+                ++out_stats.rejected;
             }
             return out_stats.popped;
         }

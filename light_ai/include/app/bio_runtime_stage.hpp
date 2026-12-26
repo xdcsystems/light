@@ -32,7 +32,9 @@
 #include "core/stop_flag.hpp"
 #include "core/thermal_policy.hpp"
 #include "platform/joining_thread.hpp"
+#include "platform/pi_mutex.hpp"
 #include "platform/unique_fd.hpp"
+#include "sys/bio_rate_monitor.hpp"
 #include "sys/core_ipc_shm.hpp"
 #include "sys/guard_shm_reader.hpp"
 
@@ -190,6 +192,7 @@ namespace light_ai::app
 
         // Lock-free RSS handoff sampled off the RT thread (e.g. Pipeline::poll_thermal_if_due).
         void set_rss_kib( uint32_t kib ) noexcept { rss_kib_.store( kib, std::memory_order_release ); }
+        void set_audit_log( core::AuditLog* log ) noexcept { engine_.set_audit_log( log ); }
 
         bool enabled() const noexcept { return cfg_.enabled; }
         bool initialized() const noexcept { return initialized_; }
@@ -244,16 +247,21 @@ namespace light_ai::app
             test_ckpt_retry_interval_ns_ = retry_min_interval_ns;
         }
         uint64_t checkpoint_writes_failed() const noexcept { return ckpt_worker_.failed_count(); }
+        // Test-only hooks (call only when !running()) for ion-drift telemetry and G10 perf verification.
+        void debug_perturb_ion_for_test( std::size_t comp, uint32_t ion, double delta_mol ) noexcept;
+        void run_weight_stats_for_test( uint64_t mono_ns ) noexcept;
         bool checkpoint_worker_busy() const noexcept { return ckpt_worker_.is_busy(); }
         void handle_checkpoint_write_done( const BionCheckpointRequestMeta& meta,
                                            const Status& write_status,
                                            biocore::BionSlotId written_slot ) noexcept;
         bool consume_emergency_checkpoint_ack() noexcept { return emergency_ckpt_ack_.exchange( false, std::memory_order_acq_rel ); }
         uint64_t slow_stdp_runs() const noexcept { return slow_stdp_runs_.load( std::memory_order_acquire ); }
-        bool safe_hold_latched() const noexcept { return safe_hold_latched_.load( std::memory_order_acquire ); }
+        bool safe_hold_latched() const noexcept { return safe_hold_latched_.load( std::memory_order_seq_cst ); }
         uint32_t safe_hold_reason() const noexcept { return safe_hold_reason_.load( std::memory_order_acquire ); }
+        bool rate_stop_active() const noexcept { return rate_stop_flag_.load( std::memory_order_acquire ); }
+        uint32_t rate_stop_reason() const noexcept { return rate_stop_reason_.load( std::memory_order_acquire ); }
         uint64_t guard_session_id() const noexcept { return guard_session_id_.load( std::memory_order_acquire ); }
-        bool guard_arming() const noexcept { return guard_arming_.load( std::memory_order_acquire ); }
+        bool guard_arming() const noexcept { return guard_arming_.load( std::memory_order_seq_cst ); }
         uint64_t periodic_checkpoints_completed() const noexcept
         {
             return periodic_ckpt_count_.load( std::memory_order_acquire );
@@ -330,16 +338,26 @@ namespace light_ai::app
         Status load_or_arm_backend_state( bool& out_has_horizon, bion::BionHorizonContract& out_horizon );
         Status init_backend_and_engine();
         void reset_runtime_state( uint64_t t_init ) noexcept;
+        void reset_remap_guard_and_rate_state() noexcept;
         float step_bio_once( const biocore::FastStepConfig& step_cfg,
                              std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
                              std::array<float, kMaxSensorySpikes>& cur_buf,
-                             bool& out_step_ok ) noexcept;
+                             bool& out_step_ok,
+                             uint32_t& out_spike_count,
+                             bool& out_had_stimulus ) noexcept;
         void service_async_checkpoint_requests() noexcept;
         void submit_async_checkpoint( BionCheckpointKind kind,
                                       uint64_t target_req_seq,
                                       bool consume_backup ) noexcept;
         void sleep_until_monotonic_ns( uint64_t target_ns ) noexcept;
         void run_rt_loop() noexcept;
+        void poll_guard_and_abort_sleep() noexcept;
+        float execute_rt_tick_step( const biocore::FastStepConfig& step_cfg,
+                                    uint64_t tick_start_ns,
+                                    bool slow_stdp_due,
+                                    std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
+                                    std::array<float, kMaxSensorySpikes>& cur_buf,
+                                    bool& out_step_ok ) noexcept;
         std::size_t read_sanitized_spikes( uint16_t active_neurons,
                                            std::array<uint16_t, kMaxSensorySpikes>& out_idx,
                                            std::array<float, kMaxSensorySpikes>& out_cur ) noexcept;
@@ -356,9 +374,20 @@ namespace light_ai::app
         bool publish_committed_memory_remap_locked( uint64_t mono_ns ) noexcept;
         void enter_safe_hold( uint32_t reason ) noexcept;
         void poll_guard_control() noexcept;
-        void discard_voice_social_rewards() noexcept;
+        void discard_voice_social_rewards( uint64_t mono_ns ) noexcept;
         void sync_voice_ipc_state( uint64_t mono_ns ) noexcept;
         void push_thermal_policy_if_needed( uint64_t mono_ns, uint8_t tlevel, uint32_t v_epoch ) noexcept;
+        void init_weight_stats_buffers();
+        void update_weight_stats_if_due( uint64_t mono_ns ) noexcept;
+        void sample_guard_memory_once() noexcept;
+        void flush_rate_stop_log() noexcept;
+        void run_aux_loop() noexcept;
+        void stop_aux_thread() noexcept;
+        void handle_rate_observation( const biocore::FastStepConfig& step_cfg,
+                                      uint32_t spike_count,
+                                      bool had_stimulus ) noexcept;
+        void fill_guard_and_training_snapshot( ipc::TelemetrySnapshotShm& snap,
+                                               uint32_t& ext_flags ) const noexcept;
         void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
         void pause_bg_arbiter_state() noexcept;
         void commit_bg_arbiter_outcome( const Status& st, const biocore::BgArbiterStepResult& res ) noexcept;
@@ -490,6 +519,29 @@ namespace light_ai::app
         std::atomic<uint32_t> safe_hold_reason_ { 0u };
         std::atomic<uint64_t> guard_session_id_ { 0uLL };
         std::atomic<bool> guard_arming_ { false };
+        ::sys::BioRateMonitor rate_monitor_ {};
+        ::sys::BioRateOutcome last_rate_outcome_ {};
+        std::atomic<bool> rate_stop_flag_ { false };
+        std::atomic<uint32_t> rate_stop_reason_ { 0u };
+        std::vector<double> w_snap_buf_ {};
+        std::vector<uint8_t> w_snap_active_ {};
+        std::vector<double> w_cur_buf_ {};
+        std::vector<float> w_baseline_ {};
+        std::vector<float> w_base_active_ {};
+        std::vector<float> w_scratch_ {};
+        uint64_t last_weight_stats_ns_ = 0uLL;
+        ::sys::BioWeightStats cached_weight_stats_ {};
+        double last_ion_drift_max_ = 0.0;
+        std::atomic<uint32_t> cma_free_kib_ { 0u };
+        std::atomic<uint32_t> mem_available_kib_ { 0u };
+        std::atomic<uint32_t> cgroup_mem_kib_ { 0u };
+        std::atomic<uint64_t> rate_stop_closures_ { 0uLL };
+        std::atomic<uint32_t> rate_stop_log_reason_ { 0u };
+        uint64_t last_logged_rate_stop_closures_ = 0uLL;
+        platform::PiMutex aux_mx_ {};
+        platform::PiCondVar aux_cv_ {};
+        bool aux_stop_ = false;
+        JoiningThread aux_thread_ {};
         bool initialized_ = false;
         bool shutdown_done_ = false;
     };

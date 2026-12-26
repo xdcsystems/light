@@ -169,7 +169,13 @@ namespace sys
         }
         if ( !has_last_valid_ )
             return evaluate_guard_control( snap, false, true, eval_now_ns );
-        return evaluate_guard_control( last_valid_snap_, true, true, eval_now_ns );
+        const GuardPollOutcome grace_out = evaluate_guard_control( last_valid_snap_, true, true, eval_now_ns );
+        if ( grace_out.latch_safe_hold )
+        {
+            last_valid_snap_ = {};
+            has_last_valid_ = false;
+        }
+        return grace_out;
     }
 
     GuardPollOutcome GuardShmReader::poll() noexcept

@@ -60,6 +60,8 @@ namespace biocore
         // Zero-allocation phase hook: a plain function pointer + opaque context, never std::function. The tests
         // inject request_abort() through this hook to drive KWS-abort coverage inside each Phase A/B/C section.
         using PhaseHook = void ( * )( SleepPhase, void* ) noexcept;
+        // Optional post-phase-capture gate: returns false to refuse sleep immediately after phase_ leaves kIdle.
+        using SleepAllowFn = bool ( * )( const void* ) noexcept;
 
         struct BioEngineShadow
         {
@@ -130,6 +132,9 @@ namespace biocore
             Status queue_social_reward( const ipc::EventSocialReward& ev ) noexcept;
             uint32_t drain_voice_social_rewards( ipc::MpmcRing256<64>& ring, uint32_t max_msgs,
                                                  SocialRewardDrainStats& out_stats ) noexcept;
+            uint32_t discard_voice_social_rewards( ipc::MpmcRing256<64>& ring, uint32_t max_msgs,
+                                                   uint64_t ts_mono_ns,
+                                                   SocialRewardDrainStats& out_stats ) noexcept;
             bool has_pending_social_reward() const noexcept;
             float pending_social_reward_da() const noexcept;
 
@@ -171,6 +176,13 @@ namespace biocore
             // precondition failure (including a non-finite or > 1e-9 live ion drift), Errc::NoMemory on L2 budget
             // breach, Errc::Failed before init().
             Status run_sleep_consolidation() noexcept;
+            Status run_sleep_consolidation( SleepAllowFn allow_fn, const void* allow_ctx ) noexcept;
+            // Non-blocking snapshot of live synapse weights and active flags under commit_mutex_ (zero heap).
+            // Returns false without mutating outputs when commit_mutex_ is busy, uninitialized, or buffers are null.
+            bool try_snapshot_synapse_weights( double* out_weights,
+                                               uint8_t* out_active,
+                                               std::size_t capacity,
+                                               std::size_t& out_count ) const noexcept;
             // Serializes .bion v15 export (with horizon contract when configured) under commit_mutex_.
             Status export_bion_v15_locked( uint64_t generation_id,
                                            uint64_t timestamp_ns,
@@ -184,8 +196,9 @@ namespace biocore
             void request_abort() noexcept { abort_flag_.store( true, std::memory_order_release ); }
             void clear_abort() noexcept { abort_flag_.store( false, std::memory_order_release ); }
             void clear_pending_social_da() noexcept;
+            float last_da_applied() const noexcept { return last_da_applied_.load( std::memory_order_acquire ); }
 
-            SleepPhase phase() const noexcept { return phase_.load( std::memory_order_acquire ); }
+            SleepPhase phase() const noexcept { return phase_.load( std::memory_order_seq_cst ); }
             bool abort_requested() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }
             double last_m_delta( std::size_t ion_idx ) const noexcept;
             bool last_run_logged_delta() const noexcept;
@@ -256,6 +269,7 @@ namespace biocore
             double pending_social_da_ { 0.0 };                 // guarded by commit_mutex_
             double pending_social_bg_applied_da_ { 0.0 };      // guarded by commit_mutex_
             bool has_pending_social_da_ { false };             // guarded by commit_mutex_
+            std::atomic<float> last_da_applied_ { 0.0f };
         };
     }  // namespace BIOCORE_FLAVOUR_NS
 

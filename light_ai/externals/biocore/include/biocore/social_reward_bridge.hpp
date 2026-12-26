@@ -28,6 +28,7 @@ namespace biocore
             kInt32Min = 4u,
             kEngineFaulted = 5u,
             kEngineUninit = 6u,
+            kGuardHeldOrArming = 7u,
         };
 
         struct SocialRewardDecodeResult

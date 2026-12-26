@@ -211,6 +211,7 @@ add_executable(light_ai
     src/sys/thermal_sysfs.cpp
     src/sys/core_ipc_shm.cpp
     src/sys/guard_shm_reader.cpp
+    src/sys/bio_rate_monitor.cpp
     src/audio/vad_trigger.cpp
     src/audio/alsa_capture.cpp
     src/vision/vision_latent_sdr.cpp

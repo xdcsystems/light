@@ -33,6 +33,7 @@ namespace ipc
     inline constexpr uint32_t kTelemExtVision = 1u << 7u;
     // Bit 8 (1u << 8u) is reserved for PR-W8-01 predictor.
     inline constexpr uint32_t kTelemExtTraining = 1u << 9u;
+    inline constexpr uint32_t kTelemExtRateStop = 1u << 10u;
     // Non-finite telemetry bitmask (PR-GUARD-01a G9): bits 0..8 cover base/ext groups, bits 9..19 cover training floats.
     inline constexpr uint32_t kNonFiniteNeuromod = 1u << 0u;
     inline constexpr uint32_t kNonFinitePerf = 1u << 1u;

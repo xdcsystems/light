@@ -59,6 +59,16 @@ public:
         return ::pthread_mutex_lock( &mu_ );
     }
 
+    // Non-blocking lock attempt for RT paths. 0 on success, EBUSY if already held, else init/pthread errno.
+    [[nodiscard]] int try_lock() const noexcept
+    {
+        if ( !init_ok_ )
+        {
+            return init_err_ != 0 ? init_err_ : EINVAL;
+        }
+        return ::pthread_mutex_trylock( &mu_ );
+    }
+
     // Only after a lock() that returned 0 (PosixLockGuard enforces it).
     void unlock() const noexcept { static_cast<void>( ::pthread_mutex_unlock( &mu_ ) ); }
 
@@ -86,6 +96,28 @@ public:
     explicit PosixLockGuard( const PosixMutex& m ) noexcept : m_( m ), rc_( m.lock() ) {}
 
     ~PosixLockGuard() noexcept
+    {
+        if ( rc_ == 0 )
+        {
+            m_.unlock();
+        }
+    }
+
+    int rc() const noexcept { return rc_; }
+    bool locked() const noexcept { return rc_ == 0; }
+
+private:
+    const PosixMutex& m_;
+    int rc_;
+};
+
+// Non-blocking scoped lock that never throws: check locked() before touching guarded state.
+class PosixTryLockGuard : private NonMovable<PosixTryLockGuard>
+{
+public:
+    explicit PosixTryLockGuard( const PosixMutex& m ) noexcept : m_( m ), rc_( m.try_lock() ) {}
+
+    ~PosixTryLockGuard() noexcept
     {
         if ( rc_ == 0 )
         {

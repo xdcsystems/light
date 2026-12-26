@@ -13,7 +13,10 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <limits>
+#include <sched.h>
 #include <sstream>
 #include <string>
 #include <sys/eventfd.h>
@@ -39,6 +42,7 @@
 #include "shm_reader.hpp"
 #include "suites.hpp"
 #include "sys/core_ipc_shm.hpp"
+#include "sys/bio_rate_monitor.hpp"
 #include "sys/guard_shm_reader.hpp"
 #include "telemetry_json.hpp"
 
@@ -57,11 +61,15 @@ namespace light_ai::app
                          std::array<float, kMaxSensorySpikes>& cur_buf,
                          bool& out_step_ok ) noexcept
         {
-            return stage.step_bio_once( step_cfg, idx_buf, cur_buf, out_step_ok );
+            uint32_t spikes = 0u;
+            bool had_stim = false;
+            return stage.step_bio_once( step_cfg, idx_buf, cur_buf, out_step_ok, spikes, had_stim );
         }
         biocore::BioEngine& engine() noexcept { return stage.engine_; }
         biocore::CpuNeonFp64Backend& backend() noexcept { return stage.backend_; }
         bool last_arbiter_paused() const noexcept { return stage.last_arbiter_paused_; }
+        void clear_weight_stats_timestamp() noexcept { stage.last_weight_stats_ns_ = 0uLL; }
+        void update_weight_stats_now( const uint64_t mono_ns ) noexcept { stage.update_weight_stats_if_due( mono_ns ); }
 
         BioRuntimeStage& stage;
     };
@@ -3078,6 +3086,11 @@ namespace
         const ::sys::GuardPollOutcome o_exp = r_mid.poll( t0 + 501000000uLL );
         CHECK( t, o_exp.latch_safe_hold );
         CHECK_EQ( t, o_exp.reason, static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+        // NB-1: expired 500 ms grace must clear last_valid_snap_, so a subsequent poll still latches with session_id=0.
+        const ::sys::GuardPollOutcome o_cleared = r_mid.poll( t0 + 100000000uLL );
+        CHECK( t, o_cleared.latch_safe_hold );
+        CHECK_EQ( t, o_cleared.reason, static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+        CHECK_EQ( t, o_cleared.session_id, 0uLL );
         r_mid.close();
     }
 
@@ -3186,6 +3199,769 @@ namespace
         std::filesystem::remove_all( dir );
         static_cast<void>( ::shm_unlink( t_name.c_str() ) );
     }
+
+    // Entry 045 #2 & #3: G5 rate-monitor silence-window rule (no-stim/no-spike preserves counter,
+    // any spike resets) and G6 recoverable gate when latch_on_trigger=false (5 clean windows with spikes).
+    void check_guard_g5_rate_monitor_windows( TestRun& t )
+    {
+        ::sys::BioRateMonitorConfig cfg_latch {};
+        cfg_latch.latch_on_trigger = true;
+        ::sys::BioRateMonitor mon( cfg_latch );
+
+        const ::sys::BioRateSample sil_stim { 100.0, 0u, 16u, true };
+        const ::sys::BioRateSample sil_nostim { 100.0, 0u, 16u, false };
+        const ::sys::BioRateSample normal_spike { 100.0, 8u, 16u, true };   // 5 Hz
+        const ::sys::BioRateSample high_spike { 100.0, 200u, 16u, true };   // 125 Hz > 80 Hz
+
+        ::sys::BioRateOutcome out {};
+        for ( uint32_t i = 0u; i < 3u; ++i )
+            out = mon.observe( sil_stim );
+        CHECK( t, !out.triggered );
+        CHECK( t, std::fabs( out.silence_bio_sec - 0.3f ) < 1.0e-4f );
+
+        // Window with 0 spikes & no stimulus leaves silence counter UNCHANGED.
+        for ( uint32_t i = 0u; i < 3u; ++i )
+            out = mon.observe( sil_nostim );
+        CHECK( t, !out.triggered );
+        CHECK( t, std::fabs( out.silence_bio_sec - 0.3f ) < 1.0e-4f );
+
+        // Any spike (even without stimulus) resets silence counter to 0.
+        out = mon.observe( ::sys::BioRateSample { 100.0, 1u, 16u, false } );
+        CHECK( t, !out.triggered );
+        CHECK( t, out.silence_bio_sec == 0.0f );
+
+        // 3 sil_stim + 2 sil_nostim + 2 sil_stim -> reaches 5 silence windows and triggers Silence.
+        for ( uint32_t i = 0u; i < 3u; ++i )
+            out = mon.observe( sil_stim );
+        for ( uint32_t i = 0u; i < 2u; ++i )
+            out = mon.observe( sil_nostim );
+        CHECK( t, !out.triggered );
+        out = mon.observe( sil_stim );
+        CHECK( t, !out.triggered );
+        out = mon.observe( sil_stim );
+        CHECK( t, out.triggered );
+        CHECK_EQ( t, out.reason, static_cast<uint32_t>( ipc::GuardStopReason::Silence ) );
+
+        // OverExcitation (> 80 Hz for 5 consecutive windows).
+        mon.reset();
+        for ( uint32_t i = 0u; i < 4u; ++i )
+            out = mon.observe( high_spike );
+        CHECK( t, !out.triggered );
+        out = mon.observe( high_spike );
+        CHECK( t, out.triggered );
+        CHECK_EQ( t, out.reason, static_cast<uint32_t>( ipc::GuardStopReason::OverExcitation ) );
+
+        // Recoverable mode (guard_required == 0): reopens after 5 consecutive clean windows WITH spikes.
+        ::sys::BioRateMonitorConfig cfg_rec {};
+        cfg_rec.latch_on_trigger = false;
+        cfg_rec.recover_windows = 5u;
+        ::sys::BioRateMonitor rec( cfg_rec );
+        for ( uint32_t i = 0u; i < 5u; ++i )
+            out = rec.observe( sil_stim );
+        CHECK( t, out.triggered );
+        for ( uint32_t i = 0u; i < 4u; ++i )
+            out = rec.observe( normal_spike );
+        CHECK( t, out.triggered );
+        out = rec.observe( sil_nostim );
+        CHECK( t, out.triggered );
+        for ( uint32_t i = 0u; i < 4u; ++i )
+            out = rec.observe( normal_spike );
+        CHECK( t, out.triggered );
+        out = rec.observe( normal_spike );
+        CHECK( t, !out.triggered );
+        CHECK_EQ( t, out.reason, 0u );
+    }
+
+    // Entry 045 #3: guard_required=0 closes rate-stop gate during silence, logs 1 line outside RT,
+    // mirrors kTelemExtRateStop in telemetry SHM, and reopens after 5 clean windows with spikes.
+    void check_guard_g5_g6_runtime_wiring( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "guard_g6_rec" );
+        const std::string t_name = "/light_ai_telem_g6rec_" + std::to_string( pid );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 1;
+        cfg.neurons = 16u;
+        cfg.guard_required = false;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.start().ok() );
+
+            // Inject sub-threshold stimulus (0.01 nA) to produce 0 spikes with had_stimulus=true -> Silence.
+            const std::array<uint16_t, 2> sub_idx { 0u, 1u };
+            const std::array<float, 2> sub_cur { 0.01f, 0.01f };
+            for ( uint32_t i = 0u; i < 600u && !stage.rate_stop_active(); ++i )
+            {
+                stage.note_sensory_spikes( test_now_mono_ns(), sub_idx.data(), sub_cur.data(), sub_idx.size() );
+                std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+            }
+            CHECK( t, stage.rate_stop_active() );
+            CHECK( t, !stage.safe_hold_latched() );
+
+            telemetry::TelemetryShmReader reader( t_name );
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap, attached ).ok() );
+            CHECK( t, attached );
+            CHECK( t, ( snap.ext_flags & ipc::kTelemExtRateStop ) != 0u );
+
+            // Inject supra-threshold current on 1 neuron to elicit clean spikes (<= 80 Hz) -> reopens after 5 windows.
+            const std::array<uint16_t, 1> fire_idx { 0u };
+            const std::array<float, 1> fire_cur { 80.0f };
+            for ( uint32_t i = 0u; i < 1200u && stage.rate_stop_active(); ++i )
+            {
+                stage.note_sensory_spikes( test_now_mono_ns(), fire_idx.data(), fire_cur.data(), fire_idx.size() );
+                std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+            }
+            CHECK( t, !stage.rate_stop_active() );
+            CHECK( t, !stage.safe_hold_latched() );
+
+            ipc::TelemetrySnapshotShm snap2 {};
+            bool attached2 = false;
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap2, attached2 ).ok() );
+            CHECK( t, ( snap2.ext_flags & ipc::kTelemExtRateStop ) == 0u );
+            CHECK( t, stage.shutdown().ok() );
+        }
+        CHECK( t, err.str().find( "rate-stop gate closed" ) != std::string::npos );
+
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    // Helper: create a valid seeded .bion file in `dir` with given topology and return its CRC32C.
+    uint32_t seed_bion_for_guard_test( TestRun& t, const std::string& dir, const std::string& telem_name,
+                                       const uint16_t neurons, const uint16_t synapses )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = telem_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.neurons = neurons;
+        cfg.synapses = synapses;
+        cfg.step_ms = 5;
+        cfg.rt_prio = 0;
+        {
+            light_ai::app::BioRuntimeStage s1( cfg, stop, log );
+            CHECK( t, s1.init().ok() );
+            CHECK( t, s1.shutdown().ok() );
+        }
+        {
+            light_ai::app::BioRuntimeStage s2( cfg, stop, log );
+            CHECK( t, s2.init().ok() );
+            CHECK( t, s2.shutdown().ok() );
+        }
+        const std::vector<uint8_t> b_bytes = read_file_bytes( std::filesystem::path( dir ) / "slot_B.bion" );
+        CHECK( t, !b_bytes.empty() );
+        return b_bytes.empty() ? 0u : core::crc32c( b_bytes.data(), b_bytes.size() );
+    }
+
+    // Entry 045 #1: verify all 5 fields (ion_drift_max, last_da_applied, cma_free_kib, mem_available_kib,
+    // cgroup_mem_kib) are non-zero on a live snapshot, perturbed ion balance is visible, and read failures stay 0.
+    void check_guard_live_5_fields_and_ion_perturb( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "guard_5fields" );
+        const std::string t_name = "/light_ai_telem_5f_" + std::to_string( pid );
+        const std::string ipc_name = "/light_ai_ipc_5f_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_5f_" + std::to_string( pid );
+        const uint32_t crc = seed_bion_for_guard_test( t, dir, t_name, 16u, 64u );
+        CHECK( t, crc != 0u );
+
+        const std::string mem_path = dir + "/mock_meminfo";
+        const std::string cg_path = dir + "/mock_cgroup_mem";
+        {
+            std::ofstream mf( mem_path );
+            mf << "MemTotal:        3984384 kB\nMemAvailable:    2048000 kB\nCmaFree:          300000 kB\n";
+            std::ofstream cf( cg_path );
+            cf << "134217728\n";  // 131072 KiB
+        }
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 77uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name = ipc_name;
+        cfg.guard_shm_name = g_name;
+        cfg.guard_required = true;
+        cfg.expected_genome_crc32c = crc;
+        cfg.meminfo_path = mem_path;
+        cfg.cgroup_mem_path = cg_path;
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 2;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            // Perturb ion balance slightly (< 1e-9 so step_fused succeeds, but clearly > 0 in float).
+            stage.debug_perturb_ion_for_test( 0u, 0u, 1.0e-11 );
+            CHECK( t, stage.start().ok() );
+
+            light_ai::sys::CoreIpcShmClient vclient {};
+            CHECK( t, vclient.try_attach( ipc_name ) );
+            vclient.publish_voice_state(
+                test_now_mono_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+            const ipc::EventSocialReward rew = make_social_reward_event( 77uLL, 32768 );  // ~0.10..0.25 DA
+            CHECK( t, ipc::ring_try_push( vclient.shm()->voice_to_core,
+                                          static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ),
+                                          rew ) );
+
+            telemetry::TelemetryShmReader reader( t_name );
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            for ( uint32_t i = 0u; i < 80u; ++i )
+            {
+                gshm.write( make_guard_snap(
+                    static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 77uLL, test_now_mono_ns() ) );
+                std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+                if ( reader.read_snapshot( test_now_mono_ns(), snap, attached ).ok() && attached &&
+                     snap.ion_drift_max > 0.0f && snap.last_da_applied != 0.0f )
+                    break;
+            }
+            CHECK( t, snap.ion_drift_max > 0.0f );
+            CHECK( t, snap.last_da_applied != 0.0f );
+            CHECK_EQ( t, snap.cma_free_kib, 300000u );
+            CHECK_EQ( t, snap.mem_available_kib, 2048000u );
+            CHECK_EQ( t, snap.cgroup_mem_kib, 131072u );
+            vclient.detach();
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        // Fail-closed: unreadable meminfo & cgroup paths leave all 3 memory fields 0.
+        cfg.meminfo_path = dir + "/no_such_meminfo";
+        cfg.cgroup_mem_path = dir + "/no_such_cgroup";
+        {
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 78uLL, test_now_mono_ns() ) );
+            light_ai::app::BioRuntimeStage stage_fc( cfg, stop, log );
+            CHECK( t, stage_fc.init().ok() );
+            telemetry::TelemetryShmReader reader( t_name );
+            ipc::TelemetrySnapshotShm snap_fc {};
+            bool attached_fc = false;
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap_fc, attached_fc ).ok() );
+            CHECK_EQ( t, snap_fc.cma_free_kib, 0u );
+            CHECK_EQ( t, snap_fc.mem_available_kib, 0u );
+            CHECK_EQ( t, snap_fc.cgroup_mem_kib, 0u );
+            CHECK( t, stage_fc.shutdown().ok() );
+        }
+
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+        static_cast<void>( ::shm_unlink( ipc_name.c_str() ) );
+    }
+
+    // Entry 045 #4: G10 full update_weight_stats_if_due latency benchmark on 16,384 synapses.
+    // Prints p50, p99, max; enforces <= 0.5 ms on A76 (aarch64 without TSan/ASan).
+    void check_guard_g10_weight_stats_and_perf( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "guard_g10_perf" );
+        const std::string t_name = "/light_ai_telem_g10p_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_g10p_" + std::to_string( pid );
+        const uint32_t crc = seed_bion_for_guard_test( t, dir, t_name, 128u, 16384u );
+        CHECK( t, crc != 0u );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 91uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.guard_shm_name = g_name;
+        cfg.guard_required = true;
+        cfg.expected_genome_crc32c = crc;
+        cfg.unlink_shm_on_exit = false;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+
+        constexpr std::size_t iters = 400u;
+        cpu_set_t old_mask {};
+        const bool have_old_mask = ( ::sched_getaffinity( 0, sizeof( old_mask ), &old_mask ) == 0 );
+        cpu_set_t a76_mask {};
+        CPU_ZERO( &a76_mask );
+        for ( int cpu = 4; cpu <= 7; ++cpu )
+            CPU_SET( cpu, &a76_mask );
+        const bool pinned_a76 = ( ::sched_setaffinity( 0, sizeof( a76_mask ), &a76_mask ) == 0 );
+
+        std::array<double, iters> times_ms {};
+        uint64_t sim_ns = test_now_mono_ns() + 2000000000uLL;
+        for ( std::size_t i = 0u; i < iters; ++i )
+        {
+            const uint64_t t0 = test_now_mono_ns();
+            stage.run_weight_stats_for_test( sim_ns );
+            const uint64_t t1 = test_now_mono_ns();
+            times_ms[i] = static_cast<double>( t1 - t0 ) * 1.0e-6;
+            sim_ns += 2000000000uLL;
+        }
+        if ( have_old_mask )
+            static_cast<void>( ::sched_setaffinity( 0, sizeof( old_mask ), &old_mask ) );
+
+        std::sort( times_ms.begin(), times_ms.end() );
+        const double p50 = times_ms[iters / 2u];
+        const double p99 = times_ms[( iters * 99u ) / 100u];
+        const double max_ms = times_ms.back();
+        std::cout << std::fixed << std::setprecision( 4 )
+                  << "[G10 perf 16384 syn] pinned_a76=" << ( pinned_a76 ? 1 : 0 ) << " iters=" << iters
+                  << " p50=" << p50 << " ms, p99=" << p99 << " ms, max=" << max_ms << " ms\n";
+
+#if defined( __aarch64__ ) && !defined( __SANITIZE_THREAD__ ) && !defined( __SANITIZE_ADDRESS__ )
+        if ( pinned_a76 )
+            CHECK( t, p50 <= 0.5 );
+#endif
+        CHECK( t, stage.shutdown().ok() );
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    struct AuditCollectCtx
+    {
+        std::vector<core::AuditRecord> out {};
+    };
+
+    Status collect_audit_record( void* const ctx_raw, const core::AuditRecord& rec ) noexcept
+    {
+        auto* const ctx = static_cast<AuditCollectCtx*>( ctx_raw );
+        if ( ctx == nullptr )
+            return make_status( Errc::Invalid, "null audit collect ctx" );
+        try
+        {
+            ctx->out.push_back( rec );
+        }
+        catch ( const std::exception& )
+        {
+            return make_status( Errc::NoMemory, "audit collect oom" );
+        }
+        return {};
+    }
+
+    struct SleepGuardHookCtx
+    {
+        const GuardTestShm* gshm = nullptr;
+        const light_ai::app::BioRuntimeStage* stage = nullptr;
+        uint32_t target_state = 0u;
+        uint32_t target_latch = 0u;
+        uint32_t target_reason = 0u;
+        uint64_t session_id = 0uLL;
+        bool wait_for_arming = false;
+        std::atomic<int> fired { 0 };
+    };
+
+    void sleep_guard_phase_hook( const biocore::SleepPhase ph, void* const ctx_raw ) noexcept
+    {
+        auto* const ctx = static_cast<SleepGuardHookCtx*>( ctx_raw );
+        if ( ctx == nullptr || ph != biocore::SleepPhase::kRebuilding )
+            return;
+        if ( ctx->fired.fetch_add( 1, std::memory_order_acq_rel ) != 0 )
+            return;
+        ctx->gshm->write( make_guard_snap(
+            ctx->target_state, ctx->target_latch, ctx->target_reason, ctx->session_id, test_now_mono_ns() ) );
+        for ( uint32_t i = 0u; i < 300u; ++i )
+        {
+            const bool done = ctx->wait_for_arming ? ctx->stage->guard_arming() : ctx->stage->safe_hold_latched();
+            if ( done )
+                break;
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        }
+        std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+    }
+
+    std::size_t mark_unlocked_synapses_for_prune( biocore::CpuNeonFp64Backend& backend,
+                                                  const std::size_t max_count,
+                                                  const uint8_t streak ) noexcept
+    {
+        const auto& lock = backend.syn_structural_lock_view();
+        std::size_t marked = 0u;
+        for ( std::size_t s = 0u; s < backend.active_synapses() && marked < max_count; ++s )
+        {
+            const bool is_locked = ( ( lock[s >> 6u] >> ( s & 63u ) ) & 1uLL ) != 0uLL;
+            if ( !is_locked )
+            {
+                backend.debug_set_synapse( s, 0.001, streak );
+                ++marked;
+            }
+        }
+        return marked;
+    }
+
+    // ag_037 #4 (NB-2): reward queued while voice heartbeat is stale during Arming must be discarded before Run
+    // and logged to AuditLog as SocialRewardRejected.
+    void check_guard_nb2_discard_rewards_stale_voice_and_audit( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "nb2_stale" );
+        const std::string t_name = "/light_ai_telem_nb2_" + std::to_string( pid );
+        const std::string c_name = "/light_ai_cipc_nb2_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_nb2_" + std::to_string( pid );
+        const uint32_t crc = seed_bion_for_guard_test( t, dir, t_name, 16u, 64u );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Arming ), 0u, 0u, 701uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name = c_name;
+        cfg.guard_shm_name = g_name;
+        cfg.guard_required = true;
+        cfg.expected_genome_crc32c = crc;
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 2;
+
+        core::AuditLog audit {};
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            light_ai::app::BioRuntimeStageTestPeer peer { stage };
+            peer.engine().set_audit_log( &audit );
+
+            light_ai::sys::CoreIpcShmClient vclient {};
+            CHECK( t, vclient.try_attach( c_name ) );
+            // Voice heartbeat intentionally left 0 (stale > 3s) while pushing reward during Arming.
+            const ipc::EventSocialReward rew = make_social_reward_event( 88uLL, 32768 );
+            CHECK( t, ipc::ring_try_push( vclient.shm()->voice_to_core,
+                                          static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ),
+                                          rew ) );
+
+            CHECK( t, stage.start().ok() );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 30 ) );
+            // Now transition to Run and bring voice heartbeat alive; stale Arming reward must already be gone.
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 701uLL, test_now_mono_ns() ) );
+            vclient.publish_voice_state(
+                test_now_mono_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 30 ) );
+
+            telemetry::TelemetryShmReader reader( t_name );
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap, attached ).ok() );
+            CHECK( t, attached );
+            CHECK_EQ( t, snap.rewards_applied, 0u );
+            CHECK( t, snap.rewards_rejected >= 1u );
+            vclient.detach();
+            CHECK( t, stage.shutdown().ok() );
+            peer.engine().set_audit_log( nullptr );
+        }
+
+        AuditCollectCtx actx {};
+        CHECK( t, audit.flush( &collect_audit_record, &actx ).ok() );
+        bool saw_rejected = false;
+        for ( const core::AuditRecord& r : actx.out )
+        {
+            if ( r.kind == static_cast<uint16_t>( core::AuditEventKind::SocialRewardRejected ) && r.entity_id == 88uLL )
+                saw_rejected = true;
+        }
+        CHECK( t, saw_rejected );
+
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+        static_cast<void>( ::shm_unlink( c_name.c_str() ) );
+    }
+
+    // ag_037 #5 (NB-3): sleep started in Run must abort if Guard transitions Run -> Arming during sleep.
+    void check_guard_nb3_sleep_aborts_on_run_to_arming( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "nb3_arm" );
+        const std::string t_name = "/light_ai_telem_nb3a_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_nb3a_" + std::to_string( pid );
+        const uint32_t crc = seed_bion_for_guard_test( t, dir, t_name, 16u, 64u );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 702uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.guard_shm_name = g_name;
+        cfg.guard_required = true;
+        cfg.expected_genome_crc32c = crc;
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 2;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            light_ai::app::BioRuntimeStageTestPeer peer { stage };
+            CHECK( t, mark_unlocked_synapses_for_prune( peer.backend(), 4u, biocore::kPruneStreakThreshold ) >= 1u );
+
+            SleepGuardHookCtx hctx {};
+            hctx.gshm = &gshm;
+            hctx.stage = &stage;
+            hctx.target_state = static_cast<uint32_t>( ipc::GuardState::Arming );
+            hctx.target_latch = 0u;
+            hctx.target_reason = 0u;
+            hctx.session_id = 702uLL;
+            hctx.wait_for_arming = true;
+            peer.engine().set_phase_hook( &sleep_guard_phase_hook, &hctx );
+
+            CHECK( t, stage.start().ok() );
+            const Status slp_st = stage.run_nightly_sleep_consolidation_at( 1770000000LL );
+            peer.engine().set_phase_hook( nullptr, nullptr );
+            CHECK_EQ( t, static_cast<int>( slp_st.code() ), static_cast<int>( Errc::Timeout ) );
+            CHECK( t, stage.guard_arming() );
+            CHECK( t, !peer.engine().last_run_logged_delta() );
+            CHECK( t, stage.shutdown().ok() );
+        }
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    // ag_037 #6 (NB-4): SafeHold latching during sleep aborts commit and preserves all synapse weights & active flags.
+    void check_guard_nb4_safe_hold_during_sleep_preserves_weights( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "nb4_hold" );
+        const std::string t_name = "/light_ai_telem_nb4_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_nb4_" + std::to_string( pid );
+        const uint32_t crc = seed_bion_for_guard_test( t, dir, t_name, 16u, 64u );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 703uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.guard_shm_name = g_name;
+        cfg.guard_required = true;
+        cfg.expected_genome_crc32c = crc;
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 2;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            light_ai::app::BioRuntimeStageTestPeer peer { stage };
+            CHECK( t, mark_unlocked_synapses_for_prune( peer.backend(), 8u, biocore::kPruneStreakThreshold ) >= 1u );
+
+            const std::size_t n_syn = peer.backend().active_synapses();
+            std::vector<double> w_before( n_syn, 0.0 );
+            std::vector<uint8_t> act_before( n_syn, 0u );
+            for ( std::size_t s = 0u; s < n_syn; ++s )
+            {
+                w_before[s] = peer.backend().synapse_weight( s );
+                act_before[s] = peer.backend().synapse_active( s ) ? 1u : 0u;
+            }
+            const biocore::BioEngineCounts counts_before = peer.engine().active_counts();
+
+            SleepGuardHookCtx hctx {};
+            hctx.gshm = &gshm;
+            hctx.stage = &stage;
+            hctx.target_state = static_cast<uint32_t>( ipc::GuardState::Stop );
+            hctx.target_latch = 1u;
+            hctx.target_reason = static_cast<uint32_t>( ipc::GuardStopReason::Temperature );
+            hctx.session_id = 703uLL;
+            hctx.wait_for_arming = false;
+            peer.engine().set_phase_hook( &sleep_guard_phase_hook, &hctx );
+
+            CHECK( t, stage.start().ok() );
+            const Status slp_st = stage.run_nightly_sleep_consolidation_at( 1770000000LL );
+            peer.engine().set_phase_hook( nullptr, nullptr );
+            CHECK( t, stage.shutdown().ok() );
+
+            CHECK_EQ( t, static_cast<int>( slp_st.code() ), static_cast<int>( Errc::Timeout ) );
+            CHECK( t, stage.safe_hold_latched() );
+            CHECK( t, !peer.engine().last_run_logged_delta() );
+            const biocore::BioEngineCounts counts_after = peer.engine().active_counts();
+            CHECK_EQ( t, counts_after.neurons, counts_before.neurons );
+            CHECK_EQ( t, counts_after.active_synapses, counts_before.active_synapses );
+            for ( std::size_t s = 0u; s < n_syn; ++s )
+            {
+                CHECK_EQ( t, peer.backend().synapse_weight( s ), w_before[s] );
+                CHECK_EQ( t, peer.backend().synapse_active( s ) ? 1u : 0u, act_before[s] );
+            }
+        }
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    // ag_037 #1: concurrent sleep thread + running RT thread with guard_required=1 (run under TSan).
+    void check_guard_p2b_weight_stats_sleep_concurrent_tsan( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "p2b_tsan" );
+        const std::string t_name = "/light_ai_telem_p2bt_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_p2bt_" + std::to_string( pid );
+        const uint32_t crc = seed_bion_for_guard_test( t, dir, t_name, 32u, 256u );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 704uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.guard_shm_name = g_name;
+        cfg.guard_required = true;
+        cfg.expected_genome_crc32c = crc;
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 1;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            light_ai::app::BioRuntimeStageTestPeer peer { stage };
+            CHECK( t, mark_unlocked_synapses_for_prune( peer.backend(), 32u, biocore::kPruneStreakThreshold ) >= 1u );
+            peer.clear_weight_stats_timestamp();
+
+            std::atomic<bool> stop_sleep { false };
+            std::atomic<uint32_t> sleep_ok { 0u };
+            CHECK( t, stage.start().ok() );
+            std::thread sleeper( [&stage, &stop_sleep, &sleep_ok]() noexcept
+            {
+                while ( !stop_sleep.load( std::memory_order_acquire ) )
+                {
+                    if ( stage.run_nightly_sleep_consolidation_at( 1770000000LL ).ok() )
+                        sleep_ok.fetch_add( 1u, std::memory_order_relaxed );
+                    std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+                }
+            } );
+
+            for ( uint32_t i = 0u; i < 120u; ++i )
+            {
+                gshm.write( make_guard_snap(
+                    static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 704uLL, test_now_mono_ns() ) );
+                std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+            }
+            stop_sleep.store( true, std::memory_order_release );
+            sleeper.join();
+
+            CHECK( t, !stage.safe_hold_latched() );
+            CHECK( t, sleep_ok.load( std::memory_order_relaxed ) >= 2u );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        // Tight overlap: sleep Phase C mutating synapses vs update_weight_stats_if_due (deterministic under TSan).
+        {
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 705uLL, test_now_mono_ns() ) );
+            light_ai::app::BioRuntimeStage stage2( cfg, stop, log );
+            CHECK( t, stage2.init().ok() );
+            light_ai::app::BioRuntimeStageTestPeer peer2 { stage2 };
+            CHECK( t, mark_unlocked_synapses_for_prune( peer2.backend(), 32u, biocore::kPruneStreakThreshold ) >= 1u );
+
+            std::atomic<bool> done { false };
+            std::atomic<bool> started { false };
+            std::thread reader( [&peer2, &done, &started]() noexcept
+            {
+                started.store( true, std::memory_order_release );
+                uint64_t sim_ns = test_now_mono_ns() + 2000000000uLL;
+                while ( !done.load( std::memory_order_acquire ) )
+                {
+                    peer2.update_weight_stats_now( sim_ns );
+                    sim_ns += 2000000000uLL;
+                }
+            } );
+            while ( !started.load( std::memory_order_acquire ) )
+                std::this_thread::yield();
+            for ( uint32_t c = 0u; c < 6u; ++c )
+            {
+                CHECK( t, stage2.run_nightly_sleep_consolidation_at( 1770000000LL ).ok() );
+            }
+            done.store( true, std::memory_order_release );
+            reader.join();
+            CHECK( t, stage2.shutdown().ok() );
+        }
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    struct SleepRecheckCtx
+    {
+        const biocore::BioEngine* engine = nullptr;
+        bool* saw_pausing = nullptr;
+    };
+
+    bool deny_sleep_after_phase_capture( const void* const ctx_raw ) noexcept
+    {
+        const auto* const ctx = static_cast<const SleepRecheckCtx*>( ctx_raw );
+        if ( ctx == nullptr || ctx->engine == nullptr || ctx->saw_pausing == nullptr )
+            return false;
+        *ctx->saw_pausing = ( ctx->engine->phase() == biocore::SleepPhase::kPausing );
+        return false;
+    }
+
+    // ag_037 #1 & #5: non-blocking try_snapshot_synapse_weights + post-phase-capture sleep gate re-check.
+    void check_guard_p2b_try_snapshot_and_sleep_recheck( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend {};
+        biocore::BioEngine engine {};
+        std::array<double, 64> w_buf {};
+        std::array<uint8_t, 64> act_buf {};
+        std::size_t out_n = 99u;
+        CHECK( t, !engine.try_snapshot_synapse_weights( w_buf.data(), act_buf.data(), w_buf.size(), out_n ) );
+        CHECK_EQ( t, out_n, 99u );
+
+        CHECK( t, backend.init( { 16u, 48u, 64u, 10u, nullptr } ).ok() );
+        CHECK( t, engine.init( backend, 32u, 96u, 64u ).ok() );
+        CHECK( t, !engine.try_snapshot_synapse_weights( nullptr, act_buf.data(), 64u, out_n ) );
+        CHECK( t, engine.try_snapshot_synapse_weights( w_buf.data(), act_buf.data(), w_buf.size(), out_n ) );
+        CHECK_EQ( t, out_n, 64u );
+        for ( std::size_t s = 0u; s < out_n; ++s )
+        {
+            CHECK_EQ( t, w_buf[s], backend.synapse_weight( s ) );
+            CHECK_EQ( t, act_buf[s], static_cast<uint8_t>( backend.synapse_active( s ) ? 1u : 0u ) );
+        }
+
+        // NB-3: allow_fn runs AFTER phase_ leaves kIdle; returning false resets phase_ to kIdle with zero commit.
+        bool saw_pausing = false;
+        const SleepRecheckCtx rctx { &engine, &saw_pausing };
+        const Status st = engine.run_sleep_consolidation( &deny_sleep_after_phase_capture, &rctx );
+        CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Failed ) );
+        CHECK( t, saw_pausing );
+        CHECK( t, engine.phase() == biocore::SleepPhase::kIdle );
+        CHECK( t, !engine.last_run_logged_delta() );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -3234,5 +4010,14 @@ void test_bio_runtime_stage( TestRun& t )
     check_guard_fix3_b2_odd_seq_grace_and_timeout( t );
     check_guard_fix3_n1_reward_discarded_in_arming( t );
     check_guard_fix3_n2_sleep_refused_in_arming( t );
+    check_guard_g5_rate_monitor_windows( t );
+    check_guard_g5_g6_runtime_wiring( t );
+    check_guard_live_5_fields_and_ion_perturb( t );
+    check_guard_g10_weight_stats_and_perf( t );
+    check_guard_nb2_discard_rewards_stale_voice_and_audit( t );
+    check_guard_nb3_sleep_aborts_on_run_to_arming( t );
+    check_guard_nb4_safe_hold_during_sleep_preserves_weights( t );
+    check_guard_p2b_weight_stats_sleep_concurrent_tsan( t );
+    check_guard_p2b_try_snapshot_and_sleep_recheck( t );
 }
 
