@@ -151,3 +151,4 @@ void test_vision_telemetry_tracker( TestRun& t );
 void test_memory_bridge_reindex_waf( TestRun& t );
 void test_learnability_probe( TestRun& t );
 void test_aurora_guard( TestRun& t );
+void test_aurora_guard_sensors( TestRun& t );

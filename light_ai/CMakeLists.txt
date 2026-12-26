@@ -486,6 +486,14 @@ target_include_directories(aurora_guard_core PRIVATE include modules/guard)
 target_include_directories(aurora_guard_core SYSTEM PRIVATE externals/inih)
 target_compile_options(aurora_guard_core PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+# PR-GUARD-01b Part 1b: injectable POSIX/sysfs/procfs/cgroup/slot sensor reader
+add_library(aurora_guard_sensors STATIC
+    modules/guard/guard_sensors.cpp
+)
+target_include_directories(aurora_guard_sensors PRIVATE include modules/guard)
+target_link_libraries(aurora_guard_sensors PRIVATE aurora_guard_core)
+target_compile_options(aurora_guard_sensors PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 # Wave 2 dedicated A55 voice daemon (PR-W2-02): sole owner of RKNN_NPU_CORE_2 (KWS/ASR/TTS),
 # ALSA/VAD capture + zero-heap 80-bin MelFrontend + EventFd barge-in (< 200 ms).
 add_executable(light-ai-voice
