@@ -157,6 +157,7 @@ namespace light_ai::guard
 
         std::array<char, kGuardSensorReadBufBytes> read_buf_ {};
         bool require_cma_free_ = true;
+        uint64_t next_sample_seq_ = 1ULL;
         bool slot_baseline_valid_ = false;
         bool initialized_ = false;
     };

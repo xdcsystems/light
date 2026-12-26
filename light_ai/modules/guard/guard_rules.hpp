@@ -14,6 +14,8 @@ namespace light_ai::guard
 
     struct GuardSensorSample
     {
+        uint64_t sample_seq = 0ULL;
+
         bool thermal_ok = false;
         float max_temp_c = 0.0f;
 
@@ -80,6 +82,8 @@ namespace light_ai::guard
         uint64_t rate_high_last_ts_mono_ns = 0ULL;
         double rate_high_bio_sec = 0.0;
         std::array<uint32_t, kGuardReasonCount> confirm_counts {};
+        std::array<uint64_t, kGuardReasonCount> last_confirm_sample_id {};
+        std::array<bool, kGuardReasonCount> confirm_sample_seen {};
     };
 
     struct GuardDecision

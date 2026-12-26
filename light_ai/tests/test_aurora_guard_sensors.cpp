@@ -420,6 +420,7 @@ namespace
         const GuardLimits lim {};
         GuardEvalState st {};
         const GuardSensorSample s0 = sensors.poll( 1000000000ULL, true );
+        CHECK_EQ( t, s0.sample_seq, 1ULL );
         const GuardTickInput tick0 = make_rule_tick( 1000000000ULL, 2u, s0 );
         const GuardDecision d0 = light_ai::guard::evaluate_guard_tick( lim, tick0, st );
         CHECK( t, d0.state == GuardState::Run );
@@ -428,6 +429,7 @@ namespace
         // 81.0 C on fake SoC zone -> latches Temperature (code 10).
         tree.write_file( "sys/class/thermal/thermal_zone0/temp", "81000\n" );
         const GuardSensorSample s1 = sensors.poll( 1100000000ULL, true );
+        CHECK_EQ( t, s1.sample_seq, 2ULL );
         CHECK( t, s1.thermal_ok );
         CHECK_NEAR( t, s1.max_temp_c, 81.0f, 0.1f );
         const GuardTickInput tick1 = make_rule_tick( 1100000000ULL, 4u, s1 );
@@ -449,6 +451,7 @@ namespace
         CHECK( t, exp_sensors.init( exp_cfg ).ok() );
         CHECK( t, exp_sensors.capture_slot_baseline().ok() );
         const GuardSensorSample s_exp = exp_sensors.poll( 1200000000ULL, true );
+        CHECK_EQ( t, s_exp.sample_seq, 1ULL );
         CHECK( t, s_exp.thermal_ok );
         CHECK( t, s_exp.meminfo_ok );
         CHECK( t, s_exp.cgroup_ok );

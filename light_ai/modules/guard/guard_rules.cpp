@@ -56,7 +56,8 @@ namespace light_ai::guard
 
         bool bump_confirm( GuardEvalState& state,
                            const ipc::GuardStopReason reason,
-                           const uint32_t required ) noexcept
+                           const uint32_t required,
+                           const uint64_t sample_id ) noexcept
         {
             const uint32_t idx = static_cast<uint32_t>( reason );
             if ( idx >= kGuardReasonCount )
@@ -64,9 +65,14 @@ namespace light_ai::guard
                 return true;
             }
             const uint32_t req = ( required == 0u ) ? 1u : required;
-            if ( state.confirm_counts[idx] < req )
+            if ( !state.confirm_sample_seen[idx] || state.last_confirm_sample_id[idx] != sample_id )
             {
-                ++state.confirm_counts[idx];
+                state.confirm_sample_seen[idx] = true;
+                state.last_confirm_sample_id[idx] = sample_id;
+                if ( state.confirm_counts[idx] < req )
+                {
+                    ++state.confirm_counts[idx];
+                }
             }
             return state.confirm_counts[idx] >= req;
         }
@@ -77,6 +83,8 @@ namespace light_ai::guard
             if ( idx < kGuardReasonCount )
             {
                 state.confirm_counts[idx] = 0u;
+                state.last_confirm_sample_id[idx] = 0ULL;
+                state.confirm_sample_seen[idx] = false;
             }
         }
 
@@ -172,7 +180,7 @@ namespace light_ai::guard
             }
             if ( s.max_temp_c >= limits.temp_max_c )
             {
-                if ( bump_confirm( state, ipc::GuardStopReason::Temperature, limits.temp_confirm_samples ) )
+                if ( bump_confirm( state, ipc::GuardStopReason::Temperature, limits.temp_confirm_samples, s.sample_seq ) )
                 {
                     latch_stop( state,
                                 ipc::GuardStopReason::Temperature,
@@ -212,7 +220,7 @@ namespace light_ai::guard
                 clear_confirm( state, ipc::GuardStopReason::MemoryOrOom );
                 return false;
             }
-            if ( !bump_confirm( state, ipc::GuardStopReason::MemoryOrOom, limits.mem_confirm_samples ) )
+            if ( !bump_confirm( state, ipc::GuardStopReason::MemoryOrOom, limits.mem_confirm_samples, s.sample_seq ) )
             {
                 return false;
             }
@@ -506,7 +514,10 @@ namespace light_ai::guard
             }
             if ( input.snap.rt_p99_jitter_ms > limits.rt_p99_jitter_max_ms )
             {
-                if ( bump_confirm( state, ipc::GuardStopReason::Jitter, limits.jitter_confirm_samples ) )
+                if ( bump_confirm( state,
+                                   ipc::GuardStopReason::Jitter,
+                                   limits.jitter_confirm_samples,
+                                   static_cast<uint64_t>( input.snap.seq ) ) )
                 {
                     latch_stop( state,
                                 ipc::GuardStopReason::Jitter,

@@ -58,6 +58,7 @@ namespace
         in.snap.silence_bio_sec = 0.0f;
         in.snap.high_hz_bio_sec = 0.0f;
         in.snap.last_da_applied = 0.05f;
+        in.sensors.sample_seq = static_cast<uint64_t>( seq );
         in.sensors.thermal_ok = true;
         in.sensors.max_temp_c = 52.0f;
         in.sensors.meminfo_ok = true;
@@ -930,6 +931,191 @@ namespace
         missed.corridor_other_fault = true;
         check_single_reason_trigger( t, lim, missed, GuardStopReason::CorridorOther );
     }
+
+    void test_confirm_temp_counts_new_samples( TestRun& t )
+    {
+        // confirm == 3: 1 bad sensor sample repeated over many ticks must NOT stop.
+        GuardLimits lim {};
+        lim.temp_confirm_samples = 3u;
+        GuardEvalState st {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, make_healthy_tick( 1000ULL * kMs, 2u ), st ).state ==
+                      GuardState::Run );
+
+        uint32_t seq = 4u;
+        uint64_t now_ms = 1010ULL;
+        bool stopped_early = false;
+        for ( uint32_t i = 0u; i < 10u; ++i )
+        {
+            GuardTickInput in = make_healthy_tick( now_ms * kMs, seq );
+            in.sensors.sample_seq = 100ULL;
+            in.sensors.max_temp_c = 82.0f;
+            if ( light_ai::guard::evaluate_guard_tick( lim, in, st ).state != GuardState::Run )
+            {
+                stopped_early = true;
+            }
+            now_ms += 10ULL;
+            seq += 2u;
+        }
+        CHECK( t, !stopped_early );
+
+        // Reset on normal reading, then 3 consecutive distinct bad samples DO stop.
+        GuardTickInput cool = make_healthy_tick( now_ms * kMs, seq );
+        cool.sensors.sample_seq = 101ULL;
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, cool, st ).state == GuardState::Run );
+        now_ms += 10ULL;
+        seq += 2u;
+
+        GuardDecision d {};
+        for ( uint32_t s = 0u; s < 3u; ++s )
+        {
+            GuardTickInput hot = make_healthy_tick( now_ms * kMs, seq );
+            hot.sensors.sample_seq = 102ULL + s;
+            hot.sensors.max_temp_c = 82.0f;
+            d = light_ai::guard::evaluate_guard_tick( lim, hot, st );
+            if ( s < 2u )
+            {
+                CHECK( t, d.state == GuardState::Run );
+            }
+            now_ms += 10ULL;
+            seq += 2u;
+        }
+        CHECK( t, d.state == GuardState::Stop && d.reason == GuardStopReason::Temperature );
+
+        // confirm == 1: stops on the very first bad tick (even with sample_seq == 0).
+        const GuardLimits lim1 {};
+        GuardEvalState st1 {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim1, make_healthy_tick( 1000ULL * kMs, 2u ), st1 ).state ==
+                      GuardState::Run );
+        GuardTickInput first_bad = make_healthy_tick( 1010ULL * kMs, 4u );
+        first_bad.sensors.sample_seq = 0ULL;
+        first_bad.sensors.max_temp_c = 82.0f;
+        const GuardDecision d1 = light_ai::guard::evaluate_guard_tick( lim1, first_bad, st1 );
+        CHECK( t, d1.state == GuardState::Stop && d1.reason == GuardStopReason::Temperature );
+    }
+
+    void test_confirm_mem_counts_new_samples( TestRun& t )
+    {
+        // confirm == 3: 1 bad memory sample repeated over many ticks must NOT stop.
+        GuardLimits lim {};
+        lim.mem_confirm_samples = 3u;
+        GuardEvalState st {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, make_healthy_tick( 1000ULL * kMs, 2u ), st ).state ==
+                      GuardState::Run );
+
+        uint32_t seq = 4u;
+        uint64_t now_ms = 1010ULL;
+        bool stopped_early = false;
+        for ( uint32_t i = 0u; i < 10u; ++i )
+        {
+            GuardTickInput in = make_healthy_tick( now_ms * kMs, seq );
+            in.sensors.sample_seq = 200ULL;
+            in.sensors.mem_available_kib = 100000u;
+            if ( light_ai::guard::evaluate_guard_tick( lim, in, st ).state != GuardState::Run )
+            {
+                stopped_early = true;
+            }
+            now_ms += 10ULL;
+            seq += 2u;
+        }
+        CHECK( t, !stopped_early );
+
+        // Reset on normal reading, then 3 consecutive distinct bad samples DO stop.
+        GuardTickInput ok = make_healthy_tick( now_ms * kMs, seq );
+        ok.sensors.sample_seq = 201ULL;
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, ok, st ).state == GuardState::Run );
+        now_ms += 10ULL;
+        seq += 2u;
+
+        GuardDecision d {};
+        for ( uint32_t s = 0u; s < 3u; ++s )
+        {
+            GuardTickInput low = make_healthy_tick( now_ms * kMs, seq );
+            low.sensors.sample_seq = 202ULL + s;
+            low.sensors.mem_available_kib = 100000u;
+            d = light_ai::guard::evaluate_guard_tick( lim, low, st );
+            if ( s < 2u )
+            {
+                CHECK( t, d.state == GuardState::Run );
+            }
+            now_ms += 10ULL;
+            seq += 2u;
+        }
+        CHECK( t, d.state == GuardState::Stop && d.reason == GuardStopReason::MemoryOrOom );
+
+        // confirm == 1: stops on the very first bad tick.
+        const GuardLimits lim1 {};
+        GuardEvalState st1 {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim1, make_healthy_tick( 1000ULL * kMs, 2u ), st1 ).state ==
+                      GuardState::Run );
+        GuardTickInput first_bad = make_healthy_tick( 1010ULL * kMs, 4u );
+        first_bad.sensors.sample_seq = 0ULL;
+        first_bad.sensors.mem_available_kib = 100000u;
+        const GuardDecision d1 = light_ai::guard::evaluate_guard_tick( lim1, first_bad, st1 );
+        CHECK( t, d1.state == GuardState::Stop && d1.reason == GuardStopReason::MemoryOrOom );
+    }
+
+    void test_confirm_jitter_counts_new_samples_and_stale( TestRun& t )
+    {
+        // confirm == 3: 1 bad snapshot seq repeated over many ticks must NOT stop from Jitter,
+        // and once telemetry_stale_ms elapses without a new seq, TelemetryStale still fires.
+        GuardLimits lim {};
+        lim.jitter_confirm_samples = 3u;
+        GuardEvalState st {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, make_healthy_tick( 1000ULL * kMs, 2u ), st ).state ==
+                      GuardState::Run );
+
+        bool stopped_early = false;
+        for ( uint32_t i = 0u; i < 10u; ++i )
+        {
+            const uint64_t t_ms = 1010ULL + ( static_cast<uint64_t>( i ) * 10ULL );
+            GuardTickInput in = make_healthy_tick( t_ms * kMs, 4u );
+            in.snap.ts_mono_ns = 1010ULL * kMs;
+            in.snap.rt_p99_jitter_ms = 9.0f;
+            if ( light_ai::guard::evaluate_guard_tick( lim, in, st ).state != GuardState::Run )
+            {
+                stopped_early = true;
+            }
+        }
+        CHECK( t, !stopped_early );
+
+        // Same frozen snapshot past telemetry_stale_ms -> TelemetryStale (staleness not weakened).
+        GuardTickInput stale = make_healthy_tick( 2600ULL * kMs, 4u );
+        stale.snap.ts_mono_ns = 1010ULL * kMs;
+        stale.snap.rt_p99_jitter_ms = 9.0f;
+        const GuardDecision d_stale = light_ai::guard::evaluate_guard_tick( lim, stale, st );
+        CHECK( t, d_stale.state == GuardState::Stop && d_stale.reason == GuardStopReason::TelemetryStale );
+
+        // Reset on normal snapshot, then 3 consecutive distinct bad snapshot seqs DO stop from Jitter.
+        GuardEvalState st3 {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, make_healthy_tick( 1000ULL * kMs, 2u ), st3 ).state ==
+                      GuardState::Run );
+        GuardTickInput bad_pre = make_healthy_tick( 1010ULL * kMs, 4u );
+        bad_pre.snap.rt_p99_jitter_ms = 9.0f;
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, bad_pre, st3 ).state == GuardState::Run );
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim, make_healthy_tick( 1020ULL * kMs, 6u ), st3 ).state ==
+                      GuardState::Run );
+        GuardDecision d3 {};
+        for ( uint32_t s = 0u; s < 3u; ++s )
+        {
+            GuardTickInput bad = make_healthy_tick( ( 1030ULL + ( s * 10ULL ) ) * kMs, 8u + ( s * 2u ) );
+            bad.snap.rt_p99_jitter_ms = 9.0f;
+            d3 = light_ai::guard::evaluate_guard_tick( lim, bad, st3 );
+            if ( s < 2u )
+            {
+                CHECK( t, d3.state == GuardState::Run );
+            }
+        }
+        CHECK( t, d3.state == GuardState::Stop && d3.reason == GuardStopReason::Jitter );
+
+        const GuardLimits lim1 {};
+        GuardEvalState st1 {};
+        CHECK( t, light_ai::guard::evaluate_guard_tick( lim1, make_healthy_tick( 1000ULL * kMs, 2u ), st1 ).state ==
+                      GuardState::Run );
+        GuardTickInput first_bad = make_healthy_tick( 1010ULL * kMs, 4u );
+        first_bad.snap.rt_p99_jitter_ms = 9.0f;
+        const GuardDecision d1 = light_ai::guard::evaluate_guard_tick( lim1, first_bad, st1 );
+        CHECK( t, d1.state == GuardState::Stop && d1.reason == GuardStopReason::Jitter );
+    }
 }  // namespace
 
 void test_aurora_guard( TestRun& t )
@@ -948,5 +1134,8 @@ void test_aurora_guard( TestRun& t )
     test_entry045_ext_flags_and_core_hold( t );
     test_entry045_hb_rate_and_weights( t );
     test_entry053_rate_hz_bio_time( t );
+    test_confirm_temp_counts_new_samples( t );
+    test_confirm_mem_counts_new_samples( t );
+    test_confirm_jitter_counts_new_samples_and_stale( t );
     test_guard_fuzzer_60k( t );
 }

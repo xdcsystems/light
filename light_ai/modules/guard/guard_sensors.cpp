@@ -593,6 +593,7 @@ namespace light_ai::guard
         cgroup_count_ = 0u;
         slot_count_ = 0u;
         slot_all_must_exist_ = false;
+        next_sample_seq_ = 1ULL;
         slot_baseline_valid_ = false;
         require_cma_free_ = cfg.require_cma_free;
 
@@ -863,6 +864,9 @@ namespace light_ai::guard
         {
             return out;
         }
+        out.sample_seq = next_sample_seq_;
+        next_sample_seq_ =
+            ( next_sample_seq_ == std::numeric_limits<uint64_t>::max() ) ? 1ULL : ( next_sample_seq_ + 1ULL );
         out.thermal_ok = read_thermal( out.max_temp_c );
         out.meminfo_ok = read_meminfo( out.mem_available_kib, out.cma_free_kib );
         out.cgroup_ok = read_cgroups( out.cgroup_mem_kib, out.cgroup_oom_delta, out.cgroup_oom_kill_delta );
