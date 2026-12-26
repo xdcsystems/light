@@ -62,7 +62,8 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
                               const VoiceDaemonConfig& cfg,
                               AudioFrame& frame,
                               bool& out_clean_vad_active,
-                              bool speaking = false ) noexcept;
+                              bool speaking = false,
+                              const Log* log = nullptr ) noexcept;
 
 // Validates BargeInEchoConfig parameters (finite floats, positive bounds, valid window sizes).
 bool is_valid_barge_in_echo_config( const BargeInEchoConfig& cfg ) noexcept;

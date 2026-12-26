@@ -146,6 +146,7 @@ struct AlsaCaptureStats
     uint64_t silence_ns = 0;
     uint64_t reconnect_attempts = 0;
     uint64_t reconnect_successes = 0;
+    uint64_t staged_frames_resets = 0;
     uint32_t active_channels = 0;
     Errc last_error = Errc::Ok;
     bool speech_active = false;

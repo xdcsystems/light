@@ -441,7 +441,7 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
     uint64_t frame_ns = 0uLL;
     const auto pop_fn = [&capture]( light_ai::audio::AudioFrame& out ) noexcept { return capture.pop_frame( out ); };
     const auto on_frame =
-        [&cfg, &npu, &s2s, &latent, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
+        [&cfg, &npu, &s2s, &latent, &curio, &events, &frame_ns, &log]( light_ai::audio::AudioFrame& frame ) noexcept
     {
         frame_ns = now_mono_ns();
         const bool speaking = is_voice_speaking( npu, s2s, latent );
@@ -449,7 +449,8 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
         bool aec_processed = false;
         if ( s2s.active )
         {
-            aec_processed = light_ai::audio::process_voice_aec_frame( s2s, cfg, frame, clean_vad_active, speaking );
+            aec_processed =
+                light_ai::audio::process_voice_aec_frame( s2s, cfg, frame, clean_vad_active, speaking, &log );
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
         }
         const bool want_barge_in = light_ai::audio::should_trigger_post_aec_barge_in(
@@ -578,7 +579,16 @@ void log_aec_sync_telemetry_if_due( const VoiceS2sContext& s2s,
     log.info() << "light-ai-voice: aec_sync delay_est_samples=" << s2s.aec_sync.delay_est_samples
                << " drift_adjust_samples=" << s2s.aec_sync.drift_adjust_samples
                << " resync_epoch=" << s2s.aec_sync.resync_epoch
-               << " playback_xrun=" << s2s.sink.xrun_count() << " capture_loss=" << cap_loss << '\n';
+               << " playback_xrun=" << s2s.sink.xrun_count() << " capture_loss=" << cap_loss
+               << " raw_q=" << s2s.aec_sync.last_raw_q_16k
+               << " raw_dt=" << s2s.aec_sync.last_raw_dt_16k
+               << " raw_delay=" << s2s.aec_sync.last_raw_pb_delay_16k
+               << " partial_writes=" << s2s.sink.partial_write_count()
+               << " partial_write_err=" << s2s.sink.partial_write_error_count()
+               << " write_err=" << s2s.sink.write_error_count()
+               << " delay_err=" << s2s.sink.delay_error_count()
+               << " staged_resets=" << cap_stats.staged_frames_resets
+               << " s2s_busy_drop=" << s2s.s2s_frames_dropped_busy << '\n';
 }
 
 Status run_voice_loop( const VoiceDaemonConfig& cfg,

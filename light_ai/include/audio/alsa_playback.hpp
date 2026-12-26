@@ -45,6 +45,7 @@ constexpr std::size_t kPlaybackDrainSilenceTotalFrames = 2048u;  // Full DMA rin
 constexpr uint32_t kPlaybackMaxLatencyUs = 42666u;               // Caps ALSA ring <= kPlaybackDrainSilenceTotalFrames
 constexpr long kPlaybackRewindMarginFrames = 96;                 // 2 ms @ 48 kHz safety margin before HW pointer
 constexpr int64_t kPlaybackReopenBackoffNs = 200000000LL;        // 200 ms non-blocking reopen retry interval
+constexpr int64_t kPlaybackWriteErrLogIntervalNs = 1000000000LL; // 1 s rate limit on unrecoverable write error logs
 static_assert( kPlaybackDrainSilenceChunkFrames * 2u <= kPlaybackMaxChunk24k * 4u,
                "stereo_48k_buf_ must fit silence_48k_buf_" );
 static_assert( kPlaybackMaxLatencyUs <= ( kPlaybackDrainSilenceTotalFrames * 1000000u ) / kPlaybackRateHz,
@@ -201,7 +202,16 @@ public:
     uint64_t barge_in_count() const noexcept { return barge_in_count_atomic_.load( std::memory_order_acquire ); }
     uint64_t xrun_count() const noexcept { return xrun_count_atomic_.load( std::memory_order_acquire ); }
     uint64_t reopen_epoch() const noexcept { return reopen_epoch_atomic_.load( std::memory_order_acquire ); }
+    uint64_t write_error_count() const noexcept { return write_error_count_atomic_.load( std::memory_order_acquire ); }
+    uint64_t partial_write_count() const noexcept { return partial_write_count_atomic_.load( std::memory_order_acquire ); }
+    uint64_t partial_write_error_count() const noexcept
+    {
+        return partial_write_error_count_atomic_.load( std::memory_order_acquire );
+    }
+    uint64_t delay_error_count() const noexcept { return delay_error_count_atomic_.load( std::memory_order_acquire ); }
     PlaybackTimingSnapshot timing_snapshot() const noexcept;
+    // Reads the consistent timing snapshot while the caller already holds `*aec_ref_mu` (atomic with ring size).
+    PlaybackTimingSnapshot timing_snapshot_under_ref_lock() const noexcept;
 
 private:
     Status open_locked( const AlsaPlaybackConfig& cfg,
@@ -216,7 +226,11 @@ private:
     void feeder_wait_backoff() noexcept;
     void begin_stream_fade( uint64_t req_epoch ) noexcept;
     bool fill_feeder_chunk( bool& push_ref_out ) noexcept;
-    void push_ref_frame_direct( int64_t writei_ns ) noexcept;
+    void push_ref_frame_direct_locked( int64_t writei_ns ) noexcept;
+    int64_t query_delay_frames_locked() noexcept;
+    void publish_timing_snapshot_locked( int64_t writei_ns, int64_t delay_frames_48k, bool lock_ref_mu ) noexcept;
+    void log_write_error_rate_limited_locked( long rc, std::size_t partial_offset, std::size_t frame_count ) noexcept;
+    void route_unrecoverable_write_error_locked( long rc, std::size_t partial_offset, std::size_t frame_count ) noexcept;
     void close_pcm_locked() noexcept;
     int64_t mono_now_ns_locked() const noexcept;
     void reset_reopen_budget_locked() noexcept;
@@ -270,6 +284,13 @@ private:
     std::atomic<uint64_t> reopen_epoch_atomic_ { 0uLL };
     std::atomic<int64_t> last_writei_ns_atomic_ { 0LL };
     std::atomic<int64_t> last_delay_frames_atomic_ { -1LL };
+    std::atomic<uint64_t> write_error_count_atomic_ { 0uLL };
+    std::atomic<uint64_t> partial_write_count_atomic_ { 0uLL };
+    std::atomic<uint64_t> partial_write_error_count_atomic_ { 0uLL };
+    std::atomic<uint64_t> delay_error_count_atomic_ { 0uLL };
+    PlaybackTimingSnapshot published_timing_ {};
+    int64_t last_write_err_log_ns_ = 0LL;
+    int64_t last_writei_ns_local_ = 0LL;
     std::atomic<uint64_t> abort_req_epoch_ { 0uLL };
     std::atomic<bool> reset_reopen_req_ { false };
     std::atomic<bool> feeder_stop_ { false };

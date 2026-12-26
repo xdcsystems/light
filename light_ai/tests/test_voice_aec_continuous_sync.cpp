@@ -58,8 +58,18 @@ struct MockContinuousPcm
     std::atomic<uint64_t> drain_calls { 0uLL };
     std::atomic<uint64_t> write_calls { 0uLL };
     std::atomic<long> delay_frames_48k { 480 };
+    std::atomic<int> delay_rc { 0 };
     std::atomic<int> inject_epipe_once { 0 };
+    std::atomic<int> inject_write_error { 0 };
+    std::atomic<long> partial_write_once { 0 };
+    std::atomic<int> after_partial_error { 0 };
+    std::atomic<bool> fail_open { false };
+    std::atomic<int> inject_estrpipe_once { 0 };
+    std::atomic<uint64_t> resume_calls { 0uLL };
     std::atomic<uint64_t> notify_at_writes { 0uLL };
+    void ( *on_post_reopen_write )( void* user_ctx ) = nullptr;
+    void* on_post_reopen_user = nullptr;
+    bool post_reopen_armed = false;
     light_ai::platform::EventFd* notify_efd = nullptr;
     bool record_samples = true;
     bool advance_clock_on_write = false;
@@ -81,6 +91,10 @@ int mp_open( const void* const ctx, void** const pcm_out, const char*, const int
 {
     MockContinuousPcm* const dev = as_pcm( ctx );
     dev->open_calls.fetch_add( 1uLL, std::memory_order_relaxed );
+    if ( dev->fail_open.load( std::memory_order_acquire ) )
+    {
+        return -ENODEV;
+    }
     *pcm_out = &dev->dummy_handle;
     return 0;
 }
@@ -105,10 +119,36 @@ int mp_prepare( const void*, void* ) noexcept
 long mp_writei( const void* const ctx, void*, const void* const buf, const unsigned long frames ) noexcept
 {
     MockContinuousPcm* const dev = as_pcm( ctx );
+    if ( dev->post_reopen_armed && frames == kPlaybackFeederChunk48k && dev->on_post_reopen_write != nullptr )
+    {
+        dev->post_reopen_armed = false;
+        dev->on_post_reopen_write( dev->on_post_reopen_user );
+    }
     int expected = 1;
     if ( dev->inject_epipe_once.compare_exchange_strong( expected, 0, std::memory_order_acq_rel ) )
     {
+        if ( dev->on_post_reopen_write != nullptr )
+            dev->post_reopen_armed = true;
         return -EPIPE;
+    }
+    int exp_strpipe = 1;
+    if ( dev->inject_estrpipe_once.compare_exchange_strong( exp_strpipe, 0, std::memory_order_acq_rel ) )
+    {
+        return -ESTRPIPE;
+    }
+    const long partial = dev->partial_write_once.exchange( 0, std::memory_order_acq_rel );
+    if ( partial > 0 && static_cast<unsigned long>( partial ) < frames )
+    {
+        const int next_err = dev->after_partial_error.exchange( 0, std::memory_order_acq_rel );
+        if ( next_err != 0 )
+            dev->inject_write_error.store( next_err, std::memory_order_release );
+        dev->write_calls.fetch_add( 1uLL, std::memory_order_acq_rel );
+        return partial;
+    }
+    const int err = dev->inject_write_error.load( std::memory_order_acquire );
+    if ( err != 0 )
+    {
+        return err;
     }
     if ( dev->advance_clock_on_write )
     {
@@ -141,9 +181,19 @@ int mp_drain( const void* const ctx, void* ) noexcept
     return 0;
 }
 
+int mp_resume( const void* const ctx, void* ) noexcept
+{
+    as_pcm( ctx )->resume_calls.fetch_add( 1uLL, std::memory_order_relaxed );
+    return 0;
+}
+
 int mp_delay( const void* const ctx, void*, long* const delayp ) noexcept
 {
-    *delayp = as_pcm( ctx )->delay_frames_48k.load( std::memory_order_relaxed );
+    const MockContinuousPcm* const dev = as_pcm( ctx );
+    const int rc = dev->delay_rc.load( std::memory_order_acquire );
+    if ( rc != 0 )
+        return rc;
+    *delayp = dev->delay_frames_48k.load( std::memory_order_relaxed );
     return 0;
 }
 
@@ -164,6 +214,7 @@ PlaybackPcmOps make_continuous_ops( const MockContinuousPcmCtx& ctx ) noexcept
     ops.drop = &mp_drop;
     ops.drain = &mp_drain;
     ops.delay = &mp_delay;
+    ops.resume = &mp_resume;
     ops.now_ns = &mp_now_ns;
     return ops;
 }
@@ -1156,6 +1207,386 @@ void test_continuous_enqueue_all_or_nothing_on_full_ring( TestRun& t )
     sink.close();
 }
 
+
+void test_b1_step_companion_s2s_barge_in_preserves_continuous_ref( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    dev.delay_frames_48k.store( 1920, std::memory_order_relaxed );  // 40 ms @ 48 kHz = 640 @ 16 kHz
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+
+    MockAecRecorder aec_rec {};
+    const MockAecCtx aec_ctx { &aec_rec };
+    const SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.playback.continuous_stream = true;
+    cfg.playback.manual_feeder_step = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Warn );
+    VoiceS2sContext ctx {};
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+    // Pre-fill 2 silent ref frames and run 6 aligned ticks so one-shot initial align settles at -160.
+    int64_t now_ns = 1000000000LL;
+    dev.now_ns.store( now_ns, std::memory_order_relaxed );
+    for ( int i = 0; i < 3; ++i )
+    {
+        dev.now_ns.store( now_ns, std::memory_order_relaxed );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+        now_ns += kFrameNs;
+    }
+
+    uint64_t mic_seq = 1uLL;
+    light_ai::audio::CoreIpcVoiceTickState ipc_st {};
+    for ( int i = 0; i < 6; ++i )
+    {
+        dev.now_ns.store( now_ns, std::memory_order_relaxed );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+        AudioFrame mic {};
+        mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+        mic.seq = mic_seq++;
+        mic.timestamp_ns = now_ns;
+        bool clean_vad = false;
+        CHECK( t, light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true ) );
+        now_ns += kFrameNs;
+    }
+    CHECK( t, !ctx.aec_sync.initial_align_pending );
+    CHECK( t, std::abs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 5.0f );
+    const uint64_t epoch_before = ctx.aec_sync.resync_epoch;
+
+    // Trigger barge-in via step_companion_s2s and step through 300 ms cooldown (30 ticks).
+    light_ai::audio::step_companion_s2s( ctx, ipc_st, true, now_ns, log );
+    uint64_t bypassed_during_cooldown = 0uLL;
+    const uint64_t bypassed_start = ctx.aec_frames_bypassed;
+    for ( int i = 0; i < 32; ++i )
+    {
+        now_ns += kFrameNs;
+        dev.now_ns.store( now_ns, std::memory_order_relaxed );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+        light_ai::audio::step_companion_s2s( ctx, ipc_st, false, now_ns, log );
+        AudioFrame mic {};
+        mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+        mic.seq = mic_seq++;
+        mic.timestamp_ns = now_ns;
+        bool clean_vad = false;
+        static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true ) );
+    }
+    bypassed_during_cooldown = ctx.aec_frames_bypassed - bypassed_start;
+    // B1: continuous ref must NOT be cleared during cooldown -> 0 bypasses, 0 resync, lag still near -160.
+    CHECK_EQ( t, bypassed_during_cooldown, 0uLL );
+    CHECK_EQ( t, ctx.aec_sync.resync_epoch, epoch_before );
+    CHECK( t, std::abs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 8.0f );
+
+    light_ai::audio::shutdown_voice_s2s_context( ctx );
+}
+
+void test_b2_unrecoverable_writei_error_routes_to_reopen( TestRun& t )
+{
+    for ( const int err_code : { -EIO, -ENODEV } )
+    {
+        MockContinuousPcm dev {};
+        const MockContinuousPcmCtx pcm_ctx { &dev };
+        const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+        AudioRing ref_ring {};
+        light_ai::platform::PiMutex ref_mu {};
+        std::ostringstream log_oss;
+        const Log log( log_oss, log_oss, Log::Level::Warn );
+        AlsaPlaybackSink sink {};
+        AlsaPlaybackConfig pcfg {};
+        pcfg.continuous_stream = true;
+        pcfg.manual_feeder_step = true;
+        CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu, &log ).ok() );
+        CHECK( t, sink.step_continuous_feeder_once() );
+
+        dev.inject_write_error.store( err_code, std::memory_order_release );
+        CHECK( t, !sink.step_continuous_feeder_once() );
+        // B2: handle_write_error_locked must close pcm_ and set reopen_pending_.
+        CHECK( t, sink.reopen_pending() );
+        CHECK( t, dev.close_calls.load( std::memory_order_acquire ) >= 1uLL );
+        CHECK( t, !log_oss.str().empty() );
+
+        // Clear error, advance past backoff, verify recovery.
+        dev.inject_write_error.store( 0, std::memory_order_release );
+        dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+        CHECK( t, sink.step_continuous_feeder_once() );
+        CHECK( t, !sink.reopen_pending() );
+        CHECK( t, dev.open_calls.load( std::memory_order_acquire ) >= 2uLL );
+        sink.close();
+    }
+}
+
+void test_b3_partial_write_then_error_triggers_resync_epoch( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    AudioRing ref_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Warn );
+    AlsaPlaybackSink sink {};
+    AlsaPlaybackConfig pcfg {};
+    pcfg.continuous_stream = true;
+    pcfg.manual_feeder_step = true;
+    CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu, &log ).ok() );
+    CHECK( t, sink.step_continuous_feeder_once() );
+    const uint64_t epoch_before = sink.reopen_epoch();
+
+    // Write 48 of 480 frames (16 samples @ 16 kHz), then fail with -EIO.
+    dev.partial_write_once.store( 48, std::memory_order_release );
+    dev.after_partial_error.store( -EIO, std::memory_order_release );
+    CHECK( t, !sink.step_continuous_feeder_once() );
+    // B3: epoch MUST bump so AEC resyncs, and reopen must be pending.
+    CHECK( t, sink.reopen_epoch() > epoch_before );
+    CHECK( t, sink.reopen_pending() );
+    sink.close();
+}
+
+struct B4WindowHookCtx
+{
+    VoiceS2sContext* ctx = nullptr;
+    const VoiceDaemonConfig* cfg = nullptr;
+    MockContinuousPcm* dev = nullptr;
+    uint64_t mic_seq = 100uLL;
+    int64_t observed_delay_48k = -999LL;
+    bool fired = false;
+};
+
+void b4_window_hook( void* const user ) noexcept
+{
+    auto* const h = static_cast<B4WindowHookCtx*>( user );
+    h->fired = true;
+    h->observed_delay_48k = h->ctx->sink.timing_snapshot().delay_frames_48k;
+    AudioFrame mic {};
+    mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    mic.seq = h->mic_seq++;
+    mic.timestamp_ns = h->dev->now_ns.load( std::memory_order_acquire );
+    bool clean_vad = false;
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( *h->ctx, *h->cfg, mic, clean_vad, true ) );
+}
+
+void test_b4_mic_frame_between_reopen_warmup_and_first_delay( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    dev.delay_frames_48k.store( 1920, std::memory_order_relaxed );  // 40 ms @ 48 kHz = 640 @ 16 kHz
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+
+    MockAecRecorder aec_rec {};
+    const MockAecCtx aec_ctx { &aec_rec };
+    const SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.playback.continuous_stream = true;
+    cfg.playback.manual_feeder_step = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Warn );
+    VoiceS2sContext ctx {};
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+    // Part 1: When delay() fails (delay_frames_48k < 0), lag estimator MUST NOT validate or align.
+    dev.delay_rc.store( -EIO, std::memory_order_release );
+    dev.now_ns.store( 1000000000LL, std::memory_order_relaxed );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    AudioFrame mic0 {};
+    mic0.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    mic0.seq = 1uLL;
+    mic0.timestamp_ns = 1000000000LL;
+    bool clean_vad = false;
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic0, clean_vad, true ) );
+    CHECK( t, !ctx.aec_sync.delay_est_valid );
+    CHECK( t, ctx.aec_sync.initial_align_pending );
+
+    // Part 2: Restore valid delay(), settle, then inject -EPIPE and fire mic frame immediately after warmup silence.
+    dev.delay_rc.store( 0, std::memory_order_release );
+    for ( uint64_t s = 2uLL; s <= 5uLL; ++s )
+    {
+        dev.now_ns.fetch_add( kFrameNs, std::memory_order_relaxed );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+        AudioFrame mic {};
+        mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+        mic.seq = s;
+        mic.timestamp_ns = dev.now_ns.load( std::memory_order_relaxed );
+        static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true ) );
+    }
+    CHECK( t, !ctx.aec_sync.initial_align_pending );
+
+    B4WindowHookCtx hook {};
+    hook.ctx = &ctx;
+    hook.cfg = &cfg;
+    hook.dev = &dev;
+    hook.mic_seq = 6uLL;
+    dev.on_post_reopen_write = &b4_window_hook;
+    dev.on_post_reopen_user = &hook;
+    dev.inject_epipe_once.store( 1, std::memory_order_release );
+    dev.now_ns.fetch_add( kFrameNs, std::memory_order_relaxed );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    CHECK( t, hook.fired );
+    // B4: reopen_pcm_locked must have called delay() immediately after warmup silence!
+    CHECK_EQ( t, hook.observed_delay_48k, 1920LL );
+    CHECK( t, std::abs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 8.0f );
+
+    dev.on_post_reopen_write = nullptr;
+    dev.on_post_reopen_user = nullptr;
+    light_ai::audio::shutdown_voice_s2s_context( ctx );
+}
+
+
+void test_n2_resume_bumps_reopen_epoch( TestRun& t )
+{
+    // N2: successful snd_pcm_resume after -ESTRPIPE bumps reopen_epoch so AEC resyncs.
+    {
+        MockContinuousPcm dev {};
+        const MockContinuousPcmCtx pcm_ctx { &dev };
+        const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+        AudioRing ref_ring {};
+        light_ai::platform::PiMutex ref_mu {};
+        AlsaPlaybackSink sink {};
+        AlsaPlaybackConfig pcfg {};
+        pcfg.continuous_stream = true;
+        pcfg.manual_feeder_step = true;
+        CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+        CHECK( t, sink.step_continuous_feeder_once() );
+        const uint64_t ep0 = sink.reopen_epoch();
+        dev.inject_estrpipe_once.store( 1, std::memory_order_release );
+        CHECK( t, sink.step_continuous_feeder_once() );
+        CHECK( t, dev.resume_calls.load( std::memory_order_acquire ) >= 1uLL );
+        CHECK( t, sink.reopen_epoch() > ep0 );
+        sink.close();
+    }
+}
+
+void test_n3_n6_drain_budget_reset_and_late_barge_in( TestRun& t )
+{
+    // N3 + N6: after 3 failed reopens, continuous drain() resets reopen budget, reopen discards stale TX audio,
+    // and a barge-in during reopen does not clip a newly started phrase after recovery.
+    {
+        MockContinuousPcm dev {};
+        const MockContinuousPcmCtx pcm_ctx { &dev };
+        const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+        AudioRing ref_ring {};
+        light_ai::platform::PiMutex ref_mu {};
+        AlsaPlaybackSink sink {};
+        AlsaPlaybackConfig pcfg {};
+        pcfg.continuous_stream = true;
+        pcfg.manual_feeder_step = true;
+        CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+
+        // Enqueue stale phrase audio, then fail writei + exhaust 3 reopen attempts.
+        std::array<float, 240u> stale_pcm {};
+        stale_pcm.fill( 0.8f );
+        CHECK( t, sink.write_24k_float( stale_pcm.data(), stale_pcm.size() ).ok() );
+        dev.fail_open.store( true, std::memory_order_release );
+        dev.inject_write_error.store( -EIO, std::memory_order_release );
+        CHECK( t, !sink.step_continuous_feeder_once() );
+        CHECK( t, sink.reopen_pending() );
+        CHECK_EQ( t, sink.write_error_count(), 1uLL );
+        for ( int i = 0; i < 4; ++i )
+        {
+            dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+            CHECK( t, !sink.step_continuous_feeder_once() );
+        }
+
+        // Barge-in arrives during failed reopen (N6), then clears; drain() resets reopen budget (N3).
+        CHECK( t, sink.barge_in_abort().ok() );
+        sink.clear_barge_in();
+        dev.fail_open.store( false, std::memory_order_release );
+        dev.inject_write_error.store( 0, std::memory_order_release );
+        CHECK( t, sink.drain().ok() );
+        dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+        const std::size_t before_rec = dev.played_48k.size();
+        CHECK( t, sink.step_continuous_feeder_once() );
+        CHECK( t, !sink.reopen_pending() );
+        // Stale 0.8f audio must have been discarded on reopen (played chunk after warmup is silence).
+        bool stale_discarded = true;
+        for ( std::size_t i = before_rec; i < dev.played_48k.size(); ++i )
+        {
+            if ( std::abs( static_cast<int>( dev.played_48k[i] ) ) > 4 )
+                stale_discarded = false;
+        }
+        CHECK( t, stale_discarded );
+
+        // New phrase enqueued after recovery must NOT be clipped by the earlier barge-in epoch (N6).
+        std::array<float, 240u> fresh_pcm {};
+        fresh_pcm.fill( 0.5f );
+        CHECK( t, sink.write_24k_float( fresh_pcm.data(), fresh_pcm.size() ).ok() );
+        const std::size_t before_fresh = dev.played_48k.size();
+        CHECK( t, sink.step_continuous_feeder_once() );
+        int max_fresh = 0;
+        for ( std::size_t i = before_fresh; i < dev.played_48k.size(); ++i )
+            max_fresh = std::max( max_fresh, std::abs( static_cast<int>( dev.played_48k[i] ) ) );
+        CHECK( t, max_fresh > 4000 );
+        sink.close();
+    }
+}
+
+void test_n5_and_section4_diagnostic_counters( TestRun& t )
+{
+    // Section 4 + N5: partial_write_count, partial_write_error_count, delay_error_count, align log, silent-ref bypass count.
+    {
+        MockContinuousPcm dev {};
+        dev.delay_frames_48k.store( 1920, std::memory_order_relaxed );
+        const MockContinuousPcmCtx pcm_ctx { &dev };
+        const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+        MockAecRecorder aec_rec {};
+        const MockAecCtx aec_ctx { &aec_rec };
+        const SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+        VoiceDaemonConfig cfg {};
+        cfg.enable_companion_s2s = true;
+        cfg.enable_aec = true;
+        cfg.playback.continuous_stream = true;
+        cfg.playback.manual_feeder_step = true;
+        cfg.companion_rx.bind_ip = "127.0.0.1";
+        cfg.companion_rx.port = 0u;
+        std::ostringstream log_oss;
+        const Log log( log_oss, log_oss, Log::Level::Info );
+        VoiceS2sContext ctx {};
+        CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+        dev.delay_rc.store( -EIO, std::memory_order_release );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+        CHECK_EQ( t, ctx.sink.delay_error_count(), 1uLL );
+        dev.delay_rc.store( 0, std::memory_order_release );
+
+        dev.partial_write_once.store( 48, std::memory_order_release );
+        dev.after_partial_error.store( -EIO, std::memory_order_release );
+        CHECK( t, !ctx.sink.step_continuous_feeder_once() );
+        CHECK_EQ( t, ctx.sink.partial_write_count(), 1uLL );
+        CHECK_EQ( t, ctx.sink.partial_write_error_count(), 1uLL );
+
+        // Recover and run silent ref frames past kAecSilentRefBypassFrames -> verify align log + aec_frames_bypassed.
+        dev.inject_write_error.store( 0, std::memory_order_release );
+        dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+        for ( uint64_t s = 1uLL; s <= static_cast<uint64_t>( kAecSilentRefBypassFrames + 4u ); ++s )
+        {
+            dev.now_ns.fetch_add( kFrameNs, std::memory_order_relaxed );
+            CHECK( t, ctx.sink.step_continuous_feeder_once() );
+            AudioFrame mic {};
+            mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+            mic.seq = s;
+            mic.timestamp_ns = dev.now_ns.load( std::memory_order_relaxed );
+            bool clean_vad = false;
+            static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, false, &log ) );
+        }
+        CHECK( t, ctx.aec_sync.initial_align_count >= 1uLL );
+        CHECK( t, ctx.aec_frames_bypassed >= 1uLL );
+        CHECK( t, log_oss.str().find( "aec_align shift=" ) != std::string::npos );
+        light_ai::audio::shutdown_voice_s2s_context( ctx );
+    }
+}
+
 }  // namespace
 
 void test_voice_aec_continuous_sync( TestRun& t )
@@ -1168,4 +1599,11 @@ void test_voice_aec_continuous_sync( TestRun& t )
     test_silent_ref_tail_bypass_b5_and_telemetry_p6( t );
     test_realistic_40ms_alsa_buffer_causal_lag_0_5_20ms( t );
     test_continuous_enqueue_all_or_nothing_on_full_ring( t );
+    test_b1_step_companion_s2s_barge_in_preserves_continuous_ref( t );
+    test_b2_unrecoverable_writei_error_routes_to_reopen( t );
+    test_b3_partial_write_then_error_triggers_resync_epoch( t );
+    test_b4_mic_frame_between_reopen_warmup_and_first_delay( t );
+    test_n2_resume_bumps_reopen_epoch( t );
+    test_n3_n6_drain_budget_reset_and_late_barge_in( t );
+    test_n5_and_section4_diagnostic_counters( t );
 }

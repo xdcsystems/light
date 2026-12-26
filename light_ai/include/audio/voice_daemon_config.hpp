@@ -188,10 +188,17 @@ struct AecSyncState
     uint64_t last_mic_seq = 0uLL;
     uint64_t capture_loss_count = 0uLL;
     int64_t drift_adjust_samples = 0LL;
+    int64_t last_align_shift_samples = 0LL;
+    int64_t last_align_applied_samples = 0LL;
+    uint64_t initial_align_count = 0uLL;
     uint32_t consec_zero_ref_frames = 0u;
     float delay_est_samples = 0.0f;
+    float last_raw_q_16k = 0.0f;
+    float last_raw_dt_16k = 0.0f;
+    float last_raw_pb_delay_16k = 0.0f;
     bool delay_est_valid = false;
     bool initial_align_pending = true;
+    bool last_align_clamped = false;
     bool has_last_mic_seq = false;
     bool ref_underrun_resynced = false;
 };
@@ -278,6 +285,7 @@ struct VoiceS2sContext
     uint64_t aec_ref_dropped_slip = 0uLL;
     uint64_t aec_frames_processed = 0uLL;
     uint64_t aec_frames_bypassed = 0uLL;
+    uint64_t s2s_frames_dropped_busy = 0uLL;
     uint32_t aec_consec_bypass_speaking = 0u;
     int64_t barge_in_until_ns = 0LL;
     int64_t next_playout_ns = 0LL;
