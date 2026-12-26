@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# config/systemd/81-aurora-genome-check.conf.example
+# Pre-start approved-genome SHA-256 verification drop-in.
+# Applies ONLY to light_ai.service and the future aurora-train.service
+# (do NOT install for light-ai-voice, light-ai-curiosity, light-ai-telemetry, or aurora-guard).
+# Install for a session to:
+#   /run/systemd/system/light_ai.service.d/81-aurora-genome-check.conf
+#   /run/systemd/system/aurora-train.service.d/81-aurora-genome-check.conf
+# then run: sudo systemctl daemon-reload
+# Verifies /etc/light_ai/approved_genome.sha256 before the service starts.
+
+[Service]
+ExecStartPre=/usr/bin/sha256sum --check --strict /etc/light_ai/approved_genome.sha256

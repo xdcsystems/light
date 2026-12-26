@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# config/systemd/80-aurora-session.conf.example
+# Transient session drop-in: install ONLY for the duration of a supervised session to
+#   /run/systemd/system/light_ai.service.d/80-aurora-session.conf
+#   /run/systemd/system/light-ai-voice.service.d/80-aurora-session.conf
+#   /run/systemd/system/light-ai-curiosity.service.d/80-aurora-session.conf
+# then run: sudo systemctl daemon-reload
+# Because /run is tmpfs, this drop-in disappears automatically on reboot.
+# Prefix 80- overrides base Restart=on-failure and earlier drop-ins such as 10-local-soak.conf
+# so all bound units stop within the 10 s stop budget when aurora-guard.service exits.
+
+[Unit]
+BindsTo=aurora-guard.service
+After=aurora-guard.service
+
+[Service]
+Restart=no
+TimeoutStopSec=8s

@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: MIT
+# config/systemd/aurora-guard.service.example
+# Install to /etc/systemd/system/aurora-guard.service (mode 0644) AFTER systemd-sysusers.
+# Do NOT enable at boot (no [Install] section): start manually for a supervised session only.
+# Guard keeps read-only access to /var/lib/light_ai/bion, /sys/class/thermal, /proc/meminfo,
+# and /sys/fs/cgroup; writes are limited to /dev/shm, /run/light_ai_guard, and /var/lib/light_ai/incidents.
+
+[Unit]
+Description=light_ai Bio-AI On-Board Safety Guard (PR-GUARD-01b)
+After=local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=2s
+TimeoutStartSec=10s
+TimeoutStopSec=5s
+Restart=no
+User=light-ai-guard
+Group=light-ai
+RuntimeDirectory=light_ai_guard
+RuntimeDirectoryMode=0750
+UMask=0007
+EnvironmentFile=-/etc/light_ai/aurora-guard.env
+ExecStart=/opt/light_ai/bin/aurora-guard --config /etc/light_ai/guard_limits.ini --core-comm light_ai $AURORA_GUARD_EXTRA_ARGS
+AllowedCPUs=0-3
+MemoryMax=16M
+MemorySwapMax=0
+OOMScoreAdjust=-600
+OOMPolicy=stop
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/dev/shm /var/lib/light_ai/incidents
+ReadOnlyPaths=-/var/lib/light_ai/bion
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
