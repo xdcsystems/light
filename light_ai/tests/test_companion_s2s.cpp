@@ -50,6 +50,8 @@ struct MockPcmDevice
     int prepare_calls = 0;
     int drop_calls = 0;
     int drain_calls = 0;
+    int inject_open_fail_count = 0;
+    int64_t mock_now_ns = 1000000000LL;
     std::atomic<uint64_t> writei_calls { 0uLL };
     std::atomic<uint64_t> total_frames_written { 0uLL };
     MockPcmDevice* self = nullptr;
@@ -70,6 +72,11 @@ int mock_pcm_open( const void* const ctx, void** const pcm_out, const char* cons
         return -22;
     }
     ++dev->open_calls;
+    if ( dev->inject_open_fail_count > 0 )
+    {
+        --dev->inject_open_fail_count;
+        return -16;
+    }
     *pcm_out = dev;
     return 0;
 }
@@ -168,6 +175,13 @@ light_ai::audio::PlaybackPcmOps make_mock_ops( MockPcmDevice& dev ) noexcept
     ops.writei = &mock_pcm_writei;
     ops.drop = &mock_pcm_drop;
     ops.drain = &mock_pcm_drain;
+    ops.now_ns = []( const void* const ctx ) noexcept -> int64_t {
+        if ( ctx == nullptr )
+        {
+            return 0LL;
+        }
+        return static_cast<const MockPcmDevice*>( ctx )->mock_now_ns;
+    };
     return ops;
 }
 
@@ -704,9 +718,10 @@ void test_voice_s2s_lifecycle_and_pacing( TestRun& t )
     CHECK( t, ctx.arbiter.state() == ArbiterState::Idle && ctx.next_playout_ns == 0LL );
     CHECK( t, oss_err.str().empty() );
 
+    const int closes_before_shutdown = dev.close_calls;
     shutdown_voice_s2s_context( ctx );
     shutdown_voice_s2s_context( ctx );
-    CHECK( t, !ctx.active && dev.close_calls == 1 );
+    CHECK( t, !ctx.active && dev.close_calls == closes_before_shutdown + 1 && dev.close_calls == dev.open_calls );
 }
 
 void test_voice_s2s_suppression_barge_in_and_busy( TestRun& t )
@@ -1449,6 +1464,49 @@ void test_voice_s2s_aec_barge_in_and_errors( TestRun& t )
     CHECK( t, !ctx.barge_in.last_telemetry.valid );
 }
 
+void test_voice_s2s_reopen_logging_and_recovery( TestRun& t )
+{
+    using namespace light_ai::audio;
+    MockPcmDevice dev {};
+    const PlaybackPcmOps pcm_ops = make_mock_ops( dev );
+    std::ostringstream log_out;
+    std::ostringstream log_err;
+    const Log log( log_out, log_err, Log::Level::Error );
+
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = false;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    VoiceS2sContext ctx {};
+    CHECK( t, init_voice_s2s_context( cfg, ctx, log, &pcm_ops ).ok() );
+
+    std::array<float, 240u> tone {};
+    tone.fill( 0.4f );
+    CHECK( t, ctx.arbiter.write_producer_b( tone.data(), tone.size(), 1000000000LL ).ok() );
+
+    // Fail open() across drain and the entire next phrase.
+    dev.inject_open_fail_count = 100;
+    CHECK( t, !ctx.arbiter.finish_producer_b( 1010000000LL ).ok() );
+    CHECK( t, log_err.str().find( "reopen failed" ) != std::string::npos );
+    CHECK( t, ctx.sink.is_open() && ctx.sink.reopen_pending() );
+    for ( int i = 0; i < 6; ++i )
+    {
+        dev.mock_now_ns += kPlaybackReopenBackoffNs;
+        CHECK( t, !ctx.arbiter.write_producer_b( tone.data(), tone.size(), dev.mock_now_ns ).ok() );
+    }
+    CHECK( t, ctx.arbiter.finish_producer_b( 1200000000LL ).ok() );
+
+    // Next phrase recovers once ALSA device is available again.
+    dev.inject_open_fail_count = 0;
+    const uint64_t frames_before = dev.total_frames_written.load( std::memory_order_relaxed );
+    CHECK( t, ctx.arbiter.write_producer_b( tone.data(), tone.size(), 1300000000LL ).ok() );
+    CHECK( t, ctx.arbiter.finish_producer_b( 1320000000LL ).ok() );
+    CHECK( t, dev.total_frames_written.load( std::memory_order_relaxed ) > frames_before );
+
+    shutdown_voice_s2s_context( ctx );
+}
+
 }  // namespace
 
 void test_companion_s2s( TestRun& t )
@@ -1468,6 +1526,7 @@ void test_companion_s2s( TestRun& t )
     test_voice_s2s_key_file_and_auth( t );
     test_voice_s2s_aec_wiring_and_drift( t );
     test_voice_s2s_aec_barge_in_and_errors( t );
+    test_voice_s2s_reopen_logging_and_recovery( t );
 }
 
 void test_companion_s2s_threads( TestRun& t )

@@ -862,8 +862,9 @@ Status init_voice_s2s_context( const VoiceDaemonConfig& cfg,
         return vst;
 
     const Status sst = ( ops_override != nullptr )
-                           ? ctx.sink.open( cfg.playback, *ops_override, &ctx.aec_ref_ring, &ctx.aec_ref_mu )
-                           : ctx.sink.open_system( cfg.playback, &ctx.aec_ref_ring, &ctx.aec_ref_mu );
+                           ? ctx.sink.open( cfg.playback, *ops_override, &ctx.aec_ref_ring, &ctx.aec_ref_mu, &log )
+                           : ctx.sink.open_system( cfg.playback, &ctx.aec_ref_ring, &ctx.aec_ref_mu,
+                                                   "libasound.so.2", &log );
     if ( !sst.ok() )
     {
         shutdown_voice_s2s_context( ctx );

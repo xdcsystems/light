@@ -5,13 +5,17 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <dlfcn.h>
+#include <exception>
 #include <mutex>
 #include <utility>
 
 #include "audio/alsa_playback.hpp"
+#include "core/log.hpp"
+#include "core/perf_clock.hpp"
 
 namespace light_ai::audio
 {
@@ -22,6 +26,7 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr int kMaxXrunRetries = 2;
 constexpr int kMaxTransientRetries = 8;
 constexpr int kMaxResumePolls = 16;
+constexpr int kMaxReopenRetries = 3;
 
 template <typename Fn>
 bool load_sym( void* const handle, const char* const name, Fn& out ) noexcept
@@ -101,6 +106,56 @@ bool ops_valid( const PlaybackPcmOps& ops ) noexcept
 {
     return ops.open != nullptr && ops.close != nullptr && ops.set_params != nullptr &&
            ops.prepare != nullptr && ops.writei != nullptr && ops.drop != nullptr && ops.drain != nullptr;
+}
+
+const char* open_and_configure_pcm( const PlaybackPcmOps& ops,
+                                    const AlsaPlaybackConfig& cfg,
+                                    const uint32_t req_channels,
+                                    const bool allow_stereo_fallback,
+                                    const bool do_prepare,
+                                    void*& pcm_out,
+                                    uint32_t& ch_out,
+                                    int& rc_out ) noexcept
+{
+    pcm_out = nullptr;
+    ch_out = req_channels;
+    rc_out = ops.open( ops.ctx, &pcm_out, cfg.device.c_str(), kSndPcmStreamPlayback, 0 );
+    if ( rc_out < 0 || pcm_out == nullptr )
+    {
+        pcm_out = nullptr;
+        return "snd_pcm_open";
+    }
+
+    uint32_t chosen_ch = req_channels;
+    int params_rc = ops.set_params( ops.ctx, pcm_out, kPlaybackFormatS16Le, kPlaybackAccessRwInterleaved, chosen_ch,
+                                    cfg.rate_hz, 1, cfg.latency_us );
+    if ( params_rc < 0 && chosen_ch == 1u && allow_stereo_fallback )
+    {
+        chosen_ch = 2u;
+        params_rc = ops.set_params( ops.ctx, pcm_out, kPlaybackFormatS16Le, kPlaybackAccessRwInterleaved, chosen_ch,
+                                    cfg.rate_hz, 1, cfg.latency_us );
+    }
+    if ( params_rc < 0 )
+    {
+        ops.close( ops.ctx, pcm_out );
+        pcm_out = nullptr;
+        rc_out = params_rc;
+        return "snd_pcm_set_params";
+    }
+    if ( do_prepare )
+    {
+        const int prep_rc = ops.prepare( ops.ctx, pcm_out );
+        if ( prep_rc < 0 )
+        {
+            ops.close( ops.ctx, pcm_out );
+            pcm_out = nullptr;
+            rc_out = prep_rc;
+            return "snd_pcm_prepare";
+        }
+    }
+    ch_out = chosen_ch;
+    rc_out = 0;
+    return nullptr;
 }
 
 Status validate_config( const AlsaPlaybackConfig& cfg ) noexcept
@@ -251,16 +306,18 @@ PlaybackPcmOps AlsaPlaybackLibHandle::make_ops() noexcept
 Status AlsaPlaybackSink::open( const AlsaPlaybackConfig& cfg,
                                const PlaybackPcmOps& ops,
                                AudioRing* const aec_ref_ring,
-                               light_ai::platform::PiMutex* const aec_ref_mu ) noexcept
+                               light_ai::platform::PiMutex* const aec_ref_mu,
+                               const Log* const log ) noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return open_locked( cfg, ops, aec_ref_ring, aec_ref_mu );
+    return open_locked( cfg, ops, aec_ref_ring, aec_ref_mu, log );
 }
 
 Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
                                       const PlaybackPcmOps& ops,
                                       AudioRing* const aec_ref_ring,
-                                      light_ai::platform::PiMutex* const aec_ref_mu ) noexcept
+                                      light_ai::platform::PiMutex* const aec_ref_mu,
+                                      const Log* const log ) noexcept
 {
     const Status v = validate_config( cfg );
     if ( !v.ok() )
@@ -273,24 +330,13 @@ Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
     }
 
     void* new_pcm = nullptr;
-    if ( ops.open( ops.ctx, &new_pcm, cfg.device.c_str(), kSndPcmStreamPlayback, 0 ) < 0 || new_pcm == nullptr )
-    {
-        return make_status( Errc::Failed, "alsa_playback: snd_pcm_open failed" );
-    }
-
     uint32_t chosen_ch = cfg.channels;
-    int params_rc = ops.set_params( ops.ctx, new_pcm, kPlaybackFormatS16Le, kPlaybackAccessRwInterleaved, chosen_ch,
-                                    cfg.rate_hz, 1, cfg.latency_us );
-    if ( params_rc < 0 && chosen_ch == 1u && cfg.allow_stereo_fallback )
+    int err_rc = 0;
+    const char* const fail_stage =
+        open_and_configure_pcm( ops, cfg, cfg.channels, cfg.allow_stereo_fallback, true, new_pcm, chosen_ch, err_rc );
+    if ( fail_stage != nullptr )
     {
-        chosen_ch = 2u;
-        params_rc = ops.set_params( ops.ctx, new_pcm, kPlaybackFormatS16Le, kPlaybackAccessRwInterleaved, chosen_ch,
-                                    cfg.rate_hz, 1, cfg.latency_us );
-    }
-    if ( params_rc < 0 || ops.prepare( ops.ctx, new_pcm ) < 0 )
-    {
-        ops.close( ops.ctx, new_pcm );
-        return make_status( Errc::Failed, "alsa_playback: snd_pcm_set_params/prepare failed" );
+        return make_status( Errc::Failed, "alsa_playback: snd_pcm_open/set_params/prepare failed" );
     }
 
     close_pcm_locked();
@@ -302,6 +348,12 @@ Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
     pcm_ = new_pcm;
     aec_ref_ring_ = aec_ref_ring;
     aec_ref_mu_ = aec_ref_mu;
+    log_ = log;
+    saved_cfg_ = cfg;
+    reopen_pending_ = false;
+    reopen_failures_ = 0;
+    has_reopen_backoff_ = false;
+    last_reopen_fail_ns_ = 0LL;
     active_channels_ = chosen_ch;
     fade_samples_ = cfg.fade_samples;
     fade_curve_ = cfg.fade_curve;
@@ -314,7 +366,8 @@ Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
 Status AlsaPlaybackSink::open_system( const AlsaPlaybackConfig& cfg,
                                       AudioRing* const aec_ref_ring,
                                       light_ai::platform::PiMutex* const aec_ref_mu,
-                                      const char* const soname ) noexcept
+                                      const char* const soname,
+                                      const Log* const log ) noexcept
 {
     const Status v = validate_config( cfg );
     if ( !v.ok() )
@@ -332,7 +385,7 @@ Status AlsaPlaybackSink::open_system( const AlsaPlaybackConfig& cfg,
     close_pcm_locked();
     owned_lib_.unload();
     owned_lib_.swap( tmp_lib );
-    const Status st = open_locked( cfg, owned_lib_.make_ops(), aec_ref_ring, aec_ref_mu );
+    const Status st = open_locked( cfg, owned_lib_.make_ops(), aec_ref_ring, aec_ref_mu, log );
     if ( !st.ok() )
     {
         owned_lib_.unload();
@@ -364,8 +417,104 @@ void AlsaPlaybackSink::close_pcm_locked() noexcept
     ops_ = {};
     aec_ref_ring_ = nullptr;
     aec_ref_mu_ = nullptr;
+    log_ = nullptr;
+    saved_cfg_ = {};
+    reopen_pending_ = false;
+    reopen_failures_ = 0;
+    has_reopen_backoff_ = false;
+    last_reopen_fail_ns_ = 0LL;
     reset_stream_state_locked();
     barge_in_latched_.store( false, std::memory_order_release );
+}
+
+void AlsaPlaybackSink::log_reopen_error_locked( const char* const stage, const int rc ) const noexcept
+{
+    if ( log_ == nullptr )
+    {
+        return;
+    }
+    try
+    {
+        log_->error() << "alsa_playback: reopen failed at " << stage << " rc=" << rc
+                      << " attempt=" << reopen_failures_ << "/" << kMaxReopenRetries << "\n";
+    }
+    catch ( const std::exception& )
+    {
+        // Keep noexcept guarantee if a synchronous test ostream throws.
+    }
+}
+
+int64_t AlsaPlaybackSink::mono_now_ns_locked() const noexcept
+{
+    if ( ops_.now_ns != nullptr )
+    {
+        return ops_.now_ns( ops_.ctx );
+    }
+    return std::chrono::duration_cast<std::chrono::nanoseconds>( PerfClock::now().time_since_epoch() ).count();
+}
+
+void AlsaPlaybackSink::reset_reopen_budget_locked() noexcept
+{
+    reopen_failures_ = 0;
+    has_reopen_backoff_ = false;
+    last_reopen_fail_ns_ = 0LL;
+}
+
+bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
+{
+    if ( !ops_valid( ops_ ) || saved_cfg_.device.empty() )
+    {
+        return false;
+    }
+    if ( pcm_ != nullptr )
+    {
+        ops_.close( ops_.ctx, pcm_ );
+        pcm_ = nullptr;
+    }
+    if ( reopen_failures_ >= kMaxReopenRetries )
+    {
+        reopen_pending_ = true;
+        return false;
+    }
+    void* new_pcm = nullptr;
+    uint32_t chosen_ch = active_channels_;
+    int err_rc = 0;
+    const char* const fail_stage =
+        open_and_configure_pcm( ops_, saved_cfg_, active_channels_, false, false, new_pcm, chosen_ch, err_rc );
+    if ( fail_stage != nullptr )
+    {
+        reopen_pending_ = true;
+        ++reopen_failures_;
+        has_reopen_backoff_ = apply_backoff;
+        last_reopen_fail_ns_ = apply_backoff ? mono_now_ns_locked() : 0LL;
+        log_reopen_error_locked( fail_stage, err_rc );
+        return false;
+    }
+    pcm_ = new_pcm;
+    reopen_pending_ = false;
+    reset_reopen_budget_locked();
+    return true;
+}
+
+void AlsaPlaybackSink::try_reopen_if_pending_locked() noexcept
+{
+    if ( barge_in_latched_.load( std::memory_order_acquire ) || pcm_ != nullptr || !reopen_pending_ )
+    {
+        return;
+    }
+    if ( reopen_failures_ >= kMaxReopenRetries )
+    {
+        return;
+    }
+    if ( has_reopen_backoff_ )
+    {
+        const int64_t now_ns = mono_now_ns_locked();
+        if ( now_ns >= last_reopen_fail_ns_ && ( now_ns - last_reopen_fail_ns_ ) < kPlaybackReopenBackoffNs )
+        {
+            return;
+        }
+    }
+    static_cast<void>( reopen_pcm_locked( true ) );
 }
 
 void AlsaPlaybackSink::close() noexcept
@@ -420,7 +569,7 @@ bool AlsaPlaybackSink::recover_suspend_locked( const bool allow_during_barge_in 
             }
         }
     }
-    return ops_.prepare( ops_.ctx, pcm_ ) >= 0;
+    return reopen_pcm_locked( true );
 }
 
 bool AlsaPlaybackSink::handle_write_error_locked( const long rc,
@@ -441,7 +590,7 @@ bool AlsaPlaybackSink::handle_write_error_locked( const long rc,
     {
         ++xrun_retries;
         ++xrun_count_;
-        return ops_.prepare( ops_.ctx, pcm_ ) >= 0;
+        return reopen_pcm_locked( true );
     }
     if ( rc == -ESTRPIPE && xrun_retries < kMaxXrunRetries )
     {
@@ -575,6 +724,7 @@ Status AlsaPlaybackSink::write_24k_float( const float* const pcm_24k, const std:
     if ( count == 0u )
     {
         const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+        try_reopen_if_pending_locked();
         return check_writable_locked();
     }
 
@@ -587,6 +737,7 @@ Status AlsaPlaybackSink::write_24k_float( const float* const pcm_24k, const std:
         }
         const std::size_t chunk = std::min( kPlaybackMaxChunk24k, count - offset );
         const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+        try_reopen_if_pending_locked();
         const Status ready = check_writable_locked();
         if ( !ready.ok() )
         {
@@ -615,14 +766,19 @@ Status AlsaPlaybackSink::drain() noexcept
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     if ( pcm_ == nullptr )
     {
+        if ( reopen_pending_ )
+        {
+            reset_reopen_budget_locked();
+            reset_stream_state_locked();
+        }
         return make_status( Errc::Failed, "alsa_playback: sink not open" );
     }
     const int drain_rc = ops_.drain( ops_.ctx, pcm_ );
-    const int prep_rc = ops_.prepare( ops_.ctx, pcm_ );
+    const bool reopen_ok = ( pcm_ != nullptr ) ? reopen_pcm_locked( false ) : false;
     reset_stream_state_locked();
-    if ( drain_rc < 0 || prep_rc < 0 )
+    if ( drain_rc < 0 || !reopen_ok )
     {
-        return make_status( Errc::Failed, "alsa_playback: drain/prepare failed" );
+        return make_status( Errc::Failed, "alsa_playback: drain/reopen failed" );
     }
     return {};
 }
@@ -638,9 +794,19 @@ bool AlsaPlaybackSink::write_fade_silence_drain_locked( const uint32_t fade_len,
         st = write_pcm_frames_locked( silence_48k_buf_.data(), chunk, false, true );
         rem -= chunk;
     }
-    const int drain_rc = st.ok() ? ops_.drain( ops_.ctx, pcm_ ) : 0;
-    const int drop_rc = ops_.drop( ops_.ctx, pcm_ );
-    return st.ok() && drain_rc >= 0 && drop_rc >= 0;
+    if ( st.ok() )
+    {
+        const int drain_rc = ops_.drain( ops_.ctx, pcm_ );
+        if ( drain_rc >= 0 )
+        {
+            return true;
+        }
+    }
+    if ( pcm_ != nullptr )
+    {
+        static_cast<void>( ops_.drop( ops_.ctx, pcm_ ) );
+    }
+    return false;
 }
 
 bool AlsaPlaybackSink::try_rewind_fade_locked( bool& ok_out ) noexcept
@@ -697,6 +863,11 @@ Status AlsaPlaybackSink::barge_in_abort() noexcept
     if ( pcm_ == nullptr )
     {
         barge_in_latched_.store( false, std::memory_order_release );
+        if ( reopen_pending_ )
+        {
+            reset_reopen_budget_locked();
+            reset_stream_state_locked();
+        }
         return make_status( Errc::Failed, "alsa_playback: sink not open" );
     }
     // Re-latch under mx_ in case a concurrent clear_barge_in() raced between the store above and lock().
@@ -706,18 +877,14 @@ Status AlsaPlaybackSink::barge_in_abort() noexcept
     bool fade_ok = false;
     if ( !try_rewind_fade_locked( fade_ok ) )
     {
-        const int drop1_rc = ops_.drop( ops_.ctx, pcm_ );
-        const int prep1_rc = ops_.prepare( ops_.ctx, pcm_ );
-        build_fade_ramp( last_sample_48k_, fade_samples_, fade_curve_, fade_48k_buf_.data() );
-        const bool io_ok = write_fade_silence_drain_locked( fade_samples_, kPlaybackDrainSilenceTotalFrames );
-        fade_ok = drop1_rc >= 0 && prep1_rc >= 0 && io_ok;
+        fade_ok = ops_.drop( ops_.ctx, pcm_ ) >= 0;
     }
-    const int prep_rc = ops_.prepare( ops_.ctx, pcm_ );
+    const bool reopen_ok = reopen_pcm_locked( false );
     reset_stream_state_locked();
 
-    if ( !fade_ok || prep_rc < 0 )
+    if ( !fade_ok || !reopen_ok )
     {
-        return make_status( Errc::Failed, "alsa_playback: barge-in fade/drop/prepare failed" );
+        return make_status( Errc::Failed, "alsa_playback: barge-in fade/drop/reopen failed" );
     }
     return {};
 }
@@ -726,12 +893,32 @@ void AlsaPlaybackSink::clear_barge_in() noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     barge_in_latched_.store( false, std::memory_order_release );
+    if ( reopen_pending_ )
+    {
+        reset_reopen_budget_locked();
+    }
+}
+
+void AlsaPlaybackSink::reset_reopen_budget() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+    if ( reopen_pending_ )
+    {
+        reset_reopen_budget_locked();
+        reset_stream_state_locked();
+    }
 }
 
 bool AlsaPlaybackSink::is_open() const noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return pcm_ != nullptr;
+    return pcm_ != nullptr || reopen_pending_;
+}
+
+bool AlsaPlaybackSink::reopen_pending() const noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+    return reopen_pending_;
 }
 
 uint32_t AlsaPlaybackSink::active_channels() const noexcept

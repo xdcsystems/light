@@ -204,6 +204,7 @@ Status VoiceProducerArbiter::finish_producer_a( const int64_t now_ns ) noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> io_lk( sink_io_mu_ );
     AlsaPlaybackSink* sink = nullptr;
+    bool reset_only = false;
     {
         const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
         if ( sink_ == nullptr )
@@ -212,9 +213,18 @@ Status VoiceProducerArbiter::finish_producer_a( const int64_t now_ns ) noexcept
         }
         if ( state_ != ArbiterState::PlayingA )
         {
-            return {};
+            if ( state_ != ArbiterState::Idle )
+            {
+                return {};
+            }
+            reset_only = true;
         }
         sink = sink_;
+    }
+    if ( reset_only )
+    {
+        sink->reset_reopen_budget();
+        return {};
     }
 
     const Status st = sink->drain();
@@ -310,6 +320,7 @@ Status VoiceProducerArbiter::finish_producer_b( const int64_t now_ns ) noexcept
     const std::lock_guard<light_ai::platform::PiMutex> io_lk( sink_io_mu_ );
     AlsaPlaybackSink* sink = nullptr;
     uint64_t epoch = 0uLL;
+    bool reset_only = false;
     {
         const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
         if ( sink_ == nullptr )
@@ -318,10 +329,19 @@ Status VoiceProducerArbiter::finish_producer_b( const int64_t now_ns ) noexcept
         }
         if ( state_ != ArbiterState::PlayingB )
         {
-            return {};
+            if ( state_ != ArbiterState::Idle )
+            {
+                return {};
+            }
+            reset_only = true;
         }
         epoch = b_epoch_.load( std::memory_order_acquire );
         sink = sink_;
+    }
+    if ( reset_only )
+    {
+        sink->reset_reopen_budget();
+        return {};
     }
 
     const Status st = sink->drain();
