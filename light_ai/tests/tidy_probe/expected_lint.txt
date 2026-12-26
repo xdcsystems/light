@@ -8,6 +8,11 @@ modules/piper_worker/bad_inc.cpp:2: piper-isolation: core/log.hpp -- modules/pip
 modules/probe/framing.hpp:3: include-order: cstdint -- system and SDK headers first, project headers last
 src/cyrillic.cpp:1: no-cyrillic -- Cyrillic characters (U+0400..U+04FF) are forbidden in tracked files (U7)
 src/evo_leak.cpp:1: no-evolution-leak -- evolution/ and orchestrator_evolution are restricted to modules/seed_evolve/
+src/process.cpp:5: child-process: fork -- the runtime spawns no process: services are long-lived and talk over IPC (CONTRIBUTING, Long-lived)
+src/process.cpp:6: child-process: execvp -- the runtime spawns no process: services are long-lived and talk over IPC (CONTRIBUTING, Long-lived)
+src/process.cpp:7: child-process: system -- the runtime spawns no process: services are long-lived and talk over IPC (CONTRIBUTING, Long-lived)
+src/process.cpp:8: child-process: popen -- the runtime spawns no process: services are long-lived and talk over IPC (CONTRIBUTING, Long-lived)
+src/process.cpp:9: child-process: posix_spawn -- the runtime spawns no process: services are long-lived and talk over IPC (CONTRIBUTING, Long-lived)
 src/sdk.cpp:2: sdk-include: rga/im2d.h -- use the vendor librga headers (<im2d.h>, <rga.h>), not the distro rga/
 src/sdk.cpp:3: sdk-include: rk_mpi.h -- use <rockchip/...>
 src/sdk.cpp:4: sdk-include: mpp_frame.h -- use <rockchip/...>

@@ -11,6 +11,7 @@
 #   polling-sleep      every sleep / yield call in src/, include/, the first-party modules and externals/biocore/ (not in
 #                      tests/, tools/): threads block on an event; the allowed sleeps are in the allowlist
 #   bare-thread        std::thread, std::jthread, std::async, pthread_create there: use JoiningThread or StackThread
+#   child-process      fork, exec*, posix_spawn, popen, system there: services are long-lived, nothing is spawned
 #   piper-isolation    forbids #include from light_ai include/ inside modules/piper_worker/ except "core/piper_framing.hpp"
 # Allowlist: <root>/scripts/rules_allow.txt, one line per allowed finding: "<path> <rule> [<detail>]".
 # Exit 0 clean, 1 findings, 2 usage.
@@ -67,6 +68,8 @@ PIPER_DOMAINS = (
 SLEEP = re.compile(r'\b(sleep_for|sleep_until|usleep|nanosleep|clock_nanosleep|sched_yield)\s*\('
                    r'|\bthis_thread\s*::\s*(yield)\s*\(|(?<!\w)::\s*(sleep)\s*\(')
 THREAD = re.compile(r'\bstd\s*::\s*(thread|jthread|async)\b(?!\s*::)|\b(pthread_create)\s*\(')
+PROCESS = re.compile(r'(?<![\w.>])(?:::\s*|std\s*::\s*)?'
+                     r'(fork|vfork|execve?|execvpe?|execveat|execlp?|execle|posix_spawnp?|popen|system)\s*\(')
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 findings = []  # (path, line, rule, detail, message)
@@ -117,6 +120,9 @@ def check_threads(rel, n, text):
     for m in THREAD.finditer(code):
         add(rel, n, "bare-thread", next(g for g in m.groups() if g),
             "use JoiningThread or StackThread, started once (CONTRIBUTING, Long-lived threads)")
+    for m in PROCESS.finditer(code):
+        add(rel, n, "child-process", m.group(1),
+            "the runtime spawns no process: services are long-lived and talk over IPC (CONTRIBUTING, Long-lived)")
 
 
 def check_file(rel, path):
