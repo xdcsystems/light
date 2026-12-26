@@ -425,7 +425,7 @@ namespace training
         refresh_session_weight_stats( out );
     }
 
-    inline ::sys::GuardPollOutcome poll_session_guard( SessionGuardContext& ctx ) noexcept
+    inline ::sys::GuardPollOutcome poll_session_guard( const SessionGuardContext& ctx ) noexcept
     {
         if ( ctx.guard_reader == nullptr )
         {
@@ -683,6 +683,41 @@ namespace training
                                        reinterpret_cast<const uint8_t*>( text.data() ), text.size(), out_card_path );
     }
 
+    inline Status poll_phase0_export_guard_or_abort( const TrialStepHook* const step_hook,
+                                                     const std::string& audit_path,
+                                                     core::AuditLog* const log_ptr,
+                                                     light_ai::platform::AuditFileSink* const sink_ptr,
+                                                     core::AuditLog& audit_log,
+                                                     light_ai::platform::AuditFileSink& audit_sink,
+                                                     SessionGuardContext& guard_ctx,
+                                                     const char* const stage_msg )
+    {
+        if ( invoke_step_stop_hook( step_hook ) )
+        {
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitSignalStop, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
+            finalize_session_telemetry( guard_ctx, false );
+            return make_status( Errc::Lost, stage_msg );
+        }
+        uint32_t guard_reason = 0u;
+        const TrialGuardAction gact = invoke_pre_step_guard_hook( step_hook, guard_reason );
+        if ( gact == TrialGuardAction::SignalStop )
+        {
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitSignalStop, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
+            finalize_session_telemetry( guard_ctx, false );
+            return make_status( Errc::Lost, stage_msg );
+        }
+        if ( gact == TrialGuardAction::HoldAbort )
+        {
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitGuardAbort, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
+            finalize_session_telemetry( guard_ctx, false );
+            return make_status( Errc::BlowUpDetected, abort_reason_name( AbortReason::GuardSafeHold ) );
+        }
+        return {};
+    }
+
     inline Status export_phase0_candidate_and_finalize( const std::string& candidate_dir,
                                                         const std::string& audit_path,
                                                         const TrainingConfig& cfg,
@@ -701,12 +736,12 @@ namespace training
                                                         const UnlinkFn unlink_fn = nullptr )
     {
         invoke_post_step_hook( step_hook );
-        if ( invoke_step_stop_hook( step_hook ) )
+        const Status g_pre = poll_phase0_export_guard_or_abort(
+            step_hook, audit_path, log_ptr, sink_ptr, audit_log, audit_sink, guard_ctx,
+            "signal stop before candidate export" );
+        if ( !g_pre.ok() )
         {
-            (void) record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitSignalStop, 0u );
-            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
-            finalize_session_telemetry( guard_ctx, false );
-            return make_status( Errc::Lost, "signal stop before candidate export" );
+            return g_pre;
         }
         if ( base_gen == std::numeric_limits<uint64_t>::max() )
         {
@@ -727,6 +762,13 @@ namespace training
             return xst;
         }
         invoke_post_step_hook( step_hook );
+        const Status g_ck = poll_phase0_export_guard_or_abort(
+            step_hook, audit_path, log_ptr, sink_ptr, audit_log, audit_sink, guard_ctx,
+            "signal stop before CheckpointSaved" );
+        if ( !g_ck.ok() )
+        {
+            return g_ck;
+        }
         const uint32_t out_crc = core::crc32c( out_bytes.data(), out_bytes.size() );
         const Status ck_st = record_checkpoint_saved_audit( log_ptr, sink_ptr, now_ns, next_gen, 0uLL, out_crc );
         if ( !ck_st.ok() )
@@ -736,6 +778,13 @@ namespace training
             return ck_st;
         }
         invoke_post_step_hook( step_hook );
+        const Status g_wr = poll_phase0_export_guard_or_abort(
+            step_hook, audit_path, log_ptr, sink_ptr, audit_log, audit_sink, guard_ctx,
+            "signal stop before write_candidate_atomic" );
+        if ( !g_wr.ok() )
+        {
+            return g_wr;
+        }
         const std::string cand_fname = build_phase0_candidate_filename( next_gen );
         const Status wst =
             write_candidate_atomic( candidate_dir, cand_fname, out_bytes.data(), out_bytes.size(), out_cand_path );

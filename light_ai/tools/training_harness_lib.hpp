@@ -1149,6 +1149,41 @@ namespace training
         return evaluate_hard_abort( sample, cfg );
     }
 
+    inline void sleep_progress_post_step_cb( const void* const ctx_void ) noexcept
+    {
+        invoke_post_step_hook( static_cast<const TrialStepHook*>( ctx_void ) );
+    }
+
+    inline Status poll_phase0_post_loop_guard( const TrialStepHook* const step_hook,
+                                               biocore::CpuNeonFp64Backend& backend,
+                                               const std::vector<uint8_t>& backup_bytes,
+                                               const uint64_t base_generation_id,
+                                               core::AuditLog* const audit_log,
+                                               TrainingSummary& out_summary,
+                                               const char* const stop_msg )
+    {
+        if ( invoke_step_stop_hook( step_hook ) )
+        {
+            out_summary.signal_stopped = true;
+            return make_status( Errc::Lost, stop_msg );
+        }
+        uint32_t guard_reason = 0u;
+        const TrialGuardAction gact = invoke_pre_step_guard_hook( step_hook, guard_reason );
+        if ( gact == TrialGuardAction::SignalStop )
+        {
+            out_summary.signal_stopped = true;
+            return make_status( Errc::Lost, stop_msg );
+        }
+        if ( gact == TrialGuardAction::HoldAbort )
+        {
+            out_summary.abort_reason = AbortReason::GuardSafeHold;
+            out_summary.rolled_back = execute_hard_abort_rollback(
+                backend, backup_bytes, base_generation_id, AbortReason::GuardSafeHold, audit_log ).ok();
+            return make_status( Errc::BlowUpDetected, abort_reason_name( AbortReason::GuardSafeHold ) );
+        }
+        return {};
+    }
+
     inline Status run_post_sensory_sleep( const TrainingConfig& cfg,
                                           biocore::BioEngine& engine,
                                           biocore::CpuNeonFp64Backend& backend,
@@ -1160,13 +1195,15 @@ namespace training
     {
         for ( uint32_t sc = 0u; sc < cfg.run_sleep_cycles; ++sc )
         {
-            if ( invoke_step_stop_hook( step_hook ) )
+            const Status pre_g = poll_phase0_post_loop_guard(
+                step_hook, backend, backup_bytes, base_generation_id, audit_log, out_summary,
+                "signal stop before Phase 0 sleep" );
+            if ( !pre_g.ok() )
             {
-                out_summary.signal_stopped = true;
-                return make_status( Errc::Lost, "signal stop before Phase 0 sleep" );
+                return pre_g;
             }
             invoke_post_step_hook( step_hook );
-            const Status slst = engine.run_sleep_consolidation();
+            const Status slst = engine.run_sleep_consolidation( nullptr, nullptr, &sleep_progress_post_step_cb, step_hook );
             if ( !slst.ok() )
             {
                 out_summary.abort_reason = AbortReason::NanOrInvariant;
@@ -1176,10 +1213,12 @@ namespace training
             }
             ++out_summary.sleep_cycles_completed;
             invoke_post_step_hook( step_hook );
-            if ( invoke_step_stop_hook( step_hook ) )
+            const Status post_g = poll_phase0_post_loop_guard(
+                step_hook, backend, backup_bytes, base_generation_id, audit_log, out_summary,
+                "signal stop during Phase 0 sleep" );
+            if ( !post_g.ok() )
             {
-                out_summary.signal_stopped = true;
-                return make_status( Errc::Lost, "signal stop during Phase 0 sleep" );
+                return post_g;
             }
         }
         if ( !verify_grn_matrix_bounds( backend ) )
@@ -1202,12 +1241,9 @@ namespace training
             return make_status( Errc::BlowUpDetected, abort_reason_name( out_summary.abort_reason ) );
         }
         invoke_post_step_hook( step_hook );
-        if ( invoke_step_stop_hook( step_hook ) )
-        {
-            out_summary.signal_stopped = true;
-            return make_status( Errc::Lost, "signal stop after Phase 0 sleep" );
-        }
-        return {};
+        return poll_phase0_post_loop_guard(
+            step_hook, backend, backup_bytes, base_generation_id, audit_log, out_summary,
+            "signal stop after Phase 0 sleep" );
     }
 
     inline Status export_bion_v15_checked( const biocore::CpuNeonFp64Backend& backend,
@@ -1445,10 +1481,11 @@ namespace training
             return make_status( Errc::BlowUpDetected, abort_reason_name( AbortReason::AcceptanceGate ) );
         }
         invoke_post_step_hook( step_hook );
-        if ( invoke_step_stop_hook( step_hook ) )
+        const Status post_gate_g = poll_phase0_post_loop_guard(
+            step_hook, backend, backup_bytes, base_generation_id, audit_log, out_summary, "signal stop" );
+        if ( !post_gate_g.ok() )
         {
-            out_summary.signal_stopped = true;
-            return make_status( Errc::Lost, "signal stop" );
+            return post_gate_g;
         }
         return run_post_sensory_sleep( cfg, engine, backend, backup_bytes, base_generation_id, audit_log, out_summary, step_hook );
     }

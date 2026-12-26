@@ -62,6 +62,7 @@ namespace biocore
         using PhaseHook = void ( * )( SleepPhase, void* ) noexcept;
         // Optional post-phase-capture gate: returns false to refuse sleep immediately after phase_ leaves kIdle.
         using SleepAllowFn = bool ( * )( const void* ) noexcept;
+        using SleepProgressFn = void ( * )( const void* ) noexcept;
 
         struct BioEngineShadow
         {
@@ -177,6 +178,10 @@ namespace biocore
             // breach, Errc::Failed before init().
             Status run_sleep_consolidation() noexcept;
             Status run_sleep_consolidation( SleepAllowFn allow_fn, const void* allow_ctx ) noexcept;
+            Status run_sleep_consolidation( SleepAllowFn allow_fn,
+                                            const void* allow_ctx,
+                                            SleepProgressFn progress_fn,
+                                            const void* progress_ctx ) noexcept;
             // Non-blocking snapshot of live synapse weights and active flags under commit_mutex_ (zero heap).
             // Returns false without mutating outputs when commit_mutex_ is busy, uninitialized, or buffers are null.
             bool try_snapshot_synapse_weights( double* out_weights,
@@ -217,7 +222,7 @@ namespace biocore
             Status sleep_phase_b_neurogenesis() noexcept;
             Status sleep_phase_b_rebase_ions() noexcept;
             Status sleep_phase_c_commit() noexcept;
-            Status run_phases() noexcept;
+            Status run_phases( SleepProgressFn progress_fn, const void* progress_ctx ) noexcept;
 
             Status check_horizon_gate( uint32_t fused_k, double dt_ms ) const noexcept;
             Status validate_step_preconditions( const FastStepConfig& cfg ) const noexcept;

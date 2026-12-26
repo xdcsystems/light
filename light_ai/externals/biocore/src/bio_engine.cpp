@@ -794,33 +794,44 @@ namespace biocore
             return {};
         }
 
-        Status BioEngine::run_phases() noexcept
+        Status BioEngine::run_phases( const SleepProgressFn progress_fn, const void* const progress_ctx ) noexcept
         {
+            const auto notify = [progress_fn, progress_ctx]() noexcept {
+                if ( progress_fn != nullptr )
+                {
+                    progress_fn( progress_ctx );
+                }
+            };
             const Status a = sleep_phase_a_pause();
             if ( !a.ok() )
             {
                 return a;
             }
+            notify();
             const Status p = sleep_phase_b_prune();
             if ( !p.ok() )
             {
                 return p;
             }
+            notify();
             const Status g = sleep_phase_b_neurogenesis();
             if ( !g.ok() )
             {
                 return g;
             }
+            notify();
             const Status s = sleep_phase_b_sprout();
             if ( !s.ok() )
             {
                 return s;
             }
+            notify();
             const Status r = sleep_phase_b_rebase_ions();
             if ( !r.ok() )
             {
                 return r;
             }
+            notify();
             return sleep_phase_c_commit();
         }
 
@@ -899,6 +910,14 @@ namespace biocore
 
         Status BioEngine::run_sleep_consolidation( const SleepAllowFn allow_fn, const void* const allow_ctx ) noexcept
         {
+            return run_sleep_consolidation( allow_fn, allow_ctx, nullptr, nullptr );
+        }
+
+        Status BioEngine::run_sleep_consolidation( const SleepAllowFn allow_fn,
+                                                   const void* const allow_ctx,
+                                                   const SleepProgressFn progress_fn,
+                                                   const void* const progress_ctx ) noexcept
+        {
             SleepPhase expected = SleepPhase::kIdle;
             if ( !phase_.compare_exchange_strong( expected, SleepPhase::kPausing,
                                                   std::memory_order_seq_cst, std::memory_order_acquire ) )
@@ -930,7 +949,7 @@ namespace biocore
                 last_run_logged_delta_ = false;
                 last_delta_mol_.fill( 0.0 );
             }
-            const Status st = run_phases();
+            const Status st = run_phases( progress_fn, progress_ctx );
             phase_.store( SleepPhase::kIdle, std::memory_order_release );
             return st;
         }

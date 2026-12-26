@@ -250,15 +250,21 @@ namespace
                                     core::AuditLog& audit_log,
                                     light_ai::platform::AuditFileSink& audit_sink,
                                     const Status& gst,
-                                    const training::SessionGuardContext& guard_ctx )
+                                    const training::SessionGuardContext& guard_ctx,
+                                    const bool write_abort_audit )
     {
-        (void) training::finalize_audit_sink_file( audit_path, audit_log, audit_sink );
-        std::cerr << "training_harness: guard/telemetry setup error: " << gst.what() << "\n";
+        int rc = guard_ctx.guard_latched ? training::kTrialExitGuardAbort : kExitError;
         if ( gst.code() == Errc::Lost )
         {
-            return training::kTrialExitSignalStop;
+            rc = training::kTrialExitSignalStop;
         }
-        return guard_ctx.guard_latched ? training::kTrialExitGuardAbort : kExitError;
+        if ( write_abort_audit && !audit_path.empty() )
+        {
+            static_cast<void>( training::record_abort_audit( &audit_log, &audit_sink, 0uLL, rc, 0u ) );
+        }
+        static_cast<void>( training::finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
+        std::cerr << "training_harness: guard/telemetry setup error: " << gst.what() << "\n";
+        return rc;
     }
 
     void emit_leftover_artifact_warnings( const std::string& candidate_path, const std::string& card_path )
@@ -301,7 +307,7 @@ namespace
             cli, cfg, backend, base_gen, 0uLL, false, sig_guard, guard_reader, telem_pub, guard_ctx );
         if ( !gst.ok() )
         {
-            return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx );
+            return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx, true );
         }
         const training::TrialStepHook step_hook = training::make_session_step_hook( guard_ctx, guard_ctx );
         training::TrainingSummary summary {};
@@ -339,6 +345,12 @@ namespace
             {
                 std::cerr << "training_harness: stopped by signal before candidate export (no candidate written)\n";
                 return training::kTrialExitSignalStop;
+            }
+            if ( guard_ctx.guard_latched )
+            {
+                static_cast<void>( backend.import_bion_v15( input_bytes.data(), input_bytes.size() ) );
+                std::cerr << "training_harness: guard safe-hold before candidate export (rolled back, no candidate written)\n";
+                return training::kTrialExitGuardAbort;
             }
             std::cerr << "training_harness: candidate error: " << cst.what() << "\n";
             emit_leftover_artifact_warnings( cand_path, card_path );
@@ -391,7 +403,7 @@ namespace
             cli, cfg, backend, base_gen, lesson.header.lesson_seq, guard_req, sig_guard, guard_reader, telem_pub, guard_ctx );
         if ( !gst.ok() )
         {
-            return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx );
+            return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx, false );
         }
 
         training::LessonHarnessRequest req {};

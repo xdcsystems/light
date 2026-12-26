@@ -122,7 +122,7 @@ namespace
                 return false;
             }
             void* const p = ::mmap( nullptr, box_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0 );
-            if ( p == MAP_FAILED )
+            if ( p == reinterpret_cast<void*>( -1 ) )
             {
                 close();
                 return false;
@@ -186,7 +186,7 @@ namespace
         }
         void* const p = ::mmap( nullptr, sizeof( ipc::SeqlockBox<ipc::TelemetrySnapshotShm> ), PROT_READ, MAP_SHARED, fd, 0 );
         (void) ::close( fd );
-        if ( p == MAP_FAILED )
+        if ( p == reinterpret_cast<void*>( -1 ) )
         {
             return false;
         }
@@ -202,6 +202,7 @@ namespace
         TestGuardShmWriter* writer = nullptr;
         uint32_t calls = 0u;
         uint32_t flip_at_step = 0u;
+        uint32_t observe_calls = 0u;
     };
 
     training::TrialGuardAction flip_hold_pre_step_cb( void* const ctx_void, uint32_t& out_reason ) noexcept
@@ -231,9 +232,10 @@ namespace
 
     void flip_hold_observe_cb( const training::TrialStepTelemetry& obs, void* const ctx_void ) noexcept
     {
-        const auto* const fc = static_cast<const FlipHoldBeforeRewardCtx*>( ctx_void );
+        auto* const fc = static_cast<FlipHoldBeforeRewardCtx*>( ctx_void );
         if ( ( fc != nullptr ) && ( fc->guard_ctx != nullptr ) )
         {
+            ++fc->observe_calls;
             training::session_step_observe_cb( obs, fc->guard_ctx );
         }
     }
@@ -363,7 +365,7 @@ namespace
         uint32_t lcrc = 0u;
         CHECK( t, sink.open( ( tmp_dir / "t8_audit.bin" ).string(), lseq, lcrc ).ok() );
 
-        FlipHoldBeforeRewardCtx fctx { &ctx, &writer, 0u, 100u };
+        FlipHoldBeforeRewardCtx fctx { &ctx, &writer, 0u, 100u, 0u };
         const training::TrialStepHook hold_hook { nullptr, nullptr, &flip_hold_pre_step_cb, &flip_hold_observe_cb, &fctx };
 
         training::LessonHarnessRequest req {};
@@ -382,6 +384,7 @@ namespace
         CHECK_EQ( t, res.trial_summary.nonzero_rewards, 0uLL );
         CHECK_EQ( t, res.trial_summary.slow_stdp_passes, 0uLL );
         CHECK( t, res.trial_summary.rewards_rejected >= 1uLL );
+        CHECK( t, fctx.observe_calls >= 1u );
         CHECK_EQ( t, res.trial_summary.w_curr_hash_after, res.trial_summary.w_curr_hash_before );
         CHECK_EQ( t, res.trial_summary.w_late_hash_after, res.trial_summary.w_late_hash_before );
         CHECK( t, !res.candidate_written );
@@ -950,7 +953,7 @@ namespace
         std::filesystem::remove_all( tmp_dir, ec );
     }
 
-    // Entry 067 #3: post-sleep lesson weight drift exceeding 0.05 (T15) aborts with exit 14 and no candidate.
+    // Entry 067 #3: post-sleep lesson weight drift exceeding 0.05 (T15) aborts with exit 15 and no candidate.
     void check_entry067_post_sleep_lesson_weight_drift_cap( TestRun& t )
     {
         std::vector<uint8_t> seed_bytes;
@@ -1214,6 +1217,279 @@ namespace
         static_cast<void>( audit_sink.close() );
         std::filesystem::remove_all( tmp_dir, ec );
     }
+
+    struct PostStepFlipGuardCtx
+    {
+        training::SessionGuardContext* guard_ctx = nullptr;
+        TestGuardShmWriter* writer = nullptr;
+        uint32_t post_calls = 0u;
+        uint32_t flip_on_post_call = 1u;
+        bool flip_to_stale = false;
+    };
+
+    bool post_flip_stop_cb( const void* const ctx_void ) noexcept
+    {
+        const auto* const fc = static_cast<const PostStepFlipGuardCtx*>( ctx_void );
+        return ( fc != nullptr ) && ( fc->guard_ctx != nullptr ) &&
+               training::session_guard_stop_cb( fc->guard_ctx );
+    }
+
+    training::TrialGuardAction post_flip_guard_cb( void* const ctx_void, uint32_t& out_reason ) noexcept
+    {
+        auto* const fc = static_cast<PostStepFlipGuardCtx*>( ctx_void );
+        if ( ( fc == nullptr ) || ( fc->guard_ctx == nullptr ) )
+        {
+            out_reason = 0u;
+            return training::TrialGuardAction::Continue;
+        }
+        return training::session_pre_step_guard_cb( fc->guard_ctx, out_reason );
+    }
+
+    void post_flip_observe_cb( const training::TrialStepTelemetry& obs, void* const ctx_void ) noexcept
+    {
+        auto* const fc = static_cast<PostStepFlipGuardCtx*>( ctx_void );
+        if ( ( fc != nullptr ) && ( fc->guard_ctx != nullptr ) )
+        {
+            training::session_step_observe_cb( obs, fc->guard_ctx );
+        }
+    }
+
+    void post_flip_post_step_cb( void* const ctx_void ) noexcept
+    {
+        auto* const fc = static_cast<PostStepFlipGuardCtx*>( ctx_void );
+        if ( ( fc == nullptr ) || ( fc->guard_ctx == nullptr ) )
+        {
+            return;
+        }
+        ++fc->post_calls;
+        if ( ( fc->writer != nullptr ) && ( fc->post_calls == fc->flip_on_post_call ) )
+        {
+            const uint64_t now_ns = training::guard_detail::read_monotonic_ns();
+            if ( fc->flip_to_stale )
+            {
+                const uint64_t stale_ns = ( now_ns > 5000000000uLL ) ? ( now_ns - 5000000000uLL ) : 1uLL;
+                fc->writer->write_state( ipc::GuardState::Run, 0u, 101uLL, stale_ns );
+            }
+            if ( !fc->flip_to_stale )
+            {
+                fc->writer->write_state( ipc::GuardState::Stop,
+                                         static_cast<uint32_t>( ipc::GuardStopReason::OperatorCommand ), 101uLL, now_ns );
+            }
+        }
+        training::session_post_step_cb( fc->guard_ctx );
+    }
+
+    // B1 (job 233): Phase 0 Stop during sleep must abort, roll back, publish Hold (never Done), and not write candidate.
+    void check_b1_phase0_stop_during_sleep( TestRun& t )
+    {
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+        biocore::CpuNeonFp64Backend backend;
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+
+        const std::string gname = "/aurora_b1_p0_slp_" + std::to_string( static_cast<long>( ::getpid() ) );
+        TestGuardShmWriter writer( gname );
+        CHECK( t, writer.create() );
+        writer.write_state( ipc::GuardState::Run, 0u, 101uLL, training::guard_detail::read_monotonic_ns() );
+        ::sys::GuardShmReader reader;
+        CHECK( t, reader.open_ro( gname.c_str() ).ok() );
+
+        const CountingMemReaderCtx ok_ctx { 64uLL * 1024uLL * 1024uLL, true, 0u };
+        training::TrainingConfig cfg {};
+        cfg.phase = 0u;
+        cfg.target_ticks = 3200u;
+        cfg.window_steps = 80u;
+        cfg.zero_hz_abort_sec = 0.12;
+        cfg.high_hz_abort_sec = 0.12;
+        cfg.run_sleep_cycles = 2u;
+        cfg.memory_reader = &counting_mem_reader_fn;
+        cfg.memory_reader_ctx = &ok_ctx;
+        cfg.step_duration_ms_fn = &fake_p4_step_ms_steady;
+        training::SessionGuardContext guard_ctx {};
+        training::init_session_guard_context( nullptr, &reader, nullptr, backend, cfg, 1uLL, 0uLL, true, guard_ctx );
+        guard_ctx.finalize_guard_wait_ms = 0u;
+
+        // Flip guard to Stop inside sleep cycle 0 (post_step fires after loop, after gates, and during sleep phases).
+        PostStepFlipGuardCtx fctx { &guard_ctx, &writer, 0u, 3u, false };
+        const training::TrialStepHook hook {
+            &post_flip_stop_cb, &fctx, &post_flip_guard_cb, &post_flip_observe_cb, &fctx, &post_flip_post_step_cb,
+        };
+
+        core::AuditLog audit_log;
+        training::TrainingSummary summary {};
+        const Status st = training::run_training_session( cfg, backend, &audit_log, summary, 1uLL, &hook );
+        training::finalize_session_telemetry( guard_ctx, st.ok() );
+        CHECK( t, !st.ok() );
+        CHECK_EQ( t, summary.abort_reason, training::AbortReason::GuardSafeHold );
+        CHECK( t, summary.rolled_back );
+        CHECK( t, guard_ctx.guard_latched );
+        CHECK_EQ( t, guard_ctx.last_snapshot.train_state, training::kTrainStateHold );
+        CHECK( t, guard_ctx.last_snapshot.train_state != training::kTrainStateDone );
+    }
+
+    // B1 (job 233): Phase 0 Stop and stale heartbeat before export must refuse candidate and publish Hold (never Done).
+    void check_b1_phase0_stop_and_stale_before_export( TestRun& t )
+    {
+        for ( int mode_idx = 0; mode_idx < 2; ++mode_idx )
+        {
+            const bool stale_mode = ( mode_idx == 1 );
+            const std::filesystem::path tmp_dir =
+                std::filesystem::temp_directory_path() /
+                ( "light_ai_b1_p0_exp_" + std::to_string( mode_idx ) + "_" + std::to_string( static_cast<long>( ::getpid() ) ) );
+            std::error_code ec;
+            std::filesystem::remove_all( tmp_dir, ec );
+            CHECK( t, std::filesystem::create_directories( tmp_dir, ec ) );
+
+            std::vector<uint8_t> seed_bytes;
+            biocore::Gen0SeedResult gres {};
+            CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+            biocore::CpuNeonFp64Backend backend;
+            CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+
+            const std::string gname =
+                "/aurora_b1_p0_exp_" + std::to_string( mode_idx ) + "_" + std::to_string( static_cast<long>( ::getpid() ) );
+            TestGuardShmWriter writer( gname );
+            CHECK( t, writer.create() );
+            const uint64_t now_ns = training::guard_detail::read_monotonic_ns();
+            if ( stale_mode )
+            {
+                const uint64_t stale_ns = ( now_ns > 5000000000uLL ) ? ( now_ns - 5000000000uLL ) : 1uLL;
+                writer.write_state( ipc::GuardState::Run, 0u, 102uLL, stale_ns );
+            }
+            if ( !stale_mode )
+            {
+                writer.write_state( ipc::GuardState::Stop,
+                                    static_cast<uint32_t>( ipc::GuardStopReason::OperatorCommand ), 102uLL, now_ns );
+            }
+            ::sys::GuardShmReader reader;
+            CHECK( t, reader.open_ro( gname.c_str() ).ok() );
+
+            training::TrainingConfig cfg {};
+            cfg.phase = 0u;
+            training::SessionGuardContext guard_ctx {};
+            training::init_session_guard_context( nullptr, &reader, nullptr, backend, cfg, 1uLL, 0uLL, true, guard_ctx );
+            guard_ctx.finalize_guard_wait_ms = 0u;
+            const training::TrialStepHook hook = training::make_session_step_hook( guard_ctx, guard_ctx );
+
+            core::AuditLog audit_log;
+            light_ai::platform::AuditFileSink audit_sink;
+            uint64_t lseq = 0uLL;
+            uint32_t lcrc = 0u;
+            const std::string audit_path = ( tmp_dir / "audit.bin" ).string();
+            CHECK( t, audit_sink.open( audit_path, lseq, lcrc ).ok() );
+
+            std::string cand_path;
+            std::string card_path;
+            const std::string base_sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
+            const Status st = training::export_phase0_candidate_and_finalize(
+                tmp_dir.string(), audit_path, cfg, 1uLL, backend, &audit_log, &audit_sink, audit_log, audit_sink,
+                guard_ctx, &hook, cand_path, base_sha, 0u, &card_path );
+            CHECK( t, !st.ok() );
+            CHECK( t, cand_path.empty() );
+            CHECK( t, card_path.empty() );
+            CHECK( t, !std::filesystem::exists( tmp_dir / training::build_phase0_candidate_filename( 2uLL ) ) );
+            CHECK( t, guard_ctx.guard_latched );
+            CHECK_EQ( t, guard_ctx.last_snapshot.train_state, training::kTrainStateHold );
+            CHECK( t, guard_ctx.last_snapshot.train_state != training::kTrainStateDone );
+            std::filesystem::remove_all( tmp_dir, ec );
+        }
+    }
+
+    // B1 (job 233): Lesson Stop during sleep & Stop/stale before export must refuse candidate, return exit 12, and never publish Done.
+    void check_b1_lesson_stop_during_sleep_and_export( TestRun& t )
+    {
+        for ( int case_idx = 0; case_idx < 3; ++case_idx )
+        {
+            // case 0: Stop during sleep (run_sleep_cycles=2, flip on post_step #2)
+            // case 1: Stop right before export (run_sleep_cycles=0, flip before finalize)
+            // case 2: Stale heartbeat right before export (run_sleep_cycles=0)
+            const std::filesystem::path tmp_dir =
+                std::filesystem::temp_directory_path() /
+                ( "light_ai_b1_les_" + std::to_string( case_idx ) + "_" + std::to_string( static_cast<long>( ::getpid() ) ) );
+            std::error_code ec;
+            std::filesystem::remove_all( tmp_dir, ec );
+            CHECK( t, std::filesystem::create_directories( tmp_dir, ec ) );
+
+            std::vector<uint8_t> seed_bytes;
+            biocore::Gen0SeedResult gres {};
+            CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+            biocore::CpuNeonFp64Backend backend;
+            CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+
+            const std::string gname =
+                "/aurora_b1_les_" + std::to_string( case_idx ) + "_" + std::to_string( static_cast<long>( ::getpid() ) );
+            TestGuardShmWriter writer( gname );
+            CHECK( t, writer.create() );
+            const uint64_t now_ns = training::guard_detail::read_monotonic_ns();
+            if ( case_idx == 0 )
+            {
+                writer.write_state( ipc::GuardState::Run, 0u, 103uLL, now_ns );
+            }
+            if ( case_idx == 1 )
+            {
+                writer.write_state( ipc::GuardState::Stop,
+                                    static_cast<uint32_t>( ipc::GuardStopReason::OperatorCommand ), 103uLL, now_ns );
+            }
+            if ( case_idx == 2 )
+            {
+                const uint64_t stale_ns = ( now_ns > 5000000000uLL ) ? ( now_ns - 5000000000uLL ) : 1uLL;
+                writer.write_state( ipc::GuardState::Run, 0u, 103uLL, stale_ns );
+            }
+            ::sys::GuardShmReader reader;
+            CHECK( t, reader.open_ro( gname.c_str() ).ok() );
+
+            training::LessonHarnessRequest req {};
+            req.cfg.phase = 1u;
+            req.cfg.da_stdp_gate = 1u;
+            req.cfg.run_sleep_cycles = ( case_idx == 0 ) ? 2u : 0u;
+            req.cfg.target_ticks = 2000u;
+            req.cfg.window_steps = 200u;
+            req.cfg.zero_hz_abort_sec = 0.5;
+            req.cfg.high_hz_abort_sec = 0.5;
+            req.mode = training::TrialMode::Lesson;
+            req.base_generation_id = 3uLL;
+            req.candidate_dir = tmp_dir.string();
+            req.base_sha256 = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
+            req.lesson_sha256 = req.base_sha256;
+            training::Lesson lesson {};
+            lesson.header.lesson_seq = 5uLL;
+            lesson.header.phase = 1u;
+
+            training::SessionGuardContext guard_ctx {};
+            training::init_session_guard_context( nullptr, &reader, nullptr, backend, req.cfg, 3uLL, 5uLL, true, guard_ctx );
+            guard_ctx.finalize_guard_wait_ms = 0u;
+
+            PostStepFlipGuardCtx fctx { &guard_ctx, &writer, 0u, ( case_idx == 0 ) ? 2u : 999u, false };
+            const training::TrialStepHook hook {
+                &post_flip_stop_cb, &fctx, &post_flip_guard_cb, &post_flip_observe_cb, &fctx, &post_flip_post_step_cb,
+            };
+
+            std::vector<double> start_w;
+            training::snapshot_active_w_curr( backend, start_w );
+            core::AuditLog audit_log;
+            light_ai::platform::AuditFileSink audit_sink;
+            uint64_t lseq = 0uLL;
+            uint32_t lcrc = 0u;
+            CHECK( t, audit_sink.open( ( tmp_dir / "audit.bin" ).string(), lseq, lcrc ).ok() );
+
+            training::LessonHarnessResult lres {};
+            const Status lst = training::io_detail::finalize_lesson_learning_session(
+                req, lesson, start_w, backend, &audit_log, &audit_sink, &hook, lres );
+            static_cast<void>( audit_sink.close() );
+            training::finalize_session_telemetry( guard_ctx, lst.ok() );
+
+            CHECK( t, !lst.ok() );
+            CHECK_EQ( t, lres.exit_code, training::kTrialExitGuardAbort );
+            CHECK_EQ( t, lres.abort_reason, training::AbortReason::GuardSafeHold );
+            CHECK( t, !lres.candidate_written );
+            CHECK( t, lres.candidate_path.empty() );
+            CHECK( t, guard_ctx.guard_latched );
+            CHECK_EQ( t, guard_ctx.last_snapshot.train_state, training::kTrainStateHold );
+            CHECK( t, guard_ctx.last_snapshot.train_state != training::kTrainStateDone );
+            std::filesystem::remove_all( tmp_dir, ec );
+        }
+    }
 }  // namespace
 
 void test_training_guard_telem( TestRun& t )
@@ -1236,4 +1512,7 @@ void test_training_guard_telem( TestRun& t )
     check_entry077_n4_leftover_warning_formatter( t );
     check_entry077_n4_phase0_card_error_unlink( t );
     check_entry077_n4_lesson_card_error_unlink( t );
+    check_b1_phase0_stop_during_sleep( t );
+    check_b1_phase0_stop_and_stale_before_export( t );
+    check_b1_lesson_stop_during_sleep_and_export( t );
 }

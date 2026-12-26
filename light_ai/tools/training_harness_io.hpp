@@ -868,19 +868,47 @@ namespace training
 
     namespace io_detail
     {
+        inline Status poll_lesson_post_loop_guard( const TrialStepHook* const step_hook,
+                                                   bool& out_signal_stopped,
+                                                   bool& out_guard_aborted,
+                                                   const char* const stop_msg ) noexcept
+        {
+            if ( invoke_step_stop_hook( step_hook ) )
+            {
+                out_signal_stopped = true;
+                return make_status( Errc::Lost, stop_msg );
+            }
+            uint32_t guard_reason = 0u;
+            const TrialGuardAction gact = invoke_pre_step_guard_hook( step_hook, guard_reason );
+            if ( gact == TrialGuardAction::SignalStop )
+            {
+                out_signal_stopped = true;
+                return make_status( Errc::Lost, stop_msg );
+            }
+            if ( gact == TrialGuardAction::HoldAbort )
+            {
+                out_guard_aborted = true;
+                return make_status( Errc::BlowUpDetected, abort_reason_name( AbortReason::GuardSafeHold ) );
+            }
+            return {};
+        }
+
         inline Status run_lesson_post_sleep( const TrainingConfig& cfg,
                                              biocore::CpuNeonFp64Backend& backend,
                                              core::AuditLog* const audit_log,
                                              const TrialStepHook* const step_hook,
                                              uint32_t& out_sleep_cycles,
-                                             bool& out_signal_stopped )
+                                             bool& out_signal_stopped,
+                                             bool& out_guard_aborted )
         {
             out_sleep_cycles = 0u;
             out_signal_stopped = false;
-            if ( invoke_step_stop_hook( step_hook ) )
+            out_guard_aborted = false;
+            const Status pre_g =
+                poll_lesson_post_loop_guard( step_hook, out_signal_stopped, out_guard_aborted, "signal stop before sleep" );
+            if ( !pre_g.ok() )
             {
-                out_signal_stopped = true;
-                return make_status( Errc::Lost, "signal stop before sleep" );
+                return pre_g;
             }
             invoke_post_step_hook( step_hook );
             biocore::BioEngine engine;
@@ -893,19 +921,27 @@ namespace training
             engine.set_audit_log( audit_log );
             for ( uint32_t sc = 0u; sc < cfg.run_sleep_cycles; ++sc )
             {
-                if ( invoke_step_stop_hook( step_hook ) )
+                const Status cyc_pre = poll_lesson_post_loop_guard(
+                    step_hook, out_signal_stopped, out_guard_aborted, "signal stop during sleep" );
+                if ( !cyc_pre.ok() )
                 {
-                    out_signal_stopped = true;
-                    return make_status( Errc::Lost, "signal stop during sleep" );
+                    return cyc_pre;
                 }
                 invoke_post_step_hook( step_hook );
-                const Status slst = engine.run_sleep_consolidation();
+                const Status slst =
+                    engine.run_sleep_consolidation( nullptr, nullptr, &sleep_progress_post_step_cb, step_hook );
                 if ( !slst.ok() )
                 {
                     return slst;
                 }
                 ++out_sleep_cycles;
                 invoke_post_step_hook( step_hook );
+                const Status cyc_post = poll_lesson_post_loop_guard(
+                    step_hook, out_signal_stopped, out_guard_aborted, "signal stop after sleep cycle" );
+                if ( !cyc_post.ok() )
+                {
+                    return cyc_post;
+                }
             }
             if ( !backend.motor_slice_locked() )
             {
@@ -921,7 +957,8 @@ namespace training
                 return make_status( Errc::BlowUpDetected, "post-sleep ion drift exceeded limit" );
             }
             invoke_post_step_hook( step_hook );
-            return {};
+            return poll_lesson_post_loop_guard(
+                step_hook, out_signal_stopped, out_guard_aborted, "signal stop after sleep" );
         }
 
         inline Status validate_lesson_harness_preconditions( const LessonHarnessRequest& req,
@@ -1102,6 +1139,23 @@ namespace training
                 return fl_st;
             }
             invoke_post_step_hook( step_hook );
+            bool ctrl_sig = false;
+            bool ctrl_guard = false;
+            const Status cg = poll_lesson_post_loop_guard(
+                step_hook, ctrl_sig, ctrl_guard, "signal stop before control session completion" );
+            if ( !cg.ok() )
+            {
+                out.exit_code = ctrl_guard ? kTrialExitGuardAbort : kTrialExitSignalStop;
+                if ( ctrl_guard )
+                {
+                    out.abort_reason = AbortReason::GuardSafeHold;
+                    out.trial_summary.outcome = TrialSessionStatus::GuardSafeHoldAbort;
+                    out.trial_summary.exit_code = kTrialExitGuardAbort;
+                }
+                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson_seq, out.exit_code,
+                                                       out.trial_summary.trials_executed ) );
+                return cg;
+            }
             out.exit_code = kTrialExitOk;
             return {};
         }
@@ -1124,6 +1178,36 @@ namespace training
             return false;
         }
 
+        inline Status check_lesson_export_guard( const TrialStepHook* const step_hook,
+                                                 const uint64_t lesson_seq,
+                                                 core::AuditLog* const audit_log,
+                                                 light_ai::platform::AuditFileSink* const audit_sink,
+                                                 LessonHarnessResult& out,
+                                                 const char* const stop_msg )
+        {
+            bool sig_stopped = false;
+            bool guard_aborted = false;
+            const Status gst = poll_lesson_post_loop_guard( step_hook, sig_stopped, guard_aborted, stop_msg );
+            if ( gst.ok() )
+            {
+                return {};
+            }
+            if ( guard_aborted )
+            {
+                out.abort_reason = AbortReason::GuardSafeHold;
+                out.trial_summary.outcome = TrialSessionStatus::GuardSafeHoldAbort;
+                out.trial_summary.exit_code = kTrialExitGuardAbort;
+                out.exit_code = kTrialExitGuardAbort;
+            }
+            if ( !guard_aborted )
+            {
+                out.exit_code = kTrialExitSignalStop;
+            }
+            static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson_seq, out.exit_code,
+                                                   out.trial_summary.trials_executed ) );
+            return gst;
+        }
+
         inline Status finalize_lesson_learning_session( const LessonHarnessRequest& req,
                                                         const Lesson& lesson,
                                                         const std::vector<double>& session_start_w_curr,
@@ -1135,13 +1219,24 @@ namespace training
                                                         const UnlinkFn unlink_fn = nullptr )
         {
             bool sig_stopped = false;
+            bool guard_aborted = false;
             const Status sl_st = run_lesson_post_sleep( req.cfg, backend, audit_log, step_hook,
-                                                        out.sleep_cycles_completed, sig_stopped );
+                                                        out.sleep_cycles_completed, sig_stopped, guard_aborted );
             if ( !sl_st.ok() )
             {
-                out.exit_code = sig_stopped ? kTrialExitSignalStop : kTrialExitError;
-                (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed );
+                if ( guard_aborted )
+                {
+                    out.abort_reason = AbortReason::GuardSafeHold;
+                    out.trial_summary.outcome = TrialSessionStatus::GuardSafeHoldAbort;
+                    out.trial_summary.exit_code = kTrialExitGuardAbort;
+                    out.exit_code = kTrialExitGuardAbort;
+                }
+                if ( !guard_aborted )
+                {
+                    out.exit_code = sig_stopped ? kTrialExitSignalStop : kTrialExitError;
+                }
+                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
+                                                       out.trial_summary.trials_executed ) );
                 return sl_st;
             }
             const Status dr_st = check_post_sleep_session_weight_drift(
@@ -1150,18 +1245,17 @@ namespace training
             {
                 return dr_st;
             }
-            if ( invoke_step_stop_hook( step_hook ) )
+            const Status g_pre = check_lesson_export_guard(
+                step_hook, lesson.header.lesson_seq, audit_log, audit_sink, out, "signal stop before candidate export" );
+            if ( !g_pre.ok() )
             {
-                out.exit_code = kTrialExitSignalStop;
-                (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed );
-                return make_status( Errc::Lost, "signal stop before candidate export" );
+                return g_pre;
             }
             if ( req.base_generation_id == std::numeric_limits<uint64_t>::max() )
             {
                 out.exit_code = kTrialExitError;
-                (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed );
+                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
+                                                       out.trial_summary.trials_executed ) );
                 return make_status( Errc::Invalid, "generation_id overflow" );
             }
             const uint64_t next_gen = req.base_generation_id + 1uLL;
@@ -1171,11 +1265,17 @@ namespace training
             if ( !exp_st.ok() )
             {
                 out.exit_code = kTrialExitError;
-                (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed );
+                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
+                                                       out.trial_summary.trials_executed ) );
                 return exp_st;
             }
             invoke_post_step_hook( step_hook );
+            const Status g_ck = check_lesson_export_guard(
+                step_hook, lesson.header.lesson_seq, audit_log, audit_sink, out, "signal stop before CheckpointSaved" );
+            if ( !g_ck.ok() )
+            {
+                return g_ck;
+            }
             const uint32_t out_crc = core::crc32c( out_bytes.data(), out_bytes.size() );
             const Status ck_st =
                 record_checkpoint_saved_audit( audit_log, audit_sink, now_ns, next_gen, lesson.header.lesson_seq, out_crc );
@@ -1187,6 +1287,12 @@ namespace training
                 return ck_st;
             }
             invoke_post_step_hook( step_hook );
+            const Status g_wr = check_lesson_export_guard(
+                step_hook, lesson.header.lesson_seq, audit_log, audit_sink, out, "signal stop before write_candidate_atomic" );
+            if ( !g_wr.ok() )
+            {
+                return g_wr;
+            }
             const std::string fname =
                 build_lesson_candidate_filename( req.cfg.phase, req.mode, lesson.header.lesson_seq, next_gen );
             const Status wr_st =
