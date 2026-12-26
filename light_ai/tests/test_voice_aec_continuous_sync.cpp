@@ -29,12 +29,10 @@
 namespace
 {
 
-using light_ai::audio::AecErleMonitorConfig;
 using light_ai::audio::AlsaPlaybackConfig;
 using light_ai::audio::AlsaPlaybackSink;
 using light_ai::audio::AudioFrame;
 using light_ai::audio::AudioRing;
-using light_ai::audio::BargeInEchoConfig;
 using light_ai::audio::FadeCurve;
 using light_ai::audio::kAecMaxRefQueueFrames;
 using light_ai::audio::kAecSilentRefBypassFrames;
@@ -44,7 +42,6 @@ using light_ai::audio::kAudioFrameSamples;
 using light_ai::audio::kPlaybackFeederChunk24k;
 using light_ai::audio::kPlaybackFeederChunk48k;
 using light_ai::audio::PlaybackPcmOps;
-using light_ai::audio::PlaybackTimingSnapshot;
 using light_ai::audio::SpeexAecOps;
 using light_ai::audio::VoiceDaemonConfig;
 using light_ai::audio::VoiceS2sContext;
@@ -271,7 +268,8 @@ LagEstimate estimate_subsample_lag_samples( const std::vector<int16_t>& mic,
 {
     double best_val = -1e30;
     int best_lag = min_lag;
-    const std::size_t n_lags = static_cast<std::size_t>( max_lag - min_lag + 1 );
+    const std::size_t n_lags =
+        static_cast<std::size_t>( static_cast<int64_t>( max_lag ) - static_cast<int64_t>( min_lag ) + 1LL );
     std::vector<double> corr( n_lags, 0.0 );
     for ( int lag = min_lag; lag <= max_lag; ++lag )
     {
@@ -554,9 +552,10 @@ void test_subframe_3ms_phase_shift_unchanged_frame_count( TestRun& t )
     light_ai::audio::shutdown_voice_s2s_context( ctx );
 }
 
+constexpr double kRoomDelaySamples = 80.0;  // 5 ms acoustic + capture delay
+
 struct DualClockSim
 {
-    static constexpr double kRoomDelaySamples = 80.0;   // 5 ms acoustic + capture delay
     MockContinuousPcm& dev;
     VoiceS2sContext& ctx;
     const VoiceDaemonConfig& cfg;
@@ -735,7 +734,7 @@ void test_unified_resync_epoch_all_four_discontinuities( TestRun& t )
     VoiceS2sContext ctx {};
     CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &pb_ops, &aec_ops ).ok() );
 
-    auto arm_state = [&]() noexcept
+    const auto arm_state = [&]() noexcept
     {
         ctx.barge_in.g_estimate = 0.42f;
         ctx.barge_in.g_valid = true;
@@ -743,7 +742,7 @@ void test_unified_resync_epoch_all_four_discontinuities( TestRun& t )
         ctx.barge_in.last_rho_valid = true;
         ctx.barge_in.consec_hits = 3u;
     };
-    auto check_preserved_and_cleared = [&]( const uint64_t expected_epoch ) noexcept
+    const auto check_preserved_and_cleared = [&]( const uint64_t expected_epoch ) noexcept
     {
         CHECK_EQ( t, ctx.aec_sync.resync_epoch, expected_epoch );
         CHECK_EQ( t, rec.reset_calls, expected_epoch );
@@ -1056,11 +1055,11 @@ void run_realistic_hw_delay_case( TestRun& t, const double hw_delay_ms )
         if ( k < 30u )
         {
             std::array<float, kPlaybackFeederChunk24k> blk {};
-            for ( std::size_t i = 0u; i < blk.size(); ++i )
+            for ( float& sample : blk )
             {
                 rng = ( rng * 1664525u ) + 1013904223u;
                 const float n = ( static_cast<float>( ( rng >> 8u ) & 0xFFFFu ) / 32768.0f ) - 1.0f;
-                blk[i] = 0.45f * n;
+                sample = 0.45f * n;
             }
             CHECK( t, ctx.sink.write_24k_float( blk.data(), blk.size() ).ok() );
         }
