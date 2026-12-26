@@ -453,12 +453,11 @@ namespace
         const uint32_t phase = 1u + static_cast<uint32_t>( next_xorshift64( rng ) & 1u );
         const uint32_t da_q16 = static_cast<uint32_t>( next_xorshift64( rng ) % ( training::kMaxDaAbsQ16 + 1u ) );
         const uint32_t margin = 1u + static_cast<uint32_t>( next_xorshift64( rng ) % 20u );
-        const uint32_t stim = 10u * ( 1u + static_cast<uint32_t>( next_xorshift64( rng ) % 50u ) );
         const uint32_t resp_b = 10u * static_cast<uint32_t>( next_xorshift64( rng ) % 20u );
         const uint32_t resp_e = resp_b + 10u * ( 1u + static_cast<uint32_t>( next_xorshift64( rng ) % 30u ) );
-        const uint32_t min_tt = ( stim > resp_e ) ? stim : resp_e;
-        const uint32_t tt = ( ( min_tt > resp_e ) ? min_tt : ( resp_e + 10u ) ) +
-                            10u * static_cast<uint32_t>( next_xorshift64( rng ) % 20u );
+        const uint32_t stim_steps = resp_e / 10u;
+        const uint32_t stim = 10u * ( 1u + static_cast<uint32_t>( next_xorshift64( rng ) % stim_steps ) );
+        const uint32_t tt = resp_e + 10u + 10u * static_cast<uint32_t>( next_xorshift64( rng ) % 20u );
 
         std::string body;
         body.reserve( 1024u );
@@ -643,6 +642,21 @@ namespace
         CHECK( t, corrupt_rejected == 50000u );
         CHECK( t, atomic_violations == 0u );
     }
+
+    void test_entry075_n5_stim_gt_resp_end_rejected( TestRun& t, const training::Lesson& sentinel )
+    {
+        const std::string body = body_of_minimal();
+        const std::string bad_stim =
+            finalize_body_with_e( replace_once( body, "H,stim_ticks,2000", "H,stim_ticks,3010" ) );
+        expect_rejected_atomic( t, sentinel, bad_stim );
+
+        // Boundary stim_ticks == resp_end remains valid.
+        const std::string eq_stim =
+            finalize_body_with_e( replace_once( body, "H,stim_ticks,2000", "H,stim_ticks,3000" ) );
+        training::Lesson parsed {};
+        CHECK( t, training::parse_lesson_v1( eq_stim, parsed ).ok() );
+        CHECK_EQ( t, parsed.header.stim_ticks, 3000u );
+    }
 }  // namespace
 
 void test_training_lesson( TestRun& t )
@@ -655,5 +669,6 @@ void test_training_lesson( TestRun& t )
     test_t2_consistency_and_bounds( t, sentinel );
     test_trial_limit_and_t3_connectivity( t, sentinel );
     test_pattern_limit_rejection( t, sentinel );
+    test_entry075_n5_stim_gt_resp_end_rejected( t, sentinel );
     test_fuzzer_100k( t, sentinel );
 }

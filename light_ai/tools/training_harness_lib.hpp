@@ -48,6 +48,8 @@ namespace training
     inline constexpr uint64_t kHardRssCeilingBytes = 1100uLL * 1024uLL * 1024uLL;   // 1100 MiB (< 1150 MiB MemoryMax, T12)
     inline constexpr double kSynapseWeightMin = 0.0;
     inline constexpr double kSynapseWeightMax = 4.0;
+    // Saturation band [0.02, 3.8] is stricter than sys::BioRateMonitor [0.011, 3.999] (bio_rate_monitor.hpp):
+    // training harness aborts earlier on active synapses approaching weight bounds before guard/telemetry limits.
     inline constexpr double kSynapseSatLow = 0.02;
     inline constexpr double kSynapseSatHigh = 3.8;
     inline constexpr uint64_t kMaxBionFileBytes = 64uLL * 1024uLL * 1024uLL;

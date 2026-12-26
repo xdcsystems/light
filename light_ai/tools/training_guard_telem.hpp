@@ -697,7 +697,8 @@ namespace training
                                                         std::string& out_cand_path,
                                                         const std::string& base_sha256 = {},
                                                         const uint32_t base_crc32c = 0u,
-                                                        std::string* const out_card_path = nullptr )
+                                                        std::string* const out_card_path = nullptr,
+                                                        const UnlinkFn unlink_fn = nullptr )
     {
         invoke_post_step_hook( step_hook );
         if ( invoke_step_stop_hook( step_hook ) )
@@ -750,8 +751,11 @@ namespace training
             candidate_dir, cand_fname, base_gen, next_gen, base_sha256, base_crc32c, out_bytes, out_crc, card_path );
         if ( !card_st.ok() )
         {
-            static_cast<void>( ::unlink( out_cand_path.c_str() ) );
-            out_cand_path.clear();
+            if ( ( out_card_path != nullptr ) && !card_path.empty() )
+            {
+                *out_card_path = card_path;
+            }
+            static_cast<void>( io_detail::cleanup_candidate_after_card_error( out_cand_path, unlink_fn ) );
             static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u ) );
             static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
             finalize_session_telemetry( guard_ctx, false );

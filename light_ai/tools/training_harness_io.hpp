@@ -692,8 +692,9 @@ namespace training
             const uint64_t pat_target =
                 ( static_cast<uint64_t>( tr.pattern_id ) << 32u ) | static_cast<uint64_t>( tr.target_class );
             const auto da_q16 = static_cast<int64_t>( std::llround( static_cast<double>( tr.reward_da ) * kDaQ16Scale ) );
-            const uint32_t payload_c =
-                static_cast<uint32_t>( tr.response_kind ) | ( ( tr.steps_executed & 0xFFFFu ) << 8u );
+            // Audit payload_c bits [23:8] hold steps_executed saturated at 0xFFFF ("at least 65535"); ABI unchanged.
+            const uint32_t steps_sat = std::min<uint32_t>( tr.steps_executed, 0xFFFFu );
+            const uint32_t payload_c = static_cast<uint32_t>( tr.response_kind ) | ( steps_sat << 8u );
             const uint32_t flags = ( tr.signal_stopped ? 1u : 0u ) | ( tr.guard_aborted ? 2u : 0u ) |
                                    ( ( tr.rewards_rejected > 0u ) ? 4u : 0u );
             if ( !ctx->audit_log->record( core::AuditEventKind::TrainingReward, ts_ns, entity, pat_target, da_q16,
@@ -741,16 +742,19 @@ namespace training
     }
 
     using DirFsyncFn = Status ( * )( const std::string& dir_path ) noexcept;
+    using UnlinkFn = int ( * )( const char* path ) noexcept;
 
     // Atomic no-replace candidate write: temp file -> fsync -> link + unlink -> fsync parent directory.
     // Fails closed with Errc::Invalid (EEXIST) if the target candidate already exists.
-    // Removes dst_path if parent-directory fsync fails so no un-fsynced candidate remains on disk.
+    // Removes dst_path if parent-directory fsync fails; if cleanup unlink also fails, sets out_path = dst_path
+    // and returns an error explicitly stating that the file remains on disk at out_path.
     inline Status write_candidate_atomic( const std::string& candidate_dir,
                                           const std::string& filename,
                                           const uint8_t* const data,
                                           const std::size_t len,
                                           std::string& out_path,
-                                          const DirFsyncFn dir_fsync = nullptr )
+                                          const DirFsyncFn dir_fsync = nullptr,
+                                          const UnlinkFn unlink_fn = nullptr )
     {
         const bool bad_name = filename.empty() || ( filename == "." ) || ( filename == ".." ) ||
                               ( filename.find( '/' ) != std::string::npos ) ||
@@ -789,7 +793,7 @@ namespace training
         }
         const int link_rc = ::link( tmp_path.c_str(), dst_path.c_str() );
         const int link_err = ( link_rc != 0 ) ? errno : 0;
-        (void) ::unlink( tmp_path.c_str() );
+        ::unlink( tmp_path.c_str() );
         if ( link_rc != 0 )
         {
             const Errc code = ( link_err == EEXIST ) ? Errc::Invalid : Errc::Failed;
@@ -799,11 +803,39 @@ namespace training
             ( dir_fsync != nullptr ) ? dir_fsync( candidate_dir ) : io_detail::fsync_dir_path( candidate_dir );
         if ( !dst.ok() )
         {
-            (void) ::unlink( dst_path.c_str() );
+            const int rm_rc = ( unlink_fn != nullptr ) ? unlink_fn( dst_path.c_str() ) : ::unlink( dst_path.c_str() );
+            if ( rm_rc != 0 && errno != ENOENT )
+            {
+                const int rm_err = errno;
+                out_path = dst_path;
+                return io_detail::make_errno(
+                    Errc::Failed, "candidate dir fsync failed; cleanup unlink failed (file remains at out_path)",
+                    rm_err );
+            }
             return dst;
         }
         out_path = dst_path;
         return {};
+    }
+
+    // Formats operator-facing stderr warning lines for any leftover candidate/card files remaining on disk after error.
+    inline std::string format_leftover_artifact_warnings( const std::string& candidate_path,
+                                                          const std::string& card_path )
+    {
+        std::string out;
+        if ( !candidate_path.empty() )
+        {
+            out += "training_harness: WARNING: leftover candidate file remains at: ";
+            out += candidate_path;
+            out += " (do not use as a candidate)\n";
+        }
+        if ( !card_path.empty() )
+        {
+            out += "training_harness: WARNING: leftover session card remains at: ";
+            out += card_path;
+            out += " (do not use as a candidate)\n";
+        }
+        return out;
     }
 
     struct LessonHarnessRequest
@@ -1074,6 +1106,24 @@ namespace training
             return {};
         }
 
+        inline bool cleanup_candidate_after_card_error( std::string& candidate_path,
+                                                        const UnlinkFn unlink_fn = nullptr ) noexcept
+        {
+            if ( candidate_path.empty() )
+            {
+                return true;
+            }
+            errno = 0;
+            const int rm_rc = ( unlink_fn != nullptr ) ? unlink_fn( candidate_path.c_str() )
+                                                       : ::unlink( candidate_path.c_str() );
+            if ( ( rm_rc == 0 ) || ( errno == ENOENT ) )
+            {
+                candidate_path.clear();
+                return true;
+            }
+            return false;
+        }
+
         inline Status finalize_lesson_learning_session( const LessonHarnessRequest& req,
                                                         const Lesson& lesson,
                                                         const std::vector<double>& session_start_w_curr,
@@ -1081,7 +1131,8 @@ namespace training
                                                         core::AuditLog* const audit_log,
                                                         light_ai::platform::AuditFileSink* const audit_sink,
                                                         const TrialStepHook* const step_hook,
-                                                        LessonHarnessResult& out )
+                                                        LessonHarnessResult& out,
+                                                        const UnlinkFn unlink_fn = nullptr )
         {
             bool sig_stopped = false;
             const Status sl_st = run_lesson_post_sleep( req.cfg, backend, audit_log, step_hook,
@@ -1152,8 +1203,7 @@ namespace training
                 req, lesson, next_gen, out.result_sha256, out_crc, fname + ".card", out.session_card_path );
             if ( !card_st.ok() )
             {
-                static_cast<void>( ::unlink( out.candidate_path.c_str() ) );
-                out.candidate_path.clear();
+                static_cast<void>( cleanup_candidate_after_card_error( out.candidate_path, unlink_fn ) );
                 out.exit_code = kTrialExitError;
                 static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
                                            out.trial_summary.trials_executed ) );

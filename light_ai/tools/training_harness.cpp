@@ -261,6 +261,15 @@ namespace
         return guard_ctx.guard_latched ? training::kTrialExitGuardAbort : kExitError;
     }
 
+    void emit_leftover_artifact_warnings( const std::string& candidate_path, const std::string& card_path )
+    {
+        const std::string warning = training::format_leftover_artifact_warnings( candidate_path, card_path );
+        if ( !warning.empty() )
+        {
+            std::cerr << warning;
+        }
+    }
+
     int run_phase0_cli( const CliArgs& cli,
                         const training::TrainingConfig& cfg,
                         const std::vector<uint8_t>& input_bytes,
@@ -332,6 +341,7 @@ namespace
                 return training::kTrialExitSignalStop;
             }
             std::cerr << "training_harness: candidate error: " << cst.what() << "\n";
+            emit_leftover_artifact_warnings( cand_path, card_path );
             return kExitError;
         }
         std::cout << "training_harness: phase=0 ticks=" << summary.ticks_executed << " rate_hz=" << summary.mean_rate_hz
@@ -411,11 +421,13 @@ namespace
             std::cerr << "training_harness: lesson session failed (exit=" << res.exit_code
                       << ", real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
                       << "): " << rst.what() << "\n";
+            emit_leftover_artifact_warnings( res.candidate_path, res.session_card_path );
             return ( res.exit_code != kExitOk ) ? res.exit_code : kExitError;
         }
         if ( !ast.ok() )
         {
             std::cerr << "training_harness: audit close error: " << ast.what() << "\n";
+            emit_leftover_artifact_warnings( res.candidate_path, res.session_card_path );
             return kExitError;
         }
         std::cout << "training_harness: phase=" << cfg.phase << " mode=" << training::trial_mode_name( mode )

@@ -360,7 +360,7 @@ namespace training
             {
                 return make_status( Errc::Invalid, "timing field out of range" );
             }
-            if ( hdr.resp_end <= hdr.resp_begin || hdr.trial_ticks < hdr.stim_ticks )
+            if ( hdr.resp_end <= hdr.resp_begin || hdr.stim_ticks > hdr.resp_end || hdr.trial_ticks < hdr.stim_ticks )
             {
                 return make_status( Errc::Invalid, "timing window order invalid" );
             }

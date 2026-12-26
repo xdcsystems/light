@@ -8,7 +8,6 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -1007,6 +1006,214 @@ namespace
         (void) sink.close();
         std::filesystem::remove_all( tmp_dir, ec );
     }
+
+    int failing_unlink_fn( const char* ) noexcept
+    {
+        errno = EACCES;
+        return -1;
+    }
+
+    // Entry 075 N4: if unlink(dst_path) fails after dir fsync failure, status reports leftover path in out_path.
+    void check_entry075_n4_candidate_leftover_reported( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() /
+            ( "light_ai_e075_n4_" + std::to_string( static_cast<long>( ::getpid() ) ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        CHECK( t, std::filesystem::create_directories( tmp_dir, ec ) );
+
+        const std::array<uint8_t, 8> payload { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+        const std::string fname = "candidate_phase1_lesson_seq1_gen9.bion";
+        const std::string expected_dst = ( tmp_dir / fname ).string();
+        std::string out_path;
+        const Status st = training::write_candidate_atomic( tmp_dir.string(), fname, payload.data(), payload.size(),
+                                                            out_path, &failing_dir_fsync_fn, &failing_unlink_fn );
+        CHECK( t, !st.ok() );
+        CHECK( t, std::filesystem::exists( tmp_dir / fname ) );
+        CHECK_EQ( t, out_path, expected_dst );
+        CHECK( t, std::string_view( st.what() ).find( "remains" ) != std::string_view::npos );
+        ::unlink( expected_dst.c_str() );
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
+
+    // Entry 075 N5: --check-lesson must not emit LESSON_OK when stim_ticks > resp_end.
+    void check_entry075_n5_check_lesson_rejects_stim_gt_resp_end( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() /
+            ( "light_ai_e075_n5_" + std::to_string( static_cast<long>( ::getpid() ) ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        CHECK( t, std::filesystem::create_directories( tmp_dir, ec ) );
+
+        std::string body;
+        body += "H,format,1\nH,lesson_seq,1\nH,phase,1\nH,base_generation,0\n";
+        body += "H,base_sha256,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        body += "H,base_crc32c,e3069283\nH,seed,7\nH,da_abs_q16,3276\nH,margin_spikes,3\n";
+        body += "H,stim_ticks,3010\nH,resp_begin,1000\nH,resp_end,3000\nH,trial_ticks,10500\n";
+        body += "R,0,4\nR,0,5\nR,1,20\nR,1,21\nP,0,0,12\nT,0,0,0\n";
+        const uint32_t crc = core::crc32c( body.data(), body.size() );
+        std::size_t lines = 0u;
+        for ( const char c : body )
+        {
+            if ( c == '\n' )
+            {
+                ++lines;
+            }
+        }
+        std::array<char, 32> foot {};
+        std::snprintf( foot.data(), foot.size(), "E,%zu,%08x\n", lines, crc );
+        const std::string full = body + std::string( foot.data() );
+
+        const std::filesystem::path lpath = tmp_dir / "bad_stim.lesson";
+        {
+            std::ofstream ofs( lpath, std::ios::binary | std::ios::trunc );
+            ofs.write( full.data(), static_cast<std::streamsize>( full.size() ) );
+        }
+        std::string out_line;
+        const Status st = training::check_lesson_file( lpath.string(), out_line );
+        CHECK( t, !st.ok() );
+        CHECK( t, out_line.rfind( "LESSON_OK", 0u ) != 0u );
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
+
+    // Entry 075 N6: audit journal saturates steps_executed to 0xFFFF instead of wrapping via & 0xFFFF.
+    void check_entry075_n6_audit_steps_saturate( TestRun& t )
+    {
+        core::AuditLog audit_log;
+        training::PerTrialAuditCtx ctx {};
+        ctx.audit_log = &audit_log;
+        ctx.lesson_seq = 7uLL;
+
+        const std::array<uint32_t, 4> inputs { 42u, 65535u, 65536u, 70000u };
+        const std::array<uint32_t, 4> expected { 42u, 65535u, 65535u, 65535u };
+        for ( std::size_t i = 0u; i < inputs.size(); ++i )
+        {
+            training::TrialResult tr {};
+            tr.trial_index = static_cast<uint32_t>( i );
+            tr.response_kind = training::TrialResponseKind::Correct;
+            tr.steps_executed = inputs[i];
+            CHECK( t, training::per_trial_audit_callback( tr, &ctx ).ok() );
+        }
+        std::vector<core::AuditRecord> recs;
+        const auto collect_fn = []( void* const vctx, const core::AuditRecord& rec ) noexcept -> Status
+        {
+            static_cast<std::vector<core::AuditRecord>*>( vctx )->push_back( rec );
+            return {};
+        };
+        CHECK( t, audit_log.flush( collect_fn, &recs ).ok() );
+        CHECK_EQ( t, recs.size(), 4u );
+        for ( std::size_t i = 0u; i < 4u; ++i )
+        {
+            CHECK_EQ( t, recs[i].payload_c & 0xFFu, static_cast<uint32_t>( training::TrialResponseKind::Correct ) );
+            CHECK_EQ( t, ( recs[i].payload_c >> 8u ) & 0xFFFFu, expected[i] );
+        }
+    }
+    // Entry 077 N4 fix1 (a): warning formatter includes exact leftover candidate/card paths and do-not-use text.
+    void check_entry077_n4_leftover_warning_formatter( TestRun& t )
+    {
+        CHECK( t, training::format_leftover_artifact_warnings( "", "" ).empty() );
+        const std::string cand_only = training::format_leftover_artifact_warnings( "/tmp/c1.bion", "" );
+        CHECK( t, cand_only.find( "/tmp/c1.bion" ) != std::string::npos );
+        CHECK( t, cand_only.find( "do not use as a candidate" ) != std::string::npos );
+        const std::string card_only = training::format_leftover_artifact_warnings( "", "/tmp/c1.bion.card" );
+        CHECK( t, card_only.find( "/tmp/c1.bion.card" ) != std::string::npos );
+        CHECK( t, card_only.find( "do not use as a candidate" ) != std::string::npos );
+        const std::string both = training::format_leftover_artifact_warnings( "/tmp/c1.bion", "/tmp/c1.bion.card" );
+        CHECK( t, both.find( "/tmp/c1.bion" ) != std::string::npos );
+        CHECK( t, both.find( "/tmp/c1.bion.card" ) != std::string::npos );
+    }
+
+    // Entry 077 N4 fix1 (b): Phase 0 card error + failed candidate unlink preserves cand_path for stderr warning.
+    void check_entry077_n4_phase0_card_error_unlink( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() /
+            ( "light_ai_e077_p0_" + std::to_string( static_cast<long>( ::getpid() ) ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        CHECK( t, std::filesystem::create_directories( tmp_dir, ec ) );
+
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+        biocore::CpuNeonFp64Backend backend;
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+
+        training::TrainingConfig p0_cfg {};
+        p0_cfg.phase = 0u;
+        core::AuditLog audit_log;
+        light_ai::platform::AuditFileSink audit_sink;
+        training::SessionGuardContext guard_ctx {};
+        std::string cand_path;
+        std::string card_path;
+        const Status st = training::export_phase0_candidate_and_finalize(
+            tmp_dir.string(), "", p0_cfg, 0uLL, backend, nullptr, nullptr, audit_log, audit_sink, guard_ctx, nullptr,
+            cand_path, "bad_sha", 0u, &card_path, &failing_unlink_fn );
+        CHECK( t, !st.ok() );
+        CHECK( t, !cand_path.empty() );
+        CHECK( t, std::filesystem::exists( cand_path ) );
+        const std::string warn = training::format_leftover_artifact_warnings( cand_path, card_path );
+        CHECK( t, warn.find( cand_path ) != std::string::npos );
+        CHECK( t, warn.find( "do not use as a candidate" ) != std::string::npos );
+        ::unlink( cand_path.c_str() );
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
+
+    // Entry 077 N4 fix1 (c): Lesson card error + failed candidate unlink preserves res.candidate_path.
+    void check_entry077_n4_lesson_card_error_unlink( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() /
+            ( "light_ai_e077_les_" + std::to_string( static_cast<long>( ::getpid() ) ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        CHECK( t, std::filesystem::create_directories( tmp_dir, ec ) );
+
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+        biocore::CpuNeonFp64Backend backend;
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+
+        training::LessonHarnessRequest req {};
+        req.cfg.phase = 1u;
+        req.cfg.da_stdp_gate = 1u;
+        req.cfg.run_sleep_cycles = 0u;
+        req.cfg.target_ticks = 2000u;
+        req.cfg.window_steps = 200u;
+        req.cfg.zero_hz_abort_sec = 0.5;
+        req.cfg.high_hz_abort_sec = 0.5;
+        req.mode = training::TrialMode::Lesson;
+        req.base_generation_id = 3uLL;
+        req.candidate_dir = tmp_dir.string();
+        req.lesson_sha256 = "not_valid_hex";
+        training::Lesson lesson {};
+        lesson.header.lesson_seq = 2uLL;
+        lesson.header.phase = 1u;
+        std::vector<double> start_w;
+        training::snapshot_active_w_curr( backend, start_w );
+        core::AuditLog audit_log;
+        light_ai::platform::AuditFileSink audit_sink;
+        uint64_t last_seq = 0uLL;
+        uint32_t last_crc = 0u;
+        CHECK( t, audit_sink.open( ( tmp_dir / "audit_e077.bin" ).string(), last_seq, last_crc ).ok() );
+        training::LessonHarnessResult lres {};
+        const Status lst = training::io_detail::finalize_lesson_learning_session(
+            req, lesson, start_w, backend, &audit_log, &audit_sink, nullptr, lres, &failing_unlink_fn );
+        CHECK( t, !lst.ok() );
+        CHECK( t, !lres.candidate_written );
+        CHECK( t, !lres.candidate_path.empty() );
+        CHECK( t, std::filesystem::exists( lres.candidate_path ) );
+        const std::string warn =
+            training::format_leftover_artifact_warnings( lres.candidate_path, lres.session_card_path );
+        CHECK( t, warn.find( lres.candidate_path ) != std::string::npos );
+        CHECK( t, warn.find( "do not use as a candidate" ) != std::string::npos );
+        ::unlink( lres.candidate_path.c_str() );
+        static_cast<void>( audit_sink.close() );
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
 }  // namespace
 
 void test_training_guard_telem( TestRun& t )
@@ -1023,4 +1230,10 @@ void test_training_guard_telem( TestRun& t )
     check_entry067_phase0_pre_export_signal_stop( t );
     check_entry067_candidate_unlinked_on_dir_fsync_fail( t );
     check_entry067_post_sleep_lesson_weight_drift_cap( t );
+    check_entry075_n4_candidate_leftover_reported( t );
+    check_entry075_n5_check_lesson_rejects_stim_gt_resp_end( t );
+    check_entry075_n6_audit_steps_saturate( t );
+    check_entry077_n4_leftover_warning_formatter( t );
+    check_entry077_n4_phase0_card_error_unlink( t );
+    check_entry077_n4_lesson_card_error_unlink( t );
 }

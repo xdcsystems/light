@@ -950,6 +950,41 @@ namespace
             CHECK( t, !sum.trials.empty() && sum.trials.back().governor_aborted && !sum.trials.back().governor_zero_hz );
         }
     }
+
+    struct ResetAfterTrialCtx
+    {
+        biocore::CpuNeonFp64Backend* backend = nullptr;
+        uint32_t reset_on_trial_index = 1u;
+    };
+
+    Status reset_backend_after_trial_hook( const training::TrialResult& tr, void* const ctx_void )
+    {
+        auto* const ctx = static_cast<ResetAfterTrialCtx*>( ctx_void );
+        if ( ctx != nullptr && ctx->backend != nullptr && tr.trial_index == ctx->reset_on_trial_index )
+        {
+            ctx->backend->reset();
+        }
+        return {};
+    }
+
+    // Entry 075 N7: backend failure mid-lesson must preserve actual trials_executed (2), not 0.
+    void test_entry075_n7_backend_fail_preserves_trials_executed( TestRun& t )
+    {
+        biocore::CpuNeonFp64Backend backend = make_test_backend( t );
+        const training::Lesson lesson = make_synthetic_lesson( 20u, 0u, 20u, 40u, 3276u, 1u, 4u, false );
+
+        training::TrialSessionConfig cfg {};
+        cfg.mode = training::TrialMode::Eval;
+
+        ResetAfterTrialCtx hook_ctx { &backend, 1u };
+        const training::TrialAuditHook hook { &reset_backend_after_trial_hook, &hook_ctx };
+        training::TrialSessionSummary summary {};
+        const Status st = training::run_lesson_trials( backend, lesson, cfg, summary, nullptr, &hook );
+        CHECK( t, !st.ok() );
+        CHECK_EQ( t, summary.trials_executed, 2u );
+        CHECK_EQ( t, summary.trials.size(), 2u );
+        CHECK( t, summary.outcome == training::TrialSessionStatus::BackendError );
+    }
 }  // namespace
 
 void test_training_trial( TestRun& t )
@@ -972,4 +1007,5 @@ void test_training_trial( TestRun& t )
     test_n3_drift_check_interval_validation( t );
     test_n4_invariant_flags_abort_and_indicators( t );
     test_n6_exit_14_and_full_lesson_high_rate_abort( t );
+    test_entry075_n7_backend_fail_preserves_trials_executed( t );
 }

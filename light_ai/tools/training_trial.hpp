@@ -102,6 +102,9 @@ namespace training
         double window_bio_sec = kDefaultGovernorWindowBioSec;
     };
 
+    // Per-trial bio-time silence/high-rate governor, separate from sys::BioRateMonitor (which owns 1 Hz
+    // telemetry/guard windows). Defaults (100 ms, 0.5 s, 80 Hz) match BioRateMonitor; phase3a..7 INIs set
+    // high_hz_abort_sec=5.0, so guard/BioRateMonitor (0.5 s) triggers earlier on sustained high rate if active.
     struct TrialGovernorState
     {
         double zero_hz_bio_sec = 0.0;
@@ -248,7 +251,8 @@ namespace training
         return std::max( 0.0, samples[i99] - samples[i50] );
     }
 
-    // Bit-exact FNV-1a 64-bit hash over IEEE-754 double weights (matches TelemetrySnapshotShm::w_curr_fnv1a).
+    // Bit-exact FNV-1a 64-bit hash over IEEE-754 double (fp64) weights.
+    // Distinct from TelemetrySnapshotShm::w_curr_fnv1a (fp32 hash in bio_rate_monitor.cpp); never cross-compared.
     inline uint64_t hash_weights_fnv1a( const double* data, const std::size_t count ) noexcept
     {
         uint64_t h = kFnv1a64OffsetBasis;
@@ -1411,6 +1415,9 @@ namespace training
             const Status tr_st = detail::run_and_record_session_trial( backend, run_ctx, i, scratch, summary );
             if ( !tr_st.ok() )
             {
+                summary.outcome = TrialSessionStatus::BackendError;
+                summary.exit_code = kTrialExitError;
+                out = std::move( summary );
                 return tr_st;
             }
             if ( detail::check_post_trial_stop( backend, run_ctx, summary.trials.back(), i + 1u, summary, audit_st ) )
