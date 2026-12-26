@@ -444,14 +444,14 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
         [&cfg, &npu, &s2s, &latent, &curio, &events, &frame_ns]( light_ai::audio::AudioFrame& frame ) noexcept
     {
         frame_ns = now_mono_ns();
+        const bool speaking = is_voice_speaking( npu, s2s, latent );
         bool clean_vad_active = ( frame.vad_active != 0u );
         bool aec_processed = false;
         if ( s2s.active )
         {
-            aec_processed = light_ai::audio::process_voice_aec_frame( s2s, cfg, frame, clean_vad_active );
+            aec_processed = light_ai::audio::process_voice_aec_frame( s2s, cfg, frame, clean_vad_active, speaking );
             s2s.arbiter.tag_capture_frame( frame, to_i64_ns( frame_ns ) );
         }
-        const bool speaking = is_voice_speaking( npu, s2s, latent );
         const bool want_barge_in = light_ai::audio::should_trigger_post_aec_barge_in(
             s2s, speaking, aec_processed, clean_vad_active, cfg.barge_in, to_i64_ns( frame_ns ) );
         if ( !events.barge_in && want_barge_in )
@@ -493,7 +493,10 @@ void process_audio_frames( const VoiceDaemonConfig& cfg,
         const light_ai::audio::BargeInTelemetry& bt = events.barge_in_telemetry;
         log.info() << "light-ai-voice: barge-in residual_rms=" << bt.residual_rms
                    << " expected_echo_rms=" << bt.expected_echo_rms << " gain_g=" << bt.gain_estimate
-                   << " erle_db=" << bt.erle_db << " speech_ms=" << bt.speech_elapsed_ms << '\n';
+                   << " erle_db=" << bt.erle_db << " speech_ms=" << bt.speech_elapsed_ms
+                   << " delay_est_samples=" << bt.delay_est_samples
+                   << " drift_adjust_samples=" << bt.drift_adjust_samples << " resync_epoch=" << bt.resync_epoch
+                   << " playback_xrun=" << bt.playback_xrun << " capture_loss=" << bt.capture_loss << '\n';
     }
     if ( kws_skipped > 0u )
         log.debug() << "light-ai-voice: skipped " << kws_skipped << " KWS frames during backlog drain\n";
@@ -556,6 +559,28 @@ void handle_s2s_rx_poll_error( pollfd& s2s_fd,
     s2s_fd.fd = -1;
 }
 
+void log_aec_sync_telemetry_if_due( const VoiceS2sContext& s2s,
+                                    const light_ai::audio::AlsaCaptureStats& cap_stats,
+                                    const uint64_t step_ns,
+                                    uint64_t& last_aec_telemetry_ns,
+                                    const Log& log ) noexcept
+{
+    if ( !s2s.active )
+        return;
+    const bool due = ( last_aec_telemetry_ns == 0uLL ) ||
+                     ( step_ns >= last_aec_telemetry_ns &&
+                       ( step_ns - last_aec_telemetry_ns ) >= light_ai::audio::kVoiceTelemetryIntervalNs );
+    if ( !due )
+        return;
+    last_aec_telemetry_ns = step_ns;
+    const uint64_t cap_loss =
+        std::max( s2s.aec_sync.capture_loss_count, cap_stats.frames_dropped + cap_stats.xrun_recoveries );
+    log.info() << "light-ai-voice: aec_sync delay_est_samples=" << s2s.aec_sync.delay_est_samples
+               << " drift_adjust_samples=" << s2s.aec_sync.drift_adjust_samples
+               << " resync_epoch=" << s2s.aec_sync.resync_epoch
+               << " playback_xrun=" << s2s.sink.xrun_count() << " capture_loss=" << cap_loss << '\n';
+}
+
 Status run_voice_loop( const VoiceDaemonConfig& cfg,
                        light_ai::audio::AlsaCapture& capture,
                        light_ai::audio::MelFrontend& mel,
@@ -581,6 +606,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
     fds[2].events = POLLIN;
 
     uint64_t last_attach_try_ns = 0uLL;
+    uint64_t last_aec_telemetry_ns = 0uLL;
     KwsWakeState kws_state {};
     bool no_aec_warned = false;
     bool prev_pause_curiosity = false;
@@ -623,7 +649,9 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         if ( core_ipc.is_attached() )
             core_ipc.publish_voice_state(
                 step_ns, resolve_dialog_fsm( npu, s2s, latent ), events.barge_in, events.kws_wake );
-        if ( !capture.stats().running )
+        const light_ai::audio::AlsaCaptureStats cap_stats = capture.stats();
+        log_aec_sync_telemetry_if_due( s2s, cap_stats, step_ns, last_aec_telemetry_ns, log );
+        if ( !cap_stats.running )
             return make_status( Errc::Failed, "ALSA capture thread exited unexpectedly" );
     }
     return {};
@@ -773,6 +801,7 @@ int main( int argc, char* const* argv )
 {
     const Log cli_log( std::cout, std::cerr );
     VoiceDaemonConfig cfg {};
+    cfg.playback.continuous_stream = true;
     switch ( parse_cli( argc, argv, cfg, cli_log ) )
     {
         case VoiceCliStatus::Help:

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // include/audio/alsa_playback.hpp
 // ALSA playback sink for light-ai-voice (plughw:2,0, 24->48 kHz playback, 16 kHz AEC efference copy,
-// click-free 5-10 ms rewind+fade-out+drain barge-in abort with bounded latency).
+// click-free 5-10 ms fade-out barge-in abort, and optional continuous feeder stream for Entry 083).
 
 #pragma once
 
@@ -14,8 +14,11 @@
 #include "audio/resampler_24k.hpp"
 #include "core/audio_ring.hpp"
 #include "core/non_copyable.hpp"
+#include "core/spsc_ring.hpp"
 #include "core/status.hpp"
+#include "platform/event_fd.hpp"
 #include "platform/pi_mutex.hpp"
+#include "platform/stack_thread.hpp"
 
 class Log;
 
@@ -26,10 +29,17 @@ constexpr int kSndPcmStreamPlayback = 0;
 constexpr int kPlaybackFormatS16Le = 2;
 constexpr int kPlaybackAccessRwInterleaved = 3;
 constexpr uint32_t kPlaybackRateHz = 48000u;
-constexpr uint32_t kPlaybackMinFadeSamples = 240u;     // 5 ms @ 48 kHz
-constexpr uint32_t kPlaybackMaxFadeSamples = 480u;     // 10 ms @ 48 kHz
-constexpr std::size_t kPlaybackMaxChunk24k = 256u;     // 1 Vocos hop = 256 @ 24 kHz -> 512 @ 48 kHz
-constexpr std::size_t kPlaybackHistoryFrames = 2048u;  // Power of 2 (~42.7 ms @ 48 kHz), zero-alloc ring
+constexpr uint32_t kPlaybackMinFadeSamples = 240u;               // 5 ms @ 48 kHz
+constexpr uint32_t kPlaybackMaxFadeSamples = 480u;               // 10 ms @ 48 kHz
+constexpr std::size_t kPlaybackMaxChunk24k = 256u;               // 1 Vocos hop = 256 @ 24 kHz -> 512 @ 48 kHz
+constexpr std::size_t kPlaybackFeederChunk24k = 240u;            // 10 ms @ 24 kHz
+constexpr std::size_t kPlaybackFeederChunk48k = 480u;            // 10 ms @ 48 kHz
+constexpr std::size_t kPlaybackFeederChunk16k = 160u;            // 10 ms @ 16 kHz (kAudioFrameSamples)
+constexpr std::size_t kPlaybackTxRingSamples = 16384u;           // ~682 ms @ 24 kHz (64 KiB, power of 2)
+constexpr std::size_t kPlaybackFeederStackBytes = 131072u;       // 128 KiB StackThread stack
+constexpr std::size_t kPlaybackWarmupSilenceFrames = 2048u;      // Emergency reopen silence warm-up (~42.7 ms @ 48 kHz)
+constexpr int kPlaybackFeederBackoffPollMs = 10;                 // EventFd poll timeout when awaiting emergency reopen
+constexpr std::size_t kPlaybackHistoryFrames = 2048u;            // Power of 2 (~42.7 ms @ 48 kHz), zero-alloc ring
 constexpr std::size_t kPlaybackDrainSilenceChunkFrames = 512u;   // Chunk size for zero-alloc silence padding
 constexpr std::size_t kPlaybackDrainSilenceTotalFrames = 2048u;  // Full DMA ring clear (>= 42.67 ms @ 48 kHz)
 constexpr uint32_t kPlaybackMaxLatencyUs = 42666u;               // Caps ALSA ring <= kPlaybackDrainSilenceTotalFrames
@@ -43,11 +53,24 @@ static_assert( kPlaybackMaxFadeSamples * 2u <= kPlaybackMaxChunk24k * 4u,
                "stereo_48k_buf_ must fit fade_48k_buf_" );
 static_assert( kPlaybackMaxFadeSamples <= kPlaybackHistoryFrames,
                "recent_48k_ must fit fade_48k_buf_" );
+static_assert( kPlaybackFeederChunk48k <= kPlaybackMaxChunk24k * 2u,
+               "mono_48k_buf_ must fit a 10 ms continuous feeder chunk" );
+static_assert( kPlaybackFeederChunk16k == kAudioFrameSamples,
+               "Continuous feeder 16 kHz chunk must match AudioFrame sample count" );
 
 enum class FadeCurve : uint8_t
 {
     Linear = 0,
     RaisedCosine = 1,
+};
+
+struct PlaybackTimingSnapshot
+{
+    uint64_t reopen_epoch = 0uLL;
+    int64_t last_writei_ns = 0LL;
+    int64_t delay_frames_48k = -1LL;
+    uint64_t xrun_count = 0uLL;
+    bool continuous = false;
 };
 
 // C-style function pointer table for ALSA playback calls (backed by dlopen or unit-test mock).
@@ -124,6 +147,8 @@ struct AlsaPlaybackConfig
     uint32_t fade_samples = 360u;  // 7.5 ms @ 48 kHz, in [240, 480]
     FadeCurve fade_curve = FadeCurve::RaisedCosine;
     bool allow_stereo_fallback = true;
+    bool continuous_stream = false;   // Entry 083 continuous silence-in-pauses feeder stream
+    bool manual_feeder_step = false;  // Deterministic test mode: continuous state without spawning OS thread
 };
 
 class AlsaPlaybackSink : private NonMovable<AlsaPlaybackSink>
@@ -146,31 +171,37 @@ public:
 
     // Upsamples 24 kHz float audio to 48 kHz S16_LE for playback and downsamples to 16 kHz S16_LE
     // efference-copy frames pushed into `aec_ref_ring` (guarded by `aec_ref_mu` when non-null).
-    // Locks per chunk (<= 256 samples) so concurrent barge_in_abort() completes with bounded latency.
-    // Returns Errc::Busy when barge-in abort is latched; fail-closed on invalid/non-finite input.
+    // In continuous mode, pushes into a lock-free SPSC ring without blocking on ALSA or a shared mutex.
+    // Returns Errc::Busy when barge-in abort is latched (or ring full); fail-closed on invalid/non-finite input.
     Status write_24k_float( const float* pcm_24k, std::size_t count ) noexcept;
 
     // Note: non-owning pointers (aec_ref_ring, aec_ref_mu, log) must outlive the open sink until close().
-    // Graceful end-of-utterance flush via snd_pcm_drain() + close/open/set_params reopen.
+    // Graceful end-of-utterance flush: in continuous mode keeps stream open (transitions to silence);
+    // in synchronous mode drains and reopens PCM.
     Status drain() noexcept;
 
-    // Click-free barge-in abort: latches barge-in atomically before locking, rewinds queued ALSA
-    // frames near the HW pointer (or drops+prepares if rewind is unavailable), writes a 5-10 ms
-    // fade-out ramp plus a full-ring silence tail (2048 frames), drains (or drops on fallback), then reopens.
+    // Click-free barge-in abort: in continuous mode signals atomic abort epoch so the feeder discards
+    // queued audio and fades out in-stream without drop/close/open; in synchronous mode rewinds+fades+reopens.
     Status barge_in_abort() noexcept;
     void clear_barge_in() noexcept;
 
     // Resets per-utterance reopen retry cap and backoff when reopen is pending so the next phrase retries immediately.
     void reset_reopen_budget() noexcept;
 
-    // True while PCM handle is open OR temporarily closed awaiting reopen (false before open or after close()).
-    bool is_open() const noexcept;
-    bool reopen_pending() const noexcept;
+    // Advances the continuous feeder by one 10 ms tick when `manual_feeder_step` is enabled (tests only).
+    bool step_continuous_feeder_once() noexcept;
+
+    // Lock-free atomic accessors (safe from main loop while continuous feeder thread is running).
+    bool is_open() const noexcept { return open_state_.load( std::memory_order_acquire ); }
+    bool is_continuous() const noexcept { return continuous_active_.load( std::memory_order_acquire ); }
+    bool reopen_pending() const noexcept { return reopen_pending_atomic_.load( std::memory_order_acquire ); }
     bool barge_in_latched() const noexcept { return barge_in_latched_.load( std::memory_order_acquire ); }
-    uint32_t active_channels() const noexcept;
-    uint64_t frames_written_48k() const noexcept;
-    uint64_t barge_in_count() const noexcept;
-    uint64_t xrun_count() const noexcept;
+    uint32_t active_channels() const noexcept { return active_channels_atomic_.load( std::memory_order_acquire ); }
+    uint64_t frames_written_48k() const noexcept { return frames_written_atomic_.load( std::memory_order_acquire ); }
+    uint64_t barge_in_count() const noexcept { return barge_in_count_atomic_.load( std::memory_order_acquire ); }
+    uint64_t xrun_count() const noexcept { return xrun_count_atomic_.load( std::memory_order_acquire ); }
+    uint64_t reopen_epoch() const noexcept { return reopen_epoch_atomic_.load( std::memory_order_acquire ); }
+    PlaybackTimingSnapshot timing_snapshot() const noexcept;
 
 private:
     Status open_locked( const AlsaPlaybackConfig& cfg,
@@ -178,11 +209,21 @@ private:
                         AudioRing* aec_ref_ring,
                         light_ai::platform::PiMutex* aec_ref_mu,
                         const Log* log ) noexcept;
+    void stop_feeder_unlocked() noexcept;
+    Status start_feeder_if_needed( const AlsaPlaybackConfig& cfg ) noexcept;
+    void feeder_loop() noexcept;
+    bool feeder_tick() noexcept;
+    void feeder_wait_backoff() noexcept;
+    void begin_stream_fade( uint64_t req_epoch ) noexcept;
+    bool fill_feeder_chunk( bool& push_ref_out ) noexcept;
+    void push_ref_frame_direct( int64_t writei_ns ) noexcept;
     void close_pcm_locked() noexcept;
     int64_t mono_now_ns_locked() const noexcept;
     void reset_reopen_budget_locked() noexcept;
+    void write_warmup_silence_no_reopen_locked() noexcept;
     bool reopen_pcm_locked( bool apply_backoff ) noexcept;
-    void try_reopen_if_pending_locked() noexcept;
+    Status enqueue_24k_continuous( const float* pcm_24k, std::size_t count ) noexcept;
+    void try_reopen_if_pending_locked( bool ignore_barge_in = false ) noexcept;
     void log_reopen_error_locked( const char* stage, int rc ) const noexcept;
     Status check_writable_locked() const noexcept;
     void reset_stream_state_locked() noexcept;
@@ -219,9 +260,33 @@ private:
     FadeCurve fade_curve_ = FadeCurve::RaisedCosine;
     int16_t last_sample_48k_ = 0;
     std::atomic<bool> barge_in_latched_ { false };
+    std::atomic<bool> continuous_active_ { false };
+    std::atomic<bool> open_state_ { false };
+    std::atomic<bool> reopen_pending_atomic_ { false };
+    std::atomic<uint32_t> active_channels_atomic_ { 1u };
+    std::atomic<uint64_t> frames_written_atomic_ { 0uLL };
+    std::atomic<uint64_t> barge_in_count_atomic_ { 0uLL };
+    std::atomic<uint64_t> xrun_count_atomic_ { 0uLL };
+    std::atomic<uint64_t> reopen_epoch_atomic_ { 0uLL };
+    std::atomic<int64_t> last_writei_ns_atomic_ { 0LL };
+    std::atomic<int64_t> last_delay_frames_atomic_ { -1LL };
+    std::atomic<uint64_t> abort_req_epoch_ { 0uLL };
+    std::atomic<bool> reset_reopen_req_ { false };
+    std::atomic<bool> feeder_stop_ { false };
+    light_ai::platform::EventFd stop_efd_ {};
+    StackThread feeder_thread_ {};
+    SpscRing<float, kPlaybackTxRingSamples> tx_24k_ring_ {};
     uint64_t frames_written_48k_ = 0uLL;
     uint64_t barge_in_count_ = 0uLL;
     uint64_t xrun_count_ = 0uLL;
+
+    // Feeder-thread-only state (owned exclusively by feeder while continuous_active_ is true).
+    uint64_t seen_abort_epoch_ = 0uLL;
+    uint32_t active_fade_rem_ = 0u;
+    uint32_t active_fade_pos_ = 0u;
+    int16_t active_fade_start_ = 0;
+    std::size_t warmup_silence_rem_ = 0u;
+    std::array<float, kPlaybackFeederChunk24k> feeder_24k_buf_ {};
 
     Upsampler24To48 upsampler_ {};
     Downsampler24To16 downsampler_ {};

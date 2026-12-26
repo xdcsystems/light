@@ -40,6 +40,20 @@ constexpr int kVoicePollTimeoutVocosMs = 5;                // 200 Hz poll cadenc
 constexpr std::size_t kMaxCaptureDrainPerTick = 16u;       // 800 frames/s drain ceiling (8x nominal capture rate)
 constexpr uint32_t kDefaultAecFilterLen = 3200u;           // 200 ms @ 16 kHz (covers room delay + reverb tail)
 constexpr std::size_t kAecMaxRefQueueFrames = 8u;          // 80 ms bounded far-end lag cap (< 200 ms tail)
+constexpr std::size_t kAecTargetRefQueueFrames = 2u;       // 20 ms (320 samples @ 16 kHz) nominal ref ring pre-fill
+// Causality target for sub-frame lag estimator (16 kHz samples, -160 = -10 ms):
+//   raw_lag = Q_16k + dt_16k - pb_delay_16k measures how long ago the popped ref sample hit the DAC.
+//   raw_lag > 0 means ref already played BEFORE reaching Speex (non-causal if raw_lag > acoustic+capture delay).
+//   raw_lag < 0 means ref reaches Speex (-raw_lag) samples BEFORE hitting the DAC (strictly causal).
+//   At target_lag = -160 (-10 ms), acoustic echo arrives at (10 ms + hw_delay) > 0 strictly after ref even at 0 ms HW delay.
+constexpr float kAecTargetLagSamples = -160.0f;
+constexpr std::size_t kAecRefStageCapSamples = 1600u;      // 10 frames (100 ms) @ 16 kHz for one-shot align + +/-1 drift servo
+constexpr uint32_t kAecSilentRefBypassFrames = 20u;        // 200 ms zero-ref tail before bypassing Speex AEC in pauses
+constexpr float kAecLagEmaAlpha = 0.125f;                  // EMA smoothing factor for sub-frame lag estimator
+constexpr float kAecDriftDeadbandSamples = 1.0f;           // 0.0625 ms deadband (4x tighter than 0.25 ms SLA)
+constexpr int64_t kAecMaxTimeDeltaNs = 200000000LL;        // 200 ms outlier guard on capture-vs-writei timestamp delta
+constexpr double kAecSamplePeriodNs = 62500.0;             // 1e9 / 16000 ns per 16 kHz sample
+constexpr uint64_t kVoiceTelemetryIntervalNs = 10000000000uLL;  // 10 s periodic AEC sync telemetry log cadence
 constexpr uint32_t kAecRawFallbackBypassFrames = 15u;      // 150 ms consecutive bypasses before raw barge-in fallback
 constexpr uint32_t kAecRawFallbackConsecFrames = 3u;       // 30 ms consecutive raw mic hits above b_raw * G * ref_peak
 constexpr float kDefaultBargeInEchoRatio = 0.65f;          // b: post-AEC residual threshold vs G * ref_peak
@@ -76,6 +90,10 @@ static_assert( kMaxCaptureDrainPerTick >= kMaxKwsFramesPerTick,
                "Capture drain cap must be at least the per-tick KWS cap" );
 static_assert( kAecMaxRefQueueFrames > 0u && kAecMaxRefQueueFrames < kAudioRingCapacity,
                "AEC far-end lag cap must fit within AudioRing capacity" );
+static_assert( kAecTargetRefQueueFrames >= 1u && kAecTargetRefQueueFrames < kAecMaxRefQueueFrames,
+               "AEC target ref queue depth must lie strictly within (0, kAecMaxRefQueueFrames)" );
+static_assert( kAecRefStageCapSamples >= ( kAudioFrameSamples * 2u ) + 1u,
+               "AEC ref staging FIFO must fit at least two frames plus one servo sample" );
 static_assert( kAudioFrameSamples == kSpeexAecFrameSamples,
                "AudioRing frame size must match SpeexAec frame size" );
 static_assert( kAecRawFallbackBypassFrames > 0u && kAecRawFallbackBypassFrames < 20u,
@@ -147,7 +165,35 @@ struct BargeInTelemetry
     float gain_estimate = 0.0f;
     float erle_db = 0.0f;
     uint64_t speech_elapsed_ms = 0uLL;
+    float delay_est_samples = 0.0f;
+    int64_t drift_adjust_samples = 0LL;
+    uint64_t resync_epoch = 0uLL;
+    uint64_t playback_xrun = 0uLL;
+    uint64_t capture_loss = 0uLL;
     bool valid = false;
+};
+
+struct AecRefSampleFifo
+{
+    std::array<int16_t, kAecRefStageCapSamples> buf {};
+    std::size_t head = 0u;
+    std::size_t count = 0u;
+};
+
+struct AecSyncState
+{
+    AecRefSampleFifo ref_stage {};
+    uint64_t resync_epoch = 0uLL;
+    uint64_t last_pb_reopen_epoch = 0uLL;
+    uint64_t last_mic_seq = 0uLL;
+    uint64_t capture_loss_count = 0uLL;
+    int64_t drift_adjust_samples = 0LL;
+    uint32_t consec_zero_ref_frames = 0u;
+    float delay_est_samples = 0.0f;
+    bool delay_est_valid = false;
+    bool initial_align_pending = true;
+    bool has_last_mic_seq = false;
+    bool ref_underrun_resynced = false;
 };
 
 struct EchoRatioBargeInState
@@ -228,6 +274,7 @@ struct VoiceS2sContext
     std::array<float, kCompanionS2sMaxSamples> pcm_buf {};
     AecErleStats last_erle {};
     EchoRatioBargeInState barge_in {};
+    AecSyncState aec_sync {};
     uint64_t aec_ref_dropped_slip = 0uLL;
     uint64_t aec_frames_processed = 0uLL;
     uint64_t aec_frames_bypassed = 0uLL;

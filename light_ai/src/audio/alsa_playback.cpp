@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <exception>
 #include <mutex>
+#include <poll.h>
 #include <utility>
 
 #include "audio/alsa_playback.hpp"
@@ -309,8 +310,17 @@ Status AlsaPlaybackSink::open( const AlsaPlaybackConfig& cfg,
                                light_ai::platform::PiMutex* const aec_ref_mu,
                                const Log* const log ) noexcept
 {
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return open_locked( cfg, ops, aec_ref_ring, aec_ref_mu, log );
+    stop_feeder_unlocked();
+    Status st {};
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+        st = open_locked( cfg, ops, aec_ref_ring, aec_ref_mu, log );
+    }
+    if ( !st.ok() )
+    {
+        return st;
+    }
+    return start_feeder_if_needed( cfg );
 }
 
 Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
@@ -358,7 +368,24 @@ Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
     fade_samples_ = cfg.fade_samples;
     fade_curve_ = cfg.fade_curve;
     xrun_count_ = 0uLL;
+    tx_24k_ring_.clear();
+    seen_abort_epoch_ = 0uLL;
+    active_fade_rem_ = 0u;
+    active_fade_pos_ = 0u;
+    active_fade_start_ = 0;
+    warmup_silence_rem_ = 0u;
     reset_stream_state_locked();
+    open_state_.store( true, std::memory_order_release );
+    reopen_pending_atomic_.store( false, std::memory_order_release );
+    active_channels_atomic_.store( chosen_ch, std::memory_order_release );
+    frames_written_atomic_.store( frames_written_48k_, std::memory_order_release );
+    barge_in_count_atomic_.store( barge_in_count_, std::memory_order_release );
+    xrun_count_atomic_.store( 0uLL, std::memory_order_release );
+    reopen_epoch_atomic_.fetch_add( 1uLL, std::memory_order_acq_rel );
+    last_writei_ns_atomic_.store( 0LL, std::memory_order_release );
+    last_delay_frames_atomic_.store( -1LL, std::memory_order_release );
+    abort_req_epoch_.store( 0uLL, std::memory_order_release );
+    reset_reopen_req_.store( false, std::memory_order_release );
     barge_in_latched_.store( false, std::memory_order_release );
     return {};
 }
@@ -381,16 +408,24 @@ Status AlsaPlaybackSink::open_system( const AlsaPlaybackConfig& cfg,
         return ls;
     }
 
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    close_pcm_locked();
-    owned_lib_.unload();
-    owned_lib_.swap( tmp_lib );
-    const Status st = open_locked( cfg, owned_lib_.make_ops(), aec_ref_ring, aec_ref_mu, log );
+    stop_feeder_unlocked();
+    Status st {};
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+        close_pcm_locked();
+        owned_lib_.unload();
+        owned_lib_.swap( tmp_lib );
+        st = open_locked( cfg, owned_lib_.make_ops(), aec_ref_ring, aec_ref_mu, log );
+        if ( !st.ok() )
+        {
+            owned_lib_.unload();
+        }
+    }
     if ( !st.ok() )
     {
-        owned_lib_.unload();
+        return st;
     }
-    return st;
+    return start_feeder_if_needed( cfg );
 }
 
 void AlsaPlaybackSink::reset_stream_state_locked() noexcept
@@ -424,6 +459,10 @@ void AlsaPlaybackSink::close_pcm_locked() noexcept
     has_reopen_backoff_ = false;
     last_reopen_fail_ns_ = 0LL;
     reset_stream_state_locked();
+    open_state_.store( false, std::memory_order_release );
+    reopen_pending_atomic_.store( false, std::memory_order_release );
+    last_writei_ns_atomic_.store( 0LL, std::memory_order_release );
+    last_delay_frames_atomic_.store( -1LL, std::memory_order_release );
     barge_in_latched_.store( false, std::memory_order_release );
 }
 
@@ -460,6 +499,43 @@ void AlsaPlaybackSink::reset_reopen_budget_locked() noexcept
     last_reopen_fail_ns_ = 0LL;
 }
 
+void AlsaPlaybackSink::write_warmup_silence_no_reopen_locked() noexcept
+{
+    if ( pcm_ == nullptr )
+    {
+        return;
+    }
+    const int16_t* src = silence_48k_buf_.data();
+    if ( active_channels_ == 2u )
+    {
+        std::fill_n( stereo_48k_buf_.data(), kPlaybackDrainSilenceChunkFrames * 2u, static_cast<int16_t>( 0 ) );
+        src = stereo_48k_buf_.data();
+    }
+    std::size_t rem = kPlaybackWarmupSilenceFrames;
+    int transient_retries = 0;
+    while ( rem > 0u )
+    {
+        const std::size_t chunk = std::min( rem, kPlaybackDrainSilenceChunkFrames );
+        const long rc = ops_.writei( ops_.ctx, pcm_, src, static_cast<unsigned long>( chunk ) );
+        if ( rc > 0 )
+        {
+            const std::size_t wrote = std::min<std::size_t>( static_cast<std::size_t>( rc ), chunk );
+            rem -= wrote;
+            frames_written_48k_ += wrote;
+            frames_written_atomic_.store( frames_written_48k_, std::memory_order_release );
+            last_writei_ns_atomic_.store( mono_now_ns_locked(), std::memory_order_release );
+            last_sample_48k_ = 0;
+            continue;
+        }
+        if ( ( rc == -EINTR || rc == -EAGAIN ) && transient_retries < kMaxTransientRetries )
+        {
+            ++transient_retries;
+            continue;
+        }
+        break;
+    }
+}
+
 bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
 {
     if ( !ops_valid( ops_ ) || saved_cfg_.device.empty() )
@@ -474,6 +550,7 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
     if ( reopen_failures_ >= kMaxReopenRetries )
     {
         reopen_pending_ = true;
+        reopen_pending_atomic_.store( true, std::memory_order_release );
         return false;
     }
     void* new_pcm = nullptr;
@@ -484,6 +561,7 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
     if ( fail_stage != nullptr )
     {
         reopen_pending_ = true;
+        reopen_pending_atomic_.store( true, std::memory_order_release );
         ++reopen_failures_;
         has_reopen_backoff_ = apply_backoff;
         last_reopen_fail_ns_ = apply_backoff ? mono_now_ns_locked() : 0LL;
@@ -492,13 +570,23 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
     }
     pcm_ = new_pcm;
     reopen_pending_ = false;
+    reopen_pending_atomic_.store( false, std::memory_order_release );
+    reopen_epoch_atomic_.fetch_add( 1uLL, std::memory_order_acq_rel );
+    last_writei_ns_atomic_.store( 0LL, std::memory_order_release );
+    last_delay_frames_atomic_.store( -1LL, std::memory_order_release );
+    if ( continuous_active_.load( std::memory_order_acquire ) )
+    {
+        write_warmup_silence_no_reopen_locked();
+        warmup_silence_rem_ = 0u;
+    }
     reset_reopen_budget_locked();
     return true;
 }
 
-void AlsaPlaybackSink::try_reopen_if_pending_locked() noexcept
+void AlsaPlaybackSink::try_reopen_if_pending_locked( const bool ignore_barge_in ) noexcept
 {
-    if ( barge_in_latched_.load( std::memory_order_acquire ) || pcm_ != nullptr || !reopen_pending_ )
+    if ( ( !ignore_barge_in && barge_in_latched_.load( std::memory_order_acquire ) ) || pcm_ != nullptr ||
+         !reopen_pending_ )
     {
         return;
     }
@@ -517,9 +605,205 @@ void AlsaPlaybackSink::try_reopen_if_pending_locked() noexcept
     static_cast<void>( reopen_pcm_locked( true ) );
 }
 
+void AlsaPlaybackSink::stop_feeder_unlocked() noexcept
+{
+    feeder_stop_.store( true, std::memory_order_release );
+    stop_efd_.signal();
+    feeder_thread_.join();
+    continuous_active_.store( false, std::memory_order_release );
+}
+
+Status AlsaPlaybackSink::start_feeder_if_needed( const AlsaPlaybackConfig& cfg ) noexcept
+{
+    if ( !cfg.continuous_stream )
+    {
+        return {};
+    }
+    if ( cfg.manual_feeder_step )
+    {
+        continuous_active_.store( true, std::memory_order_release );
+        return {};
+    }
+    if ( !stop_efd_.valid() && !stop_efd_.open() )
+    {
+        close();
+        return make_status( Errc::Failed, "alsa_playback: failed to open feeder stop eventfd" );
+    }
+    stop_efd_.drain();
+    feeder_stop_.store( false, std::memory_order_release );
+    continuous_active_.store( true, std::memory_order_release );
+    const Status th_st =
+        feeder_thread_.start<AlsaPlaybackSink, &AlsaPlaybackSink::feeder_loop>( *this, kPlaybackFeederStackBytes );
+    if ( !th_st.ok() )
+    {
+        continuous_active_.store( false, std::memory_order_release );
+        close();
+        return th_st;
+    }
+    return {};
+}
+
+void AlsaPlaybackSink::feeder_wait_backoff() noexcept
+{
+    if ( !stop_efd_.valid() )
+    {
+        return;
+    }
+    pollfd pfd {};
+    pfd.fd = stop_efd_.fd();
+    pfd.events = POLLIN;
+    static_cast<void>( ::poll( &pfd, 1u, kPlaybackFeederBackoffPollMs ) );
+}
+
+void AlsaPlaybackSink::begin_stream_fade( const uint64_t req_epoch ) noexcept
+{
+    seen_abort_epoch_ = req_epoch;
+    tx_24k_ring_.discard_all();
+    upsampler_.reset();
+    downsampler_.reset();
+    ref_16k_fill_ = 0u;
+    active_fade_start_ = last_sample_48k_;
+    active_fade_pos_ = 0u;
+    active_fade_rem_ = fade_samples_;
+}
+
+bool AlsaPlaybackSink::fill_feeder_chunk( bool& push_ref_out ) noexcept
+{
+    if ( warmup_silence_rem_ > 0u )
+    {
+        std::fill_n( mono_48k_buf_.data(), kPlaybackFeederChunk48k, static_cast<int16_t>( 0 ) );
+        warmup_silence_rem_ -= std::min( warmup_silence_rem_, kPlaybackFeederChunk48k );
+        push_ref_out = false;
+        return true;
+    }
+    if ( active_fade_rem_ > 0u )
+    {
+        const uint32_t n = std::min<uint32_t>( active_fade_rem_, static_cast<uint32_t>( kPlaybackFeederChunk48k ) );
+        for ( uint32_t i = 0u; i < n; ++i )
+        {
+            const double gain = fade_gain( active_fade_pos_ + i, fade_samples_, fade_curve_ );
+            mono_48k_buf_[i] = static_cast<int16_t>( std::lrint( static_cast<double>( active_fade_start_ ) * gain ) );
+        }
+        std::fill_n( mono_48k_buf_.data() + n, kPlaybackFeederChunk48k - n, static_cast<int16_t>( 0 ) );
+        active_fade_pos_ += n;
+        active_fade_rem_ -= n;
+        for ( std::size_t j = 0u; j < kPlaybackFeederChunk16k; ++j )
+        {
+            const int32_t sum = static_cast<int32_t>( mono_48k_buf_[j * 3u] ) +
+                                static_cast<int32_t>( mono_48k_buf_[( j * 3u ) + 1u] ) +
+                                static_cast<int32_t>( mono_48k_buf_[( j * 3u ) + 2u] );
+            ref_16k_frame_[j] = static_cast<int16_t>( sum / 3 );
+        }
+        push_ref_out = true;
+        return true;
+    }
+    const std::size_t got = tx_24k_ring_.pop_n( feeder_24k_buf_.data(), kPlaybackFeederChunk24k );
+    if ( got < kPlaybackFeederChunk24k )
+    {
+        std::fill_n( feeder_24k_buf_.data() + got, kPlaybackFeederChunk24k - got, 0.0f );
+    }
+    std::size_t out_48k = 0u;
+    const Status us = upsampler_.process_float_to_s16( feeder_24k_buf_.data(), kPlaybackFeederChunk24k,
+                                                       mono_48k_buf_.data(), mono_48k_buf_.size(), out_48k );
+    std::size_t out_16k = 0u;
+    const Status ds = downsampler_.process_float_to_s16( feeder_24k_buf_.data(), kPlaybackFeederChunk24k,
+                                                         ref_16k_frame_.data(), ref_16k_frame_.size(), out_16k );
+    if ( !us.ok() || out_48k != kPlaybackFeederChunk48k || !ds.ok() || out_16k != kPlaybackFeederChunk16k )
+    {
+        return false;
+    }
+    push_ref_out = true;
+    return true;
+}
+
+void AlsaPlaybackSink::push_ref_frame_direct( const int64_t writei_ns ) noexcept
+{
+    if ( aec_ref_ring_ == nullptr )
+    {
+        return;
+    }
+    AudioFrame frame {};
+    std::copy_n( ref_16k_frame_.data(), kAudioFrameSamples, frame.pcm.data() );
+    frame.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    frame.timestamp_ns = writei_ns;
+    if ( aec_ref_mu_ != nullptr )
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> ref_lk( *aec_ref_mu_ );
+        frame.seq = aec_ref_ring_->pushed_count();
+        aec_ref_ring_->push_overwrite( frame );
+        return;
+    }
+    frame.seq = aec_ref_ring_->pushed_count();
+    aec_ref_ring_->push_overwrite( frame );
+}
+
+bool AlsaPlaybackSink::feeder_tick() noexcept
+{
+    if ( reset_reopen_req_.exchange( false, std::memory_order_acq_rel ) && reopen_pending_ )
+    {
+        reset_reopen_budget_locked();
+    }
+    if ( pcm_ == nullptr )
+    {
+        try_reopen_if_pending_locked( true );
+        if ( pcm_ == nullptr )
+        {
+            return false;
+        }
+    }
+    const uint64_t req = abort_req_epoch_.load( std::memory_order_acquire );
+    if ( req != seen_abort_epoch_ )
+    {
+        begin_stream_fade( req );
+    }
+    bool push_ref = false;
+    if ( !fill_feeder_chunk( push_ref ) )
+    {
+        return false;
+    }
+    const Status ws = write_pcm_frames_locked( mono_48k_buf_.data(), kPlaybackFeederChunk48k, false, true );
+    if ( !ws.ok() )
+    {
+        return false;
+    }
+    if ( ops_.delay != nullptr && pcm_ != nullptr )
+    {
+        long d = 0;
+        const int drc = ops_.delay( ops_.ctx, pcm_, &d );
+        last_delay_frames_atomic_.store( ( drc == 0 ) ? static_cast<int64_t>( d ) : -1LL, std::memory_order_release );
+    }
+    if ( push_ref )
+    {
+        push_ref_frame_direct( last_writei_ns_atomic_.load( std::memory_order_acquire ) );
+    }
+    return true;
+}
+
+void AlsaPlaybackSink::feeder_loop() noexcept
+{
+    while ( !feeder_stop_.load( std::memory_order_acquire ) )
+    {
+        if ( !feeder_tick() )
+        {
+            feeder_wait_backoff();
+        }
+    }
+}
+
+bool AlsaPlaybackSink::step_continuous_feeder_once() noexcept
+{
+    if ( !continuous_active_.load( std::memory_order_acquire ) || feeder_thread_.joinable() )
+    {
+        return false;
+    }
+    return feeder_tick();
+}
+
 void AlsaPlaybackSink::close() noexcept
 {
+    stop_feeder_unlocked();
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
+    stop_efd_.close();
     close_pcm_locked();
     owned_lib_.unload();
 }
@@ -590,12 +874,14 @@ bool AlsaPlaybackSink::handle_write_error_locked( const long rc,
     {
         ++xrun_retries;
         ++xrun_count_;
+        xrun_count_atomic_.store( xrun_count_, std::memory_order_release );
         return reopen_pcm_locked( true );
     }
     if ( rc == -ESTRPIPE && xrun_retries < kMaxXrunRetries )
     {
         ++xrun_retries;
         ++xrun_count_;
+        xrun_count_atomic_.store( xrun_count_, std::memory_order_release );
         return recover_suspend_locked( allow_during_barge_in );
     }
     return false;
@@ -638,6 +924,8 @@ Status AlsaPlaybackSink::write_pcm_frames_locked( const int16_t* const mono_48k,
             }
             offset += wrote;
             frames_written_48k_ += wrote;
+            frames_written_atomic_.store( frames_written_48k_, std::memory_order_release );
+            last_writei_ns_atomic_.store( mono_now_ns_locked(), std::memory_order_release );
             last_sample_48k_ = mono_48k[offset - 1u];
             continue;
         }
@@ -710,6 +998,27 @@ Status AlsaPlaybackSink::check_writable_locked() const noexcept
     return {};
 }
 
+Status AlsaPlaybackSink::enqueue_24k_continuous( const float* const pcm_24k, const std::size_t count ) noexcept
+{
+    if ( !open_state_.load( std::memory_order_acquire ) )
+    {
+        return make_status( Errc::Failed, "alsa_playback: sink not open" );
+    }
+    if ( barge_in_latched_.load( std::memory_order_acquire ) )
+    {
+        return make_status( Errc::Busy, "alsa_playback: barge-in abort latched" );
+    }
+    if ( count == 0u )
+    {
+        return {};
+    }
+    if ( !tx_24k_ring_.push_all( pcm_24k, count ) )
+    {
+        return make_status( Errc::Busy, "alsa_playback: continuous tx ring full" );
+    }
+    return {};
+}
+
 Status AlsaPlaybackSink::write_24k_float( const float* const pcm_24k, const std::size_t count ) noexcept
 {
     if ( count > 0u && pcm_24k == nullptr )
@@ -720,6 +1029,10 @@ Status AlsaPlaybackSink::write_24k_float( const float* const pcm_24k, const std:
     if ( count > 0u && !std::all_of( pcm_24k, pcm_24k + count, is_fin ) )
     {
         return make_status( Errc::Invalid, "alsa_playback: non-finite input sample" );
+    }
+    if ( continuous_active_.load( std::memory_order_acquire ) )
+    {
+        return enqueue_24k_continuous( pcm_24k, count );
     }
     if ( count == 0u )
     {
@@ -763,6 +1076,14 @@ Status AlsaPlaybackSink::write_24k_float( const float* const pcm_24k, const std:
 
 Status AlsaPlaybackSink::drain() noexcept
 {
+    if ( continuous_active_.load( std::memory_order_acquire ) )
+    {
+        if ( !open_state_.load( std::memory_order_acquire ) )
+        {
+            return make_status( Errc::Failed, "alsa_playback: sink not open" );
+        }
+        return {};
+    }
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     if ( pcm_ == nullptr )
     {
@@ -856,6 +1177,17 @@ bool AlsaPlaybackSink::try_rewind_fade_locked( bool& ok_out ) noexcept
 
 Status AlsaPlaybackSink::barge_in_abort() noexcept
 {
+    if ( continuous_active_.load( std::memory_order_acquire ) )
+    {
+        if ( !open_state_.load( std::memory_order_acquire ) )
+        {
+            return make_status( Errc::Failed, "alsa_playback: sink not open" );
+        }
+        barge_in_latched_.store( true, std::memory_order_release );
+        abort_req_epoch_.fetch_add( 1uLL, std::memory_order_acq_rel );
+        barge_in_count_atomic_.fetch_add( 1uLL, std::memory_order_relaxed );
+        return {};
+    }
     // Latch atomically before acquiring mx_ so any active multi-chunk write_24k_float()
     // yields immediately at the next chunk boundary (< ~11 ms) instead of draining seconds of audio.
     barge_in_latched_.store( true, std::memory_order_release );
@@ -873,6 +1205,7 @@ Status AlsaPlaybackSink::barge_in_abort() noexcept
     // Re-latch under mx_ in case a concurrent clear_barge_in() raced between the store above and lock().
     barge_in_latched_.store( true, std::memory_order_release );
     ++barge_in_count_;
+    barge_in_count_atomic_.store( barge_in_count_, std::memory_order_release );
 
     bool fade_ok = false;
     if ( !try_rewind_fade_locked( fade_ok ) )
@@ -891,6 +1224,12 @@ Status AlsaPlaybackSink::barge_in_abort() noexcept
 
 void AlsaPlaybackSink::clear_barge_in() noexcept
 {
+    if ( continuous_active_.load( std::memory_order_acquire ) )
+    {
+        barge_in_latched_.store( false, std::memory_order_release );
+        reset_reopen_req_.store( true, std::memory_order_release );
+        return;
+    }
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     barge_in_latched_.store( false, std::memory_order_release );
     if ( reopen_pending_ )
@@ -901,6 +1240,11 @@ void AlsaPlaybackSink::clear_barge_in() noexcept
 
 void AlsaPlaybackSink::reset_reopen_budget() noexcept
 {
+    if ( continuous_active_.load( std::memory_order_acquire ) )
+    {
+        reset_reopen_req_.store( true, std::memory_order_release );
+        return;
+    }
     const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
     if ( reopen_pending_ )
     {
@@ -909,40 +1253,15 @@ void AlsaPlaybackSink::reset_reopen_budget() noexcept
     }
 }
 
-bool AlsaPlaybackSink::is_open() const noexcept
+PlaybackTimingSnapshot AlsaPlaybackSink::timing_snapshot() const noexcept
 {
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return pcm_ != nullptr || reopen_pending_;
-}
-
-bool AlsaPlaybackSink::reopen_pending() const noexcept
-{
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return reopen_pending_;
-}
-
-uint32_t AlsaPlaybackSink::active_channels() const noexcept
-{
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return active_channels_;
-}
-
-uint64_t AlsaPlaybackSink::frames_written_48k() const noexcept
-{
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return frames_written_48k_;
-}
-
-uint64_t AlsaPlaybackSink::barge_in_count() const noexcept
-{
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return barge_in_count_;
-}
-
-uint64_t AlsaPlaybackSink::xrun_count() const noexcept
-{
-    const std::lock_guard<light_ai::platform::PiMutex> lk( mx_ );
-    return xrun_count_;
+    PlaybackTimingSnapshot snap {};
+    snap.reopen_epoch = reopen_epoch_atomic_.load( std::memory_order_acquire );
+    snap.last_writei_ns = last_writei_ns_atomic_.load( std::memory_order_acquire );
+    snap.delay_frames_48k = last_delay_frames_atomic_.load( std::memory_order_acquire );
+    snap.xrun_count = xrun_count_atomic_.load( std::memory_order_acquire );
+    snap.continuous = continuous_active_.load( std::memory_order_acquire );
+    return snap;
 }
 
 }  // namespace light_ai::audio

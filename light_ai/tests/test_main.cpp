@@ -131,6 +131,7 @@ int main( int argc, char** argv )
         { "mel_frontend", &test_mel_frontend },
         { "voice_sink_vocos_aec", &test_voice_sink_vocos_aec },
         { "voice_aec_barge_in", &test_voice_aec_barge_in },
+        { "voice_aec_continuous_sync", &test_voice_aec_continuous_sync },
         { "companion_s2s", &test_companion_s2s },
         { "kws_contract", &test_kws_contract },
         { "vocos_contract", &test_vocos_contract },
