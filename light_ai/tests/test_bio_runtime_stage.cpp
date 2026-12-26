@@ -2829,7 +2829,7 @@ namespace
             telemetry::TelemetryShmReader reader( t_name );
             ipc::TelemetrySnapshotShm snap {};
             bool attached = false;
-            CHECK( t, reader.read_snapshot( test_now_mono_ns(), snap, attached ).ok() );
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap, attached ).ok() );
             CHECK( t, attached );
             CHECK_EQ( t, snap.train_state, 2u );
             CHECK_EQ( t, snap.safe_hold_reason, stop_reason );
@@ -3145,7 +3145,7 @@ namespace
             telemetry::TelemetryShmReader reader( t_name );
             ipc::TelemetrySnapshotShm snap {};
             bool attached = false;
-            CHECK( t, reader.read_snapshot( test_now_mono_ns(), snap, attached ).ok() );
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap, attached ).ok() );
             CHECK( t, attached );
             CHECK( t, snap.rewards_rejected >= 1u );
             CHECK_EQ( t, snap.rewards_applied, 0u );
