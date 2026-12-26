@@ -4,6 +4,7 @@
 // clean drain on destruction, and the parked drainer: no idle polling, no lost
 // wakeup, prompt stop.
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -148,7 +149,7 @@ namespace
     void check_no_lost_wakeup( TestRun& t )
     {
         std::array<int, 2> fds { -1, -1 };
-        const bool piped = ::pipe( fds.data() ) == 0;
+        const bool piped = ::pipe2( fds.data(), O_CLOEXEC ) == 0;
         CHECK( t, piped );
         if ( !piped )
             return;
