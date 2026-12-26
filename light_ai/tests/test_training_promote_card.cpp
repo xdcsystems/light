@@ -231,6 +231,11 @@ namespace
         CHECK( t, !training::verify_genome_bytes_against_card( bad_card_path.string(), seed_bytes, verified ).ok() );
     }
 
+    double fake_p5_step_ms_steady( const uint32_t /*step_idx*/, const void* /*ctx*/ ) noexcept
+    {
+        return 0.1;
+    }
+
     training::TrainingConfig make_p5_lesson_cfg( const uint32_t phase ) noexcept
     {
         training::TrainingConfig cfg {};
@@ -244,6 +249,7 @@ namespace
         cfg.ion_drift_limit = 1.0e-9;
         cfg.rss_limit_bytes = 1000uLL * 1024uLL * 1024uLL;
         cfg.run_sleep_cycles = 1u;
+        cfg.step_duration_ms_fn = &fake_p5_step_ms_steady;
         cfg.da_stdp_gate = 1u;
         cfg.bias_current_na = 6.0;
         cfg.memory_reader = &fake_p5_mem;
