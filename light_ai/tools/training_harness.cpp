@@ -15,10 +15,13 @@
 #include "core/bion_format.hpp"
 #include "core/crc32c.hpp"
 #include "core/file_io.hpp"
+#include "core/ipc_contracts.hpp"
 #include "core/perf_clock.hpp"
 #include "core/status.hpp"
 #include "platform/audit_file_sink.hpp"
 #include "training/lesson_format.hpp"
+#include "sys/guard_shm_reader.hpp"
+#include "training_guard_telem.hpp"
 #include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
 #include "training_trial.hpp"
@@ -39,6 +42,8 @@ namespace
         std::string mode_str;
         std::string base_sha256;
         std::string audit_path;
+        std::string guard_shm;
+        std::string telemetry_shm;
         bool has_base_crc32c = false;
         uint32_t base_crc32c = 0u;
         uint32_t target_ticks_override = 0u;
@@ -51,7 +56,7 @@ namespace
                   << "  training_harness --config <ini> --input <gen.bion> [--candidate-dir <dir>] "
                   << "[--lesson <file>] [--mode lesson|shuffled|zero|gate0|eval] "
                   << "[--base-crc32c <8hex>] [--base-sha256 <64hex>] [--audit-log <path>] "
-                  << "[--target-ticks <N>]\n";
+                  << "[--guard-shm <name>] [--telemetry-shm <name|none>] [--target-ticks <N>]\n";
     }
 
     bool consume_path_option( const std::string_view arg, const char* const val, CliArgs& out )
@@ -84,6 +89,16 @@ namespace
         if ( arg == "--audit-log" )
         {
             out.audit_path = val;
+            return true;
+        }
+        if ( arg == "--guard-shm" )
+        {
+            out.guard_shm = val;
+            return true;
+        }
+        if ( arg == "--telemetry-shm" )
+        {
+            out.telemetry_shm = val;
             return true;
         }
         return false;
@@ -136,7 +151,8 @@ namespace
         {
             return out.config_path.empty() && out.input_bion.empty() && out.candidate_dir.empty() &&
                    out.lesson_path.empty() && out.mode_str.empty() && out.base_sha256.empty() &&
-                   out.audit_path.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u );
+                   out.audit_path.empty() && out.guard_shm.empty() && out.telemetry_shm.empty() &&
+                   !out.has_base_crc32c && ( out.target_ticks_override == 0u );
         }
         return !out.config_path.empty() && !out.input_bion.empty();
     }
@@ -163,17 +179,86 @@ namespace
         return {};
     }
 
-    Status finalize_audit_sink( const std::string& audit_path,
-                                core::AuditLog& audit_log,
-                                light_ai::platform::AuditFileSink& audit_sink )
+    Status setup_session_guard_and_telem( const CliArgs& cli,
+                                          const training::TrainingConfig& cfg,
+                                          const biocore::CpuNeonFp64Backend& backend,
+                                          const uint64_t base_gen,
+                                          const uint64_t lesson_seq,
+                                          const bool guard_required,
+                                          const training::SignalStopGuard& sig_guard,
+                                          ::sys::GuardShmReader& guard_reader,
+                                          training::TelemetryShmPublisher& telem_pub,
+                                          training::SessionGuardContext& guard_ctx )
     {
-        if ( audit_path.empty() )
+        const std::string telem_name = cli.telemetry_shm.empty()
+                                           ? std::string( training::kDefaultTelemetryShmName )
+                                           : cli.telemetry_shm;
+        training::TelemetryShmPublisher* pub_ptr = nullptr;
+        if ( telem_name != "none" )
         {
-            return {};
+            const Status tst = telem_pub.open( telem_name, false );
+            if ( !tst.ok() )
+            {
+                return tst;
+            }
+            pub_ptr = &telem_pub;
         }
-        const Status fst = audit_sink.flush_ring( audit_log );
-        const Status cst = audit_sink.close();
-        return fst.ok() ? cst : fst;
+
+        const bool open_guard = guard_required || !cli.guard_shm.empty();
+        ::sys::GuardShmReader* guard_ptr = nullptr;
+        if ( open_guard )
+        {
+            const std::string guard_name = cli.guard_shm.empty()
+                                               ? std::string( ipc::kDefaultGuardShmName )
+                                               : cli.guard_shm;
+            const Status gst = guard_reader.open_ro( guard_name.c_str() );
+            if ( !gst.ok() )
+            {
+                return gst;
+            }
+            guard_ptr = &guard_reader;
+        }
+
+        training::init_session_guard_context( &sig_guard, guard_ptr, pub_ptr, backend, cfg, base_gen, lesson_seq,
+                                              guard_required, guard_ctx );
+        training::publish_training_telemetry( guard_ctx, true );
+        if ( open_guard )
+        {
+            return training::wait_for_guard_armed( guard_ctx );
+        }
+        return {};
+    }
+
+    int validate_lesson_cli_flags( const CliArgs& cli,
+                                   const training::TrainingConfig& cfg,
+                                   training::TrialMode& out_mode )
+    {
+        if ( cli.lesson_path.empty() || cli.mode_str.empty() )
+        {
+            std::cerr << "training_harness: Phases 1 and 2 require both --lesson and --mode\n";
+            return kExitError;
+        }
+        if ( !training::parse_trial_mode( cli.mode_str, out_mode ) )
+        {
+            std::cerr << "training_harness: unknown --mode '" << cli.mode_str << "'\n";
+            return kExitUsage;
+        }
+        if ( ( cfg.phase == 2u ) && ( out_mode != training::TrialMode::Eval ) )
+        {
+            std::cerr << "training_harness: Phase 2 allows only --mode eval (T17)\n";
+            return kExitError;
+        }
+        if ( cli.guard_shm == "none" )
+        {
+            std::cerr << "training_harness: Phases 1 and 2 require aurora-guard (cannot use --guard-shm none)\n";
+            return kExitError;
+        }
+        if ( training::mode_allows_learning( out_mode ) && cli.audit_path.empty() )
+        {
+            std::cerr << "training_harness: CLI modes lesson and shuffled require --audit-log (T8/T10)\n";
+            return kExitError;
+        }
+        return kExitOk;
     }
 
     Status load_config_and_genome( const CliArgs& cli,
@@ -209,59 +294,7 @@ namespace
         return backend.import_bion_v15( input_bytes.data(), input_bytes.size() );
     }
 
-    Status export_audit_and_write_phase0_candidate( const CliArgs& cli,
-                                                    const training::TrainingConfig& cfg,
-                                                    const uint64_t base_gen,
-                                                    const biocore::CpuNeonFp64Backend& backend,
-                                                    core::AuditLog* const log_ptr,
-                                                    light_ai::platform::AuditFileSink* const sink_ptr,
-                                                    core::AuditLog& audit_log,
-                                                    light_ai::platform::AuditFileSink& audit_sink,
-                                                    std::string& out_cand_path )
-    {
-        if ( base_gen == std::numeric_limits<uint64_t>::max() )
-        {
-            (void) training::record_abort_audit( log_ptr, sink_ptr, 0uLL, kExitError, 0u );
-            (void) finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
-            return make_status( Errc::Invalid, "generation_id overflow" );
-        }
-        const uint64_t next_gen = base_gen + 1uLL;
-        const uint64_t now_ns = static_cast<uint64_t>( steady_now_us() ) * 1000uLL;
-        std::vector<uint8_t> out_bytes;
-        const Status xst = training::export_bion_v15_checked( backend, cfg.ion_drift_limit, next_gen, now_ns, out_bytes );
-        if ( !xst.ok() )
-        {
-            (void) training::record_abort_audit( log_ptr, sink_ptr, 0uLL, kExitError, 0u );
-            (void) finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
-            return xst;
-        }
-        const uint32_t out_crc = core::crc32c( out_bytes.data(), out_bytes.size() );
-        const Status ck_st = training::record_checkpoint_saved_audit( log_ptr, sink_ptr, now_ns, next_gen, 0uLL, out_crc );
-        if ( !ck_st.ok() )
-        {
-            (void) finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
-            return ck_st;
-        }
-        const Status wst = training::write_candidate_atomic(
-            cli.candidate_dir, training::build_phase0_candidate_filename( next_gen ), out_bytes.data(), out_bytes.size(),
-            out_cand_path );
-        if ( !wst.ok() )
-        {
-            (void) training::record_abort_audit( log_ptr, sink_ptr, 0uLL, kExitError, 0u );
-            (void) finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
-            return wst;
-        }
-        return finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
-    }
-
-    int run_phase0_cli( const CliArgs& cli,
-                        const training::TrainingConfig& cfg,
-                        const std::vector<uint8_t>& input_bytes,
-                        const uint64_t base_gen,
-                        biocore::CpuNeonFp64Backend& backend,
-                        const training::TrialStepHook& step_hook,
-                        core::AuditLog& audit_log,
-                        light_ai::platform::AuditFileSink& audit_sink )
+    int validate_phase0_cli_flags( const CliArgs& cli, const std::vector<uint8_t>& input_bytes )
     {
         if ( !cli.lesson_path.empty() || !cli.mode_str.empty() )
         {
@@ -284,6 +317,38 @@ namespace
             std::cerr << "training_harness: invalid --base-sha256 hex\n";
             return kExitError;
         }
+        return kExitOk;
+    }
+
+    int handle_guard_setup_failure( const std::string& audit_path,
+                                    core::AuditLog& audit_log,
+                                    light_ai::platform::AuditFileSink& audit_sink,
+                                    const Status& gst,
+                                    const training::SessionGuardContext& guard_ctx )
+    {
+        (void) training::finalize_audit_sink_file( audit_path, audit_log, audit_sink );
+        std::cerr << "training_harness: guard/telemetry setup error: " << gst.what() << "\n";
+        if ( gst.code() == Errc::Lost )
+        {
+            return training::kTrialExitSignalStop;
+        }
+        return guard_ctx.guard_latched ? training::kTrialExitGuardAbort : kExitError;
+    }
+
+    int run_phase0_cli( const CliArgs& cli,
+                        const training::TrainingConfig& cfg,
+                        const std::vector<uint8_t>& input_bytes,
+                        const uint64_t base_gen,
+                        biocore::CpuNeonFp64Backend& backend,
+                        const training::SignalStopGuard& sig_guard,
+                        core::AuditLog& audit_log,
+                        light_ai::platform::AuditFileSink& audit_sink )
+    {
+        const int vrc = validate_phase0_cli_flags( cli, input_bytes );
+        if ( vrc != kExitOk )
+        {
+            return vrc;
+        }
         core::AuditLog* const log_ptr = cli.audit_path.empty() ? nullptr : &audit_log;
         light_ai::platform::AuditFileSink* const sink_ptr = cli.audit_path.empty() ? nullptr : &audit_sink;
         const Status aud_st =
@@ -293,34 +358,61 @@ namespace
             std::cerr << "training_harness: audit error: " << aud_st.what() << "\n";
             return kExitError;
         }
+        ::sys::GuardShmReader guard_reader;
+        training::TelemetryShmPublisher telem_pub;
+        training::SessionGuardContext guard_ctx {};
+        const Status gst = setup_session_guard_and_telem(
+            cli, cfg, backend, base_gen, 0uLL, false, sig_guard, guard_reader, telem_pub, guard_ctx );
+        if ( !gst.ok() )
+        {
+            return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx );
+        }
+        const training::TrialStepHook step_hook = training::make_session_step_hook( guard_ctx, guard_ctx );
         training::TrainingSummary summary {};
         const Status rst = training::run_training_session( cfg, backend, log_ptr, summary, base_gen, &step_hook );
         if ( summary.signal_stopped )
         {
             (void) training::record_abort_audit( log_ptr, sink_ptr, 0uLL, training::kTrialExitSignalStop, 0u );
-            (void) finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
+            (void) training::finalize_audit_sink_file( cli.audit_path, audit_log, audit_sink );
+            training::finalize_session_telemetry( guard_ctx, false );
             std::cerr << "training_harness: stopped by signal (no candidate written)\n";
             return training::kTrialExitSignalStop;
         }
         if ( !rst.ok() )
         {
-            (void) training::record_abort_audit( log_ptr, sink_ptr, 0uLL, kExitError, 0u );
-            (void) finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
+            const int rc = ( summary.abort_reason == training::AbortReason::GuardSafeHold )
+                               ? training::kTrialExitGuardAbort
+                               : kExitError;
+            (void) training::record_abort_audit( log_ptr, sink_ptr, 0uLL, rc, 0u );
+            (void) training::finalize_audit_sink_file( cli.audit_path, audit_log, audit_sink );
+            training::finalize_session_telemetry( guard_ctx, false );
             std::cerr << "training_harness: session aborted (" << training::abort_reason_name( summary.abort_reason )
-                      << ", rolled_back=" << ( summary.rolled_back ? "true" : "false" ) << "): " << rst.what() << "\n";
-            return kExitError;
+                      << ", rolled_back=" << ( summary.rolled_back ? "true" : "false" )
+                      << ", real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
+                      << "): " << rst.what() << "\n";
+            return rc;
         }
         std::string cand_path;
-        const Status cst = export_audit_and_write_phase0_candidate( cli, cfg, base_gen, backend, log_ptr, sink_ptr,
-                                                                    audit_log, audit_sink, cand_path );
+        const Status cst = training::export_phase0_candidate_and_finalize(
+            cli.candidate_dir, cli.audit_path, cfg, base_gen, backend, log_ptr, sink_ptr,
+            audit_log, audit_sink, guard_ctx, &step_hook, cand_path );
         if ( !cst.ok() )
         {
+            if ( cst.code() == Errc::Lost )
+            {
+                std::cerr << "training_harness: stopped by signal before candidate export (no candidate written)\n";
+                return training::kTrialExitSignalStop;
+            }
             std::cerr << "training_harness: candidate error: " << cst.what() << "\n";
             return kExitError;
         }
         std::cout << "training_harness: phase=0 ticks=" << summary.ticks_executed << " rate_hz=" << summary.mean_rate_hz
                   << " ion_drift=" << summary.max_ion_drift << " sat_frac=" << summary.saturated_fraction
-                  << " sleep=" << summary.sleep_cycles_completed << " candidate=" << cand_path << "\n";
+                  << " sleep=" << summary.sleep_cycles_completed
+                  << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
+                  << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
+                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx )
+                  << " candidate=" << cand_path << "\n";
         return kExitOk;
     }
 
@@ -329,31 +421,15 @@ namespace
                         const std::vector<uint8_t>& input_bytes,
                         const uint64_t base_gen,
                         biocore::CpuNeonFp64Backend& backend,
-                        const training::TrialStepHook& step_hook,
+                        const training::SignalStopGuard& sig_guard,
                         core::AuditLog& audit_log,
                         light_ai::platform::AuditFileSink& audit_sink )
     {
-        if ( cli.lesson_path.empty() || cli.mode_str.empty() )
-        {
-            std::cerr << "training_harness: Phases 1 and 2 require both --lesson and --mode\n";
-            return kExitError;
-        }
         training::TrialMode mode = training::TrialMode::Eval;
-        if ( !training::parse_trial_mode( cli.mode_str, mode ) )
+        const int vrc = validate_lesson_cli_flags( cli, cfg, mode );
+        if ( vrc != kExitOk )
         {
-            std::cerr << "training_harness: unknown --mode '" << cli.mode_str << "'\n";
-            return kExitUsage;
-        }
-        if ( ( cfg.phase == 2u ) && ( mode != training::TrialMode::Eval ) )
-        {
-            std::cerr << "training_harness: Phase 2 allows only --mode eval (T17)\n";
-            return kExitError;
-        }
-        if ( training::mode_allows_learning( mode ) )
-        {
-            std::cerr << "training_harness: CLI modes lesson and shuffled require aurora-guard "
-                      << "(wired in PR-TRAIN-00 Part 4); refusing to start\n";
-            return kExitError;
+            return vrc;
         }
         std::string lesson_text;
         const Status lst = training::read_lesson_file_secure( cli.lesson_path, lesson_text );
@@ -369,6 +445,17 @@ namespace
             std::cerr << "training_harness: lesson parse error: " << pst.what() << "\n";
             return kExitError;
         }
+        ::sys::GuardShmReader guard_reader;
+        training::TelemetryShmPublisher telem_pub;
+        training::SessionGuardContext guard_ctx {};
+        const bool guard_req = training::mode_requires_guard( mode );
+        const Status gst = setup_session_guard_and_telem(
+            cli, cfg, backend, base_gen, lesson.header.lesson_seq, guard_req, sig_guard, guard_reader, telem_pub, guard_ctx );
+        if ( !gst.ok() )
+        {
+            return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx );
+        }
+
         training::LessonHarnessRequest req {};
         req.cfg = cfg;
         req.mode = mode;
@@ -378,15 +465,20 @@ namespace
         req.has_cli_crc32c = cli.has_base_crc32c;
         req.cli_crc32c = cli.base_crc32c;
 
+        const training::TrialStepHook step_hook = training::make_session_step_hook( guard_ctx, guard_ctx );
         core::AuditLog* const log_ptr = cli.audit_path.empty() ? nullptr : &audit_log;
         light_ai::platform::AuditFileSink* const sink_ptr = cli.audit_path.empty() ? nullptr : &audit_sink;
         training::LessonHarnessResult res {};
         const Status rst =
             training::run_lesson_harness_session( req, lesson, input_bytes, backend, log_ptr, sink_ptr, res, &step_hook );
-        const Status ast = finalize_audit_sink( cli.audit_path, audit_log, audit_sink );
+        training::invoke_post_step_hook( &step_hook );
+        const Status ast = training::finalize_audit_sink_file( cli.audit_path, audit_log, audit_sink );
+        training::finalize_session_telemetry( guard_ctx, rst.ok() && ast.ok() );
         if ( !rst.ok() )
         {
-            std::cerr << "training_harness: lesson session failed (exit=" << res.exit_code << "): " << rst.what() << "\n";
+            std::cerr << "training_harness: lesson session failed (exit=" << res.exit_code
+                      << ", real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
+                      << "): " << rst.what() << "\n";
             return ( res.exit_code != kExitOk ) ? res.exit_code : kExitError;
         }
         if ( !ast.ok() )
@@ -397,7 +489,10 @@ namespace
         std::cout << "training_harness: phase=" << cfg.phase << " mode=" << training::trial_mode_name( mode )
                   << " seq=" << lesson.header.lesson_seq << " trials=" << res.trial_summary.trials_executed
                   << " correct=" << res.trial_summary.correct_count << " incorrect=" << res.trial_summary.incorrect_count
-                  << " no_resp=" << res.trial_summary.no_response_count << " sleep=" << res.sleep_cycles_completed << "\n";
+                  << " no_resp=" << res.trial_summary.no_response_count << " sleep=" << res.sleep_cycles_completed
+                  << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
+                  << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
+                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx ) << "\n";
         return kExitOk;
     }
 }  // namespace
@@ -430,8 +525,6 @@ int main( const int argc, char* const* const argv )
         std::cerr << "training_harness: signal setup error: " << sgt.what() << "\n";
         return kExitError;
     }
-    const training::TrialStepHook step_hook = training::make_signal_stop_hook( sig_guard );
-
     training::TrainingConfig cfg {};
     std::vector<uint8_t> input_bytes;
     uint64_t base_gen = 0uLL;
@@ -453,7 +546,7 @@ int main( const int argc, char* const* const argv )
     }
     if ( cfg.phase == 0u )
     {
-        return run_phase0_cli( cli, cfg, input_bytes, base_gen, backend, step_hook, audit_log, audit_sink );
+        return run_phase0_cli( cli, cfg, input_bytes, base_gen, backend, sig_guard, audit_log, audit_sink );
     }
-    return run_lesson_cli( cli, cfg, input_bytes, base_gen, backend, step_hook, audit_log, audit_sink );
+    return run_lesson_cli( cli, cfg, input_bytes, base_gen, backend, sig_guard, audit_log, audit_sink );
 }

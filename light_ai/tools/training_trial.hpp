@@ -45,6 +45,7 @@ namespace training
     inline constexpr int kTrialExitWeightDriftExceeded = 15;
     inline constexpr int kTrialExitGovernorAbort = 16;
     inline constexpr int kTrialExitInvariantAbort = 17;
+    inline constexpr int kTrialExitGuardAbort = 18;
 
     enum class TrialMode : uint8_t
     {
@@ -78,6 +79,7 @@ namespace training
         IonDriftAbort = 19u,
         AuditWriteFailed = 20u,
         HardAbort = 21u,
+        GuardSafeHoldAbort = 22u,
     };
 
     struct ReadoutDecision
@@ -112,6 +114,10 @@ namespace training
         bool high_hz_aborted = false;
     };
 
+    // Optional test-only step duration source (returns wall ms for step_idx).
+    // When nullptr (production default), PerfClock::now() / ms_since() is used verbatim.
+    using StepDurationMsFn = double ( * )( uint32_t step_idx, const void* ctx ) noexcept;
+
     struct TrialSessionConfig
     {
         TrialMode mode = TrialMode::Lesson;
@@ -119,6 +125,8 @@ namespace training
         double max_session_weight_drift = kHardSessionWeightDriftCap;
         uint32_t drift_check_interval_trials = kWeightDriftCheckIntervalTrials;
         TrialGovernorConfig governor{};
+        StepDurationMsFn step_duration_ms_fn = nullptr;
+        const void* step_duration_ms_ctx = nullptr;
     };
 
     struct TrialResult
@@ -138,18 +146,52 @@ namespace training
         bool invariant_aborted = false;
         bool ion_drift_aborted = false;
         bool signal_stopped = false;
+        bool guard_aborted = false;
+        uint32_t guard_reason = 0u;
+        uint64_t rewards_rejected = 0uLL;
         double max_ion_drift = 0.0;
         uint64_t max_w_hot_bytes = 0uLL;
         double rt_p99_jitter_ms = 0.0;
     };
 
-    // Plain function-pointer per-step stop hook (no std::function); shared by signal stop and Part 4 guard.
+    enum class TrialGuardAction : uint8_t
+    {
+        Continue = 0u,
+        SignalStop = 1u,
+        HoldAbort = 2u,
+    };
+
+    struct TrialStepTelemetry
+    {
+        double step_bio_ms = 0.0;
+        double wall_step_ms = 0.0;
+        double ion_drift_max = 0.0;
+        float da_applied = 0.0f;
+        uint32_t spike_count = 0u;
+        uint32_t active_neurons = 0u;
+        uint32_t trial_index = 0u;
+        uint32_t step_index = 0u;
+        uint32_t inv_flags = 0u;
+        uint64_t w_hot_bytes = 0uLL;
+        bool step_has_stim = false;
+        bool reward_applied = false;
+        bool reward_rejected = false;
+    };
+
+    // Plain function-pointer per-step hooks (no std::function); shared by signal stop and Part 4 guard/telemetry.
     using TrialStepStopFn = bool ( * )( const void* ctx ) noexcept;
+    using TrialStepGuardFn = TrialGuardAction ( * )( void* ctx, uint32_t& out_reason ) noexcept;
+    using TrialStepObserveFn = void ( * )( const TrialStepTelemetry& obs, void* ctx ) noexcept;
+    using TrialPostStepFn = void ( * )( void* ctx ) noexcept;
 
     struct TrialStepHook
     {
         TrialStepStopFn should_stop = nullptr;
         const void* ctx = nullptr;
+        TrialStepGuardFn pre_step_guard = nullptr;
+        TrialStepObserveFn on_step = nullptr;
+        void* mutable_ctx = nullptr;
+        TrialPostStepFn on_post_step = nullptr;
     };
 
     // Plain function-pointer per-trial completion hook (e.g. per-trial audit write & disk flush).
@@ -170,7 +212,9 @@ namespace training
         uint32_t incorrect_count = 0u;
         uint32_t no_response_count = 0u;
         uint64_t nonzero_rewards = 0uLL;
+        uint64_t rewards_rejected = 0uLL;
         uint64_t slow_stdp_passes = 0uLL;
+        uint32_t guard_abort_reason = 0u;
         uint64_t w_curr_hash_before = 0uLL;
         uint64_t w_curr_hash_after = 0uLL;
         uint64_t w_late_hash_before = 0uLL;
@@ -360,6 +404,21 @@ namespace training
     inline bool mode_forbids_weight_change( const TrialMode mode ) noexcept
     {
         return ( mode == TrialMode::Zero ) || ( mode == TrialMode::Gate0 ) || ( mode == TrialMode::Eval );
+    }
+
+    // T8: all Phase 1 and Phase 2 CLI modes (lesson, shuffled, zero, gate0, eval) require aurora-guard.
+    inline bool mode_requires_guard( const TrialMode mode ) noexcept
+    {
+        switch ( mode )
+        {
+            case TrialMode::Lesson:
+            case TrialMode::Shuffled:
+            case TrialMode::Zero:
+            case TrialMode::Gate0:
+            case TrialMode::Eval:
+                return true;
+        }
+        return true;
     }
 
     inline float select_trial_reward_da( const TrialMode mode,
@@ -752,48 +811,151 @@ namespace training
             return false;
         }
 
-        inline Status execute_trial_step( biocore::CpuNeonFp64Backend& backend,
-                                          const TrialStepContext& ctx,
-                                          const uint32_t step,
-                                          std::array<uint64_t, kMaxClasses>& group_spikes,
-                                          TrialGovernorState& gov_state,
-                                          TrialResult& res ) noexcept
+        inline void resolve_step_reward( const TrialStepContext& ctx,
+                                         const bool is_reward,
+                                         const std::array<uint64_t, kMaxClasses>& group_spikes,
+                                         TrialResult& res,
+                                         float& out_step_da,
+                                         uint8_t& out_step_slow ) noexcept
         {
-            const uint32_t t = step * kFusedK;
-            const bool in_stim = ( t < ctx.lesson.header.stim_ticks );
-            const bool in_resp = ( t >= ctx.lesson.header.resp_begin ) && ( t < ctx.lesson.header.resp_end );
-            const bool is_reward = ( t == ctx.lesson.header.resp_end );
+            out_step_da = 0.0f;
+            out_step_slow = 0u;
+            if ( !is_reward )
+            {
+                return;
+            }
+            res.decision = evaluate_readout_response( group_spikes, ctx.lesson.num_classes,
+                                                      ctx.lesson.header.margin_spikes );
+            res.response_kind = classify_readout_decision( res.decision, ctx.target_class );
+            out_step_da = select_trial_reward_da( ctx.cfg.mode, res.response_kind, ctx.lesson.header.da_abs() );
+            res.reward_da = out_step_da;
+            if ( out_step_da != 0.0f )
+            {
+                out_step_slow = 1u;
+                ++res.nonzero_rewards;
+            }
+        }
 
-            float step_da = 0.0f;
-            uint8_t step_slow = 0u;
+        inline void record_guard_hold_suppression( const TrialStepContext& ctx,
+                                                   const bool is_reward,
+                                                   const std::array<uint64_t, kMaxClasses>& group_spikes,
+                                                   const uint32_t hold_reason,
+                                                   const uint32_t step,
+                                                   const TrialStepHook* const step_hook,
+                                                   TrialResult& res ) noexcept
+        {
+            bool rejected = false;
             if ( is_reward )
             {
                 res.decision = evaluate_readout_response( group_spikes, ctx.lesson.num_classes,
                                                           ctx.lesson.header.margin_spikes );
                 res.response_kind = classify_readout_decision( res.decision, ctx.target_class );
-                step_da = select_trial_reward_da( ctx.cfg.mode, res.response_kind, ctx.lesson.header.da_abs() );
-                res.reward_da = step_da;
-                if ( step_da != 0.0f )
+                const float would_da = select_trial_reward_da( ctx.cfg.mode, res.response_kind, ctx.lesson.header.da_abs() );
+                if ( would_da != 0.0f )
                 {
-                    step_slow = 1u;
-                    ++res.nonzero_rewards;
+                    ++res.rewards_rejected;
+                    rejected = true;
                 }
             }
+            res.reward_da = 0.0f;
+            res.guard_aborted = true;
+            res.guard_reason = hold_reason;
+            if ( ( step_hook != nullptr ) && ( step_hook->on_step != nullptr ) )
+            {
+                TrialStepTelemetry obs {};
+                obs.trial_index = res.trial_index;
+                obs.step_index = step;
+                obs.reward_rejected = rejected;
+                step_hook->on_step( obs, step_hook->mutable_ctx );
+            }
+        }
+
+        inline void emit_step_telemetry_obs( const biocore::CpuNeonFp64Backend& backend,
+                                             const biocore::FastStepMetrics& metrics,
+                                             const TrialStepContext& ctx,
+                                             const TrialResult& res,
+                                             const uint32_t step,
+                                             const double wall_ms,
+                                             const float step_da,
+                                             const bool step_has_stim,
+                                             const TrialStepHook* const step_hook ) noexcept
+        {
+            if ( ( step_hook == nullptr ) || ( step_hook->on_step == nullptr ) )
+            {
+                return;
+            }
+            const TrialStepTelemetry obs {
+                ctx.step_bio_sec * 1.0e3,
+                wall_ms,
+                metrics.ion_drift_max,
+                step_da,
+                metrics.spike_count,
+                backend.active_neurons(),
+                res.trial_index,
+                step,
+                backend.last_invariant_telemetry().flags,
+                static_cast<uint64_t>( metrics.w_hot_bytes ),
+                step_has_stim,
+                step_da != 0.0f,
+                false,
+            };
+            step_hook->on_step( obs, step_hook->mutable_ctx );
+        }
+
+        inline Status execute_trial_step( biocore::CpuNeonFp64Backend& backend,
+                                          const TrialStepContext& ctx,
+                                          const uint32_t step,
+                                          std::array<uint64_t, kMaxClasses>& group_spikes,
+                                          TrialGovernorState& gov_state,
+                                          TrialResult& res,
+                                          const TrialStepHook* const step_hook,
+                                          double& out_wall_ms ) noexcept
+        {
+            out_wall_ms = 0.0;
+            const uint32_t t = step * kFusedK;
+            const bool in_stim = ( t < ctx.lesson.header.stim_ticks );
+            const bool in_resp = ( t >= ctx.lesson.header.resp_begin ) && ( t < ctx.lesson.header.resp_end );
+            const bool is_reward = ( t == ctx.lesson.header.resp_end );
+
+            // T8: check GuardControlShm BEFORE reward selection and BEFORE stepping the network.
+            uint32_t hold_reason = 0u;
+            const TrialGuardAction guard_act =
+                ( ( step_hook != nullptr ) && ( step_hook->pre_step_guard != nullptr ) )
+                    ? step_hook->pre_step_guard( step_hook->mutable_ctx, hold_reason )
+                    : TrialGuardAction::Continue;
+            if ( guard_act == TrialGuardAction::SignalStop )
+            {
+                res.signal_stopped = true;
+                return {};
+            }
+            if ( guard_act == TrialGuardAction::HoldAbort )
+            {
+                record_guard_hold_suppression( ctx, is_reward, group_spikes, hold_reason, step, step_hook, res );
+                return {};
+            }
+
+            float step_da = 0.0f;
+            uint8_t step_slow = 0u;
+            resolve_step_reward( ctx, is_reward, group_spikes, res, step_da, step_slow );
 
             const bool window_open = in_stim || in_resp || is_reward;
             const uint8_t step_gate = ( ctx.gate_mode_enabled && window_open ) ? 1u : 0u;
             res.gate_open_steps += static_cast<uint32_t>( step_gate );
 
-            biocore::FastStepConfig step_cfg{};
+            biocore::FastStepConfig step_cfg {};
             step_cfg.dt_ms = ctx.cfg.dt_ms;
             step_cfg.fused_k = kFusedK;
             step_cfg.da_delta = step_da;
             step_cfg.da_stdp_gate = step_gate;
             step_cfg.run_slow_stdp = step_slow;
 
-            biocore::FastStepMetrics metrics{};
+            biocore::FastStepMetrics metrics {};
             const biocore::SensorySpikeBatch& batch = in_stim ? ctx.stim_batch : ctx.bias_batch;
+            const auto t0 = PerfClock::now();
             const Status step_st = backend.step_fused( step_cfg, batch, -1, -1, metrics );
+            out_wall_ms = ( ctx.cfg.step_duration_ms_fn != nullptr )
+                              ? ctx.cfg.step_duration_ms_fn( step, ctx.cfg.step_duration_ms_ctx )
+                              : ms_since( t0 );
             if ( !step_st.ok() )
             {
                 if ( has_fatal_invariant_flag( backend.last_invariant_telemetry().flags ) )
@@ -810,21 +972,19 @@ namespace training
             {
                 res.max_ion_drift = std::max( res.max_ion_drift, metrics.ion_drift_max );
             }
-            if ( check_step_invariants( backend, metrics, res ) )
-            {
-                return {};
-            }
-            if ( in_resp )
+            const bool inv_abort = check_step_invariants( backend, metrics, res );
+            const bool step_has_stim = in_stim && ctx.pattern_has_stimulus;
+            if ( !inv_abort && in_resp )
             {
                 accumulate_readout_spikes( backend, ctx.lesson, group_spikes );
             }
-            const bool step_has_stim = in_stim && ctx.pattern_has_stimulus;
-            if ( observe_trial_governor( ctx.cfg.governor, metrics.spike_count, backend.active_neurons(),
-                                         ctx.step_bio_sec, step_has_stim, gov_state ) )
+            if ( !inv_abort && observe_trial_governor( ctx.cfg.governor, metrics.spike_count, backend.active_neurons(),
+                                                       ctx.step_bio_sec, step_has_stim, gov_state ) )
             {
                 res.governor_aborted = true;
                 res.governor_zero_hz = gov_state.zero_hz_aborted;
             }
+            emit_step_telemetry_obs( backend, metrics, ctx, res, step, out_wall_ms, step_da, step_has_stim, step_hook );
             return {};
         }
     }  // namespace detail
@@ -832,6 +992,34 @@ namespace training
     inline bool invoke_step_stop_hook( const TrialStepHook* const step_hook ) noexcept
     {
         return ( step_hook != nullptr ) && ( step_hook->should_stop != nullptr ) && step_hook->should_stop( step_hook->ctx );
+    }
+
+    inline TrialGuardAction invoke_pre_step_guard_hook( const TrialStepHook* const step_hook,
+                                                        uint32_t& out_reason ) noexcept
+    {
+        out_reason = 0u;
+        if ( ( step_hook == nullptr ) || ( step_hook->pre_step_guard == nullptr ) )
+        {
+            return TrialGuardAction::Continue;
+        }
+        return step_hook->pre_step_guard( step_hook->mutable_ctx, out_reason );
+    }
+
+    inline void invoke_step_observe_hook( const TrialStepHook* const step_hook,
+                                          const TrialStepTelemetry& obs ) noexcept
+    {
+        if ( ( step_hook != nullptr ) && ( step_hook->on_step != nullptr ) )
+        {
+            step_hook->on_step( obs, step_hook->mutable_ctx );
+        }
+    }
+
+    inline void invoke_post_step_hook( const TrialStepHook* const step_hook ) noexcept
+    {
+        if ( ( step_hook != nullptr ) && ( step_hook->on_post_step != nullptr ) )
+        {
+            step_hook->on_post_step( step_hook->mutable_ctx );
+        }
     }
 
     // Executes one trial of `lesson` on `backend` using `pattern` and `target_class`.
@@ -898,19 +1086,24 @@ namespace training
                 res.signal_stopped = true;
                 break;
             }
-            const auto t0 = PerfClock::now();
-            const Status step_st = detail::execute_trial_step( backend, step_ctx, step, group_spikes, gov_state, res );
-            scratch.step_lat_ms.push_back( ms_since( t0 ) );
+            double step_wall_ms = 0.0;
+            const Status step_st =
+                detail::execute_trial_step( backend, step_ctx, step, group_spikes, gov_state, res, step_hook, step_wall_ms );
             if ( !step_st.ok() )
             {
                 return step_st;
             }
-            if ( res.governor_aborted || res.invariant_aborted )
+            if ( !res.signal_stopped && !res.guard_aborted )
+            {
+                scratch.step_lat_ms.push_back( step_wall_ms );
+            }
+            if ( res.signal_stopped || res.guard_aborted || res.governor_aborted || res.invariant_aborted )
             {
                 break;
             }
         }
-        if ( !res.signal_stopped && !res.governor_aborted && !res.invariant_aborted && invoke_step_stop_hook( step_hook ) )
+        if ( !res.signal_stopped && !res.guard_aborted && !res.governor_aborted && !res.invariant_aborted &&
+             invoke_step_stop_hook( step_hook ) )
         {
             res.signal_stopped = true;
         }
@@ -927,6 +1120,7 @@ namespace training
         {
             ++summary.trials_executed;
             summary.nonzero_rewards += tr.nonzero_rewards;
+            summary.rewards_rejected += tr.rewards_rejected;
             summary.max_ion_drift = std::max( summary.max_ion_drift, tr.max_ion_drift );
             switch ( tr.response_kind )
             {
@@ -1024,6 +1218,13 @@ namespace training
                                                 const std::vector<double>& start_w_curr,
                                                 TrialSessionSummary& summary ) noexcept
         {
+            if ( tr.guard_aborted )
+            {
+                summary.outcome = TrialSessionStatus::GuardSafeHoldAbort;
+                summary.exit_code = kTrialExitGuardAbort;
+                summary.guard_abort_reason = tr.guard_reason;
+                return true;
+            }
             if ( tr.invariant_aborted )
             {
                 summary.outcome = tr.ion_drift_aborted ? TrialSessionStatus::IonDriftAbort

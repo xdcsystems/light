@@ -708,7 +708,7 @@ namespace
         training::Lesson bad_class = base;
         bad_class.trials[1].class_id = bad_class.num_classes;
         check_b1_rejects_without_mutation( t, bad_class, bad_class.patterns[0] );
-    
+
         // 4) Late trial pattern has float-overflowing current_na.
         training::Lesson bad_curr = base;
         training::LessonPattern bad_curr_pat{};

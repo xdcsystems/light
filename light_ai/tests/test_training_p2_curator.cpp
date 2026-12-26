@@ -108,9 +108,27 @@ namespace
         return backend;
     }
 
+    bool fake_p2_mem_ok( uint64_t& out_bytes, const void* /*ctx*/ ) noexcept
+    {
+        out_bytes = 64uLL * 1024uLL * 1024uLL;
+        return true;
+    }
+
+    double fake_p2_step_ms_steady( const uint32_t /*step_idx*/, const void* /*ctx*/ ) noexcept
+    {
+        return 0.1;
+    }
+
+    double fake_p2_step_ms_high_jitter( const uint32_t step_idx, const void* /*ctx*/ ) noexcept
+    {
+        return ( ( step_idx % 10u ) == 9u ) ? 3.5 : 0.1;
+    }
+
     training::TrainingConfig make_fast_phase2_cfg() noexcept
     {
         training::TrainingConfig cfg {};
+        cfg.memory_reader = &fake_p2_mem_ok;
+        cfg.step_duration_ms_fn = &fake_p2_step_ms_steady;
         cfg.phase = 2u;
         cfg.target_ticks = 4000u;
         cfg.dt_ms = 0.05;
@@ -123,7 +141,9 @@ namespace
         cfg.pulse_active_steps = 10u;
         cfg.pulse_period_steps = 100u;
         cfg.pulse_subset_stride = 4u;
-        cfg.window_steps = 100u;
+        cfg.window_steps = 10u;
+        cfg.zero_hz_abort_sec = 0.02;
+        cfg.high_hz_abort_sec = 0.02;
         return cfg;
     }
 
@@ -138,7 +158,7 @@ namespace
         CHECK( t, cfg.allow_neurogenesis == 0u );
         CHECK( t, cfg.run_sleep_cycles >= 1u );
         CHECK( t, cfg.ion_drift_limit <= training::kHardIonDriftCeiling );
-        CHECK( t, cfg.rss_limit_bytes == training::kHardRssCeilingBytes );
+        CHECK( t, cfg.rss_limit_bytes == training::kDefaultRssLimitBytes );
         CHECK( t, cfg.bias_current_na < 8.0 );
 
         // Fail-closed rejections for Phase 2 invariants.
@@ -587,6 +607,33 @@ namespace
         CHECK_EQ( t, aud_res.abort_reason, training::AbortReason::None );
         CHECK( t, !aud_res.candidate_written );
     }
+    void check_lesson_harness_rt_jitter_abort( TestRun& t )
+    {
+        std::vector<uint8_t> jit_seed;
+        biocore::CpuNeonFp64Backend jit_backend = make_seeded_backend( t, jit_seed );
+        const uint32_t jit_crc = core::crc32c( jit_seed.data(), jit_seed.size() );
+        const std::string sha( 64u, 'f' );
+        const training::Lesson jit_lesson = make_phase2_lesson( t, jit_crc, sha, "12.0" );
+
+        training::LessonHarnessRequest jit_req {};
+        jit_req.cfg = make_fast_phase2_cfg();
+        jit_req.cfg.step_duration_ms_fn = &fake_p2_step_ms_high_jitter;
+        jit_req.mode = training::TrialMode::Eval;
+        jit_req.base_generation_id = 2uLL;
+        jit_req.base_sha256 = sha;
+
+        core::AuditLog jit_audit;
+        training::LessonHarnessResult jit_res {};
+        const Status jit_st = training::run_lesson_harness_session(
+            jit_req, jit_lesson, jit_seed, jit_backend, &jit_audit, nullptr, jit_res );
+        CHECK( t, !jit_st.ok() );
+        CHECK_EQ( t, jit_st.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, jit_res.exit_code, training::kTrialExitError );
+        CHECK_EQ( t, jit_res.trial_summary.outcome, training::TrialSessionStatus::HardAbort );
+        CHECK_EQ( t, jit_res.abort_reason, training::AbortReason::RtJitter );
+        CHECK_EQ( t, jit_res.trial_summary.trials_executed, 1u );
+        CHECK( t, !jit_res.candidate_written );
+    }
 }  // namespace
 
 void test_training_p2_curator( TestRun& t )
@@ -600,4 +647,5 @@ void test_training_p2_curator( TestRun& t )
     check_lesson_harness_ion_drift_abort( t );
     check_lesson_harness_thermal_hard_abort( t );
     check_lesson_harness_audit_write_failed( t );
+    check_lesson_harness_rt_jitter_abort( t );
 }

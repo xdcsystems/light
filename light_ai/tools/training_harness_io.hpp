@@ -607,12 +607,14 @@ namespace training
             {
                 return {};
             }
-            const RssReaderFn rss_fn = ( ctx.rss_reader != nullptr ) ? ctx.rss_reader : &read_process_rss_bytes;
             uint64_t rss = 0uLL;
-            if ( !rss_fn( rss ) )
+            const bool rss_ok = ( ctx.rss_reader != nullptr )
+                                    ? ctx.rss_reader( rss )
+                                    : call_effective_memory_reader( ctx.cfg->memory_reader, ctx.cfg->memory_reader_ctx, rss );
+            if ( !rss_ok )
             {
                 ctx.abort_reason = AbortReason::RssLimit;
-                return make_status( Errc::BlowUpDetected, "lesson hard abort: failed to read process RSS" );
+                return make_status( Errc::BlowUpDetected, "lesson hard abort: failed to read RSS/cgroup memory" );
             }
             const ThermalReaderFn th_fn = ( ctx.thermal_reader != nullptr ) ? ctx.thermal_reader : &read_soc_thermal_sample;
             const core::ThermalAction tact = ctx.thermal_policy->update( th_fn() );
@@ -648,6 +650,8 @@ namespace training
                     return AbortReason::ZeroHzTimeout;
                 case TrialSessionStatus::GovernorHighHzAbort:
                     return AbortReason::HighHzTimeout;
+                case TrialSessionStatus::GuardSafeHoldAbort:
+                    return AbortReason::GuardSafeHold;
                 default:
                     return AbortReason::None;
             }
@@ -670,7 +674,8 @@ namespace training
             const auto da_q16 = static_cast<int64_t>( std::llround( static_cast<double>( tr.reward_da ) * kDaQ16Scale ) );
             const uint32_t payload_c =
                 static_cast<uint32_t>( tr.response_kind ) | ( ( tr.steps_executed & 0xFFFFu ) << 8u );
-            const uint32_t flags = tr.signal_stopped ? 1u : 0u;
+            const uint32_t flags = ( tr.signal_stopped ? 1u : 0u ) | ( tr.guard_aborted ? 2u : 0u ) |
+                                   ( ( tr.rewards_rejected > 0u ) ? 4u : 0u );
             if ( !ctx->audit_log->record( core::AuditEventKind::TrainingReward, ts_ns, entity, pat_target, da_q16,
                                           payload_c, flags ) )
             {
@@ -686,7 +691,7 @@ namespace training
                 }
             }
         }
-        if ( tr.invariant_aborted || tr.governor_aborted || tr.signal_stopped )
+        if ( tr.invariant_aborted || tr.governor_aborted || tr.signal_stopped || tr.guard_aborted )
         {
             return {};
         }
@@ -715,13 +720,17 @@ namespace training
         return name;
     }
 
+    using DirFsyncFn = Status ( * )( const std::string& dir_path ) noexcept;
+
     // Atomic no-replace candidate write: temp file -> fsync -> link + unlink -> fsync parent directory.
     // Fails closed with Errc::Invalid (EEXIST) if the target candidate already exists.
+    // Removes dst_path if parent-directory fsync fails so no un-fsynced candidate remains on disk.
     inline Status write_candidate_atomic( const std::string& candidate_dir,
                                           const std::string& filename,
                                           const uint8_t* const data,
                                           const std::size_t len,
-                                          std::string& out_path )
+                                          std::string& out_path,
+                                          const DirFsyncFn dir_fsync = nullptr )
     {
         const bool bad_name = filename.empty() || ( filename == "." ) || ( filename == ".." ) ||
                               ( filename.find( '/' ) != std::string::npos ) ||
@@ -766,9 +775,11 @@ namespace training
             const Errc code = ( link_err == EEXIST ) ? Errc::Invalid : Errc::Failed;
             return io_detail::make_errno( code, "candidate link failed", link_err );
         }
-        const Status dst = io_detail::fsync_dir_path( candidate_dir );
+        const Status dst =
+            ( dir_fsync != nullptr ) ? dir_fsync( candidate_dir ) : io_detail::fsync_dir_path( candidate_dir );
         if ( !dst.ok() )
         {
+            (void) ::unlink( dst_path.c_str() );
             return dst;
         }
         out_path = dst_path;
@@ -814,6 +825,7 @@ namespace training
                 out_signal_stopped = true;
                 return make_status( Errc::Lost, "signal stop before sleep" );
             }
+            invoke_post_step_hook( step_hook );
             biocore::BioEngine engine;
             const Status est = engine.init( backend, backend.active_neurons(), backend.active_compartments(),
                                             backend.active_synapses() );
@@ -829,12 +841,14 @@ namespace training
                     out_signal_stopped = true;
                     return make_status( Errc::Lost, "signal stop during sleep" );
                 }
+                invoke_post_step_hook( step_hook );
                 const Status slst = engine.run_sleep_consolidation();
                 if ( !slst.ok() )
                 {
                     return slst;
                 }
                 ++out_sleep_cycles;
+                invoke_post_step_hook( step_hook );
             }
             if ( !backend.motor_slice_locked() )
             {
@@ -849,6 +863,7 @@ namespace training
             {
                 return make_status( Errc::BlowUpDetected, "post-sleep ion drift exceeded limit" );
             }
+            invoke_post_step_hook( step_hook );
             return {};
         }
 
@@ -875,6 +890,13 @@ namespace training
             if ( lesson.header.lesson_seq >= ( 1uLL << 32u ) )
             {
                 return make_status( Errc::Invalid, "lesson_seq exceeds 32-bit audit encoding limit" );
+            }
+            const double lesson_bio_sec = static_cast<double>( lesson.trials.size() ) *
+                                          static_cast<double>( lesson.header.trial_ticks ) * req.cfg.dt_ms * 1.0e-3;
+            const Status t11_st = validate_abort_windows_vs_session( req.cfg, lesson_bio_sec );
+            if ( !t11_st.ok() )
+            {
+                return t11_st;
             }
             if ( ( req.cfg.phase == 2u ) && ( req.mode != TrialMode::Eval ) )
             {
@@ -903,8 +925,36 @@ namespace training
             return validate_lesson_readout_connectivity( lesson, active_edges );
         }
 
+        inline Status check_post_sleep_session_weight_drift( const biocore::CpuNeonFp64Backend& backend,
+                                                             const std::vector<double>& session_start_w_curr,
+                                                             const uint64_t lesson_seq,
+                                                             core::AuditLog* const audit_log,
+                                                             light_ai::platform::AuditFileSink* const audit_sink,
+                                                             LessonHarnessResult& out )
+        {
+            ++out.trial_summary.drift_checks_run;
+            const double post_sleep_drift = compute_max_abs_weight_drift( backend, session_start_w_curr );
+            if ( std::isfinite( post_sleep_drift ) )
+            {
+                out.trial_summary.max_abs_weight_drift =
+                    std::max( out.trial_summary.max_abs_weight_drift, post_sleep_drift );
+            }
+            if ( !std::isfinite( post_sleep_drift ) || ( post_sleep_drift > kHardSessionWeightDriftCap ) )
+            {
+                out.trial_summary.outcome = TrialSessionStatus::WeightDriftExceeded;
+                out.trial_summary.exit_code = kTrialExitWeightDriftExceeded;
+                out.abort_reason = AbortReason::AcceptanceGate;
+                out.exit_code = kTrialExitWeightDriftExceeded;
+                (void) record_abort_audit( audit_log, audit_sink, lesson_seq, out.exit_code,
+                                           out.trial_summary.trials_executed );
+                return make_status( Errc::BlowUpDetected, "post-sleep session weight drift exceeded 0.05 limit (T15)" );
+            }
+            return {};
+        }
+
         inline Status finalize_lesson_learning_session( const LessonHarnessRequest& req,
                                                         const Lesson& lesson,
+                                                        const std::vector<double>& session_start_w_curr,
                                                         biocore::CpuNeonFp64Backend& backend,
                                                         core::AuditLog* const audit_log,
                                                         light_ai::platform::AuditFileSink* const audit_sink,
@@ -920,6 +970,12 @@ namespace training
                 (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
                                            out.trial_summary.trials_executed );
                 return sl_st;
+            }
+            const Status dr_st = check_post_sleep_session_weight_drift(
+                backend, session_start_w_curr, lesson.header.lesson_seq, audit_log, audit_sink, out );
+            if ( !dr_st.ok() )
+            {
+                return dr_st;
             }
             if ( invoke_step_stop_hook( step_hook ) )
             {
@@ -946,6 +1002,7 @@ namespace training
                                            out.trial_summary.trials_executed );
                 return exp_st;
             }
+            invoke_post_step_hook( step_hook );
             const uint32_t out_crc = core::crc32c( out_bytes.data(), out_bytes.size() );
             const Status ck_st =
                 record_checkpoint_saved_audit( audit_log, audit_sink, now_ns, next_gen, lesson.header.lesson_seq, out_crc );
@@ -956,6 +1013,7 @@ namespace training
                 out.exit_code = kTrialExitError;
                 return ck_st;
             }
+            invoke_post_step_hook( step_hook );
             const std::string fname =
                 build_lesson_candidate_filename( req.cfg.phase, req.mode, lesson.header.lesson_seq, next_gen );
             const Status wr_st =
@@ -967,6 +1025,7 @@ namespace training
                                            out.trial_summary.trials_executed );
                 return wr_st;
             }
+            invoke_post_step_hook( step_hook );
             out.candidate_written = true;
             out.exit_code = kTrialExitOk;
             return {};
@@ -982,6 +1041,8 @@ namespace training
             tcfg.governor.high_hz_abort_sec = req.cfg.high_hz_abort_sec;
             tcfg.governor.window_bio_sec =
                 ( static_cast<double>( req.cfg.window_steps ) * static_cast<double>( req.cfg.fused_k ) * req.cfg.dt_ms ) * 1.0e-3;
+            tcfg.step_duration_ms_fn = req.cfg.step_duration_ms_fn;
+            tcfg.step_duration_ms_ctx = req.cfg.step_duration_ms_ctx;
             return tcfg;
         }
     }  // namespace io_detail
@@ -1023,6 +1084,9 @@ namespace training
                                    audit_log,       audit_sink,         req.rss_reader,
                                    req.thermal_reader, lesson.header.lesson_seq, 0uLL,
                                    AbortReason::None };
+        std::vector<double> session_start_w_curr;
+        snapshot_active_w_curr( backend, session_start_w_curr );
+
         const TrialAuditHook aud_hook { &per_trial_audit_callback, &aud_ctx };
         const Status tst = run_lesson_trials( backend, lesson, tcfg, out.trial_summary, step_hook, &aud_hook );
         if ( !tst.ok() )
@@ -1053,6 +1117,7 @@ namespace training
         // Control modes (zero, gate0, eval): verify motor slice lock, skip sleep, and do NOT write a candidate.
         if ( mode_forbids_weight_change( req.mode ) )
         {
+            invoke_post_step_hook( step_hook );
             if ( !backend.motor_slice_locked() )
             {
                 out.abort_reason = AbortReason::AcceptanceGate;
@@ -1068,10 +1133,12 @@ namespace training
                 out.trial_summary.exit_code = kTrialExitError;
                 return fl_st;
             }
+            invoke_post_step_hook( step_hook );
             out.exit_code = kTrialExitOk;
             return {};
         }
 
-        return io_detail::finalize_lesson_learning_session( req, lesson, backend, audit_log, audit_sink, step_hook, out );
+        return io_detail::finalize_lesson_learning_session(
+            req, lesson, session_start_w_curr, backend, audit_log, audit_sink, step_hook, out );
     }
 }  // namespace training

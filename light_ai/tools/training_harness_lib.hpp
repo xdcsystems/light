@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -42,7 +44,8 @@ namespace training
     inline constexpr double kHardSatFracCeiling = 0.10;
     inline constexpr double kHardRtJitterCeilingMs = 2.0;
     inline constexpr uint32_t kHardThermalAbortLevel = 3u;
-    inline constexpr uint64_t kHardRssCeilingBytes = 2736783360uLL;  // 2610 MiB (< MemoryMax=2800M)
+    inline constexpr uint64_t kDefaultRssLimitBytes = 1000uLL * 1024uLL * 1024uLL;  // 1000 MiB (T12)
+    inline constexpr uint64_t kHardRssCeilingBytes = 1100uLL * 1024uLL * 1024uLL;   // 1100 MiB (< 1150 MiB MemoryMax, T12)
     inline constexpr double kSynapseWeightMin = 0.0;
     inline constexpr double kSynapseWeightMax = 4.0;
     inline constexpr double kSynapseSatLow = 0.02;
@@ -63,6 +66,7 @@ namespace training
         ThermalEmergency = 8u,
         RssLimit = 9u,
         AcceptanceGate = 10u,
+        GuardSafeHold = 11u,
     };
 
     inline const char* abort_reason_name( const AbortReason reason ) noexcept
@@ -80,6 +84,7 @@ namespace training
             case AbortReason::ThermalEmergency: return "thermal_emergency";
             case AbortReason::RssLimit: return "rss_limit";
             case AbortReason::AcceptanceGate: return "acceptance_gate";
+            case AbortReason::GuardSafeHold: return "guard_safe_hold";
         }
         return "unknown";
     }
@@ -112,14 +117,20 @@ namespace training
         uint32_t window_steps = 200u;
 
         double ion_drift_limit = kHardIonDriftCeiling;
-        double zero_hz_abort_sec = kHardZeroHzAbortSecCeiling;
-        double high_hz_abort_sec = kHardHighHzAbortSecCeiling;
+        double zero_hz_abort_sec = 0.5;
+        double high_hz_abort_sec = 0.5;
         double max_saturated_fraction = kHardSatFracCeiling;
         uint64_t w_hot_limit_bytes = kHardWHotCeilingBytes;
         double rt_p99_jitter_limit_ms = kHardRtJitterCeilingMs;
         uint32_t thermal_abort_level = kHardThermalAbortLevel;
-        uint64_t rss_limit_bytes = kHardRssCeilingBytes;
+        uint64_t rss_limit_bytes = kDefaultRssLimitBytes;
+        bool ( *memory_reader )( uint64_t& out_bytes, const void* ctx ) noexcept = nullptr;
+        const void* memory_reader_ctx = nullptr;
+        StepDurationMsFn step_duration_ms_fn = nullptr;
+        const void* step_duration_ms_ctx = nullptr;
     };
+
+    using MemoryBytesReaderFn = bool ( * )( uint64_t& out_bytes, const void* ctx ) noexcept;
 
     struct HardAbortSample
     {
@@ -521,6 +532,23 @@ namespace training
         }
     }  // namespace detail
 
+    inline Status validate_abort_windows_vs_session( const TrainingConfig& c, const double session_bio_sec ) noexcept
+    {
+        if ( !std::isfinite( session_bio_sec ) || ( session_bio_sec <= 0.0 ) )
+        {
+            return make_status( Errc::Invalid, "training config: non-positive session_bio_sec" );
+        }
+        if ( !std::isfinite( c.zero_hz_abort_sec ) || ( c.zero_hz_abort_sec >= session_bio_sec ) )
+        {
+            return make_status( Errc::Invalid, "training config: zero_hz_abort_sec >= session_bio_sec (T11)" );
+        }
+        if ( !std::isfinite( c.high_hz_abort_sec ) || ( c.high_hz_abort_sec >= session_bio_sec ) )
+        {
+            return make_status( Errc::Invalid, "training config: high_hz_abort_sec >= session_bio_sec (T11)" );
+        }
+        return {};
+    }
+
     inline Status validate_training_config( const TrainingConfig& c ) noexcept
     {
         if ( ( c.phase > 2u ) || ( c.target_ticks == 0u ) || ( c.fused_k == 0u ) || ( c.fused_k > 64u ) )
@@ -570,7 +598,8 @@ namespace training
         {
             return make_status( Errc::Invalid, "training config: hard-abort threshold exceeds safety ceiling" );
         }
-        return {};
+        const double session_bio_sec = static_cast<double>( c.target_ticks ) * c.dt_ms * 1.0e-3;
+        return validate_abort_windows_vs_session( c, session_bio_sec );
     }
 
     inline Status parse_training_ini( const std::string_view ini_text, TrainingConfig& out )
@@ -818,7 +847,15 @@ namespace training
             {
                 return 0u;
             }
-            const ssize_t n = ::read( fd, buf, cap - 1u );
+            ssize_t n = -1;
+            for ( int attempt = 0; attempt < 4; ++attempt )
+            {
+                n = ::read( fd, buf, cap - 1u );
+                if ( ( n >= 0 ) || ( errno != EINTR ) )
+                {
+                    break;
+                }
+            }
             ::close( fd );
             if ( n <= 0 )
             {
@@ -866,6 +903,121 @@ namespace training
         }
         out_bytes = kib * 1024uLL;
         return true;
+    }
+
+    inline bool extract_cgroup_v2_rel_path( const std::string_view text, std::string_view& out_rel ) noexcept
+    {
+        out_rel = {};
+        std::size_t pos = 0u;
+        while ( pos < text.size() )
+        {
+            const std::size_t nl = text.find( '\n', pos );
+            const std::size_t len = ( nl == std::string_view::npos ) ? ( text.size() - pos ) : ( nl - pos );
+            const std::string_view line = detail::trim_trailing_ws( text.substr( pos, len ) );
+            if ( ( line.size() >= 3u ) && ( line.substr( 0u, 3u ) == "0::" ) )
+            {
+                const std::string_view rel = line.substr( 3u );
+                if ( rel.empty() || ( rel.front() != '/' ) || ( rel.find( ".." ) != std::string_view::npos ) ||
+                     ( rel.find( '\0' ) != std::string_view::npos ) )
+                {
+                    return false;
+                }
+                out_rel = rel;
+                return true;
+            }
+            if ( nl == std::string_view::npos )
+            {
+                break;
+            }
+            pos = nl + 1u;
+        }
+        return false;
+    }
+
+    inline bool read_cgroup_memory_bytes_from( const char* const proc_cgroup_path,
+                                               const char* const cgroup_fs_root,
+                                               uint64_t& out_bytes ) noexcept
+    {
+        if ( ( proc_cgroup_path == nullptr ) || ( cgroup_fs_root == nullptr ) )
+        {
+            return false;
+        }
+        std::array<char, 2048> cbuf {};
+        const std::size_t cn = detail::read_small_posix_file( proc_cgroup_path, cbuf.data(), cbuf.size() );
+        if ( cn == 0u )
+        {
+            return false;
+        }
+        std::string_view rel;
+        if ( !extract_cgroup_v2_rel_path( std::string_view( cbuf.data(), cn ), rel ) )
+        {
+            return false;
+        }
+        std::string_view root( cgroup_fs_root );
+        if ( !root.empty() && ( root.back() == '/' ) )
+        {
+            root.remove_suffix( 1u );
+        }
+        const std::string_view rel_part = ( rel == "/" ) ? std::string_view {} : rel;
+        constexpr std::string_view suffix = "/memory.current";
+        std::array<char, 4096> path_buf {};
+        const std::size_t total_len = root.size() + rel_part.size() + suffix.size();
+        if ( total_len >= path_buf.size() )
+        {
+            return false;
+        }
+        char* dst = path_buf.data();
+        if ( !root.empty() )
+        {
+            std::memcpy( dst, root.data(), root.size() );
+            dst += root.size();
+        }
+        if ( !rel_part.empty() )
+        {
+            std::memcpy( dst, rel_part.data(), rel_part.size() );
+            dst += rel_part.size();
+        }
+        std::memcpy( dst, suffix.data(), suffix.size() );
+        dst[suffix.size()] = '\0';
+        std::array<char, 64> mbuf {};
+        const std::size_t mn = detail::read_small_posix_file( path_buf.data(), mbuf.data(), mbuf.size() );
+        if ( mn == 0u )
+        {
+            return false;
+        }
+        uint64_t bytes = 0uLL;
+        if ( !parse_u64_strict( detail::trim_trailing_ws( std::string_view( mbuf.data(), mn ) ), bytes ) )
+        {
+            return false;
+        }
+        out_bytes = bytes;
+        return true;
+    }
+
+    inline bool read_self_cgroup_memory_bytes( uint64_t& out_bytes ) noexcept
+    {
+        return read_cgroup_memory_bytes_from( "/proc/self/cgroup", "/sys/fs/cgroup", out_bytes );
+    }
+
+    // T12 fail-closed memory check: reads BOTH process VmRSS and own cgroup memory.current;
+    // returns false on any read/parse error and outputs max(rss, cgroup) otherwise.
+    inline bool read_effective_memory_bytes( uint64_t& out_bytes ) noexcept
+    {
+        uint64_t rss = 0uLL;
+        uint64_t cgroup = 0uLL;
+        if ( !read_process_rss_bytes( rss ) || !read_self_cgroup_memory_bytes( cgroup ) )
+        {
+            return false;
+        }
+        out_bytes = std::max( rss, cgroup );
+        return true;
+    }
+
+    inline bool call_effective_memory_reader( const MemoryBytesReaderFn fn,
+                                              const void* const ctx,
+                                              uint64_t& out_bytes ) noexcept
+    {
+        return ( fn != nullptr ) ? fn( out_bytes, ctx ) : read_effective_memory_bytes( out_bytes );
     }
 
     inline core::ThermalSample read_soc_thermal_sample() noexcept
@@ -974,7 +1126,10 @@ namespace training
         const double sat_frac = compute_saturated_synapse_fraction( backend );
         out_summary.saturated_fraction = std::max( out_summary.saturated_fraction, sat_frac );
         uint64_t rss = 0uLL;
-        (void) read_process_rss_bytes( rss );
+        if ( !call_effective_memory_reader( cfg.memory_reader, cfg.memory_reader_ctx, rss ) )
+        {
+            return AbortReason::RssLimit;
+        }
         const core::ThermalAction tact = wctx.thermal_policy.update( read_soc_thermal_sample() );
         const HardAbortSample sample { ( metrics.nan_inf_detected != 0u ) || engine.faulted(),
                                        !engine.faulted(),
@@ -998,10 +1153,17 @@ namespace training
                                           const std::vector<uint8_t>& backup_bytes,
                                           const uint64_t base_generation_id,
                                           core::AuditLog* const audit_log,
-                                          TrainingSummary& out_summary )
+                                          TrainingSummary& out_summary,
+                                          const TrialStepHook* const step_hook = nullptr )
     {
         for ( uint32_t sc = 0u; sc < cfg.run_sleep_cycles; ++sc )
         {
+            if ( invoke_step_stop_hook( step_hook ) )
+            {
+                out_summary.signal_stopped = true;
+                return make_status( Errc::Lost, "signal stop before Phase 0 sleep" );
+            }
+            invoke_post_step_hook( step_hook );
             const Status slst = engine.run_sleep_consolidation();
             if ( !slst.ok() )
             {
@@ -1011,6 +1173,12 @@ namespace training
                 return slst;
             }
             ++out_summary.sleep_cycles_completed;
+            invoke_post_step_hook( step_hook );
+            if ( invoke_step_stop_hook( step_hook ) )
+            {
+                out_summary.signal_stopped = true;
+                return make_status( Errc::Lost, "signal stop during Phase 0 sleep" );
+            }
         }
         if ( !verify_grn_matrix_bounds( backend ) )
         {
@@ -1030,6 +1198,12 @@ namespace training
             out_summary.rolled_back = execute_hard_abort_rollback( backend, backup_bytes, base_generation_id,
                                                                    out_summary.abort_reason, audit_log ).ok();
             return make_status( Errc::BlowUpDetected, abort_reason_name( out_summary.abort_reason ) );
+        }
+        invoke_post_step_hook( step_hook );
+        if ( invoke_step_stop_hook( step_hook ) )
+        {
+            out_summary.signal_stopped = true;
+            return make_status( Errc::Lost, "signal stop after Phase 0 sleep" );
         }
         return {};
     }
@@ -1082,6 +1256,7 @@ namespace training
                                      std::vector<uint16_t>& stim_idx,
                                      std::vector<float>& stim_cur,
                                      std::vector<double>& step_lat_ms,
+                                     const TrialStepHook* const step_hook,
                                      TrainingSummary& out_summary,
                                      AbortReason& out_abort )
     {
@@ -1093,7 +1268,9 @@ namespace training
         biocore::FastStepMetrics metrics {};
         const auto t0 = PerfClock::now();
         const Status sst = engine.step_fused( scfg, batch, metrics );
-        const double wall_ms = ms_since( t0 );
+        const double wall_ms = ( cfg.step_duration_ms_fn != nullptr )
+                                   ? cfg.step_duration_ms_fn( step, cfg.step_duration_ms_ctx )
+                                   : ms_since( t0 );
         step_lat_ms.push_back( wall_ms );
         wctx.win_lat_ms.push_back( wall_ms );
         if ( !sst.ok() )
@@ -1107,6 +1284,25 @@ namespace training
         out_summary.max_w_hot_bytes = std::max( out_summary.max_w_hot_bytes, static_cast<uint64_t>( metrics.w_hot_bytes ) );
         wctx.win_spikes += static_cast<uint64_t>( metrics.spike_count );
         ++wctx.win_steps;
+        if ( ( step_hook != nullptr ) && ( step_hook->on_step != nullptr ) )
+        {
+            const TrialStepTelemetry obs {
+                static_cast<double>( cfg.fused_k ) * cfg.dt_ms,
+                wall_ms,
+                metrics.ion_drift_max,
+                0.0f,
+                metrics.spike_count,
+                backend.active_neurons(),
+                0u,
+                step,
+                backend.last_invariant_telemetry().flags,
+                static_cast<uint64_t>( metrics.w_hot_bytes ),
+                !stim_idx.empty(),
+                false,
+                false,
+            };
+            step_hook->on_step( obs, step_hook->mutable_ctx );
+        }
         if ( ( metrics.nan_inf_detected != 0u ) || engine.faulted() || ( metrics.ion_drift_max > cfg.ion_drift_limit ) )
         {
             out_abort = ( metrics.ion_drift_max > cfg.ion_drift_limit ) ? AbortReason::IonDrift : AbortReason::NanOrInvariant;
@@ -1151,9 +1347,24 @@ namespace training
                 out_summary.signal_stopped = true;
                 return make_status( Errc::Lost, "signal stop" );
             }
+            uint32_t guard_reason = 0u;
+            const TrialGuardAction gact = invoke_pre_step_guard_hook( step_hook, guard_reason );
+            if ( gact == TrialGuardAction::SignalStop )
+            {
+                out_summary.signal_stopped = true;
+                return make_status( Errc::Lost, "signal stop" );
+            }
+            if ( gact == TrialGuardAction::HoldAbort )
+            {
+                out_summary.abort_reason = AbortReason::GuardSafeHold;
+                out_summary.governor_gate_blocks = wctx.governor.gate_blocks();
+                out_summary.rolled_back = execute_hard_abort_rollback(
+                    backend, backup_bytes, base_generation_id, AbortReason::GuardSafeHold, audit_log ).ok();
+                return make_status( Errc::BlowUpDetected, abort_reason_name( AbortReason::GuardSafeHold ) );
+            }
             AbortReason ar = AbortReason::None;
             const Status sst = run_training_step( cfg, step, total_steps, engine, backend, wctx,
-                                                  stim_idx, stim_cur, step_lat_ms, out_summary, ar );
+                                                  stim_idx, stim_cur, step_lat_ms, step_hook, out_summary, ar );
             if ( !sst.ok() )
             {
                 out_summary.abort_reason = ar;
@@ -1223,6 +1434,7 @@ namespace training
         {
             return lst;
         }
+        invoke_post_step_hook( step_hook );
         if ( !verify_post_session_gates( cfg, backend, initial_w_late, out_summary.mean_rate_hz ) )
         {
             out_summary.abort_reason = AbortReason::AcceptanceGate;
@@ -1230,11 +1442,12 @@ namespace training
                                                                    AbortReason::AcceptanceGate, audit_log ).ok();
             return make_status( Errc::BlowUpDetected, abort_reason_name( AbortReason::AcceptanceGate ) );
         }
+        invoke_post_step_hook( step_hook );
         if ( invoke_step_stop_hook( step_hook ) )
         {
             out_summary.signal_stopped = true;
             return make_status( Errc::Lost, "signal stop" );
         }
-        return run_post_sensory_sleep( cfg, engine, backend, backup_bytes, base_generation_id, audit_log, out_summary );
+        return run_post_sensory_sleep( cfg, engine, backend, backup_bytes, base_generation_id, audit_log, out_summary, step_hook );
     }
 }  // namespace training

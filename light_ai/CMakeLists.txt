@@ -365,12 +365,16 @@ add_executable(training_harness
     src/core/thermal_policy.cpp
     src/core/status.cpp
     src/platform/audit_file_sink.cpp
+    src/sys/bio_rate_monitor.cpp
+    src/sys/core_ipc_shm.cpp
+    src/sys/guard_shm_reader.cpp
+    src/sys/meminfo_preflight.cpp
     externals/inih/ini.c
 )
 target_compile_definitions(training_harness PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
 target_include_directories(training_harness PRIVATE include)
 target_include_directories(training_harness SYSTEM PRIVATE externals/inih)
-target_link_libraries(training_harness PRIVATE light_ai::biocore_cpu)
+target_link_libraries(training_harness PRIVATE light_ai::biocore_cpu rt)
 target_compile_options(training_harness PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
 if(OCL_HEADERS_ROOT)

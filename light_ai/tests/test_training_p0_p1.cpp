@@ -41,6 +41,17 @@
 
 namespace
 {
+    bool fake_test_mem_ok( uint64_t& out_bytes, const void* /*ctx*/ ) noexcept
+    {
+        out_bytes = 64uLL * 1024uLL * 1024uLL;
+        return true;
+    }
+
+    double fake_test_step_ms_steady( const uint32_t /*step_idx*/, const void* /*ctx*/ ) noexcept
+    {
+        return 0.1;
+    }
+
     constexpr uint32_t kTestRetinaW = 64u;
     constexpr uint32_t kTestRetinaH = 64u;
     constexpr uint32_t kTestNeurons = 256u;
@@ -217,7 +228,10 @@ namespace
         CHECK( t, gov.zero_hz_sec() >= 6.0 );
         CHECK_EQ( t, gov.gate_blocks(), 3u );
 
-        const training::TrainingConfig cfg {};
+        training::TrainingConfig cfg {};
+        cfg.zero_hz_abort_sec = 10.0;
+        cfg.high_hz_abort_sec = 5.0;
+        cfg.rss_limit_bytes = training::kHardRssCeilingBytes;
         const training::HardAbortSample clean {};
         CHECK_EQ( t, training::evaluate_hard_abort( clean, cfg ), training::AbortReason::None );
 
@@ -349,7 +363,11 @@ namespace
         cfg.phase = 0u;
         cfg.target_ticks = 3200u;
         cfg.window_steps = 80u;
+        cfg.zero_hz_abort_sec = 0.12;
+        cfg.high_hz_abort_sec = 0.12;
         cfg.run_sleep_cycles = 1u;
+        cfg.memory_reader = &fake_test_mem_ok;
+        cfg.step_duration_ms_fn = &fake_test_step_ms_steady;
         core::AuditLog audit_log;
         training::TrainingSummary summary {};
         CHECK( t, training::run_training_session( cfg, backend, &audit_log, summary, 0uLL ).ok() );
@@ -521,6 +539,7 @@ namespace
         const std::string silent_txt = build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "0.1", 2u );
         CHECK( t, training::parse_lesson_v1( silent_txt, silent_lesson ).ok() );
         req.mode = training::TrialMode::Lesson;
+        req.cfg.zero_hz_abort_sec = 0.101;
         training::LessonHarnessResult t13_res {};
         CHECK( t, !training::run_lesson_harness_session( req, silent_lesson, seed_bytes, backend, &audit_log, &sink, t13_res ).ok() );
         CHECK_EQ( t, t13_res.exit_code, training::kTrialExitLessonZeroWeightChange );
@@ -589,8 +608,12 @@ namespace
         cfg.phase = 1u;
         cfg.da_stdp_gate = 1u;
         cfg.target_ticks = 4000u;
-        cfg.window_steps = 100u;
+        cfg.window_steps = 10u;
+        cfg.zero_hz_abort_sec = 0.02;
+        cfg.high_hz_abort_sec = 0.02;
         cfg.run_sleep_cycles = 1u;
+        cfg.memory_reader = &fake_test_mem_ok;
+        cfg.step_duration_ms_fn = &fake_test_step_ms_steady;
         core::AuditLog audit_log;
         training::TrainingSummary legacy_sum {};
         CHECK_EQ( t, training::run_training_session( cfg, backend, &audit_log, legacy_sum, 0uLL ).code(), Errc::Invalid );
@@ -628,11 +651,11 @@ namespace
         CHECK_EQ( t, p0.phase, 0u );
         CHECK_EQ( t, p0.da_stdp_gate, 0u );
         CHECK( t, p0.target_ticks >= 20000u );
-        CHECK_EQ( t, p0.rss_limit_bytes, training::kHardRssCeilingBytes );
+        CHECK_EQ( t, p0.rss_limit_bytes, training::kDefaultRssLimitBytes );
         CHECK( t, training::load_training_ini_file( cfg_dir + "phase1_retina.ini", p1 ).ok() );
         CHECK_EQ( t, p1.phase, 1u );
         CHECK_EQ( t, p1.da_stdp_gate, 1u );
-        CHECK_EQ( t, p1.rss_limit_bytes, training::kHardRssCeilingBytes );
+        CHECK_EQ( t, p1.rss_limit_bytes, training::kDefaultRssLimitBytes );
         CHECK( t, p1.bias_current_na < 8.0 );
 
         training::TrainingConfig bad_p1 = p1;
@@ -735,8 +758,12 @@ namespace
         base_req.cfg.phase = 1u;
         base_req.cfg.da_stdp_gate = 1u;
         base_req.cfg.target_ticks = 4000u;
-        base_req.cfg.window_steps = 100u;
+        base_req.cfg.window_steps = 10u;
+        base_req.cfg.zero_hz_abort_sec = 0.02;
+        base_req.cfg.high_hz_abort_sec = 0.02;
         base_req.cfg.run_sleep_cycles = 1u;
+        base_req.cfg.memory_reader = &fake_test_mem_ok;
+        base_req.cfg.step_duration_ms_fn = &fake_test_step_ms_steady;
         base_req.mode = training::TrialMode::Eval;
         base_req.base_sha256 = sha;
 
@@ -809,8 +836,12 @@ namespace
         req.cfg.phase = 1u;
         req.cfg.da_stdp_gate = 1u;
         req.cfg.target_ticks = 4000u;
-        req.cfg.window_steps = 100u;
+        req.cfg.window_steps = 10u;
+        req.cfg.zero_hz_abort_sec = 0.02;
+        req.cfg.high_hz_abort_sec = 0.02;
         req.cfg.run_sleep_cycles = 1u;
+        req.cfg.memory_reader = &fake_test_mem_ok;
+        req.cfg.step_duration_ms_fn = &fake_test_step_ms_steady;
         req.mode = training::TrialMode::Lesson;
         req.base_sha256 = sha;
         req.candidate_dir = ".";
@@ -906,8 +937,12 @@ namespace
         req.cfg.phase = 1u;
         req.cfg.da_stdp_gate = 1u;
         req.cfg.target_ticks = 4000u;
-        req.cfg.window_steps = 100u;
+        req.cfg.window_steps = 10u;
+        req.cfg.zero_hz_abort_sec = 0.02;
+        req.cfg.high_hz_abort_sec = 0.02;
         req.cfg.run_sleep_cycles = 1u;
+        req.cfg.memory_reader = &fake_test_mem_ok;
+        req.cfg.step_duration_ms_fn = &fake_test_step_ms_steady;
         req.mode = training::TrialMode::Lesson;
         req.base_generation_id = std::numeric_limits<uint64_t>::max();
         req.base_sha256 = sha;
@@ -953,8 +988,12 @@ namespace
         req.cfg.phase = 1u;
         req.cfg.da_stdp_gate = 1u;
         req.cfg.target_ticks = 4000u;
-        req.cfg.window_steps = 100u;
+        req.cfg.window_steps = 10u;
+        req.cfg.zero_hz_abort_sec = 0.02;
+        req.cfg.high_hz_abort_sec = 0.02;
         req.cfg.run_sleep_cycles = 1u;
+        req.cfg.memory_reader = &fake_test_mem_ok;
+        req.cfg.step_duration_ms_fn = &fake_test_step_ms_steady;
         req.mode = training::TrialMode::Lesson;
         req.base_generation_id = 5uLL;
         req.base_sha256 = sha;
@@ -965,7 +1004,9 @@ namespace
         core::AuditLog audit_log;
         light_ai::platform::AuditFileSink closed_sink;
         training::LessonHarnessResult fin_res {};
-        CHECK( t, !training::io_detail::finalize_lesson_learning_session( req, lesson, backend, &audit_log, &closed_sink,
+        std::vector<double> start_w_curr;
+        training::snapshot_active_w_curr( backend, start_w_curr );
+        CHECK( t, !training::io_detail::finalize_lesson_learning_session( req, lesson, start_w_curr, backend, &audit_log, &closed_sink,
                                                                           nullptr, fin_res ).ok() );
         CHECK( t, !fin_res.candidate_written );
         const std::string expected_name = training::build_lesson_candidate_filename( 1u, training::TrialMode::Lesson, 7uLL, 6uLL );
