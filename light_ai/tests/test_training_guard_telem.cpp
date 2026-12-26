@@ -212,12 +212,19 @@ namespace
         {
             return training::TrialGuardAction::Continue;
         }
-        if ( ( fc->writer != nullptr ) && ( fc->calls == fc->flip_at_step ) )
+        if ( fc->writer != nullptr )
         {
             const uint64_t now_ns = training::guard_detail::read_monotonic_ns();
-            fc->writer->write_state( ipc::GuardState::Stop,
-                                     static_cast<uint32_t>( ipc::GuardStopReason::OperatorCommand ),
-                                     777uLL, now_ns );
+            if ( fc->calls < fc->flip_at_step )
+            {
+                fc->writer->write_state( ipc::GuardState::Run, 0u, 777uLL, now_ns );
+            }
+            if ( fc->calls == fc->flip_at_step )
+            {
+                fc->writer->write_state( ipc::GuardState::Stop,
+                                         static_cast<uint32_t>( ipc::GuardStopReason::OperatorCommand ),
+                                         777uLL, now_ns );
+            }
         }
         ++fc->calls;
         return training::session_pre_step_guard_cb( fc->guard_ctx, out_reason );
