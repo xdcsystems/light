@@ -20,6 +20,7 @@
 
 #include "app/bio_runtime_stage.hpp"
 #include "biocore/basal_ganglia.hpp"
+#include "core/crc32c.hpp"
 #include "sys/cpu_affinity.hpp"
 
 namespace light_ai::app
@@ -60,6 +61,7 @@ namespace light_ai::app
             ab.seed_genome_path = cfg.seed_genome_path;
             ab.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
             ab.min_free_margin_bytes = biocore::kBionMinFreeMarginBytes;
+            ab.read_only_slots = ( cfg.guard_required != 0 );
             return ab;
         }
 
@@ -75,9 +77,19 @@ namespace light_ai::app
             return std::isfinite( f ) ? f : 0.0f;
         }
 
+        float finite_or_zero_masked( const double v, const uint32_t bit, uint32_t& nonfinite_mask ) noexcept
+        {
+            const float f = static_cast<float>( v );
+            if ( std::isfinite( f ) )
+                return f;
+            nonfinite_mask |= bit;
+            return 0.0f;
+        }
+
         void fill_cluster_spike_rates( const biocore::CpuNeonFp64Backend& backend,
                                        const uint16_t active_neurons,
-                                       float ( &out_hz )[16] ) noexcept
+                                       float ( &out_hz )[16],
+                                       uint32_t& nonfinite_mask ) noexcept
         {
             std::fill_n( out_hz, 16u, 0.0f );
             if ( active_neurons == 0u )
@@ -87,7 +99,12 @@ namespace light_ai::app
             {
                 const std::size_t bucket = ( static_cast<std::size_t>( n ) * 16u ) / static_cast<std::size_t>( active_neurons );
                 const float ema = backend.firing_rate_ema( n );
-                if ( std::isfinite( ema ) && bucket < 16u )
+                if ( !std::isfinite( ema ) )
+                {
+                    nonfinite_mask |= ipc::kNonFiniteClusterHz;
+                    continue;
+                }
+                if ( bucket < 16u )
                 {
                     out_hz[bucket] += ema;
                     ++counts[bucket];
@@ -128,16 +145,19 @@ namespace light_ai::app
                     : arbiter_res.directive;
             snap.bg_action = static_cast<uint8_t>( action );
             snap.bg_conflict_brake = conflict_brake ? 1u : 0u;
-            snap.bg_rpe = finite_or_zero( bg.rpe );
-            snap.bg_theta_go = finite_or_zero( bg.theta_go );
-            snap.bg_stn_global = finite_or_zero( bg.stn_gpe[biocore::kBgStnGlobalSlot] );
-            snap.bg_mean_go = finite_or_zero( bg.stn_gpe[biocore::kBgMeanGoSlot] );
+            snap.bg_rpe = finite_or_zero_masked( bg.rpe, ipc::kNonFiniteBg, snap.nonfinite_mask );
+            snap.bg_theta_go = finite_or_zero_masked( bg.theta_go, ipc::kNonFiniteBg, snap.nonfinite_mask );
+            snap.bg_stn_global =
+                finite_or_zero_masked( bg.stn_gpe[biocore::kBgStnGlobalSlot], ipc::kNonFiniteBg, snap.nonfinite_mask );
+            snap.bg_mean_go =
+                finite_or_zero_masked( bg.stn_gpe[biocore::kBgMeanGoSlot], ipc::kNonFiniteBg, snap.nonfinite_mask );
 
             const biocore::CuratorVoiceState& cs = backend.curator().state();
             snap.curator_backoff_stage = static_cast<uint8_t>( std::min<uint32_t>( cs.backoff_stage, 255u ) );
             snap.curator_hourly_count = cs.hourly_count;
             snap.curator_daily_curiosity_count = cs.daily_curiosity_count;
-            snap.curator_voice_energy = finite_or_zero( cs.voice_energy );
+            snap.curator_voice_energy =
+                finite_or_zero_masked( cs.voice_energy, ipc::kNonFiniteCurator, snap.nonfinite_mask );
             snap.curator_cooldown_rem_ms = clamp_u32( cs.cooldown_remaining_ns / kNsPerMs );
         }
 
@@ -145,12 +165,12 @@ namespace light_ai::app
                                             ipc::TelemetrySnapshotShm& snap ) noexcept
         {
             const biocore::NeuromodulatorState& mods = backend.neuromodulators();
-            snap.da_level = finite_or_zero( mods.da );
-            snap.sht_level = finite_or_zero( mods.sht );
-            snap.ne_level = finite_or_zero( mods.ne );
-            snap.ach_level = finite_or_zero( mods.ach );
-            snap.adenosine_level = finite_or_zero( mods.adenosine );
-            snap.melatonin_level = finite_or_zero( mods.melatonin );
+            snap.da_level = finite_or_zero_masked( mods.da, ipc::kNonFiniteNeuromod, snap.nonfinite_mask );
+            snap.sht_level = finite_or_zero_masked( mods.sht, ipc::kNonFiniteNeuromod, snap.nonfinite_mask );
+            snap.ne_level = finite_or_zero_masked( mods.ne, ipc::kNonFiniteNeuromod, snap.nonfinite_mask );
+            snap.ach_level = finite_or_zero_masked( mods.ach, ipc::kNonFiniteNeuromod, snap.nonfinite_mask );
+            snap.adenosine_level = finite_or_zero_masked( mods.adenosine, ipc::kNonFiniteNeuromod, snap.nonfinite_mask );
+            snap.melatonin_level = finite_or_zero_masked( mods.melatonin, ipc::kNonFiniteNeuromod, snap.nonfinite_mask );
         }
 
         void fill_invariant_telemetry( const biocore::BioEngine& engine,
@@ -160,9 +180,11 @@ namespace light_ai::app
             snap.inv_flags = inv.flags;
             snap.inv_fault_count = inv.fault_count;
             snap.inv_first_fault_comp = inv.first_fault_compartment;
-            snap.inv_max_abs_vm = inv.max_abs_vm;
-            snap.inv_max_abs_dv_dt = inv.max_abs_dv_dt;
-            snap.inv_min_ion_conc = inv.min_ion_conc;
+            snap.inv_max_abs_vm = finite_or_zero_masked( inv.max_abs_vm, ipc::kNonFiniteInvariants, snap.nonfinite_mask );
+            snap.inv_max_abs_dv_dt =
+                finite_or_zero_masked( inv.max_abs_dv_dt, ipc::kNonFiniteInvariants, snap.nonfinite_mask );
+            snap.inv_min_ion_conc =
+                finite_or_zero_masked( inv.min_ion_conc, ipc::kNonFiniteInvariants, snap.nonfinite_mask );
         }
     }  // namespace
 
@@ -347,31 +369,48 @@ namespace light_ai::app
         return {};
     }
 
-    Status BioRuntimeStage::init_backend_and_engine()
+    Status BioRuntimeStage::load_or_arm_backend_state( bool& out_has_horizon,
+                                                       bion::BionHorizonContract& out_horizon )
     {
         biocore::BionRecoveryResult rec {};
-        bool has_horizon = false;
-        bion::BionHorizonContract horizon_contract {};
         const Status rec_st = ab_writer_.recover_latest( rec );
         if ( rec_st.ok() )
         {
-            const Status load_st = recover_bion_snapshot( rec, has_horizon, horizon_contract );
-            if ( !load_st.ok() )
-                return load_st;
-        }
-        if ( !rec_st.ok() )
-        {
-            if ( rec_st.code() != Errc::Absent )
-                return rec_st;
-            if ( !cfg_.seed_genome_path.empty() )
+            if ( cfg_.guard_required != 0 )
             {
-                log_.error() << "bio_runtime: bio_seed_genome not found: " << cfg_.seed_genome_path << '\n';
-                return make_status( Errc::Absent, "bio_runtime: configured bio_seed_genome not found" );
+                const uint32_t loaded_crc = core::crc32c( rec.bytes.data(), rec.bytes.size() );
+                if ( cfg_.expected_genome_crc32c == 0u || loaded_crc != cfg_.expected_genome_crc32c )
+                {
+                    log_.error() << "bio_runtime: genome CRC32C mismatch (expected=" << cfg_.expected_genome_crc32c
+                                 << " actual=" << loaded_crc << ")\n";
+                    return make_status( Errc::Failed, "bio_runtime: genome CRC32C mismatch under guard_required" );
+                }
             }
-            const Status fresh_st = arm_fresh_backend_state();
-            if ( !fresh_st.ok() )
-                return fresh_st;
+            return recover_bion_snapshot( rec, out_has_horizon, out_horizon );
         }
+        if ( rec_st.code() != Errc::Absent )
+            return rec_st;
+        if ( cfg_.guard_required != 0 )
+        {
+            log_.error() << "bio_runtime: guard_required=1 forbids arming fresh state without genome\n";
+            return make_status( Errc::Absent, "bio_runtime: guard_required forbids arming fresh state" );
+        }
+        if ( !cfg_.seed_genome_path.empty() )
+        {
+            log_.error() << "bio_runtime: bio_seed_genome not found: " << cfg_.seed_genome_path << '\n';
+            return make_status( Errc::Absent, "bio_runtime: configured bio_seed_genome not found" );
+        }
+        return arm_fresh_backend_state();
+    }
+
+    Status BioRuntimeStage::init_backend_and_engine()
+    {
+        bool has_horizon = false;
+        bion::BionHorizonContract horizon_contract {};
+        const Status backend_st = load_or_arm_backend_state( has_horizon, horizon_contract );
+        if ( !backend_st.ok() )
+            return backend_st;
+
         const uint16_t cpn = std::max<uint16_t>( 1u, backend_.comps_per_neuron() );
         const uint16_t cap_by_comps = static_cast<uint16_t>( biocore::kBioEngineWorstComps / cpn );
         const uint16_t max_n = std::min<uint16_t>( biocore::kBioEngineWorstNeurons, cap_by_comps );
@@ -454,11 +493,16 @@ namespace light_ai::app
         remap_commits_.store( 0uLL, std::memory_order_release );
         remap_publishes_.store( 0uLL, std::memory_order_release );
         remap_prep_seq_atomic_.store( 0uLL, std::memory_order_release );
+        safe_hold_latched_.store( false, std::memory_order_release );
+        safe_hold_reason_.store( 0u, std::memory_order_release );
+        guard_session_id_.store( 0uLL, std::memory_order_release );
+        guard_arming_.store( false, std::memory_order_release );
         initialized_ = true;
     }
 
     void BioRuntimeStage::cleanup_init_resources() noexcept
     {
+        guard_shm_.close();
         clear_memory_bridge_buffers();
         core_ipc_.close();
         close_telemetry_shm();
@@ -559,9 +603,20 @@ namespace light_ai::app
             cleanup_init_resources();
             return wk_st;
         }
+        if ( cfg_.guard_required != 0 )
+        {
+            const Status g_st = guard_shm_.open_ro( cfg_.guard_shm_name.c_str() );
+            if ( !g_st.ok() )
+            {
+                ckpt_worker_.stop();
+                cleanup_init_resources();
+                return g_st;
+            }
+        }
         static_cast<void>( refresh_wall_clock_gate() );
         const uint64_t t_init = now_mono_ns();
         reset_runtime_state( t_init );
+        poll_guard_control();
         publish_snapshot( t_init, 0uLL, 0.0f, 0u, biocore::FastStepConfig {} );
         return {};
     }
@@ -768,10 +823,55 @@ namespace light_ai::app
         bg_arbiter_steps_.fetch_add( 1uLL, std::memory_order_release );
     }
 
+    void BioRuntimeStage::enter_safe_hold( const uint32_t reason ) noexcept
+    {
+        const uint32_t eff_reason =
+            ( reason != 0u ) ? reason : static_cast<uint32_t>( ipc::GuardStopReason::CorridorOther );
+        uint32_t expected = 0u;
+        safe_hold_reason_.compare_exchange_strong(
+            expected, eff_reason, std::memory_order_acq_rel, std::memory_order_acquire );
+        const bool newly_latched = !safe_hold_latched_.exchange( true, std::memory_order_release );
+        engine_.clear_pending_social_da();
+        if ( engine_.phase() != biocore::SleepPhase::kIdle )
+            engine_.request_abort();
+        if ( newly_latched )
+            discard_memory_tier1_remap();
+    }
+
+    void BioRuntimeStage::poll_guard_control() noexcept
+    {
+        if ( !cfg_.guard_required )
+            return;
+        const ::sys::GuardPollOutcome out = guard_shm_.poll();
+        if ( out.session_id != 0uLL && !safe_hold_latched() )
+            guard_session_id_.store( out.session_id, std::memory_order_release );
+        guard_arming_.store( out.arming, std::memory_order_release );
+        if ( out.latch_safe_hold )
+            enter_safe_hold( out.reason );
+        if ( safe_hold_latched() && engine_.phase() != biocore::SleepPhase::kIdle )
+            engine_.request_abort();
+    }
+
+    void BioRuntimeStage::discard_voice_social_rewards() noexcept
+    {
+        engine_.clear_pending_social_da();
+        uint8_t discard_buf[ipc::kRingPayloadMaxBytes] {};
+        for ( uint32_t i = 0u; i < 64u; ++i )
+        {
+            uint16_t msg_type = 0u;
+            uint16_t msg_len = 0u;
+            if ( !ipc::ring_try_pop( core_ipc_.shm()->voice_to_core, msg_type, msg_len, discard_buf ) )
+                break;
+            ++sr_popped_;
+            ++sr_rejected_;
+        }
+    }
+
     void BioRuntimeStage::step_bg_arbiter_tick() noexcept
     {
         const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
-        if ( frozen || faulted() || engine_.faulted() || ( engine_.phase() != biocore::SleepPhase::kIdle ) )
+        if ( frozen || faulted() || engine_.faulted() || safe_hold_latched() || guard_arming() ||
+             ( engine_.phase() != biocore::SleepPhase::kIdle ) )
         {
             pause_bg_arbiter_state();
             return;
@@ -882,8 +982,9 @@ namespace light_ai::app
         const bool conflict_brake =
             is_bg_conflict_brake( bg ) || last_arbiter_failed_ || ( last_arbiter_ok_ && last_arbiter_result_.stn_brake_fired );
         // Also hold gate closed if the arbiter paused earlier on this tick (sleep/thermal exit race).
-        const bool gate_open = !frozen && !faulted() && !engine_.faulted() && !engine_busy && !self_voice &&
-                               !conflict_brake && !last_arbiter_paused_;
+        const bool gate_open = !frozen && !faulted() && !engine_.faulted() && !safe_hold_latched() &&
+                               !guard_arming() && !engine_busy && !self_voice && !conflict_brake &&
+                               !last_arbiter_paused_;
         if ( !gate_open )
         {
             cfg.da_delta = 0.0f;
@@ -906,40 +1007,80 @@ namespace light_ai::app
         return cfg;
     }
 
+    void BioRuntimeStage::sync_voice_ipc_state( const uint64_t mono_ns ) noexcept
+    {
+        if ( !core_ipc_.is_voice_alive( mono_ns, kVoiceHeartbeatStaleNs ) )
+            return;
+
+        uint32_t dialog_fsm = 0u;
+        uint32_t curio_en = 0u;
+        uint32_t curio_facts = 0u;
+        uint32_t barge_seq = 0u;
+        uint32_t kws_seq = 0u;
+        core_ipc_.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
+        voice_alive_cached_ = true;
+        last_voice_dialog_fsm_ = dialog_fsm;
+        VoiceActivityInput vin {};
+        vin.voice_alive = true;
+        vin.dialog_fsm = dialog_fsm;
+        vin.barge_in_seq = barge_seq;
+        vin.kws_wake_seq = kws_seq;
+        const VoiceActivityResult vres = voice_activity_.observe( vin );
+        if ( vres.update_last_activity )
+            note_activity( mono_ns );
+        if ( vres.interrupt_sleep && engine_.phase() != biocore::SleepPhase::kIdle )
+            engine_.request_abort();
+
+        if ( safe_hold_latched() || guard_arming() )
+        {
+            discard_voice_social_rewards();
+            return;
+        }
+        biocore::SocialRewardDrainStats stats {};
+        const uint32_t popped = engine_.drain_voice_social_rewards( core_ipc_.shm()->voice_to_core, 16u, stats );
+        sr_popped_ += popped;
+        sr_accepted_ += stats.accepted;
+        sr_clamped_ += stats.clamped;
+        sr_rejected_ += stats.rejected;
+    }
+
+    void BioRuntimeStage::push_thermal_policy_if_needed( const uint64_t mono_ns,
+                                                         const uint8_t tlevel,
+                                                         const uint32_t v_epoch ) noexcept
+    {
+        if ( tlevel == last_pushed_thermal_level_ &&
+             v_epoch == last_seen_voice_epoch_.load( std::memory_order_acquire ) )
+        {
+            return;
+        }
+        ThermalRuntimeInput th {};
+        ipc::ThermalPolicyUpdate upd {};
+        upd.ts_mono_ns = mono_ns;
+        upd.thermal_level = tlevel;
+        if ( ipc::seqlock_read( thermal_box_, th, 2u ) )
+        {
+            upd.pause_curiosity = th.pause_curiosity;
+            upd.pause_voice = th.pause_voice;
+        }
+        if ( upd.thermal_level != 0u )
+            upd.pause_curiosity = 1u;
+        if ( upd.thermal_level >= 3u )
+            upd.pause_voice = 1u;
+        if ( core_ipc_.push_thermal_policy( upd ) )
+        {
+            last_pushed_thermal_level_ = tlevel;
+            last_seen_voice_epoch_.store( v_epoch, std::memory_order_release );
+        }
+    }
+
     void BioRuntimeStage::sync_core_ipc_tick( const uint64_t mono_ns ) noexcept
     {
         voice_alive_cached_ = false;
         last_voice_dialog_fsm_ = 0u;
         if ( !core_ipc_.is_open() )
             return;
-        if ( core_ipc_.is_voice_alive( mono_ns, kVoiceHeartbeatStaleNs ) )
-        {
-            uint32_t dialog_fsm = 0u;
-            uint32_t curio_en = 0u;
-            uint32_t curio_facts = 0u;
-            uint32_t barge_seq = 0u;
-            uint32_t kws_seq = 0u;
-            core_ipc_.read_voice_state( dialog_fsm, curio_en, curio_facts, barge_seq, kws_seq );
-            voice_alive_cached_ = true;
-            last_voice_dialog_fsm_ = dialog_fsm;
-            VoiceActivityInput vin {};
-            vin.voice_alive = true;
-            vin.dialog_fsm = dialog_fsm;
-            vin.barge_in_seq = barge_seq;
-            vin.kws_wake_seq = kws_seq;
-            const VoiceActivityResult vres = voice_activity_.observe( vin );
-            if ( vres.update_last_activity )
-                note_activity( mono_ns );
-            if ( vres.interrupt_sleep && engine_.phase() != biocore::SleepPhase::kIdle )
-                engine_.request_abort();
 
-            biocore::SocialRewardDrainStats stats {};
-            static_cast<void>( engine_.drain_voice_social_rewards( core_ipc_.shm()->voice_to_core, 16u, stats ) );
-            sr_popped_ += stats.popped;
-            sr_accepted_ += stats.accepted;
-            sr_clamped_ += stats.clamped;
-            sr_rejected_ += stats.rejected;
-        }
+        sync_voice_ipc_state( mono_ns );
 
         const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
         const uint32_t bio_phase = frozen
@@ -949,27 +1090,7 @@ namespace light_ai::app
         core_ipc_.publish_core_state( mono_ns, bio_phase, 0u, static_cast<uint32_t>( tlevel ) );
 
         const uint32_t v_epoch = ipc::atomic_load_acquire( core_ipc_.shm()->ctrl.voice_epoch );
-        if ( tlevel != last_pushed_thermal_level_ || v_epoch != last_seen_voice_epoch_.load( std::memory_order_acquire ) )
-        {
-            ThermalRuntimeInput th {};
-            ipc::ThermalPolicyUpdate upd {};
-            upd.ts_mono_ns = mono_ns;
-            upd.thermal_level = tlevel;
-            if ( ipc::seqlock_read( thermal_box_, th, 2u ) )
-            {
-                upd.pause_curiosity = th.pause_curiosity;
-                upd.pause_voice = th.pause_voice;
-            }
-            if ( upd.thermal_level != 0u )
-                upd.pause_curiosity = 1u;
-            if ( upd.thermal_level >= 3u )
-                upd.pause_voice = 1u;
-            if ( core_ipc_.push_thermal_policy( upd ) )
-            {
-                last_pushed_thermal_level_ = tlevel;
-                last_seen_voice_epoch_.store( v_epoch, std::memory_order_release );
-            }
-        }
+        push_thermal_policy_if_needed( mono_ns, tlevel, v_epoch );
         poll_memory_remap_ipc( mono_ns, v_epoch );
     }
 
@@ -1034,7 +1155,6 @@ namespace light_ai::app
     {
         if ( shm_map_ == nullptr )
             return;
-        // Training/guard fields (offsets 392..500) stay zero-initialized until PR-GUARD-01a Part 2 / PR-TRAIN-00.
         ipc::TelemetrySnapshotShm snap {};
         snap.abi_magic = ipc::kTelemetryMagic;
         snap.abi_version = ipc::kTelemetryAbiVersion;
@@ -1049,13 +1169,13 @@ namespace light_ai::app
         snap.active_compartments = counts.comps;
         snap.active_synapses = counts.active_synapses;
         snap.w_hot_bytes = clamp_u32( engine_.last_w_hot_bytes() );
-        snap.gpu_wall_ms = std::isfinite( step_wall_ms ) ? step_wall_ms : 0.0f;
-        snap.rt_p99_jitter_ms = cached_p99_jitter_ms_;
+        snap.gpu_wall_ms = finite_or_zero_masked( step_wall_ms, ipc::kNonFinitePerf, snap.nonfinite_mask );
+        snap.rt_p99_jitter_ms = finite_or_zero_masked( cached_p99_jitter_ms_, ipc::kNonFinitePerf, snap.nonfinite_mask );
         snap.rss_core_kib = rss_kib_.load( std::memory_order_acquire );
         const bool halted = faulted() || engine_.faulted() || frozen;
         snap.biocore_time_scale = compute_biocore_time_scale( step_cfg, cfg_.step_ms, halted );
         snap.bion_generation_id = ckpt_worker_.active_generation_id();
-        fill_cluster_spike_rates( backend_, counts.neurons, snap.cluster_spike_hz );
+        fill_cluster_spike_rates( backend_, counts.neurons, snap.cluster_spike_hz, snap.nonfinite_mask );
 
         fill_thermal_snapshot( snap );
         fill_invariant_telemetry( engine_, snap );
@@ -1075,8 +1195,21 @@ namespace light_ai::app
         if ( engine_.horizon_configured() )
             snap.bion_horizon_reason = static_cast<uint8_t>( std::min<uint32_t>( engine_.horizon_contract().snapshot_reason, 255u ) );
 
+        const bool held = safe_hold_latched();
+        snap.train_session_id = guard_session_id_.load( std::memory_order_acquire );
+        snap.safe_hold_reason = safe_hold_reason_.load( std::memory_order_acquire );
+        snap.train_state = 0u;
+        if ( cfg_.guard_required != 0 && !guard_arming() )
+            snap.train_state = 1u;
+        if ( held )
+            snap.train_state = 2u;
+        const uint64_t slow_runs = slow_stdp_runs_.load( std::memory_order_acquire );
+        snap.slow_stdp_passes = static_cast<uint32_t>( std::min<uint64_t>( slow_runs, 0xFFFFFFFFuLL ) );
+        snap.rewards_applied = sr_accepted_;
+        snap.rewards_rejected = sr_rejected_;
+
         uint32_t ext_flags = ipc::kTelemExtInvariants | ipc::kTelemExtBg | ipc::kTelemExtCurator |
-                             ipc::kTelemExtBionSlot | ipc::kTelemExtVision;
+                             ipc::kTelemExtBionSlot | ipc::kTelemExtVision | ipc::kTelemExtTraining;
         fill_ipc_and_vision_snapshot( snap, mono_ns, brain_inject_ns, da_stdp_gate, ext_flags );
         snap.ext_flags = ext_flags;
         auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( shm_map_ );
@@ -1130,8 +1263,11 @@ namespace light_ai::app
                                                    const uint64_t target_req_seq,
                                                    const bool consume_backup ) noexcept
     {
-        if ( faulted() || engine_.faulted() || !ckpt_worker_.ready_for_writes() )
+        if ( cfg_.guard_required != 0 || safe_hold_latched() || faulted() || engine_.faulted() ||
+             !ckpt_worker_.ready_for_writes() )
+        {
             return;
+        }
         std::vector<uint8_t>* const stage_buf = ckpt_worker_.try_acquire_stage_buffer();
         if ( stage_buf == nullptr )
             return;
@@ -1209,8 +1345,11 @@ namespace light_ai::app
         const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
         if ( !faulted() && !engine_.faulted() && !frozen )
         {
+            const bool held = safe_hold_latched();
+            if ( held )
+                engine_.clear_pending_social_da();
             const std::size_t n_spikes =
-                read_sanitized_spikes( engine_.active_counts().neurons, idx_buf, cur_buf );
+                held ? 0u : read_sanitized_spikes( engine_.active_counts().neurons, idx_buf, cur_buf );
             const bool has_spikes = ( n_spikes > 0u );
             const biocore::SensorySpikeBatch batch {
                 has_spikes ? idx_buf.data() : nullptr,
@@ -1279,6 +1418,9 @@ namespace light_ai::app
                                            ? ( tick_start_ns - expected_tick_ns )
                                            : ( expected_tick_ns - tick_start_ns );
             record_rt_jitter_ms( static_cast<float>( jitter_ns ) / static_cast<float>( kNsPerMs ) );
+            poll_guard_control();
+            if ( safe_hold_latched() && engine_.phase() != biocore::SleepPhase::kIdle )
+                engine_.request_abort();
             sync_core_ipc_tick( tick_start_ns );
             step_bg_arbiter_tick();
             bool slow_stdp_due = false;
@@ -1331,8 +1473,8 @@ namespace light_ai::app
     {
         if ( !initialized_ )
             return make_status( Errc::Invalid, "bio_runtime: not initialized" );
-        if ( faulted() || engine_.faulted() )
-            return make_status( Errc::Failed, "bio_runtime: faulted; nightly sleep refused" );
+        if ( faulted() || engine_.faulted() || safe_hold_latched() || guard_arming() )
+            return make_status( Errc::Failed, "bio_runtime: faulted, safe_hold, or arming; nightly sleep refused" );
         if ( !allow_nightly_sleep_consolidation( epoch_sec ) )
         {
             wall_clock_synced_.store( false, std::memory_order_release );
@@ -1363,8 +1505,11 @@ namespace light_ai::app
 
     bool BioRuntimeStage::poll_periodic_checkpoint_if_due( const uint64_t now_mono ) noexcept
     {
-        if ( !initialized_ || cfg_.checkpoint_interval_sec == 0u || faulted() || engine_.faulted() || thermal_frozen() )
+        if ( !initialized_ || cfg_.guard_required != 0 || safe_hold_latched() || cfg_.checkpoint_interval_sec == 0u ||
+             faulted() || engine_.faulted() || thermal_frozen() )
+        {
             return false;
+        }
         const uint64_t interval_ns = static_cast<uint64_t>( cfg_.checkpoint_interval_sec ) * kNsPerSec;
         if ( now_mono < last_periodic_ckpt_ns_ || ( now_mono - last_periodic_ckpt_ns_ ) < interval_ns )
             return false;
@@ -1375,7 +1520,7 @@ namespace light_ai::app
 
     bool BioRuntimeStage::poll_nightly_sleep_if_due( const int64_t epoch_sec, const uint64_t now_mono ) noexcept
     {
-        if ( !initialized_ || faulted() || engine_.faulted() || thermal_frozen() )
+        if ( !initialized_ || safe_hold_latched() || guard_arming() || faulted() || engine_.faulted() || thermal_frozen() )
             return false;
         if ( !is_wall_clock_synced( epoch_sec ) )
         {
@@ -1392,14 +1537,18 @@ namespace light_ai::app
         if ( !st.ok() )
             return false;
         last_sleep_day_id_.store( epoch_sec / kSecPerDay, std::memory_order_release );
-        request_periodic_checkpoint( true );
+        if ( cfg_.guard_required == 0 )
+            request_periodic_checkpoint( true );
         return true;
     }
 
     Status BioRuntimeStage::write_final_checkpoint() noexcept
     {
-        if ( faulted() || engine_.faulted() || !ckpt_worker_.ready_for_writes() )
+        if ( cfg_.guard_required != 0 || safe_hold_latched() || faulted() || engine_.faulted() ||
+             !ckpt_worker_.ready_for_writes() )
+        {
             return {};
+        }
         const uint64_t gen_id = std::max( next_gen_id_, ckpt_worker_.active_generation_id() ) + 1uLL;
         const uint64_t remap_seq = remap_prep_seq_atomic_.load( std::memory_order_acquire );
         const Status exp_st = engine_.export_bion_v15_locked( gen_id, now_utc_ns(), bion_export_buf_ );
@@ -1477,6 +1626,7 @@ namespace light_ai::app
         }
         remap_publish_pending_.store( false, std::memory_order_release );
         remap_has_committed_.store( false, std::memory_order_release );
+        guard_shm_.close();
         core_ipc_.close();
         close_telemetry_shm();
         initialized_ = false;

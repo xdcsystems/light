@@ -34,6 +34,7 @@
 #include "platform/joining_thread.hpp"
 #include "platform/unique_fd.hpp"
 #include "sys/core_ipc_shm.hpp"
+#include "sys/guard_shm_reader.hpp"
 
 namespace light_ai::app
 {
@@ -249,6 +250,10 @@ namespace light_ai::app
                                            biocore::BionSlotId written_slot ) noexcept;
         bool consume_emergency_checkpoint_ack() noexcept { return emergency_ckpt_ack_.exchange( false, std::memory_order_acq_rel ); }
         uint64_t slow_stdp_runs() const noexcept { return slow_stdp_runs_.load( std::memory_order_acquire ); }
+        bool safe_hold_latched() const noexcept { return safe_hold_latched_.load( std::memory_order_acquire ); }
+        uint32_t safe_hold_reason() const noexcept { return safe_hold_reason_.load( std::memory_order_acquire ); }
+        uint64_t guard_session_id() const noexcept { return guard_session_id_.load( std::memory_order_acquire ); }
+        bool guard_arming() const noexcept { return guard_arming_.load( std::memory_order_acquire ); }
         uint64_t periodic_checkpoints_completed() const noexcept
         {
             return periodic_ckpt_count_.load( std::memory_order_acquire );
@@ -322,6 +327,7 @@ namespace light_ai::app
                                       bool& out_has_horizon,
                                       bion::BionHorizonContract& out_horizon );
         Status arm_fresh_backend_state();
+        Status load_or_arm_backend_state( bool& out_has_horizon, bion::BionHorizonContract& out_horizon );
         Status init_backend_and_engine();
         void reset_runtime_state( uint64_t t_init ) noexcept;
         float step_bio_once( const biocore::FastStepConfig& step_cfg,
@@ -348,6 +354,11 @@ namespace light_ai::app
         void poll_memory_remap_ipc( uint64_t mono_ns, uint32_t voice_epoch ) noexcept;
         void clear_memory_bridge_buffers() noexcept;
         bool publish_committed_memory_remap_locked( uint64_t mono_ns ) noexcept;
+        void enter_safe_hold( uint32_t reason ) noexcept;
+        void poll_guard_control() noexcept;
+        void discard_voice_social_rewards() noexcept;
+        void sync_voice_ipc_state( uint64_t mono_ns ) noexcept;
+        void push_thermal_policy_if_needed( uint64_t mono_ns, uint8_t tlevel, uint32_t v_epoch ) noexcept;
         void sync_core_ipc_tick( uint64_t mono_ns ) noexcept;
         void pause_bg_arbiter_state() noexcept;
         void commit_bg_arbiter_outcome( const Status& st, const biocore::BgArbiterStepResult& res ) noexcept;
@@ -474,6 +485,11 @@ namespace light_ai::app
         std::atomic<bool> remap_has_committed_ { false };
         std::atomic<uint64_t> remap_commits_ { 0uLL };
         std::atomic<uint64_t> remap_publishes_ { 0uLL };
+        ::sys::GuardShmReader guard_shm_ {};
+        std::atomic<bool> safe_hold_latched_ { false };
+        std::atomic<uint32_t> safe_hold_reason_ { 0u };
+        std::atomic<uint64_t> guard_session_id_ { 0uLL };
+        std::atomic<bool> guard_arming_ { false };
         bool initialized_ = false;
         bool shutdown_done_ = false;
     };

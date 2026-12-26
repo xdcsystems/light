@@ -468,6 +468,7 @@ namespace
         const Log log( out, err );
         biocore::BionAbConfig ab_cfg {};
         ab_cfg.state_dir = dir;
+        {
         biocore::BionAbWriter ab_writer( ab_cfg );
         CHECK( t, ab_writer.arm_fresh_state().ok() );
 
@@ -530,6 +531,7 @@ namespace
         m2.kind = light_ai::app::BionCheckpointKind::Final;
         CHECK( t, worker.submit_and_wait( m2, final_buf ).ok() );
         worker.stop();
+        }
 
         const std::string slot_a = dir + "/slot_A.bion";
         const std::string slot_b = dir + "/slot_B.bion";
@@ -568,6 +570,10 @@ namespace
         const Log log( out, err );
         biocore::BionAbConfig ab15 {};
         ab15.state_dir = dir15;
+        light_ai::app::BionCheckpointRequestMeta meta15 {};
+        meta15.generation_id = gen;
+        meta15.kind = light_ai::app::BionCheckpointKind::Final;
+        {
         biocore::BionAbWriter w15( ab15 );
         CHECK( t, w15.arm_fresh_state().ok() );
         light_ai::app::BionCheckpointWorkerConfig cfg15 {};
@@ -576,11 +582,9 @@ namespace
         CHECK( t, worker15.start( w15, cfg15, log ).ok() );
 
         std::vector<uint8_t> send15 = ref_v15;
-        light_ai::app::BionCheckpointRequestMeta meta15 {};
-        meta15.generation_id = gen;
-        meta15.kind = light_ai::app::BionCheckpointKind::Final;
         CHECK( t, worker15.submit_and_wait( meta15, send15 ).ok() );
         worker15.stop();
+        }
 
         biocore::BionAbWriter v15_chk( ab15 );
         biocore::BionRecoveryResult v15_rec {};
@@ -608,6 +612,7 @@ namespace
         const std::string dir16 = make_temp_dir( "parity_v16" );
         biocore::BionAbConfig ab16 {};
         ab16.state_dir = dir16;
+        {
         biocore::BionAbWriter w16( ab16 );
         CHECK( t, w16.arm_fresh_state().ok() );
         light_ai::app::BionCheckpointWorkerConfig cfg16 {};
@@ -622,6 +627,7 @@ namespace
         std::vector<uint8_t> send16 = ref_v15;
         CHECK( t, worker16.submit_and_wait( meta15, send16 ).ok() );
         worker16.stop();
+        }
 
         biocore::BionAbWriter v16_chk( ab16 );
         biocore::BionRecoveryResult v16_rec {};

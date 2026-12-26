@@ -183,6 +183,7 @@ namespace biocore
 
             void request_abort() noexcept { abort_flag_.store( true, std::memory_order_release ); }
             void clear_abort() noexcept { abort_flag_.store( false, std::memory_order_release ); }
+            void clear_pending_social_da() noexcept;
 
             SleepPhase phase() const noexcept { return phase_.load( std::memory_order_acquire ); }
             bool abort_requested() const noexcept { return abort_flag_.load( std::memory_order_acquire ); }

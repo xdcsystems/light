@@ -777,6 +777,42 @@ void test_config( TestRun& t )
         CHECK( t, parse( cli, { "--no-such-option", "--config", "missing.ini", "--help" } ) == Status::Help );
     }
 
+    {
+        Cli cli;
+        CHECK( t, parse( cli, { "--bio-guard-required", "1", "--bio-guard-shm-name", "/light_ai_guard_test",
+                                "--bio-expected-genome-crc32c", "0xA1B2C3D4" } ) == Status::Run );
+        CHECK( t, cli.config().bio.guard_required );
+        CHECK_EQ( t, cli.config().bio.guard_shm_name, std::string( "/light_ai_guard_test" ) );
+        CHECK_EQ( t, cli.config().bio.expected_genome_crc32c, 0xA1B2C3D4u );
+    }
+    {
+        Cli cli;
+        CHECK( t, parse( cli, { "--bio-guard-required", "0" } ) == Status::Run );
+        CHECK( t, !cli.config().bio.guard_required );
+    }
+    {
+        const TempIni ini0( "bio_guard_required = 0\n" );
+        Cli cli0;
+        CHECK( t, parse( cli0, { "--config", ini0.path() } ) == Status::Run );
+        CHECK( t, !cli0.config().bio.guard_required );
+
+        const TempIni ini1( "bio_guard_required = 1\nbio_guard_shm_name = /light_ai_guard_ini\n"
+                            "bio_expected_genome_crc32c = 0x12345678\n" );
+        Cli cli1;
+        CHECK( t, parse( cli1, { "--config", ini1.path() } ) == Status::Run );
+        CHECK( t, cli1.config().bio.guard_required );
+        CHECK_EQ( t, cli1.config().bio.guard_shm_name, std::string( "/light_ai_guard_ini" ) );
+        CHECK_EQ( t, cli1.config().bio.expected_genome_crc32c, 0x12345678u );
+
+        const TempIni ini_bad( "bio_guard_required = 2\n" );
+        CHECK( t, rejected( { "--config", ini_bad.path() } ) );
+    }
+    CHECK( t, rejected( { "--bio-guard-required", "2" } ) );
+    CHECK( t, rejected( { "--bio-guard-shm-name", "no_leading_slash" } ) );
+    CHECK( t, rejected( { "--bio-guard-shm-name", "/bad/slash" } ) );
+    CHECK( t, rejected( { "--bio-expected-genome-crc32c", "not_hex" } ) );
+    CHECK( t, rejected( { "--bio-expected-genome-crc32c", "0x" } ) );
+
     check_option_registry( t );
     check_config_file( t );
 }

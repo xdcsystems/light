@@ -443,6 +443,7 @@ namespace
         const std::string dir_path( dir_cstr );
 
         const int fd_before = count_open_fds();
+        {
         biocore::BionAbConfig cfg{};
         cfg.state_dir = dir_path;
         cfg.expected_schema_hash = kTestSchemaHash;
@@ -490,6 +491,7 @@ namespace
         std::string bad_pm;
         CHECK( t, !biocore::write_quarantined_postmortem( dir_path, 251uLL, n_snap.data(), n_snap.size(), bad_pm ).ok() );
 
+        }
         const int fd_after = count_open_fds();
         CHECK_EQ( t, fd_after, fd_before );
 

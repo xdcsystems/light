@@ -46,6 +46,9 @@ label_lang = ru
 # bio_sleep_scheduler = false
 # Periodic non-RT .bion checkpoint interval in seconds (0 = disabled; e.g. 3600 for 1 h)
 # bio_checkpoint_interval_sec = 0
+# bio_guard_required = 0
+# bio_guard_shm_name = /light_ai_guard_v1
+# bio_expected_genome_crc32c = 0x00000000
 
 # Diagnostics (debug | info | warn | error | off)
 log_level = info

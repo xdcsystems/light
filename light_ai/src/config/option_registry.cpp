@@ -142,13 +142,54 @@ namespace
         return apply_nonempty_str( v, c.cal.dir );
     }
 
-    bool apply_bio_shm_name( Config& c, const char* v )
+    bool apply_shm_name_to( const char* const v, std::string& dst )
     {
-        if ( !v || v[0] != '/' || v[1] == '\0' )
+        if ( v == nullptr || v[0] != '/' || v[1] == '\0' )
             return false;
         if ( std::strchr( v + 1, '/' ) != nullptr )
             return false;
-        c.bio.shm_name = v;
+        dst = v;
+        return true;
+    }
+
+    bool apply_bio_shm_name( Config& c, const char* const v )
+    {
+        return apply_shm_name_to( v, c.bio.shm_name );
+    }
+
+    bool apply_bio_guard_required( Config& c, const char* const v )
+    {
+        if ( v == nullptr )
+            return false;
+        constexpr std::array<EnumEntry<bool>, 4> vals { {
+            { "0", false },
+            { "1", true },
+            { "false", false },
+            { "true", true },
+        } };
+        return parse_enum( vals, std::string_view( v ), c.bio.guard_required );
+    }
+
+    bool apply_bio_guard_shm_name( Config& c, const char* const v )
+    {
+        return apply_shm_name_to( v, c.bio.guard_shm_name );
+    }
+
+    bool apply_bio_expected_genome_crc32c( Config& c, const char* const v )
+    {
+        if ( v == nullptr || v[0] == '\0' )
+            return false;
+        const char* p = v;
+        if ( p[0] == '0' && ( p[1] == 'x' || p[1] == 'X' ) )
+            p += 2;
+        if ( *p == '\0' )
+            return false;
+        const char* const end = p + std::strlen( p );
+        uint32_t out = 0u;
+        const auto res = std::from_chars( p, end, out, 16 );
+        if ( res.ec != std::errc {} || res.ptr != end )
+            return false;
+        c.bio.expected_genome_crc32c = out;
         return true;
     }
 
@@ -287,6 +328,15 @@ namespace
                               } } },
         { "--bio-cpu",      { true, "A76 CPU core for BioEngine RT thread (4..7; default 5)", "4..7",
                               +[]( Config& c, const char* v ) { return set_int( v, 4, 7, c.bio.cpu ); } } },
+        { "--bio-expected-genome-crc32c",
+          { true, "expected CRC32C hex of loaded .bion genome when --bio-guard-required is set (default 0)",
+            "0x00000000..0xffffffff", &apply_bio_expected_genome_crc32c } },
+        { "--bio-guard-required",
+          { true, "require aurora-guard SHM, lock slot A/B writes, forbid fresh state (default 0)", "0|1|false|true",
+            &apply_bio_guard_required } },
+        { "--bio-guard-shm-name",
+          { true, "POSIX SHM name for GuardControlShm (default /light_ai_guard_v1)", "/name",
+            &apply_bio_guard_shm_name } },
         { "--bio-neurons",  { true, "fresh BioEngine neuron count 1..384 (default 16)", "1..384",
                               +[]( Config& c, const char* v ) { return set_int( v, 1, 384, c.bio.neurons ); } } },
         { "--bio-rt-prio",  { true, "SCHED_FIFO priority for BioEngine RT thread (0..99, 0 = SCHED_OTHER; default 75)", "0..99",

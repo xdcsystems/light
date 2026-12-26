@@ -267,11 +267,13 @@ namespace
             biocore::BionAbConfig ab_cfg {};
             ab_cfg.state_dir = ab_dir.string();
             ab_cfg.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
-            biocore::BionAbWriter writer( ab_cfg );
-            CHECK( t, writer.arm_fresh_state().ok() );
-            biocore::BionSlotId slot = biocore::BionSlotId::None;
-            CHECK( t, writer.write_next_slot( bytes_a.data(), static_cast<uint64_t>( bytes_a.size() ), slot ).ok() );
-            CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotA ) );
+            {
+                biocore::BionAbWriter writer( ab_cfg );
+                CHECK( t, writer.arm_fresh_state().ok() );
+                biocore::BionSlotId slot = biocore::BionSlotId::None;
+                CHECK( t, writer.write_next_slot( bytes_a.data(), static_cast<uint64_t>( bytes_a.size() ), slot ).ok() );
+                CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotA ) );
+            }
 
             biocore::BionAbWriter reader( std::move( ab_cfg ) );
             biocore::BionRecoveryResult rec {};

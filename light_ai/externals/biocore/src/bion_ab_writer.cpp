@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -779,6 +780,61 @@ namespace biocore
     {
     }
 
+    Status BionAbWriter::acquire_writer_lock( bool& newly_acquired ) noexcept
+    {
+        newly_acquired = false;
+        if ( lock_fd_.valid() )
+        {
+            return {};
+        }
+        PathBuf lock_path {};
+        if ( !join_path_buf( config_.state_dir, ".writer.lock", lock_path ) )
+        {
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir invalid for .writer.lock" );
+        }
+        const int raw_fd = open_retry( lock_path.data(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640 );
+        if ( raw_fd < 0 )
+        {
+            const int err = errno;
+            if ( err == ENOENT )
+            {
+                return make_status( Errc::Absent, "bion_ab_writer state_dir absent for .writer.lock" );
+            }
+            return make_status( Errc::Failed, "bion_ab_writer failed to open .writer.lock" );
+        }
+        light_ai::platform::UniqueFd local_fd( raw_fd );
+        struct stat st {};
+        if ( ::fstat( local_fd.get(), &st ) != 0 || !S_ISREG( st.st_mode ) )
+        {
+            return make_status( Errc::Invalid, "bion_ab_writer .writer.lock is not a regular file" );
+        }
+        int lock_err = EINTR;
+        for ( uint32_t attempt = 0u; attempt < kMaxEintrRetries; ++attempt )
+        {
+            if ( ::flock( local_fd.get(), LOCK_EX | LOCK_NB ) == 0 )
+            {
+                lock_err = 0;
+                break;
+            }
+            lock_err = errno;
+            if ( lock_err != EINTR )
+            {
+                break;
+            }
+        }
+        if ( lock_err != 0 )
+        {
+            if ( lock_err == EWOULDBLOCK || lock_err == EAGAIN )
+            {
+                return make_status( Errc::Busy, "bion_ab_writer slot directory locked by another writer" );
+            }
+            return make_status( Errc::Failed, "bion_ab_writer flock on .writer.lock failed" );
+        }
+        lock_fd_ = std::move( local_fd );
+        newly_acquired = true;
+        return {};
+    }
+
     Status BionAbWriter::arm_fresh_state() noexcept
     {
         PathBuf path_a{};
@@ -788,9 +844,51 @@ namespace biocore
             ready_for_writes_ = false;
             return make_status( Errc::Invalid, "bion_ab_writer state_dir empty, holds NUL or too long for slot paths" );
         }
+        PathBuf dir_buf {};
+        if ( config_.state_dir.size() >= dir_buf.size() )
+        {
+            ready_for_writes_ = false;
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir too long" );
+        }
+        std::size_t dir_len = config_.state_dir.size();
+        while ( dir_len > 1u && config_.state_dir[dir_len - 1u] == '/' )
+        {
+            --dir_len;
+        }
+        std::memcpy( dir_buf.data(), config_.state_dir.data(), dir_len );
+        dir_buf[dir_len] = '\0';
+        for ( std::size_t i = 1u; i < dir_len; ++i )
+        {
+            if ( dir_buf[i] == '/' )
+            {
+                dir_buf[i] = '\0';
+                if ( ::mkdir( dir_buf.data(), 0750 ) != 0 && errno != EEXIST )
+                {
+                    ready_for_writes_ = false;
+                    return errno_status( Errc::Failed, "bion_ab_writer failed to create parent state_dir", errno );
+                }
+                dir_buf[i] = '/';
+            }
+        }
+        if ( ::mkdir( dir_buf.data(), 0750 ) != 0 && errno != EEXIST )
+        {
+            ready_for_writes_ = false;
+            return errno_status( Errc::Failed, "bion_ab_writer failed to create state_dir", errno );
+        }
+        bool newly_locked = false;
+        const Status lock_st = acquire_writer_lock( newly_locked );
+        if ( !lock_st.ok() )
+        {
+            ready_for_writes_ = false;
+            return lock_st;
+        }
         if ( file_exists_non_enoent( path_a.data() ) || file_exists_non_enoent( path_b.data() ) )
         {
             ready_for_writes_ = false;
+            if ( newly_locked )
+            {
+                lock_fd_.reset();
+            }
             return make_status( Errc::Busy, "bion_ab_writer existing slots require recover_latest before writes" );
         }
         active_slot_ = BionSlotId::None;
@@ -870,6 +968,8 @@ namespace biocore
                                           BionSlotId& out_written_slot ) noexcept
     {
         out_written_slot = BionSlotId::None;
+        if ( config_.read_only_slots )
+            return make_status( Errc::Failed, "bion_ab: slot writes disabled in guard_required mode" );
         if ( !ready_for_writes_ )
         {
             return make_status( Errc::Failed, "bion_ab_writer disarmed; run recover_latest or arm_fresh_state first" );
@@ -934,6 +1034,64 @@ namespace biocore
         }
     }  // namespace
 
+    Status BionAbWriter::recover_from_nvme_slots( const char* const path_a,
+                                                  const char* const path_b,
+                                                  BionRecoveryResult& out,
+                                                  bool& out_finished )
+    {
+        out_finished = false;
+        if ( !config_.read_only_slots )
+        {
+            cleanup_dangling_tmp_files( config_.state_dir.c_str() );
+        }
+
+        LoadedSlot slot_a = load_slot_candidate( path_a, config_.expected_schema_hash, read_scratch_ );
+        LoadedSlot slot_b = load_slot_candidate( path_b, config_.expected_schema_hash, read_scratch_ );
+
+        // Fail-fast on I/O errors (EIO/EACCES) or schema/format mismatch without overwriting any existing slot.
+        if ( is_fatal_slot_error( slot_a.st ) )
+        {
+            out_finished = true;
+            return slot_a.st;
+        }
+        if ( is_fatal_slot_error( slot_b.st ) )
+        {
+            out_finished = true;
+            return slot_b.st;
+        }
+
+        if ( slot_a.st.ok() && slot_b.st.ok() )
+        {
+            const Status dg = check_mixed_format_downgrade( slot_a.tag, slot_a.gen, slot_b.tag, slot_b.gen );
+            if ( !dg.ok() )
+            {
+                out_finished = true;
+                return dg;
+            }
+        }
+
+        if ( !slot_a.st.ok() && !slot_b.st.ok() )
+        {
+            return {};
+        }
+
+        out_finished = true;
+        const bool pick_b = slot_b.st.ok() && ( !slot_a.st.ok() || slot_b.gen > slot_a.gen );
+        const Status adopted =
+            pick_b ? adopt_loaded_slot( path_b, BionSlotId::SlotB, slot_b.tag, slot_b.gen, slot_b.bytes, out )
+                   : adopt_loaded_slot( path_a, BionSlotId::SlotA, slot_a.tag, slot_a.gen, slot_a.bytes, out );
+        if ( !adopted.ok() )
+        {
+            return adopted;
+        }
+        active_slot_ = out.active_slot;
+        active_format_ = out.format_tag;
+        active_generation_id_ = out.generation_id;
+        has_generation_ = true;
+        ready_for_writes_ = !config_.read_only_slots;
+        return {};
+    }
+
     Status BionAbWriter::recover_latest( BionRecoveryResult& out )
     {
         out = BionRecoveryResult{};
@@ -946,55 +1104,37 @@ namespace biocore
         {
             return make_status( Errc::Invalid, "bion_ab_writer state_dir empty, holds NUL or too long for slot paths" );
         }
-        cleanup_dangling_tmp_files( config_.state_dir.c_str() );
-
-        LoadedSlot slot_a = load_slot_candidate( path_a.data(), config_.expected_schema_hash, read_scratch_ );
-        LoadedSlot slot_b = load_slot_candidate( path_b.data(), config_.expected_schema_hash, read_scratch_ );
-
-        // Fail-fast on I/O errors (EIO/EACCES) or schema/format mismatch without overwriting any existing slot.
-        if ( is_fatal_slot_error( slot_a.st ) )
+        bool newly_locked = false;
+        const Status lock_st = acquire_writer_lock( newly_locked );
+        if ( !lock_st.ok() && lock_st.code() != Errc::Absent )
         {
-            return slot_a.st;
+            return lock_st;
         }
-        if ( is_fatal_slot_error( slot_b.st ) )
+        const auto release_if_new = [this, newly_locked]( const Status& st ) noexcept -> Status
         {
-            return slot_b.st;
-        }
-
-        if ( slot_a.st.ok() && slot_b.st.ok() )
-        {
-            const Status dg = check_mixed_format_downgrade( slot_a.tag, slot_a.gen, slot_b.tag, slot_b.gen );
-            if ( !dg.ok() )
+            if ( !st.ok() && newly_locked )
             {
-                return dg;
+                lock_fd_.reset();
             }
-        }
-
-        if ( slot_a.st.ok() || slot_b.st.ok() )
+            return st;
+        };
+        if ( lock_st.ok() )
         {
-            const bool pick_b = slot_b.st.ok() && ( !slot_a.st.ok() || slot_b.gen > slot_a.gen );
-            const Status adopted =
-                pick_b ? adopt_loaded_slot( path_b.data(), BionSlotId::SlotB, slot_b.tag, slot_b.gen, slot_b.bytes, out )
-                       : adopt_loaded_slot( path_a.data(), BionSlotId::SlotA, slot_a.tag, slot_a.gen, slot_a.bytes, out );
-            if ( !adopted.ok() )
+            bool nvme_finished = false;
+            const Status nvme_st = recover_from_nvme_slots( path_a.data(), path_b.data(), out, nvme_finished );
+            if ( nvme_finished )
             {
-                return adopted;
+                return release_if_new( nvme_st );
             }
-            active_slot_ = out.active_slot;
-            active_format_ = out.format_tag;
-            active_generation_id_ = out.generation_id;
-            has_generation_ = true;
-            ready_for_writes_ = true;
-            return {};
         }
 
         const Status bk_st = recover_from_emmc_backup( out );
         if ( bk_st.ok() || is_fatal_slot_error( bk_st ) )
         {
-            return bk_st;
+            return release_if_new( bk_st );
         }
 
-        return recover_from_seed_genome( out );
+        return release_if_new( recover_from_seed_genome( out ) );
     }
 
     Status BionAbWriter::recover_from_emmc_backup( BionRecoveryResult& out )
@@ -1014,17 +1154,20 @@ namespace biocore
         // Arm before write_slot_atomic so a post-rename fsync_dir() failure keeps ready_for_writes_ == false, while
         // a non-NoMemory statvfs I/O failure also leaves ready_for_writes_ == false.
         BionSlotId restored_slot = BionSlotId::None;
-        const Status space_st = check_free_space( bk_bytes.size() );
-        if ( space_st.ok() || space_st.code() == Errc::NoMemory )
+        if ( !config_.read_only_slots && lock_fd_.valid() )
         {
-            ready_for_writes_ = true;
-        }
-        if ( space_st.ok() )
-        {
-            const Status restored = write_slot_atomic( BionSlotId::SlotA, bk_bytes.data(), bk_bytes.size() );
-            if ( restored.ok() )
+            const Status space_st = check_free_space( bk_bytes.size() );
+            if ( space_st.ok() || space_st.code() == Errc::NoMemory )
             {
-                restored_slot = BionSlotId::SlotA;
+                ready_for_writes_ = true;
+            }
+            if ( space_st.ok() )
+            {
+                const Status restored = write_slot_atomic( BionSlotId::SlotA, bk_bytes.data(), bk_bytes.size() );
+                if ( restored.ok() )
+                {
+                    restored_slot = BionSlotId::SlotA;
+                }
             }
         }
         out.source = RecoverySource::EmmcBackup;
@@ -1076,7 +1219,7 @@ namespace biocore
         active_format_ = seed_tag;
         active_generation_id_ = seed_gen;
         has_generation_ = true;
-        ready_for_writes_ = true;
+        ready_for_writes_ = !config_.read_only_slots && lock_fd_.valid();
         return {};
     }
 

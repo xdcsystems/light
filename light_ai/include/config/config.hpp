@@ -116,6 +116,9 @@ struct BioConfig
     int sleep_window_end_hour_utc = 5;                // nocturnal sleep window end hour [0..23] UTC
     uint32_t sleep_min_inactivity_sec = 1800u;        // min idle duration before nocturnal sleep
     uint32_t checkpoint_interval_sec = 0u;            // periodic .bion checkpoint interval (0 = disabled)
+    bool guard_required = false;                      // --bio-guard-required: 1 = guard SHM & slot write lock (G1..G4)
+    std::string guard_shm_name = "/light_ai_guard_v1";  // --bio-guard-shm-name: GuardControlShm POSIX name (G2)
+    uint32_t expected_genome_crc32c = 0u;             // --bio-expected-genome-crc32c: pinned genome CRC32C (G12)
 };
 
 struct Config

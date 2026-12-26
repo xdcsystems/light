@@ -920,6 +920,18 @@ namespace biocore
             return st;
         }
 
+        void BioEngine::clear_pending_social_da() noexcept
+        {
+            const light_ai::platform::PosixLockGuard lk( commit_mutex_ );
+            if ( !lk.locked() )
+            {
+                return;
+            }
+            pending_social_da_ = 0.0;
+            pending_social_bg_applied_da_ = 0.0;
+            has_pending_social_da_ = false;
+        }
+
         void BioEngine::set_audit_log( core::AuditLog* const log ) noexcept
         {
             const light_ai::platform::PosixLockGuard lk( commit_mutex_ );

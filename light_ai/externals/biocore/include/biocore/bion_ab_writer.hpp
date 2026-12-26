@@ -14,7 +14,9 @@
 #include "biocore/flavour.hpp"
 #include "core/bion_format.hpp"
 #include "core/bion_format_v16.hpp"
+#include "core/non_copyable.hpp"
 #include "core/status.hpp"
+#include "platform/unique_fd.hpp"
 
 namespace biocore
 {
@@ -45,6 +47,7 @@ namespace biocore
         std::string seed_genome_path;
         uint64_t expected_schema_hash = kBioCoreSchemaHashV15;
         uint64_t min_free_margin_bytes = kBionMinFreeMarginBytes;
+        bool read_only_slots = false;
     };
 
     struct BionRecoveryResult
@@ -59,7 +62,7 @@ namespace biocore
 
     inline namespace BIOCORE_FLAVOUR_NS
     {
-        class BionAbWriter
+        class BionAbWriter : private NonCopyable<BionAbWriter>
         {
         public:
             explicit BionAbWriter( BionAbConfig config ) noexcept;
@@ -97,7 +100,12 @@ namespace biocore
         private:
             BionSlotId choose_target_slot() const noexcept;
             Status write_slot_atomic( BionSlotId slot, const uint8_t* file_bytes, uint64_t file_len ) noexcept;
+            Status acquire_writer_lock( bool& newly_acquired ) noexcept;
             Status check_free_space( uint64_t file_len ) const noexcept;
+            Status recover_from_nvme_slots( const char* path_a,
+                                            const char* path_b,
+                                            BionRecoveryResult& out,
+                                            bool& out_finished );
             Status recover_from_emmc_backup( BionRecoveryResult& out );
             Status recover_from_seed_genome( BionRecoveryResult& out );
 
@@ -110,6 +118,7 @@ namespace biocore
             bool has_generation_ = false;    // active_generation_id_ holds a recovered or written generation
             bool ready_for_writes_ = false;  // armed by recover_latest() / arm_fresh_state() only
             bion::BionReadScratch read_scratch_;
+            light_ai::platform::UniqueFd lock_fd_;
         };
 
         // Separate quarantined post-mortem writer (unlink stale tmp -> O_EXCL tmp -> fdatasync -> link + unlink -> fsync(dir)).

@@ -31,6 +31,7 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "check.hpp"
 #include "core/bion_format_v16.hpp"
+#include "core/crc32c.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/log.hpp"
 #include "core/stop_flag.hpp"
@@ -38,6 +39,7 @@
 #include "shm_reader.hpp"
 #include "suites.hpp"
 #include "sys/core_ipc_shm.hpp"
+#include "sys/guard_shm_reader.hpp"
 #include "telemetry_json.hpp"
 
 namespace light_ai::app
@@ -222,7 +224,7 @@ namespace
             CHECK( t, ( snap.ext_flags & ipc::kTelemExtVision ) != 0u );
             CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtTier1, 0u );
             CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtVoice, 0u );
-            CHECK_EQ( t, snap.ext_flags & ipc::kTelemExtTraining, 0u );
+            CHECK( t, ( snap.ext_flags & ipc::kTelemExtTraining ) != 0u );
             CHECK_EQ( t, snap.train_session_id, 0uLL );
             CHECK_EQ( t, snap.train_state, 0u );
             CHECK_EQ( t, snap.nonfinite_mask, 0u );
@@ -2151,7 +2153,8 @@ namespace
         CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Absent ) );
         CHECK( t, !stage.initialized() );
         CHECK( t, err.str().find( missing_seed ) != std::string::npos );
-        CHECK( t, std::filesystem::is_empty( tmp_dir ) );
+        CHECK( t, !std::filesystem::exists( std::filesystem::path( tmp_dir ) / "slot_A.bion" ) );
+        CHECK( t, !std::filesystem::exists( std::filesystem::path( tmp_dir ) / "slot_B.bion" ) );
         std::filesystem::remove_all( tmp_dir );
     }
 
@@ -2242,7 +2245,8 @@ namespace
         std::filesystem::create_directories( bak_dir );
         std::filesystem::copy_file( slot_a, std::filesystem::path( bak_dir ) / "backup_gen1.bion" );
         std::filesystem::remove( slot_a );
-        CHECK( t, std::filesystem::is_empty( tmp_dir ) );
+        CHECK( t, !std::filesystem::exists( std::filesystem::path( tmp_dir ) / "slot_A.bion" ) );
+        CHECK( t, !std::filesystem::exists( std::filesystem::path( tmp_dir ) / "slot_B.bion" ) );
 
         {
             std::ostringstream out;
@@ -2444,6 +2448,744 @@ namespace
         for ( int iter = 0; iter < 50; ++iter )
             run_host_race_round( t, stale_name, true );
     }
+
+    struct GuardTestShm
+    {
+        std::string name;
+        int fd = -1;
+        void* map = nullptr;
+
+        explicit GuardTestShm( std::string shm_name ) : name( std::move( shm_name ) )
+        {
+            static_cast<void>( ::shm_unlink( name.c_str() ) );
+            fd = ::shm_open( name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0640 );
+            if ( fd >= 0 && ::ftruncate( fd, static_cast<off_t>( sizeof( ipc::SeqlockBox<ipc::GuardControlShm> ) ) ) == 0 )
+            {
+                void* const addr = ::mmap( nullptr, sizeof( ipc::SeqlockBox<ipc::GuardControlShm> ),
+                                           PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+                if ( addr != reinterpret_cast<void*>( -1 ) )
+                {
+                    map = addr;
+                    std::memset( map, 0, sizeof( ipc::SeqlockBox<ipc::GuardControlShm> ) );
+                }
+            }
+        }
+
+        ~GuardTestShm()
+        {
+            if ( map != nullptr )
+                static_cast<void>( ::munmap( map, sizeof( ipc::SeqlockBox<ipc::GuardControlShm> ) ) );
+            if ( fd >= 0 )
+                static_cast<void>( ::close( fd ) );
+            static_cast<void>( ::shm_unlink( name.c_str() ) );
+        }
+
+        void write( const ipc::GuardControlShm& snap ) const noexcept
+        {
+            if ( map == nullptr )
+                return;
+            auto* const box = static_cast<ipc::SeqlockBox<ipc::GuardControlShm>*>( map );
+            ipc::seqlock_write( *box, snap );
+        }
+
+        void set_raw_seq( const uint32_t seq_val ) const noexcept
+        {
+            if ( map == nullptr )
+                return;
+            auto* const box = static_cast<ipc::SeqlockBox<ipc::GuardControlShm>*>( map );
+            ipc::atomic_store_release( box->words[0], seq_val );
+        }
+
+        void unlink_now() const noexcept
+        {
+            static_cast<void>( ::shm_unlink( name.c_str() ) );
+        }
+    };
+
+    uint64_t test_now_mono_ns() noexcept
+    {
+        timespec ts {};
+        static_cast<void>( ::clock_gettime( CLOCK_MONOTONIC, &ts ) );
+        return ( static_cast<uint64_t>( ts.tv_sec ) * 1000000000uLL ) + static_cast<uint64_t>( ts.tv_nsec );
+    }
+
+    ipc::GuardControlShm make_guard_snap( const uint32_t state, const uint32_t latch, const uint32_t reason,
+                                          const uint64_t session_id, const uint64_t beat_ns ) noexcept
+    {
+        ipc::GuardControlShm snap {};
+        snap.magic = ipc::kGuardMagic;
+        snap.version = ipc::kGuardAbiVersion;
+        snap.state = state;
+        snap.latch = latch;
+        snap.reason = reason;
+        snap.session_id = session_id;
+        snap.guard_beat_mono_ns = beat_ns;
+        return snap;
+    }
+
+    std::vector<uint8_t> read_file_bytes( const std::filesystem::path& path )
+    {
+        std::ifstream ifs( path, std::ios::binary );
+        return std::vector<uint8_t>( std::istreambuf_iterator<char>( ifs ), std::istreambuf_iterator<char>() );
+    }
+
+    uint32_t seed_temp_slots_and_crc( TestRun& t, const std::string& tmp_dir, const std::string& telem_name )
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = tmp_dir;
+        cfg.shm_name = telem_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.neurons = 16;
+        cfg.step_ms = 5;
+        cfg.rt_prio = 0;
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.shutdown().ok() );
+        }
+        {
+            light_ai::app::BioRuntimeStage stage2( cfg, stop, log );
+            CHECK( t, stage2.init().ok() );
+            CHECK( t, stage2.shutdown().ok() );
+        }
+        const std::vector<uint8_t> b_bytes = read_file_bytes( std::filesystem::path( tmp_dir ) / "slot_B.bion" );
+        CHECK( t, !b_bytes.empty() );
+        return core::crc32c( b_bytes.data(), b_bytes.size() );
+    }
+
+    ipc::GuardControlShm make_fuzzed_guard_snap( const uint64_t r0,
+                                                 const uint64_t r1,
+                                                 const uint64_t r2,
+                                                 const uint64_t now_ns ) noexcept
+    {
+        ipc::GuardControlShm snap {};
+        snap.magic = ( ( r0 & 0x100uLL ) != 0uLL ) ? ipc::kGuardMagic : static_cast<uint32_t>( r1 );
+        snap.version = ( ( r0 & 0x200uLL ) != 0uLL ) ? ipc::kGuardAbiVersion : static_cast<uint32_t>( r1 >> 32u );
+        snap.state = static_cast<uint32_t>( ( r0 >> 10u ) & 3uLL );
+        snap.latch = ( ( r0 & 0x1000uLL ) != 0uLL ) ? static_cast<uint32_t>( ( r2 & 3uLL ) + 1uLL ) : 0u;
+        snap.reason = static_cast<uint32_t>( r2 >> 4u ) % 24u;
+        snap.session_id = r2;
+        const uint64_t beat_mode = ( r0 >> 13u ) & 3uLL;
+        if ( beat_mode == 0uLL )
+            snap.guard_beat_mono_ns = now_ns - ( r1 % sys::kGuardHeartbeatTimeoutNs );
+        if ( beat_mode == 1uLL )
+            snap.guard_beat_mono_ns = now_ns - sys::kGuardHeartbeatTimeoutNs - 1uLL - ( r1 % 1000000uLL );
+        if ( beat_mode == 2uLL )
+            snap.guard_beat_mono_ns = now_ns + 1uLL + ( r1 % 1000000uLL );
+        if ( beat_mode == 3uLL )
+            snap.guard_beat_mono_ns = 0uLL;
+        return snap;
+    }
+
+    bool expected_guard_must_latch( const ipc::GuardControlShm& snap,
+                                    const bool read_ok,
+                                    const bool seg_present,
+                                    const uint64_t now_ns ) noexcept
+    {
+        const bool bad_state =
+            snap.state != static_cast<uint32_t>( ipc::GuardState::Arming ) &&
+            snap.state != static_cast<uint32_t>( ipc::GuardState::Run );
+        const bool bad_beat =
+            snap.guard_beat_mono_ns == 0uLL || snap.guard_beat_mono_ns > now_ns ||
+            ( now_ns - snap.guard_beat_mono_ns ) > sys::kGuardHeartbeatTimeoutNs;
+        return !seg_present || !read_ok || snap.magic != ipc::kGuardMagic ||
+               snap.version != ipc::kGuardAbiVersion || snap.latch != 0u || bad_state || bad_beat;
+    }
+
+    // Entry 036: 60k deterministic fuzzer over sys::evaluate_guard_control (fail-closed invariants).
+    void check_guard_control_fuzzer_60k( TestRun& t )
+    {
+        uint64_t rng = 0x9E3779B97F4A7C15uLL;
+        const auto next_u64 = [&rng]() noexcept -> uint64_t
+        {
+            rng ^= rng << 13u;
+            rng ^= rng >> 7u;
+            rng ^= rng << 17u;
+            return rng;
+        };
+
+        const uint32_t min_r = static_cast<uint32_t>( ipc::GuardStopReason::NonFiniteOrInvariant );
+        const uint32_t max_r = static_cast<uint32_t>( ipc::GuardStopReason::CorridorOther );
+        uint64_t valid_runs = 0uLL;
+        uint64_t latched_count = 0uLL;
+
+        for ( uint32_t iter = 0u; iter < 60000u; ++iter )
+        {
+            const uint64_t r0 = next_u64();
+            const uint64_t r1 = next_u64();
+            const uint64_t r2 = next_u64();
+            const bool seg_present = ( ( r0 & 0xFuLL ) != 0uLL );
+            const bool read_ok = ( ( r0 & 0xF0uLL ) != 0uLL );
+            const uint64_t now_ns = 100000000000uLL + ( r1 & 0xFFFFFFFFuLL );
+            const ipc::GuardControlShm snap = make_fuzzed_guard_snap( r0, r1, r2, now_ns );
+
+            const ::sys::GuardPollOutcome out = ::sys::evaluate_guard_control( snap, read_ok, seg_present, now_ns );
+            const bool must_latch = expected_guard_must_latch( snap, read_ok, seg_present, now_ns );
+
+            CHECK_EQ( t, out.latch_safe_hold, must_latch );
+            if ( out.latch_safe_hold )
+            {
+                CHECK( t, out.reason >= min_r && out.reason <= max_r );
+                ++latched_count;
+            }
+            if ( !out.latch_safe_hold )
+                ++valid_runs;
+        }
+        CHECK( t, valid_runs > 100uLL );
+        CHECK( t, latched_count > 1000uLL );
+    }
+
+    // Entry 036 G11 & G12: guard_required=1 forbids fresh state and checks genome CRC32C fail-closed.
+    void check_guard_g11_g12_fail_closed( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string g_name = "/light_ai_guard_g11_" + std::to_string( pid );
+        const std::string t_name = "/light_ai_telem_g11_" + std::to_string( pid );
+        const std::string empty_dir = make_temp_state_dir( "guard_g11_empty" );
+        const std::string seeded_dir = make_temp_state_dir( "guard_g12_seeded" );
+
+        // G11: empty state_dir + empty seed_genome_path + guard_required=1 -> Errc::Absent, zero slots created.
+        {
+            const GuardTestShm gshm( g_name );
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 11uLL,
+                                         test_now_mono_ns() ) );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = empty_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = 0x12345678u;
+            cfg.rt_prio = 0;
+
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            const Status st = stage.init();
+            CHECK( t, !st.ok() );
+            CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Absent ) );
+            CHECK( t, !std::filesystem::exists( std::filesystem::path( empty_dir ) / "slot_A.bion" ) );
+            CHECK( t, !std::filesystem::exists( std::filesystem::path( empty_dir ) / "slot_B.bion" ) );
+        }
+
+        // G12: mismatch CRC32C and 0u fail-closed; exact CRC32C succeeds; missing guard SHM fails closed.
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, seeded_dir, t_name );
+        {
+            const GuardTestShm gshm( g_name );
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 12uLL,
+                                         test_now_mono_ns() ) );
+            for ( const uint32_t bad_crc : { 0u, expected_crc ^ 1u } )
+            {
+                std::ostringstream out;
+                std::ostringstream err;
+                const Log log( out, err );
+                const StopFlag stop;
+                BioConfig cfg {};
+                cfg.enabled = true;
+                cfg.state_dir = seeded_dir;
+                cfg.shm_name = t_name;
+                cfg.core_ipc_shm_name.clear();
+                cfg.guard_required = true;
+                cfg.guard_shm_name = g_name;
+                cfg.expected_genome_crc32c = bad_crc;
+                cfg.rt_prio = 0;
+
+                light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+                const Status st = stage.init();
+                CHECK( t, !st.ok() );
+                CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Failed ) );
+            }
+            // Exact CRC succeeds.
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = seeded_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = expected_crc;
+            cfg.rt_prio = 0;
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.shutdown().ok() );
+        }
+        // Missing guard SHM at startup -> Errc::Absent.
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = seeded_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = expected_crc;
+            cfg.rt_prio = 0;
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            const Status st = stage.init();
+            CHECK( t, !st.ok() );
+            CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Absent ) );
+        }
+
+        std::filesystem::remove_all( empty_dir );
+        std::filesystem::remove_all( seeded_dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    // Entry 036 G2 & G3: latch latency <= 100 ms, restart-only clear, safe-hold blocks sleep/plasticity while
+    // telemetry continues publishing; also covers heartbeat timeout (> 500 ms) and mid-run shm_unlink.
+    void check_guard_g2_g3_latch_heartbeat_and_unlink( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string g_name = "/light_ai_guard_g2_" + std::to_string( pid );
+        const std::string t_name = "/light_ai_telem_g2_" + std::to_string( pid );
+        const std::string tmp_dir = make_temp_state_dir( "guard_g2_g3" );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, tmp_dir, t_name );
+
+        // Part A: latch=1 -> safe hold < 100 ms, stays latched after latch=0, G3 blocks sleep, telemetry continues.
+        {
+            const GuardTestShm gshm( g_name );
+            const uint32_t stop_reason = static_cast<uint32_t>( ipc::GuardStopReason::DoseMismatch );
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 77uLL,
+                                         test_now_mono_ns() ) );
+
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.step_ms = 5;
+            cfg.rt_prio = 0;
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = expected_crc;
+
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, !stage.safe_hold_latched() );
+            CHECK( t, stage.start().ok() );
+
+            std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+            CHECK( t, !stage.safe_hold_latched() );
+
+            const uint64_t t0_ns = test_now_mono_ns();
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Stop ), 1u, stop_reason, 77uLL,
+                                         t0_ns ) );
+            uint64_t latched_ns = 0uLL;
+            for ( int i = 0; i < 50; ++i )
+            {
+                if ( stage.safe_hold_latched() )
+                {
+                    latched_ns = test_now_mono_ns();
+                    break;
+                }
+                std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+            }
+            CHECK( t, stage.safe_hold_latched() );
+            const uint64_t latency_ms = ( latched_ns >= t0_ns ) ? ( ( latched_ns - t0_ns ) / 1000000uLL ) : 999uLL;
+            CHECK( t, latency_ms <= 100uLL );
+            CHECK_EQ( t, stage.safe_hold_reason(), stop_reason );
+
+            // Flip latch back to 0 -> must stay latched (restart-only clear).
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 77uLL,
+                                         test_now_mono_ns() ) );
+            const uint64_t pubs_before = stage.snapshots_published();
+            std::this_thread::sleep_for( std::chrono::milliseconds( 25 ) );
+            CHECK( t, stage.safe_hold_latched() );
+            CHECK( t, stage.snapshots_published() > pubs_before );
+
+            // G3: nightly sleep refused in safe hold.
+            const Status slp = stage.run_nightly_sleep_consolidation_at( 1770000000LL );
+            CHECK( t, !slp.ok() );
+
+            // Verify telemetry SHM reports train_state == 2, safe_hold_reason, train_session_id == 77.
+            telemetry::TelemetryShmReader reader( t_name );
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            CHECK( t, reader.read_snapshot( test_now_mono_ns(), snap, attached ).ok() );
+            CHECK( t, attached );
+            CHECK_EQ( t, snap.train_state, 2u );
+            CHECK_EQ( t, snap.safe_hold_reason, stop_reason );
+            CHECK_EQ( t, snap.train_session_id, 77uLL );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        std::filesystem::remove_all( tmp_dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    // Entry 036 G2: mid-run shm_unlink and startup stale heartbeat (> 500 ms) latch safe hold.
+    void check_guard_g2_unlink_and_stale_heartbeat( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string g_name = "/light_ai_guard_g2b_" + std::to_string( pid );
+        const std::string t_name = "/light_ai_telem_g2b_" + std::to_string( pid );
+        const std::string tmp_dir = make_temp_state_dir( "guard_g2_unlink" );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, tmp_dir, t_name );
+
+        // Part B: mid-run shm_unlink -> safe hold (GuardHeartbeatLost), telemetry keeps publishing, no crash.
+        {
+            const GuardTestShm gshm( g_name );
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 88uLL,
+                                         test_now_mono_ns() ) );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.step_ms = 5;
+            cfg.rt_prio = 0;
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = expected_crc;
+
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.start().ok() );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 15 ) );
+            CHECK( t, !stage.safe_hold_latched() );
+
+            gshm.unlink_now();
+            for ( int i = 0; i < 40 && !stage.safe_hold_latched(); ++i )
+                std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+            CHECK( t, stage.safe_hold_latched() );
+            CHECK_EQ( t, stage.safe_hold_reason(), static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+            const uint64_t pubs_before = stage.snapshots_published();
+            std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+            CHECK( t, stage.snapshots_published() > pubs_before );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        // Part C: stale heartbeat (> 500 ms) at startup -> immediate safe hold (GuardHeartbeatLost).
+        {
+            const GuardTestShm gshm( g_name );
+            const uint64_t stale_beat = test_now_mono_ns() - 700000000uLL;
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 99uLL, stale_beat ) );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.step_ms = 5;
+            cfg.rt_prio = 0;
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = expected_crc;
+
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.safe_hold_latched() );
+            CHECK_EQ( t, stage.safe_hold_reason(), static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        std::filesystem::remove_all( tmp_dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    // Entry 036 G4: under guard_required=1, slot_A and slot_B bytes remain 100% identical across periodic timer,
+    // emergency checkpoint, sleep poll, and shutdown; diagnostic post-mortem still writes to quarantine.
+    void check_guard_g4_slots_immutable( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string g_name = "/light_ai_guard_g4_" + std::to_string( pid );
+        const std::string t_name = "/light_ai_telem_g4_" + std::to_string( pid );
+        const std::string tmp_dir = make_temp_state_dir( "guard_g4_ro" );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, tmp_dir, t_name );
+
+        const std::filesystem::path path_a = std::filesystem::path( tmp_dir ) / "slot_A.bion";
+        const std::filesystem::path path_b = std::filesystem::path( tmp_dir ) / "slot_B.bion";
+        const std::vector<uint8_t> slot_a_before = read_file_bytes( path_a );
+        const std::vector<uint8_t> slot_b_before = read_file_bytes( path_b );
+        CHECK( t, !slot_a_before.empty() && !slot_b_before.empty() );
+
+        {
+            const GuardTestShm gshm( g_name );
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 44uLL,
+                                         test_now_mono_ns() ) );
+            std::ostringstream out;
+            std::ostringstream err;
+            const Log log( out, err );
+            const StopFlag stop;
+            BioConfig cfg {};
+            cfg.enabled = true;
+            cfg.state_dir = tmp_dir;
+            cfg.shm_name = t_name;
+            cfg.core_ipc_shm_name.clear();
+            cfg.step_ms = 5;
+            cfg.rt_prio = 0;
+            cfg.checkpoint_interval_sec = 1u;
+            cfg.guard_required = true;
+            cfg.guard_shm_name = g_name;
+            cfg.expected_genome_crc32c = expected_crc;
+
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, !stage.poll_periodic_checkpoint_if_due( test_now_mono_ns() + 10000000000uLL ) );
+            stage.request_emergency_checkpoint();
+            CHECK( t, stage.start().ok() );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        CHECK( t, read_file_bytes( path_a ) == slot_a_before );
+        CHECK( t, read_file_bytes( path_b ) == slot_b_before );
+
+        // BionAbWriter with read_only_slots refuses write_next_slot but allows write_quarantined_postmortem.
+        biocore::BionAbConfig ab {};
+        ab.state_dir = tmp_dir;
+        ab.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
+        ab.read_only_slots = true;
+        biocore::BionAbWriter writer( ab );
+        biocore::BionRecoveryResult rec {};
+        CHECK( t, writer.recover_latest( rec ).ok() );
+        biocore::BionSlotId out_slot = biocore::BionSlotId::None;
+        CHECK_EQ( t, static_cast<int>( writer.write_next_slot( slot_b_before.data(), slot_b_before.size(), out_slot ).code() ),
+                  static_cast<int>( Errc::Failed ) );
+        // Export a valid quarantined post-mortem v15 buffer (snapshot_reason = kSnapshotCanaryMismatch).
+        biocore::CpuNeonFp64Backend pm_backend {};
+        CHECK( t, pm_backend.import_bion_v15( slot_b_before.data(), slot_b_before.size() ).ok() );
+        bion::BionHorizonContract hc {};
+        hc.valid_horizon_steps = 1uLL;
+        hc.dt_sec = 0.001;
+        hc.max_ion_drift_certified = 1.0e-12;
+        hc.snapshot_reason = bion::kSnapshotCanaryMismatch;
+        hc.backend_pair_mask = bion::kBackendPairCpuA55VsA76;
+        std::vector<uint8_t> pm_bytes;
+        CHECK( t, pm_backend.export_bion_v15_quarantined( 99uLL, 1770000000000000000uLL, hc, pm_bytes ).ok() );
+        std::string pm_path;
+        CHECK( t, biocore::write_quarantined_postmortem( tmp_dir, 42uLL, pm_bytes.data(), pm_bytes.size(), pm_path )
+                      .ok() );
+        CHECK( t, !pm_path.empty() && std::filesystem::exists( pm_path ) );
+        CHECK( t, read_file_bytes( path_a ) == slot_a_before );
+        CHECK( t, read_file_bytes( path_b ) == slot_b_before );
+
+        std::filesystem::remove_all( tmp_dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    void check_guard_fix3_b1_concurrent_writer_no_false_hold( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "fix3_b1" );
+        const std::string t_name = "/light_ai_telem_f3b1_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_f3b1_" + std::to_string( pid );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, dir, t_name );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 301uLL, test_now_mono_ns() ) );
+
+        std::atomic<bool> stop_writer { false };
+        std::thread writer( [&gshm, &stop_writer]() noexcept
+        {
+            while ( !stop_writer.load( std::memory_order_acquire ) )
+            {
+                gshm.write( make_guard_snap(
+                    static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 301uLL, test_now_mono_ns() ) );
+                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+            }
+        } );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 1;
+        cfg.guard_required = true;
+        cfg.guard_shm_name = g_name;
+        cfg.expected_genome_crc32c = expected_crc;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.start().ok() );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 120 ) );
+            CHECK( t, !stage.safe_hold_latched() );
+            CHECK_EQ( t, stage.safe_hold_reason(), 0u );
+            CHECK( t, stage.ticks_completed() >= 10uLL );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        stop_writer.store( true, std::memory_order_release );
+        writer.join();
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    void check_guard_fix3_b2_odd_seq_grace_and_timeout( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string g_name = "/light_ai_guard_f3b2_" + std::to_string( pid );
+        const GuardTestShm gshm( g_name );
+        const uint64_t t0 = 5000000000uLL;
+
+        // Odd seq before any valid snapshot -> immediate latch (GuardHeartbeatLost = 9).
+        gshm.set_raw_seq( 1u );
+        ::sys::GuardShmReader r_first {};
+        CHECK( t, r_first.open_ro( g_name.c_str() ).ok() );
+        const ::sys::GuardPollOutcome o_first = r_first.poll( t0 );
+        CHECK( t, o_first.latch_safe_hold );
+        CHECK_EQ( t, o_first.reason, static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+        r_first.close();
+
+        // Valid Arming snapshot, then odd seq: <500ms keeps arming without latch; >500ms latches code 9.
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Arming ), 0u, 0u, 402uLL, t0 ) );
+        ::sys::GuardShmReader r_mid {};
+        CHECK( t, r_mid.open_ro( g_name.c_str() ).ok() );
+        const ::sys::GuardPollOutcome o_arm = r_mid.poll( t0 + 1000000uLL );
+        CHECK( t, !o_arm.latch_safe_hold );
+        CHECK( t, o_arm.arming );
+
+        gshm.set_raw_seq( 5u );
+        const ::sys::GuardPollOutcome o_grace = r_mid.poll( t0 + 250000000uLL );
+        CHECK( t, !o_grace.latch_safe_hold );
+        CHECK( t, o_grace.arming );
+        CHECK_EQ( t, o_grace.session_id, 402uLL );
+
+        const ::sys::GuardPollOutcome o_exp = r_mid.poll( t0 + 501000000uLL );
+        CHECK( t, o_exp.latch_safe_hold );
+        CHECK_EQ( t, o_exp.reason, static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+        r_mid.close();
+    }
+
+    void check_guard_fix3_n1_reward_discarded_in_arming( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "fix3_n1" );
+        const std::string t_name = "/light_ai_telem_f3n1_" + std::to_string( pid );
+        const std::string c_name = "/light_ai_cipc_f3n1_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_f3n1_" + std::to_string( pid );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, dir, t_name );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Arming ), 0u, 0u, 503uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name = c_name;
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 2;
+        cfg.guard_required = true;
+        cfg.guard_shm_name = g_name;
+        cfg.expected_genome_crc32c = expected_crc;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.guard_arming() );
+
+            // Attach voice-side client to CoreIpcShm and push a valid EventSocialReward during Arming.
+            light_ai::sys::CoreIpcShmClient vclient {};
+            CHECK( t, vclient.try_attach( c_name ) );
+            vclient.publish_voice_state(
+                test_now_mono_ns(), static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+            const ipc::EventSocialReward rew = make_social_reward_event( 77uLL, 32768 );
+            CHECK( t, ipc::ring_try_push( vclient.shm()->voice_to_core,
+                                          static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ),
+                                          rew ) );
+
+            CHECK( t, stage.start().ok() );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 30 ) );
+            // Transition to Run with fresh beat: discarded reward must NOT apply later.
+            gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 503uLL, test_now_mono_ns() ) );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 30 ) );
+
+            telemetry::TelemetryShmReader reader( t_name );
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            CHECK( t, reader.read_snapshot( test_now_mono_ns(), snap, attached ).ok() );
+            CHECK( t, attached );
+            CHECK( t, snap.rewards_rejected >= 1u );
+            CHECK_EQ( t, snap.rewards_applied, 0u );
+            CHECK( t, !stage.safe_hold_latched() );
+            vclient.detach();
+            CHECK( t, stage.shutdown().ok() );
+        }
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+        static_cast<void>( ::shm_unlink( c_name.c_str() ) );
+    }
+
+    void check_guard_fix3_n2_sleep_refused_in_arming( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "fix3_n2" );
+        const std::string t_name = "/light_ai_telem_f3n2_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_f3n2_" + std::to_string( pid );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, dir, t_name );
+
+        const GuardTestShm gshm( g_name );
+        gshm.write( make_guard_snap( static_cast<uint32_t>( ipc::GuardState::Arming ), 0u, 0u, 604uLL, test_now_mono_ns() ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = false;
+        cfg.sleep_scheduler_enabled = true;
+        cfg.sleep_window_start_hour_utc = 0;
+        cfg.sleep_window_end_hour_utc = 23;
+        cfg.sleep_min_inactivity_sec = 0u;
+        cfg.guard_required = true;
+        cfg.guard_shm_name = g_name;
+        cfg.expected_genome_crc32c = expected_crc;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, stage.guard_arming() );
+            const Status slp_st = stage.run_nightly_sleep_consolidation_at( 1770000000LL );
+            CHECK_EQ( t, static_cast<int>( slp_st.code() ), static_cast<int>( Errc::Failed ) );
+            CHECK( t, !stage.poll_nightly_sleep_if_due( 1770000000LL, test_now_mono_ns() + 10000000000uLL ) );
+            CHECK( t, stage.shutdown().ok() );
+        }
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -2483,5 +3225,14 @@ void test_bio_runtime_stage( TestRun& t )
     check_pr_fix_06d_seed_genome_absent_with_valid_backup( t );
     check_pr_fix_06d_shm_concurrent_launch_race( t );
     check_pr_fix_06d_host_concurrent_launch_race( t );
+    check_guard_control_fuzzer_60k( t );
+    check_guard_g11_g12_fail_closed( t );
+    check_guard_g2_g3_latch_heartbeat_and_unlink( t );
+    check_guard_g2_unlink_and_stale_heartbeat( t );
+    check_guard_g4_slots_immutable( t );
+    check_guard_fix3_b1_concurrent_writer_no_false_hold( t );
+    check_guard_fix3_b2_odd_seq_grace_and_timeout( t );
+    check_guard_fix3_n1_reward_discarded_in_arming( t );
+    check_guard_fix3_n2_sleep_refused_in_arming( t );
 }
 

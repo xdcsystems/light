@@ -3,13 +3,17 @@
 // Atomic A/B slot rotation, backup pin guard, statvfs preflight, Recovery Ladder steps 1..6, and the refusals that must
 // leave every slot byte for byte as it was (disarmed writer, schema mismatch, I/O error, stale generation).
 
+#include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 #include "biocore/bion_ab_writer.hpp"
@@ -103,30 +107,31 @@ namespace
         const std::filesystem::path state_dir = root / "state_rot";
         std::filesystem::create_directories( state_dir );
 
-        const biocore::BionAbConfig cfg{ state_dir.string(), "", "", biocore::kBioCoreSchemaHashV15, 1024uLL };
-        biocore::BionAbWriter writer( cfg );
-        CHECK( t, writer.arm_fresh_state().ok() );
-
         const std::vector<uint8_t> s1 = make_snapshot( 1uLL );
         const std::vector<uint8_t> s2 = make_snapshot( 2uLL );
         const std::vector<uint8_t> s3 = make_snapshot( 3uLL );
-
         biocore::BionSlotId slot = biocore::BionSlotId::None;
-        CHECK( t, writer.write_next_slot( s1.data(), s1.size(), slot ).ok() );
-        CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotA ) );
-        CHECK( t, std::filesystem::exists( state_dir / "slot_A.bion" ) );
-        CHECK( t, !std::filesystem::exists( state_dir / "slot_A.bion.tmp" ) );
+        {
+            const biocore::BionAbConfig cfg{ state_dir.string(), "", "", biocore::kBioCoreSchemaHashV15, 1024uLL };
+            biocore::BionAbWriter writer( cfg );
+            CHECK( t, writer.arm_fresh_state().ok() );
 
-        CHECK( t, writer.write_next_slot( s2.data(), s2.size(), slot ).ok() );
-        CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotB ) );
-        CHECK_EQ( t, writer.active_generation_id(), 2uLL );
+            CHECK( t, writer.write_next_slot( s1.data(), s1.size(), slot ).ok() );
+            CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotA ) );
+            CHECK( t, std::filesystem::exists( state_dir / "slot_A.bion" ) );
+            CHECK( t, !std::filesystem::exists( state_dir / "slot_A.bion.tmp" ) );
 
-        // Pin SlotA (which is the next write target while SlotB is active) -> must refuse with Errc::Busy
-        writer.pin_backup_slot( biocore::BionSlotId::SlotA );
-        CHECK_EQ( t, writer.write_next_slot( s3.data(), s3.size(), slot ).code(), Errc::Busy );
-        writer.unpin_backup_slot();
-        CHECK( t, writer.write_next_slot( s3.data(), s3.size(), slot ).ok() );
-        CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotA ) );
+            CHECK( t, writer.write_next_slot( s2.data(), s2.size(), slot ).ok() );
+            CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotB ) );
+            CHECK_EQ( t, writer.active_generation_id(), 2uLL );
+
+            // Pin SlotA (which is the next write target while SlotB is active) -> must refuse with Errc::Busy
+            writer.pin_backup_slot( biocore::BionSlotId::SlotA );
+            CHECK_EQ( t, writer.write_next_slot( s3.data(), s3.size(), slot ).code(), Errc::Busy );
+            writer.unpin_backup_slot();
+            CHECK( t, writer.write_next_slot( s3.data(), s3.size(), slot ).ok() );
+            CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::SlotA ) );
+        }
 
         // statvfs preflight: impossible free-space margin -> Errc::NoMemory without touching valid slots
         const biocore::BionAbConfig tight_cfg{
@@ -296,26 +301,28 @@ namespace
         const std::vector<uint8_t> g3 = make_snapshot( 3uLL );
         write_raw_file( d.seed, g0 );
 
-        // From the seed (generation 0) the first write must be above 0.
-        biocore::BionAbWriter writer( d.config() );
         biocore::BionRecoveryResult rec{};
         biocore::BionSlotId slot = biocore::BionSlotId::None;
-        CHECK( t, writer.recover_latest( rec ).ok() );
-        CHECK_EQ( t, static_cast<uint8_t>( rec.source ), static_cast<uint8_t>( biocore::RecoverySource::SeedGenome ) );
-        CHECK_EQ( t, writer.write_next_slot( g0.data(), g0.size(), slot ).code(), Errc::Invalid );
-        CHECK( t, !std::filesystem::exists( d.slot_a() ) );
-        CHECK( t, writer.write_next_slot( g1.data(), g1.size(), slot ).ok() );
-        CHECK( t, writer.write_next_slot( g3.data(), g3.size(), slot ).ok() );
-
-        // Stale and equal generations are refused; both slots keep their bytes.
-        for ( const std::vector<uint8_t>* const stale : { &g0, &g1, &g2, &g3 } )
         {
-            CHECK_EQ( t, writer.write_next_slot( stale->data(), stale->size(), slot ).code(), Errc::Invalid );
-            CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::None ) );
+            // From the seed (generation 0) the first write must be above 0.
+            biocore::BionAbWriter writer( d.config() );
+            CHECK( t, writer.recover_latest( rec ).ok() );
+            CHECK_EQ( t, static_cast<uint8_t>( rec.source ), static_cast<uint8_t>( biocore::RecoverySource::SeedGenome ) );
+            CHECK_EQ( t, writer.write_next_slot( g0.data(), g0.size(), slot ).code(), Errc::Invalid );
+            CHECK( t, !std::filesystem::exists( d.slot_a() ) );
+            CHECK( t, writer.write_next_slot( g1.data(), g1.size(), slot ).ok() );
+            CHECK( t, writer.write_next_slot( g3.data(), g3.size(), slot ).ok() );
+
+            // Stale and equal generations are refused; both slots keep their bytes.
+            for ( const std::vector<uint8_t>* const stale : { &g0, &g1, &g2, &g3 } )
+            {
+                CHECK_EQ( t, writer.write_next_slot( stale->data(), stale->size(), slot ).code(), Errc::Invalid );
+                CHECK_EQ( t, static_cast<uint8_t>( slot ), static_cast<uint8_t>( biocore::BionSlotId::None ) );
+            }
+            CHECK( t, read_raw_file( d.slot_a() ) == g1 );
+            CHECK( t, read_raw_file( d.slot_b() ) == g3 );
+            CHECK_EQ( t, writer.active_generation_id(), 3uLL );
         }
-        CHECK( t, read_raw_file( d.slot_a() ) == g1 );
-        CHECK( t, read_raw_file( d.slot_b() ) == g3 );
-        CHECK_EQ( t, writer.active_generation_id(), 3uLL );
 
         // The order survives a restart: the floor is the recovered generation.
         biocore::BionAbWriter restarted( d.config() );
@@ -521,6 +528,84 @@ namespace
         CHECK( t, rec.loaded_path.find( "backup_20261221_g6/state.bion" ) != std::string::npos );
         CHECK( t, read_raw_file( d.slot_a() ) == g6 );
     }
+
+    void check_writer_flock_and_sigkill_recovery( TestRun& t, const std::filesystem::path& root )
+    {
+        const Dirs d( root / "g7_flock" );
+        biocore::BionAbWriter w1( d.config() );
+        CHECK( t, w1.arm_fresh_state().ok() );
+        CHECK( t, std::filesystem::exists( d.state / ".writer.lock" ) );
+
+        biocore::BionAbWriter w2( d.config() );
+        CHECK_EQ( t, w2.arm_fresh_state().code(), Errc::Busy );
+        biocore::BionRecoveryResult rec {};
+        CHECK_EQ( t, w2.recover_latest( rec ).code(), Errc::Busy );
+
+        const Dirs d2( root / "g7_flock_kill9" );
+        int pfd[2] = { -1, -1 };
+        CHECK_EQ( t, ::pipe2( pfd, O_CLOEXEC ), 0 );
+        const pid_t pid = ::fork();
+        if ( pid == 0 )
+        {
+            ::close( pfd[0] );
+            biocore::BionAbWriter child_w( d2.config() );
+            const char byte = child_w.arm_fresh_state().ok() ? '1' : '0';
+            static_cast<void>( ::write( pfd[1], &byte, 1u ) );
+            ::close( pfd[1] );
+            for ( int i = 0; i < 600; ++i )
+            {
+                ::usleep( 10000 );
+            }
+            ::_exit( 0 );
+        }
+        ::close( pfd[1] );
+        char ready = '0';
+        const ssize_t n = ::read( pfd[0], &ready, 1u );
+        ::close( pfd[0] );
+        CHECK_EQ( t, n, static_cast<ssize_t>( 1 ) );
+        CHECK_EQ( t, ready, '1' );
+
+        biocore::BionAbWriter parent_busy( d2.config() );
+        CHECK_EQ( t, parent_busy.arm_fresh_state().code(), Errc::Busy );
+
+        CHECK_EQ( t, ::kill( pid, SIGKILL ), 0 );
+        int wstatus = 0;
+        CHECK_EQ( t, ::waitpid( pid, &wstatus, 0 ), pid );
+
+        biocore::BionAbWriter parent_after( d2.config() );
+        CHECK( t, parent_after.arm_fresh_state().ok() );
+    }
+
+    void check_absent_state_dir_seed_and_ro_backup( TestRun& t, const std::filesystem::path& root )
+    {
+        const Dirs seed_src( root / "absent_seed_src" );
+        const std::vector<uint8_t> seed_bytes = make_snapshot( 17uLL );
+        write_raw_file( seed_src.seed, seed_bytes );
+
+        const std::filesystem::path missing_state = root / "does_not_exist_yet" / "state";
+        biocore::BionAbConfig cfg {};
+        cfg.state_dir = missing_state.string();
+        cfg.seed_genome_path = seed_src.seed.string();
+        cfg.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
+        biocore::BionAbWriter writer( cfg );
+        biocore::BionRecoveryResult rec {};
+        CHECK( t, writer.recover_latest( rec ).ok() );
+        CHECK_EQ( t, rec.source, biocore::RecoverySource::SeedGenome );
+        CHECK_EQ( t, rec.generation_id, 17uLL );
+        CHECK( t, !std::filesystem::exists( missing_state ) );
+
+        // read_only_slots must not restore slot_A from eMMC backup either.
+        const Dirs ro_dirs( root / "ro_backup_only" );
+        write_raw_file( ro_dirs.backup / "bion_backup_0000000000000021.bion", make_snapshot( 21uLL ) );
+        biocore::BionAbConfig ro_cfg = ro_dirs.config();
+        ro_cfg.read_only_slots = true;
+        biocore::BionAbWriter ro_writer( ro_cfg );
+        biocore::BionRecoveryResult ro_rec {};
+        CHECK( t, ro_writer.recover_latest( ro_rec ).ok() );
+        CHECK_EQ( t, ro_rec.source, biocore::RecoverySource::EmmcBackup );
+        CHECK_EQ( t, ro_rec.active_slot, biocore::BionSlotId::None );
+        CHECK( t, !std::filesystem::exists( ro_dirs.state / "slot_A.bion" ) );
+    }
 }  // namespace
 
 void test_biocore_ab( TestRun& t )
@@ -541,6 +626,8 @@ void test_biocore_ab( TestRun& t )
     check_path_too_long_fails_closed( t, root );
     check_path_len_boundary( t, root );
     check_nested_emmc_backup_dirs( t, root );
+    check_writer_flock_and_sigkill_recovery( t, root );
+    check_absent_state_dir_seed_and_ro_backup( t, root );
 
     std::filesystem::remove_all( root, ec );
 }
