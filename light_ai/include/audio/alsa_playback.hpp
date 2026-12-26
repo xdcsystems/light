@@ -248,6 +248,12 @@ private:
                                     int& xrun_retries,
                                     int& transient_retries,
                                     bool allow_during_barge_in ) noexcept;
+    const int16_t* prepare_write_source_locked( const int16_t* mono_48k, std::size_t frame_count ) noexcept;
+    void record_write_progress_locked( const int16_t* mono_48k,
+                                       std::size_t offset,
+                                       std::size_t wrote,
+                                       std::size_t rem,
+                                       bool record_history ) noexcept;
     Status write_pcm_frames_locked( const int16_t* mono_48k,
                                     std::size_t frame_count,
                                     bool record_history,

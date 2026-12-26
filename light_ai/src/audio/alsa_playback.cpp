@@ -1000,22 +1000,51 @@ bool AlsaPlaybackSink::handle_write_error_locked( const long rc,
     return false;
 }
 
+const int16_t* AlsaPlaybackSink::prepare_write_source_locked( const int16_t* const mono_48k,
+                                                              const std::size_t frame_count ) noexcept
+{
+    if ( active_channels_ != 2u )
+    {
+        return mono_48k;
+    }
+    for ( std::size_t i = 0u; i < frame_count; ++i )
+    {
+        stereo_48k_buf_[i * 2u] = mono_48k[i];
+        stereo_48k_buf_[( i * 2u ) + 1u] = mono_48k[i];
+    }
+    return stereo_48k_buf_.data();
+}
+
+void AlsaPlaybackSink::record_write_progress_locked( const int16_t* const mono_48k,
+                                                     const std::size_t offset,
+                                                     const std::size_t wrote,
+                                                     const std::size_t rem,
+                                                     const bool record_history ) noexcept
+{
+    if ( wrote < rem )
+    {
+        partial_write_count_atomic_.fetch_add( 1uLL, std::memory_order_relaxed );
+    }
+    if ( record_history )
+    {
+        record_recent_48k_locked( mono_48k + offset, wrote );
+    }
+    frames_written_48k_ += wrote;
+    frames_written_atomic_.store( frames_written_48k_, std::memory_order_release );
+    last_writei_ns_local_ = mono_now_ns_locked();
+    if ( !continuous_active_.load( std::memory_order_acquire ) )
+    {
+        last_writei_ns_atomic_.store( last_writei_ns_local_, std::memory_order_release );
+    }
+    last_sample_48k_ = mono_48k[( offset + wrote ) - 1u];
+}
+
 Status AlsaPlaybackSink::write_pcm_frames_locked( const int16_t* const mono_48k,
                                                   const std::size_t frame_count,
                                                   const bool record_history,
                                                   const bool allow_during_barge_in ) noexcept
 {
-    const int16_t* src = mono_48k;
-    if ( active_channels_ == 2u )
-    {
-        for ( std::size_t i = 0u; i < frame_count; ++i )
-        {
-            stereo_48k_buf_[i * 2u] = mono_48k[i];
-            stereo_48k_buf_[( i * 2u ) + 1u] = mono_48k[i];
-        }
-        src = stereo_48k_buf_.data();
-    }
-
+    const int16_t* const src = prepare_write_source_locked( mono_48k, frame_count );
     std::size_t offset = 0u;
     int xrun_retries = 0;
     int transient_retries = 0;
@@ -1031,23 +1060,8 @@ Status AlsaPlaybackSink::write_pcm_frames_locked( const int16_t* const mono_48k,
         if ( rc > 0 )
         {
             const std::size_t wrote = std::min<std::size_t>( static_cast<std::size_t>( rc ), rem );
-            if ( wrote < rem )
-            {
-                partial_write_count_atomic_.fetch_add( 1uLL, std::memory_order_relaxed );
-            }
-            if ( record_history )
-            {
-                record_recent_48k_locked( mono_48k + offset, wrote );
-            }
+            record_write_progress_locked( mono_48k, offset, wrote, rem, record_history );
             offset += wrote;
-            frames_written_48k_ += wrote;
-            frames_written_atomic_.store( frames_written_48k_, std::memory_order_release );
-            last_writei_ns_local_ = mono_now_ns_locked();
-            if ( !continuous_active_.load( std::memory_order_acquire ) )
-            {
-                last_writei_ns_atomic_.store( last_writei_ns_local_, std::memory_order_release );
-            }
-            last_sample_48k_ = mono_48k[offset - 1u];
             continue;
         }
         if ( handle_write_error_locked( rc, xrun_retries, transient_retries, allow_during_barge_in ) )

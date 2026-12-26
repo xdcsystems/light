@@ -1243,7 +1243,7 @@ void test_b1_step_companion_s2s_barge_in_preserves_continuous_ref( TestRun& t )
     }
 
     uint64_t mic_seq = 1uLL;
-    light_ai::audio::CoreIpcVoiceTickState ipc_st {};
+    const light_ai::audio::CoreIpcVoiceTickState ipc_st {};
     for ( int i = 0; i < 6; ++i )
     {
         dev.now_ns.store( now_ns, std::memory_order_relaxed );
@@ -1569,7 +1569,7 @@ void test_n5_and_section4_diagnostic_counters( TestRun& t )
         // Recover and run silent ref frames past kAecSilentRefBypassFrames -> verify align log + aec_frames_bypassed.
         dev.inject_write_error.store( 0, std::memory_order_release );
         dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
-        for ( uint64_t s = 1uLL; s <= static_cast<uint64_t>( kAecSilentRefBypassFrames + 4u ); ++s )
+        for ( uint64_t s = 1uLL; s <= static_cast<uint64_t>( kAecSilentRefBypassFrames ) + 4uLL; ++s )
         {
             dev.now_ns.fetch_add( kFrameNs, std::memory_order_relaxed );
             CHECK( t, ctx.sink.step_continuous_feeder_once() );

@@ -852,6 +852,25 @@ Status run_producer_a_hop( VoiceLatentContext& ctx,
     return {};
 }
 
+bool write_s2s_playout_frame( VoiceS2sContext& ctx,
+                              const std::size_t n_out,
+                              const int64_t now_ns,
+                              const Log& log ) noexcept
+{
+    if ( n_out == 0u )
+        return true;
+    const Status wst = ctx.arbiter.write_producer_b( ctx.pcm_buf.data(), n_out, now_ns );
+    if ( wst.ok() )
+        return true;
+    if ( wst.code() == Errc::Busy )
+    {
+        ++ctx.s2s_frames_dropped_busy;
+        return false;
+    }
+    log.warn() << "light-ai-voice: S2S playback write failed: " << wst << '\n';
+    return false;
+}
+
 void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& log ) noexcept
 {
     if ( !can_play_producer_b( ctx.arbiter.state() ) )
@@ -869,23 +888,8 @@ void play_one_s2s_frame( VoiceS2sContext& ctx, const int64_t now_ns, const Log& 
     {
         case CompanionPopResult::AudioFrame:
         case CompanionPopResult::UnderrunFade:
-            if ( n_out > 0u )
-            {
-                const Status wst = ctx.arbiter.write_producer_b( ctx.pcm_buf.data(), n_out, now_ns );
-                if ( !wst.ok() )
-                {
-                    if ( wst.code() == Errc::Busy )
-                    {
-                        ++ctx.s2s_frames_dropped_busy;
-                    }
-                    else
-                    {
-                        log.warn() << "light-ai-voice: S2S playback write failed: " << wst << '\n';
-                    }
-                    return;
-                }
-            }
-            ctx.next_playout_ns = advance_s2s_playout_ns( ctx.next_playout_ns, now_ns );
+            if ( write_s2s_playout_frame( ctx, n_out, now_ns, log ) )
+                ctx.next_playout_ns = advance_s2s_playout_ns( ctx.next_playout_ns, now_ns );
             return;
         case CompanionPopResult::EndOfStream:
         case CompanionPopResult::IdleTimeout:
