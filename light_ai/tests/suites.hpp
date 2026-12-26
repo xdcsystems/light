@@ -152,3 +152,4 @@ void test_memory_bridge_reindex_waf( TestRun& t );
 void test_learnability_probe( TestRun& t );
 void test_aurora_guard( TestRun& t );
 void test_aurora_guard_sensors( TestRun& t );
+void test_guard_main( TestRun& t );

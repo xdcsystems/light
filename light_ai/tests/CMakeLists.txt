@@ -276,6 +276,10 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/guard/guard_rules.cpp
     test_aurora_guard_sensors.cpp
     ${LIGHT_AI_ROOT}/modules/guard/guard_sensors.cpp
+    test_guard_main.cpp
+    ${LIGHT_AI_ROOT}/modules/guard/guard_incident.cpp
+    ${LIGHT_AI_ROOT}/modules/guard/guard_link_socket.cpp
+    ${LIGHT_AI_ROOT}/modules/guard/guard_daemon.cpp
     test_curiosity.cpp
     ${LIGHT_AI_ROOT}/src/core/ssrf_ip_check.cpp
     ${LIGHT_AI_ROOT}/modules/curiosity/allowlist_config.cpp

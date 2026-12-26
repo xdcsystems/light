@@ -154,6 +154,7 @@ int main( int argc, char** argv )
         { "learnability_probe", &test_learnability_probe },
         { "aurora_guard", &test_aurora_guard },
         { "aurora_guard_sensors", &test_aurora_guard_sensors },
+        { "guard_main", &test_guard_main },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

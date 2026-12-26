@@ -494,6 +494,26 @@ target_include_directories(aurora_guard_sensors PRIVATE include modules/guard)
 target_link_libraries(aurora_guard_sensors PRIVATE aurora_guard_core)
 target_compile_options(aurora_guard_sensors PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+# PR-GUARD-01b Part 2: standalone aurora-guard supervisor daemon (< 16 MiB RSS, 0 AI/media/DB deps)
+add_executable(aurora-guard
+    modules/guard/guard_main.cpp
+    modules/guard/guard_daemon.cpp
+    modules/guard/guard_incident.cpp
+    modules/guard/guard_link_socket.cpp
+    modules/telemetry/shm_reader.cpp
+    src/core/status.cpp
+    src/core/crc32c.cpp
+    src/core/thermal_policy.cpp
+    src/sys/thermal_sysfs.cpp
+    src/sys/meminfo_preflight.cpp
+    src/sys/core_ipc_shm.cpp
+    src/sys/process_env.cpp
+    src/sys/signal_waiter.cpp
+)
+target_include_directories(aurora-guard PRIVATE include modules/guard modules/telemetry)
+target_link_libraries(aurora-guard PRIVATE aurora_guard_sensors aurora_guard_core pthread rt)
+target_compile_options(aurora-guard PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 # Wave 2 dedicated A55 voice daemon (PR-W2-02): sole owner of RKNN_NPU_CORE_2 (KWS/ASR/TTS),
 # ALSA/VAD capture + zero-heap 80-bin MelFrontend + EventFd barge-in (< 200 ms).
 add_executable(light-ai-voice
