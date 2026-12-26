@@ -550,6 +550,7 @@ bool Pipeline::should_pace_thermal( const PerfClock::time_point now, int& ok ) n
     {
         drain_done_slots( ok );
         idle_perf();
+        // Sleep: deliberate pacing, vision is frozen by the thermal governor.
         std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
         return true;
     }
@@ -562,6 +563,7 @@ bool Pipeline::should_pace_thermal( const PerfClock::time_point now, int& ok ) n
             drain_done_slots( ok );
             const double wait_ms = std::min( 20.0, min_period_ms - since_ms );
             if ( wait_ms > 0.05 )
+                // Sleep: deliberate pacing to the frame rate of the thermal governor, at most 20 ms.
                 std::this_thread::sleep_for( std::chrono::microseconds( static_cast<int64_t>( wait_ms * 1000.0 ) ) );
             idle_perf();
             return true;

@@ -67,6 +67,7 @@ private:
             }
             if ( now >= deadline )
                 return;
+            // Sleep: bounded driver retry (50 ms), the ioctl returns EAGAIN and offers nothing to wait on.
             ::nanosleep( &pause, nullptr );
         }
     }

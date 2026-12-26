@@ -58,6 +58,7 @@ public:
             idle_tick();  // mixed state: absent tiles keep publishing NO SIGNAL
             if ( !srcs_.any_live() )
             {
+                // Sleep: no source is live; idle_tick() publishes NO SIGNAL at this pace (event wait: PR-THR-01).
                 std::this_thread::sleep_for( std::chrono::milliseconds( 40 ) );
                 continue;
             }
@@ -75,6 +76,7 @@ public:
             drain_done();
             idle_tick();
             if ( !srcs_.wait_any( 20, pool.done_fd() ) )
+                // Sleep: fallback only, a source has no fd to poll right now or poll() failed; keeps the loop from spinning.
                 std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
         }
         return FrameStatus::Stopped;
@@ -114,6 +116,7 @@ private:
         drain_done();
         idle_tick();
         if ( pool.full() && !srcs_.wait_extra_fd( 20, pool.done_fd() ) )
+            // Sleep: fallback only, no done fd or poll() failed; keeps the loop from spinning.
             std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
     }
 

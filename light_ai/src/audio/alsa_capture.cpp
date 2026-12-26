@@ -586,6 +586,7 @@ bool AlsaCapture::sleep_backoff_interruptible( const int sleep_ms ) const noexce
         if ( stop_requested() )
             return false;
         const int step = std::min( remaining, slice );
+        // Sleep: back-off after a lost USB microphone, in slices so that stop is seen (event wait: PR-THR-01).
         std::this_thread::sleep_for( std::chrono::milliseconds( step ) );
         remaining -= step;
     }
@@ -679,6 +680,7 @@ bool AlsaCapture::recover_suspend() noexcept
         rc = ops_.resume( ops_.ctx, pcm_ );
         if ( rc != -EAGAIN )
             break;
+        // Sleep: bounded driver retry, snd_pcm_resume() returns -EAGAIN and offers nothing to wait on.
         std::this_thread::sleep_for( std::chrono::milliseconds( poll_sleep_ms ) );
     }
     if ( stop_requested() )

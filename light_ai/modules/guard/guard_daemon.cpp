@@ -1062,6 +1062,7 @@ namespace light_ai::guard
         struct timespec req {};
         req.tv_sec = static_cast<time_t>( rem_ns / 1000000000ULL );
         req.tv_nsec = static_cast<long>( rem_ns % 1000000000ULL );
+        // Sleep: fallback for a caller without a wake fd; the daemon waits in poll() above.
         static_cast<void>( ::nanosleep( &req, nullptr ) );
     }
 

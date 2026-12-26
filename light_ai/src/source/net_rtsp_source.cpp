@@ -450,6 +450,7 @@ Status NetRtspSource::pump() noexcept
             return make_status( Errc::Lost, "rtsp: read interrupted" );
         if ( steady_now_us() - last_unit_us_ > ms_to_us( kReadTimeoutMs ) )
             return make_status( Errc::Lost, "rtsp: no packet within the read timeout" );
+        // Sleep: a rare EAGAIN of a demuxer that normally blocks; bounded by the read timeout above.
         std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
         return {};
     }

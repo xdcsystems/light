@@ -1751,6 +1751,7 @@ namespace light_ai::app
             timespec ts {};
             ts.tv_sec = static_cast<time_t>( wake_ns / kNsPerSec );
             ts.tv_nsec = static_cast<long>( wake_ns % kNsPerSec );
+            // Sleep: the absolute-time grid of the RT steps, in chunks so that stop is seen.
             static_cast<void>( ::clock_nanosleep( CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr ) );
         }
     }

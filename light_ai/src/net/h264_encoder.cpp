@@ -168,6 +168,7 @@ H264Encoder::DrainTally H264Encoder::collect_pending()
         if ( r == AVERROR( EAGAIN ) )
         {
             ++tally.eagains;
+            // Sleep: shutdown drain only (the destructor), bounded by guard; the encoder offers nothing to wait on.
             std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
             continue;
         }
