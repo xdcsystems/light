@@ -407,6 +407,7 @@ namespace biocore
         neuron_prev_v_.assign( active_neurons_, kRestVmMv );
         post_trace_.assign( active_neurons_, 0.0 );
         firing_rate_ema_.assign( active_neurons_, 0.0 );
+        last_step_neuron_spikes_.assign( active_neurons_, 0u );
         homeo_scale_.assign( active_neurons_, 1.0 );
 
         syn_pre_neuron_.assign( active_synapses_, 0u );
@@ -630,6 +631,7 @@ namespace biocore
         {
             return;
         }
+        ++slow_stdp_pass_count_;
         const double rpe = std::clamp( raw_rpe, -kDaDeltaClampAbs, kDaDeltaClampAbs );
         const bool consume_elig = ( rpe != 0.0 );
         for ( uint16_t s = 0u; s < active_synapses_; ++s )
@@ -728,6 +730,7 @@ namespace biocore
                 post_trace_[n] += 1.0;
                 firing_rate_ema_[n] = std::min( firing_rate_ema_[n] + 0.01, 1.0 );
                 apply_post_spike_ltp( n, cfg.da_stdp_gate );
+                ++last_step_neuron_spikes_[n];
                 ++tick_spikes;
             }
             neuron_prev_v_[n] = v_soma;
@@ -882,6 +885,7 @@ namespace biocore
     Status CpuNeonFp64Backend::run_fused_ticks( const FastStepConfig& cfg, BioInvariantTelemetry& tel, uint32_t& total_spikes ) noexcept
     {
         std::fill( inv_comp_flags_.begin(), inv_comp_flags_.end(), 0u );
+        std::fill( last_step_neuron_spikes_.begin(), last_step_neuron_spikes_.end(), 0u );
         scan_edge_invariants( tel, false );
         for ( uint32_t k = 0u; k < cfg.fused_k; ++k )
         {
@@ -967,6 +971,7 @@ namespace biocore
 
         // Error path: tick_count_, delay_ring_cursor_, mods_ and `out` stay as they were; last_telemetry_ is populated.
         const uint64_t tick_before = tick_count_;
+        const uint64_t slow_passes_before = slow_stdp_pass_count_;
         const uint32_t cursor_before = delay_ring_cursor_;
         const NeuromodulatorState mods_before = mods_;
         BioInvariantTelemetry tel{};
@@ -987,8 +992,10 @@ namespace biocore
         if ( !run_st.ok() || ( tel.flags & kInvNonFinite ) != 0u )
         {
             tick_count_ = tick_before;
+            slow_stdp_pass_count_ = slow_passes_before;
             delay_ring_cursor_ = cursor_before;
             mods_ = mods_before;
+            std::fill( last_step_neuron_spikes_.begin(), last_step_neuron_spikes_.end(), 0u );
             initialized_ = false;
             return run_st.ok() ? make_status( Errc::Failed, "biocore non-finite GRN / ion conservation total during step_fused" )
                                : run_st;

@@ -323,6 +323,13 @@ namespace biocore
         const std::vector<double>& grn_matrix_view() const noexcept { return grn_matrix_; }
         const std::vector<double>& homeo_scale_view() const noexcept { return homeo_scale_; }
         const std::vector<double>& e_ij_view() const noexcept { return e_ij_; }
+        const std::vector<uint32_t>& last_step_neuron_spikes_view() const noexcept { return last_step_neuron_spikes_; }
+        uint32_t last_step_neuron_spikes( std::size_t neuron ) const noexcept
+        {
+            return ( neuron < last_step_neuron_spikes_.size() ) ? last_step_neuron_spikes_[neuron] : 0u;
+        }
+        // Runtime-only counter of actual apply_da_stdp_pass executions (after early exit); never written to .bion.
+        uint64_t slow_stdp_pass_count() const noexcept { return slow_stdp_pass_count_; }
         const std::array<uint64_t, 256>& syn_active_view() const noexcept { return syn_active_; }
         const std::array<uint64_t, 256>& syn_structural_lock_view() const noexcept { return syn_structural_lock_; }
         bool synapse_active( std::size_t s ) const noexcept;
@@ -401,6 +408,7 @@ namespace biocore
         uint32_t delay_ring_cursor_ = 0u;
         uint32_t w_hot_bytes_ = 0u;
         uint64_t tick_count_ = 0uLL;
+        uint64_t slow_stdp_pass_count_ = 0uLL;
         uint64_t init_generation_ = 0uLL;
         double last_dt_ms_ = 0.05;
         double tau_syn_ms_ = 0.0;
@@ -442,6 +450,7 @@ namespace biocore
         std::vector<double> neuron_prev_v_;
         std::vector<double> post_trace_;
         std::vector<double> firing_rate_ema_;
+        std::vector<uint32_t> last_step_neuron_spikes_;
         std::vector<double> homeo_scale_;
 
         std::vector<uint16_t> syn_pre_neuron_;

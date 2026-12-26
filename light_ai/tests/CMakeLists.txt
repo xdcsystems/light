@@ -174,6 +174,7 @@ add_executable(light_ai_tests
     test_voice_latent_bank.cpp
     test_voice_sprt_aec_reactive.cpp
     test_training_lesson.cpp
+    test_training_trial.cpp
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
     test_telemetry.cpp

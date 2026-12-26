@@ -138,6 +138,7 @@ int main( int argc, char** argv )
         { "voice_latent_bank", &test_voice_latent_bank },
         { "voice_sprt_aec_reactive", &test_voice_sprt_aec_reactive },
         { "training_lesson", &test_training_lesson },
+        { "training_trial", &test_training_trial },
         { "training_p0_p1", &test_training_p0_p1 },
         { "training_p2_curator", &test_training_p2_curator },
         { "telemetry", &test_telemetry },
