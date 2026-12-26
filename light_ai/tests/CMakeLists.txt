@@ -275,6 +275,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/http_server.cpp
     test_learnability_probe.cpp
+    test_speech_00a_probe.cpp
     test_aurora_guard.cpp
     ${LIGHT_AI_ROOT}/modules/guard/guard_limits.cpp
     ${LIGHT_AI_ROOT}/modules/guard/guard_protocol.cpp

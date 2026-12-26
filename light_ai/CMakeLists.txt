@@ -344,6 +344,19 @@ target_include_directories(learnability_probe PRIVATE include tools)
 target_link_libraries(learnability_probe PRIVATE light_ai::biocore_cpu)
 target_compile_options(learnability_probe PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(speech_00a_probe
+    tools/speech_00a_probe.cpp
+    src/core/audit_log.cpp
+    src/core/bion_format.cpp
+    src/core/bion_format_v16.cpp
+    src/core/bion_sidecar.cpp
+    src/core/crc32c.cpp
+    src/core/status.cpp
+)
+target_include_directories(speech_00a_probe PRIVATE include tools)
+target_link_libraries(speech_00a_probe PRIVATE light_ai::biocore_cpu)
+target_compile_options(speech_00a_probe PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(sleep_retention_gate
     tools/sleep_retention_gate.cpp
     src/app/memory_index_bridge.cpp
