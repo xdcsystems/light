@@ -955,6 +955,7 @@ namespace
     {
         biocore::CpuNeonFp64Backend* backend = nullptr;
         uint32_t reset_on_trial_index = 1u;
+        uint32_t reset_calls = 0u;
     };
 
     Status reset_backend_after_trial_hook( const training::TrialResult& tr, void* const ctx_void )
@@ -963,6 +964,7 @@ namespace
         if ( ctx != nullptr && ctx->backend != nullptr && tr.trial_index == ctx->reset_on_trial_index )
         {
             ctx->backend->reset();
+            ++ctx->reset_calls;
         }
         return {};
     }
@@ -976,11 +978,12 @@ namespace
         training::TrialSessionConfig cfg {};
         cfg.mode = training::TrialMode::Eval;
 
-        ResetAfterTrialCtx hook_ctx { &backend, 1u };
+        ResetAfterTrialCtx hook_ctx { &backend, 1u, 0u };
         const training::TrialAuditHook hook { &reset_backend_after_trial_hook, &hook_ctx };
         training::TrialSessionSummary summary {};
         const Status st = training::run_lesson_trials( backend, lesson, cfg, summary, nullptr, &hook );
         CHECK( t, !st.ok() );
+        CHECK_EQ( t, hook_ctx.reset_calls, 1u );
         CHECK_EQ( t, summary.trials_executed, 2u );
         CHECK_EQ( t, summary.trials.size(), 2u );
         CHECK( t, summary.outcome == training::TrialSessionStatus::BackendError );

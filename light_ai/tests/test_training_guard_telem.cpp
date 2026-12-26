@@ -1225,6 +1225,8 @@ namespace
         uint32_t post_calls = 0u;
         uint32_t flip_on_post_call = 1u;
         bool flip_to_stale = false;
+        uint32_t guard_calls = 0u;
+        uint32_t observe_calls = 0u;
     };
 
     bool post_flip_stop_cb( const void* const ctx_void ) noexcept
@@ -1242,6 +1244,7 @@ namespace
             out_reason = 0u;
             return training::TrialGuardAction::Continue;
         }
+        ++fc->guard_calls;
         return training::session_pre_step_guard_cb( fc->guard_ctx, out_reason );
     }
 
@@ -1250,6 +1253,7 @@ namespace
         auto* const fc = static_cast<PostStepFlipGuardCtx*>( ctx_void );
         if ( ( fc != nullptr ) && ( fc->guard_ctx != nullptr ) )
         {
+            ++fc->observe_calls;
             training::session_step_observe_cb( obs, fc->guard_ctx );
         }
     }
@@ -1311,7 +1315,7 @@ namespace
         guard_ctx.finalize_guard_wait_ms = 0u;
 
         // Flip guard to Stop inside sleep cycle 0 (post_step fires after loop, after gates, and during sleep phases).
-        PostStepFlipGuardCtx fctx { &guard_ctx, &writer, 0u, 3u, false };
+        PostStepFlipGuardCtx fctx { &guard_ctx, &writer, 0u, 3u, false, 0u, 0u };
         const training::TrialStepHook hook {
             &post_flip_stop_cb, &fctx, &post_flip_guard_cb, &post_flip_observe_cb, &fctx, &post_flip_post_step_cb,
         };
@@ -1321,6 +1325,8 @@ namespace
         const Status st = training::run_training_session( cfg, backend, &audit_log, summary, 1uLL, &hook );
         training::finalize_session_telemetry( guard_ctx, st.ok() );
         CHECK( t, !st.ok() );
+        CHECK( t, fctx.guard_calls >= 1u );
+        CHECK( t, fctx.observe_calls >= 1u );
         CHECK_EQ( t, summary.abort_reason, training::AbortReason::GuardSafeHold );
         CHECK( t, summary.rolled_back );
         CHECK( t, guard_ctx.guard_latched );
@@ -1460,7 +1466,7 @@ namespace
             training::init_session_guard_context( nullptr, &reader, nullptr, backend, req.cfg, 3uLL, 5uLL, true, guard_ctx );
             guard_ctx.finalize_guard_wait_ms = 0u;
 
-            PostStepFlipGuardCtx fctx { &guard_ctx, &writer, 0u, ( case_idx == 0 ) ? 2u : 999u, false };
+            PostStepFlipGuardCtx fctx { &guard_ctx, &writer, 0u, ( case_idx == 0 ) ? 2u : 999u, false, 0u, 0u };
             const training::TrialStepHook hook {
                 &post_flip_stop_cb, &fctx, &post_flip_guard_cb, &post_flip_observe_cb, &fctx, &post_flip_post_step_cb,
             };
@@ -1480,6 +1486,7 @@ namespace
             training::finalize_session_telemetry( guard_ctx, lst.ok() );
 
             CHECK( t, !lst.ok() );
+            CHECK( t, fctx.guard_calls >= 1u );
             CHECK_EQ( t, lres.exit_code, training::kTrialExitGuardAbort );
             CHECK_EQ( t, lres.abort_reason, training::AbortReason::GuardSafeHold );
             CHECK( t, !lres.candidate_written );

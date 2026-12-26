@@ -961,23 +961,18 @@ namespace training
                 step_hook, out_signal_stopped, out_guard_aborted, "signal stop after sleep" );
         }
 
-        inline Status validate_lesson_harness_preconditions( const LessonHarnessRequest& req,
-                                                             const Lesson& lesson,
-                                                             const std::vector<uint8_t>& input_bytes,
-                                                             const biocore::CpuNeonFp64Backend& backend,
-                                                             const core::AuditLog* const audit_log,
-                                                             const light_ai::platform::AuditFileSink* const audit_sink )
+        inline Status validate_lesson_header_and_windows( const TrainingConfig& cfg, const Lesson& lesson )
         {
-            const Status cst = validate_training_config( req.cfg );
+            const Status cst = validate_training_config( cfg );
             if ( !cst.ok() )
             {
                 return cst;
             }
-            if ( ( req.cfg.phase != 1u ) && ( req.cfg.phase != 2u ) )
+            if ( ( cfg.phase != 1u ) && ( cfg.phase != 2u ) )
             {
                 return make_status( Errc::Invalid, "lesson harness requires phase 1 or 2" );
             }
-            if ( lesson.header.phase != req.cfg.phase )
+            if ( lesson.header.phase != cfg.phase )
             {
                 return make_status( Errc::Invalid, "lesson phase does not match INI phase" );
             }
@@ -986,12 +981,15 @@ namespace training
                 return make_status( Errc::Invalid, "lesson_seq exceeds 32-bit audit encoding limit" );
             }
             const double lesson_bio_sec = static_cast<double>( lesson.trials.size() ) *
-                                          static_cast<double>( lesson.header.trial_ticks ) * req.cfg.dt_ms * 1.0e-3;
-            const Status t11_st = validate_abort_windows_vs_session( req.cfg, lesson_bio_sec );
-            if ( !t11_st.ok() )
-            {
-                return t11_st;
-            }
+                                          static_cast<double>( lesson.header.trial_ticks ) * cfg.dt_ms * 1.0e-3;
+            return validate_abort_windows_vs_session( cfg, lesson_bio_sec );
+        }
+
+        inline Status validate_lesson_mode_and_backend( const LessonHarnessRequest& req,
+                                                        const biocore::CpuNeonFp64Backend& backend,
+                                                        const core::AuditLog* const audit_log,
+                                                        const light_ai::platform::AuditFileSink* const audit_sink )
+        {
             if ( ( req.cfg.phase == 2u ) && ( req.mode != TrialMode::Eval ) )
             {
                 return make_status( Errc::Invalid, "Phase 2 allows only eval mode (T17)" );
@@ -1007,6 +1005,26 @@ namespace training
             if ( !is_deterministic_production_backend( backend ) )
             {
                 return make_status( Errc::Invalid, "lesson training requires deterministic production state" );
+            }
+            return {};
+        }
+
+        inline Status validate_lesson_harness_preconditions( const LessonHarnessRequest& req,
+                                                             const Lesson& lesson,
+                                                             const std::vector<uint8_t>& input_bytes,
+                                                             const biocore::CpuNeonFp64Backend& backend,
+                                                             const core::AuditLog* const audit_log,
+                                                             const light_ai::platform::AuditFileSink* const audit_sink )
+        {
+            const Status hst = validate_lesson_header_and_windows( req.cfg, lesson );
+            if ( !hst.ok() )
+            {
+                return hst;
+            }
+            const Status mst = validate_lesson_mode_and_backend( req, backend, audit_log, audit_sink );
+            if ( !mst.ok() )
+            {
+                return mst;
             }
             const Status bst =
                 verify_base_genome_lesson( input_bytes, lesson, req.base_sha256, req.has_cli_crc32c, req.cli_crc32c );
@@ -1208,15 +1226,27 @@ namespace training
             return gst;
         }
 
-        inline Status finalize_lesson_learning_session( const LessonHarnessRequest& req,
-                                                        const Lesson& lesson,
-                                                        const std::vector<double>& session_start_w_curr,
-                                                        biocore::CpuNeonFp64Backend& backend,
-                                                        core::AuditLog* const audit_log,
-                                                        light_ai::platform::AuditFileSink* const audit_sink,
-                                                        const TrialStepHook* const step_hook,
-                                                        LessonHarnessResult& out,
-                                                        const UnlinkFn unlink_fn = nullptr )
+        inline Status record_lesson_abort_status( core::AuditLog* const audit_log,
+                                                  light_ai::platform::AuditFileSink* const audit_sink,
+                                                  const uint64_t lesson_seq,
+                                                  const int exit_code,
+                                                  LessonHarnessResult& out,
+                                                  const Status err_status )
+        {
+            out.exit_code = exit_code;
+            const Status audit_st =
+                record_abort_audit( audit_log, audit_sink, lesson_seq, out.exit_code, out.trial_summary.trials_executed );
+            return err_status.ok() ? audit_st : err_status;
+        }
+
+        inline Status run_lesson_post_sleep_and_drift_check( const LessonHarnessRequest& req,
+                                                             const Lesson& lesson,
+                                                             const std::vector<double>& session_start_w_curr,
+                                                             biocore::CpuNeonFp64Backend& backend,
+                                                             core::AuditLog* const audit_log,
+                                                             light_ai::platform::AuditFileSink* const audit_sink,
+                                                             const TrialStepHook* const step_hook,
+                                                             LessonHarnessResult& out )
         {
             bool sig_stopped = false;
             bool guard_aborted = false;
@@ -1229,21 +1259,65 @@ namespace training
                     out.abort_reason = AbortReason::GuardSafeHold;
                     out.trial_summary.outcome = TrialSessionStatus::GuardSafeHoldAbort;
                     out.trial_summary.exit_code = kTrialExitGuardAbort;
-                    out.exit_code = kTrialExitGuardAbort;
                 }
-                if ( !guard_aborted )
-                {
-                    out.exit_code = sig_stopped ? kTrialExitSignalStop : kTrialExitError;
-                }
-                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                                       out.trial_summary.trials_executed ) );
-                return sl_st;
+                const int code =
+                    guard_aborted ? kTrialExitGuardAbort : ( sig_stopped ? kTrialExitSignalStop : kTrialExitError );
+                return record_lesson_abort_status( audit_log, audit_sink, lesson.header.lesson_seq, code, out, sl_st );
             }
-            const Status dr_st = check_post_sleep_session_weight_drift(
+            return check_post_sleep_session_weight_drift(
                 backend, session_start_w_curr, lesson.header.lesson_seq, audit_log, audit_sink, out );
-            if ( !dr_st.ok() )
+        }
+
+        inline Status write_lesson_candidate_and_card( const LessonHarnessRequest& req,
+                                                       const Lesson& lesson,
+                                                       const uint64_t next_gen,
+                                                       const std::vector<uint8_t>& out_bytes,
+                                                       const uint32_t out_crc,
+                                                       core::AuditLog* const audit_log,
+                                                       light_ai::platform::AuditFileSink* const audit_sink,
+                                                       const TrialStepHook* const step_hook,
+                                                       LessonHarnessResult& out,
+                                                       const UnlinkFn unlink_fn )
+        {
+            const std::string fname =
+                build_lesson_candidate_filename( req.cfg.phase, req.mode, lesson.header.lesson_seq, next_gen );
+            const Status wr_st =
+                write_candidate_atomic( req.candidate_dir, fname, out_bytes.data(), out_bytes.size(), out.candidate_path );
+            if ( !wr_st.ok() )
             {
-                return dr_st;
+                return record_lesson_abort_status(
+                    audit_log, audit_sink, lesson.header.lesson_seq, kTrialExitError, out, wr_st );
+            }
+            out.result_sha256 = core::sha256_bytes_hex( out_bytes.data(), out_bytes.size() );
+            const Status card_st = write_lesson_session_card_atomic(
+                req, lesson, next_gen, out.result_sha256, out_crc, fname + ".card", out.session_card_path );
+            if ( !card_st.ok() )
+            {
+                cleanup_candidate_after_card_error( out.candidate_path, unlink_fn );
+                return record_lesson_abort_status(
+                    audit_log, audit_sink, lesson.header.lesson_seq, kTrialExitError, out, card_st );
+            }
+            invoke_post_step_hook( step_hook );
+            out.candidate_written = true;
+            out.exit_code = kTrialExitOk;
+            return {};
+        }
+
+        inline Status finalize_lesson_learning_session( const LessonHarnessRequest& req,
+                                                        const Lesson& lesson,
+                                                        const std::vector<double>& session_start_w_curr,
+                                                        biocore::CpuNeonFp64Backend& backend,
+                                                        core::AuditLog* const audit_log,
+                                                        light_ai::platform::AuditFileSink* const audit_sink,
+                                                        const TrialStepHook* const step_hook,
+                                                        LessonHarnessResult& out,
+                                                        const UnlinkFn unlink_fn = nullptr )
+        {
+            const Status prep_st = run_lesson_post_sleep_and_drift_check(
+                req, lesson, session_start_w_curr, backend, audit_log, audit_sink, step_hook, out );
+            if ( !prep_st.ok() )
+            {
+                return prep_st;
             }
             const Status g_pre = check_lesson_export_guard(
                 step_hook, lesson.header.lesson_seq, audit_log, audit_sink, out, "signal stop before candidate export" );
@@ -1253,10 +1327,8 @@ namespace training
             }
             if ( req.base_generation_id == std::numeric_limits<uint64_t>::max() )
             {
-                out.exit_code = kTrialExitError;
-                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                                       out.trial_summary.trials_executed ) );
-                return make_status( Errc::Invalid, "generation_id overflow" );
+                return record_lesson_abort_status( audit_log, audit_sink, lesson.header.lesson_seq, kTrialExitError, out,
+                                                   make_status( Errc::Invalid, "generation_id overflow" ) );
             }
             const uint64_t next_gen = req.base_generation_id + 1uLL;
             const uint64_t now_ns = static_cast<uint64_t>( steady_now_us() ) * 1000uLL;
@@ -1264,10 +1336,8 @@ namespace training
             const Status exp_st = export_bion_v15_checked( backend, req.cfg.ion_drift_limit, next_gen, now_ns, out_bytes );
             if ( !exp_st.ok() )
             {
-                out.exit_code = kTrialExitError;
-                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                                       out.trial_summary.trials_executed ) );
-                return exp_st;
+                return record_lesson_abort_status(
+                    audit_log, audit_sink, lesson.header.lesson_seq, kTrialExitError, out, exp_st );
             }
             invoke_post_step_hook( step_hook );
             const Status g_ck = check_lesson_export_guard(
@@ -1293,32 +1363,8 @@ namespace training
             {
                 return g_wr;
             }
-            const std::string fname =
-                build_lesson_candidate_filename( req.cfg.phase, req.mode, lesson.header.lesson_seq, next_gen );
-            const Status wr_st =
-                write_candidate_atomic( req.candidate_dir, fname, out_bytes.data(), out_bytes.size(), out.candidate_path );
-            if ( !wr_st.ok() )
-            {
-                out.exit_code = kTrialExitError;
-                (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed );
-                return wr_st;
-            }
-            out.result_sha256 = core::sha256_bytes_hex( out_bytes.data(), out_bytes.size() );
-            const Status card_st = write_lesson_session_card_atomic(
-                req, lesson, next_gen, out.result_sha256, out_crc, fname + ".card", out.session_card_path );
-            if ( !card_st.ok() )
-            {
-                static_cast<void>( cleanup_candidate_after_card_error( out.candidate_path, unlink_fn ) );
-                out.exit_code = kTrialExitError;
-                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed ) );
-                return card_st;
-            }
-            invoke_post_step_hook( step_hook );
-            out.candidate_written = true;
-            out.exit_code = kTrialExitOk;
-            return {};
+            return write_lesson_candidate_and_card(
+                req, lesson, next_gen, out_bytes, out_crc, audit_log, audit_sink, step_hook, out, unlink_fn );
         }
         inline TrialSessionConfig make_lesson_trial_config( const LessonHarnessRequest& req ) noexcept
         {
