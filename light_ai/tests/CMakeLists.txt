@@ -178,6 +178,7 @@ add_executable(light_ai_tests
     test_training_p0_p1.cpp
     test_training_p2_curator.cpp
     test_training_guard_telem.cpp
+    test_training_promote_card.cpp
     test_telemetry.cpp
     test_bio_runtime_stage.cpp
     test_bion_checkpoint_worker.cpp

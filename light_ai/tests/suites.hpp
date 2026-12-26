@@ -141,6 +141,7 @@ void test_training_trial( TestRun& t );
 void test_training_p0_p1( TestRun& t );
 void test_training_p2_curator( TestRun& t );
 void test_training_guard_telem( TestRun& t );
+void test_training_promote_card( TestRun& t );
 void test_mpp_clip_encoder( TestRun& t );
 void test_sqlite( TestRun& t );
 void test_backup( TestRun& t );

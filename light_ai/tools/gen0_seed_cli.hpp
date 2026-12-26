@@ -21,12 +21,16 @@ namespace gen0_cli
         biocore::Gen0SeedConfig cfg {};
         std::string out_path;
         std::string verify_only_path;
+        std::string emit_card_existing_path;
+        std::string card_path;
         std::string ab_dir;
         std::string audit_path;
         bool help_requested { false };
         bool verify_after_write { false };
         bool seen_out { false };
         bool seen_verify_only { false };
+        bool seen_emit_card_existing { false };
+        bool seen_card { false };
         bool seen_ab_dir { false };
         bool seen_audit_log { false };
         bool seen_seed { false };
@@ -148,6 +152,14 @@ namespace gen0_cli
         {
             return assign_string_opt( val, out.seen_verify_only, out.verify_only_path );
         }
+        if ( arg == "--emit-card-existing" )
+        {
+            return assign_string_opt( val, out.seen_emit_card_existing, out.emit_card_existing_path );
+        }
+        if ( arg == "--card" )
+        {
+            return assign_string_opt( val, out.seen_card, out.card_path );
+        }
         if ( arg == "--ab-dir" )
         {
             return assign_string_opt( val, out.seen_ab_dir, out.ab_dir );
@@ -205,10 +217,22 @@ namespace gen0_cli
         {
             const bool has_write_opts = args.seen_out || args.seen_ab_dir || args.seen_audit_log || args.seen_seed ||
                                         args.seen_ts || args.seen_neurons || args.seen_comps || args.seen_synapses ||
-                                        args.seen_min_delay || args.seen_verify;
+                                        args.seen_min_delay || args.seen_verify || args.seen_card ||
+                                        args.seen_emit_card_existing;
             if ( has_write_opts || !valid_file_path( args.verify_only_path ) )
             {
-                err = "gen0_seed_writer: --verify-only cannot be combined with write/build/audit options";
+                err = "gen0_seed_writer: --verify-only cannot be combined with write/build/card/audit options";
+                return kExitBadCli;
+            }
+            return kExitOk;
+        }
+        if ( args.seen_emit_card_existing )
+        {
+            const bool has_disallowed = args.seen_out || args.seen_ab_dir || args.seen_audit_log || args.seen_verify;
+            if ( has_disallowed || !args.seen_card || !valid_file_path( args.emit_card_existing_path ) ||
+                 !valid_file_path( args.card_path ) )
+            {
+                err = "gen0_seed_writer: --emit-card-existing requires --card and forbids --out/--ab-dir/--audit-log";
                 return kExitBadCli;
             }
             return kExitOk;
@@ -216,6 +240,11 @@ namespace gen0_cli
         if ( !valid_file_path( args.out_path ) )
         {
             err = "gen0_seed_writer: --out <path.bion> is required";
+            return kExitBadCli;
+        }
+        if ( args.seen_card && !valid_file_path( args.card_path ) )
+        {
+            err = "gen0_seed_writer: invalid --card path";
             return kExitBadCli;
         }
         if ( args.seen_ab_dir && !valid_dir_path( args.ab_dir ) )

@@ -899,6 +899,309 @@ namespace biocore
         return {};
     }
 
+    namespace
+    {
+        Status ensure_dir_tree_exists( const std::string& dir_path ) noexcept
+        {
+            PathBuf dir_buf {};
+            if ( dir_path.empty() || ( dir_path.find( '\0' ) != std::string::npos ) ||
+                 ( dir_path.size() >= dir_buf.size() ) )
+            {
+                return make_status( Errc::Invalid, "bion_ab_writer quarantine_dir empty, holds NUL or too long" );
+            }
+            std::size_t dir_len = dir_path.size();
+            while ( ( dir_len > 1u ) && ( dir_path[dir_len - 1u] == '/' ) )
+            {
+                --dir_len;
+            }
+            std::memcpy( dir_buf.data(), dir_path.data(), dir_len );
+            dir_buf[dir_len] = '\0';
+            for ( std::size_t i = 1u; i < dir_len; ++i )
+            {
+                if ( dir_buf[i] == '/' )
+                {
+                    dir_buf[i] = '\0';
+                    if ( ( ::mkdir( dir_buf.data(), 0750 ) != 0 ) && ( errno != EEXIST ) )
+                    {
+                        return errno_status( Errc::Failed, "bion_ab_writer failed to create quarantine parent dir",
+                                             errno );
+                    }
+                    dir_buf[i] = '/';
+                }
+            }
+            if ( ( ::mkdir( dir_buf.data(), 0750 ) != 0 ) && ( errno != EEXIST ) )
+            {
+                return errno_status( Errc::Failed, "bion_ab_writer failed to create quarantine_dir", errno );
+            }
+            struct stat st {};
+            if ( ( ::stat( dir_buf.data(), &st ) != 0 ) || !S_ISDIR( st.st_mode ) )
+            {
+                return make_status( Errc::Invalid, "bion_ab_writer quarantine_dir is not a directory" );
+            }
+            return {};
+        }
+
+        int call_rename( const biocore::BionRenameFn rename_fn,
+                         const char* const src_path,
+                         const char* const dst_path ) noexcept
+        {
+            return ( rename_fn != nullptr ) ? rename_fn( src_path, dst_path ) : ::rename( src_path, dst_path );
+        }
+
+        Status move_slot_if_present( const biocore::BionRenameFn rename_fn,
+                                     const char* const src_path,
+                                     const char* const dst_path,
+                                     bool& out_moved ) noexcept
+        {
+            out_moved = false;
+            if ( !file_exists_non_enoent( src_path ) )
+            {
+                return {};
+            }
+            if ( call_rename( rename_fn, src_path, dst_path ) != 0 )
+            {
+                return errno_status( Errc::Failed, "bion_ab_writer failed to move slot to quarantine_dir", errno );
+            }
+            out_moved = true;
+            return {};
+        }
+
+        Status restore_slot_file( const biocore::BionRenameFn rename_fn,
+                                  const char* const quarantine_path,
+                                  const char* const slot_path ) noexcept
+        {
+            if ( call_rename( rename_fn, quarantine_path, slot_path ) != 0 )
+            {
+                return errno_status( Errc::Failed, "bion_ab_writer rollback rename failed", errno );
+            }
+            return {};
+        }
+
+        Status unlink_slot_for_rollback( const char* const path ) noexcept
+        {
+            if ( ( ::unlink( path ) != 0 ) && ( errno != ENOENT ) )
+            {
+                return errno_status( Errc::Failed, "bion_ab_writer rollback unlink failed", errno );
+            }
+            return {};
+        }
+
+        Status restore_moved_slots( const biocore::BionRenameFn rename_fn,
+                                    const char* const state_dir,
+                                    const char* const quarantine_dir,
+                                    const PathBuf& path_a,
+                                    const PathBuf& path_b,
+                                    BionQuarantinedSlots& out_moved ) noexcept
+        {
+            Status first_err {};
+            if ( out_moved.moved_slot_b )
+            {
+                const Status rb = restore_slot_file( rename_fn, out_moved.slot_b_quarantine_path.c_str(), path_b.data() );
+                if ( rb.ok() )
+                {
+                    out_moved.moved_slot_b = false;
+                    out_moved.slot_b_quarantine_path.clear();
+                }
+                if ( !rb.ok() && first_err.ok() )
+                {
+                    first_err = rb;
+                }
+            }
+            if ( out_moved.moved_slot_a )
+            {
+                const Status ra = restore_slot_file( rename_fn, out_moved.slot_a_quarantine_path.c_str(), path_a.data() );
+                if ( ra.ok() )
+                {
+                    out_moved.moved_slot_a = false;
+                    out_moved.slot_a_quarantine_path.clear();
+                }
+                if ( !ra.ok() && first_err.ok() )
+                {
+                    first_err = ra;
+                }
+            }
+            const Status sync_s = fsync_dir( state_dir );
+            if ( !sync_s.ok() && first_err.ok() )
+            {
+                first_err = sync_s;
+            }
+            const Status sync_q = fsync_dir( quarantine_dir );
+            if ( !sync_q.ok() && first_err.ok() )
+            {
+                first_err = sync_q;
+            }
+            if ( first_err.ok() )
+            {
+                out_moved = {};
+            }
+            return first_err;
+        }
+
+        Status move_slots_and_sync( const biocore::BionRenameFn rename_fn,
+                                    const char* const state_dir,
+                                    const char* const quarantine_dir,
+                                    const PathBuf& path_a,
+                                    const PathBuf& path_b,
+                                    const PathBuf& q_path_a,
+                                    const PathBuf& q_path_b,
+                                    BionQuarantinedSlots& out_moved ) noexcept
+        {
+            const Status cp_dir = copy_path( quarantine_dir, out_moved.quarantine_dir );
+            const Status cp_a = copy_path( q_path_a.data(), out_moved.slot_a_quarantine_path );
+            const Status cp_b = copy_path( q_path_b.data(), out_moved.slot_b_quarantine_path );
+            if ( !cp_dir.ok() || !cp_a.ok() || !cp_b.ok() )
+            {
+                out_moved = {};
+                return make_status( Errc::Failed, "bion_ab_writer failed to record quarantine paths" );
+            }
+            bool moved_a = false;
+            const Status ma_st = move_slot_if_present( rename_fn, path_a.data(), q_path_a.data(), moved_a );
+            if ( !ma_st.ok() )
+            {
+                out_moved = {};
+                return ma_st;
+            }
+            out_moved.moved_slot_a = moved_a;
+            if ( !moved_a )
+            {
+                out_moved.slot_a_quarantine_path.clear();
+            }
+            bool moved_b = false;
+            const Status mb_st = move_slot_if_present( rename_fn, path_b.data(), q_path_b.data(), moved_b );
+            if ( !mb_st.ok() )
+            {
+                out_moved.slot_b_quarantine_path.clear();
+                const Status rst = restore_moved_slots( rename_fn, state_dir, quarantine_dir, path_a, path_b, out_moved );
+                return !rst.ok() ? rst : mb_st;
+            }
+            out_moved.moved_slot_b = moved_b;
+            if ( !moved_b )
+            {
+                out_moved.slot_b_quarantine_path.clear();
+            }
+            const Status sync_q = fsync_dir( quarantine_dir );
+            const Status sync_s = fsync_dir( state_dir );
+            if ( !sync_q.ok() || !sync_s.ok() )
+            {
+                const Status rst = restore_moved_slots( rename_fn, state_dir, quarantine_dir, path_a, path_b, out_moved );
+                if ( !rst.ok() )
+                {
+                    return rst;
+                }
+                return !sync_q.ok() ? sync_q : sync_s;
+            }
+            return {};
+        }
+    }  // namespace
+
+    Status BionAbWriter::quarantine_existing_slots_and_arm_fresh( const std::string& quarantine_dir,
+                                                                  BionQuarantinedSlots& out_moved ) noexcept
+    {
+        out_moved = {};
+        PathBuf path_a {};
+        PathBuf path_b {};
+        PathBuf q_path_a {};
+        PathBuf q_path_b {};
+        if ( !join_slot_paths( config_.state_dir, path_a, path_b ) ||
+             !join_slot_paths( quarantine_dir, q_path_a, q_path_b ) )
+        {
+            ready_for_writes_ = false;
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir or quarantine_dir path invalid" );
+        }
+        const Status mk_state_st = ensure_dir_tree_exists( config_.state_dir );
+        const Status mk_q_st = mk_state_st.ok() ? ensure_dir_tree_exists( quarantine_dir ) : mk_state_st;
+        if ( !mk_q_st.ok() )
+        {
+            ready_for_writes_ = false;
+            return mk_q_st;
+        }
+        bool newly_locked = false;
+        const Status lock_st = acquire_writer_lock( newly_locked );
+        if ( !lock_st.ok() )
+        {
+            ready_for_writes_ = false;
+            return lock_st;
+        }
+        if ( file_exists_non_enoent( q_path_a.data() ) || file_exists_non_enoent( q_path_b.data() ) )
+        {
+            ready_for_writes_ = false;
+            if ( newly_locked )
+            {
+                lock_fd_.reset();
+            }
+            return make_status( Errc::Busy, "bion_ab_writer quarantine_dir already contains slot files" );
+        }
+        const Status mv_st = move_slots_and_sync( config_.rename_fn, config_.state_dir.c_str(), quarantine_dir.c_str(),
+                                                  path_a, path_b, q_path_a, q_path_b, out_moved );
+        if ( !mv_st.ok() )
+        {
+            ready_for_writes_ = false;
+            if ( newly_locked )
+            {
+                lock_fd_.reset();
+            }
+            return mv_st;
+        }
+        active_slot_ = BionSlotId::None;
+        active_format_ = bion::BionFormatTag::Unknown;
+        active_generation_id_ = 0uLL;
+        has_generation_ = false;
+        ready_for_writes_ = true;
+        return {};
+    }
+
+    Status BionAbWriter::rollback_quarantined_slots( const BionQuarantinedSlots& moved,
+                                                     const BionSlotId remove_written_slot ) noexcept
+    {
+        ready_for_writes_ = false;
+        PathBuf path_a {};
+        PathBuf path_b {};
+        if ( !join_slot_paths( config_.state_dir, path_a, path_b ) )
+        {
+            return make_status( Errc::Invalid, "bion_ab_writer state_dir invalid during rollback" );
+        }
+        Status first_err {};
+        if ( remove_written_slot == BionSlotId::SlotA )
+        {
+            first_err = unlink_slot_for_rollback( path_a.data() );
+        }
+        if ( remove_written_slot == BionSlotId::SlotB )
+        {
+            first_err = unlink_slot_for_rollback( path_b.data() );
+        }
+        if ( moved.moved_slot_b )
+        {
+            const Status rb = restore_slot_file( config_.rename_fn, moved.slot_b_quarantine_path.c_str(), path_b.data() );
+            if ( !rb.ok() && first_err.ok() )
+            {
+                first_err = rb;
+            }
+        }
+        if ( moved.moved_slot_a )
+        {
+            const Status ra = restore_slot_file( config_.rename_fn, moved.slot_a_quarantine_path.c_str(), path_a.data() );
+            if ( !ra.ok() && first_err.ok() )
+            {
+                first_err = ra;
+            }
+        }
+        const Status sync_s = fsync_dir( config_.state_dir.c_str() );
+        if ( !sync_s.ok() && first_err.ok() )
+        {
+            first_err = sync_s;
+        }
+        if ( !moved.quarantine_dir.empty() )
+        {
+            const Status sync_q = fsync_dir( moved.quarantine_dir.c_str() );
+            if ( !sync_q.ok() && first_err.ok() )
+            {
+                first_err = sync_q;
+            }
+        }
+        lock_fd_.reset();
+        return first_err;
+    }
+
     BionSlotId BionAbWriter::choose_target_slot() const noexcept
     {
         const BionSlotId candidate = ( active_slot_ == BionSlotId::SlotA ) ? BionSlotId::SlotB : BionSlotId::SlotA;

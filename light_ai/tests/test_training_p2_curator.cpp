@@ -235,7 +235,7 @@ namespace
         std::vector<uint8_t> seed_bytes;
         biocore::CpuNeonFp64Backend backend = make_seeded_backend( t, seed_bytes );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'd' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
 
         const training::TrainingConfig cfg = make_fast_phase2_cfg();
         core::AuditLog audit_log;
@@ -433,7 +433,7 @@ namespace
         std::vector<uint8_t> seed_bytes;
         biocore::CpuNeonFp64Backend backend = make_seeded_backend( t, seed_bytes );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'e' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
 
         const biocore::CuratorVoiceState pinned_cur = backend.curator().state();
         const biocore::BgState pinned_bg = backend.bg_state();
@@ -498,7 +498,7 @@ namespace
         std::vector<uint8_t> ion_seed;
         biocore::CpuNeonFp64Backend ion_backend = make_seeded_backend( t, ion_seed );
         const uint32_t ion_crc = core::crc32c( ion_seed.data(), ion_seed.size() );
-        const std::string sha( 64u, 'f' );
+        const std::string sha = core::sha256_bytes_hex( ion_seed.data(), ion_seed.size() );
         const training::Lesson ion_lesson = make_phase2_lesson( t, ion_crc, sha, "12.0" );
 
         uint32_t hook_calls = 0u;
@@ -530,7 +530,7 @@ namespace
         std::vector<uint8_t> th_seed;
         biocore::CpuNeonFp64Backend th_backend = make_seeded_backend( t, th_seed );
         const uint32_t th_crc = core::crc32c( th_seed.data(), th_seed.size() );
-        const std::string sha( 64u, 'f' );
+        const std::string sha = core::sha256_bytes_hex( th_seed.data(), th_seed.size() );
         const training::Lesson th_lesson = make_phase2_lesson( t, th_crc, sha, "12.0" );
 
         training::LessonHarnessRequest th_req {};
@@ -575,7 +575,7 @@ namespace
         std::vector<uint8_t> aud_seed;
         biocore::CpuNeonFp64Backend aud_backend = make_seeded_backend( t, aud_seed );
         const uint32_t aud_crc = core::crc32c( aud_seed.data(), aud_seed.size() );
-        const std::string sha( 64u, 'f' );
+        const std::string sha = core::sha256_bytes_hex( aud_seed.data(), aud_seed.size() );
         const training::Lesson aud_lesson = make_phase2_lesson( t, aud_crc, sha, "12.0" );
 
         const ScopedTempDir tmp( "p2_audit_fail" );
@@ -607,12 +607,13 @@ namespace
         CHECK_EQ( t, aud_res.abort_reason, training::AbortReason::None );
         CHECK( t, !aud_res.candidate_written );
     }
+
     void check_lesson_harness_rt_jitter_abort( TestRun& t )
     {
         std::vector<uint8_t> jit_seed;
         biocore::CpuNeonFp64Backend jit_backend = make_seeded_backend( t, jit_seed );
         const uint32_t jit_crc = core::crc32c( jit_seed.data(), jit_seed.size() );
-        const std::string sha( 64u, 'f' );
+        const std::string sha = core::sha256_bytes_hex( jit_seed.data(), jit_seed.size() );
         const training::Lesson jit_lesson = make_phase2_lesson( t, jit_crc, sha, "12.0" );
 
         training::LessonHarnessRequest jit_req {};

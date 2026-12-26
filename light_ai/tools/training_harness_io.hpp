@@ -32,11 +32,13 @@
 #include "core/bion_format.hpp"
 #include "core/crc32c.hpp"
 #include "core/perf_clock.hpp"
+#include "core/sha256.hpp"
 #include "core/status.hpp"
 #include "platform/audit_file_sink.hpp"
 #include "platform/unique_fd.hpp"
 #include "training/lesson_format.hpp"
 #include "training_harness_lib.hpp"
+#include "training_session_card.hpp"
 #include "training_trial.hpp"
 
 namespace training
@@ -452,7 +454,8 @@ namespace training
 
     inline Status verify_base_genome_phase0( const std::vector<uint8_t>& input_bytes,
                                              const bool has_base_crc32c,
-                                             const uint32_t expected_crc32c ) noexcept
+                                             const uint32_t expected_crc32c,
+                                             const std::string_view expected_sha256 = {} )
     {
         if ( input_bytes.size() < bion::kHeaderBytes )
         {
@@ -467,6 +470,18 @@ namespace training
         {
             return make_status( Errc::Invalid, "base genome CRC-32C mismatch" );
         }
+        if ( !expected_sha256.empty() )
+        {
+            if ( !is_valid_sha256_hex( expected_sha256 ) )
+            {
+                return make_status( Errc::Invalid, "invalid --base-sha256 hex" );
+            }
+            const std::string actual_sha = core::sha256_bytes_hex( input_bytes.data(), input_bytes.size() );
+            if ( actual_sha != expected_sha256 )
+            {
+                return make_status( Errc::Invalid, "base genome byte-level SHA-256 mismatch" );
+            }
+        }
         return {};
     }
 
@@ -474,7 +489,7 @@ namespace training
                                              const Lesson& lesson,
                                              const std::string_view cli_base_sha256,
                                              const bool has_cli_crc32c,
-                                             const uint32_t cli_crc32c ) noexcept
+                                             const uint32_t cli_crc32c )
     {
         if ( input_bytes.size() < bion::kHeaderBytes )
         {
@@ -497,6 +512,11 @@ namespace training
         if ( cli_base_sha256 != lesson_sha )
         {
             return make_status( Errc::Invalid, "--base-sha256 does not match lesson base_sha256" );
+        }
+        const std::string actual_sha = core::sha256_bytes_hex( input_bytes.data(), input_bytes.size() );
+        if ( actual_sha != lesson_sha )
+        {
+            return make_status( Errc::Invalid, "base genome byte-level SHA-256 does not match lesson base_sha256" );
         }
         return {};
     }
@@ -792,6 +812,9 @@ namespace training
         TrialMode mode = TrialMode::Eval;
         uint64_t base_generation_id = 0uLL;
         std::string base_sha256;
+        std::string base_card_path;
+        bool require_base_card = false;
+        std::string lesson_sha256;
         std::string candidate_dir;
         bool has_cli_crc32c = false;
         uint32_t cli_crc32c = 0u;
@@ -805,6 +828,8 @@ namespace training
         uint32_t sleep_cycles_completed = 0u;
         bool candidate_written = false;
         std::string candidate_path;
+        std::string session_card_path;
+        std::string result_sha256;
         AbortReason abort_reason = AbortReason::None;
         int exit_code = kTrialExitOk;
     };
@@ -920,6 +945,15 @@ namespace training
             {
                 return bst;
             }
+            if ( req.require_base_card || !req.base_card_path.empty() )
+            {
+                SessionCard base_card {};
+                const Status card_st = verify_genome_bytes_against_card( req.base_card_path, input_bytes, base_card );
+                if ( !card_st.ok() )
+                {
+                    return card_st;
+                }
+            }
             std::vector<LessonEdge> active_edges;
             extract_active_synapse_edges( backend, active_edges );
             return validate_lesson_readout_connectivity( lesson, active_edges );
@@ -949,6 +983,94 @@ namespace training
                                            out.trial_summary.trials_executed );
                 return make_status( Errc::BlowUpDetected, "post-sleep session weight drift exceeded 0.05 limit (T15)" );
             }
+            return {};
+        }
+
+        inline Status write_lesson_session_card_atomic( const LessonHarnessRequest& req,
+                                                        const Lesson& lesson,
+                                                        const uint64_t next_gen,
+                                                        const std::string& result_sha256,
+                                                        const uint32_t result_crc32c,
+                                                        const std::string& card_filename,
+                                                        std::string& out_card_path )
+        {
+            SessionCard card {};
+            card.format = kSessionCardFormatVersion;
+            card.kind = SessionCardKind::Session;
+            card.phase = req.cfg.phase;
+            card.mode = trial_mode_name( req.mode );
+            card.seed = lesson.header.seed;
+            card.base_generation = req.base_generation_id;
+            card.result_generation = next_gen;
+            card.base_sha256 = req.base_sha256;
+            card.base_crc32c = lesson.header.base_crc32c;
+            if ( !is_valid_sha256_hex( req.lesson_sha256 ) )
+            {
+                return make_status( Errc::Invalid, "lesson session card requires valid lesson_sha256" );
+            }
+            card.lesson_sha256 = req.lesson_sha256;
+            card.result_sha256 = result_sha256;
+            card.result_crc32c = result_crc32c;
+            const std::string card_text = format_session_card( card );
+            return write_candidate_atomic( req.candidate_dir, card_filename,
+                                           reinterpret_cast<const uint8_t*>( card_text.data() ), card_text.size(),
+                                           out_card_path );
+        }
+
+        inline Status verify_phase2_channels_if_applicable( const uint32_t phase,
+                                                            const BgChannels34Snapshot& before,
+                                                            const biocore::CpuNeonFp64Backend& backend ) noexcept
+        {
+            if ( phase != 2u )
+            {
+                return {};
+            }
+            return verify_bg_channels_3_4_unchanged( before, backend.bg_state() );
+        }
+
+        inline Status validate_phase2_curator_trials( const uint32_t phase, const Lesson& lesson ) noexcept
+        {
+            if ( phase != 2u )
+            {
+                return {};
+            }
+            for ( const LessonTrial& trial : lesson.trials )
+            {
+                CuratorFeedbackKind kind = CuratorFeedbackKind::Ignored;
+                const Status st = resolve_phase2_curator_feedback( trial, kind );
+                if ( !st.ok() )
+                {
+                    return st;
+                }
+            }
+            return {};
+        }
+
+        inline Status finalize_lesson_control_session( const uint64_t lesson_seq,
+                                                       const biocore::CpuNeonFp64Backend& backend,
+                                                       core::AuditLog* const audit_log,
+                                                       light_ai::platform::AuditFileSink* const audit_sink,
+                                                       const TrialStepHook* const step_hook,
+                                                       LessonHarnessResult& out )
+        {
+            invoke_post_step_hook( step_hook );
+            if ( !backend.motor_slice_locked() )
+            {
+                out.abort_reason = AbortReason::AcceptanceGate;
+                out.exit_code = kTrialExitError;
+                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson_seq, out.exit_code,
+                                           out.trial_summary.trials_executed ) );
+                return make_status( Errc::BlowUpDetected, "post-session motor slice lock check failed" );
+            }
+            const Status fl_st = flush_audit_sink_checked( audit_log, audit_sink );
+            if ( !fl_st.ok() )
+            {
+                out.trial_summary.outcome = TrialSessionStatus::AuditWriteFailed;
+                out.trial_summary.exit_code = kTrialExitError;
+                return fl_st;
+            }
+            invoke_post_step_hook( step_hook );
+            out.exit_code = kTrialExitOk;
             return {};
         }
 
@@ -1025,6 +1147,18 @@ namespace training
                                            out.trial_summary.trials_executed );
                 return wr_st;
             }
+            out.result_sha256 = core::sha256_bytes_hex( out_bytes.data(), out_bytes.size() );
+            const Status card_st = write_lesson_session_card_atomic(
+                req, lesson, next_gen, out.result_sha256, out_crc, fname + ".card", out.session_card_path );
+            if ( !card_st.ok() )
+            {
+                static_cast<void>( ::unlink( out.candidate_path.c_str() ) );
+                out.candidate_path.clear();
+                out.exit_code = kTrialExitError;
+                static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
+                                           out.trial_summary.trials_executed ) );
+                return card_st;
+            }
             invoke_post_step_hook( step_hook );
             out.candidate_written = true;
             out.exit_code = kTrialExitOk;
@@ -1067,6 +1201,12 @@ namespace training
         {
             return pre_st;
         }
+        const Status p2_t17_st = io_detail::validate_phase2_curator_trials( req.cfg.phase, lesson );
+        if ( !p2_t17_st.ok() )
+        {
+            out.exit_code = kTrialExitError;
+            return p2_t17_st;
+        }
         const Status start_aud = record_session_start_audit(
             audit_log, audit_sink, lesson.header.lesson_seq, req.cfg.phase, static_cast<uint32_t>( req.mode ),
             lesson.header.base_crc32c, req.base_sha256 );
@@ -1087,6 +1227,7 @@ namespace training
         std::vector<double> session_start_w_curr;
         snapshot_active_w_curr( backend, session_start_w_curr );
 
+        const BgChannels34Snapshot bg34_before = capture_bg_channels_3_4( backend.bg_state() );
         const TrialAuditHook aud_hook { &per_trial_audit_callback, &aud_ctx };
         const Status tst = run_lesson_trials( backend, lesson, tcfg, out.trial_summary, step_hook, &aud_hook );
         if ( !tst.ok() )
@@ -1114,28 +1255,19 @@ namespace training
             return make_status( Errc::BlowUpDetected, "lesson session aborted before sleep" );
         }
 
-        // Control modes (zero, gate0, eval): verify motor slice lock, skip sleep, and do NOT write a candidate.
+        const Status bg34_st = io_detail::verify_phase2_channels_if_applicable( req.cfg.phase, bg34_before, backend );
+        if ( !bg34_st.ok() )
+        {
+            out.abort_reason = AbortReason::AcceptanceGate;
+            out.exit_code = kTrialExitError;
+            static_cast<void>( record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
+                                       out.trial_summary.trials_executed ) );
+            return bg34_st;
+        }
         if ( mode_forbids_weight_change( req.mode ) )
         {
-            invoke_post_step_hook( step_hook );
-            if ( !backend.motor_slice_locked() )
-            {
-                out.abort_reason = AbortReason::AcceptanceGate;
-                out.exit_code = kTrialExitError;
-                (void) record_abort_audit( audit_log, audit_sink, lesson.header.lesson_seq, out.exit_code,
-                                           out.trial_summary.trials_executed );
-                return make_status( Errc::BlowUpDetected, "post-session motor slice lock check failed" );
-            }
-            const Status fl_st = flush_audit_sink_checked( audit_log, audit_sink );
-            if ( !fl_st.ok() )
-            {
-                out.trial_summary.outcome = TrialSessionStatus::AuditWriteFailed;
-                out.trial_summary.exit_code = kTrialExitError;
-                return fl_st;
-            }
-            invoke_post_step_hook( step_hook );
-            out.exit_code = kTrialExitOk;
-            return {};
+            return io_detail::finalize_lesson_control_session(
+                lesson.header.lesson_seq, backend, audit_log, audit_sink, step_hook, out );
         }
 
         return io_detail::finalize_lesson_learning_session(

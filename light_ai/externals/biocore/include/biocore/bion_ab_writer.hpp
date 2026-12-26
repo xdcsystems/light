@@ -38,6 +38,8 @@ namespace biocore
         SeedGenome = 4,
     };
 
+    using BionRenameFn = int ( * )( const char*, const char* ) noexcept;
+
     struct BionAbConfig
     {
         // Must be non-empty, NUL-free and short enough that state_dir + "/slot_X.bion.tmp" fits the writer's 1 KiB path
@@ -48,6 +50,7 @@ namespace biocore
         uint64_t expected_schema_hash = kBioCoreSchemaHashV15;
         uint64_t min_free_margin_bytes = kBionMinFreeMarginBytes;
         bool read_only_slots = false;
+        BionRenameFn rename_fn = nullptr;
     };
 
     struct BionRecoveryResult
@@ -58,6 +61,15 @@ namespace biocore
         uint64_t generation_id = 0uLL;
         std::string loaded_path;
         std::vector<uint8_t> bytes;
+    };
+
+    struct BionQuarantinedSlots
+    {
+        bool moved_slot_a = false;
+        bool moved_slot_b = false;
+        std::string quarantine_dir;
+        std::string slot_a_quarantine_path;
+        std::string slot_b_quarantine_path;
     };
 
     inline namespace BIOCORE_FLAVOUR_NS
@@ -76,6 +88,17 @@ namespace biocore
             // Explicit opt-in for a brand-new state_dir: Errc::Busy if slot_A or slot_B exists, even a corrupt or unreadable one
             // (moving such a file away is the operator's decision, never the writer's).
             Status arm_fresh_state() noexcept;
+
+            // Under .writer.lock, move any existing slot_A.bion / slot_B.bion into quarantine_dir (never deleting or
+            // overwriting existing quarantine files), fsync both directories, and arm fresh state without weakening
+            // write_next_slot()'s strictly-increasing generation_id rule.
+            Status quarantine_existing_slots_and_arm_fresh( const std::string& quarantine_dir,
+                                                            BionQuarantinedSlots& out_moved ) noexcept;
+
+            // Roll back a prior quarantine_existing_slots_and_arm_fresh() while .writer.lock is still held.
+            // Optionally removes remove_written_slot (only when newly written after quarantine) before restoring slots.
+            Status rollback_quarantined_slots( const BionQuarantinedSlots& moved,
+                                               BionSlotId remove_written_slot ) noexcept;
 
             // Atomic A/B write to the inactive slot. Refused with Errc::Failed, slots untouched, until recover_latest() or
             // arm_fresh_state() succeeds (a failed recover_latest() disarms again). Needs a generation_id above the recovered or

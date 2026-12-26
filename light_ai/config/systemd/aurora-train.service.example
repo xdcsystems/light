@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: MIT
+# config/systemd/aurora-train.service.example
+# Systemd unit for running offline BioCore training under aurora-guard (PR-TRAIN-00).
+#
+# Guard process identification (without modifying modules/guard):
+#   training_harness sets its Linux /proc/<pid>/comm to "aurora-train" (12 chars <= 15)
+#   via prctl(PR_SET_NAME) at startup. Pair this unit with the temporary session drop-in
+#   config/systemd/80-aurora-guard-train.conf.example installed at:
+#     /run/systemd/system/aurora-guard.service.d/80-aurora-guard-train.conf
+#   so aurora-guard monitors:
+#     --cgroup-dir=/sys/fs/cgroup/system.slice/aurora-train.service --core-comm=aurora-train
+#
+# Install:
+#   sudo install -m 0644 aurora-train.service.example /etc/systemd/system/aurora-train.service
+#   Create /etc/light_ai/aurora-train.env with session parameters (TRAIN_CONFIG, TRAIN_INPUT_BION,
+#   TRAIN_BASE_CARD, TRAIN_CANDIDATE_DIR, TRAIN_LESSON_FILE, TRAIN_MODE, TRAIN_BASE_CRC32C,
+#   TRAIN_BASE_SHA256, TRAIN_AUDIT_LOG).
+#   sudo systemctl daemon-reload
+
+[Unit]
+Description=Aurora Bio-AI Offline Training Harness (PR-TRAIN-00)
+BindsTo=aurora-guard.service
+After=aurora-guard.service
+Conflicts=light_ai.service light-ai-voice.service
+
+[Service]
+Type=oneshot
+User=light-ai-core
+Group=light-ai
+MemoryMax=1150M
+MemorySwapMax=0
+Restart=no
+TimeoutStopSec=5s
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+EnvironmentFile=/etc/light_ai/aurora-train.env
+ExecStartPre=/usr/bin/sha256sum --check --strict /etc/light_ai/approved_genome.sha256
+ExecStart=/opt/light_ai/bin/training_harness \
+    --config ${TRAIN_CONFIG} \
+    --input ${TRAIN_INPUT_BION} \
+    --base-card ${TRAIN_BASE_CARD} \
+    --candidate-dir ${TRAIN_CANDIDATE_DIR} \
+    --lesson ${TRAIN_LESSON_FILE} \
+    --mode ${TRAIN_MODE} \
+    --base-crc32c ${TRAIN_BASE_CRC32C} \
+    --base-sha256 ${TRAIN_BASE_SHA256} \
+    --audit-log ${TRAIN_AUDIT_LOG} \
+    --guard-shm /light_ai_guard_v1 \
+    --telemetry-shm /light_ai_telemetry_v1
+ReadWritePaths=/var/lib/light_ai/training /var/log/light_ai

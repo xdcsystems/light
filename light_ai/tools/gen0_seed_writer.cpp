@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include <cerrno>
 #include <cstdint>
-#include <cstdio>
-#include <fcntl.h>
 #include <iomanip>
 #include <iostream>
 #include <string>
-#include <string_view>
-#include <unistd.h>
 #include <vector>
 
 #include "biocore/bion_ab_writer.hpp"
@@ -17,127 +12,22 @@
 #include "core/file_io.hpp"
 #include "core/perf_clock.hpp"
 #include "core/status.hpp"
+#include "gen0_seed_card.hpp"
 #include "gen0_seed_cli.hpp"
 #include "platform/audit_file_sink.hpp"
-#include "platform/unique_fd.hpp"
 
 namespace
 {
     using gen0_cli::CliArgs;
+    using gen0_cli::kCardMaxBionVerifyBytes;
     using gen0_cli::kExitError;
     using gen0_cli::kExitOk;
-    constexpr int kMaxEintrRetries = 16;
-    constexpr std::size_t kMaxBionVerifyBytes = 64u * 1024u * 1024u;
-
-    Status write_all_fd( const int fd, const uint8_t* const data, const std::size_t len ) noexcept
-    {
-        std::size_t done = 0u;
-        int eintr_count = 0;
-        while ( done < len )
-        {
-            const ssize_t n = ::write( fd, data + done, len - done );
-            if ( n > 0 )
-            {
-                done += static_cast<std::size_t>( n );
-                eintr_count = 0;
-                continue;
-            }
-            if ( ( n < 0 ) && ( errno == EINTR ) && ( eintr_count < kMaxEintrRetries ) )
-            {
-                ++eintr_count;
-                continue;
-            }
-            const int err = ( n < 0 ) ? errno : EIO;
-            return errno_status( Errc::Failed, "gen0_seed_writer: write failed", err );
-        }
-        return {};
-    }
-
-    Status fsync_dir_of( const std::string_view file_path ) noexcept
-    {
-        const std::size_t slash = file_path.rfind( '/' );
-        const std::string dir_path = ( slash == std::string_view::npos )
-                                         ? std::string( "." )
-                                         : ( ( slash == 0u ) ? std::string( "/" )
-                                                             : std::string( file_path.substr( 0u, slash ) ) );
-        const light_ai::platform::UniqueFd dfd( ::open( dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC ) );
-        if ( !dfd )
-        {
-            return errno_status( Errc::Failed, "gen0_seed_writer: open parent dir failed", errno );
-        }
-        for ( int i = 0; i < kMaxEintrRetries; ++i )
-        {
-            if ( ::fsync( dfd.get() ) == 0 )
-            {
-                return {};
-            }
-            if ( errno != EINTR )
-            {
-                return errno_status( Errc::Failed, "gen0_seed_writer: fsync parent dir failed", errno );
-            }
-        }
-        return errno_status( Errc::Failed, "gen0_seed_writer: fsync parent dir interrupted", EINTR );
-    }
-
-    Status fdatasync_fd_retry( const int fd ) noexcept
-    {
-        for ( int i = 0; i < kMaxEintrRetries; ++i )
-        {
-            if ( ::fdatasync( fd ) == 0 )
-            {
-                return {};
-            }
-            if ( errno != EINTR )
-            {
-                return errno_status( Errc::Failed, "gen0_seed_writer: fdatasync failed", errno );
-            }
-        }
-        return errno_status( Errc::Failed, "gen0_seed_writer: fdatasync interrupted", EINTR );
-    }
-
-    Status write_file_atomic( const std::string& path, const std::vector<uint8_t>& bytes ) noexcept
-    {
-        const std::string tmp_path = path + ".tmp." + std::to_string( static_cast<long>( ::getpid() ) );
-        light_ai::platform::UniqueFd fd(
-            ::open( tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644 ) );
-        if ( !fd )
-        {
-            return errno_status( Errc::Failed, "gen0_seed_writer: open temp file failed", errno );
-        }
-        const Status wr_st = write_all_fd( fd.get(), bytes.data(), bytes.size() );
-        if ( !wr_st.ok() )
-        {
-            fd.reset();
-            (void)::unlink( tmp_path.c_str() );
-            return wr_st;
-        }
-        const Status sync_st = fdatasync_fd_retry( fd.get() );
-        if ( !sync_st.ok() )
-        {
-            fd.reset();
-            (void)::unlink( tmp_path.c_str() );
-            return sync_st;
-        }
-        const int close_rc = fd.close_checked();
-        if ( close_rc != 0 )
-        {
-            const int close_err = errno;
-            (void)::unlink( tmp_path.c_str() );
-            return errno_status( Errc::Failed, "gen0_seed_writer: close failed", close_err );
-        }
-        if ( ::rename( tmp_path.c_str(), path.c_str() ) != 0 )
-        {
-            const int err = errno;
-            (void)::unlink( tmp_path.c_str() );
-            return errno_status( Errc::Failed, "gen0_seed_writer: rename failed", err );
-        }
-        return fsync_dir_of( path );
-    }
 
     void print_usage()
     {
         std::cerr << "Usage: gen0_seed_writer --out <path.bion> [options]\n"
                   << "       gen0_seed_writer --verify-only <path.bion>\n"
+                  << "       gen0_seed_writer --emit-card-existing <path.bion> --card <path.card> [build options]\n"
                   << "Options:\n"
                   << "  --seed <u64>              Deterministic SplitMix64 seed (dec or 0x hex, default 0)\n"
                   << "  --neurons <u16>           Active neurons [1..384] (default 256)\n"
@@ -145,6 +35,7 @@ namespace
                   << "  --synapses <u16>          Active synapses [0..16384] (default 1024)\n"
                   << "  --min-delay <u16>         Min axonal delay ticks (default 10)\n"
                   << "  --timestamp-ns <u64>      UTC timestamp ns (default 0 for deterministic output)\n"
+                  << "  --card <path.card>        Write atomic T19 gen-0 session card\n"
                   << "  --verify                  Re-read and verify written file from disk\n"
                   << "  --ab-dir <dir>            Also seed a fresh BionAbWriter state_dir (slot_A.bion)\n"
                   << "  --audit-log <path>        Append durable Gen0SeedWrite record to core audit log\n"
@@ -193,7 +84,8 @@ namespace
     int run_verify_only( const std::string& path )
     {
         std::vector<uint8_t> disk_bytes;
-        const Status rd_st = core::read_file_bytes( path, disk_bytes, sizeof( bion::HeaderV15 ), kMaxBionVerifyBytes );
+        const Status rd_st =
+            core::read_file_bytes( path, disk_bytes, sizeof( bion::HeaderV15 ), kCardMaxBionVerifyBytes );
         if ( !rd_st.ok() )
         {
             std::cerr << "gen0_seed_writer: read failed: " << rd_st.what() << "\n";
@@ -211,6 +103,22 @@ namespace
                   << " comps=" << info.active_compartments << " syn=" << info.active_synapses << " crc32c=0x"
                   << std::hex << std::setw( 8 ) << std::setfill( '0' ) << info.total_file_crc32c << " digest=0x"
                   << std::setw( 16 ) << info.state_digest << std::dec << "\n";
+        return kExitOk;
+    }
+
+    int run_emit_card_existing( const CliArgs& args )
+    {
+        biocore::Gen0SeedResult info {};
+        const Status est = gen0_cli::emit_gen0_card_for_existing_file(
+            args.cfg, args.emit_card_existing_path, args.card_path, info );
+        if ( !est.ok() )
+        {
+            std::cerr << "gen0_seed_writer: emit-card-existing failed: " << est.what() << "\n";
+            return kExitError;
+        }
+        std::cout << "OK card path=" << args.card_path << " existing=" << args.emit_card_existing_path
+                  << " seed=" << args.cfg.seed << " bytes=" << info.file_bytes << " crc32c=0x" << std::hex
+                  << std::setw( 8 ) << std::setfill( '0' ) << info.total_file_crc32c << std::dec << "\n";
         return kExitOk;
     }
 
@@ -236,11 +144,21 @@ namespace
                 return kExitError;
             }
         }
-        const Status wr_st = write_file_atomic( args.out_path, bion_bytes );
+        const Status wr_st = gen0_cli::write_bytes_atomic( args.out_path, bion_bytes.data(), bion_bytes.size() );
         if ( !wr_st.ok() )
         {
             std::cerr << "gen0_seed_writer: atomic write failed: " << wr_st.what() << "\n";
             return kExitError;
+        }
+        if ( args.seen_card )
+        {
+            const Status card_st =
+                gen0_cli::write_gen0_session_card_atomic( args.cfg, bion_bytes, info, args.card_path );
+            if ( !card_st.ok() )
+            {
+                std::cerr << "gen0_seed_writer: card write failed: " << card_st.what() << "\n";
+                return kExitError;
+            }
         }
         if ( args.seen_ab_dir )
         {
@@ -301,6 +219,10 @@ int main( const int argc, char* const* const argv )
     if ( args.seen_verify_only )
     {
         return run_verify_only( args.verify_only_path );
+    }
+    if ( args.seen_emit_card_existing )
+    {
+        return run_emit_card_existing( args );
     }
     return run_write_gen0( args );
 }

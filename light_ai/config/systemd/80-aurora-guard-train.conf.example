@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# config/systemd/80-aurora-guard-train.conf.example
+#
+# Systemd drop-in example for aurora-guard.service during offline training sessions (T15/T22).
+# Copy to /etc/systemd/system/aurora-guard.service.d/80-aurora-guard-train.conf ONLY when
+# switching from live light_ai.service to offline aurora-train.service (mutually exclusive).
+#
+# Why this drop-in is needed without modifying modules/guard:
+#   - training_harness calls prctl(PR_SET_NAME, "aurora-train") at startup (12 chars, <= 15-char
+#     Linux TASK_COMM_LEN-1 limit, whereas "training_harness" is 16 chars and would be truncated).
+#   - Clearing ExecStart= and specifying the training cgroup + comm switches aurora-guard from
+#     monitoring light_ai.service to monitoring aurora-train.service with the same thermal/RAM/NPU
+#     protection limits, while preserving $AURORA_GUARD_EXTRA_ARGS for host signal flags.
+
+[Service]
+ExecStart=
+ExecStart=/opt/light_ai/bin/aurora-guard \
+    --config /etc/light_ai/guard_limits.ini \
+    --cgroup-dir /sys/fs/cgroup/system.slice/aurora-train.service \
+    --core-comm aurora-train \
+    $AURORA_GUARD_EXTRA_ARGS

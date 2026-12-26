@@ -266,7 +266,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'a' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
 
         biocore::CpuNeonFp64Backend backend;
         CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
@@ -371,6 +371,7 @@ namespace
         req.cfg = cfg;
         req.mode = training::TrialMode::Lesson;
         req.base_sha256 = sha;
+        req.lesson_sha256 = sha;
         req.candidate_dir = tmp_dir.string();
         training::LessonHarnessResult res {};
         const Status hst =
@@ -427,7 +428,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'b' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
         const training::Lesson lesson = build_p4_lesson( t, seed_crc, sha );
 
         const std::string gname = "/light_ai_p4_guard_" + std::to_string( static_cast<long>( ::getpid() ) );
@@ -694,9 +695,11 @@ namespace
         const uint64_t pubs_before_export = ctx.publish_count;
 
         std::string cand_path;
+        const std::string seed_sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
         const Status fst = training::export_phase0_candidate_and_finalize(
             tmp_dir.string(), aud_path, cfg, 0uLL, backend, &audit_log, &audit_sink, audit_log, audit_sink,
-            ctx, &hook, cand_path );
+            ctx, &hook, cand_path, seed_sha, seed_crc );
         CHECK( t, fst.ok() );
         CHECK( t, obs.seen_done );
         CHECK( t, obs.candidate_existed_at_done );
@@ -911,9 +914,11 @@ namespace
         const training::TrialStepHook pre_exp_hook { &phase0_sleep_should_stop, &pre_exp_ctx, nullptr, nullptr,
                                                      nullptr, nullptr };
         std::string cand_path;
+        const std::string seed_sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
         const Status est = training::export_phase0_candidate_and_finalize(
             tmp_dir.string(), audit_path, cfg, 0uLL, backend, &audit_log, &sink, audit_log, sink, gctx,
-            &pre_exp_hook, cand_path );
+            &pre_exp_hook, cand_path, seed_sha, seed_crc );
         CHECK_EQ( t, est.code(), Errc::Lost );
         CHECK( t, cand_path.empty() );
         CHECK( t, !std::filesystem::exists( tmp_dir / training::build_phase0_candidate_filename( 1uLL ) ) );

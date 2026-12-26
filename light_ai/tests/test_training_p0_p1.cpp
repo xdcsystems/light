@@ -516,6 +516,7 @@ namespace
                                         light_ai::platform::AuditFileSink& sink )
     {
         training::LessonHarnessRequest req = base_req;
+        req.lesson_sha256 = sha;
         for ( const training::TrialMode m : { training::TrialMode::Lesson, training::TrialMode::Shuffled } )
         {
             CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
@@ -599,7 +600,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'b' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
 
         biocore::CpuNeonFp64Backend backend;
         CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
@@ -749,7 +750,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'd' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
 
         training::Lesson lesson {};
         CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
@@ -827,7 +828,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'e' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
 
         training::Lesson lesson {};
         CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
@@ -929,7 +930,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'f' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
         training::Lesson lesson {};
         CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
 
@@ -980,7 +981,7 @@ namespace
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
         const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
-        const std::string sha( 64u, 'f' );
+        const std::string sha = core::sha256_bytes_hex( seed_bytes.data(), seed_bytes.size() );
         training::Lesson lesson {};
         CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
 

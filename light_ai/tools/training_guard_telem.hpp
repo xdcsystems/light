@@ -651,6 +651,38 @@ namespace training
 
     // Phase 0 post-session export, audit close, and terminal telemetry publish (B2/B3):
     // publishes Done/Aborted strictly AFTER candidate write and audit sink close.
+    inline Status write_phase0_session_card_atomic( const std::string& candidate_dir,
+                                                    const std::string& candidate_filename,
+                                                    const uint64_t base_gen,
+                                                    const uint64_t next_gen,
+                                                    const std::string& base_sha256,
+                                                    const uint32_t base_crc32c,
+                                                    const std::vector<uint8_t>& out_bytes,
+                                                    const uint32_t out_crc,
+                                                    std::string& out_card_path )
+    {
+        if ( !is_valid_sha256_hex( base_sha256 ) )
+        {
+            return make_status( Errc::Invalid, "phase0 session card requires valid base_sha256" );
+        }
+        SessionCard card {};
+        card.format = kSessionCardFormatVersion;
+        card.kind = SessionCardKind::Session;
+        card.phase = 0u;
+        card.mode = "phase0";
+        card.seed = 0uLL;
+        card.base_generation = base_gen;
+        card.result_generation = next_gen;
+        card.base_sha256 = base_sha256;
+        card.base_crc32c = base_crc32c;
+        card.lesson_sha256 = "none";
+        card.result_sha256 = core::sha256_bytes_hex( out_bytes.data(), out_bytes.size() );
+        card.result_crc32c = out_crc;
+        const std::string text = format_session_card( card );
+        return write_candidate_atomic( candidate_dir, candidate_filename + ".card",
+                                       reinterpret_cast<const uint8_t*>( text.data() ), text.size(), out_card_path );
+    }
+
     inline Status export_phase0_candidate_and_finalize( const std::string& candidate_dir,
                                                         const std::string& audit_path,
                                                         const TrainingConfig& cfg,
@@ -662,20 +694,23 @@ namespace training
                                                         light_ai::platform::AuditFileSink& audit_sink,
                                                         SessionGuardContext& guard_ctx,
                                                         const TrialStepHook* const step_hook,
-                                                        std::string& out_cand_path )
+                                                        std::string& out_cand_path,
+                                                        const std::string& base_sha256 = {},
+                                                        const uint32_t base_crc32c = 0u,
+                                                        std::string* const out_card_path = nullptr )
     {
         invoke_post_step_hook( step_hook );
         if ( invoke_step_stop_hook( step_hook ) )
         {
             (void) record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitSignalStop, 0u );
-            (void) finalize_audit_sink_file( audit_path, audit_log, audit_sink );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
             finalize_session_telemetry( guard_ctx, false );
             return make_status( Errc::Lost, "signal stop before candidate export" );
         }
         if ( base_gen == std::numeric_limits<uint64_t>::max() )
         {
-            (void) record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u );
-            (void) finalize_audit_sink_file( audit_path, audit_log, audit_sink );
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
             finalize_session_telemetry( guard_ctx, false );
             return make_status( Errc::Invalid, "generation_id overflow" );
         }
@@ -685,8 +720,8 @@ namespace training
         const Status xst = export_bion_v15_checked( backend, cfg.ion_drift_limit, next_gen, now_ns, out_bytes );
         if ( !xst.ok() )
         {
-            (void) record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u );
-            (void) finalize_audit_sink_file( audit_path, audit_log, audit_sink );
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
             finalize_session_telemetry( guard_ctx, false );
             return xst;
         }
@@ -695,19 +730,36 @@ namespace training
         const Status ck_st = record_checkpoint_saved_audit( log_ptr, sink_ptr, now_ns, next_gen, 0uLL, out_crc );
         if ( !ck_st.ok() )
         {
-            (void) finalize_audit_sink_file( audit_path, audit_log, audit_sink );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
             finalize_session_telemetry( guard_ctx, false );
             return ck_st;
         }
         invoke_post_step_hook( step_hook );
-        const Status wst = write_candidate_atomic(
-            candidate_dir, build_phase0_candidate_filename( next_gen ), out_bytes.data(), out_bytes.size(), out_cand_path );
+        const std::string cand_fname = build_phase0_candidate_filename( next_gen );
+        const Status wst =
+            write_candidate_atomic( candidate_dir, cand_fname, out_bytes.data(), out_bytes.size(), out_cand_path );
         if ( !wst.ok() )
         {
-            (void) record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u );
-            (void) finalize_audit_sink_file( audit_path, audit_log, audit_sink );
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
             finalize_session_telemetry( guard_ctx, false );
             return wst;
+        }
+        std::string card_path;
+        const Status card_st = write_phase0_session_card_atomic(
+            candidate_dir, cand_fname, base_gen, next_gen, base_sha256, base_crc32c, out_bytes, out_crc, card_path );
+        if ( !card_st.ok() )
+        {
+            static_cast<void>( ::unlink( out_cand_path.c_str() ) );
+            out_cand_path.clear();
+            static_cast<void>( record_abort_audit( log_ptr, sink_ptr, 0uLL, kTrialExitError, 0u ) );
+            static_cast<void>( finalize_audit_sink_file( audit_path, audit_log, audit_sink ) );
+            finalize_session_telemetry( guard_ctx, false );
+            return card_st;
+        }
+        if ( out_card_path != nullptr )
+        {
+            *out_card_path = card_path;
         }
         invoke_post_step_hook( step_hook );
         const Status ast = finalize_audit_sink_file( audit_path, audit_log, audit_sink );

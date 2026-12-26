@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // tools/training_harness.cpp
-// Standalone Phase 0 (homeostasis) and Lesson v1 (Phase 1 / Phase 2 eval) offline training CLI.
-// Writes candidates atomically to --candidate-dir (never writes A/B slots).
+// Standalone Phase 0 (homeostasis), Lesson v1 (Phase 1 / Phase 2 eval), and --promote CLI.
+// Training runs write candidates + session cards atomically to --candidate-dir (never A/B slots).
+// Only explicit --promote with operator-verified SHA-256 writes to inactive A/B slots (T16).
 
 #include <cstdint>
 #include <iostream>
@@ -17,13 +18,17 @@
 #include "core/file_io.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/perf_clock.hpp"
+#include "core/sha256.hpp"
 #include "core/status.hpp"
 #include "platform/audit_file_sink.hpp"
-#include "training/lesson_format.hpp"
 #include "sys/guard_shm_reader.hpp"
+#include "training/lesson_format.hpp"
 #include "training_guard_telem.hpp"
+#include "training_harness_cli.hpp"
 #include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
+#include "training_promote.hpp"
+#include "training_session_card.hpp"
 #include "training_trial.hpp"
 
 namespace
@@ -32,129 +37,46 @@ namespace
     constexpr int kExitError = 1;
     constexpr int kExitUsage = 2;
 
-    struct CliArgs
-    {
-        std::string check_lesson_path;
-        std::string config_path;
-        std::string input_bion;
-        std::string candidate_dir;
-        std::string lesson_path;
-        std::string mode_str;
-        std::string base_sha256;
-        std::string audit_path;
-        std::string guard_shm;
-        std::string telemetry_shm;
-        bool has_base_crc32c = false;
-        uint32_t base_crc32c = 0u;
-        uint32_t target_ticks_override = 0u;
-    };
+    using CliArgs = training::TrainingCliArgs;
 
     void print_usage()
     {
         std::cerr << "Usage:\n"
                   << "  training_harness --check-lesson <lesson_file>\n"
-                  << "  training_harness --config <ini> --input <gen.bion> [--candidate-dir <dir>] "
-                  << "[--lesson <file>] [--mode lesson|shuffled|zero|gate0|eval] "
+                  << "  training_harness --promote <candidate.bion> --expected-sha256 <64hex> --slot-dir <dir> "
+                  << "[--quarantine-slots <dir>] [--session-card <card>] [--emmc-backup-dir <dir>] "
+                  << "[--allow-fresh-slots] [--audit-log <path>]\n"
+                  << "  training_harness --config <ini> --input <gen.bion> --base-card <card> "
+                  << "[--candidate-dir <dir>] [--lesson <file>] [--mode lesson|shuffled|zero|gate0|eval] "
                   << "[--base-crc32c <8hex>] [--base-sha256 <64hex>] [--audit-log <path>] "
                   << "[--guard-shm <name>] [--telemetry-shm <name|none>] [--target-ticks <N>]\n";
     }
 
-    bool consume_path_option( const std::string_view arg, const char* const val, CliArgs& out )
+    int run_promote_cli( const CliArgs& cli )
     {
-        if ( arg == "--check-lesson" )
+        training::PromoteRequest req {};
+        req.candidate_path = cli.promote_candidate_path;
+        req.expected_sha256 = cli.expected_sha256;
+        req.slot_dir = cli.slot_dir;
+        req.quarantine_slots_dir = cli.quarantine_slots_dir;
+        req.session_card_path = cli.session_card_path;
+        req.emmc_backup_dir = cli.emmc_backup_dir;
+        req.audit_path = cli.audit_path;
+        req.allow_fresh_slots = cli.allow_fresh_slots;
+        training::PromoteResult res {};
+        const Status pst = training::promote_candidate_to_slot( req, res );
+        if ( !pst.ok() )
         {
-            out.check_lesson_path = val;
-            return true;
-        }
-        if ( arg == "--config" )
-        {
-            out.config_path = val;
-            return true;
-        }
-        if ( arg == "--input" )
-        {
-            out.input_bion = val;
-            return true;
-        }
-        if ( arg == "--candidate-dir" )
-        {
-            out.candidate_dir = val;
-            return true;
-        }
-        if ( arg == "--lesson" )
-        {
-            out.lesson_path = val;
-            return true;
-        }
-        if ( arg == "--audit-log" )
-        {
-            out.audit_path = val;
-            return true;
-        }
-        if ( arg == "--guard-shm" )
-        {
-            out.guard_shm = val;
-            return true;
-        }
-        if ( arg == "--telemetry-shm" )
-        {
-            out.telemetry_shm = val;
-            return true;
-        }
-        return false;
-    }
-
-    bool consume_cli_option( const int argc, const char* const* const argv, int& idx, CliArgs& out )
-    {
-        const std::string_view arg( argv[idx] );
-        if ( ( idx + 1 ) >= argc )
-        {
-            return false;
-        }
-        const char* const val = argv[++idx];
-        if ( consume_path_option( arg, val, out ) )
-        {
-            return true;
-        }
-        if ( arg == "--mode" )
-        {
-            out.mode_str = val;
-            return true;
-        }
-        if ( arg == "--base-crc32c" )
-        {
-            out.has_base_crc32c = true;
-            return training::parse_hex_u32_exact( val, out.base_crc32c );
-        }
-        if ( arg == "--base-sha256" )
-        {
-            out.base_sha256 = val;
-            return true;
-        }
-        if ( arg == "--target-ticks" )
-        {
-            return training::parse_u32_strict( val, out.target_ticks_override ) && ( out.target_ticks_override != 0u );
-        }
-        return false;
-    }
-
-    bool parse_cli( const int argc, const char* const* const argv, CliArgs& out )
-    {
-        for ( int i = 1; i < argc; ++i )
-        {
-            if ( !consume_cli_option( argc, argv, i, out ) )
+            std::cerr << "training_harness: promote error: " << pst.what() << "\n";
+            if ( res.rollback_failed )
             {
-                return false;
+                std::cerr << "training_harness: CRITICAL: rollback failed; quarantined slots remain at: "
+                          << res.rollback_quarantine_paths << "\n";
             }
+            return kExitError;
         }
-        if ( !out.check_lesson_path.empty() )
-        {
-            return out.config_path.empty() && out.input_bion.empty() && out.candidate_dir.empty() &&
-                   out.lesson_path.empty() && out.mode_str.empty() && out.base_sha256.empty() &&
-                   out.audit_path.empty() && out.guard_shm.empty() && out.telemetry_shm.empty() &&
-                   !out.has_base_crc32c && ( out.target_ticks_override == 0u );
-        }
-        return !out.config_path.empty() && !out.input_bion.empty();
+        std::cout << training::format_promote_ok_line( res ) << "\n";
+        return kExitOk;
     }
 
     Status open_audit_sink_if_needed( const std::string& audit_path,
@@ -294,7 +216,9 @@ namespace
         return backend.import_bion_v15( input_bytes.data(), input_bytes.size() );
     }
 
-    int validate_phase0_cli_flags( const CliArgs& cli, const std::vector<uint8_t>& input_bytes )
+    int validate_phase0_cli_flags( const CliArgs& cli,
+                                   const std::vector<uint8_t>& input_bytes,
+                                   training::SessionCard& out_base_card )
     {
         if ( !cli.lesson_path.empty() || !cli.mode_str.empty() )
         {
@@ -306,15 +230,17 @@ namespace
             std::cerr << "training_harness: Phase 0 requires --candidate-dir\n";
             return kExitError;
         }
-        const Status vst = training::verify_base_genome_phase0( input_bytes, cli.has_base_crc32c, cli.base_crc32c );
+        const Status vst =
+            training::verify_base_genome_phase0( input_bytes, cli.has_base_crc32c, cli.base_crc32c, cli.base_sha256 );
         if ( !vst.ok() )
         {
             std::cerr << "training_harness: base genome check failed: " << vst.what() << "\n";
             return kExitError;
         }
-        if ( !cli.base_sha256.empty() && !training::is_valid_sha256_hex( cli.base_sha256 ) )
+        const Status cst = training::verify_genome_bytes_against_card( cli.base_card_path, input_bytes, out_base_card );
+        if ( !cst.ok() )
         {
-            std::cerr << "training_harness: invalid --base-sha256 hex\n";
+            std::cerr << "training_harness: base session card check failed: " << cst.what() << "\n";
             return kExitError;
         }
         return kExitOk;
@@ -344,15 +270,16 @@ namespace
                         core::AuditLog& audit_log,
                         light_ai::platform::AuditFileSink& audit_sink )
     {
-        const int vrc = validate_phase0_cli_flags( cli, input_bytes );
+        training::SessionCard base_card {};
+        const int vrc = validate_phase0_cli_flags( cli, input_bytes, base_card );
         if ( vrc != kExitOk )
         {
             return vrc;
         }
         core::AuditLog* const log_ptr = cli.audit_path.empty() ? nullptr : &audit_log;
         light_ai::platform::AuditFileSink* const sink_ptr = cli.audit_path.empty() ? nullptr : &audit_sink;
-        const Status aud_st =
-            training::record_session_start_audit( log_ptr, sink_ptr, 0uLL, 0u, 0u, cli.base_crc32c, cli.base_sha256 );
+        const Status aud_st = training::record_session_start_audit(
+            log_ptr, sink_ptr, 0uLL, 0u, 0u, cli.base_crc32c, base_card.result_sha256 );
         if ( !aud_st.ok() )
         {
             std::cerr << "training_harness: audit error: " << aud_st.what() << "\n";
@@ -393,9 +320,10 @@ namespace
             return rc;
         }
         std::string cand_path;
+        std::string card_path;
         const Status cst = training::export_phase0_candidate_and_finalize(
-            cli.candidate_dir, cli.audit_path, cfg, base_gen, backend, log_ptr, sink_ptr,
-            audit_log, audit_sink, guard_ctx, &step_hook, cand_path );
+            cli.candidate_dir, cli.audit_path, cfg, base_gen, backend, log_ptr, sink_ptr, audit_log, audit_sink,
+            guard_ctx, &step_hook, cand_path, base_card.result_sha256, cli.base_crc32c, &card_path );
         if ( !cst.ok() )
         {
             if ( cst.code() == Errc::Lost )
@@ -412,7 +340,7 @@ namespace
                   << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
                   << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
                   << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx )
-                  << " candidate=" << cand_path << "\n";
+                  << " candidate=" << cand_path << " card=" << card_path << "\n";
         return kExitOk;
     }
 
@@ -461,6 +389,10 @@ namespace
         req.mode = mode;
         req.base_generation_id = base_gen;
         req.base_sha256 = cli.base_sha256;
+        req.base_card_path = cli.base_card_path;
+        req.require_base_card = true;
+        req.lesson_sha256 = core::sha256_bytes_hex(
+            reinterpret_cast<const uint8_t*>( lesson_text.data() ), lesson_text.size() );
         req.candidate_dir = cli.candidate_dir;
         req.has_cli_crc32c = cli.has_base_crc32c;
         req.cli_crc32c = cli.base_crc32c;
@@ -492,15 +424,21 @@ namespace
                   << " no_resp=" << res.trial_summary.no_response_count << " sleep=" << res.sleep_cycles_completed
                   << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
                   << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
-                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx ) << "\n";
+                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx );
+        if ( res.candidate_written )
+        {
+            std::cout << " candidate=" << res.candidate_path << " card=" << res.session_card_path;
+        }
+        std::cout << "\n";
         return kExitOk;
     }
 }  // namespace
 
 int main( const int argc, char* const* const argv )
 {
+    training::set_training_process_comm();
     CliArgs cli {};
-    if ( !parse_cli( argc, argv, cli ) )
+    if ( !training::parse_training_cli( argc, argv, cli ) )
     {
         print_usage();
         return kExitUsage;
@@ -516,6 +454,10 @@ int main( const int argc, char* const* const argv )
         }
         std::cout << line << "\n";
         return kExitOk;
+    }
+    if ( !cli.promote_candidate_path.empty() )
+    {
+        return run_promote_cli( cli );
     }
 
     training::SignalStopGuard sig_guard;

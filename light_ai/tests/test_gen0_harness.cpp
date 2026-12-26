@@ -17,7 +17,9 @@
 #include "biocore/social_reward_bridge.hpp"
 #include "core/audit_log.hpp"
 #include "core/ipc_contracts.hpp"
+#include "gen0_seed_card.hpp"
 #include "gen0_seed_cli.hpp"
+#include "training_session_card.hpp"
 #include "check.hpp"
 #include "suites.hpp"
 
@@ -406,6 +408,114 @@ namespace
         CHECK( t, !gen0_cli::valid_dir_path( std::string_view( "a\0b", 3u ) ) );
         CHECK( t, gen0_cli::valid_dir_path( "/tmp/ab/" ) );
     }
+    void check_gen0_card_cli_rules( TestRun& t )
+    {
+        {
+            gen0_cli::CliArgs args {};
+            std::string err;
+            CHECK_EQ( t,
+                      run_gen0_cli_case( { "--out", "/tmp/g.bion", "--card", "/tmp/g.bion.card" }, args, err ),
+                      gen0_cli::kExitOk );
+            CHECK( t, args.seen_card );
+            CHECK_EQ( t, args.card_path, std::string( "/tmp/g.bion.card" ) );
+        }
+        {
+            gen0_cli::CliArgs args {};
+            std::string err;
+            CHECK_EQ( t,
+                      run_gen0_cli_case( { "--emit-card-existing", "/tmp/g.bion", "--card", "/tmp/g.bion.card",
+                                           "--seed", "42" },
+                                         args, err ),
+                      gen0_cli::kExitOk );
+            CHECK( t, args.seen_emit_card_existing );
+        }
+        {
+            gen0_cli::CliArgs args {};
+            std::string err;
+            CHECK_EQ( t, run_gen0_cli_case( { "--emit-card-existing", "/tmp/g.bion" }, args, err ),
+                      gen0_cli::kExitBadCli );
+        }
+        {
+            gen0_cli::CliArgs args {};
+            std::string err;
+            CHECK_EQ( t,
+                      run_gen0_cli_case( { "--emit-card-existing", "/tmp/g.bion", "--card", "/tmp/g.card",
+                                           "--out", "/tmp/other.bion" },
+                                         args, err ),
+                      gen0_cli::kExitBadCli );
+        }
+        {
+            gen0_cli::CliArgs args {};
+            std::string err;
+            CHECK_EQ( t,
+                      run_gen0_cli_case( { "--verify-only", "/tmp/g.bion", "--card", "/tmp/g.card" }, args, err ),
+                      gen0_cli::kExitBadCli );
+        }
+    }
+
+    void check_gen0_card_t19_and_existing_mode( TestRun& t )
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ( "aurora_gen0_card_b1_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+        std::filesystem::create_directories( dir, ec );
+
+        biocore::Gen0SeedConfig cfg {};
+        cfg.seed = 0x123456789ABCDEF0uLL;
+        cfg.timestamp_utc_ns = 1700000000000000000uLL;
+        cfg.active_neurons = 32u;
+        cfg.comps_per_neuron = 3u;
+        cfg.active_synapses = 64u;
+        std::vector<uint8_t> bion_bytes;
+        biocore::Gen0SeedResult info {};
+        CHECK( t, biocore::build_gen0_seed_bion( cfg, bion_bytes, info ).ok() );
+
+        const std::string bion_path = ( dir / "gen0.bion" ).string();
+        const std::string card_path = ( dir / "gen0.bion.card" ).string();
+        CHECK( t, gen0_cli::write_bytes_atomic( bion_path, bion_bytes.data(), bion_bytes.size() ).ok() );
+        CHECK( t, gen0_cli::write_gen0_session_card_atomic( cfg, bion_bytes, info, card_path ).ok() );
+
+        training::SessionCard verified {};
+        CHECK( t, training::verify_genome_bytes_against_card( card_path, bion_bytes, verified ).ok() );
+        CHECK_EQ( t, static_cast<int>( verified.kind ), static_cast<int>( training::SessionCardKind::Gen0 ) );
+        CHECK_EQ( t, verified.result_generation, 0uLL );
+        CHECK_EQ( t, verified.gen0_seed, cfg.seed );
+        CHECK_EQ( t, verified.gen0_neurons, static_cast<uint32_t>( info.active_neurons ) );
+        CHECK_EQ( t, verified.gen0_compartments, static_cast<uint32_t>( info.active_compartments ) );
+        CHECK_EQ( t, verified.gen0_synapses, static_cast<uint32_t>( info.active_synapses ) );
+        CHECK_EQ( t, verified.gen0_timestamp_ns, cfg.timestamp_utc_ns );
+
+        biocore::Gen0SeedResult zero_syn_info = info;
+        zero_syn_info.active_synapses = 0u;
+        std::string ignored_text;
+        CHECK_EQ( t, gen0_cli::format_gen0_session_card( cfg, bion_bytes, zero_syn_info, ignored_text ).code(),
+                  Errc::Invalid );
+
+        const std::string existing_card_path = ( dir / "existing.card" ).string();
+        biocore::Gen0SeedResult emitted_info {};
+        CHECK( t, gen0_cli::emit_gen0_card_for_existing_file( cfg, bion_path, existing_card_path, emitted_info ).ok() );
+        training::SessionCard verified_existing {};
+        CHECK( t, training::verify_genome_bytes_against_card( existing_card_path, bion_bytes, verified_existing ).ok() );
+
+        biocore::Gen0SeedConfig wrong_cfg = cfg;
+        wrong_cfg.seed += 1uLL;
+        const std::string bad_seed_card = ( dir / "bad_seed.card" ).string();
+        CHECK_EQ( t, gen0_cli::emit_gen0_card_for_existing_file( wrong_cfg, bion_path, bad_seed_card, emitted_info ).code(),
+                  Errc::Invalid );
+        CHECK( t, !std::filesystem::exists( bad_seed_card, ec ) );
+
+        std::vector<uint8_t> tampered = bion_bytes;
+        tampered.back() ^= 0x01u;
+        const std::string tampered_path = ( dir / "tampered.bion" ).string();
+        const std::string tampered_card = ( dir / "tampered.card" ).string();
+        CHECK( t, gen0_cli::write_bytes_atomic( tampered_path, tampered.data(), tampered.size() ).ok() );
+        CHECK_EQ( t, gen0_cli::emit_gen0_card_for_existing_file( cfg, tampered_path, tampered_card, emitted_info ).code(),
+                  Errc::Invalid );
+        CHECK( t, !std::filesystem::exists( tampered_card, ec ) );
+
+        std::filesystem::remove_all( dir, ec );
+    }
 }  // namespace
 
 void test_gen0_harness( TestRun& t )
@@ -415,4 +525,6 @@ void test_gen0_harness( TestRun& t )
     check_bounded_drain_and_cumulative_clamp( t );
     check_gen0_seed_roundtrip_and_ab_recovery( t );
     check_gen0_cli_fail_closed( t );
+    check_gen0_card_cli_rules( t );
+    check_gen0_card_t19_and_existing_mode( t );
 }

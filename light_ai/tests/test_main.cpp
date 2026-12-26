@@ -142,6 +142,7 @@ int main( int argc, char** argv )
         { "training_p0_p1", &test_training_p0_p1 },
         { "training_p2_curator", &test_training_p2_curator },
         { "training_guard_telem", &test_training_guard_telem },
+        { "training_promote_card", &test_training_promote_card },
         { "telemetry", &test_telemetry },
         { "mpp_clip_encoder", &test_mpp_clip_encoder },
         { "sqlite", &test_sqlite },
