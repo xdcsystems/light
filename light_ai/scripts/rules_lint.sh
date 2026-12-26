@@ -2,7 +2,7 @@
 # rules_lint.sh: the project rules that clang-tidy cannot see (AST matchers have no #include), part of the tidy
 # gate (scripts/tidy_run.sh runs it after its self-test; #93). Stdlib python, the whole tree, well under 1 s.
 # Usage: bash scripts/rules_lint.sh [root]   (default: the project root; the self-test passes tests/tidy_probe/lint)
-# Scans first-party C++ sources/headers under src/, include/, tests/, modules/{telemetry,curiosity,seed_evolve}/,
+# Scans first-party C++ sources/headers under src/, include/, tests/, modules/{telemetry,curiosity,seed_evolve,guard}/,
 # modules/**/*.hpp (except modules/piper_worker/), and externals/biocore/{include,src}/, skipping tests/tidy_probe/,
 # externals/biocore/third_party/, externals/inih/, externals/opencl_headers/, and kernels/.
 # Also enforces:
@@ -189,7 +189,7 @@ def list_text_files_for_u7():
 files = 0
 HEADERS = (".hpp", ".h")
 SOURCES = (".cpp",) + HEADERS
-FIRST_PARTY_MODS = ("telemetry", "curiosity", "seed_evolve")
+FIRST_PARTY_MODS = ("telemetry", "curiosity", "seed_evolve", "guard")
 
 for top, suffixes in (("src", SOURCES), ("include", SOURCES), ("tests", SOURCES)):
     base = os.path.join(root, top)

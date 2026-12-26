@@ -66,11 +66,11 @@ for arg in ${TIDY_FILES:-}; do
     tests/*/*) f="" ;;
     tests/*.cpp) ;;
     tools/*.cpp) ;;
-    modules/telemetry/*.cpp|modules/curiosity/*.cpp|modules/seed_evolve/*.cpp|externals/biocore/src/*.cpp) ;;
+    modules/telemetry/*.cpp|modules/curiosity/*.cpp|modules/seed_evolve/*.cpp|modules/guard/*.cpp|externals/biocore/src/*.cpp) ;;
     *) f="" ;;
   esac
   if [ -z "$f" ] || [ ! -f "$f" ]; then
-    echo "tidy: bad TIDY_FILES entry '$arg' -- a TU is src/**/*.cpp, tests/*.cpp, tools/*.cpp, externals/biocore/src/*.cpp, or modules/{telemetry,curiosity,seed_evolve}/*.cpp and must exist" \
+    echo "tidy: bad TIDY_FILES entry '$arg' -- a TU is src/**/*.cpp, tests/*.cpp, tools/*.cpp, externals/biocore/src/*.cpp, or modules/{telemetry,curiosity,seed_evolve,guard}/*.cpp and must exist" \
          "(a header: pass a .cpp that includes it)"
     exit 2
   fi
@@ -366,7 +366,7 @@ else
     if [ "$BIOCORE_OCL" = 1 ]; then
       for ot in tools/biocore_mali_bench.cpp tools/adex_tier1_bench.cpp; do [ -f "$ot" ] && echo "$ot"; done
     fi
-    for m in telemetry curiosity seed_evolve; do [ -d "modules/$m" ] && find "modules/$m" -name '*.cpp'; done
+    for m in telemetry curiosity seed_evolve guard; do [ -d "modules/$m" ] && find "modules/$m" -name '*.cpp'; done
   } | xargs -r wc -l | awk '$2!="total" {print $2, $1}')
   if ! echo "$TUS" | grep -q '^src/' || ! echo "$TUS" | grep -q '^tests/'; then
     echo "tidy: FAIL -- no TU found under src/ or tests/"
