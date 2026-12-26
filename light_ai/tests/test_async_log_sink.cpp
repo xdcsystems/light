@@ -1,11 +1,19 @@
 // AsyncLogSink (include/platform/log_sink.hpp) under ThreadSanitizer:
 // 8 concurrent writer threads + background drainer thread, 512-slot ring
 // overflow (dropped_count() > 0), >kMaxLineBytes truncation, LogSinkFn path,
-// and clean drain on destruction.
+// clean drain on destruction, and the parked drainer: no idle polling, no lost
+// wakeup, prompt stop.
 
+#include <poll.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -102,6 +110,88 @@ namespace
         CHECK_STR_EQ( t, drain_oversized_line( body + '\n' ), std::string( k_max - 1, 'x' ) + '\n' );
         CHECK_STR_EQ( t, drain_oversized_line( body ), std::string( k_max, 'x' ) );
     }
+
+    long voluntary_switches()
+    {
+        rusage ru {};
+        return ::getrusage( RUSAGE_SELF, &ru ) == 0 ? ru.ru_nvcsw : -1L;
+    }
+
+    // A drainer with nothing to write blocks. A 5 ms polling loop would wake about 100 times in this window.
+    void check_idle_drainer_does_not_poll( TestRun& t )
+    {
+        std::ostringstream out_os;
+        std::ostringstream err_os;
+        const light_ai::platform::AsyncLogSink sink( out_os, err_os, false );
+        std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+        const long before = voluntary_switches();
+        std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
+        const long after = voluntary_switches();
+        CHECK( t, before >= 0 && after >= before );
+        CHECK( t, after - before < 20 );
+    }
+
+    bool read_line_within( const int fd, const int timeout_ms )
+    {
+        char c = '\0';
+        while ( c != '\n' )
+        {
+            pollfd pfd { fd, POLLIN, 0 };
+            if ( ::poll( &pfd, 1, timeout_ms ) != 1 || ::read( fd, &c, 1 ) != 1 )
+                return false;
+        }
+        return true;
+    }
+
+    // One line at a time, the next one only after the last was read: every push races with the drainer going to sleep.
+    // Nothing else would wake it, so one lost wakeup is a timeout here.
+    void check_no_lost_wakeup( TestRun& t )
+    {
+        std::array<int, 2> fds { -1, -1 };
+        const bool piped = ::pipe( fds.data() ) == 0;
+        CHECK( t, piped );
+        if ( !piped )
+            return;
+        {
+            std::ofstream out( "/proc/self/fd/" + std::to_string( fds[1] ) );
+            std::ostringstream err_os;
+            CHECK( t, out.is_open() );
+            light_ai::platform::AsyncLogSink sink( out, err_os, false );
+            constexpr int k_rounds = 20000;
+            int delivered = 0;
+            bool ok = true;
+            for ( int i = 0; i < k_rounds && ok; ++i )
+            {
+                if ( i % 2000 == 1999 )
+                    std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );  // the drainer is surely parked
+                ok = sink.push( false, "x\n", 2 ) && read_line_within( fds[0], 10000 );
+                delivered += ok ? 1 : 0;
+            }
+            CHECK_EQ( t, delivered, k_rounds );
+        }
+        ::close( fds[0] );
+        ::close( fds[1] );
+    }
+
+    // Destroying a sink whose drainer is parked (or about to park) returns, and writes what was queued.
+    void check_stop_wakes_parked_drainer( TestRun& t )
+    {
+        int written = 0;
+        constexpr int k_rounds = 300;
+        for ( int i = 0; i < k_rounds; ++i )
+        {
+            std::ostringstream out_os;
+            std::ostringstream err_os;
+            {
+                light_ai::platform::AsyncLogSink sink( out_os, err_os, false );
+                if ( i % 3 == 0 )
+                    std::this_thread::sleep_for( std::chrono::microseconds( 200 ) );
+                static_cast<void>( sink.push( false, "last\n", 5 ) );
+            }
+            written += out_os.str() == "last\n" ? 1 : 0;
+        }
+        CHECK_EQ( t, written, k_rounds );
+    }
 }  // namespace
 
 void test_async_log_sink_threads( TestRun& t )
@@ -142,4 +232,7 @@ void test_async_log_sink_threads( TestRun& t )
     CHECK( t, err_text.find( "log: dropped " ) != std::string::npos );
 
     check_truncation_keeps_newline( t );
+    check_idle_drainer_does_not_poll( t );
+    check_no_lost_wakeup( t );
+    check_stop_wakes_parked_drainer( t );
 }

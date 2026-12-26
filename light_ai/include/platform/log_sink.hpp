@@ -7,17 +7,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <ostream>
+#include <poll.h>
 #include <thread>
 
 #include "core/log.hpp"
 #include "core/non_copyable.hpp"
 #include "platform/cpu_pin.hpp"
+#include "platform/event_fd.hpp"
 #include "platform/joining_thread.hpp"
 
 namespace light_ai
@@ -61,12 +64,14 @@ public:
     {
         for ( uint32_t i = 0; i < kCapacity; ++i )
             slots_[i].seq.store( i, std::memory_order_relaxed );
+        static_cast<void>( wake_.open() );  // on failure the drainer falls back to a timed wait
         drainer_ = JoiningThread( [this]() noexcept { drain_loop(); } );
     }
 
     ~AsyncLogSink()
     {
         stop_.store( true, std::memory_order_release );
+        wake_.signal();
         drainer_.join();
     }
 
@@ -111,6 +116,7 @@ public:
             detail::cpu_relax();
             pos = head_.load( std::memory_order_relaxed );
         }
+        wake_if_parked();
         return ok;
     }
 
@@ -126,6 +132,43 @@ private:
     };
 
 private:
+    // Producer half of the parking protocol: no mutex, no allocation, and a system call only for the first push after
+    // the drainer parked. parked_ is only ever changed by acq_rel exchanges (never a plain store: it would break the
+    // chain), so either the drainer's exchange comes later and sees the slot or the drop count published before this
+    // one, or this one reads true and signals. No wakeup is lost and no fence is needed.
+    void wake_if_parked() noexcept
+    {
+        if ( parked_.exchange( false, std::memory_order_acq_rel ) )
+            wake_.signal();
+    }
+
+    bool has_work() const noexcept
+    {
+        return slots_[tail_ & kMask].seq.load( std::memory_order_acquire ) == tail_ + 1 ||
+               dropped_.load( std::memory_order_relaxed ) != 0 || stop_.load( std::memory_order_acquire );
+    }
+
+    // Drainer half: announce, look again, then block until a producer or the destructor signals.
+    void park() noexcept
+    {
+        bool waited = false;
+        if ( wake_.valid() )
+        {
+            static_cast<void>( parked_.exchange( true, std::memory_order_acq_rel ) );
+            waited = has_work();
+            if ( !waited )
+            {
+                pollfd pfd { wake_.fd(), POLLIN, 0 };
+                waited = ::poll( &pfd, 1, -1 ) >= 0 || errno == EINTR;
+            }
+            static_cast<void>( parked_.exchange( false, std::memory_order_acq_rel ) );
+            wake_.drain();
+        }
+        // Fallback only: no eventfd at startup, or poll() failed; logging must keep working.
+        if ( !waited )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+    }
+
     bool drain_one() noexcept
     {
         Slot& slot = slots_[tail_ & kMask];
@@ -184,7 +227,7 @@ private:
                 }
                 drained_any = false;
             }
-            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+            park();
         }
         bool drained = true;
         while ( drained )
@@ -210,6 +253,8 @@ private:
     alignas( 64 ) std::atomic<uint64_t> dropped_ { 0 };
     std::atomic<uint64_t> total_dropped_ { 0 };
     alignas( 64 ) std::atomic<bool> stop_ { false };
+    alignas( 64 ) std::atomic<bool> parked_ { false };
+    EventFd wake_;
     JoiningThread drainer_;
 };
 
