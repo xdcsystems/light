@@ -474,6 +474,18 @@ target_include_directories(light-ai-curiosity PRIVATE include modules/curiosity)
 target_link_libraries(light-ai-curiosity PRIVATE pthread rt dl)
 target_compile_options(light-ai-curiosity PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+# PR-GUARD-01b Part 1a: pure rules, B3 limits parser, and frozen HB/STOP wire protocol
+add_library(aurora_guard_core STATIC
+    modules/guard/guard_limits.cpp
+    modules/guard/guard_protocol.cpp
+    modules/guard/guard_rules.cpp
+    externals/inih/ini.c
+)
+target_compile_definitions(aurora_guard_core PRIVATE INI_CALL_HANDLER_ON_NEW_SECTION=1)
+target_include_directories(aurora_guard_core PRIVATE include modules/guard)
+target_include_directories(aurora_guard_core SYSTEM PRIVATE externals/inih)
+target_compile_options(aurora_guard_core PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 # Wave 2 dedicated A55 voice daemon (PR-W2-02): sole owner of RKNN_NPU_CORE_2 (KWS/ASR/TTS),
 # ALSA/VAD capture + zero-heap 80-bin MelFrontend + EventFd barge-in (< 200 ms).
 add_executable(light-ai-voice

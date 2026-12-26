@@ -270,6 +270,10 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/http_server.cpp
     test_learnability_probe.cpp
+    test_aurora_guard.cpp
+    ${LIGHT_AI_ROOT}/modules/guard/guard_limits.cpp
+    ${LIGHT_AI_ROOT}/modules/guard/guard_protocol.cpp
+    ${LIGHT_AI_ROOT}/modules/guard/guard_rules.cpp
     test_curiosity.cpp
     ${LIGHT_AI_ROOT}/src/core/ssrf_ip_check.cpp
     ${LIGHT_AI_ROOT}/modules/curiosity/allowlist_config.cpp
@@ -290,6 +294,7 @@ target_include_directories(light_ai_tests PRIVATE
     ${LIGHT_AI_ROOT}/externals/inih
     ${LIGHT_AI_ROOT}/modules/telemetry
     ${LIGHT_AI_ROOT}/modules/curiosity
+    ${LIGHT_AI_ROOT}/modules/guard
     ${LIGHT_AI_ROOT}/tools
 )
 

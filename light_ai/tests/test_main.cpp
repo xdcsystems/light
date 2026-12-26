@@ -152,6 +152,7 @@ int main( int argc, char** argv )
         { "vision_telemetry_tracker", &test_vision_telemetry_tracker },
         { "memory_bridge_reindex_waf", &test_memory_bridge_reindex_waf },
         { "learnability_probe", &test_learnability_probe },
+        { "aurora_guard", &test_aurora_guard },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

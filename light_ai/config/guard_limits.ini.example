@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+# Aurora Bio-AI aurora-guard limits configuration (PR-GUARD-01b).
+#
+# B3 invariant: values loaded from this file may be STRICTER than the
+# hardcoded safety ceilings/floors in guard_limits.hpp, never softer.
+# Any softer, non-finite, negative, or unknown key is rejected fail-closed.
+#
+# Threshold sources are documented inline (TZ = PR-GUARD-01 TZ, Plan =
+# Aurora_300K_Unified_Architecture_and_Plan_v3.0).
+
+[timers]
+# TZ 4.3 B4 (proposal): max arming wait for first valid snapshot (ms)
+arming_timeout_ms = 60000
+# TZ 4.2 G8 & 4.3 B5: max telemetry snapshot age / seq freeze (ms)
+telemetry_stale_ms = 1000
+# TZ 4.3 B6 & 4.5: max host heartbeat gap over link.sock (ms)
+host_heartbeat_timeout_ms = 5000
+
+[biocore]
+# TZ 4.5, Plan 1.1/6.4, config/training/phase*.ini: hard ion drift ceiling
+ion_drift_max = 1.0e-9
+# TZ 4.2 G5 & 5.3 T11 (proposal): silence duration with stimulus active (s)
+silence_bio_sec_max = 0.5
+# TZ 4.2 G5 & 5.3 T11 (proposal): over-excitation duration above rate_hz_max (s)
+high_hz_bio_sec_max = 0.5
+# TZ 4.2 G5 & config/training/phase*.ini: firing rate upper bound (Hz)
+rate_hz_max = 80.0
+# Plan 4.1: synaptic weight corridor floor (checked once weights are published)
+w_min_floor = 0.02
+# Plan 4.1 & TZ 4.5 (3.9 injection aborts on 1 sample): synaptic weight ceiling
+w_max_ceil = 3.8
+# config/training/phase*.ini: max fraction of saturated weights
+w_sat_frac_max = 0.10
+# TZ 5.3 T15: max single-weight absolute delta per training session
+dw_max_abs_max = 0.05
+# Plan 1.1 & config/training/phase*.ini: hot working set cap (768 KiB)
+w_hot_max_bytes = 786432
+# TZ 5.3 T4 & config/training/phase*.ini: max |da_delta| per step
+da_delta_abs_max = 0.25
+# config/training/phase*.ini [hard_abort]: max RT p99 jitter (ms)
+rt_p99_jitter_max_ms = 2.0
+
+[system]
+# include/core/thermal_policy.hpp kThermalEnterL3C & TZ 4.5 (81 C injection)
+temp_max_c = 80.0
+# Plan 1.1 & include/sys/meminfo_preflight.hpp: MemAvailable floor (600 MiB)
+mem_available_min_kib = 614400
+# Plan 1.1 & include/sys/meminfo_preflight.hpp: CmaFree floor (150 MiB)
+cma_free_min_kib = 153600
+# TZ 5.3 T12 (proposal, strictly < light_ai.service MemoryMax=1150M): 1000 MiB
+cgroup_mem_max_kib = 1024000
+# Proposal (Plan 1.2 + phase3a_ei_settle.ini 890 MiB cap < light_ai.service MemoryMax=1150M): 1000 MiB
+cgroup_mem_max_300k_kib = 1024000
+
+[confirm]
+# NOTE: Confirm counts > 1 for temp/mem/jitter are not numerically specified
+# in TZ or Master Plan; default is 1 (strictest fail-closed).
+temp_confirm_samples = 1
+mem_confirm_samples = 1
+jitter_confirm_samples = 1
