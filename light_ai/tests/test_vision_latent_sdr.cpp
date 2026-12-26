@@ -14,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "app/memory_index_bridge.hpp"
@@ -22,6 +23,7 @@
 #include "check.hpp"
 #include "core/perf_clock.hpp"
 #include "suites.hpp"
+#include "vision/scene_feature_vector.hpp"
 #include "vision/vision_latent_sdr.hpp"
 
 namespace
@@ -479,10 +481,152 @@ void run_seqlock_stress( TestRun& t, const uint64_t reader_iters, const uint32_t
     }
 }
 
+void check_scene_coco80_distinct_bins( TestRun& t )
+{
+    const TrajList empty_trajs {};
+    for ( int cls = 0; cls < static_cast<int>( light_ai::vision::kSceneCocoClassBins ); ++cls )
+    {
+        DetList dets {};
+        dets.push( Detection { 100.0f, 100.0f, 40.0f, 40.0f, cls, 0.75f } );
+        std::array<float, light_ai::vision::kVisionSdrDim> emb {};
+        light_ai::vision::build_scene_feature_vector( dets, empty_trajs, 640, 480, emb );
+        for ( std::size_t b = 0u; b < light_ai::vision::kSceneCocoClassBins; ++b )
+        {
+            const float expected = ( b == static_cast<std::size_t>( cls ) ) ? 0.75f : 0.0f;
+            CHECK( t, std::fabs( emb[b] - expected ) < 1e-6f );
+        }
+    }
+
+    // Explicit Entry 097 collision pairs (cls vs cls + 64) must remain strictly separated.
+    constexpr std::array<std::pair<int, int>, 5u> collision_pairs { {
+        { 0, 64 },   // person vs mouse
+        { 2, 66 },   // car vs keyboard
+        { 3, 67 },   // motorcycle vs cell phone
+        { 9, 73 },   // traffic light vs book
+        { 15, 79 },  // cat vs toothbrush
+    } };
+    for ( const auto& pr : collision_pairs )
+    {
+        DetList dets {};
+        dets.push( Detection { 10.0f, 10.0f, 20.0f, 20.0f, pr.first, 0.9f } );
+        dets.push( Detection { 10.0f, 10.0f, 20.0f, 20.0f, pr.second, 0.4f } );
+        std::array<float, light_ai::vision::kVisionSdrDim> emb {};
+        light_ai::vision::build_scene_feature_vector( dets, empty_trajs, 640, 480, emb );
+        CHECK( t, std::fabs( emb[static_cast<std::size_t>( pr.first )] - 0.9f ) < 1e-6f );
+        CHECK( t, std::fabs( emb[static_cast<std::size_t>( pr.second )] - 0.4f ) < 1e-6f );
+    }
+}
+
+void check_scene_bounds_grid_and_tracks( TestRun& t )
+{
+    // Out-of-range classes and invalid detections must never alias into [0..79] or emit NaN.
+    DetList dets {};
+    dets.push( Detection { 0.0f, 0.0f, 10.0f, 10.0f, -1, 0.5f } );
+    dets.push( Detection { 630.0f, 470.0f, 10.0f, 10.0f, 80, 0.6f } );
+    dets.push( Detection { 300.0f, 200.0f, 20.0f, 20.0f, 144, 0.7f } );
+    dets.push( Detection { std::numeric_limits<float>::quiet_NaN(), 10.0f, 10.0f, 10.0f, 0, 0.8f } );
+    dets.push( Detection { 10.0f, 10.0f, 10.0f, 10.0f, 3, std::numeric_limits<float>::quiet_NaN() } );
+    dets.push( Detection { 10.0f, 10.0f, 10.0f, 10.0f, 1, -0.5f } );
+    dets.push( Detection { 10.0f, 10.0f, 10.0f, 10.0f, 2, 0.0f } );
+    dets.push( Detection { 10.0f, 10.0f, 10.0f, 10.0f, 5, 2.5f } );  // clamped to 1.0f
+
+    TrajList filtered_trajs {};
+    TrackState tent {};
+    tent.state = TRACK_TENT;
+    tent.cx = 50.0f;
+    filtered_trajs.push( tent );
+
+    TrackState dead_tr {};
+    dead_tr.state = TRACK_DEAD;
+    dead_tr.cx = 80.0f;
+    filtered_trajs.push( dead_tr );
+
+    TrackState nan_tr {};
+    nan_tr.state = TRACK_CONF;
+    nan_tr.cx = std::numeric_limits<float>::quiet_NaN();
+    filtered_trajs.push( nan_tr );
+
+    TrackState neg_pts_tr {};
+    neg_pts_tr.id = 1;
+    neg_pts_tr.state = TRACK_CONF;
+    neg_pts_tr.cx = 32.0f;
+    neg_pts_tr.cy = 240.0f;
+    neg_pts_tr.bw = 64.0f;
+    neg_pts_tr.bh = 48.0f;
+    neg_pts_tr.vx = 64.0f;
+    neg_pts_tr.vy = -48.0f;
+    neg_pts_tr.n_pts = -5;
+    filtered_trajs.push( neg_pts_tr );
+
+    std::array<float, light_ai::vision::kVisionSdrDim> emb {};
+    light_ai::vision::build_scene_feature_vector( dets, filtered_trajs, 640, 480, emb );
+    for ( const float v : emb )
+    {
+        CHECK( t, std::isfinite( v ) );
+    }
+    CHECK( t, std::fabs( emb[0u] ) < 1e-6f );
+    CHECK( t, std::fabs( emb[1u] ) < 1e-6f );
+    CHECK( t, std::fabs( emb[2u] ) < 1e-6f );
+    CHECK( t, std::fabs( emb[3u] ) < 1e-6f );
+    CHECK( t, std::fabs( emb[5u] - 1.0f ) < 1e-6f );
+    // Top-left cell (0,0) gets cls=-1 (0.5) + cls=5 (clamped 1.0) = 1.5; bottom-right (7,7) gets cls=80 (0.6).
+    CHECK( t, std::fabs( emb[light_ai::vision::kSceneGridOffset] - 1.5f ) < 1e-6f );
+    CHECK( t, std::fabs( emb[light_ai::vision::kSceneGridOffset + 63u] - 0.6f ) < 1e-6f );
+    // Confirmed track packs into slot 0 after skipping TRACK_TENT, TRACK_DEAD, and NaN; n_pts < 0 clamps to 0.
+    CHECK( t, std::fabs( emb[light_ai::vision::kSceneTrackOffset + 0u] - ( 32.0f / 640.0f ) ) < 1e-6f );
+    CHECK( t, std::fabs( emb[light_ai::vision::kSceneTrackOffset + 6u] - 1.0f ) < 1e-6f );
+    CHECK( t, std::fabs( emb[light_ai::vision::kSceneTrackOffset + 7u] ) < 1e-6f );
+
+    // 16 confirmed tracks (> kSceneTrackSlots == 14): tracks 0..13 fill slots 0..13 without wraparound overwrite.
+    TrajList full_trajs {};
+    for ( int k = 0; k < 16; ++k )
+    {
+        TrackState tr {};
+        tr.id = k + 1;
+        tr.state = TRACK_CONF;
+        tr.cx = static_cast<float>( ( k + 1 ) * 32 );
+        tr.cy = 240.0f;
+        tr.bw = 64.0f;
+        tr.bh = 48.0f;
+        tr.vx = 64.0f;
+        tr.vy = -48.0f;
+        tr.n_pts = k + 1;
+        full_trajs.push( tr );
+    }
+    const DetList empty_dets {};
+    light_ai::vision::build_scene_feature_vector( empty_dets, full_trajs, 640, 480, emb );
+    for ( std::size_t s = 0u; s < light_ai::vision::kSceneTrackSlots; ++s )
+    {
+        const std::size_t base = light_ai::vision::kSceneTrackOffset + ( s * light_ai::vision::kSceneTrackFeatures );
+        const float expected_cx = static_cast<float>( ( s + 1u ) * 32u ) / 640.0f;
+        CHECK( t, std::fabs( emb[base + 0u] - expected_cx ) < 1e-6f );
+        CHECK( t, std::fabs( emb[base + 6u] - 1.0f ) < 1e-6f );
+    }
+
+    // Invalid frame dimensions (w <= 0 or h <= 0) zero-fill all 256 elements fail-closed.
+    constexpr std::array<std::pair<int, int>, 3u> bad_dims { { { 0, 480 }, { 640, 0 }, { -640, -480 } } };
+    for ( const auto& dims : bad_dims )
+    {
+        emb.fill( 9.0f );
+        light_ai::vision::build_scene_feature_vector( dets, full_trajs, dims.first, dims.second, emb );
+        for ( const float v : emb )
+        {
+            CHECK_EQ( t, v, 0.0f );
+        }
+    }
+}
+
+void test_scene_feature_vector_coco80( TestRun& t )
+{
+    check_scene_coco80_distinct_bins( t );
+    check_scene_bounds_grid_and_tracks( t );
+}
+
 }  // namespace
 
 void test_vision_latent_sdr( TestRun& t )
 {
+    test_scene_feature_vector_coco80( t );
     test_mailbox_transport_and_overload( t );
     test_phase_a_projection_and_calibration( t );
     test_phase_b_sdr_and_bg_motor_isolation( t );

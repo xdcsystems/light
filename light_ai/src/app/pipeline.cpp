@@ -23,6 +23,7 @@
 #include "media/dma_sync.hpp"
 #include "npu/yolo_postprocess.hpp"
 #include "sys/cpu_affinity.hpp"
+#include "vision/scene_feature_vector.hpp"
 
 namespace
 {
@@ -208,51 +209,6 @@ namespace
         return false;
     }
 
-    void build_scene_feature_vector( const DetList& dets,
-                                     const TrajList& trajs,
-                                     const FrameView& view,
-                                     std::array<float, light_ai::vision::kVisionSdrDim>& out_emb ) noexcept
-    {
-        static_assert( light_ai::vision::kVisionSdrDim >= 256u, "scene feature vector requires >= 256 dims" );
-        out_emb.fill( 0.0f );
-        const float inv_w = ( view.src_w > 0 ) ? ( 1.0f / static_cast<float>( view.src_w ) ) : 0.0f;
-        const float inv_h = ( view.src_h > 0 ) ? ( 1.0f / static_cast<float>( view.src_h ) ) : 0.0f;
-        if ( inv_w <= 0.0f || inv_h <= 0.0f )
-            return;
-
-        // Deterministic 256-dim scene descriptor: [0..127] class/spatial energy from detections,
-        // [128..255] motion/velocity & spatial occupancy from confirmed tracks (zero heap).
-        const std::size_t det_count = ( dets.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( dets.n ), dets.d.size() ) : 0u;
-        for ( std::size_t i = 0u; i < det_count; ++i )
-        {
-            const Detection& d = dets.d[i];
-            if ( !det_usable( d ) || !det_finite( d ) )
-                continue;
-            const std::size_t cls_bin = static_cast<std::size_t>( std::max( 0, d.cls ) ) % 64u;
-            const float cx = std::clamp( ( d.x + 0.5f * d.w ) * inv_w, 0.0f, 1.0f );
-            const float cy = std::clamp( ( d.y + 0.5f * d.h ) * inv_h, 0.0f, 1.0f );
-            const std::size_t gx = std::min<std::size_t>( 7u, static_cast<std::size_t>( cx * 8.0f ) );
-            const std::size_t gy = std::min<std::size_t>( 7u, static_cast<std::size_t>( cy * 8.0f ) );
-            out_emb[cls_bin] += d.conf;
-            out_emb[64u + gy * 8u + gx] += d.conf;
-        }
-        const std::size_t traj_count = ( trajs.n > 0 ) ? std::min<std::size_t>( static_cast<std::size_t>( trajs.n ), trajs.d.size() ) : 0u;
-        for ( std::size_t i = 0u; i < traj_count; ++i )
-        {
-            const TrackState& tr = trajs.d[i];
-            if ( tr.state != TRACK_CONF || !track_finite( tr ) )
-                continue;
-            const std::size_t slot = ( i % 16u ) * 8u;
-            out_emb[128u + slot + 0u] = std::clamp( tr.cx * inv_w, 0.0f, 1.0f );
-            out_emb[128u + slot + 1u] = std::clamp( tr.cy * inv_h, 0.0f, 1.0f );
-            out_emb[128u + slot + 2u] = std::clamp( tr.bw * inv_w, 0.0f, 1.0f );
-            out_emb[128u + slot + 3u] = std::clamp( tr.bh * inv_h, 0.0f, 1.0f );
-            out_emb[128u + slot + 4u] = std::clamp( tr.vx * inv_w, -2.0f, 2.0f );
-            out_emb[128u + slot + 5u] = std::clamp( tr.vy * inv_h, -2.0f, 2.0f );
-            out_emb[128u + slot + 6u] = 1.0f;
-            out_emb[128u + slot + 7u] = std::clamp( static_cast<float>( tr.n_pts ) * 0.05f, 0.0f, 1.0f );
-        }
-    }
 }  // namespace
 
 Pipeline::Pipeline( const Config& cfg, const StopFlag& stop, const Log& log )
@@ -380,7 +336,7 @@ void Pipeline::encode_and_push_vision_spikes( const FrameView& view, const uint6
     if ( !bio_.enabled() || !vision_sdr_enabled_ || view.src_idx != 0 )
         return;
     std::array<float, light_ai::vision::kVisionSdrDim> emb {};
-    build_scene_feature_vector( analytics_.dets(), analytics_.trajs(), view, emb );
+    light_ai::vision::build_scene_feature_vector( analytics_.dets(), analytics_.trajs(), view.src_w, view.src_h, emb );
 
     light_ai::vision::TaggedSdrCode sdr {};
     if ( !vision_sdr_.encode_fp32( emb.data(), static_cast<uint32_t>( emb.size() ), ++vision_sdr_frame_seq_, sdr ).ok() )
