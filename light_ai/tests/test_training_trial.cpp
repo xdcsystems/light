@@ -357,30 +357,10 @@ namespace
                      sum_a.trials[1u].pattern_id == det_lesson.trials[1u].pattern_id );
     }
 
-    // TZ T4 + Entry 054: prove old compute_step_da_delta alternation flipped sign on identical responses,
-    // while new outcome-gated reward keeps identical sign on identical responses.
+    // TZ T4 + Entry 058: compute_step_da_delta alternation is deleted; outcome-gated reward
+    // keeps identical sign and magnitude on identical responses across consecutive trials.
     void test_old_alternation_vs_outcome_gated_reward( TestRun& t )
     {
-        training::TrainingConfig old_cfg{};
-        old_cfg.phase = 1u;
-        old_cfg.da_delta_clamp_abs = 0.25;
-        training::SessionWindowCtx wctx{
-            training::FiringRateGovernor( 0.0, 80.0 ),
-            core::ThermalPolicy( core::ThermalPolicyConfig{} ),
-            {},
-            0uLL,
-            0u,
-            0uLL,
-            1u,
-            100uLL * biocore::kNsPerSec,
-            0u,
-        };
-        wctx.cur_gate = 1u;
-        wctx.da_pulse_idx = 0uLL;
-
-        const float old_da_0 = training::compute_step_da_delta( old_cfg, wctx );
-        const float old_da_1 = training::compute_step_da_delta( old_cfg, wctx );
-        CHECK( t, ( old_da_0 > 0.0f ) && ( old_da_1 < 0.0f ) );
 
         biocore::CpuNeonFp64Backend cpu = make_test_backend( t );
         std::vector<uint8_t> snap = export_snapshot( t, cpu );
@@ -953,7 +933,7 @@ namespace
         // (b) Full-lesson high-rate governor abort via run_lesson_trials (exit code 16, GovernorHighHzAbort).
         {
             biocore::CpuNeonFp64Backend cpu = make_test_backend( t );
-            training::Lesson lesson = make_synthetic_lesson( 600u, 0u, 600u, 620u, 655u, 1u, 5u, true );
+            const training::Lesson lesson = make_synthetic_lesson( 600u, 0u, 600u, 620u, 655u, 1u, 5u, true );
             training::TrialSessionConfig cfg{};
             cfg.mode = training::TrialMode::Eval;
             cfg.governor.enabled = true;

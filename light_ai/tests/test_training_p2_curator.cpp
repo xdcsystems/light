@@ -19,11 +19,11 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_engine.hpp"
-#include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/curator_voice.hpp"
 #include "biocore/gen0_seed.hpp"
@@ -31,7 +31,11 @@
 #include "check.hpp"
 #include "core/audit_log.hpp"
 #include "core/bion_format.hpp"
+#include "core/crc32c.hpp"
+#include "platform/audit_file_sink.hpp"
 #include "suites.hpp"
+#include "training/lesson_format.hpp"
+#include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
 
 namespace
@@ -63,9 +67,35 @@ namespace
         std::string path_;
     };
 
-    biocore::CpuNeonFp64Backend make_seeded_backend( TestRun& t,
-                                                     biocore::BionAbWriter& writer,
-                                                     std::vector<uint8_t>& out_seed_bytes )
+    std::string hex_u32_p2( const uint32_t v )
+    {
+        constexpr std::string_view hex_digits = "0123456789abcdef";
+        std::string out( 8u, '0' );
+        for ( std::size_t i = 0u; i < 8u; ++i )
+        {
+            out[7u - i] = hex_digits[( v >> ( i * 4u ) ) & 0xFu];
+        }
+        return out;
+    }
+
+    training::Lesson make_phase2_lesson( TestRun& t, const uint32_t base_crc, const std::string& sha, const char* const stim_na_str )
+    {
+        std::string body = "H,format,1\nH,lesson_seq,9\nH,phase,2\nH,base_generation,2\n";
+        body += "H,base_sha256," + sha + "\n";
+        body += "H,base_crc32c," + hex_u32_p2( base_crc ) + "\n";
+        body += "H,seed,99\nH,da_abs_q16,16384\nH,margin_spikes,1\nH,stim_ticks,200\nH,resp_begin,0\nH,resp_end,200\nH,trial_ticks,220\n";
+        body += "R,0,2\nR,1,6\nB,2,6\nB,6,6\n";
+        body += "P,0,0," + std::string( stim_na_str ) + "\n";
+        body += "P,1,4," + std::string( stim_na_str ) + "\n";
+        body += "T,0,0,0\nT,1,1,1\n";
+        const uint32_t crc = core::crc32c( body.data(), body.size() );
+        body += "E,21," + hex_u32_p2( crc ) + "\n";
+        training::Lesson out {};
+        CHECK( t, training::parse_lesson_v1( body, out ).ok() );
+        return out;
+    }
+
+    biocore::CpuNeonFp64Backend make_seeded_backend( TestRun& t, std::vector<uint8_t>& out_seed_bytes )
     {
         biocore::CpuNeonFp64Backend backend;
         biocore::Gen0SeedConfig scfg {};
@@ -75,9 +105,6 @@ namespace
         const Status sst = biocore::build_gen0_seed_bion( scfg, out_seed_bytes, ssum );
         CHECK( t, sst.ok() );
         CHECK( t, backend.import_bion_v15( out_seed_bytes.data(), out_seed_bytes.size() ).ok() );
-        CHECK( t, writer.arm_fresh_state().ok() );
-        biocore::BionSlotId slot = biocore::BionSlotId::None;
-        CHECK( t, writer.write_next_slot( out_seed_bytes.data(), out_seed_bytes.size(), slot ).ok() );
         return backend;
     }
 
@@ -147,44 +174,8 @@ namespace
         CHECK( t, out.phase == sentinel.phase );
     }
 
-    void check_phase2_session_and_bion_v15_r3_reboot( TestRun& t )
+    void verify_phase2_cold_reboot_parity( TestRun& t, biocore::CpuNeonFp64Backend& backend )
     {
-        const ScopedTempDir tmp_dir( "p2_session" );
-        const std::string& ab_dir = tmp_dir.path();
-        CHECK( t, !ab_dir.empty() );
-        biocore::BionAbConfig ab_cfg {};
-        ab_cfg.state_dir = ab_dir;
-        ab_cfg.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
-        biocore::BionAbWriter writer( ab_cfg );
-        std::vector<uint8_t> seed_bytes;
-        biocore::CpuNeonFp64Backend backend = make_seeded_backend( t, writer, seed_bytes );
-
-        const training::TrainingConfig cfg = make_fast_phase2_cfg();
-        core::AuditLog audit_log;
-        training::TrainingSummary summary {};
-        const Status sst = training::run_training_session( cfg, backend, writer, ab_dir, &audit_log, summary );
-        CHECK( t, sst.ok() );
-        CHECK( t, summary.abort_reason == training::AbortReason::None );
-        CHECK( t, !summary.rolled_back );
-        CHECK( t, summary.ticks_executed == cfg.target_ticks );
-        CHECK( t, summary.sleep_cycles_completed == cfg.run_sleep_cycles );
-        CHECK( t, summary.max_ion_drift <= training::kHardIonDriftCeiling );
-        CHECK( t, summary.curator_initiations >= 2u );
-        CHECK( t, summary.curator_ignored >= 1u );
-        CHECK( t, summary.curator_replies >= 1u );
-        CHECK( t, summary.curator_gate_blocks >= 1u );
-        CHECK( t, summary.bg_updates >= 18u );
-        CHECK( t, summary.bg_conflict_brakes >= 1u );
-        // Channels 2..4 were never targeted and must remain untouched (zero cross-channel lock-in).
-        CHECK( t, backend.bg_state().go[2] == 0.0 );
-        CHECK( t, backend.bg_state().go[3] == 0.0 );
-        CHECK( t, backend.bg_state().go[4] == 0.0 );
-        CHECK( t, backend.motor_slice_locked() );
-        CHECK( t, training::verify_curator_state_bounds( backend.curator() ) );
-        CHECK( t, training::verify_bg_state_bounds( backend.bg_state() ) );
-        CHECK( t, training::verify_grn_matrix_bounds( backend ) );
-
-        // Export gen-3_curator.bion and verify 0-ULP cold-reboot parity into a fresh initialized backend.
         std::vector<uint8_t> gen3_bytes;
         CHECK( t, backend.export_bion_v15( 3uLL, 9000000000uLL, gen3_bytes ).ok() );
         const biocore::StateDigest before_digest = backend.compute_state_digest();
@@ -212,13 +203,64 @@ namespace
             CHECK( t, rebooted.get_m_total_ref_mol( ion ) == backend.get_m_total_ref_mol( ion ) );
         }
 
-        // Pre-r3 schema hash must fail closed with Errc::Unsupported.
         bion::HeaderV15 legacy_hdr {};
         legacy_hdr.struct_schema_hash = biocore::schema_fnv1a_64( "biocore/v15/r2:legacy" );
         const Status compat = bion::validate_schema_compatibility( legacy_hdr, biocore::kBioCoreSchemaHashV15 );
         CHECK( t, !compat.ok() );
         CHECK( t, compat.code() == Errc::Unsupported );
+    }
 
+    void check_phase2_session_and_bion_v15_r3_reboot( TestRun& t )
+    {
+        std::vector<uint8_t> seed_bytes;
+        biocore::CpuNeonFp64Backend backend = make_seeded_backend( t, seed_bytes );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'd' );
+
+        const training::TrainingConfig cfg = make_fast_phase2_cfg();
+        core::AuditLog audit_log;
+        // Legacy Phase 2 run_training_session without lesson must fail closed.
+        training::TrainingSummary legacy_sum {};
+        CHECK_EQ( t, training::run_training_session( cfg, backend, &audit_log, legacy_sum, 2uLL ).code(), Errc::Invalid );
+
+        const training::Lesson lesson = make_phase2_lesson( t, seed_crc, sha, "14" );
+        training::LessonHarnessRequest req {};
+        req.cfg = cfg;
+        req.base_generation_id = 2uLL;
+        req.base_sha256 = sha;
+
+        // T17: Phase 2 forbids all modes except eval.
+        for ( const training::TrialMode forbidden :
+              { training::TrialMode::Lesson, training::TrialMode::Shuffled, training::TrialMode::Zero,
+                training::TrialMode::Gate0 } )
+        {
+            req.mode = forbidden;
+            training::LessonHarnessResult bad_res {};
+            CHECK_EQ( t,
+                      training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, nullptr, bad_res ).code(),
+                      Errc::Invalid );
+        }
+
+        // Phase 2 eval mode succeeds, skips sleep, writes no candidate, and preserves weights & channels 2..4.
+        req.mode = training::TrialMode::Eval;
+        training::LessonHarnessResult eval_res {};
+        CHECK( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, nullptr, eval_res ).ok() );
+        CHECK_EQ( t, eval_res.exit_code, 0 );
+        CHECK_EQ( t, eval_res.sleep_cycles_completed, 0u );
+        CHECK( t, !eval_res.candidate_written );
+        CHECK_EQ( t, eval_res.trial_summary.trials_executed, 2u );
+        CHECK_EQ( t, eval_res.trial_summary.w_curr_hash_after, eval_res.trial_summary.w_curr_hash_before );
+        CHECK_EQ( t, eval_res.trial_summary.w_late_hash_after, eval_res.trial_summary.w_late_hash_before );
+        CHECK( t, eval_res.trial_summary.max_ion_drift <= training::kHardIonDriftCeiling );
+        CHECK( t, backend.bg_state().go[2] == 0.0 );
+        CHECK( t, backend.bg_state().go[3] == 0.0 );
+        CHECK( t, backend.bg_state().go[4] == 0.0 );
+        CHECK( t, backend.motor_slice_locked() );
+        CHECK( t, training::verify_curator_state_bounds( backend.curator() ) );
+        CHECK( t, training::verify_bg_state_bounds( backend.bg_state() ) );
+        CHECK( t, training::verify_grn_matrix_bounds( backend ) );
+
+        verify_phase2_cold_reboot_parity( t, backend );
     }
 
     void check_curator_backoff_caps_and_reboot_reanchor( TestRun& t )
@@ -368,45 +410,182 @@ namespace
 
     void check_phase2_hard_abort_rollback( TestRun& t )
     {
-        const ScopedTempDir tmp_dir( "p2_abort" );
-        const std::string& ab_dir = tmp_dir.path();
-        CHECK( t, !ab_dir.empty() );
-        biocore::BionAbConfig ab_cfg {};
-        ab_cfg.state_dir = ab_dir;
-        ab_cfg.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
-        biocore::BionAbWriter writer( ab_cfg );
         std::vector<uint8_t> seed_bytes;
-        biocore::CpuNeonFp64Backend backend = make_seeded_backend( t, writer, seed_bytes );
+        biocore::CpuNeonFp64Backend backend = make_seeded_backend( t, seed_bytes );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'e' );
 
-        const biocore::StateDigest pinned_digest = backend.compute_state_digest();
         const biocore::CuratorVoiceState pinned_cur = backend.curator().state();
         const biocore::BgState pinned_bg = backend.bg_state();
 
-        // Force ZeroHzTimeout by setting bias_current_na = 0 and a short zero_hz_abort_sec.
+        // Force governor ZeroHzAbort in Phase 2 eval mode via sub-threshold stimulus and short zero_hz_abort_sec.
         training::TrainingConfig cfg = make_fast_phase2_cfg();
-        cfg.bias_current_na = 0.0;
-        cfg.pulse_active_steps = 0u;
-        cfg.zero_hz_abort_sec = 0.02;
-        cfg.window_steps = 50u;
-        cfg.target_ticks = 2000u;
+        cfg.zero_hz_abort_sec = 0.005;
+        cfg.window_steps = 10u;
+
+        const training::Lesson silent_lesson = make_phase2_lesson( t, seed_crc, sha, "0.1" );
+        training::LessonHarnessRequest req {};
+        req.cfg = cfg;
+        req.mode = training::TrialMode::Eval;
+        req.base_generation_id = 2uLL;
+        req.base_sha256 = sha;
 
         core::AuditLog audit_log;
-        training::TrainingSummary summary {};
-        const Status sst = training::run_training_session( cfg, backend, writer, ab_dir, &audit_log, summary );
+        training::LessonHarnessResult res {};
+        const Status sst = training::run_lesson_harness_session( req, silent_lesson, seed_bytes, backend, &audit_log, nullptr, res );
         CHECK( t, !sst.ok() );
-        CHECK( t, summary.abort_reason == training::AbortReason::ZeroHzTimeout );
-        CHECK( t, summary.rolled_back );
-        CHECK( t, summary.curator_initiations > 0u );
-        CHECK( t, summary.bg_updates > 0u );
+        CHECK_EQ( t, res.exit_code, training::kTrialExitGovernorAbort );
+        CHECK_EQ( t, res.trial_summary.outcome, training::TrialSessionStatus::GovernorZeroHzAbort );
+        CHECK_EQ( t, res.sleep_cycles_completed, 0u );
+        CHECK( t, !res.candidate_written );
+        CHECK_EQ( t, res.trial_summary.w_curr_hash_after, res.trial_summary.w_curr_hash_before );
         CHECK( t, audit_log.pending() >= 1 );
-
-        // Verify exact restoration of pinned gen-2 state including CuratorVoiceState and BgState.
-        const biocore::StateDigest restored_digest = backend.compute_state_digest();
-        CHECK( t, restored_digest.fnv1a_64 == pinned_digest.fnv1a_64 );
-        CHECK( t, restored_digest.crc32c == pinned_digest.crc32c );
         CHECK( t, std::memcmp( &backend.curator().state(), &pinned_cur, sizeof( pinned_cur ) ) == 0 );
         CHECK( t, std::memcmp( &backend.bg_state(), &pinned_bg, sizeof( pinned_bg ) ) == 0 );
+    }
 
+    core::ThermalSample read_critical_thermal_for_test() noexcept
+    {
+        return core::ThermalSample { 1000uLL, 95.0f, 95.0f, 95.0f, 95.0f, 95.0f };
+    }
+
+    struct IonFaultHookCtx
+    {
+        biocore::CpuNeonFp64Backend* backend = nullptr;
+        uint32_t* calls = nullptr;
+        bool* injected = nullptr;
+    };
+
+    bool inject_ion_fault_on_step( const void* const ctx_void ) noexcept
+    {
+        const auto* const fctx = static_cast<const IonFaultHookCtx*>( ctx_void );
+        if ( ( fctx != nullptr ) && ( fctx->backend != nullptr ) && ( fctx->calls != nullptr ) &&
+             ( fctx->injected != nullptr ) )
+        {
+            const uint32_t call_idx = *fctx->calls;
+            *fctx->calls = call_idx + 1u;
+            if ( ( call_idx == 1u ) && !*fctx->injected )
+            {
+                fctx->backend->debug_perturb_ion( 0u, 0u, 1.0e-3 );
+                *fctx->injected = true;
+            }
+        }
+        return false;
+    }
+
+    void check_lesson_harness_ion_drift_abort( TestRun& t )
+    {
+        std::vector<uint8_t> ion_seed;
+        biocore::CpuNeonFp64Backend ion_backend = make_seeded_backend( t, ion_seed );
+        const uint32_t ion_crc = core::crc32c( ion_seed.data(), ion_seed.size() );
+        const std::string sha( 64u, 'f' );
+        const training::Lesson ion_lesson = make_phase2_lesson( t, ion_crc, sha, "12.0" );
+
+        uint32_t hook_calls = 0u;
+        bool injected = false;
+        const IonFaultHookCtx fault_ctx { &ion_backend, &hook_calls, &injected };
+        const training::TrialStepHook fault_hook { &inject_ion_fault_on_step, &fault_ctx };
+
+        training::LessonHarnessRequest ion_req {};
+        ion_req.cfg = make_fast_phase2_cfg();
+        ion_req.mode = training::TrialMode::Eval;
+        ion_req.base_generation_id = 2uLL;
+        ion_req.base_sha256 = sha;
+
+        core::AuditLog ion_audit;
+        training::LessonHarnessResult ion_res {};
+        const Status ion_st = training::run_lesson_harness_session(
+            ion_req, ion_lesson, ion_seed, ion_backend, &ion_audit, nullptr, ion_res, &fault_hook );
+        CHECK( t, injected );
+        CHECK( t, !ion_st.ok() );
+        CHECK_EQ( t, ion_res.exit_code, training::kTrialExitInvariantAbort );
+        CHECK_EQ( t, ion_res.trial_summary.outcome, training::TrialSessionStatus::IonDriftAbort );
+        CHECK_EQ( t, ion_res.abort_reason, training::AbortReason::IonDrift );
+        CHECK( t, !ion_res.candidate_written );
+        CHECK( t, ion_audit.pending() >= 2 );
+    }
+
+    void check_lesson_harness_thermal_hard_abort( TestRun& t )
+    {
+        std::vector<uint8_t> th_seed;
+        biocore::CpuNeonFp64Backend th_backend = make_seeded_backend( t, th_seed );
+        const uint32_t th_crc = core::crc32c( th_seed.data(), th_seed.size() );
+        const std::string sha( 64u, 'f' );
+        const training::Lesson th_lesson = make_phase2_lesson( t, th_crc, sha, "12.0" );
+
+        training::LessonHarnessRequest th_req {};
+        th_req.cfg = make_fast_phase2_cfg();
+        th_req.mode = training::TrialMode::Eval;
+        th_req.base_generation_id = 2uLL;
+        th_req.base_sha256 = sha;
+        th_req.thermal_reader = &read_critical_thermal_for_test;
+
+        core::AuditLog th_audit;
+        training::LessonHarnessResult th_res {};
+        const Status th_st = training::run_lesson_harness_session(
+            th_req, th_lesson, th_seed, th_backend, &th_audit, nullptr, th_res );
+        CHECK( t, !th_st.ok() );
+        CHECK_EQ( t, th_st.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, th_res.exit_code, training::kTrialExitError );
+        CHECK_EQ( t, th_res.trial_summary.outcome, training::TrialSessionStatus::HardAbort );
+        CHECK_EQ( t, th_res.abort_reason, training::AbortReason::ThermalEmergency );
+        CHECK( t, !th_res.candidate_written );
+        CHECK( t, th_audit.pending() >= 2 );
+    }
+
+    struct AuditCloseHookCtx
+    {
+        light_ai::platform::AuditFileSink* sink = nullptr;
+        bool* closed = nullptr;
+    };
+
+    bool close_audit_sink_on_step( const void* const ctx_void ) noexcept
+    {
+        const auto* const actx = static_cast<const AuditCloseHookCtx*>( ctx_void );
+        if ( ( actx != nullptr ) && ( actx->sink != nullptr ) && ( actx->closed != nullptr ) && !*actx->closed )
+        {
+            const Status cst = actx->sink->close();
+            *actx->closed = cst.ok();
+        }
+        return false;
+    }
+
+    void check_lesson_harness_audit_write_failed( TestRun& t )
+    {
+        std::vector<uint8_t> aud_seed;
+        biocore::CpuNeonFp64Backend aud_backend = make_seeded_backend( t, aud_seed );
+        const uint32_t aud_crc = core::crc32c( aud_seed.data(), aud_seed.size() );
+        const std::string sha( 64u, 'f' );
+        const training::Lesson aud_lesson = make_phase2_lesson( t, aud_crc, sha, "12.0" );
+
+        const ScopedTempDir tmp( "p2_audit_fail" );
+        CHECK( t, !tmp.path().empty() );
+        light_ai::platform::AuditFileSink sink;
+        uint64_t last_seq = 0uLL;
+        uint32_t last_crc = 0u;
+        CHECK( t, sink.open( tmp.path() + "/audit.bin", last_seq, last_crc ).ok() );
+
+        bool sink_closed = false;
+        const AuditCloseHookCtx close_ctx { &sink, &sink_closed };
+        const training::TrialStepHook close_hook { &close_audit_sink_on_step, &close_ctx };
+
+        training::LessonHarnessRequest aud_req {};
+        aud_req.cfg = make_fast_phase2_cfg();
+        aud_req.mode = training::TrialMode::Eval;
+        aud_req.base_generation_id = 2uLL;
+        aud_req.base_sha256 = sha;
+
+        core::AuditLog aud_log;
+        training::LessonHarnessResult aud_res {};
+        const Status aud_st = training::run_lesson_harness_session(
+            aud_req, aud_lesson, aud_seed, aud_backend, &aud_log, &sink, aud_res, &close_hook );
+        CHECK( t, sink_closed );
+        CHECK( t, !aud_st.ok() );
+        CHECK( t, aud_st.code() != Errc::BlowUpDetected );
+        CHECK_EQ( t, aud_res.exit_code, training::kTrialExitError );
+        CHECK_EQ( t, aud_res.trial_summary.outcome, training::TrialSessionStatus::AuditWriteFailed );
+        CHECK_EQ( t, aud_res.abort_reason, training::AbortReason::None );
+        CHECK( t, !aud_res.candidate_written );
     }
 }  // namespace
 
@@ -418,4 +597,7 @@ void test_training_p2_curator( TestRun& t )
     check_sleep_abort_zero_ulp_parity( t );
     check_per_channel_bg_credit_and_fail_closed( t );
     check_phase2_hard_abort_rollback( t );
+    check_lesson_harness_ion_drift_abort( t );
+    check_lesson_harness_thermal_hard_abort( t );
+    check_lesson_harness_audit_write_failed( t );
 }

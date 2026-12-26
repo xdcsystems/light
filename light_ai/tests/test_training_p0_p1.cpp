@@ -15,13 +15,14 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_engine.hpp"
-#include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/da_stdp_math.hpp"
 #include "biocore/gen0_seed.hpp"
@@ -29,9 +30,13 @@
 #include "biocore/retina_y8.hpp"
 #include "check.hpp"
 #include "core/audit_log.hpp"
+#include "core/crc32c.hpp"
 #include "core/thermal_policy.hpp"
+#include "platform/audit_file_sink.hpp"
 #include "platform/unique_fd.hpp"
 #include "suites.hpp"
+#include "training/lesson_format.hpp"
+#include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
 
 namespace
@@ -198,12 +203,6 @@ namespace
         CHECK( t, d2_pos < 1.0 );
         CHECK( t, d1_neg < 1.0 );
         CHECK( t, d2_neg > 1.0 );
-
-        // 3. Zero-mean da_delta clamping [-0.25, +0.25] and non-finite rejection.
-        CHECK_EQ( t, training::clamp_zero_mean_da_delta( 1.5, 0.25 ), 0.25f );
-        CHECK_EQ( t, training::clamp_zero_mean_da_delta( -1.5, 0.25 ), -0.25f );
-        CHECK_EQ( t, training::clamp_zero_mean_da_delta( std::numeric_limits<double>::quiet_NaN(), 0.25 ), 0.0f );
-        CHECK_EQ( t, training::clamp_zero_mean_da_delta( std::numeric_limits<double>::infinity(), 0.25 ), 0.0f );
     }
 
     void test_governor_and_hard_abort_matrix( TestRun& t )
@@ -261,14 +260,80 @@ namespace
         }
     }
 
+    std::string hex_u32_lower( const uint32_t v )
+    {
+        constexpr std::string_view hex_digits = "0123456789abcdef";
+        std::string out( 8u, '0' );
+        for ( std::size_t i = 0u; i < 8u; ++i )
+        {
+            out[7u - i] = hex_digits[( v >> ( i * 4u ) ) & 0xFu];
+        }
+        return out;
+    }
+
+    std::string build_valid_lesson_text( const uint32_t phase,
+                                         const uint32_t base_crc32c,
+                                         const std::string& base_sha256,
+                                         const uint32_t readout_c0,
+                                         const uint32_t readout_c1,
+                                         const char* const stim_na_str,
+                                         const uint32_t n_trials )
+    {
+        std::string body = "H,format,1\n";
+        body += "H,lesson_seq,7\n";
+        body += "H,phase," + std::to_string( phase ) + "\n";
+        body += "H,base_generation,0\n";
+        body += "H,base_sha256," + base_sha256 + "\n";
+        body += "H,base_crc32c," + hex_u32_lower( base_crc32c ) + "\n";
+        body += "H,seed,12345\n";
+        body += "H,da_abs_q16,16384\n";
+        body += "H,margin_spikes,1\n";
+        body += "H,stim_ticks,1000\n";
+        body += "H,resp_begin,0\n";
+        body += "H,resp_end,1000\n";
+        body += "H,trial_ticks,1020\n";
+        body += "R,0," + std::to_string( readout_c0 ) + "\n";
+        body += "R,1," + std::to_string( readout_c1 ) + "\n";
+        body += "B," + std::to_string( readout_c0 ) + ",7.9\n";
+        body += "B," + std::to_string( readout_c1 ) + ",7.9\n";
+        for ( uint32_t n = 0u; n < 4u; ++n )
+        {
+            body += "P,0," + std::to_string( n ) + "," + std::string( stim_na_str ) + "\n";
+        }
+        for ( uint32_t n = 16u; n < 20u; ++n )
+        {
+            body += "P,1," + std::to_string( n ) + "," + std::string( stim_na_str ) + "\n";
+        }
+        for ( uint32_t i = 0u; i < n_trials; ++i )
+        {
+            const uint32_t cls = i & 1u;
+            body += "T," + std::to_string( i ) + "," + std::to_string( cls ) + "," + std::to_string( cls ) + "\n";
+        }
+        const uint32_t total_records = 13u + 2u + 2u + 8u + n_trials;
+        const uint32_t crc = core::crc32c( body.data(), body.size() );
+        body += "E," + std::to_string( total_records ) + "," + hex_u32_lower( crc ) + "\n";
+        return body;
+    }
+
+    struct CountingStopCtx
+    {
+        uint32_t limit = 3u;
+        mutable uint32_t calls = 0u;
+    };
+
+    bool stop_after_n_calls( const void* const ctx_void ) noexcept
+    {
+        const auto* const ctx = static_cast<const CountingStopCtx*>( ctx_void );
+        if ( ctx == nullptr )
+        {
+            return false;
+        }
+        ++ctx->calls;
+        return ctx->calls >= ctx->limit;
+    }
+
     void test_phase0_session_and_rollback( TestRun& t )
     {
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / ( "aurora_train_test_" + std::to_string( ::getpid() ) );
-        std::error_code ec;
-        std::filesystem::remove_all( tmp_dir, ec );
-        std::filesystem::create_directories( tmp_dir, ec );
-
         const biocore::Gen0SeedConfig gcfg {};
         std::vector<uint8_t> seed_bytes;
         biocore::Gen0SeedResult gres {};
@@ -278,16 +343,8 @@ namespace
         CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
         const uint64_t seed_digest = backend.compute_state_digest().fnv1a_64;
 
-        biocore::BionAbConfig ab_cfg {};
-        ab_cfg.state_dir = tmp_dir.string();
-        ab_cfg.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
-        biocore::BionAbWriter writer( ab_cfg );
-        CHECK( t, writer.arm_fresh_state().ok() );
-        biocore::BionSlotId slot = biocore::BionSlotId::None;
-        CHECK( t, writer.write_next_slot( seed_bytes.data(), seed_bytes.size(), slot ).ok() );
-        CHECK_EQ( t, slot, biocore::BionSlotId::SlotA );
-
         // Fast deterministic Phase 0 run (3200 ticks = 160 ms, 1 sleep cycle, da_stdp_gate == 0).
+        // Must match pre-Part-3 baseline bit-for-bit (weight hashes + state digest).
         training::TrainingConfig cfg {};
         cfg.phase = 0u;
         cfg.target_ticks = 3200u;
@@ -295,32 +352,222 @@ namespace
         cfg.run_sleep_cycles = 1u;
         core::AuditLog audit_log;
         training::TrainingSummary summary {};
-        CHECK( t, training::run_training_session( cfg, backend, writer, tmp_dir.string(), &audit_log, summary ).ok() );
+        CHECK( t, training::run_training_session( cfg, backend, &audit_log, summary, 0uLL ).ok() );
         CHECK_EQ( t, summary.ticks_executed, 3200uLL );
+        CHECK_EQ( t, summary.total_spikes, 208uLL );
         CHECK_EQ( t, summary.sleep_cycles_completed, 1u );
         CHECK( t, summary.mean_rate_hz >= cfg.target_min_hz );
         CHECK( t, summary.mean_rate_hz <= cfg.target_max_hz );
         CHECK( t, summary.max_ion_drift <= training::kHardIonDriftCeiling );
         CHECK( t, summary.saturated_fraction <= training::kHardSatFracCeiling );
         CHECK( t, backend.motor_slice_locked() );
-        CHECK_EQ( t, writer.pinned_backup_slot(), biocore::BionSlotId::SlotA );
 
-        // Live Hard Abort automatic rollback inside run_training_session (ZeroHzTimeout).
+        std::vector<double> w_curr;
+        training::snapshot_active_w_curr( backend, w_curr );
+        CHECK_EQ( t, training::hash_weights_fnv1a( w_curr ), 0x9d0fe12f64f54c45uLL );
+        CHECK_EQ( t, training::hash_weights_fnv1a( backend.w_late_view() ), 0x9d0fe12f64f54c45uLL );
+        const biocore::StateDigest p0_dig = backend.compute_state_digest();
+        CHECK_EQ( t, p0_dig.fnv1a_64, 0x0a7fac457fcbd9a5uLL );
+        CHECK_EQ( t, p0_dig.crc32c, 0xb400d8abu );
+
+        // Live Hard Abort automatic rollback inside run_training_session (ZeroHzTimeout, no A/B writes).
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
         training::TrainingConfig abort_cfg = cfg;
         abort_cfg.bias_current_na = 0.0;
         abort_cfg.zero_hz_abort_sec = 0.05;
         training::TrainingSummary abort_sum {};
-        const Status ast = training::run_training_session( abort_cfg, backend, writer, tmp_dir.string(), &audit_log, abort_sum );
+        const Status ast = training::run_training_session( abort_cfg, backend, &audit_log, abort_sum, 0uLL );
         CHECK_EQ( t, ast.code(), Errc::BlowUpDetected );
         CHECK_EQ( t, abort_sum.abort_reason, training::AbortReason::ZeroHzTimeout );
         CHECK( t, abort_sum.rolled_back );
         CHECK_EQ( t, backend.compute_state_digest().fnv1a_64, seed_digest );
         CHECK( t, audit_log.pending() >= 1 );
 
+        // Phase 0 signal stop via TrialStepHook exits cleanly at step boundary.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        const CountingStopCtx stop_ctx { 2u, 0u };
+        const training::TrialStepHook hook { &stop_after_n_calls, &stop_ctx };
+        training::TrainingSummary sig_sum {};
+        const Status sst = training::run_training_session( cfg, backend, &audit_log, sig_sum, 0uLL, &hook );
+        CHECK( t, !sst.ok() );
+        CHECK( t, sig_sum.signal_stopped );
+        CHECK( t, sig_sum.ticks_executed < 3200uLL );
+        CHECK_EQ( t, sig_sum.sleep_cycles_completed, 0u );
+    }
+
+    void test_check_lesson_and_secure_reader( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / ( "aurora_chk_lesson_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        std::filesystem::create_directories( tmp_dir, ec );
+
+        const std::string sha( 64u, 'a' );
+        const std::string valid_text = build_valid_lesson_text( 1u, 0x1234abcdU, sha, 4u, 20u, "14", 2u );
+        const std::filesystem::path valid_path = tmp_dir / "valid.lesson";
+        {
+            std::ofstream ofs( valid_path, std::ios::binary );
+            ofs << valid_text;
+        }
+        std::string ok_line;
+        CHECK( t, training::check_lesson_file( valid_path.string(), ok_line ).ok() );
+        const std::string expected =
+            "LESSON_OK seq=7 phase=1 base_generation=0 base_sha256=" + sha + " base_crc32c=1234abcd trials=2";
+        CHECK_EQ( t, ok_line, expected );
+
+        // Symlink must be rejected (O_NOFOLLOW -> ELOOP -> Errc::Invalid).
+        const std::filesystem::path sym_path = tmp_dir / "link.lesson";
+        std::filesystem::create_symlink( valid_path, sym_path, ec );
+        std::string sentinel = "unchanged";
+        CHECK_EQ( t, training::check_lesson_file( sym_path.string(), sentinel ).code(), Errc::Invalid );
+        CHECK_EQ( t, sentinel, std::string( "unchanged" ) );
+
+        // Oversize file (> 256 KiB) must be rejected without mutating output.
+        const std::filesystem::path big_path = tmp_dir / "oversize.lesson";
+        {
+            std::ofstream ofs( big_path, std::ios::binary );
+            const std::string chunk( 4096u, 'x' );
+            for ( uint32_t i = 0u; i < 65u; ++i )
+            {
+                ofs << chunk;
+            }
+        }
+        CHECK_EQ( t, training::check_lesson_file( big_path.string(), sentinel ).code(), Errc::Invalid );
+        CHECK_EQ( t, sentinel, std::string( "unchanged" ) );
+
         std::filesystem::remove_all( tmp_dir, ec );
     }
 
-    void test_phase1_session_with_retina_preflight( TestRun& t )
+    void check_phase1_preconditions_and_controls( TestRun& t,
+                                                  const training::LessonHarnessRequest& base_req,
+                                                  const training::Lesson& lesson,
+                                                  const std::vector<uint8_t>& seed_bytes,
+                                                  const uint32_t seed_crc,
+                                                  const std::string& sha,
+                                                  biocore::CpuNeonFp64Backend& backend,
+                                                  core::AuditLog& audit_log,
+                                                  light_ai::platform::AuditFileSink& sink )
+    {
+        training::LessonHarnessRequest req = base_req;
+        training::LessonHarnessResult res {};
+        req.base_sha256 = std::string( 64u, 'c' );
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, nullptr, res ).code(),
+                  Errc::Invalid );
+        req.base_sha256 = sha;
+        req.has_cli_crc32c = true;
+        req.cli_crc32c = seed_crc ^ 1u;
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, nullptr, res ).code(),
+                  Errc::Invalid );
+        req.has_cli_crc32c = false;
+
+        training::Lesson bad_t3 {};
+        const std::string bad_t3_txt = build_valid_lesson_text( 1u, seed_crc, sha, 100u, 120u, "14", 2u );
+        CHECK( t, training::parse_lesson_v1( bad_t3_txt, bad_t3 ).ok() );
+        CHECK_EQ( t, training::run_lesson_harness_session( req, bad_t3, seed_bytes, backend, &audit_log, nullptr, res ).code(),
+                  Errc::Invalid );
+
+        const std::array<training::TrialMode, 3> ctrl_modes {
+            training::TrialMode::Zero,
+            training::TrialMode::Gate0,
+            training::TrialMode::Eval,
+        };
+        for ( const training::TrialMode m : ctrl_modes )
+        {
+            CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+            req.mode = m;
+            training::LessonHarnessResult cres {};
+            CHECK( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, &sink, cres ).ok() );
+            CHECK_EQ( t, cres.exit_code, 0 );
+            CHECK_EQ( t, cres.sleep_cycles_completed, 0u );
+            CHECK( t, !cres.candidate_written );
+            CHECK_EQ( t, cres.trial_summary.w_curr_hash_after, cres.trial_summary.w_curr_hash_before );
+            CHECK_EQ( t, audit_log.pending(), 0 );
+        }
+    }
+
+    void check_phase1_learning_and_t13( TestRun& t,
+                                        const training::LessonHarnessRequest& base_req,
+                                        const training::Lesson& lesson,
+                                        const std::vector<uint8_t>& seed_bytes,
+                                        const uint32_t seed_crc,
+                                        const std::string& sha,
+                                        const std::filesystem::path& tmp_dir,
+                                        biocore::CpuNeonFp64Backend& backend,
+                                        core::AuditLog& audit_log,
+                                        light_ai::platform::AuditFileSink& sink )
+    {
+        training::LessonHarnessRequest req = base_req;
+        for ( const training::TrialMode m : { training::TrialMode::Lesson, training::TrialMode::Shuffled } )
+        {
+            CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+            req.mode = m;
+            training::LessonHarnessResult lres {};
+            CHECK( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, &sink, lres ).ok() );
+            CHECK_EQ( t, lres.exit_code, 0 );
+            CHECK_EQ( t, lres.sleep_cycles_completed, 1u );
+            CHECK( t, lres.candidate_written );
+            CHECK( t, std::filesystem::exists( lres.candidate_path ) );
+            const std::string expected_tag =
+                ( m == training::TrialMode::Lesson ) ? "candidate_phase1_lesson_seq7_gen1.bion"
+                                                     : "candidate_phase1_shuffled_seq7_gen1.bion";
+            CHECK( t, lres.candidate_path.find( expected_tag ) != std::string::npos );
+            CHECK( t, !std::filesystem::exists( tmp_dir / "slot_A.bion" ) );
+            CHECK( t, !std::filesystem::exists( tmp_dir / "slot_B.bion" ) );
+        }
+
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        training::Lesson silent_lesson {};
+        const std::string silent_txt = build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "0.1", 2u );
+        CHECK( t, training::parse_lesson_v1( silent_txt, silent_lesson ).ok() );
+        req.mode = training::TrialMode::Lesson;
+        training::LessonHarnessResult t13_res {};
+        CHECK( t, !training::run_lesson_harness_session( req, silent_lesson, seed_bytes, backend, &audit_log, &sink, t13_res ).ok() );
+        CHECK_EQ( t, t13_res.exit_code, training::kTrialExitLessonZeroWeightChange );
+        CHECK_EQ( t, t13_res.sleep_cycles_completed, 0u );
+        CHECK( t, !t13_res.candidate_written );
+    }
+
+    void check_phase1_signal_stop_and_audit_drop( TestRun& t,
+                                                  const training::LessonHarnessRequest& base_req,
+                                                  const training::Lesson& lesson,
+                                                  const std::vector<uint8_t>& seed_bytes,
+                                                  const std::string& aud_path,
+                                                  biocore::CpuNeonFp64Backend& backend,
+                                                  core::AuditLog& audit_log,
+                                                  light_ai::platform::AuditFileSink& sink )
+    {
+        training::LessonHarnessRequest req = base_req;
+        req.mode = training::TrialMode::Lesson;
+
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        const CountingStopCtx stop_ctx { 2u, 0u };
+        const training::TrialStepHook hook { &stop_after_n_calls, &stop_ctx };
+        training::LessonHarnessResult sig_res {};
+        const Status sig_st =
+            training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, &sink, sig_res, &hook );
+        CHECK_EQ( t, sig_st.code(), Errc::Lost );
+        CHECK_EQ( t, sig_res.exit_code, training::kTrialExitSignalStop );
+        CHECK_EQ( t, sig_res.sleep_cycles_completed, 0u );
+        CHECK( t, !sig_res.candidate_written );
+        CHECK_EQ( t, audit_log.pending(), 0 );
+        CHECK( t, sink.close().ok() );
+        CHECK( t, std::filesystem::file_size( aud_path ) >= 64u );
+
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        core::AuditLog full_log;
+        for ( uint32_t k = 0u; k < core::kAuditDefaultCap; ++k )
+        {
+            (void) full_log.record( core::AuditEventKind::TrainingReward, 1uLL, k, 0uLL, 0LL, 0u );
+        }
+        training::LessonHarnessResult drop_res {};
+        const Status drop_st =
+            training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &full_log, &sink, drop_res );
+        CHECK_EQ( t, drop_st.code(), Errc::Failed );
+        CHECK( t, !drop_res.candidate_written );
+    }
+
+    void test_phase1_lesson_harness_and_controls( TestRun& t )
     {
         const std::filesystem::path tmp_dir =
             std::filesystem::temp_directory_path() / ( "aurora_train_p1_test_" + std::to_string( ::getpid() ) );
@@ -332,35 +579,42 @@ namespace
         std::vector<uint8_t> seed_bytes;
         biocore::Gen0SeedResult gres {};
         CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'b' );
 
         biocore::CpuNeonFp64Backend backend;
         CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
-
-        biocore::BionAbConfig ab_cfg {};
-        ab_cfg.state_dir = tmp_dir.string();
-        ab_cfg.expected_schema_hash = biocore::kBioCoreSchemaHashV15;
-        biocore::BionAbWriter writer( ab_cfg );
-        CHECK( t, writer.arm_fresh_state().ok() );
-        biocore::BionSlotId slot = biocore::BionSlotId::None;
-        CHECK( t, writer.write_next_slot( seed_bytes.data(), seed_bytes.size(), slot ).ok() );
 
         training::TrainingConfig cfg {};
         cfg.phase = 1u;
         cfg.da_stdp_gate = 1u;
         cfg.target_ticks = 4000u;
         cfg.window_steps = 100u;
-        cfg.bias_current_na = 10.0;
-        cfg.pulse_active_steps = 10u;
-        cfg.pulse_period_steps = 100u;
-        cfg.pulse_subset_stride = 4u;
+        cfg.run_sleep_cycles = 1u;
         core::AuditLog audit_log;
-        training::TrainingSummary summary {};
-        CHECK( t, training::run_training_session( cfg, backend, writer, tmp_dir.string(), &audit_log, summary ).ok() );
-        CHECK_EQ( t, summary.ticks_executed, 4000uLL );
-        CHECK_EQ( t, summary.sleep_cycles_completed, 1u );
-        CHECK( t, summary.mean_rate_hz >= cfg.target_min_hz );
-        CHECK( t, summary.mean_rate_hz <= cfg.target_max_hz );
-        CHECK( t, backend.motor_slice_locked() );
+        training::TrainingSummary legacy_sum {};
+        CHECK_EQ( t, training::run_training_session( cfg, backend, &audit_log, legacy_sum, 0uLL ).code(), Errc::Invalid );
+
+        training::Lesson lesson {};
+        const std::string ltxt = build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u );
+        CHECK( t, training::parse_lesson_v1( ltxt, lesson ).ok() );
+
+        training::LessonHarnessRequest req {};
+        req.cfg = cfg;
+        req.mode = training::TrialMode::Zero;
+        req.base_generation_id = 0uLL;
+        req.base_sha256 = sha;
+        req.candidate_dir = tmp_dir.string();
+
+        const std::string aud_path = ( tmp_dir / "p1_audit.bin" ).string();
+        light_ai::platform::AuditFileSink sink;
+        uint64_t lseq = 0uLL;
+        uint32_t lcrc = 0u;
+        CHECK( t, sink.open( aud_path, lseq, lcrc ).ok() );
+
+        check_phase1_preconditions_and_controls( t, req, lesson, seed_bytes, seed_crc, sha, backend, audit_log, sink );
+        check_phase1_learning_and_t13( t, req, lesson, seed_bytes, seed_crc, sha, tmp_dir, backend, audit_log, sink );
+        check_phase1_signal_stop_and_audit_drop( t, req, lesson, seed_bytes, aud_path, backend, audit_log, sink );
 
         std::filesystem::remove_all( tmp_dir, ec );
     }
@@ -449,6 +703,276 @@ namespace
         CHECK_EQ( t, bad_exp.code(), Errc::BlowUpDetected );
         CHECK( t, out_bytes.empty() );
     }
+    bool fake_rss_fail( uint64_t& /*out_bytes*/ ) noexcept { return false; }
+
+    bool fake_rss_over_limit( uint64_t& out_bytes ) noexcept
+    {
+        out_bytes = training::kHardRssCeilingBytes + 4096uLL;
+        return true;
+    }
+
+    core::ThermalSample fake_thermal_emergency() noexcept
+    {
+        core::ThermalSample s {};
+        s.ts_mono_ns = 1000000000uLL;
+        s.soc_c = 98.0f;
+        return s;
+    }
+
+    void test_lesson_per_trial_hard_aborts( TestRun& t )
+    {
+        const biocore::Gen0SeedConfig gcfg {};
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'd' );
+
+        training::Lesson lesson {};
+        CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
+
+        training::LessonHarnessRequest base_req {};
+        base_req.cfg.phase = 1u;
+        base_req.cfg.da_stdp_gate = 1u;
+        base_req.cfg.target_ticks = 4000u;
+        base_req.cfg.window_steps = 100u;
+        base_req.cfg.run_sleep_cycles = 1u;
+        base_req.mode = training::TrialMode::Eval;
+        base_req.base_sha256 = sha;
+
+        biocore::CpuNeonFp64Backend backend;
+
+        // 1a. RSS read failure MUST abort (not return 0), even in Eval with null audit.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        training::LessonHarnessRequest req = base_req;
+        req.rss_reader = &fake_rss_fail;
+        training::LessonHarnessResult res {};
+        const Status st_rss_fail =
+            training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, nullptr, res );
+        CHECK_EQ( t, st_rss_fail.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, res.abort_reason, training::AbortReason::RssLimit );
+
+        // 1b. RSS limit exceeded aborts.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        req = base_req;
+        req.rss_reader = &fake_rss_over_limit;
+        const Status st_rss_hi =
+            training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, nullptr, res );
+        CHECK_EQ( t, st_rss_hi.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, res.abort_reason, training::AbortReason::RssLimit );
+
+        // 1c. Thermal emergency aborts.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        req = base_req;
+        req.thermal_reader = &fake_thermal_emergency;
+        const Status st_th = training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, nullptr, res );
+        CHECK_EQ( t, st_th.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, res.abort_reason, training::AbortReason::ThermalEmergency );
+
+        // 1d. Weight saturation > INI limit aborts in lesson mode.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        const uint32_t total_syn = backend.active_synapses();
+        const uint32_t sat_n = ( total_syn / 5u ) + 1u;
+        for ( uint32_t s = 0u; s < sat_n; ++s )
+        {
+            backend.debug_set_synapse_weight_raw( s, training::kSynapseSatHigh );
+        }
+        req = base_req;
+        const Status st_sat = training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, nullptr, res );
+        CHECK_EQ( t, st_sat.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, res.abort_reason, training::AbortReason::SynapseSaturation );
+
+        // 1e. w_hot budget exceeded aborts.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        req = base_req;
+        req.cfg.w_hot_limit_bytes = 1uLL;
+        const Status st_whot = training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, nullptr, res );
+        CHECK_EQ( t, st_whot.code(), Errc::BlowUpDetected );
+        CHECK_EQ( t, res.abort_reason, training::AbortReason::WHotBudget );
+        CHECK( t, !res.trial_summary.trials.empty() );
+        CHECK( t, res.trial_summary.trials[0].max_w_hot_bytes > 0uLL );
+    }
+
+    void test_lesson_preconditions_and_t10_audit( TestRun& t )
+    {
+        const biocore::Gen0SeedConfig gcfg {};
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( gcfg, seed_bytes, gres ).ok() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'e' );
+
+        training::Lesson lesson {};
+        CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
+
+        training::LessonHarnessRequest req {};
+        req.cfg.phase = 1u;
+        req.cfg.da_stdp_gate = 1u;
+        req.cfg.target_ticks = 4000u;
+        req.cfg.window_steps = 100u;
+        req.cfg.run_sleep_cycles = 1u;
+        req.mode = training::TrialMode::Lesson;
+        req.base_sha256 = sha;
+        req.candidate_dir = ".";
+
+        core::AuditLog audit_log;
+        light_ai::platform::AuditFileSink sink;
+        training::LessonHarnessResult res {};
+
+        // Item 2: uninitialized backend rejected.
+        biocore::CpuNeonFp64Backend uninit_be;
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, uninit_be, &audit_log, &sink, res ).code(),
+                  Errc::Invalid );
+
+        // Item 2: sub-256-neuron backend rejected by production precondition.
+        biocore::CpuNeonFp64Backend small_be;
+        CHECK( t, small_be.init( biocore::BioBackendInitConfig { 64u, 64u, 64u } ).ok() );
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, small_be, &audit_log, &sink, res ).code(),
+                  Errc::Invalid );
+
+        biocore::CpuNeonFp64Backend backend;
+
+        // Item 5: learning modes require BOTH audit_log and audit_sink (T10); Eval allows nullptr.
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, &sink, res ).code(),
+                  Errc::Invalid );
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, nullptr, res ).code(),
+                  Errc::Invalid );
+        req.mode = training::TrialMode::Shuffled;
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, nullptr, res ).code(),
+                  Errc::Invalid );
+        req.mode = training::TrialMode::Eval;
+        CHECK( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, nullptr, nullptr, res ).ok() );
+
+        // Item 10: lesson_seq >= 2^32 rejected.
+        training::Lesson hi_seq = lesson;
+        hi_seq.header.lesson_seq = ( 1uLL << 32u );
+        CHECK_EQ( t, training::run_lesson_harness_session( req, hi_seq, seed_bytes, backend, nullptr, nullptr, res ).code(),
+                  Errc::Invalid );
+    }
+
+    void test_candidate_noreplace( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / ( "aurora_train_059_nr_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        std::filesystem::create_directories( tmp_dir, ec );
+
+        // Item 3: write_candidate_atomic MUST fail closed with EEXIST (Errc::Invalid) and NOT overwrite.
+        const std::array<uint8_t, 4> payload_a { { 0x11u, 0x22u, 0x33u, 0x44u } };
+        const std::array<uint8_t, 4> payload_b { { 0xAAu, 0xBBu, 0xCCu, 0xDDu } };
+        std::string out_path;
+        CHECK( t, training::write_candidate_atomic( tmp_dir.string(), "cand_once.bion", payload_a.data(), payload_a.size(),
+                                                    out_path ).ok() );
+        std::string out_path_dup;
+        const Status dup_st = training::write_candidate_atomic( tmp_dir.string(), "cand_once.bion", payload_b.data(),
+                                                                payload_b.size(), out_path_dup );
+        CHECK_EQ( t, dup_st.code(), Errc::Invalid );
+        std::vector<uint8_t> read_back;
+        CHECK( t, core::read_file_bytes( out_path, read_back, 1u, 64u ).ok() );
+        CHECK_EQ( t, read_back.size(), payload_a.size() );
+        CHECK_EQ( t, read_back[0], payload_a[0] );
+
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
+
+    void check_audit_tail_kind( TestRun& t, const std::string& aud_path, const core::AuditEventKind expected )
+    {
+        std::vector<uint8_t> aud_bytes;
+        CHECK( t, core::read_file_bytes( aud_path, aud_bytes, sizeof( core::AuditRecord ), 65536u ).ok() );
+        core::AuditRecord last_rec {};
+        std::memcpy( &last_rec, aud_bytes.data() + aud_bytes.size() - sizeof( core::AuditRecord ), sizeof( last_rec ) );
+        CHECK_EQ( t, last_rec.kind, static_cast<uint16_t>( expected ) );
+    }
+
+    void test_generation_overflow_abort_audit( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / ( "aurora_train_059_ovf_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        std::filesystem::create_directories( tmp_dir, ec );
+
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'f' );
+        training::Lesson lesson {};
+        CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
+
+        training::LessonHarnessRequest req {};
+        req.cfg.phase = 1u;
+        req.cfg.da_stdp_gate = 1u;
+        req.cfg.target_ticks = 4000u;
+        req.cfg.window_steps = 100u;
+        req.cfg.run_sleep_cycles = 1u;
+        req.mode = training::TrialMode::Lesson;
+        req.base_generation_id = std::numeric_limits<uint64_t>::max();
+        req.base_sha256 = sha;
+        req.candidate_dir = tmp_dir.string();
+
+        biocore::CpuNeonFp64Backend backend;
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        const std::string ovf_aud = ( tmp_dir / "ovf_audit.bin" ).string();
+        core::AuditLog audit_log;
+        light_ai::platform::AuditFileSink sink;
+        uint64_t lseq = 0uLL;
+        uint32_t lcrc = 0u;
+        CHECK( t, sink.open( ovf_aud, lseq, lcrc ).ok() );
+
+        training::LessonHarnessResult res {};
+        CHECK_EQ( t, training::run_lesson_harness_session( req, lesson, seed_bytes, backend, &audit_log, &sink, res ).code(),
+                  Errc::Invalid );
+        CHECK( t, !res.candidate_written );
+        CHECK_EQ( t, audit_log.pending(), 0 );
+        CHECK( t, sink.close().ok() );
+        check_audit_tail_kind( t, ovf_aud, core::AuditEventKind::TrainingAbort );
+
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
+
+    void test_audit_before_candidate_order( TestRun& t )
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / ( "aurora_train_059_ck_" + std::to_string( ::getpid() ) );
+        std::error_code ec;
+        std::filesystem::remove_all( tmp_dir, ec );
+        std::filesystem::create_directories( tmp_dir, ec );
+
+        std::vector<uint8_t> seed_bytes;
+        biocore::Gen0SeedResult gres {};
+        CHECK( t, biocore::build_gen0_seed_bion( biocore::Gen0SeedConfig {}, seed_bytes, gres ).ok() );
+        const uint32_t seed_crc = core::crc32c( seed_bytes.data(), seed_bytes.size() );
+        const std::string sha( 64u, 'f' );
+        training::Lesson lesson {};
+        CHECK( t, training::parse_lesson_v1( build_valid_lesson_text( 1u, seed_crc, sha, 4u, 20u, "14", 2u ), lesson ).ok() );
+
+        training::LessonHarnessRequest req {};
+        req.cfg.phase = 1u;
+        req.cfg.da_stdp_gate = 1u;
+        req.cfg.target_ticks = 4000u;
+        req.cfg.window_steps = 100u;
+        req.cfg.run_sleep_cycles = 1u;
+        req.mode = training::TrialMode::Lesson;
+        req.base_generation_id = 5uLL;
+        req.base_sha256 = sha;
+        req.candidate_dir = tmp_dir.string();
+
+        biocore::CpuNeonFp64Backend backend;
+        CHECK( t, backend.import_bion_v15( seed_bytes.data(), seed_bytes.size() ).ok() );
+        core::AuditLog audit_log;
+        light_ai::platform::AuditFileSink closed_sink;
+        training::LessonHarnessResult fin_res {};
+        CHECK( t, !training::io_detail::finalize_lesson_learning_session( req, lesson, backend, &audit_log, &closed_sink,
+                                                                          nullptr, fin_res ).ok() );
+        CHECK( t, !fin_res.candidate_written );
+        const std::string expected_name = training::build_lesson_candidate_filename( 1u, training::TrialMode::Lesson, 7uLL, 6uLL );
+        CHECK( t, !std::filesystem::exists( tmp_dir / expected_name ) );
+
+        std::filesystem::remove_all( tmp_dir, ec );
+    }
 }  // namespace
 
 void test_training_p0_p1( TestRun& t )
@@ -460,6 +984,12 @@ void test_training_p0_p1( TestRun& t )
     test_w_curr_saturation_and_checked_export( t );
     test_governor_and_hard_abort_matrix( t );
     test_phase0_session_and_rollback( t );
-    test_phase1_session_with_retina_preflight( t );
+    test_check_lesson_and_secure_reader( t );
+    test_phase1_lesson_harness_and_controls( t );
+    test_lesson_per_trial_hard_aborts( t );
+    test_lesson_preconditions_and_t10_audit( t );
+    test_candidate_noreplace( t );
+    test_generation_overflow_abort_audit( t );
+    test_audit_before_candidate_order( t );
     test_training_ini_configs( t );
 }

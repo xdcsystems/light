@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // include/training/lesson_format.hpp
-// Lesson v1 format definitions, pure I/O-free parser (std::from_chars, zero
-// exceptions), and T3 readout-to-stimulus connectivity validator (PR-TRAIN-00).
+// Lesson v1 format definitions, pure I/O-free parser (std::from_chars; no
+// parser exceptions, though vector growth may throw std::bad_alloc), and T3
+// readout-to-stimulus connectivity validator (PR-TRAIN-00).
 #pragma once
 
 #include <algorithm>
@@ -23,6 +24,7 @@ namespace training
     inline constexpr uint32_t kLessonFormatVersion = 1u;
     inline constexpr size_t kMaxLessonBytes = 256u * 1024u;
     inline constexpr size_t kMaxTrials = 1000u;
+    inline constexpr size_t kMaxPatterns = kMaxTrials;
     inline constexpr uint32_t kMinClasses = 2u;
     inline constexpr uint32_t kMaxClasses = 8u;
 
@@ -570,6 +572,10 @@ namespace training
                                     [pat_id]( const LessonPattern& pat ) { return pat.pattern_id == pat_id; } );
             if ( it == st.lesson.patterns.end() )
             {
+                if ( st.lesson.patterns.size() >= kMaxPatterns )
+                {
+                    return make_status( Errc::Invalid, "pattern count exceeds 1000" );
+                }
                 st.lesson.patterns.push_back( LessonPattern { pat_id, {} } );
                 st.pattern_used_in_trials.push_back( 0u );
                 it = st.lesson.patterns.end() - 1;
@@ -790,7 +796,9 @@ namespace training
         }
     }  // namespace detail
 
-    // Pure I/O-free v1 lesson parser. On any error, `out` is left completely untouched.
+    // Pure I/O-free v1 lesson parser. Reports all format/validation errors via Status
+    // without throwing parser exceptions (internal std::vector growth may still throw
+    // std::bad_alloc on OOM). On any error or exception, `out` is left untouched.
     [[nodiscard]] inline Status parse_lesson_v1( std::string_view input, Lesson& out )
     {
         const Status hygiene_st = detail::check_input_hygiene( input );

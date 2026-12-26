@@ -333,6 +333,18 @@ namespace biocore
         const std::array<uint64_t, 256>& syn_active_view() const noexcept { return syn_active_; }
         const std::array<uint64_t, 256>& syn_structural_lock_view() const noexcept { return syn_structural_lock_; }
         bool synapse_active( std::size_t s ) const noexcept;
+        uint32_t synapse_pre_neuron( const std::size_t s ) const noexcept
+        {
+            return ( s < syn_pre_neuron_.size() ) ? static_cast<uint32_t>( syn_pre_neuron_[s] ) : 0u;
+        }
+        uint32_t synapse_post_neuron( const std::size_t s ) const noexcept
+        {
+            if ( ( s >= syn_post_comp_.size() ) || ( comps_per_neuron_ == 0u ) )
+            {
+                return 0u;
+            }
+            return static_cast<uint32_t>( syn_post_comp_[s] / comps_per_neuron_ );
+        }
         // True when every synapse touching the BG motor / gating slice [208, 256) carries FLAG_STRUCTURAL_LOCK (also
         // true below 256N, where the slice does not exist).
         bool motor_slice_locked() const noexcept;

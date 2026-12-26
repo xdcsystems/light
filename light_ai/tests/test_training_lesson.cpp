@@ -3,6 +3,7 @@
 // Unit tests and 100k-iteration fuzzer for PR-TRAIN-00 Part 1 (Lesson v1 format
 // parser and T3 readout-to-stimulus connectivity check).
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -223,14 +224,52 @@ namespace
                a.resp_end == b.resp_end && a.trial_ticks == b.trial_ticks;
     }
 
+    bool biases_equal( const std::vector<training::LessonBias>& a,
+                       const std::vector<training::LessonBias>& b ) noexcept
+    {
+        return std::equal( a.begin(), a.end(), b.begin(), b.end(),
+                           []( const training::LessonBias& lhs, const training::LessonBias& rhs ) {
+                               return lhs.neuron == rhs.neuron && lhs.bias_na == rhs.bias_na;
+                           } );
+    }
+
+    bool patterns_equal( const std::vector<training::LessonPattern>& a,
+                         const std::vector<training::LessonPattern>& b ) noexcept
+    {
+        return std::equal( a.begin(), a.end(), b.begin(), b.end(),
+                           []( const training::LessonPattern& lhs, const training::LessonPattern& rhs ) {
+                               if ( lhs.pattern_id != rhs.pattern_id )
+                               {
+                                   return false;
+                               }
+                               return std::equal( lhs.currents.begin(), lhs.currents.end(),
+                                                  rhs.currents.begin(), rhs.currents.end(),
+                                                  []( const training::LessonCurrent& lc,
+                                                      const training::LessonCurrent& rc ) {
+                                                      return lc.neuron == rc.neuron &&
+                                                             lc.current_na == rc.current_na;
+                                                  } );
+                           } );
+    }
+
+    bool trials_equal( const std::vector<training::LessonTrial>& a,
+                       const std::vector<training::LessonTrial>& b ) noexcept
+    {
+        return std::equal( a.begin(), a.end(), b.begin(), b.end(),
+                           []( const training::LessonTrial& lhs, const training::LessonTrial& rhs ) {
+                               return lhs.idx == rhs.idx && lhs.pattern_id == rhs.pattern_id &&
+                                      lhs.class_id == rhs.class_id;
+                           } );
+    }
+
     bool lesson_equals_sentinel( const training::Lesson& a, const training::Lesson& b ) noexcept
     {
         return header_equals( a.header, b.header ) &&
                a.num_classes == b.num_classes &&
                a.readout_groups == b.readout_groups &&
-               a.biases.size() == b.biases.size() &&
-               a.patterns.size() == b.patterns.size() &&
-               a.trials.size() == b.trials.size() &&
+               biases_equal( a.biases, b.biases ) &&
+               patterns_equal( a.patterns, b.patterns ) &&
+               trials_equal( a.trials, b.trials ) &&
                a.record_count == b.record_count &&
                a.crc32c == b.crc32c &&
                a.crc32c_hex == b.crc32c_hex;
@@ -457,9 +496,67 @@ namespace
         return finalize_body_with_e( body );
     }
 
+    std::string replace_line_by_prefix( const std::string& body,
+                                        std::string_view prefix,
+                                        std::string_view replacement )
+    {
+        const size_t pos = body.find( prefix );
+        if ( pos == std::string::npos )
+        {
+            return body;
+        }
+        const size_t lf = body.find( '\n', pos );
+        if ( lf == std::string::npos )
+        {
+            return body;
+        }
+        std::string out = body;
+        out.replace( pos, lf - pos, replacement );
+        return out;
+    }
+
+    std::string insert_before_marker( const std::string& body,
+                                      std::string_view marker,
+                                      std::string_view line )
+    {
+        const size_t pos = body.find( marker );
+        if ( pos == std::string::npos )
+        {
+            return body + std::string( line );
+        }
+        std::string out = body;
+        out.insert( pos + 1u, line );
+        return out;
+    }
+
+    std::string corrupt_lesson_recomputed_crc( const std::string& sample, uint32_t submode )
+    {
+        const size_t e_pos = sample.rfind( "\nE," );
+        const std::string body = ( e_pos == std::string::npos ) ? sample : sample.substr( 0u, e_pos + 1u );
+        switch ( submode )
+        {
+            case 0u:
+                return finalize_body_with_e( replace_line_by_prefix( body, "H,da_abs_q16,", "H,da_abs_q16,16385" ) );
+            case 1u:
+                return finalize_body_with_e( replace_line_by_prefix( body, "H,stim_ticks,", "H,stim_ticks,15" ) );
+            case 2u:
+                return finalize_body_with_e( replace_line_by_prefix( body, "H,phase,", "H,phase,0" ) );
+            case 3u:
+                return finalize_body_with_e( insert_before_marker( body, "\nT,", "P,999,4,1.0\n" ) );
+            case 4u:
+                return finalize_body_with_e( insert_before_marker( body, "\nT,", "P,777,10,14.5\n" ) );
+            case 5u:
+                return finalize_body_with_e( insert_before_marker( body, "\nT,", "P,888,12,2.0\n" ) );
+            case 6u:
+                return finalize_body_with_e( insert_before_marker( body, "\nP,", "B,0,8.0\n" ) );
+            default:
+                return finalize_body_with_e( body + "T,999,99999,0\n" );
+        }
+    }
+
     std::string corrupt_lesson( std::string sample, uint64_t& rng )
     {
-        const uint32_t mode = static_cast<uint32_t>( next_xorshift64( rng ) % 6u );
+        const uint32_t mode = static_cast<uint32_t>( next_xorshift64( rng ) % 10u );
         switch ( mode )
         {
             case 0u:
@@ -480,7 +577,7 @@ namespace
                 return replace_once( sample, "\n", "\r\n" );
             case 4u:
                 return sample + "Z,0,0\n";
-            default:
+            case 5u:
             {
                 const size_t len = static_cast<size_t>( next_xorshift64( rng ) % 128u );
                 std::string junk( len, '\0' );
@@ -490,7 +587,26 @@ namespace
                 }
                 return junk;
             }
+            default:
+            {
+                const uint32_t submode = static_cast<uint32_t>( next_xorshift64( rng ) % 8u );
+                return corrupt_lesson_recomputed_crc( sample, submode );
+            }
         }
+    }
+
+    void test_pattern_limit_rejection( TestRun& t, const training::Lesson& sentinel )
+    {
+        const std::string base = body_of_minimal();
+        const size_t p_pos = base.find( "\nP," );
+        CHECK( t, p_pos != std::string::npos );
+        std::string body = base.substr( 0u, p_pos + 1u );
+        for ( uint32_t pid = 0u; pid <= static_cast<uint32_t>( training::kMaxPatterns ); ++pid )
+        {
+            body += "P," + std::to_string( pid ) + ",0,4.0\n";
+        }
+        body += "T,0,0,0\n";
+        expect_rejected_atomic( t, sentinel, finalize_body_with_e( body ) );
     }
 
     void test_fuzzer_100k( TestRun& t, const training::Lesson& sentinel )
@@ -538,5 +654,6 @@ void test_training_lesson( TestRun& t )
     test_header_and_section_rejections( t, sentinel );
     test_t2_consistency_and_bounds( t, sentinel );
     test_trial_limit_and_t3_connectivity( t, sentinel );
+    test_pattern_limit_rejection( t, sentinel );
     test_fuzzer_100k( t, sentinel );
 }

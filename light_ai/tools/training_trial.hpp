@@ -15,6 +15,7 @@
 
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "core/bit_cast.hpp"
+#include "core/perf_clock.hpp"
 #include "core/status.hpp"
 #include "training/lesson_format.hpp"
 
@@ -37,6 +38,7 @@ namespace training
     // Exit codes frozen by TZ 5.3 (T13, T14).
     inline constexpr int kTrialExitOk = 0;
     inline constexpr int kTrialExitError = 1;
+    inline constexpr int kTrialExitSignalStop = 10;
     inline constexpr int kTrialExitLessonZeroWeightChange = 11;
     inline constexpr int kTrialExitSlowStdpCountMismatch = 13;
     inline constexpr int kTrialExitControlModeWeightChanged = 14;
@@ -65,6 +67,7 @@ namespace training
         Ok = 0u,
         InvalidInput = 1u,
         BackendError = 2u,
+        SignalStop = 10u,
         LessonZeroWeightChange = 11u,
         SlowStdpCountMismatch = 13u,
         ControlModeWeightChanged = 14u,
@@ -73,6 +76,8 @@ namespace training
         GovernorHighHzAbort = 17u,
         NanOrInvariantAbort = 18u,
         IonDriftAbort = 19u,
+        AuditWriteFailed = 20u,
+        HardAbort = 21u,
     };
 
     struct ReadoutDecision
@@ -132,7 +137,28 @@ namespace training
         bool governor_zero_hz = false;
         bool invariant_aborted = false;
         bool ion_drift_aborted = false;
+        bool signal_stopped = false;
         double max_ion_drift = 0.0;
+        uint64_t max_w_hot_bytes = 0uLL;
+        double rt_p99_jitter_ms = 0.0;
+    };
+
+    // Plain function-pointer per-step stop hook (no std::function); shared by signal stop and Part 4 guard.
+    using TrialStepStopFn = bool ( * )( const void* ctx ) noexcept;
+
+    struct TrialStepHook
+    {
+        TrialStepStopFn should_stop = nullptr;
+        const void* ctx = nullptr;
+    };
+
+    // Plain function-pointer per-trial completion hook (e.g. per-trial audit write & disk flush).
+    using TrialCompletedFn = Status ( * )( const TrialResult& tr, void* ctx );
+
+    struct TrialAuditHook
+    {
+        TrialCompletedFn on_trial = nullptr;
+        void* ctx = nullptr;
     };
 
     struct TrialSessionSummary
@@ -162,7 +188,21 @@ namespace training
         std::vector<float> bias_currents;
         std::vector<uint16_t> stim_indices;
         std::vector<float> stim_currents;
+        std::vector<double> step_lat_ms;
     };
+
+    inline double compute_jitter_p99_minus_p50_inplace( std::vector<double>& samples ) noexcept
+    {
+        if ( samples.empty() )
+        {
+            return 0.0;
+        }
+        std::sort( samples.begin(), samples.end() );
+        const std::size_t n = samples.size();
+        const std::size_t i50 = ( ( n - 1u ) * 50u ) / 100u;
+        const std::size_t i99 = ( ( n - 1u ) * 99u ) / 100u;
+        return std::max( 0.0, samples[i99] - samples[i50] );
+    }
 
     // Bit-exact FNV-1a 64-bit hash over IEEE-754 double weights (matches TelemetrySnapshotShm::w_curr_fnv1a).
     inline uint64_t hash_weights_fnv1a( const double* data, const std::size_t count ) noexcept
@@ -513,6 +553,7 @@ namespace training
             scratch.bias_currents.reserve( n_bias );
             scratch.stim_indices.reserve( n_bias + max_pat );
             scratch.stim_currents.reserve( n_bias + max_pat );
+            scratch.step_lat_ms.reserve( lesson.header.trial_ticks / kFusedK );
         }
 
         inline Status validate_lesson_for_backend( const Lesson& lesson,
@@ -764,6 +805,7 @@ namespace training
                 return step_st;
             }
             ++res.steps_executed;
+            res.max_w_hot_bytes = std::max( res.max_w_hot_bytes, static_cast<uint64_t>( metrics.w_hot_bytes ) );
             if ( std::isfinite( metrics.ion_drift_max ) )
             {
                 res.max_ion_drift = std::max( res.max_ion_drift, metrics.ion_drift_max );
@@ -787,6 +829,11 @@ namespace training
         }
     }  // namespace detail
 
+    inline bool invoke_step_stop_hook( const TrialStepHook* const step_hook ) noexcept
+    {
+        return ( step_hook != nullptr ) && ( step_hook->should_stop != nullptr ) && step_hook->should_stop( step_hook->ctx );
+    }
+
     // Executes one trial of `lesson` on `backend` using `pattern` and `target_class`.
     // Timing (t = step * fused_k):
     //   - Stimulus current P: t in [0, stim_ticks).
@@ -803,7 +850,8 @@ namespace training
                                     const TrialSessionConfig& cfg,
                                     TrialScratchBuffers& scratch,
                                     TrialGovernorState& gov_state,
-                                    TrialResult& out )
+                                    TrialResult& out,
+                                    const TrialStepHook* const step_hook = nullptr )
     {
         const Status val_st = detail::validate_lesson_for_backend( lesson, backend, cfg.dt_ms );
         if ( !val_st.ok() )
@@ -837,6 +885,7 @@ namespace training
         res.target_class = target_class;
         std::array<uint64_t, kMaxClasses> group_spikes{};
 
+        scratch.step_lat_ms.clear();
         const uint64_t slow_passes_before = backend.slow_stdp_pass_count();
         const detail::TrialStepContext step_ctx{
             lesson, cfg, stim_batch, bias_batch, target_class, step_bio_sec, gate_mode_enabled,
@@ -844,7 +893,14 @@ namespace training
         };
         for ( uint32_t step = 0u; step < total_steps; ++step )
         {
+            if ( invoke_step_stop_hook( step_hook ) )
+            {
+                res.signal_stopped = true;
+                break;
+            }
+            const auto t0 = PerfClock::now();
             const Status step_st = detail::execute_trial_step( backend, step_ctx, step, group_spikes, gov_state, res );
+            scratch.step_lat_ms.push_back( ms_since( t0 ) );
             if ( !step_st.ok() )
             {
                 return step_st;
@@ -854,6 +910,11 @@ namespace training
                 break;
             }
         }
+        if ( !res.signal_stopped && !res.governor_aborted && !res.invariant_aborted && invoke_step_stop_hook( step_hook ) )
+        {
+            res.signal_stopped = true;
+        }
+        res.rt_p99_jitter_ms = compute_jitter_p99_minus_p50_inplace( scratch.step_lat_ms );
         res.slow_stdp_passes = backend.slow_stdp_pass_count() - slow_passes_before;
 
         out = res;
@@ -1000,6 +1061,109 @@ namespace training
             }
             return false;
         }
+
+        inline Status validate_lesson_session( const Lesson& lesson,
+                                               const biocore::CpuNeonFp64Backend& backend,
+                                               const TrialSessionConfig& cfg )
+        {
+            const Status val_st = validate_lesson_for_backend( lesson, backend, cfg.dt_ms );
+            if ( !val_st.ok() )
+            {
+                return val_st;
+            }
+            const Status gov_st = validate_session_config( cfg );
+            if ( !gov_st.ok() )
+            {
+                return gov_st;
+            }
+            if ( lesson.trials.empty() )
+            {
+                return make_status( Errc::Invalid, "training_trial: lesson contains zero trials" );
+            }
+            return {};
+        }
+
+        inline Status invoke_trial_audit_hook( const TrialAuditHook* const audit_hook,
+                                               const TrialResult& tr,
+                                               TrialSessionSummary& summary )
+        {
+            if ( ( audit_hook == nullptr ) || ( audit_hook->on_trial == nullptr ) )
+            {
+                return {};
+            }
+            const Status ast = audit_hook->on_trial( tr, audit_hook->ctx );
+            if ( !ast.ok() )
+            {
+                summary.outcome = ( ast.code() == Errc::BlowUpDetected ) ? TrialSessionStatus::HardAbort
+                                                                         : TrialSessionStatus::AuditWriteFailed;
+                summary.exit_code = kTrialExitError;
+                return ast;
+            }
+            return {};
+        }
+
+        struct TrialSessionRunContext
+        {
+            const Lesson& lesson;
+            const TrialSessionConfig& cfg;
+            const std::vector<uint32_t>& shuffled_labels;
+            const std::vector<double>& start_w_curr;
+            const TrialStepHook* step_hook;
+            const TrialAuditHook* audit_hook;
+            uint64_t session_passes_before;
+            double drift_cap;
+            uint32_t drift_interval;
+            bool is_shuffled;
+        };
+
+        inline Status run_and_record_session_trial( biocore::CpuNeonFp64Backend& backend,
+                                                    const TrialSessionRunContext& ctx,
+                                                    const std::size_t trial_pos,
+                                                    TrialScratchBuffers& scratch,
+                                                    TrialSessionSummary& summary )
+        {
+            const LessonTrial& lt = ctx.lesson.trials[trial_pos];
+            const LessonPattern* const pat = ctx.lesson.find_pattern( lt.pattern_id );
+            if ( pat == nullptr )
+            {
+                return make_status( Errc::Invalid, "training_trial: trial references unknown pattern_id" );
+            }
+            const uint32_t target_class = ctx.is_shuffled ? ctx.shuffled_labels[trial_pos] : lt.class_id;
+
+            TrialResult tr{};
+            const Status tr_st = run_single_trial( backend, ctx.lesson, *pat, lt.idx, target_class, ctx.cfg, scratch,
+                                                   summary.governor_state, tr, ctx.step_hook );
+            if ( !tr_st.ok() )
+            {
+                return tr_st;
+            }
+            tally_trial_outcome( tr, summary );
+            summary.slow_stdp_passes = backend.slow_stdp_pass_count() - ctx.session_passes_before;
+            summary.trials.push_back( tr );
+            return {};
+        }
+
+        inline bool check_post_trial_stop( const biocore::CpuNeonFp64Backend& backend,
+                                           const TrialSessionRunContext& ctx,
+                                           const TrialResult& tr,
+                                           const std::size_t trials_done,
+                                           TrialSessionSummary& summary,
+                                           Status& audit_st )
+        {
+            audit_st = invoke_trial_audit_hook( ctx.audit_hook, tr, summary );
+            if ( !audit_st.ok() )
+            {
+                return true;
+            }
+            if ( tr.signal_stopped )
+            {
+                summary.outcome = TrialSessionStatus::SignalStop;
+                summary.exit_code = kTrialExitSignalStop;
+                return true;
+            }
+            return check_trial_session_guards( backend, tr, trials_done, ctx.drift_interval, ctx.drift_cap,
+                                               ctx.start_w_curr, summary );
+        }
     }  // namespace detail
 
     // Executes all trials of `lesson` in `cfg.mode` (does NOT run post-session sleep).
@@ -1008,21 +1172,14 @@ namespace training
     inline Status run_lesson_trials( biocore::CpuNeonFp64Backend& backend,
                                      const Lesson& lesson,
                                      const TrialSessionConfig& cfg,
-                                     TrialSessionSummary& out )
+                                     TrialSessionSummary& out,
+                                     const TrialStepHook* const step_hook = nullptr,
+                                     const TrialAuditHook* const audit_hook = nullptr )
     {
-        const Status val_st = detail::validate_lesson_for_backend( lesson, backend, cfg.dt_ms );
-        if ( !val_st.ok() )
+        const Status pre_st = detail::validate_lesson_session( lesson, backend, cfg );
+        if ( !pre_st.ok() )
         {
-            return val_st;
-        }
-        const Status gov_st = detail::validate_session_config( cfg );
-        if ( !gov_st.ok() )
-        {
-            return gov_st;
-        }
-        if ( lesson.trials.empty() )
-        {
-            return make_status( Errc::Invalid, "training_trial: lesson contains zero trials" );
+            return pre_st;
         }
         const double drift_cap = detail::resolve_drift_cap( cfg );
         const uint32_t drift_interval = detail::resolve_drift_interval( cfg );
@@ -1043,28 +1200,19 @@ namespace training
         TrialScratchBuffers scratch{};
         detail::reserve_trial_scratch( lesson, scratch );
 
+        const detail::TrialSessionRunContext run_ctx{
+            lesson,     cfg,                   shuffled_labels, start_w_curr, step_hook,
+            audit_hook, session_passes_before, drift_cap,       drift_interval, is_shuffled,
+        };
+        Status audit_st{};
         for ( std::size_t i = 0u; i < lesson.trials.size(); ++i )
         {
-            const LessonTrial& lt = lesson.trials[i];
-            const LessonPattern* const pat = lesson.find_pattern( lt.pattern_id );
-            if ( pat == nullptr )
-            {
-                return make_status( Errc::Invalid, "training_trial: trial references unknown pattern_id" );
-            }
-            const uint32_t target_class = is_shuffled ? shuffled_labels[i] : lt.class_id;
-
-            TrialResult tr{};
-            const Status tr_st =
-                run_single_trial( backend, lesson, *pat, lt.idx, target_class, cfg, scratch, summary.governor_state, tr );
+            const Status tr_st = detail::run_and_record_session_trial( backend, run_ctx, i, scratch, summary );
             if ( !tr_st.ok() )
             {
                 return tr_st;
             }
-            detail::tally_trial_outcome( tr, summary );
-            summary.slow_stdp_passes = backend.slow_stdp_pass_count() - session_passes_before;
-            summary.trials.push_back( tr );
-            if ( detail::check_trial_session_guards( backend, tr, i + 1u, drift_interval, drift_cap, start_w_curr,
-                                                     summary ) )
+            if ( detail::check_post_trial_stop( backend, run_ctx, summary.trials.back(), i + 1u, summary, audit_st ) )
             {
                 break;
             }
@@ -1073,6 +1221,6 @@ namespace training
         detail::finalize_session_weight_checks( backend, cfg, drift_interval, drift_cap, session_passes_before,
                                                 start_w_curr, start_w_late, summary );
         out = std::move( summary );
-        return {};
+        return audit_st;
     }
 }  // namespace training
