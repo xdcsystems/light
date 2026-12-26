@@ -80,7 +80,7 @@ void test_verdict_baselines_and_safety_gates( TestRun& t )
     CHECK( t, std::fabs( speech_00a::kBaselineWordSet4 - 0.25 ) < 1e-12 );
     CHECK( t, std::fabs( speech_00a::kBaselineOneStep2 - 0.50 ) < 1e-12 );
 
-    speech_00a::EvalMetrics mid {};
+    const speech_00a::EvalMetrics mid {};
     speech_00a::EvalMetrics fin {};
     speech_00a::EvalMetrics ctrl {};
     fin.exact_pair_acc = speech_00a::compute_wilson_95( 640u, 800u );
