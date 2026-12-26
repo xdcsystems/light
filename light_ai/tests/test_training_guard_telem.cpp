@@ -81,10 +81,16 @@ namespace
         return true;
     }
 
+    double fake_p4_step_ms_steady( const uint32_t /*step_idx*/, const void* /*ctx*/ ) noexcept
+    {
+        return 0.1;
+    }
+
     training::TrainingConfig make_p4_lesson_cfg() noexcept
     {
         training::TrainingConfig cfg {};
         cfg.memory_reader = &fake_p4_mem_ok;
+        cfg.step_duration_ms_fn = &fake_p4_step_ms_steady;
         cfg.phase = 1u;
         cfg.da_stdp_gate = 1u;
         cfg.target_ticks = 4000u;
@@ -656,6 +662,7 @@ namespace
         cfg.high_hz_abort_sec = 0.12;
         cfg.run_sleep_cycles = 1u;
         cfg.memory_reader = &fake_p4_mem_ok;
+        cfg.step_duration_ms_fn = &fake_p4_step_ms_steady;
 
         training::SessionGuardContext ctx {};
         training::init_session_guard_context( nullptr, nullptr, nullptr, backend, cfg, 0uLL, 0uLL, false, ctx );
@@ -785,6 +792,7 @@ namespace
         cfg.run_sleep_cycles = 1u;
         cfg.memory_reader = &counting_mem_reader_fn;
         cfg.memory_reader_ctx = &ok_ctx;
+        cfg.step_duration_ms_fn = &fake_p4_step_ms_steady;
 
         training::SessionGuardContext gctx {};
         training::init_session_guard_context( nullptr, nullptr, nullptr, backend, cfg, 0uLL, 0uLL, false, gctx );
@@ -852,6 +860,7 @@ namespace
         cfg.run_sleep_cycles = 2u;
         cfg.memory_reader = &counting_mem_reader_fn;
         cfg.memory_reader_ctx = &ok_ctx;
+        cfg.step_duration_ms_fn = &fake_p4_step_ms_steady;
 
         // Post-step hook fires: after step loop (1), before sleep loop (2), start of cycle 0 (3),
         // end of cycle 0 (4). Triggering stop at post-step 4 stops during sleep cycle 0.
