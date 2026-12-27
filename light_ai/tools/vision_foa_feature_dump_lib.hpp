@@ -246,7 +246,8 @@ inline RetinaMotionTarget compute_retina_motion_target( const float* const curre
             continue;
         const float gx = ( static_cast<float>( i % biocore::kRetinaGridX ) + 0.5f ) /
                          static_cast<float>( biocore::kRetinaGridX );
-        const float gy = ( static_cast<float>( i / biocore::kRetinaGridX ) + 0.5f ) /
+        const uint32_t grid_row = i / biocore::kRetinaGridX;
+        const float gy = ( static_cast<float>( grid_row ) + 0.5f ) /
                          static_cast<float>( kDumpRetinaGridY );
         sum_w += static_cast<double>( val );
         sum_x += static_cast<double>( val ) * static_cast<double>( gx );
@@ -357,9 +358,10 @@ inline float read_feature_elem( const FeatureMapView& fm, const std::size_t idx 
         }
         case FeatureDtype::Int8:
         {
-            int8_t raw = 0;
-            std::memcpy( &raw, bytes + idx, sizeof( int8_t ) );
-            const int32_t q = static_cast<int32_t>( raw );
+            uint8_t raw_u = 0u;
+            std::memcpy( &raw_u, bytes + idx, sizeof( uint8_t ) );
+            const int32_t q =
+                ( raw_u >= 128u ) ? ( static_cast<int32_t>( raw_u ) - 256 ) : static_cast<int32_t>( raw_u );
             return static_cast<float>( q - fm.zp ) * fm.scale;
         }
     }
@@ -682,7 +684,7 @@ inline Status nv12_to_rgb888_letterbox( const uint8_t* const y_plane,
 
 inline void append_json_escaped( std::string& out, const std::string_view text )
 {
-    constexpr char kHex[] = "0123456789abcdef";
+    constexpr char hex_digits[] = "0123456789abcdef";
     out.push_back( '"' );
     for ( const char ch : text )
     {
@@ -708,8 +710,8 @@ inline void append_json_escaped( std::string& out, const std::string_view text )
                 if ( uc < 0x20u )
                 {
                     out += "\\u00";
-                    out.push_back( kHex[( uc >> 4u ) & 0x0Fu] );
-                    out.push_back( kHex[uc & 0x0Fu] );
+                    out.push_back( hex_digits[( uc >> 4u ) & 0x0Fu] );
+                    out.push_back( hex_digits[uc & 0x0Fu] );
                 }
                 else
                 {
@@ -890,7 +892,7 @@ inline Status format_sample_record_json( const ClipDumpRecord& rec, std::string&
     append_fixed_f32( buf, rec.bg_bbox_area, 5u );
     buf += ",\"detections\":";
     append_detections_json( buf, rec.detections );
-    buf += ",\"tracks\":[],\"p4_vec_foa\":";
+    buf += R"(,"tracks":[],"p4_vec_foa":)";
     append_float_array_json( buf, rec.p4_vec_foa );
     buf += ",\"p4_vec_bg\":";
     append_float_array_json( buf, rec.p4_vec_bg );

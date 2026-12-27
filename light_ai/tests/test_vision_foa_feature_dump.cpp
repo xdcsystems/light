@@ -204,7 +204,7 @@ void test_real_foa_on_moving_and_dark_y8_clips( TestRun& t )
     CHECK( t, bbox_iou( sum.foa_bbox, sum.bg_random_bbox ) < 0.10f );
 
     // 2. Pitch-dark static clip -> FoaController must fall back to full frame.
-    std::vector<std::vector<uint8_t>> dark_frames( 8u, std::vector<uint8_t>( frame_bytes, 2u ) );
+    const std::vector<std::vector<uint8_t>> dark_frames( 8u, std::vector<uint8_t>( frame_bytes, 2u ) );
     ClipFoaSummary dark_sum {};
     CHECK( t, run_real_foa_on_y8_sequence( dark_frames, cfg, dark_sum ).ok() );
     CHECK( t, dark_sum.foa_fallback_full );
@@ -283,14 +283,15 @@ void test_causal_keyframe_alignment_and_short_clip( TestRun& t )
 {
     const int w = 160;
     const int h = 120;
-    const std::size_t frame_bytes = static_cast<std::size_t>( w * h );
+    const std::size_t frame_bytes = static_cast<std::size_t>( w ) * static_cast<std::size_t>( h );
     const auto make_square_frame = [&]( const int x0, const int y0, const int sz )
     {
         std::vector<uint8_t> frame( frame_bytes, 24u );
         for ( int y = std::max( 0, y0 ); y < std::min( h, y0 + sz ); ++y )
         {
             for ( int x = std::max( 0, x0 ); x < std::min( w, x0 + sz ); ++x )
-                frame[static_cast<std::size_t>( y * w + x )] = 235u;
+                frame[( static_cast<std::size_t>( y ) * static_cast<std::size_t>( w ) ) +
+                      static_cast<std::size_t>( x )] = 235u;
         }
         return frame;
     };
