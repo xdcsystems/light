@@ -568,9 +568,11 @@ void test_subframe_3ms_phase_shift_unchanged_frame_count( TestRun& t )
     const int64_t after_short_pause = ctx.aec_sync.drift_adjust_samples;
     CHECK( t, after_short_pause < 0LL && after_short_pause >= -20LL );
 
-    // Speech burst (non-zero ref): zero servo adjustments allowed during speech!
+    // Speech burst (non-zero ref): zero servo adjustments allowed once first non-zero ref exits queue!
     std::array<float, kPlaybackFeederChunk24k> speech {};
     speech.fill( 0.4f );
+    bool seen_nonzero_ref = false;
+    int64_t adj_at_first_speech = after_short_pause;
     for ( int i = 0; i < 10; ++i )
     {
         CHECK( t, ctx.sink.write_24k_float( speech.data(), speech.size() ).ok() );
@@ -582,10 +584,15 @@ void test_subframe_3ms_phase_shift_unchanged_frame_count( TestRun& t )
         mic.seq = mic_seq++;
         mic.timestamp_ns = t_ns + shift_3ms_ns;
         static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true ) );
+        if ( !seen_nonzero_ref && ctx.barge_in.last_ref_rms > 100.0f )
+        {
+            seen_nonzero_ref = true;
+            adj_at_first_speech = ctx.aec_sync.drift_adjust_samples;
+        }
+        if ( seen_nonzero_ref )
+            CHECK_EQ( t, ctx.aec_sync.drift_adjust_samples, adj_at_first_speech );
     }
-    // Wait until non-zero frames pass through the 3-frame startup prebuffer + 2-frame queue; verify speech frames didn't jump.
-    const int64_t during_speech_adj = ctx.aec_sync.drift_adjust_samples;
-    CHECK( t, during_speech_adj >= after_short_pause - 6LL );
+    CHECK( t, seen_nonzero_ref );
 
     // Next pause (80 frames): finishes removing remainder of 48-sample shift to within <= 2 samples (0.125 ms).
     for ( int i = 0; i < 80; ++i )
@@ -1921,6 +1928,274 @@ void test_111_b1_startup_prebuffer_barge_in_rearms_and_validation( TestRun& t )
     sink.close();
 }
 
+std::size_t find_first_pulse_ge( const std::vector<int16_t>& pcm,
+                                 const std::size_t start_idx,
+                                 const int16_t threshold ) noexcept
+{
+    for ( std::size_t i = start_idx; i < pcm.size(); ++i )
+    {
+        if ( pcm[i] >= threshold )
+            return i;
+    }
+    return pcm.size();
+}
+
+void push_paired_stall_frame( TestRun& t,
+                              VoiceS2sContext& ctx,
+                              const VoiceDaemonConfig& cfg,
+                              MockContinuousPcm& dev,
+                              int64_t& t_ns,
+                              uint64_t& mic_seq,
+                              const int16_t pulse_val,
+                              const Log& log )
+{
+    if ( pulse_val != 0 )
+    {
+        std::array<float, 240u> pulse_24k {};
+        pulse_24k.fill( static_cast<float>( pulse_val ) / 32768.0f );
+        CHECK( t, ctx.sink.write_24k_float( pulse_24k.data(), pulse_24k.size() ).ok() );
+    }
+    t_ns += kFrameNs;
+    dev.now_ns.store( t_ns, std::memory_order_relaxed );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    AudioFrame mic {};
+    mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    mic.seq = mic_seq++;
+    mic.timestamp_ns = t_ns;
+    if ( pulse_val != 0 )
+        mic.pcm.fill( pulse_val );
+    bool clean_vad = false;
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true, &log ) );
+}
+
+std::size_t check_pulse_alignment_after( TestRun& t,
+                                         const MockAecRecorder& rec,
+                                         const std::size_t start_idx,
+                                         const int64_t expected_offset )
+{
+    const std::size_t mic_idx = find_first_pulse_ge( rec.mic_log, start_idx, 8000 );
+    const std::size_t ref_idx = find_first_pulse_ge( rec.ref_log, start_idx, 8000 );
+    CHECK( t, mic_idx < rec.mic_log.size() );
+    CHECK( t, ref_idx < rec.ref_log.size() );
+    const int64_t offset = static_cast<int64_t>( ref_idx ) - static_cast<int64_t>( mic_idx );
+    CHECK( t, std::llabs( offset - expected_offset ) <= 2LL );
+    return std::max( mic_idx, ref_idx ) + ( kAudioFrameSamples * 3u );
+}
+
+void test_111_b2_200ms_main_loop_stall_zero_resync_and_zero_ref_shift( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    int64_t t_ns = 1000000000LL;
+    dev.now_ns.store( t_ns, std::memory_order_relaxed );
+    dev.delay_frames_48k.store( 960LL, std::memory_order_relaxed );  // 20 ms @ 48 kHz = 320 @ 16 kHz
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    MockAecRecorder aec_rec {};
+    aec_rec.capture_streams = true;
+    const MockAecCtx aec_ctx { &aec_rec };
+    const light_ai::audio::SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.playback.continuous_stream = true;
+    cfg.playback.manual_feeder_step = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Info );
+    VoiceS2sContext ctx {};
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+    // Pre-fill 4 low-level warmup chunks (compatible with 3-chunk startup prebuffer) and warm up 15 frames.
+    std::array<float, 960u> low_24k {};
+    low_24k.fill( 0.004f );
+    CHECK( t, ctx.sink.write_24k_float( low_24k.data(), low_24k.size() ).ok() );
+    uint64_t mic_seq = 1uLL;
+    for ( int i = 0; i < 15; ++i )
+        push_paired_stall_frame( t, ctx, cfg, dev, t_ns, mic_seq, ( i == 8 ) ? 16000 : 0, log );
+
+    const uint64_t resync_before = ctx.aec_sync.resync_epoch;
+    const uint64_t aligns_before = ctx.aec_sync.initial_align_count;
+    const uint64_t slip_before = ctx.aec_ref_dropped_slip;
+    const std::size_t pre_mic_idx = find_first_pulse_ge( aec_rec.mic_log, 0u, 8000 );
+    const std::size_t pre_ref_idx = find_first_pulse_ge( aec_rec.ref_log, 0u, 8000 );
+    CHECK( t, pre_mic_idx < aec_rec.mic_log.size() );
+    CHECK( t, pre_ref_idx < aec_rec.ref_log.size() );
+    const int64_t pre_offset = static_cast<int64_t>( pre_ref_idx ) - static_cast<int64_t>( pre_mic_idx );
+    const std::size_t post_start = std::max( pre_mic_idx, pre_ref_idx ) + ( kAudioFrameSamples * 3u );
+
+    // Simulate a 200 ms main-loop stall: feeder produces 20 ref frames while 20 mic frames queue up.
+    std::array<float, 240u> pulse_24k {};
+    pulse_24k.fill( 0.5f );
+    std::array<int64_t, 20u> stalled_mic_ts {};
+    for ( std::size_t i = 0u; i < stalled_mic_ts.size(); ++i )
+    {
+        if ( i == 6u || i == 17u )
+            CHECK( t, ctx.sink.write_24k_float( pulse_24k.data(), pulse_24k.size() ).ok() );
+        t_ns += kFrameNs;
+        stalled_mic_ts[i] = t_ns;
+        dev.now_ns.store( t_ns, std::memory_order_relaxed );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    }
+
+    // Wake up: drain kMaxCaptureDrainPerTick (16) frames on Tick 1, 1 feeder push, then 4 frames on Tick 2.
+    bool clean_vad = false;
+    for ( std::size_t i = 0u; i < stalled_mic_ts.size(); ++i )
+    {
+        if ( i == light_ai::audio::kMaxCaptureDrainPerTick )
+        {
+            t_ns += kFrameNs;
+            dev.now_ns.store( t_ns, std::memory_order_relaxed );
+            CHECK( t, ctx.sink.step_continuous_feeder_once() );
+        }
+        AudioFrame mic {};
+        mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+        mic.seq = mic_seq++;
+        mic.timestamp_ns = stalled_mic_ts[i];
+        if ( i == 6u || i == 17u )
+            mic.pcm.fill( 16000 );
+        static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true, &log ) );
+        CHECK( t, std::fabs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 2.0f );
+    }
+
+    // Drain 5 steady post-stall frames so pulse 17 exits ref_stage into ref_log.
+    for ( int i = 0; i < 5; ++i )
+        push_paired_stall_frame( t, ctx, cfg, dev, t_ns, mic_seq, 0, log );
+
+    const std::size_t p2_start = check_pulse_alignment_after( t, aec_rec, post_start, pre_offset );
+    static_cast<void>( check_pulse_alignment_after( t, aec_rec, p2_start, pre_offset ) );
+    CHECK_EQ( t, ctx.aec_sync.resync_epoch, resync_before );
+    CHECK_EQ( t, ctx.aec_sync.initial_align_count, aligns_before );
+    CHECK_EQ( t, ctx.aec_ref_dropped_slip, slip_before );
+    light_ai::audio::shutdown_voice_s2s_context( ctx );
+}
+
+void test_111_b2_resync_ignores_stale_mic_burst_until_fresh_frame( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    int64_t t_ns = 2000000000LL;
+    dev.now_ns.store( t_ns, std::memory_order_relaxed );
+    dev.delay_frames_48k.store( 960LL, std::memory_order_relaxed );
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    MockAecRecorder aec_rec {};
+    const MockAecCtx aec_ctx { &aec_rec };
+    const light_ai::audio::SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.playback.continuous_stream = true;
+    cfg.playback.manual_feeder_step = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Info );
+    VoiceS2sContext ctx {};
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+    // Overflow kAecMaxRefQueueFrames (32) with 36 feeder ticks to trigger a single genuine slip resync.
+    for ( std::size_t i = 0u; i < ( kAecMaxRefQueueFrames + 4u ); ++i )
+    {
+        t_ns += kFrameNs;
+        dev.now_ns.store( t_ns, std::memory_order_relaxed );
+        CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    }
+
+    // Drain 5 stale mic frames (-150 ms .. -110 ms behind pb_snap): must bypass without consuming ref or re-resyncing.
+    uint64_t mic_seq = 1uLL;
+    bool clean_vad = false;
+    for ( int i = 0; i < 5; ++i )
+    {
+        AudioFrame mic {};
+        mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+        mic.seq = mic_seq++;
+        mic.timestamp_ns = t_ns - ( static_cast<int64_t>( 15 - i ) * kFrameNs );
+        static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true, &log ) );
+    }
+    CHECK_EQ( t, ctx.aec_sync.resync_epoch, 1uLL );
+    CHECK_EQ( t, ctx.aec_sync.initial_align_count, 0uLL );
+    CHECK( t, ctx.aec_sync.initial_align_pending );
+    CHECK( t, !ctx.aec_sync.delay_est_valid );
+
+    // Next fresh paired tick + mic frame aligns accurately to -160 with no clamping and no extra resync.
+    t_ns += kFrameNs;
+    dev.now_ns.store( t_ns, std::memory_order_relaxed );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    AudioFrame fresh_mic {};
+    fresh_mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    fresh_mic.seq = mic_seq++;
+    fresh_mic.timestamp_ns = t_ns;
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, fresh_mic, clean_vad, true, &log ) );
+    CHECK_EQ( t, ctx.aec_sync.resync_epoch, 1uLL );
+    CHECK_EQ( t, ctx.aec_sync.initial_align_count, 1uLL );
+    CHECK( t, !ctx.aec_sync.initial_align_pending );
+    CHECK( t, !ctx.aec_sync.last_align_clamped );
+    CHECK( t, std::fabs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 1.0f );
+    // Over-limit stall must not leave the ref queue permanently deep after resync + fresh frame.
+    CHECK( t, ctx.aec_ref_ring.size() <= static_cast<int>( light_ai::audio::kAecTargetRefQueueFrames + 1u ) );
+    light_ai::audio::shutdown_voice_s2s_context( ctx );
+}
+
+void test_112_b2_real_mic_seq_gap_and_clamped_align_retries( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    int64_t t_ns = 3000000000LL;
+    dev.now_ns.store( t_ns, std::memory_order_relaxed );
+    dev.delay_frames_48k.store( 960LL, std::memory_order_relaxed );
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    MockAecRecorder aec_rec {};
+    const MockAecCtx aec_ctx { &aec_rec };
+    const light_ai::audio::SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.playback.continuous_stream = true;
+    cfg.playback.manual_feeder_step = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Info );
+    VoiceS2sContext ctx {};
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+    uint64_t mic_seq = 1uLL;
+    for ( int i = 0; i < 10; ++i )
+        push_paired_stall_frame( t, ctx, cfg, dev, t_ns, mic_seq, 0, log );
+    const uint64_t resync_before = ctx.aec_sync.resync_epoch;
+
+    // Real microphone frame loss (mic_seq gap of 3) must still trigger exactly one resync.
+    mic_seq += 3uLL;
+    push_paired_stall_frame( t, ctx, cfg, dev, t_ns, mic_seq, 0, log );
+    CHECK_EQ( t, ctx.aec_sync.resync_epoch, resync_before + 1uLL );
+    CHECK( t, std::fabs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 2.0f );
+
+    // Trigger another resync, then feed a +45 ms positive dt_ns frame that requires dropping > available samples
+    // (clamped == true): Entry 112 B2 requires initial_align_pending to stay true until an unclamped frame aligns.
+    mic_seq += 3uLL;
+    const uint64_t aligns_before = ctx.aec_sync.initial_align_count;
+    t_ns += kFrameNs;
+    dev.now_ns.store( t_ns, std::memory_order_relaxed );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    AudioFrame clamped_mic {};
+    clamped_mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    clamped_mic.seq = mic_seq++;
+    clamped_mic.timestamp_ns = t_ns + 45000000LL;  // +45 ms -> shift > available ref_stage + ring samples -> clamped
+    bool clean_vad = false;
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, clamped_mic, clean_vad, true, &log ) );
+    CHECK( t, ctx.aec_sync.last_align_clamped );
+    CHECK( t, ctx.aec_sync.initial_align_pending );
+    CHECK_EQ( t, ctx.aec_sync.initial_align_count, aligns_before );
+
+    // Subsequent fresh paired frames succeed without clamping and complete initial align.
+    for ( int i = 0; i < 3 && ctx.aec_sync.initial_align_pending; ++i )
+        push_paired_stall_frame( t, ctx, cfg, dev, t_ns, mic_seq, 0, log );
+    CHECK( t, !ctx.aec_sync.initial_align_pending );
+    CHECK( t, !ctx.aec_sync.last_align_clamped );
+    CHECK_EQ( t, ctx.aec_sync.initial_align_count, aligns_before + 1uLL );
+    light_ai::audio::shutdown_voice_s2s_context( ctx );
+}
+
 }  // namespace
 
 void test_voice_aec_continuous_sync( TestRun& t )
@@ -1946,4 +2221,7 @@ void test_voice_aec_continuous_sync( TestRun& t )
     test_111_b1_startup_prebuffer_3_chunks_and_zero_gaps( t );
     test_111_b1_startup_prebuffer_short_phrase_drain_and_stall( t );
     test_111_b1_startup_prebuffer_barge_in_rearms_and_validation( t );
+    test_111_b2_200ms_main_loop_stall_zero_resync_and_zero_ref_shift( t );
+    test_111_b2_resync_ignores_stale_mic_burst_until_fresh_frame( t );
+    test_112_b2_real_mic_seq_gap_and_clamped_align_retries( t );
 }

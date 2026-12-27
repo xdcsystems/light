@@ -178,6 +178,12 @@ void update_aec_subframe_lag( VoiceS2sContext& ctx,
     const int64_t dt_ns = frame.timestamp_ns - pb_snap.last_writei_ns;
     if ( dt_ns < -kAecMaxTimeDeltaNs || dt_ns > kAecMaxTimeDeltaNs )
         return;
+    // Entry 111 B2: after resync, never initialize delay_est or trigger one-shot align on stale backlog mic frames.
+    if ( ctx.aec_sync.initial_align_pending &&
+         ( dt_ns < -kAecMaxInitialAlignStaleNs || dt_ns > kAecMaxInitialAlignStaleNs ) )
+    {
+        return;
+    }
     // Sub-frame lag estimate (16 kHz samples, 1 sample = 62500 ns):
     //   raw_lag_samples = Q_16k + (frame.timestamp_ns - pb_snap.last_writei_ns) / 62500.0 - pb_delay_16k
     // Q_16k + dt_16k is continuous across 10 ms frame boundaries (+160 push cancels -160 dt jump).
@@ -185,11 +191,9 @@ void update_aec_subframe_lag( VoiceS2sContext& ctx,
     const double q_16k = static_cast<double>( ( ring_frames * kAudioFrameSamples ) + ctx.aec_sync.ref_stage.count ) -
                          static_cast<double>( kAudioFrameSamples );
     const double dt_16k = static_cast<double>( dt_ns ) / kAecSamplePeriodNs;
-    constexpr double max_hw_delay_16k =
-        static_cast<double>( ( kAecMaxRefQueueFrames - kAecTargetRefQueueFrames - 1u ) * kAudioFrameSamples );
     const double pb_delay_16k =
         ( pb_snap.delay_frames_48k > 0LL )
-            ? std::min( static_cast<double>( pb_snap.delay_frames_48k ) / 3.0, max_hw_delay_16k )
+            ? std::min( static_cast<double>( pb_snap.delay_frames_48k ) / 3.0, kAecMaxHwDelaySamples16k )
             : 0.0;
     const float raw_lag = static_cast<float>( q_16k + dt_16k - pb_delay_16k );
     if ( !std::isfinite( raw_lag ) )
@@ -263,8 +267,8 @@ void apply_one_shot_initial_align( VoiceS2sContext& ctx, const Log* const log ) 
 {
     // Filter is freshly reset on startup/resync: snap lag directly to kAecTargetLagSamples (-160 = -10 ms)
     // in one sample-accurate step instead of slewing +/-1 sample/frame over seconds.
-    // Does not touch drift_adjust_samples so telemetry tracks pure clock drift.
-    ctx.aec_sync.initial_align_pending = false;
+    // Entry 112 B2: if the requested shift clamps against staging bounds, do NOT mutate ref_stage or mark
+    // initial_align_pending complete; wait for a subsequent frame whose shift fits without clamping.
     const float lag_err = ctx.aec_sync.delay_est_samples - kAecTargetLagSamples;
     const int64_t shift = static_cast<int64_t>( std::llround( static_cast<double>( lag_err ) ) );
     int64_t applied = 0LL;
@@ -274,10 +278,13 @@ void apply_one_shot_initial_align( VoiceS2sContext& ctx, const Log* const log ) 
         const std::size_t want_pad = static_cast<std::size_t>( -shift );
         const std::size_t room = kAecRefStageCapSamples - ctx.aec_sync.ref_stage.count;
         const std::size_t pad = std::min( want_pad, room );
-        ref_stage_prepend_zeros( ctx.aec_sync.ref_stage, pad );
-        ctx.aec_sync.delay_est_samples += static_cast<float>( pad );
-        applied = -static_cast<int64_t>( pad );
         clamped = ( pad < want_pad );
+        if ( !clamped )
+        {
+            ref_stage_prepend_zeros( ctx.aec_sync.ref_stage, pad );
+            ctx.aec_sync.delay_est_samples += static_cast<float>( pad );
+            applied = -static_cast<int64_t>( pad );
+        }
     }
     if ( shift > 0LL )
     {
@@ -287,15 +294,26 @@ void apply_one_shot_initial_align( VoiceS2sContext& ctx, const Log* const log ) 
                                          ? ( ctx.aec_sync.ref_stage.count - kAudioFrameSamples )
                                          : 0u;
         const std::size_t drop = std::min( want_drop, max_drop );
-        ref_stage_drop_n( ctx.aec_sync.ref_stage, drop );
-        ctx.aec_sync.delay_est_samples -= static_cast<float>( drop );
-        applied = static_cast<int64_t>( drop );
         clamped = ( drop < want_drop );
+        if ( !clamped )
+        {
+            ref_stage_drop_n( ctx.aec_sync.ref_stage, drop );
+            ctx.aec_sync.delay_est_samples -= static_cast<float>( drop );
+            applied = static_cast<int64_t>( drop );
+        }
     }
     ctx.aec_sync.last_align_shift_samples = shift;
     ctx.aec_sync.last_align_applied_samples = applied;
     ctx.aec_sync.last_align_clamped = clamped;
-    ++ctx.aec_sync.initial_align_count;
+    if ( clamped )
+    {
+        ctx.aec_sync.delay_est_valid = false;
+    }
+    if ( !clamped )
+    {
+        ctx.aec_sync.initial_align_pending = false;
+        ++ctx.aec_sync.initial_align_count;
+    }
     log_aec_align_event( ctx, log );
 }
 
@@ -1249,8 +1267,10 @@ std::size_t read_atomic_pb_snap_and_trim_ring( VoiceS2sContext& ctx,
 {
     const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
     pb_snap_out = ctx.sink.timing_snapshot_under_ref_lock();
+    const std::size_t max_ref_q =
+        pb_snap_out.continuous ? kAecMaxRefQueueFrames : kAecMaxNonContinuousRefQueueFrames;
     AudioFrame discard {};
-    while ( ctx.aec_ref_ring.size() > static_cast<int>( kAecMaxRefQueueFrames ) && ctx.aec_ref_ring.pop( discard ) )
+    while ( ctx.aec_ref_ring.size() > static_cast<int>( max_ref_q ) && ctx.aec_ref_ring.pop( discard ) )
         ++slipped_out;
     return static_cast<std::size_t>( std::max( ctx.aec_ref_ring.size(), 0 ) );
 }
@@ -1278,6 +1298,17 @@ std::size_t sync_aec_discontinuities( VoiceS2sContext& ctx,
         ring_frames = static_cast<std::size_t>( std::max( ctx.aec_ref_ring.size(), 0 ) );
     }
     return ring_frames;
+}
+
+bool is_stale_post_resync_mic_frame( const VoiceS2sContext& ctx,
+                                     const AudioFrame& frame,
+                                     const PlaybackTimingSnapshot& pb_snap ) noexcept
+{
+    if ( !ctx.aec_sync.initial_align_pending || ctx.aec_sync.delay_est_valid || !pb_snap.continuous )
+        return false;
+    if ( pb_snap.last_writei_ns <= 0LL || frame.timestamp_ns <= 0LL )
+        return false;
+    return ( frame.timestamp_ns - pb_snap.last_writei_ns ) < -kAecMaxInitialAlignStaleNs;
 }
 
 bool should_bypass_silent_ref( VoiceS2sContext& ctx, const bool is_zero_ref, const bool speaking ) noexcept
@@ -1317,6 +1348,12 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
     PlaybackTimingSnapshot pb_snap {};
     const std::size_t ring_frames = sync_aec_discontinuities( ctx, frame, pb_snap );
     update_aec_subframe_lag( ctx, frame, pb_snap, ring_frames );
+    if ( is_stale_post_resync_mic_frame( ctx, frame, pb_snap ) )
+    {
+        ++ctx.aec_frames_bypassed;
+        out_clean_vad_active = raw_vad;
+        return false;
+    }
 
     std::array<int16_t, kAudioFrameSamples> ref_pcm {};
     bool is_zero_ref = false;
