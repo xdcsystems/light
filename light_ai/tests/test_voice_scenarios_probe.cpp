@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <sstream>
@@ -16,7 +17,9 @@
 #include "audio/alsa_capture.hpp"
 #include "audio/alsa_playback.hpp"
 #include "audio/speex_aec.hpp"
+#include "audio/voice_daemon_config.hpp"
 #include "check.hpp"
+#include "core/audio_ring.hpp"
 #include "core/log.hpp"
 #include "core/stop_flag.hpp"
 #include "suites.hpp"
@@ -39,19 +42,23 @@ using light_ai::tools::VoiceProbeReport;
 
 struct MockAudioBus
 {
-    std::mutex mu {};
-    std::condition_variable cv {};
+    std::mutex mu;
+    std::condition_variable cv;
     std::array<int16_t, kAudioFrameSamples> last_16k {};
     uint64_t cap_budget = 0uLL;
+    int64_t cap_due_ns = 0LL;  // clock not yet turned into 10 ms capture frames
     uint64_t cap_produced = 0uLL;
+    uint64_t cap_delivered = 0uLL;  // the capture thread is back in wait(): its last frame is in the ring
     std::atomic<uint64_t> writei_calls { 0uLL };
     std::atomic<uint64_t> aec_calls { 0uLL };
     std::atomic<int64_t> mono_ns { 1000000000LL };
     std::atomic<bool> closed { false };
     std::atomic<bool> inject_mute { false };
+    std::atomic<bool> inject_room_noise { false };  // loud sound unrelated to playback
     std::atomic<uint64_t> inject_xrun_at_write { 0uLL };
     std::atomic<uint64_t> inject_self_barge_after_aec { 0uLL };
     std::atomic<uint32_t> pace_writei_ms { 0u };
+    uint32_t noise_rng = 1u;
     long mock_delay_48k = 960;  // 20 ms @ 48 kHz -> causal lag ~ -160 @ 16 kHz
 };
 
@@ -70,13 +77,16 @@ void mock_sleep_ms( const void* const ctx, const uint32_t ms ) noexcept
 {
     const auto* const h = static_cast<const MockBusHandle*>( ctx );
     h->bus->mono_ns.fetch_add( static_cast<int64_t>( ms ) * 1000000LL, std::memory_order_release );
-    const uint64_t want_frames = std::max<uint64_t>( 1uLL, static_cast<uint64_t>( ms ) / 10uLL );
     std::unique_lock<std::mutex> lk( h->bus->mu );
+    h->bus->cap_due_ns += static_cast<int64_t>( ms ) * 1000000LL;
+    const uint64_t want_frames = static_cast<uint64_t>( h->bus->cap_due_ns / 10000000LL );
+    h->bus->cap_due_ns -= static_cast<int64_t>( want_frames ) * 10000000LL;
     const uint64_t target = h->bus->cap_produced + want_frames;
     h->bus->cap_budget = std::max( h->bus->cap_budget, target );
     h->bus->cv.notify_all();
-    h->bus->cv.wait_for( lk, std::chrono::milliseconds( 200 ),
-                         [&]() { return h->bus->cap_produced >= target || h->bus->closed.load(); } );
+    // wait_until( system_clock ): TSan in GCC 10 does not intercept pthread_cond_clockwait used by wait_for.
+    h->bus->cv.wait_until( lk, std::chrono::system_clock::now() + std::chrono::milliseconds( 200 ),
+                           [&]() { return h->bus->cap_delivered >= target || h->bus->closed.load(); } );
 }
 
 void mock_realtime_sleep_ms( const void* const ctx, const uint32_t ms ) noexcept
@@ -181,8 +191,10 @@ int mock_cap_wait( const void* const ctx, void* const /*pcm*/, const int timeout
 {
     const auto* const h = static_cast<const MockBusHandle*>( ctx );
     std::unique_lock<std::mutex> lk( h->bus->mu );
-    const bool ready = h->bus->cv.wait_for(
-        lk, std::chrono::milliseconds( std::clamp( timeout_ms, 1, 20 ) ),
+    h->bus->cap_delivered = h->bus->cap_produced;
+    h->bus->cv.notify_all();
+    const bool ready = h->bus->cv.wait_until(
+        lk, std::chrono::system_clock::now() + std::chrono::milliseconds( std::clamp( timeout_ms, 1, 20 ) ),
         [&]() { return h->bus->cap_produced < h->bus->cap_budget || h->bus->closed.load(); } );
     if ( !ready || h->bus->closed.load() )
         return 0;
@@ -205,6 +217,11 @@ long mock_cap_readi( const void* const ctx, void* const /*pcm*/, void* const buf
         {
             const int16_t burst = ( ( i % 8u ) < 4u ) ? static_cast<int16_t>( 12000 ) : static_cast<int16_t>( -12000 );
             dst[i] = leak_mic ? burst : h->bus->last_16k[i];
+            if ( h->bus->inject_room_noise.load( std::memory_order_acquire ) && h->bus->cap_produced > 20uLL )
+            {
+                h->bus->noise_rng = ( h->bus->noise_rng * 1664525u ) + 1013904223u;
+                dst[i] = static_cast<int16_t>( static_cast<int32_t>( h->bus->noise_rng >> 20u ) - 2048 );
+            }
         }
         ++h->bus->cap_produced;
     }
@@ -306,6 +323,10 @@ void test_config_validation( TestRun& t )
     CHECK( t, !validate_probe_config( bad ).ok() );
 
     bad = ok;
+    bad.lag_tolerance_samples = 41.0f;  // the tolerance may be tightened, never widened
+    CHECK( t, !validate_probe_config( bad ).ok() );
+
+    bad = ok;
     bad.playback_device.clear();
     CHECK( t, !validate_probe_config( bad ).ok() );
 }
@@ -348,8 +369,9 @@ void test_verdicts_catch_all_four_failure_modes( TestRun& t )
     base.s3.frames_written_during_stall = 9600uLL;
     base.s3.post_stall_phrase.audible = true;
     base.s4.barge_in_armed = true;
-    base.s4.delay_est_valid = true;
-    base.s4.final_delay_est_samples = -160.0f;
+    base.s4.armed_speaking_frames = light_ai::audio::kDefaultBargeInWarmupFrames;
+    base.s4.steady_delay_est_valid = true;
+    base.s4.steady_delay_est_samples = -160.0f;
     evaluate_probe_verdicts( cfg, base );
     CHECK( t, base.all_passed );
 
@@ -383,13 +405,28 @@ void test_verdicts_catch_all_four_failure_modes( TestRun& t )
     evaluate_probe_verdicts( cfg, self_s4 );
     CHECK( t, !self_s4.s4.passed && !self_s4.all_passed );
 
-    VoiceProbeReport steady_ok = base;
-    steady_ok.s4.steady_delay_est_valid = true;
-    steady_ok.s4.steady_delay_est_samples = -160.0f;
-    steady_ok.s4.delay_est_valid = false;
-    steady_ok.s4.final_delay_est_samples = 0.0f;
-    evaluate_probe_verdicts( cfg, steady_ok );
-    CHECK( t, steady_ok.s4.passed && steady_ok.all_passed );
+    // The value left after the scenario 3 resync must not replace a missing steady one.
+    VoiceProbeReport steady_missing = base;
+    steady_missing.s4.steady_delay_est_valid = false;
+    steady_missing.s4.delay_est_valid = true;
+    steady_missing.s4.final_delay_est_samples = -160.0f;
+    evaluate_probe_verdicts( cfg, steady_missing );
+    CHECK( t, !steady_missing.s4.passed && !steady_missing.all_passed );
+
+    VoiceProbeReport hardly_armed = base;
+    hardly_armed.s4.armed_speaking_frames = light_ai::audio::kDefaultBargeInWarmupFrames - 1u;
+    evaluate_probe_verdicts( cfg, hardly_armed );
+    CHECK( t, !hardly_armed.s4.passed && !hardly_armed.all_passed );
+
+    VoiceProbeReport holes = base;
+    holes.s2.gap_count = 1u;
+    evaluate_probe_verdicts( cfg, holes );
+    CHECK( t, holes.s1.passed && holes.s2.passed && !holes.playout_continuous && !holes.all_passed );
+
+    VoiceProbeReport starved_s3 = base;
+    starved_s3.s3.prequeue_gap_count = 1u;
+    evaluate_probe_verdicts( cfg, starved_s3 );
+    CHECK( t, !starved_s3.s3.passed && !starved_s3.all_passed );
 
     VoiceProbeReport steady_bad = base;
     steady_bad.s4.steady_delay_est_valid = true;
@@ -411,7 +448,7 @@ void test_end_to_end_probe_passes_with_mock_loopback( TestRun& t )
     VoiceProbeConfig cfg {};
     cfg.capture_device = "mock_cap";
     cfg.playback_device = "mock_pb";
-    cfg.phrase_ms = 320u;
+    cfg.phrase_ms = 500u;
     cfg.pause_ms = 120u;
     cfg.baseline_ms = 100u;
     cfg.scenario1_phrases = 10u;
@@ -437,7 +474,67 @@ void test_end_to_end_probe_passes_with_mock_loopback( TestRun& t )
     CHECK( t, report.s4.passed );
     CHECK( t, report.s4.self_barge_in_count == 0uLL );
     CHECK( t, report.s4.barge_in_armed );
-    CHECK( t, report.all_passed );
+    CHECK( t, report.s4.armed_speaking_frames >= light_ai::audio::kDefaultBargeInWarmupFrames );
+    CHECK( t, report.s3.prequeue_gap_count == 0u );
+    // The main loop slept 200 ms in the middle of this phrase, so the listener must have lost sound.
+    CHECK( t, report.s3.stalled_phrase.gap_frames_48k > 4800uLL );
+    CHECK( t, report.all_passed == report.playout_continuous );
+}
+
+void test_gap_finder( TestRun& t )
+{
+    using light_ai::tools::find_gaps;
+    std::array<int16_t, 400u> pcm {};
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 0u );
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).sounding_end == 0u );
+    std::fill( pcm.begin() + 50, pcm.begin() + 300, static_cast<int16_t>( 100 ) );
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 0u );  // lead-in and tail are not holes
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).sounding_end == 300u );
+    std::fill( pcm.begin() + 100, pcm.begin() + 123, static_cast<int16_t>( 0 ) );
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 0u );  // 23 samples: below the threshold
+    pcm[123] = 0;
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 1u );
+    CHECK( t, find_gaps( pcm.data(), pcm.size() ).frames_48k == 24uLL );
+}
+
+// A silent speaker next to a TV or a talking person: the level rises, but it is not our phrase.
+void test_end_to_end_mute_speaker_in_noisy_room( TestRun& t )
+{
+    MockAudioBus bus {};
+    bus.inject_mute.store( true, std::memory_order_release );
+    bus.inject_room_noise.store( true, std::memory_order_release );
+    const MockBusHandle handle { &bus };
+    const PlaybackPcmOps pb_ops = make_mock_pb_ops( handle );
+    const PcmOps cap_ops = make_mock_cap_ops( handle );
+    const SpeexAecOps aec_ops = make_mock_aec_ops( handle );
+    const ProbeClockOps clk_ops { &handle, &mock_now_ns, &mock_sleep_ms };
+
+    VoiceProbeConfig cfg {};
+    cfg.capture_device = "mock_cap";
+    cfg.playback_device = "mock_pb";
+    cfg.phrase_ms = 200u;
+    cfg.pause_ms = 120u;
+    cfg.baseline_ms = 100u;
+    cfg.scenario1_phrases = 2u;
+    cfg.scenario2_interrupted = 1u;
+    cfg.scenario2_full_after = 1u;
+    cfg.require_barge_in_armed = false;
+    cfg.manual_feeder_step = true;
+
+    std::ostringstream oss;
+    const Log log( oss, oss, Log::Level::Error );
+    const StopFlag stop;
+    VoiceProbeReport report {};
+    const Status st = run_voice_scenarios_probe( cfg, log, stop, report, &cap_ops, &pb_ops, &aec_ops, &clk_ops );
+    CHECK( t, st.ok() );
+    CHECK( t, report.s1.phrases.size() == 2u );
+    for ( const auto& m : report.s1.phrases )
+    {
+        CHECK( t, m.peak_mic_rms >= cfg.min_mic_rms );  // the level alone would have passed
+        CHECK( t, !m.audible );
+    }
+    CHECK( t, report.s1.audible_phrases == 0u );
+    CHECK( t, !report.all_passed );
 }
 
 void test_end_to_end_detects_muted_speaker_bug( TestRun& t )
@@ -550,9 +647,11 @@ void test_voice_scenarios_probe( TestRun& t )
 {
     test_config_validation( t );
     test_phrase_generator_bounds( t );
+    test_gap_finder( t );
     test_verdicts_catch_all_four_failure_modes( t );
     test_end_to_end_probe_passes_with_mock_loopback( t );
     test_end_to_end_detects_muted_speaker_bug( t );
+    test_end_to_end_mute_speaker_in_noisy_room( t );
     test_end_to_end_detects_xrun_and_self_barge( t );
     test_end_to_end_real_feeder_thread_stall( t );
 }

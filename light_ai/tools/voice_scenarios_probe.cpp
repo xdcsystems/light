@@ -14,8 +14,11 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <vector>
 
 #include "core/log.hpp"
+#include "core/status.hpp"
 #include "core/stop_flag.hpp"
 #include "platform/log_sink.hpp"
 #include "sys/cpu_affinity.hpp"
@@ -27,6 +30,7 @@ namespace
 {
 
 using light_ai::tools::VoiceProbeConfig;
+using light_ai::tools::PhraseMetrics;
 using light_ai::tools::VoiceProbeReport;
 
 enum class ProbeCliAction : uint8_t
@@ -39,7 +43,7 @@ enum class ProbeCliAction : uint8_t
 struct ProbeCliOptions
 {
     VoiceProbeConfig cfg {};
-    std::string json_out_path {};
+    std::string json_out_path;
     Log::Level log_level = Log::Level::Info;
 };
 
@@ -52,8 +56,7 @@ void print_usage( std::ostream& os )
        << "  --pause-ms <ms>           Pause between phrases in [100, 5000] (default: 320)\n"
        << "  --stall-ms <ms>           Scenario 3 main-loop stall in [50, 500] (default: 200)\n"
        << "  --amplitude <0..0.9>      Phrase amplitude (default: 0.25)\n"
-       << "  --lag-tol <samples>       Scenario 4 lag tolerance around -160 (default: 40.0)\n"
-       << "  --skip-mic-audibility     Do not require acoustic mic loopback RMS rise\n"
+       << "  --lag-tol <samples>       Scenario 4 lag tolerance around -160, at most 40 (default: 40.0)\n"
        << "  --json-out <path>         Optional path to write JSON summary\n"
        << "  --log-level <level>       debug|info|warn|error (default: info)\n"
        << "  --help                    Show this help message\n";
@@ -161,11 +164,6 @@ ProbeCliAction parse_cli( const int argc, const char* const* const argv, ProbeCl
         const std::string_view arg( argv[i] );
         if ( arg == "--help" || arg == "-h" )
             return ProbeCliAction::Help;
-        if ( arg == "--skip-mic-audibility" )
-        {
-            opts.cfg.check_mic_audibility = false;
-            continue;
-        }
         if ( i + 1 >= argc )
         {
             err << "Missing value for option: " << arg << '\n';
@@ -186,6 +184,26 @@ const char* pass_str( const bool ok ) noexcept
     return ok ? "PASS" : "FAIL";
 }
 
+double gap_ms( const uint64_t frames_48k ) noexcept
+{
+    return static_cast<double>( frames_48k ) / 48.0;
+}
+
+void write_phrases_json( const std::vector<PhraseMetrics>& phrases, std::ostream& os )
+{
+    os << '[';
+    for ( std::size_t i = 0u; i < phrases.size(); ++i )
+    {
+        const PhraseMetrics& m = phrases[i];
+        os << ( i == 0u ? "" : ", " ) << "{\"audible\": " << ( m.audible ? "true" : "false" )
+           << ", \"mic_corr\": " << m.mic_corr << ", \"mic_corr_control\": " << m.mic_corr_control
+           << ", \"peak_mic_rms\": " << m.peak_mic_rms << ", \"mean_mic_rms\": " << m.mean_mic_rms
+           << ", \"peak_ref_rms\": " << m.peak_ref_rms << ", \"gap_count\": " << m.gap_count
+           << ", \"gap_ms\": " << gap_ms( m.gap_frames_48k ) << '}';
+    }
+    os << ']';
+}
+
 const char* bool_json( const bool ok ) noexcept
 {
     return ok ? "true" : "false";
@@ -193,7 +211,7 @@ const char* bool_json( const bool ok ) noexcept
 
 std::string json_escape( const std::string_view text )
 {
-    constexpr char kHex[] = "0123456789abcdef";
+    constexpr char hex_digits[] = "0123456789abcdef";
     std::string out;
     out.reserve( text.size() + 8u );
     for ( const char ch : text )
@@ -226,8 +244,8 @@ std::string json_escape( const std::string_view text )
                 if ( uc < 0x20u )
                 {
                     out += "\\u00";
-                    out.push_back( kHex[( uc >> 4u ) & 0x0Fu] );
-                    out.push_back( kHex[uc & 0x0Fu] );
+                    out.push_back( hex_digits[( uc >> 4u ) & 0x0Fu] );
+                    out.push_back( hex_digits[uc & 0x0Fu] );
                 }
                 else
                 {
@@ -244,9 +262,14 @@ void write_json_report( const VoiceProbeConfig& cfg, const VoiceProbeReport& r, 
     os << std::fixed << std::setprecision( 2 );
     os << "{\n"
        << "  \"all_passed\": " << bool_json( r.all_passed ) << ",\n"
+       << "  \"playout_continuous\": " << bool_json( r.playout_continuous ) << ",\n"
+       << "  \"phrase_ms\": " << cfg.phrase_ms << ",\n"
+       << "  \"pause_ms\": " << cfg.pause_ms << ",\n"
+       << "  \"amplitude\": " << cfg.phrase_amplitude << ",\n"
+       << "  \"lag_tolerance_samples\": " << cfg.lag_tolerance_samples << ",\n"
        << "  \"aborted_by_signal\": " << bool_json( r.aborted_by_signal ) << ",\n"
-       << "  \"capture_device\": \"" << json_escape( r.resolved_capture_device ) << "\",\n"
-       << "  \"playback_device\": \"" << json_escape( r.playback_device ) << "\",\n"
+       << R"(  "capture_device": ")" << json_escape( r.resolved_capture_device ) << "\",\n"
+       << R"(  "playback_device": ")" << json_escape( r.playback_device ) << "\",\n"
        << "  \"baseline_mic_rms\": " << r.baseline_mic_rms << ",\n"
        << "  \"scenario_1\": {\n"
        << "    \"passed\": " << bool_json( r.s1.passed ) << ",\n"
@@ -257,7 +280,13 @@ void write_json_report( const VoiceProbeConfig& cfg, const VoiceProbeReport& r, 
        << "    \"partial_write_err\": " << r.s1.partial_write_err_delta << ",\n"
        << "    \"playback_xrun\": " << r.s1.playback_xrun_delta << ",\n"
        << "    \"delay_err\": " << r.s1.delay_err_delta << ",\n"
-       << "    \"reopen_delta\": " << r.s1.reopen_delta << "\n"
+       << "    \"reopen_delta\": " << r.s1.reopen_delta << ",\n"
+       << "    \"aec_desync_delta\": " << r.s1.aec_desync_delta << ",\n"
+       << "    \"gap_count\": " << r.s1.gap_count << ",\n"
+       << "    \"gap_ms\": " << gap_ms( r.s1.gap_frames_48k ) << ",\n"
+       << "    \"phrases\": ";
+    write_phrases_json( r.s1.phrases, os );
+    os << "\n"
        << "  },\n"
        << "  \"scenario_2\": {\n"
        << "    \"passed\": " << bool_json( r.s2.passed ) << ",\n"
@@ -268,7 +297,15 @@ void write_json_report( const VoiceProbeConfig& cfg, const VoiceProbeReport& r, 
        << "    \"write_busy_or_err\": " << r.s2.write_busy_or_err << ",\n"
        << "    \"aec_desync_delta\": " << r.s2.aec_desync_delta << ",\n"
        << "    \"playback_xrun\": " << r.s2.playback_xrun_delta << ",\n"
-       << "    \"reopen_delta\": " << r.s2.reopen_delta << "\n"
+       << "    \"write_err\": " << r.s2.write_err_delta << ",\n"
+       << "    \"partial_write_err\": " << r.s2.partial_write_err_delta << ",\n"
+       << "    \"delay_err\": " << r.s2.delay_err_delta << ",\n"
+       << "    \"reopen_delta\": " << r.s2.reopen_delta << ",\n"
+       << "    \"gap_count\": " << r.s2.gap_count << ",\n"
+       << "    \"gap_ms\": " << gap_ms( r.s2.gap_frames_48k ) << ",\n"
+       << "    \"full_phrases\": ";
+    write_phrases_json( r.s2.full_phrases, os );
+    os << "\n"
        << "  },\n"
        << "  \"scenario_3\": {\n"
        << "    \"passed\": " << bool_json( r.s3.passed ) << ",\n"
@@ -277,12 +314,21 @@ void write_json_report( const VoiceProbeConfig& cfg, const VoiceProbeReport& r, 
        << "    \"expected_min_stall_frames\": " << r.s3.expected_min_stall_frames << ",\n"
        << "    \"write_busy_or_err\": " << r.s3.write_busy_or_err << ",\n"
        << "    \"playback_xrun\": " << r.s3.playback_xrun_delta << ",\n"
+       << "    \"write_err\": " << r.s3.write_err_delta << ",\n"
+       << "    \"partial_write_err\": " << r.s3.partial_write_err_delta << ",\n"
+       << "    \"delay_err\": " << r.s3.delay_err_delta << ",\n"
        << "    \"reopen_delta\": " << r.s3.reopen_delta << ",\n"
+       << "    \"aec_desync_delta\": " << r.s3.aec_desync_delta << ",\n"
+       << "    \"prequeue_gap_count\": " << r.s3.prequeue_gap_count << ",\n"
+       << "    \"stalled_phrase_gap_ms\": " << gap_ms( r.s3.stalled_phrase.gap_frames_48k ) << ",\n"
        << "    \"post_stall_audible\": " << bool_json( r.s3.post_stall_phrase.audible ) << "\n"
        << "  },\n"
        << "  \"scenario_4\": {\n"
        << "    \"passed\": " << bool_json( r.s4.passed ) << ",\n"
        << "    \"self_barge_in_count\": " << r.s4.self_barge_in_count << ",\n"
+       << "    \"armed_speaking_frames\": " << r.s4.armed_speaking_frames << ",\n"
+       << "    \"steady_erle_db\": " << r.s4.steady_erle_db << ",\n"
+       << "    \"steady_gain_estimate\": " << r.s4.steady_gain_estimate << ",\n"
        << "    \"barge_in_armed\": " << bool_json( r.s4.barge_in_armed ) << ",\n"
        << "    \"steady_delay_est_valid\": " << bool_json( r.s4.steady_delay_est_valid ) << ",\n"
        << "    \"delay_est_valid\": " << bool_json( r.s4.delay_est_valid ) << ",\n"
@@ -308,7 +354,7 @@ void print_summary( const VoiceProbeConfig& cfg, const VoiceProbeReport& r, std:
        << cfg.scenario1_phrases << " busy_err=" << r.s1.write_busy_or_err
        << " write_err=" << r.s1.write_err_delta << " partial_err=" << r.s1.partial_write_err_delta
        << " xrun=" << r.s1.playback_xrun_delta << " delay_err=" << r.s1.delay_err_delta
-       << " reopen=" << r.s1.reopen_delta << '\n'
+       << " reopen=" << r.s1.reopen_delta << " aec_desync=" << r.s1.aec_desync_delta << '\n'
        << "[S2 barge-in+5]     " << pass_str( r.s2.passed ) << " interrupted=" << r.s2.interrupted_count
        << " barge_in_cnt=" << r.s2.barge_in_count_delta << " full_audible=" << r.s2.full_after_audible << '/'
        << cfg.scenario2_full_after << " busy_err=" << r.s2.write_busy_or_err
@@ -316,13 +362,18 @@ void print_summary( const VoiceProbeConfig& cfg, const VoiceProbeReport& r, std:
        << " reopen=" << r.s2.reopen_delta << '\n'
        << "[S3 200ms-stall]    " << pass_str( r.s3.passed ) << " stall_ms=" << r.s3.stall_actual_ms
        << " frames_during_stall=" << r.s3.frames_written_during_stall << " (min " << r.s3.expected_min_stall_frames
-       << ") busy_err=" << r.s3.write_busy_or_err << " xrun=" << r.s3.playback_xrun_delta
+       << ") prequeue_gaps=" << r.s3.prequeue_gap_count << " stalled_phrase_gap_ms="
+       << gap_ms( r.s3.stalled_phrase.gap_frames_48k ) << " busy_err=" << r.s3.write_busy_or_err << " xrun=" << r.s3.playback_xrun_delta
        << " post_audible=" << bool_json( r.s3.post_stall_phrase.audible ) << '\n'
        << "[S4 0-self-barge]   " << pass_str( r.s4.passed ) << " self_barge_in=" << r.s4.self_barge_in_count
        << " armed=" << bool_json( r.s4.barge_in_armed ) << " steady_lag=" << r.s4.steady_delay_est_samples
        << " (valid=" << bool_json( r.s4.steady_delay_est_valid ) << ") final_lag=" << r.s4.final_delay_est_samples
        << " (valid=" << bool_json( r.s4.delay_est_valid ) << ", target=" << cfg.lag_target_samples
-       << ") erle_db=" << r.s4.final_erle_db << " gain=" << r.s4.final_gain_estimate << '\n'
+       << ") armed_frames=" << r.s4.armed_speaking_frames << " steady_erle_db=" << r.s4.steady_erle_db
+       << " final_erle_db=" << r.s4.final_erle_db << " gain=" << r.s4.steady_gain_estimate << '\n'
+       << "[playout holes]     " << pass_str( r.playout_continuous ) << " S1=" << r.s1.gap_count << " ("
+       << gap_ms( r.s1.gap_frames_48k ) << " ms) S2=" << r.s2.gap_count << " (" << gap_ms( r.s2.gap_frames_48k )
+       << " ms)\n"
        << "OVERALL: " << pass_str( r.all_passed ) << '\n';
 }
 
