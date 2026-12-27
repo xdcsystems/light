@@ -5,11 +5,12 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Set
 
 
 def sha256_file(path: Path) -> str:
@@ -32,6 +33,37 @@ def safe_sample_json_path(out_dir: Path, sample_id: str) -> Path:
     return out_json
 
 
+def require_nonempty_str(mapping: Dict[str, Any], key: str, ctx: str) -> str:
+    if key not in mapping:
+        raise ValueError(f"{ctx}: missing required key '{key}'")
+    val = mapping[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{ctx}: '{key}' must be a non-empty string")
+    return val
+
+
+def validate_bbox_dict(val: Any, key: str, ctx: str) -> None:
+    if not isinstance(val, dict):
+        raise ValueError(f"{ctx}: '{key}' must be a JSON object")
+    for coord in ("x", "y", "w", "h"):
+        if coord not in val:
+            raise ValueError(f"{ctx}: '{key}.{coord}' missing")
+        num = val[coord]
+        if isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(float(num)):
+            raise ValueError(f"{ctx}: '{key}.{coord}' must be a finite number")
+    if float(val["w"]) <= 0.0 or float(val["h"]) <= 0.0:
+        raise ValueError(f"{ctx}: '{key}' must have positive w and h")
+
+
+def register_unique_ids(sample_id: str, clip_id: str, seen_samples: Set[str], seen_clips: Set[str], ctx: str) -> None:
+    if sample_id in seen_samples:
+        raise ValueError(f"{ctx}: duplicate sample_id {sample_id!r}")
+    if clip_id in seen_clips:
+        raise ValueError(f"{ctx}: duplicate clip_id {clip_id!r}")
+    seen_samples.add(sample_id)
+    seen_clips.add(clip_id)
+
+
 def run_dumper_for_row(
     dumper_bin: str,
     row: Dict[str, Any],
@@ -40,22 +72,25 @@ def run_dumper_for_row(
     p5_idx: int,
     out_dir: Path,
 ) -> Path:
-    sample_id = str(row["sample_id"])
+    sample_id = require_nonempty_str(row, "sample_id", "clip-index row")
+    object_id = require_nonempty_str(row, "object_id", f"clip-index row {sample_id}")
+    clip_id = require_nonempty_str(row, "clip_id", f"clip-index row {sample_id}")
+    video_path = require_nonempty_str(row, "video_path", f"clip-index row {sample_id}")
     out_json = safe_sample_json_path(out_dir, sample_id)
     raw_cls = row.get("coco_cls", -1)
     coco_cls = -1 if raw_cls is None else int(raw_cls)
     cmd: List[str] = [
         dumper_bin,
         "--video",
-        str(row["video_path"]),
+        video_path,
         "--sample-id",
         sample_id,
         "--object-id",
-        str(row["object_id"]),
+        object_id,
         "--clip-id",
-        str(row["clip_id"]),
+        clip_id,
         "--session-id",
-        str(row.get("session_id") or row["clip_id"]),
+        str(row.get("session_id") or clip_id),
         "--group",
         str(row.get("group", "coco")),
         "--split",
@@ -88,16 +123,23 @@ def is_valid_sha256_hex(val: Any) -> bool:
 def load_sample_record(path: Path) -> Dict[str, Any]:
     with path.open("r", encoding="utf-8") as fh:
         rec = json.load(fh)
-    for req in ("sample_id", "object_id", "group", "split", "clip_id", "source_path", "keyframe_idx", "source_sha256", "foa_bbox"):
-        if req not in rec:
-            raise ValueError(f"{path}: missing required key '{req}'")
-    if not isinstance(rec["source_path"], str) or not rec["source_path"]:
-        raise ValueError(f"{path}: source_path must be a non-empty string")
+    ctx = str(path)
+    if not isinstance(rec, dict):
+        raise ValueError(f"{ctx}: JSON root must be an object, got {type(rec).__name__}")
+    for req_str in ("sample_id", "object_id", "group", "split", "clip_id", "source_path"):
+        require_nonempty_str(rec, req_str, ctx)
+    if "keyframe_idx" not in rec:
+        raise ValueError(f"{ctx}: missing required key 'keyframe_idx'")
     kf = rec["keyframe_idx"]
     if isinstance(kf, bool) or not isinstance(kf, int) or kf < 0:
-        raise ValueError(f"{path}: keyframe_idx must be a non-negative integer")
-    if not is_valid_sha256_hex(rec["source_sha256"]):
-        raise ValueError(f"{path}: source_sha256 must be a 64-char lowercase hex string")
+        raise ValueError(f"{ctx}: keyframe_idx must be a non-negative integer")
+    if "source_sha256" not in rec or not is_valid_sha256_hex(rec["source_sha256"]):
+        raise ValueError(f"{ctx}: source_sha256 must be a 64-char lowercase hex string")
+    if "foa_bbox" not in rec:
+        raise ValueError(f"{ctx}: missing required key 'foa_bbox'")
+    validate_bbox_dict(rec["foa_bbox"], "foa_bbox", ctx)
+    if rec.get("bg_random_bbox") is not None:
+        validate_bbox_dict(rec["bg_random_bbox"], "bg_random_bbox", ctx)
     return rec
 
 
@@ -105,18 +147,41 @@ def verify_with_00d_loader(manifest_path: Path, bench_script: Path, expected_cou
     import importlib.util
 
     if not bench_script.is_file():
-        raise FileNotFoundError(f"00d bench script not found: {bench_script}")
-    spec = importlib.util.spec_from_file_location("sight_00d_vision_bench_verify", str(bench_script))
+        raise RuntimeError(f"00d bench script not found for --verify-00d-loader: {bench_script}")
+    spec = importlib.util.spec_from_file_location("sight_00d_vision_bench", str(bench_script))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"failed to load module spec from {bench_script}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     records, meta = mod.load_manifest(manifest_path)
+    mod.validate_samples(records)
     if len(records) != expected_count:
-        raise ValueError(f"00d loader returned {len(records)} records, expected {expected_count}")
-    if not meta.weights_sha256 or not meta.manifest_sha256:
-        raise ValueError("00d loader returned empty provenance sha256")
+        raise RuntimeError(f"00d loader count mismatch: got {len(records)}, expected {expected_count}")
+    if meta.foa_source != "cpp_vision_foa_loop":
+        raise RuntimeError(f"00d loader foa_source mismatch: {meta.foa_source!r}")
+
+
+def load_clip_index_rows(index_path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    seen_samples: Set[str] = set()
+    seen_clips: Set[str] = set()
+    with index_path.open("r", encoding="utf-8") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            ctx = f"{index_path}:{line_no}"
+            if not isinstance(row, dict):
+                raise ValueError(f"{ctx}: JSONL entry must be an object")
+            sid = require_nonempty_str(row, "sample_id", ctx)
+            cid = require_nonempty_str(row, "clip_id", ctx)
+            require_nonempty_str(row, "object_id", ctx)
+            require_nonempty_str(row, "video_path", ctx)
+            register_unique_ids(sid, cid, seen_samples, seen_clips, ctx)
+            rows.append(row)
+    return rows
 
 
 def main() -> int:
@@ -145,10 +210,14 @@ def main() -> int:
 
     try:
         samples: List[Dict[str, Any]] = []
+        seen_samples: Set[str] = set()
+        seen_clips: Set[str] = set()
         if args.merge_dir:
             merge_dir = Path(args.merge_dir)
             for p in sorted(merge_dir.glob("*.json")):
-                samples.append(load_sample_record(p))
+                rec = load_sample_record(p)
+                register_unique_ids(rec["sample_id"], rec["clip_id"], seen_samples, seen_clips, str(p))
+                samples.append(rec)
         else:
             if not args.dumper_bin or not os.access(args.dumper_bin, os.X_OK):
                 print("error: --clip-index-jsonl requires executable --dumper-bin", file=sys.stderr)
@@ -156,18 +225,19 @@ def main() -> int:
             if args.p4_output_idx < 0:
                 print("error: --clip-index-jsonl requires --p4-output-idx >= 0", file=sys.stderr)
                 return 2
+            rows = load_clip_index_rows(Path(args.clip_index_jsonl))
+            if not rows:
+                print("error: zero samples packed", file=sys.stderr)
+                return 2
             work_dir = Path(args.work_dir or (Path(args.out_manifest).parent / "clip_dumps"))
             work_dir.mkdir(parents=True, exist_ok=True)
-            with Path(args.clip_index_jsonl).open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    row = json.loads(line)
-                    out_json = run_dumper_for_row(
-                        args.dumper_bin, row, str(weights_path), args.p4_output_idx, args.p5_output_idx, work_dir
-                    )
-                    samples.append(load_sample_record(out_json))
+            for row in rows:
+                out_json = run_dumper_for_row(
+                    args.dumper_bin, row, str(weights_path), args.p4_output_idx, args.p5_output_idx, work_dir
+                )
+                rec = load_sample_record(out_json)
+                register_unique_ids(rec["sample_id"], rec["clip_id"], seen_samples, seen_clips, str(out_json))
+                samples.append(rec)
 
         if not samples:
             print("error: zero samples packed", file=sys.stderr)
@@ -185,14 +255,25 @@ def main() -> int:
         }
         out_path = Path(args.out_manifest)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(manifest, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, out_path)
-        if args.verify_00d_loader:
-            bench_path = Path(args.bench_script) if args.bench_script else (Path(__file__).resolve().parent / "sight_00d_vision_bench.py")
-            verify_with_00d_loader(out_path, bench_path, len(samples))
+        tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
+        promoted = False
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                json.dump(manifest, fh, indent=2)
+                fh.write("\n")
+            if args.verify_00d_loader:
+                bench_path = (
+                    Path(args.bench_script)
+                    if args.bench_script
+                    else (Path(__file__).resolve().parent / "sight_00d_vision_bench.py")
+                )
+                verify_with_00d_loader(tmp_path, bench_path, len(samples))
+            os.replace(tmp_path, out_path)
+            promoted = True
+        finally:
+            if not promoted and tmp_path.exists():
+                tmp_path.unlink()
+
         print(f"packed {len(samples)} samples -> {out_path} (weights_sha256={manifest['_meta']['weights_sha256'][:16]}...)")
         return 0
     except (RuntimeError, ValueError, KeyError, OSError) as exc:

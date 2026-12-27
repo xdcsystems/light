@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,7 +23,6 @@
 #include "core/geometry.hpp"
 #include "core/sha256.hpp"
 #include "core/status.hpp"
-#include <fstream>
 #include "vision/vision_foa_loop.hpp"
 
 namespace light_ai::tools
@@ -46,6 +46,9 @@ inline uint32_t select_keyframe_index( const std::size_t decoded_frames ) noexce
     return ( decoded_frames == 0u ) ? 0u : static_cast<uint32_t>( decoded_frames / 2u );
 }
 constexpr uint8_t kDumpLetterboxPad = 114u;
+constexpr float kDumpMinBgBoxSide = 0.15f;
+constexpr float kDumpMaxBgBoxSide = 0.40f;
+constexpr float kDumpBgMargin = 0.02f;
 
 enum class FeatureDtype : uint8_t
 {
@@ -114,6 +117,8 @@ struct ClipFoaSummary
     uint64_t saccade_count = 0uLL;
     uint64_t cd_count = 0uLL;
     bool foa_fallback_full = true;
+    bool bg_disjoint = false;
+    float bg_foa_iou = 0.0f;
 };
 
 struct DumpDetection
@@ -141,6 +146,8 @@ struct ClipDumpRecord
     float fps = kDumpDefaultFps;
     int coco_cls = -1;
     bool foa_fallback_full = true;
+    bool bg_disjoint = false;
+    float bg_foa_iou = 0.0f;
     NormBBox foa_bbox {};
     NormBBox bg_random_bbox {};
     float foa_bbox_area = 1.0f;
@@ -191,35 +198,85 @@ inline NormBBox foa_crop_to_norm_bbox( const vision::FoaRgaCropPlan& plan,
     return clamp_norm_bbox( raw );
 }
 
-inline NormBBox select_disjoint_bg_bbox( const NormBBox& foa_in, const uint64_t seed ) noexcept
+inline bool bboxes_strictly_disjoint( const NormBBox& a, const NormBBox& b ) noexcept
+{
+    const bool sep_x = ( ( a.x + a.w ) <= b.x ) || ( ( b.x + b.w ) <= a.x );
+    const bool sep_y = ( ( a.y + a.h ) <= b.y ) || ( ( b.y + b.h ) <= a.y );
+    return sep_x || sep_y;
+}
+
+inline NormBBox make_strip_candidate( const float x_min,
+                                      const float x_max,
+                                      const float y_min,
+                                      const float y_max,
+                                      const float pref_w,
+                                      const float pref_h,
+                                      const bool prefer_far_x,
+                                      const bool prefer_far_y ) noexcept
+{
+    const float avail_w = std::max( 0.0f, x_max - x_min );
+    const float avail_h = std::max( 0.0f, y_max - y_min );
+    if ( avail_w < kDumpMinBgBoxSide || avail_h < kDumpMinBgBoxSide )
+        return NormBBox { 0.0f, 0.0f, 0.0f, 0.0f };
+    const float w = std::min( pref_w, avail_w );
+    const float h = std::min( pref_h, avail_h );
+    const float pad_x = std::min( kDumpBgMargin, std::max( 0.0f, avail_w - w ) );
+    const float pad_y = std::min( kDumpBgMargin, std::max( 0.0f, avail_h - h ) );
+    const float x = prefer_far_x ? std::max( x_min, x_max - w - pad_x ) : std::min( x_max - w, x_min + pad_x );
+    const float y = prefer_far_y ? std::max( y_min, y_max - h - pad_y ) : std::min( y_max - h, y_min + pad_y );
+    float safe_w = std::min( w, std::max( 0.0f, x_max - x ) );
+    float safe_h = std::min( h, std::max( 0.0f, y_max - y ) );
+    if ( ( x + safe_w ) > x_max )
+        safe_w = std::nextafter( safe_w, 0.0f );
+    if ( ( y + safe_h ) > y_max )
+        safe_h = std::nextafter( safe_h, 0.0f );
+    return NormBBox { x, y, std::max( 0.0f, safe_w ), std::max( 0.0f, safe_h ) };
+}
+
+inline bool select_disjoint_bg_bbox( const NormBBox& foa_in, const uint64_t seed, NormBBox& out_bg ) noexcept
 {
     const NormBBox foa = clamp_norm_bbox( foa_in );
-    const float bw = std::clamp( foa.w, 0.15f, 0.40f );
-    const float bh = std::clamp( foa.h, 0.15f, 0.40f );
-    const std::array<NormBBox, 6> candidates { {
-        NormBBox { 0.02f, 0.02f, bw, bh },
-        NormBBox { std::max( 0.0f, 0.98f - bw ), 0.02f, bw, bh },
-        NormBBox { 0.02f, std::max( 0.0f, 0.98f - bh ), bw, bh },
-        NormBBox { std::max( 0.0f, 0.98f - bw ), std::max( 0.0f, 0.98f - bh ), bw, bh },
-        NormBBox { std::clamp( 1.0f - ( foa.x + foa.w ), 0.0f, 1.0f - bw ),
-                   std::clamp( 1.0f - ( foa.y + foa.h ), 0.0f, 1.0f - bh ), bw, bh },
-        NormBBox { 0.0f, 0.0f, 0.15f, 0.15f },
+    const float bw = std::clamp( foa.w, kDumpMinBgBoxSide, kDumpMaxBgBoxSide );
+    const float bh = std::clamp( foa.h, kDumpMinBgBoxSide, kDumpMaxBgBoxSide );
+    const bool far_x = ( ( seed & 1uLL ) != 0uLL );
+    const bool far_y = ( ( seed & 2uLL ) != 0uLL );
+    const float foa_x2 = std::min( 1.0f, foa.x + foa.w );
+    const float foa_y2 = std::min( 1.0f, foa.y + foa.h );
+
+    const std::array<NormBBox, 8> candidates { {
+        NormBBox { kDumpBgMargin, kDumpBgMargin, bw, bh },
+        NormBBox { std::max( 0.0f, ( 1.0f - kDumpBgMargin ) - bw ), kDumpBgMargin, bw, bh },
+        NormBBox { kDumpBgMargin, std::max( 0.0f, ( 1.0f - kDumpBgMargin ) - bh ), bw, bh },
+        NormBBox { std::max( 0.0f, ( 1.0f - kDumpBgMargin ) - bw ),
+                   std::max( 0.0f, ( 1.0f - kDumpBgMargin ) - bh ), bw, bh },
+        make_strip_candidate( 0.0f, foa.x, 0.0f, 1.0f, bw, bh, false, far_y ),
+        make_strip_candidate( foa_x2, 1.0f, 0.0f, 1.0f, bw, bh, true, far_y ),
+        make_strip_candidate( 0.0f, 1.0f, 0.0f, foa.y, bw, bh, far_x, false ),
+        make_strip_candidate( 0.0f, 1.0f, foa_y2, 1.0f, bw, bh, far_x, true ),
     } };
 
     const std::size_t start = static_cast<std::size_t>( seed % candidates.size() );
-    NormBBox best = clamp_norm_bbox( candidates[start] );
-    float best_iou = bbox_iou( foa, best );
-    for ( std::size_t k = 1u; k < candidates.size(); ++k )
+    bool found = false;
+    float best_area = -1.0f;
+    NormBBox best { 0.0f, 0.0f, 0.0f, 0.0f };
+    for ( std::size_t k = 0u; k < candidates.size(); ++k )
     {
-        const NormBBox cand = clamp_norm_bbox( candidates[( start + k ) % candidates.size()] );
-        const float iou = bbox_iou( foa, cand );
-        if ( iou < best_iou )
+        const NormBBox cand = candidates[( start + k ) % candidates.size()];
+        const bool size_ok = ( cand.w >= ( kDumpMinBgBoxSide - 1e-5f ) ) && ( cand.h >= ( kDumpMinBgBoxSide - 1e-5f ) );
+        const bool in_bounds = ( cand.x >= 0.0f ) && ( cand.y >= 0.0f ) &&
+                               ( ( cand.x + cand.w ) <= 1.00001f ) && ( ( cand.y + cand.h ) <= 1.00001f );
+        if ( !size_ok || !in_bounds || !bboxes_strictly_disjoint( foa, cand ) || bbox_iou( foa, cand ) > 0.0f )
+            continue;
+        const float area = cand.w * cand.h;
+        if ( !found || ( area > ( best_area + 1e-5f ) ) )
         {
-            best_iou = iou;
+            found = true;
+            best_area = area;
             best = cand;
         }
     }
-    return best;
+    out_bg = found ? best : NormBBox { 0.0f, 0.0f, 0.0f, 0.0f };
+    return found;
 }
 
 inline RetinaMotionTarget compute_retina_motion_target( const float* const currents_na,
@@ -465,6 +522,50 @@ inline float mean_y8_luma( const uint8_t* const y8, const std::size_t count ) no
 
 // Causal keyframe-locked FOA execution: processes frames [0..keyframe_idx] only (never future frames)
 // and fixes foa_bbox + foa_fallback_full strictly at keyframe_idx so bbox and P4 features match the same frame.
+inline void finalize_foa_summary_boxes( const vision::FoaRgaCropPlan& plan,
+                                        const ClipFoaConfig& cfg,
+                                        ClipFoaSummary& sum ) noexcept
+{
+    sum.foa_fallback_full = plan.full_frame;
+    sum.foa_bbox = foa_crop_to_norm_bbox( plan, cfg.src_w, cfg.src_h );
+    sum.bg_disjoint = select_disjoint_bg_bbox( sum.foa_bbox, cfg.bg_seed, sum.bg_random_bbox );
+    sum.foa_bbox_area = sum.foa_bbox.w * sum.foa_bbox.h;
+    sum.bg_bbox_area = sum.bg_disjoint ? ( sum.bg_random_bbox.w * sum.bg_random_bbox.h ) : 0.0f;
+    sum.bg_foa_iou = sum.bg_disjoint ? bbox_iou( sum.foa_bbox, sum.bg_random_bbox ) : 0.0f;
+}
+
+inline Status step_foa_y8_frame( const std::vector<uint8_t>& frame,
+                                 const std::size_t expected_bytes,
+                                 const biocore::RetinaGeometry& geo,
+                                 const uint64_t now_us,
+                                 biocore::RetinaTemporalDiff& rtd,
+                                 vision::FoaController& foa,
+                                 std::array<float, kDumpRetinaNeurons>& currents,
+                                 ClipFoaSummary& sum,
+                                 vision::FoaStepOutput& step_out )
+{
+    if ( frame.size() < expected_bytes )
+        return make_status( Errc::Invalid, "y8 frame shorter than src_w * src_h" );
+    const Status pst = rtd.process_frame( frame.data(), geo, kDumpRetinaNeurons, currents.data() );
+    if ( !pst.ok() )
+        return pst;
+    const RetinaMotionTarget mt = compute_retina_motion_target( currents.data(), kDumpRetinaNeurons );
+    vision::FoaStepInput in {};
+    in.now_us = now_us;
+    in.target_pose = mt.pose;
+    in.target_valid = mt.valid;
+    in.target_confidence = mt.confidence;
+    in.target_salience = mt.salience;
+    in.frame_luma = mean_y8_luma( frame.data(), expected_bytes );
+    const Status sst = foa.step( in, step_out );
+    if ( !sst.ok() )
+        return sst;
+    ++sum.frames_processed;
+    sum.valid_motion_frames += mt.valid ? 1u : 0u;
+    sum.fallback_frames += step_out.crop_plan.full_frame ? 1u : 0u;
+    return {};
+}
+
 inline Status run_real_foa_on_y8_sequence( const std::vector<std::vector<uint8_t>>& y8_frames,
                                            const ClipFoaConfig& cfg,
                                            const uint32_t keyframe_idx,
@@ -507,38 +608,18 @@ inline Status run_real_foa_on_y8_sequence( const std::vector<std::vector<uint8_t
 
     for ( std::size_t i = 0u; i <= static_cast<std::size_t>( keyframe_idx ); ++i )
     {
-        if ( y8_frames[i].size() < expected_bytes )
-            return make_status( Errc::Invalid, "y8 frame shorter than src_w * src_h" );
-        const Status pst = rtd.process_frame( y8_frames[i].data(), geo, kDumpRetinaNeurons, currents.data() );
-        if ( !pst.ok() )
-            return pst;
-        const RetinaMotionTarget mt = compute_retina_motion_target( currents.data(), kDumpRetinaNeurons );
-        vision::FoaStepInput in {};
-        in.now_us = 1000000uLL + ( static_cast<uint64_t>( i ) * step_us );
-        in.target_pose = mt.pose;
-        in.target_valid = mt.valid;
-        in.target_confidence = mt.confidence;
-        in.target_salience = mt.salience;
-        in.frame_luma = mean_y8_luma( y8_frames[i].data(), expected_bytes );
-
+        const uint64_t now_us = 1000000uLL + ( static_cast<uint64_t>( i ) * step_us );
         vision::FoaStepOutput step_out {};
-        const Status sst = foa.step( in, step_out );
+        const Status sst = step_foa_y8_frame( y8_frames[i], expected_bytes, geo, now_us, rtd, foa, currents, sum, step_out );
         if ( !sst.ok() )
             return sst;
-        ++sum.frames_processed;
-        sum.valid_motion_frames += mt.valid ? 1u : 0u;
-        sum.fallback_frames += step_out.crop_plan.full_frame ? 1u : 0u;
         if ( i == static_cast<std::size_t>( keyframe_idx ) )
             kf_foa = step_out;
     }
 
     sum.saccade_count = foa.saccade_count();
     sum.cd_count = foa.corollary_discharge_count();
-    sum.foa_fallback_full = kf_foa.crop_plan.full_frame;
-    sum.foa_bbox = foa_crop_to_norm_bbox( kf_foa.crop_plan, cfg.src_w, cfg.src_h );
-    sum.bg_random_bbox = select_disjoint_bg_bbox( sum.foa_bbox, cfg.bg_seed );
-    sum.foa_bbox_area = sum.foa_bbox.w * sum.foa_bbox.h;
-    sum.bg_bbox_area = sum.bg_random_bbox.w * sum.bg_random_bbox.h;
+    finalize_foa_summary_boxes( kf_foa.crop_plan, cfg, sum );
     out = sum;
     return {};
 }
@@ -841,14 +922,20 @@ inline Status compute_file_sha256_hex( const std::string& path, std::string& out
     return {};
 }
 
-inline Status format_sample_record_json( const ClipDumpRecord& rec, std::string& out )
+inline void append_nullable_float_array_json( std::string& buf,
+                                              const std::vector<float>& vals,
+                                              const bool enabled )
 {
-    if ( rec.sample_id.empty() || rec.object_id.empty() || rec.clip_id.empty() )
-        return make_status( Errc::Invalid, "sample_id, object_id, and clip_id are required" );
-    if ( rec.source_path.empty() || !is_valid_sha256_hex( rec.source_sha256 ) )
-        return make_status( Errc::Invalid, "source_path and valid 64-hex source_sha256 are required" );
-    std::string buf;
-    buf.reserve( 1024u + ( rec.p4_vec_foa.size() * 12u ) );
+    if ( !enabled || vals.empty() )
+    {
+        buf += "null";
+        return;
+    }
+    append_float_array_json( buf, vals );
+}
+
+inline void append_record_identity_json( std::string& buf, const ClipDumpRecord& rec )
+{
     buf += "{\"sample_id\":";
     append_json_escaped( buf, rec.sample_id );
     buf += ",\"object_id\":";
@@ -871,6 +958,17 @@ inline Status format_sample_record_json( const ClipDumpRecord& rec, std::string&
     append_i64( buf, static_cast<int64_t>( rec.num_frames ) );
     buf += ",\"fps\":";
     append_fixed_f32( buf, rec.fps, 2u );
+}
+
+inline Status format_sample_record_json( const ClipDumpRecord& rec, std::string& out )
+{
+    if ( rec.sample_id.empty() || rec.object_id.empty() || rec.clip_id.empty() )
+        return make_status( Errc::Invalid, "sample_id, object_id, and clip_id are required" );
+    if ( rec.source_path.empty() || !is_valid_sha256_hex( rec.source_sha256 ) )
+        return make_status( Errc::Invalid, "source_path and valid 64-hex source_sha256 are required" );
+    std::string buf;
+    buf.reserve( 1024u + ( rec.p4_vec_foa.size() * 12u ) );
+    append_record_identity_json( buf, rec );
     buf += ",\"pair_id\":";
     if ( rec.pair_id.empty() )
         buf += "null";
@@ -882,24 +980,31 @@ inline Status format_sample_record_json( const ClipDumpRecord& rec, std::string&
     append_i64( buf, rec.coco_cls );
     buf += ",\"foa_fallback_full\":";
     buf += rec.foa_fallback_full ? "true" : "false";
+    buf += ",\"bg_disjoint\":";
+    buf += rec.bg_disjoint ? "true" : "false";
+    buf += ",\"bg_foa_iou\":";
+    append_fixed_f32( buf, rec.bg_foa_iou, 5u );
     buf += ",\"foa_bbox\":";
     append_bbox_json( buf, rec.foa_bbox );
     buf += ",\"bg_random_bbox\":";
-    append_bbox_json( buf, rec.bg_random_bbox );
+    if ( rec.bg_disjoint )
+        append_bbox_json( buf, rec.bg_random_bbox );
+    else
+        buf += "null";
     buf += ",\"foa_bbox_area\":";
     append_fixed_f32( buf, rec.foa_bbox_area, 5u );
     buf += ",\"bg_bbox_area\":";
-    append_fixed_f32( buf, rec.bg_bbox_area, 5u );
+    append_fixed_f32( buf, rec.bg_disjoint ? rec.bg_bbox_area : 0.0f, 5u );
     buf += ",\"detections\":";
     append_detections_json( buf, rec.detections );
     buf += R"(,"tracks":[],"p4_vec_foa":)";
-    append_float_array_json( buf, rec.p4_vec_foa );
+    append_nullable_float_array_json( buf, rec.p4_vec_foa, true );
     buf += ",\"p4_vec_bg\":";
-    append_float_array_json( buf, rec.p4_vec_bg );
+    append_nullable_float_array_json( buf, rec.p4_vec_bg, rec.bg_disjoint );
     buf += ",\"p4p5_vec_foa\":";
-    append_float_array_json( buf, rec.p4p5_vec_foa );
+    append_nullable_float_array_json( buf, rec.p4p5_vec_foa, true );
     buf += ",\"p4p5_vec_bg\":";
-    append_float_array_json( buf, rec.p4p5_vec_bg );
+    append_nullable_float_array_json( buf, rec.p4p5_vec_bg, rec.bg_disjoint );
     buf += "}\n";
     out = std::move( buf );
     return {};

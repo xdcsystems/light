@@ -50,9 +50,25 @@ void test_bbox_and_disjoint_bg( TestRun& t )
     CHECK( t, std::fabs( b.w - 0.50f ) < 1e-4f );
     CHECK( t, std::fabs( b.h - 0.50f ) < 1e-4f );
 
-    const NormBBox bg = select_disjoint_bg_bbox( NormBBox { 0.35f, 0.35f, 0.30f, 0.30f }, 42uLL );
+    NormBBox bg {};
+    const NormBBox center_foa { 0.35f, 0.35f, 0.30f, 0.30f };
+    CHECK( t, select_disjoint_bg_bbox( center_foa, 42uLL, bg ) );
     CHECK( t, bg.w >= 0.15f && bg.h >= 0.15f );
-    CHECK( t, bbox_iou( NormBBox { 0.35f, 0.35f, 0.30f, 0.30f }, bg ) < 0.05f );
+    CHECK( t, bbox_iou( center_foa, bg ) == 0.0f );
+
+    // Review B1 case 1: large off-center box where fixed 0.40x0.40 corners overlap, but a strip disjoint box fits.
+    NormBBox bg_strip {};
+    const NormBBox large_foa { 0.05f, 0.05f, 0.60f, 0.60f };
+    CHECK( t, select_disjoint_bg_bbox( large_foa, 7uLL, bg_strip ) );
+    CHECK( t, bg_strip.w >= 0.15f && bg_strip.h >= 0.15f );
+    CHECK( t, bbox_iou( large_foa, bg_strip ) == 0.0f );
+
+    // Review B1 case 2: no-fit boxes (0.80x0.80 centered and full frame) must report false, not overlap.
+    NormBBox bg_nofit {};
+    CHECK( t, !select_disjoint_bg_bbox( NormBBox { 0.10f, 0.10f, 0.80f, 0.80f }, 13uLL, bg_nofit ) );
+    CHECK( t, bg_nofit.w == 0.0f && bg_nofit.h == 0.0f );
+    CHECK( t, !select_disjoint_bg_bbox( NormBBox { 0.0f, 0.0f, 1.0f, 1.0f }, 19uLL, bg_nofit ) );
+    CHECK( t, bg_nofit.w == 0.0f && bg_nofit.h == 0.0f );
 
     plan.full_frame = true;
     const NormBBox full = foa_crop_to_norm_bbox( plan, 640, 480 );
@@ -197,18 +213,75 @@ void test_real_foa_on_moving_and_dark_y8_clips( TestRun& t )
     CHECK( t, sum.keyframe_idx == 12u );
     CHECK( t, sum.total_frames == 24u );
     CHECK( t, sum.frames_processed == 13u );
-    CHECK( t, sum.foa_bbox_area > 0.0f && sum.bg_bbox_area > 0.0f );
+    CHECK( t, sum.foa_bbox_area > 0.0f );
     CHECK( t, sum.valid_motion_frames >= 2u );
     CHECK( t, !sum.foa_fallback_full );
     CHECK( t, sum.foa_bbox.w < 0.99f && sum.foa_bbox.h < 0.99f );
-    CHECK( t, bbox_iou( sum.foa_bbox, sum.bg_random_bbox ) < 0.10f );
+    // When FOA crop still covers >85% of the frame, no >=0.15 disjoint BG fits: must report honestly (no overlap).
+    CHECK( t, sum.bg_disjoint ? ( bbox_iou( sum.foa_bbox, sum.bg_random_bbox ) == 0.0f && sum.bg_bbox_area > 0.0f )
+                              : ( sum.bg_bbox_area == 0.0f && sum.bg_foa_iou == 0.0f ) );
 
-    // 2. Pitch-dark static clip -> FoaController must fall back to full frame.
+    // 1b. Longer moving clip (60 frames, keyframe_idx=30) so FoaController tightens crop and a >=0.15 disjoint BG fits.
+    std::vector<std::vector<uint8_t>> tight_frames;
+    tight_frames.reserve( 60u );
+    for ( int f = 0; f < 60; ++f )
+    {
+        std::vector<uint8_t> y8( frame_bytes, static_cast<uint8_t>( 90u ) );
+        const int bx = 20 + ( ( f * 4 ) % 180 );
+        const int by = 30 + ( ( f * 2 ) % 100 );
+        for ( int r = by; r < std::min( h, by + 24 ); ++r )
+        {
+            for ( int c = bx; c < std::min( w, bx + 24 ); ++c )
+                y8[( static_cast<std::size_t>( r ) * static_cast<std::size_t>( w ) ) + static_cast<std::size_t>( c )] = 240u;
+        }
+        tight_frames.push_back( std::move( y8 ) );
+    }
+    ClipFoaSummary tight_sum {};
+    CHECK( t, run_real_foa_on_y8_sequence( tight_frames, cfg, tight_sum ).ok() );
+    CHECK( t, !tight_sum.foa_fallback_full );
+    CHECK( t, tight_sum.bg_disjoint );
+    CHECK( t, tight_sum.bg_bbox_area >= 0.022f );
+    CHECK( t, tight_sum.bg_foa_iou == 0.0f );
+    CHECK( t, bbox_iou( tight_sum.foa_bbox, tight_sum.bg_random_bbox ) == 0.0f );
+
+    // 2. Pitch-dark static clip -> FoaController falls back to full frame and reports no disjoint BG.
     const std::vector<std::vector<uint8_t>> dark_frames( 8u, std::vector<uint8_t>( frame_bytes, 2u ) );
     ClipFoaSummary dark_sum {};
     CHECK( t, run_real_foa_on_y8_sequence( dark_frames, cfg, dark_sum ).ok() );
     CHECK( t, dark_sum.foa_fallback_full );
+    CHECK( t, !dark_sum.bg_disjoint );
+    CHECK( t, dark_sum.bg_bbox_area == 0.0f );
     CHECK( t, dark_sum.foa_bbox.w == 1.0f && dark_sum.foa_bbox.h == 1.0f );
+
+    // 3. Review NB4 / Gate 2: well-lit static clip (luma 140 > dark threshold, >500ms timeout) -> full-frame fallback.
+    const std::vector<std::vector<uint8_t>> lit_static( 40u, std::vector<uint8_t>( frame_bytes, 140u ) );
+    ClipFoaSummary lit_sum {};
+    CHECK( t, run_real_foa_on_y8_sequence( lit_static, cfg, lit_sum ).ok() );
+    CHECK( t, lit_sum.valid_motion_frames == 0u );
+    CHECK( t, lit_sum.foa_fallback_full );
+    CHECK( t, !lit_sum.bg_disjoint );
+
+    // 4. Review NB4 / Gate 2: motion early in clip, then static for >500ms before keyframe_idx -> full-frame fallback.
+    std::vector<std::vector<uint8_t>> stop_frames;
+    stop_frames.reserve( 60u );
+    for ( int f = 0; f < 60; ++f )
+    {
+        std::vector<uint8_t> y8( frame_bytes, static_cast<uint8_t>( 110u ) );
+        const int step = std::min( f, 7 );
+        const int bx = 40 + ( step * 10 );
+        const int by = 60 + ( step * 3 );
+        for ( int r = by; r < std::min( h, by + 48 ); ++r )
+        {
+            for ( int c = bx; c < std::min( w, bx + 48 ); ++c )
+                y8[( static_cast<std::size_t>( r ) * static_cast<std::size_t>( w ) ) + static_cast<std::size_t>( c )] = 240u;
+        }
+        stop_frames.push_back( std::move( y8 ) );
+    }
+    ClipFoaSummary stop_sum {};
+    CHECK( t, run_real_foa_on_y8_sequence( stop_frames, cfg, stop_sum ).ok() );
+    CHECK( t, stop_sum.valid_motion_frames >= 2u );
+    CHECK( t, stop_sum.foa_fallback_full );
+    CHECK( t, !stop_sum.bg_disjoint );
 }
 
 void test_yuv_letterbox_and_json_format( TestRun& t )
@@ -246,10 +319,12 @@ void test_yuv_letterbox_and_json_format( TestRun& t )
     rec.source_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     rec.num_frames = 24u;
     rec.foa_fallback_full = false;
+    rec.bg_disjoint = true;
+    rec.bg_foa_iou = 0.0f;
     rec.foa_bbox = NormBBox { 0.2f, 0.3f, 0.4f, 0.4f };
-    rec.bg_random_bbox = NormBBox { 0.02f, 0.02f, 0.3f, 0.3f };
+    rec.bg_random_bbox = NormBBox { 0.02f, 0.02f, 0.18f, 0.25f };
     rec.foa_bbox_area = 0.16f;
-    rec.bg_bbox_area = 0.09f;
+    rec.bg_bbox_area = 0.045f;
     rec.p4_vec_foa = { 0.6f, 0.8f };
     rec.p4_vec_bg = { 0.8f, 0.6f };
     std::string js;
@@ -261,8 +336,20 @@ void test_yuv_letterbox_and_json_format( TestRun& t )
                   std::string::npos );
     CHECK( t, js.find( "\"p4_vec_foa\":[0.600000,0.800000]" ) != std::string::npos );
     CHECK( t, js.find( "\"foa_fallback_full\":false" ) != std::string::npos );
+    CHECK( t, js.find( "\"bg_disjoint\":true" ) != std::string::npos );
     CHECK( t, js.find( "\"foa_bbox_area\":0.16000" ) != std::string::npos );
-    CHECK( t, js.find( "\"bg_bbox_area\":0.09000" ) != std::string::npos );
+    CHECK( t, js.find( "\"bg_bbox_area\":0.04500" ) != std::string::npos );
+    CHECK( t, js.find( "\"p4p5_vec_foa\":null" ) != std::string::npos );
+
+    // Review B1: when no disjoint BG box fits, JSON explicitly exports bg_disjoint=false and null bg fields.
+    ClipDumpRecord no_bg_rec = rec;
+    no_bg_rec.bg_disjoint = false;
+    no_bg_rec.p4_vec_bg.clear();
+    std::string no_bg_js;
+    CHECK( t, format_sample_record_json( no_bg_rec, no_bg_js ).ok() );
+    CHECK( t, no_bg_js.find( "\"bg_disjoint\":false" ) != std::string::npos );
+    CHECK( t, no_bg_js.find( "\"bg_random_bbox\":null" ) != std::string::npos );
+    CHECK( t, no_bg_js.find( "\"p4_vec_bg\":null" ) != std::string::npos );
 
     // Reject missing or malformed provenance fail-closed.
     ClipDumpRecord bad_rec = rec;

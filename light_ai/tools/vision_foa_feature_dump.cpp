@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -355,9 +356,12 @@ Status pool_offline_p4_bin( const DumpCliOptions& opts, const ClipFoaSummary& su
     const Status s1 = light_ai::tools::roi_avg_pool_l2( fm, sum.foa_bbox, p4_foa );
     if ( !s1.ok() )
         return s1;
-    const Status s2 = light_ai::tools::roi_avg_pool_l2( fm, sum.bg_random_bbox, p4_bg );
-    if ( !s2.ok() )
-        return s2;
+    if ( sum.bg_disjoint )
+    {
+        const Status s2 = light_ai::tools::roi_avg_pool_l2( fm, sum.bg_random_bbox, p4_bg );
+        if ( !s2.ok() )
+            return s2;
+    }
     rec.p4_vec_foa = std::move( p4_foa );
     rec.p4_vec_bg = std::move( p4_bg );
     return {};
@@ -471,8 +475,13 @@ Status drain_av_y8_frames( AVCodecContext* const cctx,
                            const uint32_t max_frames,
                            DecodedClip& clip )
 {
-    while ( clip.y8_frames.size() < max_frames && avcodec_receive_frame( cctx, frm ) == 0 )
+    while ( clip.y8_frames.size() < max_frames )
     {
+        const int rret = avcodec_receive_frame( cctx, frm );
+        if ( rret == AVERROR( EAGAIN ) || rret == AVERROR_EOF )
+            return {};
+        if ( rret < 0 )
+            return make_status( Errc::Failed, "avcodec_receive_frame failed during Y8 decode" );
         if ( clip.y8_frames.empty() )
         {
             clip.width = frm->width;
@@ -497,8 +506,13 @@ Status drain_av_target_keyframe( AVCodecContext* const cctx,
                                  std::vector<uint8_t>& rgb_out,
                                  LbGeom& lb_out )
 {
-    while ( !io_found && avcodec_receive_frame( cctx, frm ) == 0 )
+    while ( !io_found )
     {
+        const int rret = avcodec_receive_frame( cctx, frm );
+        if ( rret == AVERROR( EAGAIN ) || rret == AVERROR_EOF )
+            return {};
+        if ( rret < 0 )
+            return make_status( Errc::Failed, "avcodec_receive_frame failed on keyframe pass" );
         if ( io_seen == target_idx )
         {
             const Status kst = convert_av_keyframe_640( frm, rgb_out, lb_out );
@@ -509,6 +523,16 @@ Status drain_av_target_keyframe( AVCodecContext* const cctx,
         }
         ++io_seen;
     }
+    return {};
+}
+
+Status send_av_packet_checked( AVCodecContext* const cctx, const AVPacket* const pkt, const char* const stage )
+{
+    const int sret = avcodec_send_packet( cctx, pkt );
+    if ( pkt == nullptr && sret == AVERROR_EOF )
+        return {};
+    if ( sret < 0 )
+        return make_status( Errc::Failed, stage );
     return {};
 }
 
@@ -540,18 +564,33 @@ Status extract_video_keyframe_rgb640_av( const std::string& path,
 
     uint32_t seen = 0u;
     bool found = false;
-    while ( !found && av_read_frame( fmt.ptr, pkt.ptr ) >= 0 )
+    bool eof = false;
+    while ( !found && !eof )
     {
+        const int rret = av_read_frame( fmt.ptr, pkt.ptr );
+        if ( rret == AVERROR_EOF )
+        {
+            eof = true;
+            continue;
+        }
+        if ( rret < 0 )
+            return make_status( Errc::Failed, "av_read_frame failed on keyframe pass" );
         Status dst {};
-        if ( pkt.ptr->stream_index == stream_idx && avcodec_send_packet( cctx.ptr, pkt.ptr ) == 0 )
-            dst = drain_av_target_keyframe( cctx.ptr, frm.ptr, target_idx, seen, found, rgb_out, lb_out );
+        if ( pkt.ptr->stream_index == stream_idx )
+        {
+            dst = send_av_packet_checked( cctx.ptr, pkt.ptr, "avcodec_send_packet failed on keyframe pass" );
+            if ( dst.ok() )
+                dst = drain_av_target_keyframe( cctx.ptr, frm.ptr, target_idx, seen, found, rgb_out, lb_out );
+        }
         av_packet_unref( pkt.ptr );
         if ( !dst.ok() )
             return dst;
     }
     if ( !found )
     {
-        (void)avcodec_send_packet( cctx.ptr, nullptr );
+        const Status sst = send_av_packet_checked( cctx.ptr, nullptr, "avcodec_send_packet(flush) failed on keyframe pass" );
+        if ( !sst.ok() )
+            return sst;
         const Status fst = drain_av_target_keyframe( cctx.ptr, frm.ptr, target_idx, seen, found, rgb_out, lb_out );
         if ( !fst.ok() )
             return fst;
@@ -561,9 +600,12 @@ Status extract_video_keyframe_rgb640_av( const std::string& path,
     return {};
 }
 
-Status decode_video_clip_av( const std::string& path, const uint32_t max_frames, DecodedClip& out )
+Status open_av_video_decoder( const std::string& path,
+                              AvFormatGuard& fmt,
+                              AvCodecCtxGuard& cctx,
+                              int& out_stream_idx,
+                              float& out_fps )
 {
-    AvFormatGuard fmt {};
     if ( avformat_open_input( &fmt.ptr, path.c_str(), nullptr, nullptr ) < 0 )
         return make_status( Errc::Failed, "avformat_open_input failed" );
     if ( avformat_find_stream_info( fmt.ptr, nullptr ) < 0 )
@@ -573,34 +615,60 @@ Status decode_video_clip_av( const std::string& path, const uint32_t max_frames,
         return make_status( Errc::Invalid, "no video stream in clip" );
     const AVStream* const st = fmt.ptr->streams[stream_idx];
     const AVCodec* const codec = avcodec_find_decoder( st->codecpar->codec_id );
-    AvCodecCtxGuard cctx( ( codec != nullptr ) ? avcodec_alloc_context3( codec ) : nullptr );
+    cctx.ptr = ( codec != nullptr ) ? avcodec_alloc_context3( codec ) : nullptr;
     if ( cctx.ptr == nullptr || avcodec_parameters_to_context( cctx.ptr, st->codecpar ) < 0 ||
          avcodec_open2( cctx.ptr, codec, nullptr ) < 0 )
     {
         return make_status( Errc::Failed, "avcodec_open2 failed" );
     }
+    out_stream_idx = stream_idx;
+    out_fps = ( st->avg_frame_rate.den > 0 && st->avg_frame_rate.num > 0 )
+                  ? static_cast<float>( av_q2d( st->avg_frame_rate ) )
+                  : 30.0f;
+    return {};
+}
+
+Status decode_video_clip_av( const std::string& path, const uint32_t max_frames, DecodedClip& out )
+{
+    AvFormatGuard fmt {};
+    AvCodecCtxGuard cctx( nullptr );
+    int stream_idx = -1;
+    DecodedClip clip {};
+    const Status ost = open_av_video_decoder( path, fmt, cctx, stream_idx, clip.fps );
+    if ( !ost.ok() )
+        return ost;
 
     AvPacketGuard pkt {};
     AvFrameGuard frm {};
     if ( pkt.ptr == nullptr || frm.ptr == nullptr )
         return make_status( Errc::Failed, "failed to allocate AVPacket or AVFrame" );
-
-    DecodedClip clip {};
-    clip.fps = ( st->avg_frame_rate.den > 0 && st->avg_frame_rate.num > 0 )
-                   ? static_cast<float>( av_q2d( st->avg_frame_rate ) )
-                   : 30.0f;
-    while ( clip.y8_frames.size() < max_frames && av_read_frame( fmt.ptr, pkt.ptr ) >= 0 )
+    bool eof = false;
+    while ( clip.y8_frames.size() < max_frames && !eof )
     {
+        const int rret = av_read_frame( fmt.ptr, pkt.ptr );
+        if ( rret == AVERROR_EOF )
+        {
+            eof = true;
+            continue;
+        }
+        if ( rret < 0 )
+            return make_status( Errc::Failed, "av_read_frame failed during Y8 decode" );
         Status dst {};
-        if ( pkt.ptr->stream_index == stream_idx && avcodec_send_packet( cctx.ptr, pkt.ptr ) == 0 )
-            dst = drain_av_y8_frames( cctx.ptr, frm.ptr, max_frames, clip );
+        if ( pkt.ptr->stream_index == stream_idx )
+        {
+            dst = send_av_packet_checked( cctx.ptr, pkt.ptr, "avcodec_send_packet failed during Y8 decode" );
+            if ( dst.ok() )
+                dst = drain_av_y8_frames( cctx.ptr, frm.ptr, max_frames, clip );
+        }
         av_packet_unref( pkt.ptr );
         if ( !dst.ok() )
             return dst;
     }
     if ( clip.y8_frames.size() < max_frames )
     {
-        (void)avcodec_send_packet( cctx.ptr, nullptr );
+        const Status sst = send_av_packet_checked( cctx.ptr, nullptr, "avcodec_send_packet(flush) failed during Y8 decode" );
+        if ( !sst.ok() )
+            return sst;
         const Status fst = drain_av_y8_frames( cctx.ptr, frm.ptr, max_frames, clip );
         if ( !fst.ok() )
             return fst;
@@ -674,6 +742,7 @@ Status pool_rknn_output_pair( RknnEngine& eng,
                               const int out_idx_signed,
                               const NormBBox& lb_foa_bbox,
                               const NormBBox& lb_bg_bbox,
+                              const bool pool_bg,
                               std::vector<float>& foa_out,
                               std::vector<float>& bg_out )
 {
@@ -693,11 +762,57 @@ Status pool_rknn_output_pair( RknnEngine& eng,
     const Status pf = light_ai::tools::roi_avg_pool_l2( fm_view, lb_foa_bbox, tmp_foa );
     if ( !pf.ok() )
         return pf;
-    const Status pb = light_ai::tools::roi_avg_pool_l2( fm_view, lb_bg_bbox, tmp_bg );
-    if ( !pb.ok() )
-        return pb;
+    if ( pool_bg )
+    {
+        const Status pb = light_ai::tools::roi_avg_pool_l2( fm_view, lb_bg_bbox, tmp_bg );
+        if ( !pb.ok() )
+            return pb;
+    }
     foa_out = std::move( tmp_foa );
     bg_out = std::move( tmp_bg );
+    return {};
+}
+
+Status pool_rknn_p4_p5( RknnEngine& eng,
+                        const DumpCliOptions& opts,
+                        const LbGeom& keyframe_lb,
+                        const ClipFoaSummary& sum,
+                        ClipDumpRecord& rec )
+{
+    const NormBBox lb_foa = light_ai::tools::src_norm_to_letterbox_norm( sum.foa_bbox, keyframe_lb, 640, 640 );
+    const NormBBox lb_bg = sum.bg_disjoint
+                               ? light_ai::tools::src_norm_to_letterbox_norm( sum.bg_random_bbox, keyframe_lb, 640, 640 )
+                               : NormBBox { 0.0f, 0.0f, 0.0f, 0.0f };
+    std::vector<float> p4_foa;
+    std::vector<float> p4_bg;
+    const Status s4 = pool_rknn_output_pair( eng, opts.p4_output_idx, lb_foa, lb_bg, sum.bg_disjoint, p4_foa, p4_bg );
+    if ( !s4.ok() )
+        return s4;
+
+    std::vector<float> p4p5_foa;
+    std::vector<float> p4p5_bg;
+    if ( opts.p5_output_idx >= 0 )
+    {
+        std::vector<float> p5_foa;
+        std::vector<float> p5_bg;
+        const Status s5 =
+            pool_rknn_output_pair( eng, opts.p5_output_idx, lb_foa, lb_bg, sum.bg_disjoint, p5_foa, p5_bg );
+        if ( !s5.ok() )
+            return s5;
+        const Status cf = light_ai::tools::concat_and_l2_norm( p4_foa, p5_foa, p4p5_foa );
+        if ( !cf.ok() )
+            return cf;
+        if ( sum.bg_disjoint )
+        {
+            const Status cb = light_ai::tools::concat_and_l2_norm( p4_bg, p5_bg, p4p5_bg );
+            if ( !cb.ok() )
+                return cb;
+        }
+    }
+    rec.p4_vec_foa = std::move( p4_foa );
+    rec.p4_vec_bg = std::move( p4_bg );
+    rec.p4p5_vec_foa = std::move( p4p5_foa );
+    rec.p4p5_vec_bg = std::move( p4p5_bg );
     return {};
 }
 
@@ -722,44 +837,15 @@ Status run_rknn_feature_extraction( const DumpCliOptions& opts,
         if ( !ist.ok() )
             return ist;
         const TensorRef in_ref = eng.input_tensor( 0 );
-        if ( in_ref.data == nullptr || in_ref.size == 0u || rgb640.size() < in_ref.size )
+        constexpr std::size_t expected_rgb640_bytes = 640u * 640u * 3u;
+        if ( in_ref.data == nullptr || in_ref.size != expected_rgb640_bytes || rgb640.size() != in_ref.size )
             return make_status( Errc::Invalid, "RKNN input tensor size mismatch with 640x640 RGB888" );
         std::memcpy( in_ref.data, rgb640.data(), in_ref.size );
         eng.sync_input_to_device( 0 );
         const Status rst = eng.run();
         if ( !rst.ok() )
             return rst;
-
-        const NormBBox lb_foa = light_ai::tools::src_norm_to_letterbox_norm( sum.foa_bbox, keyframe_lb, 640, 640 );
-        const NormBBox lb_bg =
-            light_ai::tools::src_norm_to_letterbox_norm( sum.bg_random_bbox, keyframe_lb, 640, 640 );
-        std::vector<float> p4_foa;
-        std::vector<float> p4_bg;
-        const Status s4 = pool_rknn_output_pair( eng, opts.p4_output_idx, lb_foa, lb_bg, p4_foa, p4_bg );
-        if ( !s4.ok() )
-            return s4;
-
-        std::vector<float> p4p5_foa;
-        std::vector<float> p4p5_bg;
-        if ( opts.p5_output_idx >= 0 )
-        {
-            std::vector<float> p5_foa;
-            std::vector<float> p5_bg;
-            const Status s5 = pool_rknn_output_pair( eng, opts.p5_output_idx, lb_foa, lb_bg, p5_foa, p5_bg );
-            if ( !s5.ok() )
-                return s5;
-            const Status cf = light_ai::tools::concat_and_l2_norm( p4_foa, p5_foa, p4p5_foa );
-            if ( !cf.ok() )
-                return cf;
-            const Status cb = light_ai::tools::concat_and_l2_norm( p4_bg, p5_bg, p4p5_bg );
-            if ( !cb.ok() )
-                return cb;
-        }
-        rec.p4_vec_foa = std::move( p4_foa );
-        rec.p4_vec_bg = std::move( p4_bg );
-        rec.p4p5_vec_foa = std::move( p4p5_foa );
-        rec.p4p5_vec_bg = std::move( p4p5_bg );
-        return {};
+        return pool_rknn_p4_p5( eng, opts, keyframe_lb, sum, rec );
     }
     catch ( const std::runtime_error& e )
     {
@@ -768,24 +854,48 @@ Status run_rknn_feature_extraction( const DumpCliOptions& opts,
 }
 #endif
 
-Status execute_dump( const DumpCliOptions& opts, const Log& log )
+Status write_json_atomic( const std::string& out_json_path, const std::string& json_text )
 {
-    std::vector<std::vector<uint8_t>> y8_frames;
-    std::vector<uint8_t> keyframe_rgb640;
-    LbGeom keyframe_lb { 0, 0, 640, 640 };
-    uint32_t keyframe_idx = 0u;
-    ClipFoaConfig fcfg {};
-    fcfg.src_w = static_cast<int>( opts.width );
-    fcfg.src_h = static_cast<int>( opts.height );
-    fcfg.fps = opts.meta.fps;
-    fcfg.bg_seed = opts.bg_seed;
+    const std::filesystem::path out_path( out_json_path );
+    const std::filesystem::path tmp_path( out_json_path + ".tmp" );
+    std::error_code rm_ec {};
+    {
+        std::ofstream ofs( tmp_path, std::ios::binary | std::ios::trunc );
+        if ( !ofs )
+            return make_status( Errc::Failed, "failed to open temporary --out-json" );
+        ofs << json_text;
+        ofs.flush();
+        ofs.close();
+        if ( !ofs )
+        {
+            std::filesystem::remove( tmp_path, rm_ec );
+            return make_status( Errc::Failed, "failed to flush/close temporary --out-json" );
+        }
+    }
+    std::error_code ren_ec {};
+    std::filesystem::rename( tmp_path, out_path, ren_ec );
+    if ( ren_ec )
+    {
+        std::filesystem::remove( tmp_path, rm_ec );
+        return make_status( Errc::Failed, "failed to atomically rename temporary --out-json" );
+    }
+    return {};
+}
 
+Status load_dump_input_frames( const DumpCliOptions& opts,
+                               ClipFoaConfig& fcfg,
+                               std::vector<std::vector<uint8_t>>& y8_frames,
+                               std::vector<uint8_t>& keyframe_rgb640,
+                               LbGeom& keyframe_lb,
+                               uint32_t& keyframe_idx )
+{
     if ( !opts.y8_path.empty() )
     {
         const Status st = load_y8_frames_from_file( opts.y8_path, opts.width, opts.height, opts.max_frames, y8_frames );
         if ( !st.ok() )
             return st;
         keyframe_idx = light_ai::tools::select_keyframe_index( y8_frames.size() );
+        return {};
     }
 #ifdef LIGHT_AI_HAS_AV
     if ( !opts.video_path.empty() )
@@ -801,11 +911,33 @@ Status execute_dump( const DumpCliOptions& opts, const Log& log )
         keyframe_rgb640 = std::move( clip.keyframe_rgb640 );
         keyframe_lb = clip.keyframe_lb;
         keyframe_idx = clip.keyframe_idx;
+        return {};
     }
 #else
+    static_cast<void>( fcfg );
+    static_cast<void>( keyframe_rgb640 );
+    static_cast<void>( keyframe_lb );
     if ( !opts.video_path.empty() )
         return make_status( Errc::Unsupported, "built without LIGHT_AI_HAS_AV; use --y8-in on host" );
 #endif
+    return {};
+}
+
+Status execute_dump( const DumpCliOptions& opts, const Log& log )
+{
+    std::vector<std::vector<uint8_t>> y8_frames;
+    std::vector<uint8_t> keyframe_rgb640;
+    LbGeom keyframe_lb { 0, 640, 0, 640 };
+    uint32_t keyframe_idx = 0u;
+    ClipFoaConfig fcfg {};
+    fcfg.src_w = static_cast<int>( opts.width );
+    fcfg.src_h = static_cast<int>( opts.height );
+    fcfg.fps = opts.meta.fps;
+    fcfg.bg_seed = opts.bg_seed;
+
+    const Status lst = load_dump_input_frames( opts, fcfg, y8_frames, keyframe_rgb640, keyframe_lb, keyframe_idx );
+    if ( !lst.ok() )
+        return lst;
 
     ClipFoaSummary sum {};
     const Status fst = light_ai::tools::run_real_foa_on_y8_sequence( y8_frames, fcfg, keyframe_idx, sum );
@@ -825,6 +957,8 @@ Status execute_dump( const DumpCliOptions& opts, const Log& log )
     rec.num_frames = sum.total_frames;
     rec.fps = fcfg.fps;
     rec.foa_fallback_full = sum.foa_fallback_full;
+    rec.bg_disjoint = sum.bg_disjoint;
+    rec.bg_foa_iou = sum.bg_foa_iou;
     rec.foa_bbox = sum.foa_bbox;
     rec.bg_random_bbox = sum.bg_random_bbox;
     rec.foa_bbox_area = sum.foa_bbox_area;
@@ -853,15 +987,7 @@ Status execute_dump( const DumpCliOptions& opts, const Log& log )
     const Status jst = light_ai::tools::format_sample_record_json( rec, json_text );
     if ( !jst.ok() )
         return jst;
-    std::ofstream ofs( opts.out_json_path );
-    if ( !ofs )
-        return make_status( Errc::Failed, "failed to open --out-json" );
-    ofs << json_text;
-    ofs.flush();
-    ofs.close();
-    if ( !ofs )
-        return make_status( Errc::Failed, "failed to flush/close --out-json" );
-    return {};
+    return write_json_atomic( opts.out_json_path, json_text );
 }
 
 }  // namespace
