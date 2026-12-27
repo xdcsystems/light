@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""PR-SPEECH-00c (fix3): Experiment C Russian speech hearing benchmark harness.
+"""PR-SPEECH-00c (fix5): Experiment C Russian speech hearing benchmark harness.
 
 Implements Entry 096 + Entry 104 Section V + Entry 105 Section V contract:
   - Entry 096 thresholds:
@@ -28,6 +28,7 @@ Implements Entry 096 + Entry 104 Section V + Entry 105 Section V contract:
 from __future__ import annotations
 
 import argparse
+from array import array
 import csv
 from dataclasses import dataclass
 import hashlib
@@ -38,7 +39,7 @@ import random
 import statistics
 import struct
 import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, TextIO, Tuple
 import wave
 
 
@@ -226,7 +227,7 @@ class UtteranceItem:
 class SslFeatureBundle:
     """Loaded precomputed SSL features with provenance metadata."""
 
-    frames_by_utt: Dict[str, List[List[float]]]
+    frames_by_utt: Dict[str, Sequence[Sequence[float]]]
     sha256: str
     model_rev: str
     layer_idx: int
@@ -666,13 +667,14 @@ def _build_projection_matrix(in_dim: int, out_dim: int, seed: int) -> List[List[
     return matrix
 
 
+DEFAULT_MIN_STD = 1e-6
 DEFAULT_REL_STD_FLOOR = 0.05
 
 
 def fit_train_channel_stats(
     items: Sequence[UtteranceItem],
     frames_by_utt: Dict[str, Sequence[Sequence[float]]],
-    min_std: float = 1e-6,
+    min_std: float = DEFAULT_MIN_STD,
     rel_std_floor: float = DEFAULT_REL_STD_FLOOR,
 ) -> Tuple[List[float], List[float]]:
     """Fits per-channel mean and std strictly on split=='train' frames (zero held-out leakage)."""
@@ -713,6 +715,12 @@ def fit_train_channel_stats(
                 sq_diffs[d] += diff * diff
     raw_stds = [math.sqrt(sq * inv_n) for sq in sq_diffs]
     median_std = statistics.median(raw_stds) if raw_stds else 0.0
+    if median_std <= min_std:
+        print(
+            f"warning: median train channel std is near zero ({median_std:.3e}); "
+            f"using min_std floor ({min_std:.3e})",
+            file=sys.stderr,
+        )
     std_floor = max(min_std, rel_std_floor * median_std)
     stds = [max(std_floor, sd) for sd in raw_stds]
     return means, stds
@@ -1297,20 +1305,132 @@ def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+class _JsonWindow:
+    """Reads one JSON file piece by piece and decodes a single value at a time."""
+
+    # One utterance takes a few MB; a longer value is a broken file, not a reason to read all of it into memory.
+    MAX_VALUE_CHARS = 1 << 28
+    # The end of a piece can cut a number, a literal or an escape, all far shorter than this.
+    CUT_TOKEN_CHARS = 64
+
+    def __init__(self, stream: TextIO, chunk_chars: int) -> None:
+        if chunk_chars < 1:
+            raise ValueError(f"chunk_chars must be positive, got {chunk_chars}")
+        self._stream = stream
+        self._chunk_chars = chunk_chars
+        self._text = ""
+        self._pos = 0
+        self._eof = False
+        self._decoder = json.JSONDecoder(
+            parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_json_keys
+        )
+
+    def _read_more(self) -> None:
+        # At least doubles the unread text, so a long value is retried only a few times.
+        chunk = self._stream.read(max(self._chunk_chars, len(self._text) - self._pos))
+        self._eof = not chunk
+        self._text = self._text[self._pos :] + chunk
+        self._pos = 0
+
+    def peek(self) -> str:
+        """Next character that is not white space, or an empty string at the end of the file."""
+        while True:
+            while self._pos < len(self._text) and self._text[self._pos] in " \t\r\n":
+                self._pos += 1
+            if self._pos < len(self._text) or self._eof:
+                return self._text[self._pos : self._pos + 1]
+            self._read_more()
+
+    def take(self, expected: str) -> None:
+        found = self.peek()
+        if found != expected:
+            raise ValueError(f"malformed JSON: expected {expected!r}, found {found!r}")
+        self._pos += 1
+
+    def value(self) -> Any:
+        self.peek()
+        while True:
+            try:
+                result, end = self._decoder.raw_decode(self._text, self._pos)
+                if end + 2 < len(self._text) or self._eof:
+                    self._pos = end
+                    return result
+                # Too close to the end of the piece: '1' could be the start of '12', '1.5' or '1e-5'.
+            except json.JSONDecodeError as exc:
+                cut = exc.msg.startswith("Unterminated string") or exc.pos + self.CUT_TOKEN_CHARS >= len(self._text)
+                if self._eof or not cut:
+                    raise
+            except RecursionError as exc:
+                raise ValueError("malformed JSON: nested too deeply") from exc
+            if len(self._text) - self._pos > self.MAX_VALUE_CHARS:
+                raise ValueError(f"malformed JSON: a value is longer than {self.MAX_VALUE_CHARS} characters")
+            self._read_more()
+
+
+def _iter_top_level_json_items(path: Path, chunk_chars: int = 1 << 24) -> Iterator[Tuple[str, Any]]:
+    """Yields (key, value) of the top-level JSON object of a file.
+
+    json.loads() of a whole feature file keeps every number as a Python object (over 2 GB for 1000 utterances).
+    """
+    with path.open("r", encoding="utf-8") as stream:
+        window = _JsonWindow(stream, chunk_chars)
+        window.take("{")
+        seen: Set[str] = set()
+        while window.peek() != "}" or seen:
+            if window.peek() != '"':
+                raise ValueError(f"malformed JSON: expected a key, found {window.peek()!r}")
+            key = window.value()
+            if key in seen:
+                raise ValueError(f"duplicate JSON key: {key}")
+            seen.add(key)
+            window.take(":")
+            value = window.value()
+            if window.peek() not in (",", "}"):
+                raise ValueError(f"malformed JSON after the value of {key}")
+            yield key, value
+            if window.peek() == "}":
+                break
+            window.take(",")
+        window.take("}")
+        if window.peek():
+            raise ValueError("malformed JSON: extra data after the object")
+
+
+def _parse_ssl_utterance(utt_id: str, seq: Any, features_json: Path) -> List[Sequence[float]]:
+    """Checks every number of one utterance and packs each frame into a compact array of doubles."""
+    if not utt_id.strip():
+        raise ValueError(f"invalid utt_id key in {features_json}")
+    if not isinstance(seq, list) or not seq:
+        raise ValueError(f"invalid frame sequence for {utt_id} in {features_json}")
+    parsed_seq: List[Sequence[float]] = []
+    for frame in seq:
+        if not isinstance(frame, list) or not frame:
+            raise ValueError(f"invalid frame entry for {utt_id} in {features_json}")
+        for x in frame:
+            if isinstance(x, bool) or not isinstance(x, (int, float)):
+                raise ValueError(f"non-numeric SSL feature for {utt_id} in {features_json}")
+            if not -sys.float_info.max <= x <= sys.float_info.max:
+                raise ValueError(f"non-finite SSL feature for {utt_id} in {features_json}")
+        parsed_seq.append(array("d", frame))
+    return parsed_seq
+
+
 def load_precomputed_ssl_features(features_json: Path) -> SslFeatureBundle:
     """Loads and validates precomputed SSL features + provenance metadata."""
     _validate_no_nul(str(features_json), "features_json")
     digest = sha256_file(features_json)
-    raw_text = features_json.read_text(encoding="utf-8")
-    data = json.loads(
-        raw_text,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_json_keys,
-    )
-    if not isinstance(data, dict) or not data:
-        raise ValueError(f"expected non-empty JSON object in {features_json}")
+    meta: Any = None
+    out: Dict[str, Sequence[Sequence[float]]] = {}
+    width = 0
+    for key, value in _iter_top_level_json_items(features_json):
+        if key == "_meta":
+            meta = value
+            continue
+        out[key] = _parse_ssl_utterance(key, value, features_json)
+        width = width or len(out[key][0])
+        if any(len(frame) != width for frame in out[key]):
+            raise ValueError(f"frames of different width for {key} in {features_json}")
 
-    meta = data.get("_meta")
     model_rev = "unspecified"
     layer_idx = -1
     sample_rate_hz = DEFAULT_SAMPLE_RATE
@@ -1340,28 +1460,6 @@ def load_precomputed_ssl_features(features_json: Path) -> SslFeatureBundle:
             if sample_rate_hz != DEFAULT_SAMPLE_RATE:
                 raise ValueError(f"SSL feature sample_rate_hz={sample_rate_hz} != 16000 in {features_json}")
 
-    out: Dict[str, List[List[float]]] = {}
-    for utt_id, seq in data.items():
-        if utt_id == "_meta":
-            continue
-        if not isinstance(utt_id, str) or not utt_id.strip():
-            raise ValueError(f"invalid utt_id key in {features_json}")
-        if not isinstance(seq, list) or not seq:
-            raise ValueError(f"invalid frame sequence for {utt_id} in {features_json}")
-        parsed_seq: List[List[float]] = []
-        for frame in seq:
-            if not isinstance(frame, list) or not frame:
-                raise ValueError(f"invalid frame entry for {utt_id} in {features_json}")
-            vals: List[float] = []
-            for x in frame:
-                if isinstance(x, bool) or not isinstance(x, (int, float)):
-                    raise ValueError(f"non-numeric SSL feature for {utt_id} in {features_json}")
-                v = float(x)
-                if not math.isfinite(v):
-                    raise ValueError(f"non-finite SSL feature for {utt_id} in {features_json}")
-                vals.append(v)
-            parsed_seq.append(vals)
-        out[utt_id] = parsed_seq
     if not out:
         raise ValueError(f"no utterance features found in {features_json}")
     return SslFeatureBundle(
@@ -1454,7 +1552,36 @@ def run_benchmark(
             )
             mel_cache[it.utt_id] = extract_log_mel_frames(samples, sample_rate=sr)
 
+    def _make_skipped_row(row_spec: EncoderSpec, reason: str) -> Dict[str, Any]:
+        return {
+            "encoder": row_spec.name,
+            "backend": row_spec.backend,
+            "is_binary_sdr": row_spec.is_binary_sdr,
+            "decisive_row": row_spec.decisive_row,
+            "hf_model_id": row_spec.hf_model_id,
+            "license_spdx": row_spec.license_spdx,
+            "commercial_ok": row_spec.commercial_ok,
+            "reference_only": row_spec.reference_only,
+            "uses_text_labels": row_spec.uses_text_labels,
+            "license_note": row_spec.license_note,
+            "comparison_rule": COMPARISON_RULE_ID,
+            "skipped": True,
+            "skip_reason": reason,
+            "contract_complete": False,
+            "incomplete_reasons": [reason],
+            "top1_accuracy_mean": None,
+            "top1_accuracy_std": None,
+            "jaccard_same_mean": None,
+            "jaccard_diff_mean": None,
+            "sdr_gap_mean": None,
+            "min_speaker_acc_mean": None,
+            "shuffled_label_top1_mean": None,
+            "shuffled_frames_top1_mean": None,
+            "verdict": "SKIPPED",
+        }
+
     ssl_bundles: Dict[str, SslFeatureBundle] = {}
+    failed_optional_ssl: Dict[str, str] = {}
     ssl_provenance: Dict[str, Dict[str, Any]] = {}
     proj_cache: Dict[Tuple[int, int], List[List[float]]] = {}
 
@@ -1484,10 +1611,14 @@ def run_benchmark(
                 frames_by_seed[seed] = {it.utt_id: enc_imp.encode_mel_frames(mel_cache[it.utt_id]) for it in items}
         else:
             ssl_key = spec.ssl_source_key
+            is_optional_ref = spec.reference_only and not spec.decisive_row
+            if is_optional_ref and ssl_key in failed_optional_ssl:
+                rows.append(_make_skipped_row(spec, failed_optional_ssl[ssl_key]))
+                continue
             if ssl_key not in ssl_bundles:
                 missing_ref_reason: Optional[str] = None
                 if resolved_ssl_dir is None:
-                    if spec.reference_only and not spec.decisive_row:
+                    if is_optional_ref:
                         missing_ref_reason = f"optional reference_only SSL dir not provided ({ssl_key}.json)"
                     else:
                         raise ValueError(f"encoder '{enc_name}' requires --ssl-features-dir containing {ssl_key}.json")
@@ -1496,33 +1627,23 @@ def run_benchmark(
                     if not feat_path.is_relative_to(resolved_ssl_dir):
                         raise ValueError(f"SSL feature path escapes ssl_features_dir: {feat_path}")
                     if not feat_path.is_file():
-                        if spec.reference_only and not spec.decisive_row:
+                        if is_optional_ref:
                             missing_ref_reason = f"optional reference_only SSL features unavailable: {ssl_key}.json"
                         else:
                             raise FileNotFoundError(f"precomputed SSL features missing: {feat_path}")
                 if missing_ref_reason is not None:
-                    rows.append(
-                        {
-                            "encoder": spec.name,
-                            "backend": spec.backend,
-                            "is_binary_sdr": spec.is_binary_sdr,
-                            "decisive_row": spec.decisive_row,
-                            "hf_model_id": spec.hf_model_id,
-                            "license_spdx": spec.license_spdx,
-                            "commercial_ok": spec.commercial_ok,
-                            "reference_only": spec.reference_only,
-                            "uses_text_labels": spec.uses_text_labels,
-                            "license_note": spec.license_note,
-                            "comparison_rule": COMPARISON_RULE_ID,
-                            "skipped": True,
-                            "skip_reason": missing_ref_reason,
-                            "contract_complete": False,
-                            "incomplete_reasons": [],
-                            "verdict": "SKIPPED",
-                        }
-                    )
+                    failed_optional_ssl[ssl_key] = missing_ref_reason
+                    rows.append(_make_skipped_row(spec, missing_ref_reason))
                     continue
-                bundle = load_precomputed_ssl_features(feat_path)
+                try:
+                    bundle = load_precomputed_ssl_features(feat_path)
+                except (OSError, ValueError) as exc:
+                    if is_optional_ref:
+                        reason = f"optional reference_only SSL features unreadable: {ssl_key}.json ({exc})"
+                        failed_optional_ssl[ssl_key] = reason
+                        rows.append(_make_skipped_row(spec, reason))
+                        continue
+                    raise
                 ssl_bundles[ssl_key] = bundle
                 ssl_provenance[f"{ssl_key}.json"] = {
                     "sha256": bundle.sha256,
@@ -1538,25 +1659,36 @@ def run_benchmark(
                 extra_incomplete.append(
                     f"missing SSL _meta fields in {ssl_key}.json: {','.join(bundle.meta_missing_fields)}"
                 )
-            if spec.is_binary_sdr:
-                if ssl_key not in ssl_train_stats:
-                    ssl_train_stats[ssl_key] = fit_train_channel_stats(items, raw_frames)
-                c_mean, c_std = ssl_train_stats[ssl_key]
-                for seed in cfg.seeds:
-                    frames_by_seed[seed] = {
-                        it.utt_id: project_frames_to_sdr256(
-                            raw_frames[it.utt_id],
-                            seed=seed,
-                            k_active=DEFAULT_SDR_K,
-                            proj_cache=proj_cache,
-                            channel_mean=c_mean,
-                            channel_std=c_std,
-                        )
-                        for it in items
-                    }
-            else:
-                for seed in cfg.seeds:
-                    frames_by_seed[seed] = raw_frames
+            try:
+                if spec.is_binary_sdr:
+                    if ssl_key not in ssl_train_stats:
+                        ssl_train_stats[ssl_key] = fit_train_channel_stats(items, raw_frames)
+                    c_mean, c_std = ssl_train_stats[ssl_key]
+                    for seed in cfg.seeds:
+                        frames_by_seed[seed] = {
+                            it.utt_id: project_frames_to_sdr256(
+                                raw_frames[it.utt_id],
+                                seed=seed,
+                                k_active=DEFAULT_SDR_K,
+                                proj_cache=proj_cache,
+                                channel_mean=c_mean,
+                                channel_std=c_std,
+                            )
+                            for it in items
+                        }
+                else:
+                    missing_utts = [it.utt_id for it in items if it.utt_id not in raw_frames]
+                    if missing_utts:
+                        raise KeyError(f"missing utterance frames: {missing_utts[0]}")
+                    for seed in cfg.seeds:
+                        frames_by_seed[seed] = raw_frames
+            except (KeyError, ValueError) as exc:
+                if is_optional_ref:
+                    reason = f"optional reference_only SSL features malformed: {ssl_key}.json ({exc})"
+                    failed_optional_ssl[ssl_key] = reason
+                    rows.append(_make_skipped_row(spec, reason))
+                    continue
+                raise
 
         rows.append(
             evaluate_encoder_multiseed(
@@ -1614,6 +1746,8 @@ def run_benchmark(
         "incomplete_reasons": experiment_incomplete_reasons,
         "comparison_rule": COMPARISON_RULE_ID,
         "channel_standardization": "train_only_zscore",
+        "rel_std_floor": DEFAULT_REL_STD_FLOOR,
+        "min_std": DEFAULT_MIN_STD,
         "sample_rate_hz": cfg.required_sample_rate_hz,
         "seeds": [f"0x{s:016x}" for s in cfg.seeds],
         "manifest_sha256": manifest_sha256,
@@ -1826,7 +1960,7 @@ def run_positive_negative_self_check(cfg: Optional[BenchConfig] = None) -> Dict[
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="PR-SPEECH-00c (fix3): Experiment C Russian speech hearing benchmark."
+        description="PR-SPEECH-00c: Experiment C Russian speech hearing benchmark."
     )
     parser.add_argument("--manifest", type=Path, default=None, help="Path to CSV manifest.")
     parser.add_argument(
