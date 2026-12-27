@@ -1323,6 +1323,13 @@ bool should_bypass_silent_ref( VoiceS2sContext& ctx, const bool is_zero_ref, con
     return !speaking && ( ctx.aec_sync.consec_zero_ref_frames >= kAecSilentRefBypassFrames );
 }
 
+bool bypass_voice_aec_frame( VoiceS2sContext& ctx, const bool raw_vad, bool& out_clean_vad_active ) noexcept
+{
+    ++ctx.aec_frames_bypassed;
+    out_clean_vad_active = raw_vad;
+    return false;
+}
+
 bool process_voice_aec_frame( VoiceS2sContext& ctx,
                               const VoiceDaemonConfig& cfg,
                               AudioFrame& frame,
@@ -1339,21 +1346,13 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
     ctx.barge_in.last_ref_rms = 0.0f;
 
     if ( !ctx.active || !ctx.aec.initialized() || frame.sample_count != kAudioFrameSamples )
-    {
-        ++ctx.aec_frames_bypassed;
-        out_clean_vad_active = raw_vad;
-        return false;
-    }
+        return bypass_voice_aec_frame( ctx, raw_vad, out_clean_vad_active );
 
     PlaybackTimingSnapshot pb_snap {};
     const std::size_t ring_frames = sync_aec_discontinuities( ctx, frame, pb_snap );
     update_aec_subframe_lag( ctx, frame, pb_snap, ring_frames );
     if ( is_stale_post_resync_mic_frame( ctx, frame, pb_snap ) )
-    {
-        ++ctx.aec_frames_bypassed;
-        out_clean_vad_active = raw_vad;
-        return false;
-    }
+        return bypass_voice_aec_frame( ctx, raw_vad, out_clean_vad_active );
 
     std::array<int16_t, kAudioFrameSamples> ref_pcm {};
     bool is_zero_ref = false;
@@ -1364,18 +1363,12 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
             ctx.aec_sync.ref_underrun_resynced = true;
             resync_voice_aec( ctx, pb_snap.reopen_epoch );
         }
-        ++ctx.aec_frames_bypassed;
-        out_clean_vad_active = raw_vad;
-        return false;
+        return bypass_voice_aec_frame( ctx, raw_vad, out_clean_vad_active );
     }
     ctx.aec_sync.ref_underrun_resynced = false;
 
     if ( should_bypass_silent_ref( ctx, is_zero_ref, speaking ) )
-    {
-        ++ctx.aec_frames_bypassed;
-        out_clean_vad_active = raw_vad;
-        return false;
-    }
+        return bypass_voice_aec_frame( ctx, raw_vad, out_clean_vad_active );
 
     ctx.barge_in.last_ref_rms = is_zero_ref ? 0.0f : compute_rms_i16( ref_pcm.data(), kAudioFrameSamples );
     std::array<int16_t, kAudioFrameSamples> clean_pcm {};
@@ -1383,11 +1376,7 @@ bool process_voice_aec_frame( VoiceS2sContext& ctx,
     const Status st = ctx.aec.cancel_monitored( frame.pcm.data(), ref_pcm.data(), clean_pcm.data(),
                                                 kAudioFrameSamples, cfg.aec_erle, erle_stats );
     if ( !st.ok() )
-    {
-        ++ctx.aec_frames_bypassed;
-        out_clean_vad_active = raw_vad;
-        return false;
-    }
+        return bypass_voice_aec_frame( ctx, raw_vad, out_clean_vad_active );
 
     update_clean_yhat_corr( ctx.barge_in, frame.pcm, clean_pcm, cfg.barge_in );
     frame.pcm = clean_pcm;
