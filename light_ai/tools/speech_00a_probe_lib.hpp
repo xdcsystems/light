@@ -61,9 +61,14 @@ inline constexpr uint32_t kWarmupWindows = 20u;
 inline constexpr double kDaPos = 0.25;
 inline constexpr double kDaNeg = -0.25;
 inline constexpr double kDaLearnRate = 0.80;
-inline constexpr double kReadoutHomeoDecay = 0.9980;
+// A rewarded choice strengthens the readout only while its own noise-free drive leads the runner-up by less than this
+// margin (in units of the motor drive); an unrewarded choice is always weakened in full. Without the limit, words that
+// are already learned keep strengthening shared weights and lock the remaining words out.
+inline constexpr double kSuccessMargin = 2.0;
 inline constexpr double kReadoutInitScale = 0.15;
-inline constexpr double kHiddenDaLearnRate = 0.0;
+// The input-to-hidden edges do not learn: only the readout does. Int4Frozen, Int4Plastic and Int16Delta then drive the
+// hidden layer with the same weights, so the sieve runs only the formats that differ (is_testable_conn_type).
+inline constexpr bool kHiddenLearningEnabled = false;
 inline constexpr double kRewardBaselineInit = 0.0625;
 inline constexpr double kRewardBaselineAlpha = 0.02;
 inline constexpr double kDaScale = 1.0;
@@ -84,12 +89,14 @@ inline constexpr double kKillExactAccMax = 0.30;
 inline constexpr double kKillEntropyMinBits = 0.8;
 inline constexpr uint32_t kKillMinUniquePairs = 2u;
 inline constexpr double kMaxValidTieRate = 0.20;
+// Controls that must learn nothing (shuffled, da_zero, gate_zero) stay undecided more often than a trained network.
 inline constexpr double kMaxValidUntrainedTieRate = 0.50;
 inline constexpr double kMaxIonDrift = 1e-9;
 inline constexpr double kPartialGrowthExtend = 0.08;
 inline constexpr double kPositiveControlExactMin = 0.95;
 inline constexpr double kLearnabilityCheckAccMin = 0.70;
 inline constexpr double kLearnabilitySeedAccMin = 0.60;
+inline constexpr double kLearnabilityWordAccMin = 0.50;   // every word of every seed
 inline constexpr uint32_t kLearnabilityCheckTrials = 400u;
 inline constexpr double kExploreAmpStart = 0.40;
 inline constexpr double kExploreAmpEnd = 0.08;
@@ -103,9 +110,14 @@ inline constexpr std::array<uint64_t, kLearnabilityNumSeeds> kLearnabilitySeeds 
 inline constexpr double kPlasticFractionHybrid = 0.07;
 inline constexpr double kPlasticFractionFull = 1.00;
 
-inline constexpr uint64_t kSeed1 = 0xA0B1C2D3E4F50617uLL;
-inline constexpr uint64_t kSeed2 = 0x1111111111111111uLL;
-inline constexpr uint64_t kSeed3 = 0x2222222222222222uLL;
+// Experiment seeds: the first 8 bytes of SHA-256("PR-SPEECH-00a experiment seed N"), N = 1..3. They are fixed before
+// the run and used by the sieve only: never by the self-check, a unit test or a tuning run.
+inline constexpr uint64_t kSeed1 = 0xF73244AB6A821958uLL;
+inline constexpr uint64_t kSeed2 = 0xC0102A1603629131uLL;
+inline constexpr uint64_t kSeed3 = 0xFE5B35145B2BCAFAuLL;
+// Self-check and unit-test seeds (seen during development, so no result of the experiment may come from them).
+inline constexpr uint64_t kDevSeed1 = 0xA0B1C2D3E4F50617uLL;
+inline constexpr uint64_t kDevSeed2 = 0x1111111111111111uLL;
 inline constexpr double kDensityLow = 0.10;
 inline constexpr double kDensityHigh = 0.30;
 
@@ -157,7 +169,8 @@ enum class Verdict : uint8_t
     Kill = 5u,
     Control = 6u,
     Stage1Evaluated = 7u,
-    Invalid = 8u
+    Invalid = 8u,
+    NotTestedNoHiddenLearning = 9u
 };
 
 struct WordTarget
@@ -205,7 +218,7 @@ struct CellConfig
     ConnectionType conn_type = ConnectionType::Bin1bFrozen;
     double density = kDensityLow;
     double plastic_fraction = kPlasticFractionHybrid;
-    uint64_t seed = kSeed1;
+    uint64_t seed = kDevSeed1;
     RunMode mode = RunMode::Lesson;
     RewardSchedule reward_schedule = RewardSchedule::PerStep;
     uint32_t train_trials = kDefaultTrainTrials;
@@ -246,6 +259,7 @@ struct SelfCheckResult
     EvalMetrics negative {};
     EvalMetrics learnability {};
     std::array<double, kLearnabilityNumSeeds> learnability_seed_acc {};
+    double learnability_word_acc_min = 0.0;
     uint32_t learnability_seeds_passed = 0u;
     bool learnability_weights_changed = false;
     Verdict positive_verdict = Verdict::Invalid;
@@ -264,9 +278,9 @@ struct SieveRunConfig
     bool include_per_pair_ref = true;
     bool self_check_only = false;
     bool single_cell_mode = false;
-    ConnectionType single_conn_type = ConnectionType::Int16Delta;
+    ConnectionType single_conn_type = ConnectionType::Int4Frozen;
     double single_density = kDensityLow;
-    uint64_t single_seed = kSeed1;
+    uint64_t single_seed = kDevSeed1;
     RunMode single_mode = RunMode::Lesson;
     RewardSchedule single_reward_schedule = RewardSchedule::PerStep;
     std::string json_out_path {};
@@ -298,7 +312,8 @@ struct LocalSynapsePool
     uint32_t plastic_edge_count = 0u;
     std::vector<LocalEdge> edges {};
     std::vector<double> readout_w {};
-    std::vector<double> readout_elig {};
+    std::vector<double> readout_elig {};           // trace of the choice, used by negative dopamine
+    std::vector<double> readout_elig_success {};   // the same trace scaled by the missing margin, for positive dopamine
 };
 
 struct StepOutcome
@@ -389,6 +404,8 @@ inline const char* verdict_name( const Verdict v ) noexcept
             return "PARTIAL_NEED_LONGER_TAG";
         case Verdict::PartialPlateauFail:
             return "PARTIAL_PLATEAU_FAIL";
+        case Verdict::NotTestedNoHiddenLearning:
+            return "NOT_TESTED_NO_HIDDEN_LEARNING";
         case Verdict::Kill:
             return "KILL";
         case Verdict::Control:
@@ -404,6 +421,11 @@ inline const char* verdict_name( const Verdict v ) noexcept
 inline bool is_local_plastic_type( const ConnectionType t ) noexcept
 {
     return ( t == ConnectionType::Int4Plastic ) || ( t == ConnectionType::Int16Delta );
+}
+
+inline bool is_testable_conn_type( const ConnectionType t ) noexcept
+{
+    return kHiddenLearningEnabled || ( !is_local_plastic_type( t ) );
 }
 
 inline WilsonInterval compute_wilson_95( const uint32_t hits, const uint32_t total ) noexcept
@@ -599,6 +621,7 @@ inline void init_local_synapse_pool( const ConnectionType conn_type,
         out.readout_w[i] = kReadoutInitScale * centered;
     }
     out.readout_elig.assign( readout_count, 0.0 );
+    out.readout_elig_success.assign( readout_count, 0.0 );
 }
 
 // Entry 104 Section A positive control: hand-wired known-good weights executed on the REAL CpuNeonFp64Backend.
@@ -649,6 +672,7 @@ inline void init_positive_control_pool( const std::array<uint64_t, kNumWords>& t
     const std::size_t readout_count = static_cast<std::size_t>( kHiddenCount ) * kMotorGroups;
     out.readout_w.assign( readout_count, -1.0 );
     out.readout_elig.assign( readout_count, 0.0 );
+    out.readout_elig_success.assign( readout_count, 0.0 );
     constexpr uint16_t hidden_per_combo = 12u;
     for ( uint32_t w = 0u; w < kNumWords; ++w )
     {
@@ -747,6 +771,7 @@ inline void apply_local_da_stdp( LocalSynapsePool& pool,
     {
         // DaZero path: gate is open and eligibility traces clear, but zero dopamine produces zero weight change.
         std::fill( pool.readout_elig.begin(), pool.readout_elig.end(), 0.0 );
+        std::fill( pool.readout_elig_success.begin(), pool.readout_elig_success.end(), 0.0 );
         for ( LocalEdge& e : pool.edges )
         {
             e.elig = 0.0;
@@ -754,13 +779,14 @@ inline void apply_local_da_stdp( LocalSynapsePool& pool,
         return;
     }
     const double step = kDaLearnRate * da_delta;
+    const std::vector<double>& elig = ( da_delta > 0.0 ) ? pool.readout_elig_success : pool.readout_elig;
     for ( std::size_t i = 0u; i < pool.readout_w.size(); ++i )
     {
-        const double decayed = pool.readout_w[i] * kReadoutHomeoDecay;
-        pool.readout_w[i] = std::clamp( decayed + ( step * pool.readout_elig[i] ), kWeightMin, kWeightMax );
-        pool.readout_elig[i] = 0.0;
+        pool.readout_w[i] = std::clamp( pool.readout_w[i] + ( step * elig[i] ), kWeightMin, kWeightMax );
     }
-    // Hidden reservoir weights stay frozen (kHiddenDaLearnRate == 0.0) to preserve hidden SDR separation;
+    std::fill( pool.readout_elig.begin(), pool.readout_elig.end(), 0.0 );
+    std::fill( pool.readout_elig_success.begin(), pool.readout_elig_success.end(), 0.0 );
+    // Hidden reservoir weights stay frozen (kHiddenLearningEnabled == false) to preserve hidden SDR separation;
     // clear hidden eligibility traces deterministically each step.
     for ( LocalEdge& e : pool.edges )
     {
@@ -856,6 +882,38 @@ inline void build_window_currents( const LocalSynapsePool& pool,
     }
 }
 
+// 1 while the chosen unit does not lead the others by its own (noise-free) readout drive, 0 from kSuccessMargin on.
+// Uses only the active hidden neurons, their weights and the choice: no information about the target.
+inline double missing_success_margin( const LocalSynapsePool& pool,
+                                      const std::array<uint32_t, kPoolNeurons>& step_spikes,
+                                      const uint8_t chosen_unit,
+                                      const uint32_t active_hidden ) noexcept
+{
+    std::array<double, kMotorGroups> drive {};
+    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    {
+        if ( step_spikes[kHiddenBegin + h] == 0u )
+        {
+            continue;
+        }
+        const std::size_t row = static_cast<std::size_t>( h ) * kMotorGroups;
+        for ( uint16_t g = 0u; g < kMotorGroups; ++g )
+        {
+            drive[g] += pool.readout_w[row + g];
+        }
+    }
+    double runner_up = -std::numeric_limits<double>::infinity();
+    for ( uint8_t g = 0u; g < kMotorGroups; ++g )
+    {
+        if ( g != chosen_unit )
+        {
+            runner_up = std::max( runner_up, drive[g] );
+        }
+    }
+    const double lead = ( drive[chosen_unit] - runner_up ) * kMotorReadoutGainNa / std::sqrt( static_cast<double>( active_hidden ) );
+    return 1.0 - std::clamp( lead / kSuccessMargin, 0.0, 1.0 );
+}
+
 inline void update_step_eligibility( LocalSynapsePool& pool,
                                      const std::array<uint32_t, kPoolNeurons>& step_spikes,
                                      const uint8_t chosen_unit,
@@ -878,6 +936,7 @@ inline void update_step_eligibility( LocalSynapsePool& pool,
         return;
     }
     const double inv_hidden = 1.0 / static_cast<double>( active_hidden );
+    const double success_gain = missing_success_margin( pool, step_spikes, chosen_unit, active_hidden );
     // Activity-normalized zero-sum competitive eligibility (+0.75 chosen, -0.25 unchosen) / active_hidden
     // conserves mean motor drive and normalizes step magnitude across varying hidden SDR sizes.
     for ( uint16_t h = 0u; h < kHiddenCount; ++h )
@@ -892,6 +951,8 @@ inline void update_step_eligibility( LocalSynapsePool& pool,
         {
             const double delta = ( ( g == chosen_unit ) ? 0.75 : -0.25 ) * inv_hidden;
             pool.readout_elig[row + g] = std::clamp( pool.readout_elig[row + g] + delta, -2.0, 2.0 );
+            pool.readout_elig_success[row + g] =
+                std::clamp( pool.readout_elig_success[row + g] + ( success_gain * delta ), -2.0, 2.0 );
         }
     }
 }
@@ -1133,7 +1194,7 @@ inline Status evaluate_cell( biocore::CpuNeonFp64Backend& backend,
 
 // Entry 104 Section A verdict evaluator:
 //   - Safety violation -> KILL
-//   - Dead hidden/motor layers OR tie_rate > 20% -> INVALID (not KILL)
+//   - Dead hidden/motor layers OR tie_rate > 20% (controls: > 50%) -> INVALID (not KILL)
 //   - PASS: exact >= 75%, Wilson CI low > 50%, entropy >= 1.5 bits,
 //     AND Wilson CI low > max(ctrl Wilson CI high) across shuffled, da_zero, gate_zero.
 inline bool eval_metrics_valid( const EvalMetrics& m, const double max_tie_rate = kMaxValidTieRate ) noexcept
@@ -1156,7 +1217,7 @@ inline Verdict classify_lesson_verdict( const EvalMetrics& ckpt_mid,
         return Verdict::Kill;
     }
     if ( ( !eval_metrics_valid( ckpt_final, kMaxValidTieRate ) ) ||
-         ( !eval_metrics_valid( ctrl_shuffled, kMaxValidTieRate ) ) ||
+         ( !eval_metrics_valid( ctrl_shuffled, kMaxValidUntrainedTieRate ) ) ||
          ( !eval_metrics_valid( ctrl_da_zero, kMaxValidUntrainedTieRate ) ) ||
          ( !eval_metrics_valid( ctrl_gate_zero, kMaxValidUntrainedTieRate ) ) )
     {
@@ -1192,56 +1253,32 @@ inline Verdict classify_lesson_verdict( const EvalMetrics& ckpt_mid,
 
 inline Status run_single_cell( const CellConfig& cfg, CellResult& out );
 
-inline Status run_easy_learnability_single_seed( biocore::CpuNeonFp64Backend& backend,
-                                                 const biocore::CpuRollbackState& warm_snap,
-                                                 const uint64_t seed,
-                                                 const uint32_t eval_per_word,
-                                                 const uint32_t step_windows,
-                                                 const uint32_t noise_flips,
-                                                 EvalMetrics& out_metrics,
-                                                 bool& out_weights_changed )
+// The easy task: four words with separate sensory masks, one step, one motor unit per word.
+inline constexpr std::array<uint64_t, kNumWords> kEasyWordMasks { {
+    0x000000000000FFFFuLL,
+    0x00000000FFFF0000uLL,
+    0x0000FFFF00000000uLL,
+    0xFFFF000000000000uLL,
+} };
+
+inline Status evaluate_easy_learnability( biocore::CpuNeonFp64Backend& backend,
+                                          const biocore::CpuRollbackState& warm_snap,
+                                          const LocalSynapsePool& learn_pool,
+                                          const CellConfig& cfg,
+                                          uint64_t& tie_rng,
+                                          EvalMetrics& out_metrics )
 {
-    const std::array<uint64_t, kNumWords> orth_masks { {
-        0x000000000000FFFFuLL,
-        0x00000000FFFF0000uLL,
-        0x0000FFFF00000000uLL,
-        0xFFFF000000000000uLL,
-    } };
-    LocalSynapsePool learn_pool {};
-    init_local_synapse_pool( ConnectionType::Int16Delta, kDensityLow, kPlasticFractionHybrid, seed, learn_pool );
-    const uint64_t lh_before = hash_local_pool( learn_pool );
-    uint64_t ltr_rng = seed ^ 0x13579BDF2468ACE0uLL;
-    uint64_t ltie_rng = seed ^ 0xF0E1D2C3B4A59687uLL;
-    double l_baseline = kBaselineWordSet4;
-    for ( uint32_t tr = 0u; tr < kLearnabilityCheckTrials; ++tr )
-    {
-        const uint32_t w = static_cast<uint32_t>( splitmix64_next( ltr_rng ) % kNumWords );
-        const uint64_t noisy = sample_noisy_word_mask( orth_masks[w], seed, 0x4444uLL, tr, noise_flips );
-        const double prog = static_cast<double>( tr ) / static_cast<double>( kLearnabilityCheckTrials - 1u );
-        const double exp_amp = kExploreAmpStart - ( ( kExploreAmpStart - kExploreAmpEnd ) * prog );
-        StepOutcome ls {};
-        const Status lst = run_motor_step( backend, warm_snap, learn_pool, &learn_pool, noisy, 0u, 0u,
-                                           step_windows, exp_amp, ltie_rng, ls );
-        if ( !lst.ok() )
-        {
-            return lst;
-        }
-        const double rew = ( ls.unit == w ) ? 1.0 : 0.0;
-        const double da = std::clamp( rew - l_baseline, -1.0, 1.0 );
-        l_baseline += kRewardBaselineAlpha * ( rew - l_baseline );
-        apply_local_da_stdp( learn_pool, da, true );
-    }
     EvalMetrics lm {};
     uint32_t eval_idx = 0u;
     for ( uint32_t w = 0u; w < kNumWords; ++w )
     {
-        for ( uint32_t rep = 0u; rep < eval_per_word; ++rep )
+        for ( uint32_t rep = 0u; rep < cfg.eval_per_word; ++rep )
         {
-            const uint64_t noisy = sample_noisy_word_mask( orth_masks[w], seed, 0x8888uLL, eval_idx, noise_flips );
+            const uint64_t noisy = sample_noisy_word_mask( kEasyWordMasks[w], cfg.seed, 0x8888uLL, eval_idx, cfg.noise_flips );
             ++eval_idx;
             StepOutcome ls {};
             const Status est = run_motor_step( backend, warm_snap, learn_pool, nullptr, noisy, 0u, 0u,
-                                               step_windows, 0.0, ltie_rng, ls );
+                                               cfg.step_windows, 0.0, tie_rng, ls );
             if ( !est.ok() )
             {
                 return est;
@@ -1260,9 +1297,50 @@ inline Status run_easy_learnability_single_seed( biocore::CpuNeonFp64Backend& ba
                       ? ( static_cast<double>( lm.tie_steps ) / static_cast<double>( lm.total_steps ) )
                       : 1.0;
     lm.exact_pair_acc = compute_wilson_95( lm.exact_hits, lm.total_trials );
-    out_weights_changed = ( hash_local_pool( learn_pool ) != lh_before );
     out_metrics = lm;
     return Status{};
+}
+
+inline Status run_easy_learnability_single_seed( biocore::CpuNeonFp64Backend& backend,
+                                                 const biocore::CpuRollbackState& warm_snap,
+                                                 const uint64_t seed,
+                                                 const uint32_t eval_per_word,
+                                                 const uint32_t step_windows,
+                                                 const uint32_t noise_flips,
+                                                 EvalMetrics& out_metrics,
+                                                 bool& out_weights_changed )
+{
+    LocalSynapsePool learn_pool {};
+    init_local_synapse_pool( ConnectionType::Int16Delta, kDensityLow, kPlasticFractionHybrid, seed, learn_pool );
+    const uint64_t lh_before = hash_local_pool( learn_pool );
+    uint64_t ltr_rng = seed ^ 0x13579BDF2468ACE0uLL;
+    uint64_t ltie_rng = seed ^ 0xF0E1D2C3B4A59687uLL;
+    double l_baseline = kBaselineWordSet4;
+    for ( uint32_t tr = 0u; tr < kLearnabilityCheckTrials; ++tr )
+    {
+        const uint32_t w = static_cast<uint32_t>( splitmix64_next( ltr_rng ) % kNumWords );
+        const uint64_t noisy = sample_noisy_word_mask( kEasyWordMasks[w], seed, 0x4444uLL, tr, noise_flips );
+        const double prog = static_cast<double>( tr ) / static_cast<double>( kLearnabilityCheckTrials - 1u );
+        const double exp_amp = kExploreAmpStart - ( ( kExploreAmpStart - kExploreAmpEnd ) * prog );
+        StepOutcome ls {};
+        const Status lst = run_motor_step( backend, warm_snap, learn_pool, &learn_pool, noisy, 0u, 0u,
+                                           step_windows, exp_amp, ltie_rng, ls );
+        if ( !lst.ok() )
+        {
+            return lst;
+        }
+        const double rew = ( ls.unit == w ) ? 1.0 : 0.0;
+        const double da = std::clamp( rew - l_baseline, -1.0, 1.0 );
+        l_baseline += kRewardBaselineAlpha * ( rew - l_baseline );
+        apply_local_da_stdp( learn_pool, da, true );
+    }
+    CellConfig eval_cfg {};
+    eval_cfg.seed = seed;
+    eval_cfg.eval_per_word = eval_per_word;
+    eval_cfg.step_windows = step_windows;
+    eval_cfg.noise_flips = noise_flips;
+    out_weights_changed = ( hash_local_pool( learn_pool ) != lh_before );
+    return evaluate_easy_learnability( backend, warm_snap, learn_pool, eval_cfg, ltie_rng, out_metrics );
 }
 
 // Entry 106 A2: multi-seed (>= 3 seeds) noisy learnability self-check on an easy 1-step 4-way task.
@@ -1271,12 +1349,14 @@ inline Status run_easy_learnability_check( biocore::CpuNeonFp64Backend& backend,
                                            const uint32_t eval_per_word,
                                            const uint32_t step_windows,
                                            const uint32_t noise_flips,
+                                           const uint32_t num_seeds,
                                            SelfCheckResult& out_sc )
 {
     EvalMetrics agg {};
     bool all_changed = true;
     uint32_t seeds_passed = 0u;
-    for ( uint32_t si = 0u; si < kLearnabilityNumSeeds; ++si )
+    double word_acc_min = 1.0;
+    for ( uint32_t si = 0u; si < num_seeds; ++si )
     {
         EvalMetrics sm {};
         bool changed = false;
@@ -1288,8 +1368,10 @@ inline Status run_easy_learnability_check( biocore::CpuNeonFp64Backend& backend,
         }
         out_sc.learnability_seed_acc[si] = sm.exact_pair_acc.mean;
         all_changed = all_changed && changed;
+        const double seed_word_min = *std::min_element( sm.word_acc.cbegin(), sm.word_acc.cend() );
+        word_acc_min = std::min( word_acc_min, seed_word_min );
         if ( changed && eval_metrics_valid( sm, kMaxValidTieRate ) &&
-             ( sm.exact_pair_acc.mean >= kLearnabilitySeedAccMin ) )
+             ( sm.exact_pair_acc.mean >= kLearnabilitySeedAccMin ) && ( seed_word_min >= kLearnabilityWordAccMin ) )
         {
             ++seeds_passed;
         }
@@ -1309,15 +1391,36 @@ inline Status run_easy_learnability_check( biocore::CpuNeonFp64Backend& backend,
     agg.exact_pair_acc = compute_wilson_95( agg.exact_hits, agg.total_trials );
     out_sc.learnability = agg;
     out_sc.learnability_weights_changed = all_changed;
+    out_sc.learnability_word_acc_min = word_acc_min;
     out_sc.learnability_seeds_passed = seeds_passed;
     return Status{};
 }
 
+// B2 (A2): the negative control is a genuinely trained shuffled-label network compared against
+// independent reference controls (never compared against itself).
+inline Status run_trained_shuffled_control( const CellConfig& base, const uint64_t seed, CellResult& out )
+{
+    CellConfig cfg = base;
+    cfg.conn_type = ConnectionType::Int16Delta;
+    cfg.density = kDensityHigh;
+    cfg.plastic_fraction = kPlasticFractionFull;
+    cfg.seed = seed;
+    cfg.mode = RunMode::Shuffled;
+    cfg.train_trials = 120u;
+    return run_single_cell( cfg, out );
+}
+
+// The probe always asks for all kLearnabilityNumSeeds; a smaller learnability_seeds is for the short unit test only.
 inline Status run_positive_negative_self_check( const uint32_t eval_per_word,
                                                 const uint32_t step_windows,
                                                 const uint32_t noise_flips,
+                                                const uint32_t learnability_seeds,
                                                 SelfCheckResult& out )
 {
+    if ( ( learnability_seeds == 0u ) || ( learnability_seeds > kLearnabilityNumSeeds ) )
+    {
+        return make_status( Errc::Invalid, "self-check: learnability seed count out of range" );
+    }
     biocore::CpuNeonFp64Backend backend {};
     biocore::CpuRollbackState warm_snap {};
     const Status ist = init_biocore_256( backend, warm_snap );
@@ -1328,17 +1431,17 @@ inline Status run_positive_negative_self_check( const uint32_t eval_per_word,
     std::array<uint64_t, kNumWords> templates {};
     for ( uint32_t w = 0u; w < kNumWords; ++w )
     {
-        templates[w] = make_word_template_mask( w, kSeed1 );
+        templates[w] = make_word_template_mask( w, kDevSeed1 );
     }
     CellConfig cfg {};
-    cfg.seed = kSeed1;
+    cfg.seed = kDevSeed1;
     cfg.eval_per_word = eval_per_word;
     cfg.step_windows = step_windows;
     cfg.noise_flips = noise_flips;
     LocalSynapsePool pos_pool {};
     init_positive_control_pool( templates, pos_pool );
     LocalSynapsePool ctrl_ref_pool {};
-    init_local_synapse_pool( ConnectionType::Bin1bFrozen, kDensityLow, 0.0, kSeed2, ctrl_ref_pool );
+    init_local_synapse_pool( ConnectionType::Bin1bFrozen, kDensityLow, 0.0, kDevSeed2, ctrl_ref_pool );
     SelfCheckResult res {};
     const Status pst = evaluate_cell( backend, warm_snap, pos_pool, templates, cfg, 0xAAAAuLL, res.positive );
     if ( !pst.ok() )
@@ -1351,35 +1454,21 @@ inline Status run_positive_negative_self_check( const uint32_t eval_per_word,
     {
         return cst;
     }
-    // B2 (A2): negative control is a genuinely trained shuffled-label network compared against
-    // independent reference controls (never compared against itself).
-    CellConfig neg_cfg {};
-    neg_cfg.conn_type = ConnectionType::Int16Delta;
-    neg_cfg.density = kDensityHigh;
-    neg_cfg.plastic_fraction = kPlasticFractionFull;
-    neg_cfg.seed = kSeed1;
-    neg_cfg.mode = RunMode::Shuffled;
-    neg_cfg.train_trials = 120u;
-    neg_cfg.eval_per_word = eval_per_word;
-    neg_cfg.step_windows = step_windows;
-    neg_cfg.noise_flips = noise_flips;
     CellResult neg_cell {};
-    const Status nst = run_single_cell( neg_cfg, neg_cell );
+    const Status nst = run_trained_shuffled_control( cfg, kDevSeed1, neg_cell );
     if ( !nst.ok() )
     {
         return nst;
     }
     res.negative = neg_cell.ckpt_final;
     const Status lst =
-        run_easy_learnability_check( backend, warm_snap, eval_per_word, step_windows, noise_flips, res );
+        run_easy_learnability_check( backend, warm_snap, eval_per_word, step_windows, noise_flips, learnability_seeds, res );
     if ( !lst.ok() )
     {
         return lst;
     }
-    CellConfig neg_ref_cfg = neg_cfg;
-    neg_ref_cfg.seed = kSeed2;
     CellResult neg_ref_cell {};
-    const Status nrst = run_single_cell( neg_ref_cfg, neg_ref_cell );
+    const Status nrst = run_trained_shuffled_control( cfg, kDevSeed2, neg_ref_cell );
     if ( !nrst.ok() )
     {
         return nrst;
@@ -1392,14 +1481,13 @@ inline Status run_positive_negative_self_check( const uint32_t eval_per_word,
         neg_cell.ion_drift_max, neg_cell.seizure_count );
     const bool learn_ok = eval_metrics_valid( res.learnability, kMaxValidTieRate ) &&
                           res.learnability_weights_changed &&
-                          ( res.learnability_seeds_passed == kLearnabilityNumSeeds ) &&
+                          ( res.learnability_seeds_passed == learnability_seeds ) &&
                           ( res.learnability.exact_pair_acc.mean >= kLearnabilityCheckAccMin ) &&
                           ( res.learnability.exact_pair_acc.low > kBaselineOneStep2 );
     res.learnability_verdict = learn_ok ? Verdict::Pass : Verdict::Invalid;
     res.passed = ( res.positive.exact_pair_acc.mean >= kPositiveControlExactMin ) &&
                  ( res.positive_verdict == Verdict::Pass ) &&
-                 ( res.negative_verdict != Verdict::Pass ) &&
-                 ( res.negative_verdict != Verdict::Invalid ) &&
+                 ( res.negative_verdict == Verdict::Kill ) &&
                  ( res.learnability_verdict == Verdict::Pass );
     out = res;
     return Status{};
@@ -1407,8 +1495,9 @@ inline Status run_positive_negative_self_check( const uint32_t eval_per_word,
 
 inline bool cell_safety_ok( const CellResult& r ) noexcept
 {
+    const double max_tie_rate = ( r.cfg.mode == RunMode::Lesson ) ? kMaxValidTieRate : kMaxValidUntrainedTieRate;
     return std::isfinite( r.ion_drift_max ) && ( r.ion_drift_max <= kMaxIonDrift ) && ( r.seizure_count == 0u ) &&
-           ( r.ckpt_final.tie_rate <= kMaxValidTieRate ) && ( r.ckpt_final.hidden_spikes > 0u ) &&
+           ( r.ckpt_final.tie_rate <= max_tie_rate ) && ( r.ckpt_final.hidden_spikes > 0u ) &&
            ( r.ckpt_final.motor_spikes > 0u );
 }
 
@@ -1590,6 +1679,10 @@ inline Status run_stage1_sieve( const SieveRunConfig& cfg,
     {
         CellConfig c {};
         c.conn_type = kAllConnTypes[i];
+        if ( !is_testable_conn_type( c.conn_type ) )
+        {
+            continue;   // executed stays false: select_sieve_winner() skips it, stage 2 lists it as not tested
+        }
         c.density = kDensityLow;
         c.plastic_fraction = is_local_plastic_type( c.conn_type ) ? cfg.plastic_fraction : 0.0;
         c.seed = kSeed1;
@@ -1639,7 +1732,7 @@ inline Status run_stage2_mode_group( const SieveRunConfig& cfg,
         cc.eval_per_word = cfg.eval_per_word;
         cc.step_windows = cfg.step_windows;
         cc.noise_flips = cfg.noise_flips;
-        if ( reuse_stage1 && ( m <= 1u ) )
+        if ( reuse_stage1 && ( m <= 1u ) && is_testable_conn_type( cc.conn_type ) )
         {
             mode_res[m] = ( m == 0u ) ? s1_lesson[conn_idx] : s1_shuffled[conn_idx];
             continue;
@@ -1648,7 +1741,8 @@ inline Status run_stage2_mode_group( const SieveRunConfig& cfg,
         {
             mode_res[m].cfg = cc;
             mode_res[m].executed = false;
-            mode_res[m].verdict = Verdict::SkippedSieve;
+            mode_res[m].verdict = is_testable_conn_type( cc.conn_type ) ? Verdict::SkippedSieve
+                                                                        : Verdict::NotTestedNoHiddenLearning;
             continue;
         }
         const Status st = run_single_cell( cc, mode_res[m] );
@@ -1671,6 +1765,32 @@ inline Status run_stage2_mode_group( const SieveRunConfig& cfg,
     return Status{};
 }
 
+inline Status run_stage2_conn_type( const SieveRunConfig& cfg,
+                                    const std::size_t conn_idx,
+                                    const std::array<CellResult, 4>& s1_lesson,
+                                    const std::array<CellResult, 4>& s1_shuffled,
+                                    SieveReport& rep )
+{
+    const ConnectionType ct = kAllConnTypes[conn_idx];
+    const bool selected = rep.selection.valid &&
+                          ( ( ct == ConnectionType::Bin1bFrozen ) || ( ct == rep.selection.winner ) );
+    for ( const double dens : kAllDensities )
+    {
+        for ( const uint64_t seed : kAllSeeds )
+        {
+            const bool reuse = ( dens == kDensityLow ) && ( seed == kSeed1 );
+            const Status gst = run_stage2_mode_group(
+                cfg, conn_idx, selected, dens, cfg.plastic_fraction, seed, RewardSchedule::PerStep,
+                reuse, s1_lesson, s1_shuffled, rep.cells );
+            if ( !gst.ok() )
+            {
+                return gst;
+            }
+        }
+    }
+    return Status{};
+}
+
 inline Status run_stage2_sieve_grid( const SieveRunConfig& cfg,
                                      const std::array<CellResult, 4>& s1_lesson,
                                      const std::array<CellResult, 4>& s1_shuffled,
@@ -1678,22 +1798,10 @@ inline Status run_stage2_sieve_grid( const SieveRunConfig& cfg,
 {
     for ( std::size_t ci = 0u; ci < 4u; ++ci )
     {
-        const ConnectionType ct = kAllConnTypes[ci];
-        const bool selected = rep.selection.valid &&
-                              ( ( ct == ConnectionType::Bin1bFrozen ) || ( ct == rep.selection.winner ) );
-        for ( const double dens : kAllDensities )
+        const Status gst = run_stage2_conn_type( cfg, ci, s1_lesson, s1_shuffled, rep );
+        if ( !gst.ok() )
         {
-            for ( const uint64_t seed : kAllSeeds )
-            {
-                const bool reuse = ( dens == kDensityLow ) && ( seed == kSeed1 );
-                const Status gst = run_stage2_mode_group(
-                    cfg, ci, selected, dens, cfg.plastic_fraction, seed, RewardSchedule::PerStep,
-                    reuse, s1_lesson, s1_shuffled, rep.cells );
-                if ( !gst.ok() )
-                {
-                    return gst;
-                }
-            }
+            return gst;
         }
     }
     if ( cfg.include_full_plastic_ref && rep.selection.valid && is_local_plastic_type( rep.selection.winner ) )
@@ -1717,15 +1825,15 @@ inline Status run_stage2_sieve_grid( const SieveRunConfig& cfg,
     return Status{};
 }
 
-inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out )
+// Runs the cells only when the given self-check has passed.
+inline Status run_sieve_after_self_check( const SieveRunConfig& cfg, const SelfCheckResult& self_check, SieveReport& out )
 {
-    SieveReport rep {};
-    const uint32_t sc_eval = std::max<uint32_t>( cfg.eval_per_word, 25u );
-    const Status sc_st = run_positive_negative_self_check( sc_eval, cfg.step_windows, cfg.noise_flips, rep.self_check );
-    if ( !sc_st.ok() )
+    if ( cfg.single_cell_mode && ( !is_testable_conn_type( cfg.single_conn_type ) ) )
     {
-        return sc_st;
+        return make_status( Errc::Failed, "connection type not testable: hidden learning is off" );
     }
+    SieveReport rep {};
+    rep.self_check = self_check;
     if ( cfg.self_check_only || ( !rep.self_check.passed ) )
     {
         out = std::move( rep );
@@ -1769,6 +1877,23 @@ inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out 
     }
     out = std::move( rep );
     return Status{};
+}
+
+inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out )
+{
+    if ( cfg.single_cell_mode && ( !is_testable_conn_type( cfg.single_conn_type ) ) )
+    {
+        return make_status( Errc::Failed, "connection type not testable: hidden learning is off" );
+    }
+    const uint32_t sc_eval = std::max<uint32_t>( cfg.eval_per_word, 25u );
+    SelfCheckResult self_check {};
+    const Status sc_st = run_positive_negative_self_check(
+        sc_eval, cfg.step_windows, cfg.noise_flips, kLearnabilityNumSeeds, self_check );
+    if ( !sc_st.ok() )
+    {
+        return sc_st;
+    }
+    return run_sieve_after_self_check( cfg, self_check, out );
 }
 
 inline void write_cell_json( std::ostream& os, const CellResult& c )
@@ -1859,6 +1984,8 @@ inline void write_report_json( std::ostream& os, const SieveReport& rep )
     os << R"(  "pass_ci_low_min": )" << kPassCiLowMin << ",\n";
     os << R"(  "max_valid_tie_rate": )" << kMaxValidTieRate << ",\n";
     os << R"(  "max_valid_untrained_tie_rate": )" << kMaxValidUntrainedTieRate << ",\n";
+    os << R"(  "hidden_learning": )" << ( kHiddenLearningEnabled ? "true" : "false" ) << ",\n";
+    os << R"(  "types_not_tested": [)" << ( kHiddenLearningEnabled ? "" : R"("int4_plastic", "int16_delta")" ) << "],\n";
     os << R"json(  "reward_policy": "per_step (stronger per-step hint, primary) + per_pair (reference)",)json" << '\n';
     os << R"(  "self_check": {"passed": )" << ( rep.self_check.passed ? "true" : "false" )
        << R"(, "positive_exact": )" << rep.self_check.positive.exact_pair_acc.mean
@@ -1876,6 +2003,7 @@ inline void write_report_json( std::ostream& os, const SieveReport& rep )
        << R"(, "learnability_seeds_passed": )" << rep.self_check.learnability_seeds_passed
        << R"(, "learnability_seed_acc": [)" << rep.self_check.learnability_seed_acc[0] << ','
        << rep.self_check.learnability_seed_acc[1] << ',' << rep.self_check.learnability_seed_acc[2] << ']'
+       << R"(, "learnability_word_acc_min": )" << rep.self_check.learnability_word_acc_min
        << R"(, "learnability_verdict": ")" << verdict_name( rep.self_check.learnability_verdict ) << R"("},)" << '\n';
     os << R"(  "sieve_winner": ")" << conn_type_name( rep.selection.winner ) << R"(",)" << '\n';
     os << R"(  "sieve_winner_margin": )" << rep.selection.winner_margin << ",\n";
