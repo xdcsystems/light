@@ -50,6 +50,8 @@ SEED_EXPERIMENT_B = 0x3333333333333333
 VOCOS_CONTEXT_FRAMES = 27
 VOCOS_CHUNK_N = 16
 MIN_WORDS = 10
+# The F0 jump is judged only when it was measurable (voiced donor seam) in at least this share of the words.
+MIN_VOICED_WORD_FRACTION = 0.5
 
 # Pre-registered Experiment B criteria (speech_opyty_neona.md + Entry 096 + Entry 104).
 PASS_PESQ_WB_MIN = 2.80
@@ -672,6 +674,20 @@ def parse_manifest(manifest_path: Path, min_words: int = MIN_WORDS) -> list[Word
     return specs
 
 
+def _require_distinct_recordings(words: list[WordSpec]) -> None:
+    """A copy of the same recording under another name is not a donor: compare the PCM behind every cross-file seam."""
+    pcm_sha: dict[Path, str] = {}
+    for w in words:
+        for u in w.units:
+            if u.source_wav not in pcm_sha:
+                pcm_sha[u.source_wav] = hashlib.sha256(read_wav_24k_mono(u.source_wav).tobytes()).hexdigest()
+        for prev, curr in zip(w.units, w.units[1:]):
+            if prev.source_wav != curr.source_wav and pcm_sha[prev.source_wav] == pcm_sha[curr.source_wav]:
+                raise BenchError(
+                    f"word '{w.word_id}': {curr.source_wav.name} is a copy of {prev.source_wav.name}, not a donor"
+                )
+
+
 def _extract_unit_mels_and_halos(
     w: WordSpec,
     overlap_frames: int,
@@ -726,6 +742,7 @@ def run_benchmark(
 ) -> dict[str, Any]:
     """Run all 4 modes (whole_ref, hard_concat, xfade_2, xfade_4) across manifest words."""
     words = parse_manifest(manifest_path, min_words=min_words)
+    _require_distinct_recordings(words)
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     wav_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -864,7 +881,9 @@ def run_benchmark(
         med_r_mel = float(np.median(r_mels_donor))
         med_r_mel_self = float(np.median(r_mels_self)) if r_mels_self else None
         med_lsd = float(np.median(lsds))
-        med_f0 = float(np.median(f0_meds_donor)) if f0_meds_donor else None
+        # Too few voiced words: no F0 result (INCOMPLETE), never a verdict from one or two words.
+        f0_covered = bool(f0_meds_donor) and len(f0_meds_donor) >= MIN_VOICED_WORD_FRACTION * len(rows)
+        med_f0 = float(np.median(f0_meds_donor)) if f0_covered else None
         p95_f0 = float(np.max(f0_p95s_donor)) if f0_p95s_donor else None
         med_f0_self = float(np.median(f0_meds_self)) if f0_meds_self else None
 
@@ -885,6 +904,7 @@ def run_benchmark(
             "df0_seam_donor_median_st": med_f0,
             "df0_seam_self_median_st": med_f0_self,
             "df0_seam_p95_max_st": p95_f0,
+            "df0_voiced_words": len(f0_meds_donor),
             "lsd_db_median": med_lsd,
             "pesq_wb_mean": mean_pesq_full,
             "pesq_wb_mean_partial": mean_pesq_partial,
@@ -916,6 +936,7 @@ def run_benchmark(
         "pesq_align_mode": pesq_align_mode,
         "whole_ref_valid": whole_ref_valid,
         "criteria": {
+            "min_voiced_word_fraction": MIN_VOICED_WORD_FRACTION,
             "pass_pesq_wb_min": PASS_PESQ_WB_MIN,
             "pass_r_mel_max": PASS_R_MEL_MAX,
             "pass_df0_semitones_max": PASS_DF0_SEMITONES_MAX,
@@ -928,10 +949,10 @@ def run_benchmark(
     }
 
 
-def _synth_voiced_24k(f0_hz: float, n_samples: int, amp: float = 0.25) -> np.ndarray:
+def _synth_voiced_24k(f0_hz: float, n_samples: int, amp: float = 0.25, take: int = 0) -> np.ndarray:
     t = np.arange(n_samples, dtype=np.float64) / float(SAMPLE_RATE_HZ)
     env = 0.72 + 0.28 * np.sin(2.0 * math.pi * 5.0 * t)
-    rng = np.random.default_rng(int(round(f0_hz * 100.0)))
+    rng = np.random.default_rng(int(round(f0_hz * 100.0)) + take)
     breath = 0.003 * rng.standard_normal(n_samples)
     sig = (
         0.65 * np.sin(2.0 * math.pi * f0_hz * t)
@@ -948,7 +969,7 @@ def run_self_check() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         pcm_ref = _synth_voiced_24k(180.0, n_samples)
-        pcm_good_donor = _synth_voiced_24k(180.0, n_samples)
+        pcm_good_donor = _synth_voiced_24k(180.0, n_samples, take=1)
         pcm_bad_donor = _synth_voiced_24k(360.0, n_samples, amp=0.45)
 
         ref_wav = tmp / "ref_180.wav"

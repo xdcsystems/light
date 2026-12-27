@@ -20,6 +20,9 @@ via `scripts/voice_bank/build_vlb1.py::compute_vocos_log_mel`:
      where `units[i-1].source_wav.resolve() != units[i].source_wav.resolve()`.
    - Donor status is derived strictly from resolved `source_wav` paths (any JSON `is_donor` boolean
      is ignored).
+   - A donor must be another recording: a copy of the same PCM under another file name is rejected.
+   - The F0 jump counts only when it was measured in at least half of the words (voiced sound on both
+     sides of a donor seam); otherwise the result is `INCOMPLETE`. Choose voiced seams.
 2. **Duration preservation & halo margins (Entry 104 B2):**
    - Total concatenated frame count `sum(u.end_frame - u.start_frame)` should match
      `ref_mel.shape[0]` so `equal_only` PESQ-WB evaluates 100% of words.

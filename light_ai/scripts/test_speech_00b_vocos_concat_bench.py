@@ -38,10 +38,10 @@ def _load_bench() -> ModuleType:
 BENCH = _load_bench()
 
 
-def _synth_harmonic_24k(f0_hz: float, duration_sec: float, amp: float = 0.25) -> np.ndarray:
+def _synth_harmonic_24k(f0_hz: float, duration_sec: float, amp: float = 0.25, take: int = 0) -> np.ndarray:
     n = int(round(duration_sec * BENCH.SAMPLE_RATE_HZ))
     t = np.arange(n, dtype=np.float64) / float(BENCH.SAMPLE_RATE_HZ)
-    rng = np.random.default_rng(int(round(f0_hz * 100.0)))
+    rng = np.random.default_rng(int(round(f0_hz * 100.0)) + take)
     breath = 0.003 * rng.standard_normal(n)
     sig = (
         0.65 * np.sin(2.0 * math.pi * f0_hz * t)
@@ -307,7 +307,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             t = np.arange(n_ref, dtype=np.float64) / float(BENCH.SAMPLE_RATE_HZ)
             env = 0.72 + 0.28 * np.sin(2.0 * math.pi * 6.0 * t)
             pcm_a = _synth_harmonic_24k(200.0, float(n_ref) / float(BENCH.SAMPLE_RATE_HZ)) * env
-            pcm_b = _synth_harmonic_24k(200.0, float(n_ref) / float(BENCH.SAMPLE_RATE_HZ)) * env
+            pcm_b = _synth_harmonic_24k(200.0, float(n_ref) / float(BENCH.SAMPLE_RATE_HZ), take=1) * env
             wav_a = tmp / "a.wav"
             wav_b = tmp / "b.wav"
             BENCH.write_pcm16_wav_24k(wav_a, pcm_a)
@@ -357,7 +357,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             t = np.arange(n, dtype=np.float64) / float(BENCH.SAMPLE_RATE_HZ)
             env = 0.72 + 0.28 * np.sin(2.0 * math.pi * 6.0 * t)
             pcm_a = _synth_harmonic_24k(200.0, float(n) / float(BENCH.SAMPLE_RATE_HZ)) * env
-            pcm_b = _synth_harmonic_24k(200.0, float(n) / float(BENCH.SAMPLE_RATE_HZ)) * env
+            pcm_b = _synth_harmonic_24k(200.0, float(n) / float(BENCH.SAMPLE_RATE_HZ), take=1) * env
             BENCH.write_pcm16_wav_24k(tmp / "a.wav", pcm_a)
             BENCH.write_pcm16_wav_24k(tmp / "b.wav", pcm_b)
             mel_a = BENCH.compute_mel100(pcm_a)
@@ -421,7 +421,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             )
             env = 0.70 + 0.30 * np.sin(2.0 * math.pi * 6.0 * t_mod)
             pcm_a = _synth_harmonic_24k(220.0, 0.35) * env
-            pcm_b = _synth_harmonic_24k(220.0, 0.35) * env
+            pcm_b = _synth_harmonic_24k(220.0, 0.35, take=1) * env
             wav_a = tmp / "word_a.wav"
             wav_b = tmp / "donor_b.wav"
             BENCH.write_pcm16_wav_24k(wav_a, pcm_a)
@@ -488,6 +488,50 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             )
             self.assertEqual(report_warp["modes"]["hard_concat"]["pesq_evaluated_words"], 2)
             self.assertAlmostEqual(report_warp["modes"]["hard_concat"]["pesq_wb_mean"], 3.40)
+
+    def _run_mixed_words(self, voiced_words: int, donor_take: int = 1) -> dict:
+        """Four words with a perfect vocoder; the first `voiced_words` are voiced, the rest are noise."""
+        n = 32 * BENCH.HOP_LENGTH
+        rng = np.random.default_rng(7)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            words = []
+            by_len: dict[int, np.ndarray] = {}
+            for i in range(4):
+                size = n + i * BENCH.HOP_LENGTH  # the length tells the mock vocoder which word it gets
+                if i < voiced_words:
+                    ref = _synth_harmonic_24k(180.0, size / BENCH.SAMPLE_RATE_HZ)
+                    donor = _synth_harmonic_24k(180.0, size / BENCH.SAMPLE_RATE_HZ, take=donor_take)
+                else:
+                    ref = 0.1 * rng.standard_normal(size)
+                    donor = 0.1 * rng.standard_normal(size)
+                BENCH.write_pcm16_wav_24k(tmp / f"r{i}.wav", ref)
+                BENCH.write_pcm16_wav_24k(tmp / f"d{i}.wav", donor)
+                frames = BENCH.compute_mel100(ref).shape[0]
+                by_len[frames] = BENCH.read_wav_24k_mono(tmp / f"r{i}.wav")
+                units = [
+                    {"source_wav": f"r{i}.wav", "start_frame": 0, "end_frame": frames // 2},
+                    {"source_wav": f"d{i}.wav", "start_frame": frames // 2, "end_frame": frames},
+                ]
+                words.append({"word_id": f"w{i}", "ref_wav": f"r{i}.wav", "units": units})
+            manifest = tmp / "m.json"
+            manifest.write_text(json.dumps({"words": words}), encoding="utf-8")
+            return BENCH.run_benchmark(
+                manifest, vocoder_fn=lambda m: by_len[m.shape[0]], pesq_fn=lambda a, b: 4.0, min_words=4
+            )
+
+    def test_f0_verdict_needs_voiced_seams_in_half_of_the_words(self) -> None:
+        few = self._run_mixed_words(voiced_words=1)["modes"]["hard_concat"]
+        self.assertEqual(few["df0_voiced_words"], 1)
+        self.assertIsNone(few["df0_seam_donor_median_st"])
+        self.assertEqual(few["verdict"], "INCOMPLETE")
+        half = self._run_mixed_words(voiced_words=2)["modes"]["hard_concat"]
+        self.assertEqual(half["df0_voiced_words"], 2)
+        self.assertEqual(half["verdict"], "PASS")
+
+    def test_copy_of_the_same_recording_is_not_a_donor(self) -> None:
+        with self.assertRaisesRegex(BENCH.BenchError, "is a copy of"):
+            self._run_mixed_words(voiced_words=2, donor_take=0)
 
     def test_self_check_positive_negative_and_invalid_controls(self) -> None:
         sc = BENCH.run_self_check()
