@@ -54,6 +54,8 @@ constexpr float kAecLagEmaAlpha = 0.125f;                  // EMA smoothing fact
 constexpr float kAecDriftDeadbandSamples = 1.0f;           // 0.0625 ms deadband (4x tighter than 0.25 ms SLA)
 constexpr int64_t kAecMaxTimeDeltaNs = 350000000LL;        // 350 ms outlier guard covering 320 ms ref queue burst
 constexpr int64_t kAecMaxInitialAlignStaleNs = 50000000LL; // 50 ms freshness gate for post-resync one-shot align
+constexpr uint32_t kAecMaxInitialAlignClampedRetries = 4u;    // Best-effort align commit after 4 clamped frames (40 ms)
+constexpr uint32_t kAecMaxStalePostResyncBypassFrames = 48u;  // Escape hatch ceiling on stale post-resync discard
 constexpr double kAecMaxHwDelaySamples16k = 800.0;         // 50 ms physical ALSA playback delay cap @ 16 kHz
 constexpr double kAecSamplePeriodNs = 62500.0;             // 1e9 / 16000 ns per 16 kHz sample
 constexpr uint64_t kVoiceTelemetryIntervalNs = 10000000000uLL;  // 10 s periodic AEC sync telemetry log cadence
@@ -102,6 +104,11 @@ static_assert( kAecMaxTimeDeltaNs >= static_cast<int64_t>( kAecMaxRefQueueFrames
                "AEC max time delta must cover full kAecMaxRefQueueFrames burst" );
 static_assert( kAecMaxInitialAlignStaleNs > 0LL && kAecMaxInitialAlignStaleNs <= kAecMaxTimeDeltaNs,
                "AEC initial-align freshness gate must lie within (0, kAecMaxTimeDeltaNs]" );
+static_assert( kAecMaxInitialAlignClampedRetries > 0u && kAecMaxInitialAlignClampedRetries <= 16u,
+               "AEC clamped initial-align retry ceiling must be bounded" );
+static_assert( kAecMaxStalePostResyncBypassFrames >= kAecMaxRefQueueFrames &&
+                   kAecMaxStalePostResyncBypassFrames <= static_cast<uint32_t>( kAudioRingCapacity ),
+               "AEC stale post-resync bypass ceiling must cover overflow backlog and stay bounded" );
 static_assert( kAecMaxHwDelaySamples16k > 0.0, "AEC max HW playback delay cap must be positive" );
 static_assert( kAecRefStageCapSamples >= ( kAudioFrameSamples * 2u ) + 1u,
                "AEC ref staging FIFO must fit at least two frames plus one servo sample" );
@@ -203,6 +210,8 @@ struct AecSyncState
     int64_t last_align_applied_samples = 0LL;
     uint64_t initial_align_count = 0uLL;
     uint32_t consec_zero_ref_frames = 0u;
+    uint32_t initial_align_clamped_retries = 0u;
+    uint32_t stale_post_resync_bypass_frames = 0u;
     float delay_est_samples = 0.0f;
     float last_raw_q_16k = 0.0f;
     float last_raw_dt_16k = 0.0f;
@@ -212,6 +221,8 @@ struct AecSyncState
     bool last_align_clamped = false;
     bool has_last_mic_seq = false;
     bool ref_underrun_resynced = false;
+    bool stale_post_resync_gate_released = false;
+    bool last_bypass_was_stale_post_resync = false;
 };
 
 struct EchoRatioBargeInState
