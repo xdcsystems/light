@@ -10,17 +10,22 @@ Implements sight_plan_neona_v2.md (Z22) + Entry 102 (V1-V3) + Entry 104 Section 
             sdr_gap >= 0.34, jaccard_same >= 0.54, jaccard_diff <= 0.22,
             center->corner shift drop <= 0.10,
             intra-class pairs >= 0.70 with 95% Wilson CI low > 0.50 on N >= 40
-            independent held-out probes per pair (3 seeds NEVER inflate N),
-            non-COCO with VisionFoaLoop motion bbox >= 0.65.
+            independent held-out probes, for EVERY pair (3 seeds NEVER inflate N),
+            non-COCO with VisionFoaLoop motion bbox >= 0.65 (a full-frame fallback of
+            the loop is a miss), Top-1 CI low > random-background-bbox CI high.
       KILL: Top-1 < 0.40 OR sdr_gap < 0.20 OR intra-class pairs < 0.55.
       INVALID: clip/session leakage, single-frame photo (num_frames < 2) on
-               VisionFoaLoop non-COCO clip, or shuffled-label Top-1 > 0.10.
+               VisionFoaLoop non-COCO clip, or shuffled-label Top-1 > 0.10 (labels are
+            shuffled between recordings, SHUFFLED_LABEL_REPEATS times per seed).
       INCOMPLETE: dataset coverage below minimum or missing P4 provenance
-                  (weights_sha256, quantization).
+                  (weights_sha256, quantization, foa_source).
   - Entry 104 G.2: Video-based dataset (num_frames >= 2) with RetinaTemporalDiff +
     VisionFoaLoop motion bbox for non-COCO; manual bbox reported as reference-only.
   - Entry 104 G.3: Explicit P4 weight SHA-256 and quantization ("int8" / "fp32")
     provenance (noting CoolPi runs INT8).
+  - This script does not extract features. The P4 vectors and the FOA boxes of a real
+    manifest come from the board path: C++ VisionFoaLoop and the INT8 network. The
+    Python FOA model and INT8 rounding below serve the self-check only.
   - Entry 104 G.4: Records that DLPFC_W 1-2 s retention is a separate hypothesis
     out of scope of Experiment D.
   - Built-in --self-check runs real compute path for positive (PASS), negative
@@ -36,6 +41,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import statistics
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -92,6 +98,31 @@ SCENE_GRID_BINS = 64
 SCENE_TRACK_FEATURES = 8
 
 WILSON_Z_95 = 1.959963984540054
+
+# A channel that hardly changes on the train split must not dominate the code after z-scoring.
+REL_STD_FLOOR = 0.05
+MIN_STD = 1e-6
+
+SHUFFLED_LABEL_REPEATS = 10
+
+# Background of the synthetic P4 map. The box of the FOA loop is wider than the object, so clutter gets into the pool.
+SYNTHETIC_CLUTTER_STD = 0.15
+
+FOA_SOURCE_CPP = "cpp_vision_foa_loop"
+FOA_SOURCE_SELF_CHECK = "self_check_python_model"
+KNOWN_GROUPS = ("coco", "intra_pair", "non_coco")
+KNOWN_SPLITS = ("train", "eval")
+KNOWN_VIEWS = ("center", "corner", "scale_05", "scale_15")
+VECTOR_FIELDS = ("p4_vec_foa", "p4_vec_manual", "p4_vec_bg", "p4p5_vec_foa", "osnet_vec")
+
+
+class ManifestError(ValueError):
+    """The manifest cannot be scored at all."""
+
+
+def popcount(mask: int) -> int:
+    """Number of set bits (int.bit_count() needs Python 3.10, the board has 3.9)."""
+    return bin(mask).count("1")
 
 
 class SplitMix64:
@@ -157,9 +188,10 @@ def run_vision_foa_loop_on_frames(
     hysteresis_enter: float = 0.06,
     max_slew_per_step: float = 0.35,
 ) -> FoaLoopResult:
-    """Track a moving object via RetinaTemporalDiff + damped FOA pose updates.
+    """Simplified model of a motion-driven FOA loop, for the self-check only.
 
-    Mirrors light_ai/src/vision/vision_foa_loop.cpp semantics:
+    It is NOT a port of light_ai/src/vision/vision_foa_loop.cpp: a real manifest must
+    carry boxes of the C++ loop (foa_source = "cpp_vision_foa_loop"). The model:
       - Requires >= 2 frames (motion-driven, Entry 104 G.2).
       - Falls back to full frame on dark frames or zero motion.
       - Applies hysteresis and slew-rate clamping to active FOA pose.
@@ -267,7 +299,7 @@ def l2_normalize(vec: Sequence[float]) -> List[float]:
 
 
 def quantize_int8_symmetric(vec: Sequence[float]) -> List[float]:
-    """Simulate symmetric per-tensor INT8 quantization (CoolPi RKNN parity)."""
+    """Symmetric INT8 rounding of a pooled vector (the board quantizes the whole P4 map before pooling)."""
     if not vec:
         return []
     max_abs = max(abs(float(v)) for v in vec)
@@ -319,7 +351,10 @@ def build_scene_feature_vector(
     tracks: Sequence[Dict[str, Any]],
     v0_collision_mode: bool = False,
 ) -> List[float]:
-    """Build 256-dim scene vector matching scene_feature_vector.hpp (v1) or legacy cls%64 (v0)."""
+    """Build 256-dim scene vector matching scene_feature_vector.hpp (v1) or legacy cls%64 (v0).
+
+    Tracks are the confirmed ones only, in frame units: cx, cy, bw, bh, vx, vy, and n_pts (trajectory points).
+    """
     out = [0.0] * SCENE_DIM
     cls_bins = SCENE_V0_CLASS_BINS if v0_collision_mode else SCENE_V1_CLASS_BINS
     grid_offset = cls_bins
@@ -348,10 +383,10 @@ def build_scene_feature_vector(
         out[base + 1] = min(max(float(tr.get("cy", 0.0)), 0.0), 1.0)
         out[base + 2] = min(max(float(tr.get("bw", 0.0)), 0.0), 1.0)
         out[base + 3] = min(max(float(tr.get("bh", 0.0)), 0.0), 1.0)
-        out[base + 4] = max(-1.0, min(1.0, float(tr.get("vx", 0.0))))
-        out[base + 5] = max(-1.0, min(1.0, float(tr.get("vy", 0.0))))
-        out[base + 6] = min(max(float(tr.get("conf", 0.0)), 0.0), 1.0)
-        out[base + 7] = min(max(float(tr.get("age_norm", 0.0)), 0.0), 1.0)
+        out[base + 4] = max(-2.0, min(2.0, float(tr.get("vx", 0.0))))
+        out[base + 5] = max(-2.0, min(2.0, float(tr.get("vy", 0.0))))
+        out[base + 6] = 1.0
+        out[base + 7] = min(max(float(tr.get("n_pts", 0)) * 0.05, 0.0), 1.0)
 
     return l2_normalize(out)
 
@@ -373,8 +408,9 @@ def fit_train_zscore(vectors: Sequence[Sequence[float]]) -> Tuple[List[float], L
         for j in range(dim):
             d = float(v[j]) - means[j]
             stds[j] += d * d
-    stds = [max(math.sqrt(s / n), 1e-6) for s in stds]
-    return means, stds
+    raw = [math.sqrt(s / n) for s in stds]
+    floor = max(MIN_STD, REL_STD_FLOOR * statistics.median(raw))
+    return means, [max(s, floor) for s in raw]
 
 
 def apply_zscore(vec: Sequence[float], means: Sequence[float], stds: Sequence[float]) -> List[float]:
@@ -406,14 +442,14 @@ def encode_binary_sdr(vec: Sequence[float], proj_w: Sequence[Sequence[float]], k
 
 
 def jaccard_bitmask(a: int, b: int) -> float:
-    union = (a | b).bit_count()
+    union = popcount(a | b)
     if union == 0:
         return 0.0
-    return float((a & b).bit_count()) / float(union)
+    return float(popcount(a & b)) / float(union)
 
 
 def bitmask_to_unit_vec(mask: int, dim: int) -> List[float]:
-    pop = mask.bit_count()
+    pop = popcount(mask)
     if pop == 0:
         return [0.0] * dim
     inv = 1.0 / math.sqrt(float(pop))
@@ -458,7 +494,7 @@ class SampleRecord:
     p4_vec_bg: Optional[List[float]] = None
     p4p5_vec_foa: Optional[List[float]] = None
     osnet_vec: Optional[List[float]] = None
-    foa_fallback_full: bool = False
+    foa_fallback_full: Optional[bool] = None  # None: the manifest does not say
 
 
 @dataclass
@@ -469,7 +505,7 @@ class ProvenanceMeta:
     weights_sha256: str = ""
     quantization: str = ""  # "int8" or "fp32"
     feature_layer: str = "P4"
-    foa_source: str = "vision_foa_loop"
+    foa_source: str = ""  # FOA_SOURCE_CPP in a real manifest
     manifest_sha256: str = ""
 
 
@@ -493,7 +529,7 @@ def load_manifest(path: Path) -> Tuple[List[SampleRecord], ProvenanceMeta]:
         weights_sha256=str(meta_raw.get("weights_sha256", "")),
         quantization=str(meta_raw.get("quantization", "")),
         feature_layer=str(meta_raw.get("feature_layer", "P4")),
-        foa_source=str(meta_raw.get("foa_source", "vision_foa_loop")),
+        foa_source=str(meta_raw.get("foa_source", "")),
         manifest_sha256=manifest_sha,
     )
     records: List[SampleRecord] = []
@@ -521,17 +557,54 @@ def load_manifest(path: Path) -> Tuple[List[SampleRecord], ProvenanceMeta]:
                 p4_vec_bg=item.get("p4_vec_bg"),
                 p4p5_vec_foa=item.get("p4p5_vec_foa"),
                 osnet_vec=item.get("osnet_vec"),
-                foa_fallback_full=bool(item.get("foa_fallback_full", False)),
+                foa_fallback_full=item.get("foa_fallback_full"),
             )
         )
     return records, meta
+
+
+def validate_samples(samples: Sequence[SampleRecord]) -> None:
+    """Reject a manifest whose numbers would mean nothing: raise ManifestError."""
+    seen_ids: set = set()
+    object_role: Dict[str, Tuple[str, Optional[str]]] = {}
+    dims: Dict[str, int] = {}
+    for s in samples:
+        if s.sample_id in seen_ids:
+            raise ManifestError(f"repeated sample_id {s.sample_id!r}")
+        seen_ids.add(s.sample_id)
+        for name, value, known in (
+            ("group", s.group, KNOWN_GROUPS),
+            ("split", s.split, KNOWN_SPLITS),
+            ("view_tag", s.view_tag, KNOWN_VIEWS),
+        ):
+            if value not in known:
+                raise ManifestError(f"{s.sample_id}: unknown {name} {value!r}")
+        if (s.group == "intra_pair") != bool(s.pair_id):
+            raise ManifestError(f"{s.sample_id}: pair_id belongs to group intra_pair, and only to it")
+        role = (s.group, s.pair_id)
+        if object_role.setdefault(s.object_id, role) != role:
+            raise ManifestError(f"object {s.object_id!r} has more than one group or pair")
+        if s.foa_fallback_full not in (None, True, False):
+            raise ManifestError(f"{s.sample_id}: foa_fallback_full must be true or false")
+        for name in VECTOR_FIELDS:
+            vec = getattr(s, name)
+            if vec is None:
+                continue
+            if not vec or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vec):
+                raise ManifestError(f"{s.sample_id}: {name} is empty or not finite")
+            if not any(vec):
+                raise ManifestError(f"{s.sample_id}: {name} is all zero")
+            # One extractor, one size: p4_vec_* must agree with each other too.
+            key = "p4_vec" if name.startswith("p4_vec") else name
+            if dims.setdefault(key, len(vec)) != len(vec):
+                raise ManifestError(f"{s.sample_id}: {name} has {len(vec)} values, others have {dims[key]}")
 
 
 def verify_dataset_and_validity(
     samples: Sequence[SampleRecord],
     meta: ProvenanceMeta,
     require_p4_provenance: bool,
-    enforce_full_coverage: bool = True,
+    require_cpp_foa: bool,
 ) -> Tuple[List[str], List[str]]:
     """Return (invalid_reasons, incomplete_reasons)."""
     invalid: List[str] = []
@@ -556,13 +629,24 @@ def verify_dataset_and_validity(
 
     # Entry 104 G.3: P4 provenance check.
     if require_p4_provenance:
-        if not meta.weights_sha256 or len(meta.weights_sha256) < 16:
-            incomplete.append("missing _meta.weights_sha256 for P4/P4+P5 weights")
+        if re.fullmatch(r"[0-9a-fA-F]{64}", meta.weights_sha256) is None:
+            incomplete.append("missing or malformed _meta.weights_sha256 (64 hex digits) for P4/P4+P5 weights")
         if meta.quantization not in ("int8", "fp32"):
             incomplete.append(f"invalid or missing _meta.quantization ({meta.quantization!r}; expected 'int8' or 'fp32')")
 
-    if not enforce_full_coverage:
-        return invalid, incomplete
+    # Entry 102 V3: the decisive box of a non-COCO object is the one of the real VisionFoaLoop.
+    if require_cpp_foa:
+        if meta.foa_source not in (FOA_SOURCE_CPP, FOA_SOURCE_SELF_CHECK):
+            incomplete.append(f"_meta.foa_source must be {FOA_SOURCE_CPP!r}, got {meta.foa_source!r}")
+        no_foa = [
+            s.sample_id for s in samples
+            if s.group == "non_coco" and (s.foa_bbox is None or s.foa_fallback_full is None)
+        ]
+        if no_foa:
+            incomplete.append(f"non-COCO samples without foa_bbox or foa_fallback_full: {no_foa[:5]}")
+        no_bg = [s.sample_id for s in samples if s.split == "eval" and s.p4_vec_bg is None]
+        if no_bg:
+            incomplete.append(f"eval samples without p4_vec_bg (background control): {no_bg[:5]}")
 
     objects_by_group: Dict[str, set] = {"coco": set(), "intra_pair": set(), "non_coco": set()}
     clips_per_obj: Dict[str, set] = {}
@@ -587,6 +671,25 @@ def verify_dataset_and_validity(
     for pair_id, cnt in sorted(intra_pair_eval_counts.items()):
         if cnt < MIN_INTRA_PAIR_EVAL_PROBES:
             incomplete.append(f"intra-class pair {pair_id!r} eval probes {cnt} < {MIN_INTRA_PAIR_EVAL_PROBES}")
+    pair_members: Dict[str, set] = {}
+    seen_parts: Dict[str, set] = {}
+    coco_classes = {s.coco_cls for s in samples if s.group == "coco"}
+    for s in samples:
+        if s.pair_id:
+            pair_members.setdefault(s.pair_id, set()).add(s.object_id)
+        parts = seen_parts.setdefault(s.object_id, set())
+        parts.add("train" if s.split == "train" else f"eval {s.view_tag}")
+    for pair_id, members in sorted(pair_members.items()):
+        if len(members) != 2:
+            incomplete.append(f"intra-class pair {pair_id!r} has {len(members)} objects, not 2")
+    for need in ("train", "eval center", "eval corner"):
+        lacking = [oid for oid, parts in sorted(seen_parts.items()) if need not in parts]
+        if lacking:
+            incomplete.append(f"objects without {need} samples: {lacking[:5]}")
+    if any(c < 0 or c >= SCENE_V1_CLASS_BINS for c in coco_classes):
+        incomplete.append("COCO samples without a valid coco_cls")
+    if len({c % SCENE_V0_CLASS_BINS for c in coco_classes}) == len(coco_classes):
+        incomplete.append("no COCO objects whose classes collide modulo 64")
     low_clip_objs = [oid for oid, cset in sorted(clips_per_obj.items()) if len(cset) < MIN_CLIPS_PER_OBJECT]
     if low_clip_objs:
         incomplete.append(f"objects with < {MIN_CLIPS_PER_OBJECT} independent clips: {low_clip_objs[:5]}")
@@ -621,6 +724,7 @@ def _score_single_seed(
     sdr_dim: int,
     sdr_k: int,
     seed: int,
+    use_foa: bool,
 ) -> Dict[str, Any]:
     means, stds = fit_train_zscore(train_vecs)
     in_dim = len(train_vecs[0])
@@ -642,14 +746,15 @@ def _score_single_seed(
                     acc[i] += uvec[i]
         return {k: l2_normalize(v) for k, v in sums.items()}
 
+    unit = 1.0 / math.sqrt(float(sdr_k))
+
     def predict_label(sdr_mask: int, centroids: Dict[str, List[float]], allowed: Optional[Sequence[str]] = None) -> str:
-        uvec = bitmask_to_unit_vec(sdr_mask, sdr_dim)
+        bits = [i for i in range(sdr_dim) if (sdr_mask >> i) & 1]
         best_label = ""
         best_score = -2.0
-        keys = allowed if allowed is not None else sorted(centroids.keys())
-        for label in keys:
+        for label in allowed if allowed is not None else sorted(centroids):
             cvec = centroids[label]
-            score = sum(uvec[i] * cvec[i] for i in range(sdr_dim))
+            score = unit * sum(cvec[i] for i in bits)
             if score > best_score:
                 best_score = score
                 best_label = label
@@ -658,17 +763,20 @@ def _score_single_seed(
     true_train_labels = [s.object_id for s in train_samples]
     centroids = build_centroids(true_train_labels)
 
-    # Shuffled-label control: object-level label permutation (deterministic per seed, exact 1/C chance).
+    # Shuffled-label control: labels are shuffled between recordings. Renaming whole objects would leave the clusters
+    # intact and test nothing, and two objects that keep their names would already look like a leak.
     shuf_rng = random.Random(seed ^ 0xA5A5A5A5)
-    uniq_labels = sorted(set(true_train_labels))
-    perm_labels = list(uniq_labels)
-    shuf_rng.shuffle(perm_labels)
-    label_perm = dict(zip(uniq_labels, perm_labels))
-    shuffled_labels = [label_perm[lbl] for lbl in true_train_labels]
-    shuf_centroids = build_centroids(shuffled_labels)
+    shuf_total = 0
+    for _ in range(SHUFFLED_LABEL_REPEATS):
+        shuffled_labels = list(true_train_labels)
+        shuf_rng.shuffle(shuffled_labels)
+        shuf_centroids = build_centroids(shuffled_labels)
+        shuf_total += sum(
+            1 for sample, mask in zip(eval_samples, eval_sdrs) if predict_label(mask, shuf_centroids) == sample.object_id
+        )
+    shuf_hits = int(math.ceil(shuf_total / float(SHUFFLED_LABEL_REPEATS)))
 
     top1_hits = 0
-    shuf_hits = 0
     center_hits = 0
     center_total = 0
     corner_hits = 0
@@ -693,10 +801,6 @@ def _score_single_seed(
         ok = 1 if pred == sample.object_id else 0
         top1_hits += ok
 
-        shuf_pred = predict_label(sdr_mask, shuf_centroids)
-        if shuf_pred == sample.object_id:
-            shuf_hits += 1
-
         if sample.view_tag == "center":
             center_total += 1
             center_hits += ok
@@ -706,7 +810,8 @@ def _score_single_seed(
 
         if sample.group == "non_coco":
             non_coco_total += 1
-            non_coco_hits += ok
+            # No motion found, the box is the whole frame: the loop did not find the object.
+            non_coco_hits += 0 if (use_foa and sample.foa_fallback_full) else ok
 
         if sample.group == "intra_pair" and sample.pair_id and len(pair_members.get(sample.pair_id, [])) >= 2:
             members = sorted(pair_members[sample.pair_id])
@@ -747,7 +852,7 @@ def _score_single_seed(
     sdr_gap = j_same - j_diff
 
     center_acc = (center_hits / float(center_total)) if center_total > 0 else 0.0
-    corner_acc = (corner_hits / float(corner_total)) if corner_total > 0 else center_acc
+    corner_acc = (corner_hits / float(corner_total)) if corner_total > 0 else 0.0
     shift_drop = max(0.0, center_acc - corner_acc)
 
     return {
@@ -756,7 +861,7 @@ def _score_single_seed(
         "eval_total": n_eval,
         "top1": top1_hits / float(max(n_eval, 1)),
         "shuffled_hits": shuf_hits,
-        "shuffled_top1": shuf_hits / float(max(n_eval, 1)),
+        "shuffled_top1": shuf_total / float(max(n_eval * SHUFFLED_LABEL_REPEATS, 1)),
         "bg_hits": bg_hits,
         "bg_total": bg_total,
         "bg_top1": (bg_hits / float(bg_total)) if bg_total > 0 else None,
@@ -785,14 +890,14 @@ def evaluate_encoder_row(
     seeds: Sequence[int],
     bbox_mode: str = "foa",
     decisive_row: bool = True,
-    enforce_full_coverage: bool = True,
 ) -> Dict[str, Any]:
     require_p4 = encoder_name in ("ventral_roi_p4", "ventral_roi_p4p5")
+    use_foa = require_p4 and bbox_mode == "foa"
     invalid_reasons, incomplete_reasons = verify_dataset_and_validity(
         samples,
         meta,
         require_p4_provenance=require_p4,
-        enforce_full_coverage=enforce_full_coverage,
+        require_cpp_foa=use_foa,
     )
 
     train_samples = [s for s in samples if s.split == "train"]
@@ -801,7 +906,7 @@ def evaluate_encoder_row(
     train_vecs_opt = [_extract_feature(s, encoder_name, bbox_mode=bbox_mode) for s in train_samples]
     eval_vecs_opt = [_extract_feature(s, encoder_name, bbox_mode=bbox_mode) for s in eval_samples]
     bg_eval_vecs = [
-        _extract_feature(s, encoder_name, bbox_mode="bg") if encoder_name == "ventral_roi_p4" else None
+        _extract_feature(s, encoder_name, bbox_mode="bg") if encoder_name == "ventral_roi_p4" and s.p4_vec_bg else None
         for s in eval_samples
     ]
 
@@ -824,7 +929,7 @@ def evaluate_encoder_row(
     eval_vecs: List[List[float]] = [v for v in eval_vecs_opt if v is not None]
 
     seed_results = [
-        _score_single_seed(train_samples, eval_samples, train_vecs, eval_vecs, bg_eval_vecs, sdr_dim, sdr_k, seed)
+        _score_single_seed(train_samples, eval_samples, train_vecs, eval_vecs, bg_eval_vecs, sdr_dim, sdr_k, seed, use_foa)
         for seed in seeds
     ]
 
@@ -837,7 +942,7 @@ def evaluate_encoder_row(
     mean_intra = statistics.mean(r["intra_acc"] for r in seed_results)
     mean_non_coco = statistics.mean(r["non_coco_acc"] for r in seed_results)
 
-    # Wilson 95% CI strictly on actual independent held-out N (median-seed hits, NEVER 3*N).
+    # Wilson 95% CI strictly on actual independent held-out N (worst-seed hits, NEVER 3*N).
     n_eval = seed_results[0]["eval_total"]
     n_intra = seed_results[0]["intra_total"]
     worst_top1_hits = min(r["top1_hits"] for r in seed_results)
@@ -850,16 +955,26 @@ def evaluate_encoder_row(
 
     # Per-pair worst-seed Wilson CI on actual per-pair N.
     per_pair_ci: Dict[str, Dict[str, Any]] = {}
+    weak_pairs: List[str] = []
     for pair_id in sorted(seed_results[0]["per_pair_stats"].keys()):
         pair_n = seed_results[0]["per_pair_stats"][pair_id][1]
         pair_worst_hits = min(r["per_pair_stats"][pair_id][0] for r in seed_results)
+        pair_mean = statistics.mean(r["per_pair_stats"][pair_id][0] for r in seed_results) / float(max(pair_n, 1))
         p_lo, p_hi = wilson_ci_95(pair_worst_hits, pair_n)
+        if pair_mean < PASS_INTRA_PAIR_MIN or p_lo <= PASS_INTRA_PAIR_CI_LOW_MIN:
+            weak_pairs.append(pair_id)
         per_pair_ci[pair_id] = {
             "n_eval": pair_n,
+            "mean_acc": round(pair_mean, 4),
             "worst_seed_acc": pair_worst_hits / float(max(pair_n, 1)),
             "wilson_95_low": round(p_lo, 4),
             "wilson_95_high": round(p_hi, 4),
         }
+
+    # Background control: the row must beat the same network looking at a random background box.
+    bg_n = seed_results[0]["bg_total"]
+    bg_ci_low, bg_ci_high = wilson_ci_95(max(r["bg_hits"] for r in seed_results), bg_n)
+    beats_background = encoder_name != "ventral_roi_p4" or (bg_n > 0 and top1_ci_low > bg_ci_high)
 
     if max(r["shuffled_top1"] for r in seed_results) > MAX_SHUFFLED_LABEL_TOP1:
         invalid_reasons.append(f"shuffled-label Top-1 exceeded {MAX_SHUFFLED_LABEL_TOP1:.2f}")
@@ -869,7 +984,7 @@ def evaluate_encoder_row(
         verdict = "INVALID"
     elif incomplete_reasons:
         verdict = "INCOMPLETE"
-    elif mean_top1 < KILL_TOP1_MAX or mean_gap < KILL_SDR_GAP_MAX or (n_intra > 0 and mean_intra < KILL_INTRA_PAIR_MAX):
+    elif mean_top1 < KILL_TOP1_MAX or mean_gap < KILL_SDR_GAP_MAX or mean_intra < KILL_INTRA_PAIR_MAX:
         verdict = "KILL"
     elif (
         mean_top1 >= PASS_TOP1_MIN
@@ -878,8 +993,10 @@ def evaluate_encoder_row(
         and mean_j_same >= PASS_JACCARD_SAME_MIN
         and mean_j_diff <= PASS_JACCARD_DIFF_MAX
         and mean_shift_drop <= PASS_SHIFT_DROP_MAX
-        and (n_intra == 0 or (mean_intra >= PASS_INTRA_PAIR_MIN and intra_ci_low > PASS_INTRA_PAIR_CI_LOW_MIN))
-        and (seed_results[0]["non_coco_total"] == 0 or mean_non_coco >= PASS_NON_COCO_FOA_MIN)
+        and n_intra > 0
+        and not weak_pairs
+        and mean_non_coco >= PASS_NON_COCO_FOA_MIN
+        and beats_background
     ):
         verdict = "PASS" if decisive_row else "REFERENCE_PASS"
     else:
@@ -908,6 +1025,7 @@ def evaluate_encoder_row(
             if seed_results[0]["bg_top1"] is not None
             else None
         ),
+        "bg_random_wilson_95": [round(bg_ci_low, 4), round(bg_ci_high, 4)] if bg_n > 0 else None,
         "jaccard_same": round(mean_j_same, 4),
         "jaccard_diff": round(mean_j_diff, 4),
         "sdr_gap": round(mean_gap, 4),
@@ -916,7 +1034,11 @@ def evaluate_encoder_row(
         "intra_class_wilson_95": [round(intra_ci_low, 4), round(intra_ci_high, 4)],
         "intra_class_n_independent": n_intra,
         "per_pair_ci": per_pair_ci,
+        "pairs_below_pass": weak_pairs,
         "non_coco_foa_acc": round(mean_non_coco, 4),
+        "non_coco_foa_fallback_eval": (
+            sum(1 for s in eval_samples if s.group == "non_coco" and s.foa_fallback_full) if use_foa else None
+        ),
         "quantization": meta.quantization if require_p4 else "n/a",
         "quantization_note": quant_note,
         "invalid_reasons": invalid_reasons,
@@ -929,8 +1051,8 @@ def run_benchmark(
     samples: Sequence[SampleRecord],
     meta: ProvenanceMeta,
     seeds: Sequence[int] = DEFAULT_SEEDS,
-    enforce_full_coverage: bool = True,
 ) -> Dict[str, Any]:
+    validate_samples(samples)
     rows: List[Dict[str, Any]] = []
     # Decisive 72/16 rows.
     for enc in ("scene_vec_v0", "scene_vec_v1", "ventral_roi_p4"):
@@ -944,7 +1066,6 @@ def run_benchmark(
                 seeds=seeds,
                 bbox_mode="foa",
                 decisive_row=True,
-                enforce_full_coverage=enforce_full_coverage,
             )
         )
     # Optional P4+P5 decisive row if present.
@@ -959,7 +1080,6 @@ def run_benchmark(
                 seeds=seeds,
                 bbox_mode="foa",
                 decisive_row=True,
-                enforce_full_coverage=enforce_full_coverage,
             )
         )
     # Reference-only rows: manual bbox (Entry 102 V3) & 256/24 upper bound (Entry 102 V1).
@@ -974,7 +1094,6 @@ def run_benchmark(
                 seeds=seeds,
                 bbox_mode="manual",
                 decisive_row=False,
-                enforce_full_coverage=enforce_full_coverage,
             )
         )
     rows.append(
@@ -987,7 +1106,6 @@ def run_benchmark(
             seeds=seeds,
             bbox_mode="foa",
             decisive_row=False,
-            enforce_full_coverage=enforce_full_coverage,
         )
     )
     if any(s.osnet_vec is not None for s in samples):
@@ -1001,7 +1119,6 @@ def run_benchmark(
                 seeds=seeds,
                 bbox_mode="foa",
                 decisive_row=False,
-                enforce_full_coverage=enforce_full_coverage,
             )
         )
 
@@ -1026,6 +1143,9 @@ def run_benchmark(
             "kill_sdr_gap_max": KILL_SDR_GAP_MAX,
             "kill_intra_pair_max": KILL_INTRA_PAIR_MAX,
             "max_shuffled_label_top1": MAX_SHUFFLED_LABEL_TOP1,
+            "shuffled_label_repeats": SHUFFLED_LABEL_REPEATS,
+            "rel_std_floor": REL_STD_FLOOR,
+            "min_std": MIN_STD,
         },
         "provenance": {
             "manifest_sha256": meta.manifest_sha256,
@@ -1078,7 +1198,7 @@ def _make_synthetic_p4_map(
     c1 = min(wf, max(c0 + 1, int(math.ceil((bbox.x + bbox.w) * wf))))
     fmap: List[List[List[float]]] = []
     for ch in range(ch_dim):
-        plane = [[rng.gauss(0.0, 0.35) for _ in range(wf)] for _ in range(hf)]
+        plane = [[rng.gauss(0.0, SYNTHETIC_CLUTTER_STD) for _ in range(wf)] for _ in range(hf)]
         val = float(proto[ch])
         for r in range(r0, r1):
             for c in range(c0, c1):
@@ -1165,6 +1285,12 @@ def build_synthetic_self_check_dataset(
                 det_cx, det_cy = 0.82, 0.22
 
             n_frames = 1 if (mode == "invalid_photo" and group == "non_coco") else 6
+            # The object is where the last frame shows it; the features go there, not where the loop looks.
+            half, side = 3, 28
+            end_r, end_c = start_rc[0] + (5 * vel_rc[0]), start_rc[1] + (5 * vel_rc[1])
+            true_bbox = BBox(
+                (end_c - half) / side, (end_r - half) / side, (2 * half + 1) / side, (2 * half + 1) / side
+            ).clamp()
             if n_frames >= 2:
                 vid = _make_synthetic_video(28, 28, n_frames, start_rc, vel_rc, patch_r=3)
                 foa_res = run_vision_foa_loop_on_frames(vid)
@@ -1175,12 +1301,13 @@ def build_synthetic_self_check_dataset(
                 fallback_full = True
 
             noise = 1.5 if mode == "negative" else 0.04
-            fmap = _make_synthetic_p4_map(protos[oid], foa_bbox, rng, noise_std=noise)
+            fmap = _make_synthetic_p4_map(protos[oid], true_bbox, rng, noise_std=noise)
             p4_foa = roi_avg_pool_l2(fmap, foa_bbox, quantization="int8")
+            p4_manual = roi_avg_pool_l2(fmap, true_bbox, quantization="int8")
             p4_bg = roi_avg_pool_l2(fmap, bg_bbox, quantization="int8")
 
             dets = [{"cls": cls_id, "conf": 0.92, "cx": det_cx, "cy": det_cy}] if cls_id >= 0 else []
-            tracks = [{"cx": det_cx, "cy": det_cy, "bw": 0.2, "bh": 0.2, "vx": 0.05, "vy": 0.05, "conf": 0.9, "age_norm": 0.5}]
+            tracks = [{"cx": det_cx, "cy": det_cy, "bw": 0.2, "bh": 0.2, "vx": 0.05, "vy": 0.05, "n_pts": 10}]
             samples.append(
                 SampleRecord(
                     sample_id=f"{oid}_{split}_{clip_num:02d}",
@@ -1197,10 +1324,10 @@ def build_synthetic_self_check_dataset(
                     detections=dets,
                     tracks=tracks,
                     foa_bbox=foa_bbox,
-                    manual_bbox=foa_bbox,
+                    manual_bbox=true_bbox,
                     bg_random_bbox=bg_bbox,
                     p4_vec_foa=p4_foa,
-                    p4_vec_manual=p4_foa,
+                    p4_vec_manual=p4_manual,
                     p4_vec_bg=p4_bg,
                     foa_fallback_full=fallback_full,
                 )
@@ -1211,7 +1338,7 @@ def build_synthetic_self_check_dataset(
         weights_sha256="a" * 64,
         quantization="int8",
         feature_layer="P4",
-        foa_source="vision_foa_loop",
+        foa_source=FOA_SOURCE_SELF_CHECK,
         manifest_sha256="b" * 64,
     )
     return samples, meta
@@ -1258,8 +1385,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.manifest is None:
         parser.error("Provide --manifest <path> or --self-check")
 
-    samples, meta = load_manifest(args.manifest)
-    report = run_benchmark(samples, meta, seeds=DEFAULT_SEEDS)
+    try:
+        samples, meta = load_manifest(args.manifest)
+        if meta.foa_source == FOA_SOURCE_SELF_CHECK:
+            raise ManifestError("foa_source of the self-check is not allowed in a manifest")
+        report = run_benchmark(samples, meta, seeds=DEFAULT_SEEDS)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"sight_00d: bad manifest: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     out_text = json.dumps(report, indent=2)
     if args.out_json is not None:
         args.out_json.write_text(out_text + "\n", encoding="utf-8")
