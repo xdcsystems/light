@@ -318,6 +318,32 @@ target_include_directories(vision_closed_loop_bench PRIVATE include)
 target_link_libraries(vision_closed_loop_bench PRIVATE light_ai::biocore_cpu)
 target_compile_options(vision_closed_loop_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
+add_executable(vision_foa_feature_dump
+    tools/vision_foa_feature_dump.cpp
+    src/vision/vision_foa_loop.cpp
+    src/npu/rknn_engine.cpp
+    src/sys/cpu_affinity.cpp
+    src/sys/rpath_verify.cpp
+    src/core/status.cpp
+)
+target_compile_definitions(vision_foa_feature_dump PRIVATE
+    LIGHT_AI_HAS_AV=1
+    LIGHT_AI_HAS_RKNN=1
+    LIGHT_AI_DEPS_LIB_PREFIX="${LIGHT_AI_DEPS_DIR}/lib/"
+)
+target_include_directories(vision_foa_feature_dump PRIVATE include tools)
+target_include_directories(vision_foa_feature_dump SYSTEM PRIVATE ${RKNN_API_INCLUDE_DIR})
+target_link_libraries(vision_foa_feature_dump PRIVATE
+    light_ai::biocore_cpu
+    PkgConfig::AV
+    ${RKNN_RT_LIBRARY}
+    pthread
+    rt
+    dl
+)
+target_link_directories(vision_foa_feature_dump PRIVATE "${LIGHT_AI_DEPS_DIR}/lib")
+target_compile_options(vision_foa_feature_dump PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
 add_executable(cognitive_kpi_bench
     tools/cognitive_kpi_bench.cpp
     src/vision/vision_microbench.cpp
