@@ -37,7 +37,8 @@ constexpr std::size_t kPlaybackFeederChunk48k = 480u;            // 10 ms @ 48 k
 constexpr std::size_t kPlaybackFeederChunk16k = 160u;            // 10 ms @ 16 kHz (kAudioFrameSamples)
 constexpr std::size_t kPlaybackTxRingSamples = 16384u;           // ~682 ms @ 24 kHz (64 KiB, power of 2)
 constexpr std::size_t kPlaybackFeederStackBytes = 131072u;       // 128 KiB StackThread stack
-constexpr std::size_t kPlaybackWarmupSilenceFrames = 2048u;      // Emergency reopen silence warm-up (~42.7 ms @ 48 kHz)
+// Emergency reopen silence warm-up (40.0 ms = 4 * 480 @ 48 kHz, M3).
+constexpr std::size_t kPlaybackWarmupSilenceFrames = 1920u;
 constexpr int kPlaybackFeederBackoffPollMs = 10;                 // EventFd poll timeout when awaiting emergency reopen
 constexpr std::size_t kPlaybackHistoryFrames = 2048u;            // Power of 2 (~42.7 ms @ 48 kHz), zero-alloc ring
 constexpr std::size_t kPlaybackDrainSilenceChunkFrames = 512u;   // Chunk size for zero-alloc silence padding
@@ -45,7 +46,14 @@ constexpr std::size_t kPlaybackDrainSilenceTotalFrames = 2048u;  // Full DMA rin
 constexpr uint32_t kPlaybackMaxLatencyUs = 42666u;               // Caps ALSA ring <= kPlaybackDrainSilenceTotalFrames
 constexpr long kPlaybackRewindMarginFrames = 96;                 // 2 ms @ 48 kHz safety margin before HW pointer
 constexpr int64_t kPlaybackReopenBackoffNs = 200000000LL;        // 200 ms non-blocking reopen retry interval
+constexpr int64_t kPlaybackReopenSlowBackoffNs = 1500000000LL;   // 1.5 s slow reopen probe after fast retries (M2)
 constexpr int64_t kPlaybackWriteErrLogIntervalNs = 1000000000LL; // 1 s rate limit on unrecoverable write error logs
+// 60 s rate limit on saturated slow reopen error logs.
+constexpr int64_t kPlaybackReopenErrLogIntervalNs = 60000000000LL;
+static_assert( kPlaybackFeederChunk48k <= kPlaybackDrainSilenceChunkFrames,
+               "feeder chunk must fit in silence_48k_buf_" );
+static_assert( kPlaybackWarmupSilenceFrames % kPlaybackFeederChunk48k == 0u,
+               "kPlaybackWarmupSilenceFrames must be an exact multiple of kPlaybackFeederChunk48k" );
 static_assert( kPlaybackDrainSilenceChunkFrames * 2u <= kPlaybackMaxChunk24k * 4u,
                "stereo_48k_buf_ must fit silence_48k_buf_" );
 static_assert( kPlaybackMaxLatencyUs <= ( kPlaybackDrainSilenceTotalFrames * 1000000u ) / kPlaybackRateHz,
@@ -65,11 +73,13 @@ enum class FadeCurve : uint8_t
     RaisedCosine = 1,
 };
 
+inline constexpr int64_t kTimingDelayUnknown = -1LL;
+
 struct PlaybackTimingSnapshot
 {
     uint64_t reopen_epoch = 0uLL;
     int64_t last_writei_ns = 0LL;
-    int64_t delay_frames_48k = -1LL;
+    int64_t delay_frames_48k = kTimingDelayUnknown;
     uint64_t xrun_count = 0uLL;
     bool continuous = false;
 };
@@ -238,7 +248,8 @@ private:
     bool reopen_pcm_locked( bool apply_backoff ) noexcept;
     Status enqueue_24k_continuous( const float* pcm_24k, std::size_t count ) noexcept;
     void try_reopen_if_pending_locked( bool ignore_barge_in = false ) noexcept;
-    void log_reopen_error_locked( const char* stage, int rc ) const noexcept;
+    void log_reopen_error_locked( const char* stage, int rc, bool already_saturated ) noexcept;
+    void emit_aec_ref_frame_locked( AudioFrame& frame, bool publish_non_continuous ) noexcept;
     Status check_writable_locked() const noexcept;
     void reset_stream_state_locked() noexcept;
     void record_recent_48k_locked( const int16_t* mono_48k, std::size_t frame_count ) noexcept;
@@ -289,13 +300,14 @@ private:
     std::atomic<uint64_t> xrun_count_atomic_ { 0uLL };
     std::atomic<uint64_t> reopen_epoch_atomic_ { 0uLL };
     std::atomic<int64_t> last_writei_ns_atomic_ { 0LL };
-    std::atomic<int64_t> last_delay_frames_atomic_ { -1LL };
+    std::atomic<int64_t> last_delay_frames_atomic_ { kTimingDelayUnknown };
     std::atomic<uint64_t> write_error_count_atomic_ { 0uLL };
     std::atomic<uint64_t> partial_write_count_atomic_ { 0uLL };
     std::atomic<uint64_t> partial_write_error_count_atomic_ { 0uLL };
     std::atomic<uint64_t> delay_error_count_atomic_ { 0uLL };
     PlaybackTimingSnapshot published_timing_ {};
     int64_t last_write_err_log_ns_ = 0LL;
+    int64_t last_reopen_err_log_ns_ = 0LL;
     int64_t last_writei_ns_local_ = 0LL;
     std::atomic<uint64_t> abort_req_epoch_ { 0uLL };
     std::atomic<bool> reset_reopen_req_ { false };

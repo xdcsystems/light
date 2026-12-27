@@ -29,6 +29,11 @@ constexpr int kMaxTransientRetries = 8;
 constexpr int kMaxResumePolls = 16;
 constexpr int kMaxReopenRetries = 3;
 
+int64_t reopen_backoff_interval_ns( const int reopen_failures ) noexcept
+{
+    return ( reopen_failures >= kMaxReopenRetries ) ? kPlaybackReopenSlowBackoffNs : kPlaybackReopenBackoffNs;
+}
+
 template <typename Fn>
 bool load_sym( void* const handle, const char* const name, Fn& out ) noexcept
 {
@@ -386,9 +391,10 @@ Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
     partial_write_error_count_atomic_.store( 0uLL, std::memory_order_release );
     delay_error_count_atomic_.store( 0uLL, std::memory_order_release );
     last_write_err_log_ns_ = 0LL;
+    last_reopen_err_log_ns_ = 0LL;
     last_writei_ns_local_ = 0LL;
     reopen_epoch_atomic_.fetch_add( 1uLL, std::memory_order_acq_rel );
-    publish_timing_snapshot_locked( 0LL, -1LL, true );
+    publish_timing_snapshot_locked( 0LL, kTimingDelayUnknown, true );
     abort_req_epoch_.store( 0uLL, std::memory_order_release );
     reset_reopen_req_.store( false, std::memory_order_release );
     barge_in_latched_.store( false, std::memory_order_release );
@@ -467,16 +473,24 @@ void AlsaPlaybackSink::close_pcm_locked() noexcept
     open_state_.store( false, std::memory_order_release );
     reopen_pending_atomic_.store( false, std::memory_order_release );
     last_writei_ns_atomic_.store( 0LL, std::memory_order_release );
-    last_delay_frames_atomic_.store( -1LL, std::memory_order_release );
+    last_delay_frames_atomic_.store( kTimingDelayUnknown, std::memory_order_release );
     barge_in_latched_.store( false, std::memory_order_release );
 }
 
-void AlsaPlaybackSink::log_reopen_error_locked( const char* const stage, const int rc ) const noexcept
+void AlsaPlaybackSink::log_reopen_error_locked( const char* const stage, const int rc,
+                                                const bool already_saturated ) noexcept
 {
     if ( log_ == nullptr )
     {
         return;
     }
+    const int64_t now_ns = mono_now_ns_locked();
+    if ( already_saturated && last_reopen_err_log_ns_ != 0LL &&
+         now_ns >= last_reopen_err_log_ns_ && ( now_ns - last_reopen_err_log_ns_ ) < kPlaybackReopenErrLogIntervalNs )
+    {
+        return;
+    }
+    last_reopen_err_log_ns_ = now_ns;
     try
     {
         log_->error() << "alsa_playback: reopen failed at " << stage << " rc=" << rc
@@ -502,6 +516,7 @@ void AlsaPlaybackSink::reset_reopen_budget_locked() noexcept
     reopen_failures_ = 0;
     has_reopen_backoff_ = false;
     last_reopen_fail_ns_ = 0LL;
+    last_reopen_err_log_ns_ = 0LL;
 }
 
 void AlsaPlaybackSink::write_warmup_silence_no_reopen_locked() noexcept
@@ -520,7 +535,7 @@ void AlsaPlaybackSink::write_warmup_silence_no_reopen_locked() noexcept
     int transient_retries = 0;
     while ( rem > 0u )
     {
-        const std::size_t chunk = std::min( rem, kPlaybackDrainSilenceChunkFrames );
+        const std::size_t chunk = std::min( rem, kPlaybackFeederChunk48k );
         const long rc = ops_.writei( ops_.ctx, pcm_, src, static_cast<unsigned long>( chunk ) );
         if ( rc > 0 )
         {
@@ -552,11 +567,15 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
         ops_.close( ops_.ctx, pcm_ );
         pcm_ = nullptr;
     }
-    if ( reopen_failures_ >= kMaxReopenRetries )
+    if ( reopen_failures_ >= kMaxReopenRetries && has_reopen_backoff_ )
     {
-        reopen_pending_ = true;
-        reopen_pending_atomic_.store( true, std::memory_order_release );
-        return false;
+        const int64_t now_ns = mono_now_ns_locked();
+        if ( now_ns >= last_reopen_fail_ns_ && ( now_ns - last_reopen_fail_ns_ ) < kPlaybackReopenSlowBackoffNs )
+        {
+            reopen_pending_ = true;
+            reopen_pending_atomic_.store( true, std::memory_order_release );
+            return false;
+        }
     }
     void* new_pcm = nullptr;
     uint32_t chosen_ch = active_channels_;
@@ -567,10 +586,14 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
     {
         reopen_pending_ = true;
         reopen_pending_atomic_.store( true, std::memory_order_release );
-        ++reopen_failures_;
-        has_reopen_backoff_ = apply_backoff;
-        last_reopen_fail_ns_ = apply_backoff ? mono_now_ns_locked() : 0LL;
-        log_reopen_error_locked( fail_stage, err_rc );
+        const bool already_saturated = ( reopen_failures_ >= kMaxReopenRetries );
+        if ( !already_saturated )
+        {
+            ++reopen_failures_;
+        }
+        has_reopen_backoff_ = apply_backoff || ( reopen_failures_ >= kMaxReopenRetries );
+        last_reopen_fail_ns_ = has_reopen_backoff_ ? mono_now_ns_locked() : 0LL;
+        log_reopen_error_locked( fail_stage, err_rc, already_saturated );
         return false;
     }
     pcm_ = new_pcm;
@@ -596,12 +619,14 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
     }
     else
     {
-        publish_timing_snapshot_locked( 0LL, -1LL, true );
+        publish_timing_snapshot_locked( 0LL, kTimingDelayUnknown, true );
     }
     reset_reopen_budget_locked();
     return true;
 }
 
+// Caller holds mx_; after kMaxReopenRetries fast failures, slow probes run at most once per
+// kPlaybackReopenSlowBackoffNs (1.5 s) so write_24k_float() callers are not stalled continuously.
 void AlsaPlaybackSink::try_reopen_if_pending_locked( const bool ignore_barge_in ) noexcept
 {
     if ( ( !ignore_barge_in && barge_in_latched_.load( std::memory_order_acquire ) ) || pcm_ != nullptr ||
@@ -609,14 +634,11 @@ void AlsaPlaybackSink::try_reopen_if_pending_locked( const bool ignore_barge_in 
     {
         return;
     }
-    if ( reopen_failures_ >= kMaxReopenRetries )
-    {
-        return;
-    }
     if ( has_reopen_backoff_ )
     {
         const int64_t now_ns = mono_now_ns_locked();
-        if ( now_ns >= last_reopen_fail_ns_ && ( now_ns - last_reopen_fail_ns_ ) < kPlaybackReopenBackoffNs )
+        const int64_t wait_ns = reopen_backoff_interval_ns( reopen_failures_ );
+        if ( now_ns >= last_reopen_fail_ns_ && ( now_ns - last_reopen_fail_ns_ ) < wait_ns )
         {
             return;
         }
@@ -739,14 +761,14 @@ int64_t AlsaPlaybackSink::query_delay_frames_locked() noexcept
 {
     if ( ops_.delay == nullptr || pcm_ == nullptr )
     {
-        return -1LL;
+        return kTimingDelayUnknown;
     }
     long d = 0;
     const int drc = ops_.delay( ops_.ctx, pcm_, &d );
     if ( drc != 0 )
     {
         delay_error_count_atomic_.fetch_add( 1uLL, std::memory_order_relaxed );
-        return -1LL;
+        return kTimingDelayUnknown;
     }
     return static_cast<int64_t>( d );
 }
@@ -823,7 +845,7 @@ void AlsaPlaybackSink::route_unrecoverable_write_error_locked( const long rc,
     }
     reopen_pending_ = true;
     reopen_pending_atomic_.store( true, std::memory_order_release );
-    publish_timing_snapshot_locked( last_writei_ns_local_, -1LL, true );
+    publish_timing_snapshot_locked( last_writei_ns_local_, kTimingDelayUnknown, true );
 }
 
 void AlsaPlaybackSink::push_ref_frame_direct_locked( const int64_t writei_ns ) noexcept
@@ -1078,20 +1100,51 @@ Status AlsaPlaybackSink::write_pcm_frames_locked( const int16_t* const mono_48k,
     return {};
 }
 
+void AlsaPlaybackSink::emit_aec_ref_frame_locked( AudioFrame& frame, const bool publish_non_continuous ) noexcept
+{
+    // Non-continuous mode avoids per-chunk snd_pcm_delay syscalls (M1); third arg is take_ref_lock.
+    if ( aec_ref_mu_ != nullptr )
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> ref_lk( *aec_ref_mu_ );
+        frame.seq = aec_ref_ring_->pushed_count();
+        aec_ref_ring_->push_overwrite( frame );
+        if ( publish_non_continuous )
+        {
+            publish_timing_snapshot_locked( last_writei_ns_local_, kTimingDelayUnknown, false );
+        }
+        return;
+    }
+    frame.seq = aec_ref_ring_->pushed_count();
+    aec_ref_ring_->push_overwrite( frame );
+    if ( publish_non_continuous )
+    {
+        publish_timing_snapshot_locked( last_writei_ns_local_, kTimingDelayUnknown, false );
+    }
+}
+
 void AlsaPlaybackSink::push_aec_ref_chunk_locked( const float* const pcm_24k, const std::size_t count ) noexcept
 {
-    if ( aec_ref_ring_ == nullptr || count == 0u )
+    if ( aec_ref_ring_ == nullptr )
     {
         return;
     }
+    const bool publish_non_continuous = !saved_cfg_.continuous_stream;
     std::size_t produced = 0u;
-    const Status ds = downsampler_.process_float_to_s16( pcm_24k, count, ref_16k_tmp_.data(), ref_16k_tmp_.size(),
-                                                         produced );
-    if ( !ds.ok() || produced == 0u )
+    const bool have_pcm = ( count > 0u ) &&
+                          downsampler_.process_float_to_s16( pcm_24k, count, ref_16k_tmp_.data(),
+                                                             ref_16k_tmp_.size(), produced ).ok() &&
+                          ( produced > 0u );
+    if ( !have_pcm )
     {
+        if ( publish_non_continuous )
+        {
+            // take_ref_lock=true: acquires *aec_ref_mu_ (when non-null) inside publish_timing_snapshot_locked.
+            publish_timing_snapshot_locked( last_writei_ns_local_, kTimingDelayUnknown, true );
+        }
         return;
     }
 
+    bool published = false;
     std::size_t idx = 0u;
     while ( idx < produced )
     {
@@ -1105,19 +1158,16 @@ void AlsaPlaybackSink::push_aec_ref_chunk_locked( const float* const pcm_24k, co
             AudioFrame frame {};
             std::copy_n( ref_16k_frame_.data(), kAudioFrameSamples, frame.pcm.data() );
             frame.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
-            if ( aec_ref_mu_ != nullptr )
-            {
-                const std::lock_guard<light_ai::platform::PiMutex> ref_lk( *aec_ref_mu_ );
-                frame.seq = aec_ref_ring_->pushed_count();
-                aec_ref_ring_->push_overwrite( frame );
-            }
-            else
-            {
-                frame.seq = aec_ref_ring_->pushed_count();
-                aec_ref_ring_->push_overwrite( frame );
-            }
+            frame.timestamp_ns = publish_non_continuous ? last_writei_ns_local_ : 0LL;
+            emit_aec_ref_frame_locked( frame, publish_non_continuous );
+            published = true;
             ref_16k_fill_ = 0u;
         }
+    }
+    if ( !published && publish_non_continuous )
+    {
+        // take_ref_lock=true: acquires *aec_ref_mu_ (when non-null) inside publish_timing_snapshot_locked.
+        publish_timing_snapshot_locked( last_writei_ns_local_, kTimingDelayUnknown, true );
     }
 }
 

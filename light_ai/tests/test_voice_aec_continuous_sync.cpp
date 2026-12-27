@@ -1587,6 +1587,196 @@ void test_n5_and_section4_diagnostic_counters( TestRun& t )
     }
 }
 
+void test_m1_non_continuous_publishes_timing_snapshot( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    dev.now_ns.store( 500000000LL, std::memory_order_relaxed );
+    dev.delay_frames_48k.store( 960LL, std::memory_order_relaxed );
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    AudioRing ref_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    AlsaPlaybackSink sink {};
+    AlsaPlaybackConfig pcfg {};
+    pcfg.continuous_stream = false;
+    CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+
+    std::array<float, 240u> chunk {};
+    chunk.fill( 0.25f );
+    CHECK( t, sink.write_24k_float( chunk.data(), chunk.size() ).ok() );
+
+    light_ai::audio::PlaybackTimingSnapshot snap {};
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( ref_mu );
+        snap = sink.timing_snapshot_under_ref_lock();
+    }
+    CHECK( t, !snap.continuous );
+    CHECK_EQ( t, snap.last_writei_ns, 500000000LL );
+    CHECK_EQ( t, snap.delay_frames_48k, -1LL );
+
+    // Sub-frame write (100 samples at 24 kHz -> <160 samples at 16 kHz, !published fallback path).
+    dev.now_ns.store( 600000000LL, std::memory_order_relaxed );
+    std::array<float, 100u> sub_chunk {};
+    sub_chunk.fill( 0.15f );
+    CHECK( t, sink.write_24k_float( sub_chunk.data(), sub_chunk.size() ).ok() );
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( ref_mu );
+        snap = sink.timing_snapshot_under_ref_lock();
+    }
+    CHECK( t, !snap.continuous );
+    CHECK_EQ( t, snap.last_writei_ns, 600000000LL );
+    CHECK_EQ( t, snap.delay_frames_48k, -1LL );
+
+    // Zero-length write (!have_pcm path) must preserve non-continuous snapshot invariants.
+    CHECK( t, sink.write_24k_float( sub_chunk.data(), 0u ).ok() );
+    {
+        const std::lock_guard<light_ai::platform::PiMutex> lk( ref_mu );
+        snap = sink.timing_snapshot_under_ref_lock();
+    }
+    CHECK( t, !snap.continuous );
+    CHECK_EQ( t, snap.delay_frames_48k, -1LL );
+    sink.close();
+}
+
+void test_m2_slow_reopen_probe_recovers_in_silence( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    AudioRing ref_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    AlsaPlaybackSink sink {};
+    AlsaPlaybackConfig pcfg {};
+    pcfg.continuous_stream = true;
+    pcfg.manual_feeder_step = true;
+    CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+
+    const uint64_t opens_initial = dev.open_calls.load( std::memory_order_acquire );
+    dev.fail_open.store( true, std::memory_order_release );
+    dev.inject_write_error.store( -EIO, std::memory_order_release );
+    CHECK( t, !sink.step_continuous_feeder_once() );
+    for ( int i = 0; i < 3; ++i )
+    {
+        dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+        CHECK( t, !sink.step_continuous_feeder_once() );
+    }
+    const uint64_t opens_after_fast = dev.open_calls.load( std::memory_order_acquire );
+    CHECK_EQ( t, opens_after_fast, opens_initial + 3uLL );
+
+    // Two consecutive failed slow probes at 1.5 s intervals verify saturated repeat cadence (N5).
+    for ( int p = 0; p < 2; ++p )
+    {
+        dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenSlowBackoffNs, std::memory_order_relaxed );
+        CHECK( t, !sink.step_continuous_feeder_once() );
+    }
+    const uint64_t opens_after_slow_fails = dev.open_calls.load( std::memory_order_acquire );
+    CHECK_EQ( t, opens_after_slow_fails, opens_after_fast + 2uLL );
+
+    // Card returns during silence (no drain() call): still throttled during < 1.5 s slow backoff.
+    dev.fail_open.store( false, std::memory_order_release );
+    dev.inject_write_error.store( 0, std::memory_order_release );
+    dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs, std::memory_order_relaxed );
+    CHECK( t, !sink.step_continuous_feeder_once() );
+    CHECK( t, sink.reopen_pending() );
+    CHECK_EQ( t, dev.open_calls.load( std::memory_order_acquire ), opens_after_slow_fails );
+
+    // After slow backoff (>= 1.5 s), feeder recovers automatically without drain(); first phrase is audible.
+    dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenSlowBackoffNs, std::memory_order_relaxed );
+    CHECK( t, sink.step_continuous_feeder_once() );
+    CHECK( t, !sink.reopen_pending() );
+    std::array<float, 240u> phrase {};
+    phrase.fill( 0.5f );
+    CHECK( t, sink.write_24k_float( phrase.data(), phrase.size() ).ok() );
+    const std::size_t before_play = dev.played_48k.size();
+    CHECK( t, sink.step_continuous_feeder_once() );
+    int peak = 0;
+    for ( std::size_t i = before_play; i < dev.played_48k.size(); ++i )
+    {
+        peak = std::max( peak, std::abs( static_cast<int>( dev.played_48k[i] ) ) );
+    }
+    CHECK( t, peak > 4000 );
+
+    // Reopen budget was reset on recovery: a subsequent -EIO recovers at fast 200 ms backoff (NB-6).
+    dev.inject_write_error.store( -EIO, std::memory_order_release );
+    CHECK( t, !sink.step_continuous_feeder_once() );
+    CHECK( t, sink.reopen_pending() );
+    dev.inject_write_error.store( 0, std::memory_order_release );
+    dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+    CHECK( t, sink.step_continuous_feeder_once() );
+    CHECK( t, !sink.reopen_pending() );
+    sink.close();
+}
+
+void test_m3_post_reopen_align_waits_for_paired_feeder_tick( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    dev.now_ns.store( 700000000LL, std::memory_order_relaxed );
+    dev.delay_frames_48k.store( 1920LL, std::memory_order_relaxed );
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    MockAecRecorder aec_rec {};
+    const MockAecCtx aec_ctx { &aec_rec };
+    const light_ai::audio::SpeexAecOps aec_ops = make_mock_aec_ops( aec_ctx );
+    VoiceDaemonConfig cfg {};
+    cfg.enable_companion_s2s = true;
+    cfg.enable_aec = true;
+    cfg.playback.continuous_stream = true;
+    cfg.playback.manual_feeder_step = true;
+    cfg.companion_rx.bind_ip = "127.0.0.1";
+    cfg.companion_rx.port = 0u;
+    std::ostringstream log_oss;
+    const Log log( log_oss, log_oss, Log::Level::Info );
+    VoiceS2sContext ctx {};
+    CHECK( t, light_ai::audio::init_voice_s2s_context( cfg, ctx, log, &ops, &aec_ops ).ok() );
+
+    // Steady-state tick + initial align.
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+    AudioFrame mic {};
+    mic.sample_count = static_cast<uint16_t>( kAudioFrameSamples );
+    mic.seq = 1uLL;
+    mic.timestamp_ns = dev.now_ns.load( std::memory_order_relaxed );
+    bool clean_vad = false;
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, false, &log ) );
+    const uint64_t aligns_before = ctx.aec_sync.initial_align_count;
+    CHECK( t, aligns_before >= 1uLL );
+
+    // Trigger -EIO -> timing snapshot must stay invalid until paired feeder tick (B1 + B2).
+    const int64_t pre_eio_ns = dev.now_ns.load( std::memory_order_relaxed );
+    dev.inject_write_error.store( -EIO, std::memory_order_release );
+    CHECK( t, !ctx.sink.step_continuous_feeder_once() );
+    dev.now_ns.fetch_add( kFrameNs, std::memory_order_relaxed );
+    {
+        std::array<float, 240u> pending_audio {};
+        pending_audio.fill( 0.2f );
+        const Status wr_st = ctx.sink.write_24k_float( pending_audio.data(), pending_audio.size() );
+        CHECK( t, wr_st.ok() );
+        light_ai::audio::PlaybackTimingSnapshot mid_snap {};
+        {
+            const std::lock_guard<light_ai::platform::PiMutex> lk( ctx.aec_ref_mu );
+            mid_snap = ctx.sink.timing_snapshot_under_ref_lock();
+        }
+        CHECK( t, mid_snap.continuous );
+        CHECK_EQ( t, mid_snap.last_writei_ns, pre_eio_ns );
+        CHECK( t, mid_snap.last_writei_ns != dev.now_ns.load( std::memory_order_relaxed ) );
+        CHECK_EQ( t, mid_snap.delay_frames_48k, light_ai::audio::kTimingDelayUnknown );
+        mic.seq = 2uLL;
+        mic.timestamp_ns = dev.now_ns.load( std::memory_order_relaxed );
+        static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, false, &log ) );
+        CHECK_EQ( t, ctx.aec_sync.initial_align_count, aligns_before );
+    }
+    dev.inject_write_error.store( 0, std::memory_order_release );
+    dev.now_ns.fetch_add( light_ai::audio::kPlaybackReopenBackoffNs + kFrameNs, std::memory_order_relaxed );
+    CHECK( t, ctx.sink.step_continuous_feeder_once() );
+
+    // Paired feeder_tick() ran inside step_continuous_feeder_once(); next capture frame snaps accurately to -160.
+    mic.seq = 3uLL;
+    mic.timestamp_ns = dev.now_ns.load( std::memory_order_relaxed );
+    static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, false, &log ) );
+    CHECK_EQ( t, ctx.aec_sync.initial_align_count, aligns_before + 1uLL );
+    CHECK( t, std::fabs( ctx.aec_sync.delay_est_samples - light_ai::audio::kAecTargetLagSamples ) <= 1.0f );
+    light_ai::audio::shutdown_voice_s2s_context( ctx );
+}
+
 }  // namespace
 
 void test_voice_aec_continuous_sync( TestRun& t )
@@ -1606,4 +1796,7 @@ void test_voice_aec_continuous_sync( TestRun& t )
     test_n2_resume_bumps_reopen_epoch( t );
     test_n3_n6_drain_budget_reset_and_late_barge_in( t );
     test_n5_and_section4_diagnostic_counters( t );
+    test_m1_non_continuous_publishes_timing_snapshot( t );
+    test_m2_slow_reopen_probe_recovers_in_silence( t );
+    test_m3_post_reopen_align_waits_for_paired_feeder_tick( t );
 }
