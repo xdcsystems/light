@@ -459,6 +459,7 @@ void test_200ms_main_loop_stall_real_feeder_thread( TestRun& t )
     std::array<float, kPlaybackFeederChunk24k * 2u> phrase {};
     phrase.fill( 0.25f );
     CHECK( t, sink.write_24k_float( phrase.data(), phrase.size() ).ok() );
+    CHECK( t, sink.drain().ok() );
     const uint64_t start_writes = dev.write_calls.load( std::memory_order_acquire );
     dev.notify_at_writes.store( start_writes + 32uLL, std::memory_order_release );
     if ( dev.write_calls.load( std::memory_order_acquire ) < ( start_writes + 32uLL ) )
@@ -582,9 +583,9 @@ void test_subframe_3ms_phase_shift_unchanged_frame_count( TestRun& t )
         mic.timestamp_ns = t_ns + shift_3ms_ns;
         static_cast<void>( light_ai::audio::process_voice_aec_frame( ctx, cfg, mic, clean_vad, true ) );
     }
-    // Wait until non-zero frames pass through the 2-frame queue; verify speech frames didn't jump.
+    // Wait until non-zero frames pass through the 3-frame startup prebuffer + 2-frame queue; verify speech frames didn't jump.
     const int64_t during_speech_adj = ctx.aec_sync.drift_adjust_samples;
-    CHECK( t, during_speech_adj >= after_short_pause - 3LL );
+    CHECK( t, during_speech_adj >= after_short_pause - 6LL );
 
     // Next pause (80 frames): finishes removing remainder of 48-sample shift to within <= 2 samples (0.125 ms).
     for ( int i = 0; i < 80; ++i )
@@ -1482,6 +1483,7 @@ void test_n3_n6_drain_budget_reset_and_late_barge_in( TestRun& t )
         AlsaPlaybackConfig pcfg {};
         pcfg.continuous_stream = true;
         pcfg.manual_feeder_step = true;
+        pcfg.startup_prebuffer_samples_24k = 0u;
         CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
 
         // Enqueue stale phrase audio, then fail writei + exhaust 3 reopen attempts.
@@ -1649,6 +1651,7 @@ void test_m2_slow_reopen_probe_recovers_in_silence( TestRun& t )
     AlsaPlaybackConfig pcfg {};
     pcfg.continuous_stream = true;
     pcfg.manual_feeder_step = true;
+    pcfg.startup_prebuffer_samples_24k = 0u;
     CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
 
     const uint64_t opens_initial = dev.open_calls.load( std::memory_order_acquire );
@@ -1777,6 +1780,147 @@ void test_m3_post_reopen_align_waits_for_paired_feeder_tick( TestRun& t )
     light_ai::audio::shutdown_voice_s2s_context( ctx );
 }
 
+int max_abs_s16_range( const std::vector<int16_t>& buf, const std::size_t begin_idx ) noexcept
+{
+    int peak = 0;
+    for ( std::size_t i = begin_idx; i < buf.size(); ++i )
+    {
+        peak = std::max( peak, std::abs( static_cast<int>( buf[i] ) ) );
+    }
+    return peak;
+}
+
+void test_111_b1_startup_prebuffer_3_chunks_and_zero_gaps( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    AudioRing ref_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    AlsaPlaybackSink sink {};
+    AlsaPlaybackConfig pcfg {};
+    pcfg.continuous_stream = true;
+    pcfg.manual_feeder_step = true;
+    CHECK_EQ( t, pcfg.startup_prebuffer_samples_24k, light_ai::audio::kPlaybackDefaultPrebufferSamples24k );
+    CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+
+    std::array<float, light_ai::audio::kPlaybackMaxChunk24k> hop {};
+    hop.fill( 0.45f );
+
+    // Chunk 1 (256 < 768): feeder holds silence and still publishes AEC ref 1:1.
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    std::size_t pos = dev.played_48k.size();
+    CHECK( t, sink.step_continuous_feeder_once() );
+    CHECK( t, max_abs_s16_range( dev.played_48k, pos ) == 0 );
+    CHECK_EQ( t, ref_ring.size(), 1 );
+
+    // Chunk 2 (512 < 768): still prebuffering cleanly.
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    pos = dev.played_48k.size();
+    CHECK( t, sink.step_continuous_feeder_once() );
+    CHECK( t, max_abs_s16_range( dev.played_48k, pos ) == 0 );
+    CHECK_EQ( t, ref_ring.size(), 2 );
+
+    // Chunk 3 (768 >= 768): playout begins immediately with zero mid-phrase silence across 10 hops.
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    int silent_ticks_mid_phrase = 0;
+    for ( int h = 0; h < 10; ++h )
+    {
+        pos = dev.played_48k.size();
+        CHECK( t, sink.step_continuous_feeder_once() );
+        if ( max_abs_s16_range( dev.played_48k, pos ) < 2000 )
+        {
+            ++silent_ticks_mid_phrase;
+        }
+        if ( h < 7 )
+        {
+            CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+        }
+    }
+    CHECK_EQ( t, silent_ticks_mid_phrase, 0 );
+    CHECK_EQ( t, sink.frames_written_48k(), 12uLL * light_ai::audio::kPlaybackFeederChunk48k );
+    CHECK_EQ( t, ref_ring.size(), 12 );
+    sink.close();
+}
+
+void test_111_b1_startup_prebuffer_short_phrase_drain_and_stall( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    AudioRing ref_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    AlsaPlaybackSink sink {};
+    AlsaPlaybackConfig pcfg {};
+    pcfg.continuous_stream = true;
+    pcfg.manual_feeder_step = true;
+    CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+
+    std::array<float, light_ai::audio::kPlaybackMaxChunk24k> hop {};
+    hop.fill( 0.5f );
+
+    // (a) Short 1-chunk phrase flushed immediately by drain().
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    CHECK( t, sink.drain().ok() );
+    std::size_t pos = dev.played_48k.size();
+    CHECK( t, sink.step_continuous_feeder_once() );
+    CHECK( t, max_abs_s16_range( dev.played_48k, pos ) > 4000 );
+    // Drain trailing 16 samples so prebuffer re-arms.
+    CHECK( t, sink.step_continuous_feeder_once() );
+
+    // (b) Undrained 1-chunk phrase flushes after kPlaybackPrebufferMaxWaitTicks (never hangs).
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    int first_audible_tick = -1;
+    for ( int tick = 0; tick < 8; ++tick )
+    {
+        pos = dev.played_48k.size();
+        CHECK( t, sink.step_continuous_feeder_once() );
+        if ( first_audible_tick < 0 && max_abs_s16_range( dev.played_48k, pos ) > 4000 )
+        {
+            first_audible_tick = tick;
+        }
+    }
+    CHECK_EQ( t, first_audible_tick, static_cast<int>( light_ai::audio::kPlaybackPrebufferMaxWaitTicks ) );
+    sink.close();
+}
+
+void test_111_b1_startup_prebuffer_barge_in_rearms_and_validation( TestRun& t )
+{
+    MockContinuousPcm dev {};
+    const MockContinuousPcmCtx pcm_ctx { &dev };
+    const PlaybackPcmOps ops = make_continuous_ops( pcm_ctx );
+    AudioRing ref_ring {};
+    light_ai::platform::PiMutex ref_mu {};
+    AlsaPlaybackSink sink {};
+
+    // Reject threshold > ring half-capacity.
+    AlsaPlaybackConfig bad_cfg {};
+    bad_cfg.continuous_stream = true;
+    bad_cfg.manual_feeder_step = true;
+    bad_cfg.startup_prebuffer_samples_24k = light_ai::audio::kPlaybackTxRingSamples;
+    CHECK( t, !sink.open( bad_cfg, ops, &ref_ring, &ref_mu ).ok() );
+
+    AlsaPlaybackConfig pcfg {};
+    pcfg.continuous_stream = true;
+    pcfg.manual_feeder_step = true;
+    CHECK( t, sink.open( pcfg, ops, &ref_ring, &ref_mu ).ok() );
+
+    std::array<float, light_ai::audio::kPlaybackMaxChunk24k> hop {};
+    hop.fill( 0.5f );
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    CHECK( t, sink.drain().ok() );
+    CHECK( t, sink.barge_in_abort().ok() );
+    CHECK( t, sink.step_continuous_feeder_once() );  // Consumes abort + runs fade.
+    sink.clear_barge_in();
+
+    // Phrase 2 with only 1 chunk must NOT bypass prebuffer from the pre-barge-in drain().
+    CHECK( t, sink.write_24k_float( hop.data(), hop.size() ).ok() );
+    const std::size_t pos = dev.played_48k.size();
+    CHECK( t, sink.step_continuous_feeder_once() );
+    CHECK( t, max_abs_s16_range( dev.played_48k, pos ) == 0 );
+    sink.close();
+}
+
 }  // namespace
 
 void test_voice_aec_continuous_sync( TestRun& t )
@@ -1799,4 +1943,7 @@ void test_voice_aec_continuous_sync( TestRun& t )
     test_m1_non_continuous_publishes_timing_snapshot( t );
     test_m2_slow_reopen_probe_recovers_in_silence( t );
     test_m3_post_reopen_align_waits_for_paired_feeder_tick( t );
+    test_111_b1_startup_prebuffer_3_chunks_and_zero_gaps( t );
+    test_111_b1_startup_prebuffer_short_phrase_drain_and_stall( t );
+    test_111_b1_startup_prebuffer_barge_in_rearms_and_validation( t );
 }

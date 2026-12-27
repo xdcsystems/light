@@ -178,6 +178,10 @@ Status validate_config( const AlsaPlaybackConfig& cfg ) noexcept
     {
         return make_status( Errc::Invalid, "alsa_playback: latency_us out of [1, 42666]" );
     }
+    if ( cfg.startup_prebuffer_samples_24k > ( kPlaybackTxRingSamples / 2u ) )
+    {
+        return make_status( Errc::Invalid, "alsa_playback: startup_prebuffer_samples_24k exceeds ring half-capacity" );
+    }
     return {};
 }
 
@@ -375,6 +379,8 @@ Status AlsaPlaybackSink::open_locked( const AlsaPlaybackConfig& cfg,
     xrun_count_ = 0uLL;
     tx_24k_ring_.clear();
     seen_abort_epoch_ = 0uLL;
+    drain_req_epoch_.store( 0uLL, std::memory_order_release );
+    reset_prebuffer_state( 0uLL );
     active_fade_rem_ = 0u;
     active_fade_pos_ = 0u;
     active_fade_start_ = 0;
@@ -606,6 +612,7 @@ bool AlsaPlaybackSink::reopen_pcm_locked( const bool apply_backoff ) noexcept
         const uint64_t req = abort_req_epoch_.load( std::memory_order_acquire );
         tx_24k_ring_.discard_all();
         seen_abort_epoch_ = req;
+        reset_prebuffer_state( drain_req_epoch_.load( std::memory_order_acquire ) );
         upsampler_.reset();
         downsampler_.reset();
         ref_16k_fill_ = 0u;
@@ -696,9 +703,64 @@ void AlsaPlaybackSink::feeder_wait_backoff() noexcept
     static_cast<void>( ::poll( &pfd, 1u, kPlaybackFeederBackoffPollMs ) );
 }
 
+void AlsaPlaybackSink::reset_prebuffer_state( const uint64_t synced_drain_epoch ) noexcept
+{
+    seen_drain_epoch_ = synced_drain_epoch;
+    prebuffering_ = true;
+    prebuffer_stall_ticks_ = 0u;
+    prebuffer_total_ticks_ = 0u;
+    prebuffer_last_avail_ = 0u;
+}
+
+std::size_t AlsaPlaybackSink::pop_feeder_24k_chunk() noexcept
+{
+    const std::size_t thresh = saved_cfg_.startup_prebuffer_samples_24k;
+    const uint64_t drain_epoch = drain_req_epoch_.load( std::memory_order_acquire );
+    const bool drain_flushing = ( drain_epoch != seen_drain_epoch_ );
+    seen_drain_epoch_ = drain_epoch;
+    if ( thresh > 0u && prebuffering_ )
+    {
+        const std::size_t avail = tx_24k_ring_.size_approx();
+        if ( avail == 0u )
+        {
+            reset_prebuffer_state( seen_drain_epoch_ );
+            return 0u;
+        }
+        const bool ready = ( avail >= thresh ) || drain_flushing;
+        if ( !ready )
+        {
+            ++prebuffer_total_ticks_;
+            if ( avail > prebuffer_last_avail_ )
+            {
+                prebuffer_last_avail_ = avail;
+                prebuffer_stall_ticks_ = 0u;
+            }
+            else
+            {
+                ++prebuffer_stall_ticks_;
+            }
+            const bool stalled = ( prebuffer_stall_ticks_ >= kPlaybackPrebufferMaxWaitTicks ) ||
+                                 ( prebuffer_total_ticks_ >= kPlaybackPrebufferMaxTotalWaitTicks );
+            if ( !stalled )
+            {
+                return 0u;
+            }
+        }
+        reset_prebuffer_state( seen_drain_epoch_ );
+        prebuffering_ = false;
+    }
+    const std::size_t got = tx_24k_ring_.pop_n( feeder_24k_buf_.data(), kPlaybackFeederChunk24k );
+    if ( got < kPlaybackFeederChunk24k && thresh > 0u )
+    {
+        reset_prebuffer_state( seen_drain_epoch_ );
+    }
+    return got;
+}
+
 void AlsaPlaybackSink::begin_stream_fade( const uint64_t req_epoch ) noexcept
 {
     seen_abort_epoch_ = req_epoch;
+    reset_prebuffer_state( drain_req_epoch_.load( std::memory_order_acquire ) );
     tx_24k_ring_.discard_all();
     upsampler_.reset();
     downsampler_.reset();
@@ -738,7 +800,7 @@ bool AlsaPlaybackSink::fill_feeder_chunk( bool& push_ref_out ) noexcept
         push_ref_out = true;
         return true;
     }
-    const std::size_t got = tx_24k_ring_.pop_n( feeder_24k_buf_.data(), kPlaybackFeederChunk24k );
+    const std::size_t got = pop_feeder_24k_chunk();
     if ( got < kPlaybackFeederChunk24k )
     {
         std::fill_n( feeder_24k_buf_.data() + got, kPlaybackFeederChunk24k - got, 0.0f );
@@ -1271,6 +1333,10 @@ Status AlsaPlaybackSink::drain() noexcept
         if ( reopen_pending_atomic_.load( std::memory_order_acquire ) )
         {
             reset_reopen_req_.store( true, std::memory_order_release );
+        }
+        if ( !barge_in_latched_.load( std::memory_order_acquire ) )
+        {
+            drain_req_epoch_.fetch_add( 1uLL, std::memory_order_acq_rel );
         }
         return {};
     }

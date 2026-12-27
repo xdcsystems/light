@@ -36,6 +36,9 @@ constexpr std::size_t kPlaybackFeederChunk24k = 240u;            // 10 ms @ 24 k
 constexpr std::size_t kPlaybackFeederChunk48k = 480u;            // 10 ms @ 48 kHz
 constexpr std::size_t kPlaybackFeederChunk16k = 160u;            // 10 ms @ 16 kHz (kAudioFrameSamples)
 constexpr std::size_t kPlaybackTxRingSamples = 16384u;           // ~682 ms @ 24 kHz (64 KiB, power of 2)
+constexpr std::size_t kPlaybackDefaultPrebufferSamples24k = 3u * kPlaybackMaxChunk24k;  // 768 @ 24 kHz (32 ms)
+constexpr std::size_t kPlaybackPrebufferMaxWaitTicks = 4u;       // 4 unchanged ticks ceiling for undrained phrases
+constexpr std::size_t kPlaybackPrebufferMaxTotalWaitTicks = 8u;  // 80 ms total ceiling for slow trickle producers
 constexpr std::size_t kPlaybackFeederStackBytes = 131072u;       // 128 KiB StackThread stack
 // Emergency reopen silence warm-up (40.0 ms = 4 * 480 @ 48 kHz, M3).
 constexpr std::size_t kPlaybackWarmupSilenceFrames = 1920u;
@@ -66,6 +69,8 @@ static_assert( kPlaybackFeederChunk48k <= kPlaybackMaxChunk24k * 2u,
                "mono_48k_buf_ must fit a 10 ms continuous feeder chunk" );
 static_assert( kPlaybackFeederChunk16k == kAudioFrameSamples,
                "Continuous feeder 16 kHz chunk must match AudioFrame sample count" );
+static_assert( kPlaybackDefaultPrebufferSamples24k <= kPlaybackTxRingSamples / 2u,
+               "Default startup prebuffer must fit comfortably in tx_24k_ring_" );
 
 enum class FadeCurve : uint8_t
 {
@@ -160,6 +165,7 @@ struct AlsaPlaybackConfig
     bool allow_stereo_fallback = true;
     bool continuous_stream = false;   // Entry 083 continuous silence-in-pauses feeder stream
     bool manual_feeder_step = false;  // Deterministic test mode: continuous state without spawning OS thread
+    std::size_t startup_prebuffer_samples_24k = kPlaybackDefaultPrebufferSamples24k;  // 0 disables phrase prebuffering
 };
 
 class AlsaPlaybackSink : private NonMovable<AlsaPlaybackSink>
@@ -235,6 +241,8 @@ private:
     bool feeder_tick() noexcept;
     void feeder_wait_backoff() noexcept;
     void begin_stream_fade( uint64_t req_epoch ) noexcept;
+    void reset_prebuffer_state( uint64_t synced_drain_epoch ) noexcept;
+    std::size_t pop_feeder_24k_chunk() noexcept;
     bool fill_feeder_chunk( bool& push_ref_out ) noexcept;
     void push_ref_frame_direct_locked( int64_t writei_ns ) noexcept;
     int64_t query_delay_frames_locked() noexcept;
@@ -310,6 +318,7 @@ private:
     int64_t last_reopen_err_log_ns_ = 0LL;
     int64_t last_writei_ns_local_ = 0LL;
     std::atomic<uint64_t> abort_req_epoch_ { 0uLL };
+    std::atomic<uint64_t> drain_req_epoch_ { 0uLL };
     std::atomic<bool> reset_reopen_req_ { false };
     std::atomic<bool> feeder_stop_ { false };
     light_ai::platform::EventFd stop_efd_ {};
@@ -321,6 +330,11 @@ private:
 
     // Feeder-thread-only state (owned exclusively by feeder while continuous_active_ is true).
     uint64_t seen_abort_epoch_ = 0uLL;
+    uint64_t seen_drain_epoch_ = 0uLL;
+    bool prebuffering_ = true;
+    std::size_t prebuffer_stall_ticks_ = 0u;
+    std::size_t prebuffer_total_ticks_ = 0u;
+    std::size_t prebuffer_last_avail_ = 0u;
     uint32_t active_fade_rem_ = 0u;
     uint32_t active_fade_pos_ = 0u;
     int16_t active_fade_start_ = 0;
