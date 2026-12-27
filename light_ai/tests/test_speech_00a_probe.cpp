@@ -562,7 +562,7 @@ void test_exp_a_bit_budget_and_seed_hygiene( TestRun& t )
     speech_00a::TrackA1CalibReport cal {};
     const std::vector<speech_00a::TrackA1CalibCandidate> grid { { 8u, 2u, 64u, 0.0, 0.0, 0.0, 0.0, false, false } };
     CHECK( t, !speech_00a::run_track_a1_calibrate_ref( { speech_00a::kTrackA1Seeds[0] }, 4u, 2u, 4u, grid, cal ).ok() );
-    speech_00a::TrackA2Config a2_cfg {};
+    const speech_00a::TrackA2Config a2_cfg {};
     speech_00a::TrackA2DevSelectReport dev_sel {};
     CHECK( t, !speech_00a::run_track_a2_dev_select( a2_cfg, { speech_00a::kTrackA2Seeds[0] }, dev_sel ).ok() );
     speech_00a::ExpAControlsReport ctrl {};
@@ -614,10 +614,10 @@ void test_exp_a_paired_bootstrap_and_verdicts( TestRun& t )
                   speech_00a::TrackA2Verdict::Int16Delta );
 }
 
-void test_exp_a_tie_separation_protocol_lock_and_aggregation( TestRun& t )
+void test_exp_a_tie_separation_and_a2_aggregation( TestRun& t )
 {
     // Entry 116 §B #2: high tie_rate ONLY on int4 does NOT invalidate Track A2; CI rule still picks INT16_DELTA.
-    speech_00a::TrackA2Config a2_cfg {};
+    const speech_00a::TrackA2Config a2_cfg {};
     std::vector<speech_00a::TrackA2SeedRow> a2_rows {};
     for ( const uint64_t seed : speech_00a::kTrackA2Seeds )
     {
@@ -705,7 +705,7 @@ void test_exp_a_tie_separation_protocol_lock_and_aggregation( TestRun& t )
     dup_a2[11] = dup_a2[0];
     CHECK( t, !speech_00a::aggregate_track_a2_seed_jsons( dup_a2, a2_agg ).ok() );
     // Missing seed rejected.
-    std::vector<std::string> short_a2( a2_blobs.begin(), a2_blobs.begin() + 11 );
+    const std::vector<std::string> short_a2( a2_blobs.begin(), a2_blobs.begin() + 11 );
     CHECK( t, !speech_00a::aggregate_track_a2_seed_jsons( short_a2, a2_agg ).ok() );
     // Mismatched config across seed JSONs marks protocol_ok = false and suppresses verdict.
     std::vector<std::string> mismatch_a2 = a2_blobs;
@@ -717,7 +717,10 @@ void test_exp_a_tie_separation_protocol_lock_and_aggregation( TestRun& t )
     CHECK( t, speech_00a::aggregate_track_a2_seed_jsons( mismatch_a2, a2_agg ).ok() );
     CHECK( t, !a2_agg.protocol_ok );
     CHECK( t, !a2_agg.has_verdict );
+}
 
+void test_exp_a_protocol_lock_and_a1_aggregation( TestRun& t )
+{
     // Track A1 single-seed JSON round-trip, protocol lock & fp_ref corridor check.
     // Entry 118 §V: separated A1/A2 frozen constants, int4 scale max=1.944448, selected variant=Int4PlasticStoch.
     CHECK_EQ( t, speech_00a::kTrackA1CalibratedNumWords, 8u );
@@ -738,7 +741,7 @@ void test_exp_a_tie_separation_protocol_lock_and_aggregation( TestRun& t )
         det_cfg.selected_int4_variant = speech_00a::ReadoutPlasticity::Int4PlasticDet;
         CHECK( t, !speech_00a::is_track_a2_protocol_locked( det_cfg ) );
     }
-    speech_00a::TrackA1Config a1_cfg {};
+    const speech_00a::TrackA1Config a1_cfg {};
     std::vector<std::string> a1_blobs {};
     for ( const uint64_t seed : speech_00a::kTrackA1Seeds )
     {
@@ -896,7 +899,8 @@ void test_speech_00a_probe( TestRun& t )
     test_single_cell_and_replay( t, self_check );
     test_exp_a_bit_budget_and_seed_hygiene( t );
     test_exp_a_paired_bootstrap_and_verdicts( t );
-    test_exp_a_tie_separation_protocol_lock_and_aggregation( t );
+    test_exp_a_tie_separation_and_a2_aggregation( t );
+    test_exp_a_protocol_lock_and_a1_aggregation( t );
     test_exp_a_paired_init_and_int4_det_viability( t );
     test_exp_a_dev_smoke_calibration_and_controls( t );
 }

@@ -439,10 +439,10 @@ inline Int4DetStepAnalysis analyze_int4_det_step_viability( const uint32_t activ
     out.step_int4 = out.scale_max / kInt4Scale;
     out.half_step_int4 = 0.5 * out.step_int4;
     // Learning rule divides by actual firing hidden neurons: max |dw_chosen| = 0.80 * 1.0 * 0.75 / active = 0.60 / active.
-    constexpr double kMaxNumerator = kDaLearnRate * 0.75;
-    out.max_single_step_dw = kMaxNumerator / static_cast<double>( out.active_hidden_fired );
+    constexpr double max_numerator = kDaLearnRate * 0.75;
+    out.max_single_step_dw = max_numerator / static_cast<double>( out.active_hidden_fired );
     out.ratio_to_half_step = out.max_single_step_dw / out.half_step_int4;
-    out.dead_threshold_active = static_cast<uint32_t>( std::floor( kMaxNumerator / out.half_step_int4 ) ) + 1u;
+    out.dead_threshold_active = static_cast<uint32_t>( std::floor( max_numerator / out.half_step_int4 ) ) + 1u;
     out.det_is_dead = ( out.max_single_step_dw < out.half_step_int4 );
     return out;
 }
@@ -524,18 +524,26 @@ inline void init_quantized_readout_state( const ReadoutPlasticity mode,
             static_cast<int32_t>( std::llround( pool.readout_w[i] / out.int4_step ) ),
             -kReadoutInt4MaxQ, kReadoutInt4MaxQ );
         out.base_q[i] = static_cast<int8_t>( q4 );
-        if ( ( mode == ReadoutPlasticity::Int4PlasticDet ) || ( mode == ReadoutPlasticity::Int4PlasticStoch ) )
+        switch ( mode )
         {
-            pool.readout_w[i] = std::clamp( static_cast<double>( q4 ) * out.int4_step, kWeightMin, kWeightMax );
-        }
-        else if ( mode == ReadoutPlasticity::Int16DeltaPlastic )
-        {
-            const double base_w = static_cast<double>( q4 ) * out.int4_step;
-            const int32_t dq = std::clamp<int32_t>(
-                static_cast<int32_t>( std::llround( ( pool.readout_w[i] - base_w ) * kQ88Scale ) ),
-                -kReadoutDeltaQ88Max, kReadoutDeltaQ88Max );
-            out.delta_q88[i] = static_cast<int16_t>( dq );
-            pool.readout_w[i] = std::clamp( base_w + ( static_cast<double>( dq ) / kQ88Scale ), kWeightMin, kWeightMax );
+            case ReadoutPlasticity::Int4PlasticDet:
+            case ReadoutPlasticity::Int4PlasticStoch:
+                pool.readout_w[i] = std::clamp( static_cast<double>( q4 ) * out.int4_step, kWeightMin, kWeightMax );
+                break;
+            case ReadoutPlasticity::Int16DeltaPlastic:
+            {
+                const double base_w = static_cast<double>( q4 ) * out.int4_step;
+                const int32_t dq = std::clamp<int32_t>(
+                    static_cast<int32_t>( std::llround( ( pool.readout_w[i] - base_w ) * kQ88Scale ) ),
+                    -kReadoutDeltaQ88Max, kReadoutDeltaQ88Max );
+                out.delta_q88[i] = static_cast<int16_t>( dq );
+                pool.readout_w[i] =
+                    std::clamp( base_w + ( static_cast<double>( dq ) / kQ88Scale ), kWeightMin, kWeightMax );
+                break;
+            }
+            case ReadoutPlasticity::Fp64Plastic:
+            default:
+                break;
         }
     }
 }
@@ -566,38 +574,45 @@ inline void apply_quantized_readout_da_stdp( LocalSynapsePool& pool,
         }
         // Identical [-kWeightMax, +kWeightMax] weight clip for all formats.
         const double target = std::clamp( pool.readout_w[i] + dw, kWeightMin, kWeightMax );
-        if ( qstate.mode == ReadoutPlasticity::Fp64Plastic )
+        switch ( qstate.mode )
         {
-            pool.readout_w[i] = target;
-        }
-        else if ( qstate.mode == ReadoutPlasticity::Int4PlasticDet )
-        {
-            const int32_t q4 = std::clamp<int32_t>(
-                static_cast<int32_t>( std::llround( target / qstate.int4_step ) ),
-                -kReadoutInt4MaxQ, kReadoutInt4MaxQ );
-            qstate.base_q[i] = static_cast<int8_t>( q4 );
-            pool.readout_w[i] = std::clamp( static_cast<double>( q4 ) * qstate.int4_step, kWeightMin, kWeightMax );
-        }
-        else if ( qstate.mode == ReadoutPlasticity::Int4PlasticStoch )
-        {
-            const double scaled = target / qstate.int4_step;
-            const double floored = std::floor( scaled );
-            const double frac = scaled - floored;
-            const double u = static_cast<double>( splitmix64_next( qstate.quant_rng ) & 0xFFFFFFFFuLL ) / 4294967296.0;
-            const int32_t q4 = std::clamp<int32_t>(
-                static_cast<int32_t>( floored ) + ( ( u < frac ) ? 1 : 0 ),
-                -kReadoutInt4MaxQ, kReadoutInt4MaxQ );
-            qstate.base_q[i] = static_cast<int8_t>( q4 );
-            pool.readout_w[i] = std::clamp( static_cast<double>( q4 ) * qstate.int4_step, kWeightMin, kWeightMax );
-        }
-        else
-        {
-            const double base_w = static_cast<double>( qstate.base_q[i] ) * qstate.int4_step;
-            const int32_t dq = std::clamp<int32_t>(
-                static_cast<int32_t>( std::llround( ( target - base_w ) * kQ88Scale ) ),
-                -kReadoutDeltaQ88Max, kReadoutDeltaQ88Max );
-            qstate.delta_q88[i] = static_cast<int16_t>( dq );
-            pool.readout_w[i] = std::clamp( base_w + ( static_cast<double>( dq ) / kQ88Scale ), kWeightMin, kWeightMax );
+            case ReadoutPlasticity::Fp64Plastic:
+                pool.readout_w[i] = target;
+                break;
+            case ReadoutPlasticity::Int4PlasticDet:
+            {
+                const int32_t q4 = std::clamp<int32_t>(
+                    static_cast<int32_t>( std::llround( target / qstate.int4_step ) ),
+                    -kReadoutInt4MaxQ, kReadoutInt4MaxQ );
+                qstate.base_q[i] = static_cast<int8_t>( q4 );
+                pool.readout_w[i] = std::clamp( static_cast<double>( q4 ) * qstate.int4_step, kWeightMin, kWeightMax );
+                break;
+            }
+            case ReadoutPlasticity::Int4PlasticStoch:
+            {
+                const double scaled = target / qstate.int4_step;
+                const double floored = std::floor( scaled );
+                const double frac = scaled - floored;
+                const double u =
+                    static_cast<double>( splitmix64_next( qstate.quant_rng ) & 0xFFFFFFFFuLL ) / 4294967296.0;
+                const int32_t q4 = std::clamp<int32_t>(
+                    static_cast<int32_t>( floored ) + ( ( u < frac ) ? 1 : 0 ),
+                    -kReadoutInt4MaxQ, kReadoutInt4MaxQ );
+                qstate.base_q[i] = static_cast<int8_t>( q4 );
+                pool.readout_w[i] = std::clamp( static_cast<double>( q4 ) * qstate.int4_step, kWeightMin, kWeightMax );
+                break;
+            }
+            case ReadoutPlasticity::Int16DeltaPlastic:
+            {
+                const double base_w = static_cast<double>( qstate.base_q[i] ) * qstate.int4_step;
+                const int32_t dq = std::clamp<int32_t>(
+                    static_cast<int32_t>( std::llround( ( target - base_w ) * kQ88Scale ) ),
+                    -kReadoutDeltaQ88Max, kReadoutDeltaQ88Max );
+                qstate.delta_q88[i] = static_cast<int16_t>( dq );
+                pool.readout_w[i] =
+                    std::clamp( base_w + ( static_cast<double>( dq ) / kQ88Scale ), kWeightMin, kWeightMax );
+                break;
+            }
         }
     }
     std::fill( pool.readout_elig.begin(), pool.readout_elig.end(), 0.0 );
@@ -648,6 +663,58 @@ inline bool exp_a_eval_safety_ok( const ExpAEvalSummary& m, const double max_tie
     return exp_a_biophysical_safety_ok( m ) && exp_a_ref_tie_ok( m, max_tie );
 }
 
+inline Status evaluate_exp_a_single_trial( biocore::CpuNeonFp64Backend& backend,
+                                           const biocore::CpuRollbackState& warm_snap,
+                                           const LocalSynapsePool& pool,
+                                           const WordTarget& target,
+                                           const uint64_t word_template,
+                                           const uint64_t seed,
+                                           const uint64_t eval_salt,
+                                           const uint32_t step_windows,
+                                           const uint32_t noise_flips,
+                                           uint32_t& trial_counter,
+                                           uint64_t& tie_rng,
+                                           uint32_t& word_hits,
+                                           ExpAEvalSummary& res )
+{
+    const uint64_t noisy = sample_noisy_word_mask( word_template, seed, eval_salt, trial_counter, noise_flips );
+    ++trial_counter;
+    StepOutcome s1 {};
+    const Status st1 =
+        run_motor_step( backend, warm_snap, pool, nullptr, noisy, 0u, 0u, step_windows, 0.0, tie_rng, s1 );
+    if ( !st1.ok() )
+    {
+        return st1;
+    }
+    StepOutcome s2 {};
+    const Status st2 =
+        run_motor_step( backend, warm_snap, pool, nullptr, noisy, 1u, s1.unit, step_windows, 0.0, tie_rng, s2 );
+    if ( !st2.ok() )
+    {
+        return st2;
+    }
+    res.hidden_spikes += s1.hidden_spikes + s2.hidden_spikes;
+    res.motor_spikes += s1.motor_spikes + s2.motor_spikes;
+    res.sum_active_hidden_neurons +=
+        static_cast<uint64_t>( s1.active_hidden_neurons ) + static_cast<uint64_t>( s2.active_hidden_neurons );
+    res.total_steps += 2u;
+    res.tie_steps += ( s1.was_tie ? 1u : 0u ) + ( s2.was_tie ? 1u : 0u );
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s1.ion_drift_max, res.seizure_count );
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s2.ion_drift_max, res.seizure_count );
+    res.seizure_count += s1.seizure_count + s2.seizure_count;
+    ++res.total_trials;
+    ++res.pair_hist[( static_cast<uint32_t>( s1.unit ) * kMotorGroups ) + s2.unit];
+    const bool ok1 = ( s1.unit == target.u1 );
+    const bool ok2 = ( s2.unit == target.u2 );
+    const uint32_t exact_inc = ( ok1 && ok2 ) ? 1u : 0u;
+    res.step1_hits += ok1 ? 1u : 0u;
+    res.step2_hits += ok2 ? 1u : 0u;
+    res.step2_given_step1_hits += exact_inc;
+    res.exact_hits += exact_inc;
+    word_hits += exact_inc;
+    return Status{};
+}
+
 inline Status evaluate_exp_a_word_range( biocore::CpuNeonFp64Backend& backend,
                                          const biocore::CpuRollbackState& warm_snap,
                                          const LocalSynapsePool& pool,
@@ -671,40 +738,13 @@ inline Status evaluate_exp_a_word_range( biocore::CpuNeonFp64Backend& backend,
         uint32_t w_hits = 0u;
         for ( uint32_t rep = 0u; rep < eval_per_word; ++rep )
         {
-            const uint64_t noisy = sample_noisy_word_mask( templates[w], seed, eval_salt, trial_counter, noise_flips );
-            ++trial_counter;
-            StepOutcome s1 {};
-            const Status st1 =
-                run_motor_step( backend, warm_snap, pool, nullptr, noisy, 0u, 0u, step_windows, 0.0, tie_rng, s1 );
-            if ( !st1.ok() )
+            const Status tst = evaluate_exp_a_single_trial( backend, warm_snap, pool, words[w], templates[w], seed,
+                                                            eval_salt, step_windows, noise_flips, trial_counter,
+                                                            tie_rng, w_hits, res );
+            if ( !tst.ok() )
             {
-                return st1;
+                return tst;
             }
-            StepOutcome s2 {};
-            const Status st2 =
-                run_motor_step( backend, warm_snap, pool, nullptr, noisy, 1u, s1.unit, step_windows, 0.0, tie_rng, s2 );
-            if ( !st2.ok() )
-            {
-                return st2;
-            }
-            res.hidden_spikes += s1.hidden_spikes + s2.hidden_spikes;
-            res.motor_spikes += s1.motor_spikes + s2.motor_spikes;
-            res.sum_active_hidden_neurons +=
-                static_cast<uint64_t>( s1.active_hidden_neurons ) + static_cast<uint64_t>( s2.active_hidden_neurons );
-            res.total_steps += 2u;
-            res.tie_steps += ( s1.was_tie ? 1u : 0u ) + ( s2.was_tie ? 1u : 0u );
-            res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s1.ion_drift_max, res.seizure_count );
-            res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s2.ion_drift_max, res.seizure_count );
-            res.seizure_count += s1.seizure_count + s2.seizure_count;
-            ++res.total_trials;
-            ++res.pair_hist[( static_cast<uint32_t>( s1.unit ) * kMotorGroups ) + s2.unit];
-            const bool ok1 = ( s1.unit == words[w].u1 );
-            const bool ok2 = ( s2.unit == words[w].u2 );
-            res.step1_hits += ok1 ? 1u : 0u;
-            res.step2_hits += ok2 ? 1u : 0u;
-            res.step2_given_step1_hits += ( ok1 && ok2 ) ? 1u : 0u;
-            res.exact_hits += ( ok1 && ok2 ) ? 1u : 0u;
-            w_hits += ( ok1 && ok2 ) ? 1u : 0u;
         }
         res.per_word_acc[w] =
             ( eval_per_word > 0u ) ? ( static_cast<double>( w_hits ) / static_cast<double>( eval_per_word ) ) : 0.0;
@@ -888,6 +928,47 @@ inline Status run_track_a1_single_seed( const TrackA1Format fmt,
     return Status{};
 }
 
+inline Status evaluate_track_a1_calib_candidate( const std::vector<uint64_t>& dev_seeds,
+                                                 const uint32_t train_trials,
+                                                 const uint32_t eval_per_word,
+                                                 const uint32_t step_windows,
+                                                 TrackA1CalibCandidate& cand )
+{
+    double sum_acc = 0.0;
+    cand.min_fp_ref_acc = 1.0;
+    cand.max_fp_ref_acc = 0.0;
+    cand.max_tie_rate = 0.0;
+    cand.safety_ok = true;
+    for ( const uint64_t s : dev_seeds )
+    {
+        ExpAEvalSummary ev {};
+        double ion = 0.0;
+        uint32_t seiz = 0u;
+        const Status st = run_track_a1_single_seed( TrackA1Format::FpRefFrozen, kTrackA1PrimaryDensity,
+                                                    cand.num_words, cand.noise_flips, cand.active_hidden,
+                                                    train_trials, eval_per_word, step_windows, s, ev, ion, seiz );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        const double acc = ev.exact_acc.mean;
+        sum_acc += acc;
+        cand.min_fp_ref_acc = std::min( cand.min_fp_ref_acc, acc );
+        cand.max_fp_ref_acc = std::max( cand.max_fp_ref_acc, acc );
+        cand.max_tie_rate = std::max( cand.max_tie_rate, ev.tie_rate );
+        const bool seed_safe =
+            exp_a_eval_safety_ok( ev ) && std::isfinite( ion ) && ( ion <= kMaxIonDrift ) && ( seiz == 0u );
+        if ( !seed_safe )
+        {
+            cand.safety_ok = false;
+        }
+    }
+    cand.mean_fp_ref_acc = sum_acc / static_cast<double>( dev_seeds.size() );
+    cand.in_corridor =
+        cand.safety_ok && ( cand.mean_fp_ref_acc >= kTrackA1CalibLow ) && ( cand.mean_fp_ref_acc <= kTrackA1CalibHigh );
+    return Status{};
+}
+
 inline Status run_track_a1_calibrate_ref( const std::vector<uint64_t>& dev_seeds,
                                           const uint32_t train_trials,
                                           const uint32_t eval_per_word,
@@ -913,36 +994,12 @@ inline Status run_track_a1_calibrate_ref( const std::vector<uint64_t>& dev_seeds
     double best_dist = std::numeric_limits<double>::infinity();
     for ( TrackA1CalibCandidate cand : grid )
     {
-        double sum_acc = 0.0;
-        cand.min_fp_ref_acc = 1.0;
-        cand.max_fp_ref_acc = 0.0;
-        cand.max_tie_rate = 0.0;
-        cand.safety_ok = true;
-        for ( const uint64_t s : dev_seeds )
+        const Status cst =
+            evaluate_track_a1_calib_candidate( dev_seeds, train_trials, eval_per_word, step_windows, cand );
+        if ( !cst.ok() )
         {
-            ExpAEvalSummary ev {};
-            double ion = 0.0;
-            uint32_t seiz = 0u;
-            const Status st = run_track_a1_single_seed( TrackA1Format::FpRefFrozen, kTrackA1PrimaryDensity,
-                                                        cand.num_words, cand.noise_flips, cand.active_hidden,
-                                                        train_trials, eval_per_word, step_windows, s, ev, ion, seiz );
-            if ( !st.ok() )
-            {
-                return st;
-            }
-            const double acc = ev.exact_acc.mean;
-            sum_acc += acc;
-            cand.min_fp_ref_acc = std::min( cand.min_fp_ref_acc, acc );
-            cand.max_fp_ref_acc = std::max( cand.max_fp_ref_acc, acc );
-            cand.max_tie_rate = std::max( cand.max_tie_rate, ev.tie_rate );
-            if ( ( !exp_a_eval_safety_ok( ev ) ) || ( !std::isfinite( ion ) ) || ( ion > kMaxIonDrift ) || ( seiz > 0u ) )
-            {
-                cand.safety_ok = false;
-            }
+            return cst;
         }
-        cand.mean_fp_ref_acc = sum_acc / static_cast<double>( dev_seeds.size() );
-        cand.in_corridor =
-            cand.safety_ok && ( cand.mean_fp_ref_acc >= kTrackA1CalibLow ) && ( cand.mean_fp_ref_acc <= kTrackA1CalibHigh );
         rep.candidates.push_back( cand );
         if ( cand.in_corridor )
         {
@@ -1642,6 +1699,63 @@ struct ExpAControlsReport
     bool all_controls_near_chance = false;
 };
 
+inline Status run_exp_a_single_control( const uint64_t seed,
+                                        const RunMode mode,
+                                        const uint32_t noise_flips,
+                                        const uint16_t active_hidden,
+                                        const uint32_t train_trials,
+                                        const uint32_t eval_per_word,
+                                        const uint32_t step_windows,
+                                        const std::vector<WordTarget>& words,
+                                        const std::vector<uint64_t>& templates,
+                                        ExpAControlRow& out_row )
+{
+    biocore::CpuNeonFp64Backend backend {};
+    biocore::CpuRollbackState warm_snap {};
+    const Status ist = init_biocore_256( backend, warm_snap );
+    if ( !ist.ok() )
+    {
+        return ist;
+    }
+    LocalSynapsePool pool {};
+    init_paired_track_a1_pool( TrackA1Format::Int4Frozen, kTrackA1PrimaryDensity, active_hidden, seed, pool );
+    const uint64_t hash_before = hash_local_pool( pool );
+    CellTrainState st {};
+    st.train_rng = seed ^ 0x30405060708090A0uLL;
+    st.tie_rng = seed ^ 0x7766554433221100uLL;
+    ExpATrainPhaseConfig pcfg {};
+    pcfg.word_begin = 0u;
+    pcfg.word_end = static_cast<uint32_t>( words.size() );
+    pcfg.trials = train_trials;
+    pcfg.step_windows = step_windows;
+    pcfg.noise_flips = noise_flips;
+    pcfg.seed = seed;
+    pcfg.mode = mode;
+    double ion = 0.0;
+    uint32_t seiz = 0u;
+    const Status tst =
+        run_exp_a_train_phase( backend, warm_snap, pcfg, words, templates, pool, nullptr, st, ion, seiz );
+    if ( !tst.ok() )
+    {
+        return tst;
+    }
+    ExpAControlRow row {};
+    row.mode = mode;
+    row.seed = seed;
+    row.weights_changed = ( hash_local_pool( pool ) != hash_before );
+    const Status est = evaluate_exp_a_word_range( backend, warm_snap, pool, words, templates, 0u,
+                                                  static_cast<uint32_t>( words.size() ), seed, 0x6666uLL,
+                                                  eval_per_word, step_windows, noise_flips, row.eval );
+    if ( !est.ok() )
+    {
+        return est;
+    }
+    row.safety_ok = exp_a_eval_safety_ok( row.eval, kMaxValidUntrainedTieRate ) && ( seiz == 0u ) &&
+                    std::isfinite( ion ) && ( ion <= kMaxIonDrift );
+    out_row = row;
+    return Status{};
+}
+
 inline Status run_exp_a_controls( const std::vector<uint64_t>& seeds,
                                   const uint32_t num_words,
                                   const uint32_t noise_flips,
@@ -1672,58 +1786,23 @@ inline Status run_exp_a_controls( const std::vector<uint64_t>& seeds,
     rep.active_hidden = active_hidden;
     rep.chance_exact_pair = kBaselineRandom16;
     rep.chance_word_set = 1.0 / static_cast<double>( std::max( 1u, num_words ) );
-    constexpr std::array<RunMode, 3> kControlModes { { RunMode::DaZero, RunMode::GateZero, RunMode::Shuffled } };
+    constexpr std::array<RunMode, 3> control_modes { { RunMode::DaZero, RunMode::GateZero, RunMode::Shuffled } };
     const std::vector<WordTarget> words = make_exp_a_words( num_words );
+    const double ceiling = std::max( 0.25, 2.5 * rep.chance_word_set );
     bool all_ok = true;
     for ( const uint64_t seed : seeds )
     {
         const std::vector<uint64_t> templates = make_exp_a_templates( num_words, seed );
-        for ( const RunMode mode : kControlModes )
+        for ( const RunMode mode : control_modes )
         {
-            biocore::CpuNeonFp64Backend backend {};
-            biocore::CpuRollbackState warm_snap {};
-            const Status ist = init_biocore_256( backend, warm_snap );
-            if ( !ist.ok() )
-            {
-                return ist;
-            }
-            LocalSynapsePool pool {};
-            init_paired_track_a1_pool( TrackA1Format::Int4Frozen, kTrackA1PrimaryDensity, active_hidden, seed, pool );
-            const uint64_t hash_before = hash_local_pool( pool );
-            CellTrainState st {};
-            st.train_rng = seed ^ 0x30405060708090A0uLL;
-            st.tie_rng = seed ^ 0x7766554433221100uLL;
-            ExpATrainPhaseConfig pcfg {};
-            pcfg.word_begin = 0u;
-            pcfg.word_end = static_cast<uint32_t>( words.size() );
-            pcfg.trials = train_trials;
-            pcfg.step_windows = step_windows;
-            pcfg.noise_flips = noise_flips;
-            pcfg.seed = seed;
-            pcfg.mode = mode;
-            double ion = 0.0;
-            uint32_t seiz = 0u;
-            const Status tst =
-                run_exp_a_train_phase( backend, warm_snap, pcfg, words, templates, pool, nullptr, st, ion, seiz );
-            if ( !tst.ok() )
-            {
-                return tst;
-            }
             ExpAControlRow row {};
-            row.mode = mode;
-            row.seed = seed;
-            row.weights_changed = ( hash_local_pool( pool ) != hash_before );
-            const Status est = evaluate_exp_a_word_range( backend, warm_snap, pool, words, templates, 0u,
-                                                          static_cast<uint32_t>( words.size() ), seed, 0x6666uLL,
-                                                          eval_per_word, step_windows, noise_flips, row.eval );
-            if ( !est.ok() )
+            const Status rst = run_exp_a_single_control( seed, mode, noise_flips, active_hidden, train_trials,
+                                                         eval_per_word, step_windows, words, templates, row );
+            if ( !rst.ok() )
             {
-                return est;
+                return rst;
             }
-            row.safety_ok = exp_a_eval_safety_ok( row.eval, kMaxValidUntrainedTieRate ) && ( seiz == 0u ) &&
-                            std::isfinite( ion ) && ( ion <= kMaxIonDrift );
             const bool no_illegal_write = ( mode == RunMode::Shuffled ) || ( !row.weights_changed );
-            const double ceiling = std::max( 0.25, 2.5 * rep.chance_word_set );
             if ( ( !row.safety_ok ) || ( !no_illegal_write ) || ( row.eval.exact_acc.mean >= ceiling ) )
             {
                 all_ok = false;
@@ -1837,7 +1916,7 @@ inline void write_track_a1_seed_json( std::ostream& os, const TrackA1Config& cfg
 {
     os << std::fixed << std::setprecision( 6 ) << "{\n";
     os << "  \"mode\": \"track_a1_seed\",\n";
-    os << "  \"plasticity_scope\": \"" << kPlasticityScope << "\",\n";
+    os << R"(  "plasticity_scope": ")" << kPlasticityScope << "\",\n";
     os << "  \"density\": " << cfg.density << ",\n";
     os << "  \"num_words\": " << cfg.num_words << ",\n";
     os << "  \"noise_flips\": " << cfg.noise_flips << ",\n";
@@ -1861,7 +1940,7 @@ inline void write_track_a1_seed_json( std::ostream& os, const TrackA1Config& cfg
 
 inline Status parse_track_a1_seed_json( const std::string_view json, TrackA1Config& out_cfg, TrackA1SeedRow& out_row )
 {
-    if ( json.find( "\"mode\": \"track_a1_seed\"" ) == std::string_view::npos )
+    if ( json.find( R"("mode": "track_a1_seed")" ) == std::string_view::npos )
     {
         return make_status( Errc::Invalid, "track_a1_seed json missing mode" );
     }
@@ -1910,7 +1989,7 @@ inline void write_track_a2_seed_json( std::ostream& os, const TrackA2Config& cfg
 {
     os << std::fixed << std::setprecision( 6 ) << "{\n";
     os << "  \"mode\": \"track_a2_seed\",\n";
-    os << "  \"plasticity_scope\": \"" << kPlasticityScope << "\",\n";
+    os << R"(  "plasticity_scope": ")" << kPlasticityScope << "\",\n";
     os << "  \"density\": " << cfg.density << ",\n";
     os << "  \"num_words\": " << cfg.num_words << ",\n";
     os << "  \"phase1_words\": " << cfg.phase1_words << ",\n";
@@ -1943,7 +2022,7 @@ inline void write_track_a2_seed_json( std::ostream& os, const TrackA2Config& cfg
 
 inline Status parse_track_a2_seed_json( const std::string_view json, TrackA2Config& out_cfg, TrackA2SeedRow& out_row )
 {
-    if ( json.find( "\"mode\": \"track_a2_seed\"" ) == std::string_view::npos )
+    if ( json.find( R"("mode": "track_a2_seed")" ) == std::string_view::npos )
     {
         return make_status( Errc::Invalid, "track_a2_seed json missing mode" );
     }
@@ -2025,21 +2104,29 @@ inline Status aggregate_track_a1_seed_jsons( const std::vector<std::string>& jso
         {
             return st;
         }
+        if ( have_cfg )
+        {
+            const bool cfg_differs = ( std::fabs( c.density - first_cfg.density ) > 1e-12 ) ||
+                                     ( c.num_words != first_cfg.num_words ) ||
+                                     ( c.noise_flips != first_cfg.noise_flips ) ||
+                                     ( c.active_hidden != first_cfg.active_hidden ) ||
+                                     ( c.train_trials != first_cfg.train_trials ) ||
+                                     ( c.eval_per_word != first_cfg.eval_per_word ) ||
+                                     ( c.step_windows != first_cfg.step_windows );
+            if ( cfg_differs )
+            {
+                all_same_cfg = false;
+            }
+        }
         if ( !have_cfg )
         {
             first_cfg = c;
             have_cfg = true;
         }
-        else if ( ( std::fabs( c.density - first_cfg.density ) > 1e-12 ) || ( c.num_words != first_cfg.num_words ) ||
-                  ( c.noise_flips != first_cfg.noise_flips ) || ( c.active_hidden != first_cfg.active_hidden ) ||
-                  ( c.train_trials != first_cfg.train_trials ) || ( c.eval_per_word != first_cfg.eval_per_word ) ||
-                  ( c.step_windows != first_cfg.step_windows ) )
-        {
-            all_same_cfg = false;
-        }
         rows.push_back( r );
     }
     std::vector<uint64_t> seen {};
+    seen.reserve( rows.size() );
     for ( const TrackA1SeedRow& r : rows )
     {
         seen.push_back( r.seed );
@@ -2087,23 +2174,32 @@ inline Status aggregate_track_a2_seed_jsons( const std::vector<std::string>& jso
         {
             return st;
         }
+        if ( have_cfg )
+        {
+            const bool cfg_differs = ( std::fabs( c.density - first_cfg.density ) > 1e-12 ) ||
+                                     ( c.num_words != first_cfg.num_words ) ||
+                                     ( c.phase1_words != first_cfg.phase1_words ) ||
+                                     ( c.noise_flips != first_cfg.noise_flips ) ||
+                                     ( c.active_hidden != first_cfg.active_hidden ) ||
+                                     ( c.phase1_trials != first_cfg.phase1_trials ) ||
+                                     ( c.phase2_trials != first_cfg.phase2_trials ) ||
+                                     ( c.eval_per_word != first_cfg.eval_per_word ) ||
+                                     ( c.step_windows != first_cfg.step_windows ) ||
+                                     ( std::fabs( c.readout_int4_scale_max - first_cfg.readout_int4_scale_max ) > 1e-12 );
+            if ( cfg_differs )
+            {
+                all_same_cfg = false;
+            }
+        }
         if ( !have_cfg )
         {
             first_cfg = c;
             have_cfg = true;
         }
-        else if ( ( std::fabs( c.density - first_cfg.density ) > 1e-12 ) || ( c.num_words != first_cfg.num_words ) ||
-                  ( c.phase1_words != first_cfg.phase1_words ) || ( c.noise_flips != first_cfg.noise_flips ) ||
-                  ( c.active_hidden != first_cfg.active_hidden ) || ( c.phase1_trials != first_cfg.phase1_trials ) ||
-                  ( c.phase2_trials != first_cfg.phase2_trials ) || ( c.eval_per_word != first_cfg.eval_per_word ) ||
-                  ( c.step_windows != first_cfg.step_windows ) ||
-                  ( std::fabs( c.readout_int4_scale_max - first_cfg.readout_int4_scale_max ) > 1e-12 ) )
-        {
-            all_same_cfg = false;
-        }
         rows.push_back( r );
     }
     std::vector<uint64_t> seen {};
+    seen.reserve( rows.size() );
     for ( const TrackA2SeedRow& r : rows )
     {
         seen.push_back( r.seed );
@@ -2134,7 +2230,7 @@ inline Status aggregate_track_a2_seed_jsons( const std::vector<std::string>& jso
 inline void write_bit_budget_json( std::ostream& os )
 {
     os << std::fixed << std::setprecision( 6 );
-    os << "  \"plasticity_scope\": \"" << kPlasticityScope << "\",\n";
+    os << R"(  "plasticity_scope": ")" << kPlasticityScope << "\",\n";
     os << "  \"bit_budget\": {\n";
     os << "    \"bin1b_bits\": " << kBitsPerSynBin1b << ",\n";
     os << "    \"int4_bits\": " << kBitsPerSynInt4 << ",\n";
@@ -2162,7 +2258,7 @@ inline void write_track_a1_calib_json( std::ostream& os, const TrackA1CalibRepor
     os << "  \"corridor\": [" << kTrackA1CalibLow << ", " << kTrackA1CalibHigh << "],\n";
     os << "  \"calibration_format\": \"fp_ref_frozen_only\",\n";
     os << "  \"found_in_corridor\": " << ( rep.found_in_corridor ? "true" : "false" ) << ",\n";
-    os << "  \"selected\": {\"num_words\": " << rep.selected.num_words
+    os << R"(  "selected": {"num_words": )" << rep.selected.num_words
        << ", \"noise_flips\": " << rep.selected.noise_flips << ", \"active_hidden\": " << rep.selected.active_hidden
        << ", \"mean_fp_ref_acc\": " << rep.selected.mean_fp_ref_acc << "},\n";
     os << "  \"candidates\": [\n";
@@ -2185,7 +2281,7 @@ inline void write_track_a1_report_json( std::ostream& os, const TrackA1Report& r
     os << "  \"mode\": \"track_a1\",\n";
     write_bit_budget_json( os );
     os << "  \"protocol_ok\": " << ( rep.protocol_ok ? "true" : "false" ) << ",\n";
-    os << "  \"primary_spec\": {\"density\": " << rep.cfg.density << ", \"train_trials\": " << rep.cfg.train_trials
+    os << R"(  "primary_spec": {"density": )" << rep.cfg.density << ", \"train_trials\": " << rep.cfg.train_trials
        << ", \"num_words\": " << rep.cfg.num_words << ", \"noise_flips\": " << rep.cfg.noise_flips
        << ", \"active_hidden\": " << rep.cfg.active_hidden << ", \"num_seeds\": " << rep.cfg.seeds.size()
        << ", \"fp_ref_corridor\": [" << kTrackA1CalibLow << ", " << kTrackA1CalibHigh << "]"
@@ -2193,7 +2289,7 @@ inline void write_track_a1_report_json( std::ostream& os, const TrackA1Report& r
        << ", \"win_min_ci95_low\": " << kTrackA1WinMinCiLow << "},\n";
     if ( rep.has_verdict )
     {
-        os << "  \"verdict\": \"" << track_a1_verdict_name( rep.verdict ) << "\",\n";
+        os << R"(  "verdict": ")" << track_a1_verdict_name( rep.verdict ) << "\",\n";
     }
     else
     {
@@ -2203,7 +2299,7 @@ inline void write_track_a1_report_json( std::ostream& os, const TrackA1Report& r
     os << "  \"primary_ci_int4_minus_bin1b\": ";
     write_bootstrap_ci_json( os, rep.primary_ci );
     os << ",\n";
-    os << "  \"informational_medians\": {\"informational_only\": true, \"bin1b_frozen\": " << rep.median_bin1b
+    os << R"(  "informational_medians": {"informational_only": true, "bin1b_frozen": )" << rep.median_bin1b
        << ", \"int4_frozen\": " << rep.median_int4 << ", \"fp_ref_frozen\": " << rep.median_fp_ref << "},\n";
     os << "  \"seeds\": [\n";
     for ( std::size_t i = 0u; i < rep.rows.size(); ++i )
@@ -2226,22 +2322,22 @@ inline void write_track_a2_dev_select_json( std::ostream& os, const TrackA2DevSe
     os << std::fixed << std::setprecision( 6 ) << "{\n";
     os << "  \"mode\": \"track_a2_dev_select\",\n";
     write_bit_budget_json( os );
-    os << "  \"int4_det_step_analysis\": {\"active_hidden_fired\": " << rep.step_analysis.active_hidden_fired
+    os << R"(  "int4_det_step_analysis": {"active_hidden_fired": )" << rep.step_analysis.active_hidden_fired
        << ", \"scale_max\": " << rep.step_analysis.scale_max << ", \"step_int4\": " << rep.step_analysis.step_int4
        << ", \"half_step_int4\": " << rep.step_analysis.half_step_int4
        << ", \"max_single_step_dw\": " << rep.step_analysis.max_single_step_dw
        << ", \"ratio_to_half_step\": " << rep.step_analysis.ratio_to_half_step
        << ", \"dead_threshold_active\": " << rep.step_analysis.dead_threshold_active
        << ", \"det_is_dead\": " << ( rep.step_analysis.det_is_dead ? "true" : "false" ) << "},\n";
-    os << "  \"fp64_weight_stats\": {\"p50\": " << rep.mean_fp64_w_p50 << ", \"p99\": " << rep.mean_fp64_w_p99
+    os << R"(  "fp64_weight_stats": {"p50": )" << rep.mean_fp64_w_p50 << ", \"p99\": " << rep.mean_fp64_w_p99
        << ", \"max_abs\": " << rep.max_fp64_w_abs
        << ", \"recommended_int4_scale_max\": " << rep.recommended_int4_scale_max << "},\n";
     os << "  \"mean_active_hidden_fired\": " << rep.mean_active_hidden_fired << ",\n";
-    os << "  \"dev_means\": {\"fp64_plastic\": " << rep.mean_fp64_overall
+    os << R"(  "dev_means": {"fp64_plastic": )" << rep.mean_fp64_overall
        << ", \"int4_plastic_det\": " << rep.mean_int4_det_overall
        << ", \"int4_plastic_stoch\": " << rep.mean_int4_stoch_overall
        << ", \"int16_delta_plastic\": " << rep.mean_int16_delta_overall << "},\n";
-    os << "  \"selected_int4_variant\": \"" << readout_plasticity_name( rep.selected_int4_variant ) << "\"\n";
+    os << R"(  "selected_int4_variant": ")" << readout_plasticity_name( rep.selected_int4_variant ) << "\"\n";
     os << "}\n";
 }
 
@@ -2252,16 +2348,16 @@ inline void write_track_a2_report_json( std::ostream& os, const TrackA2Report& r
     write_bit_budget_json( os );
     os << "  \"protocol_ok\": " << ( rep.protocol_ok ? "true" : "false" ) << ",\n";
     os << "  \"phase2_protocol\": \"rehearsed_all_words\",\n";
-    os << "  \"decision_spec\": {\"selected_int4_variant\": \""
+    os << R"(  "decision_spec": {"selected_int4_variant": ")"
        << readout_plasticity_name( rep.cfg.selected_int4_variant )
-       << "\", \"readout_int4_scale_max\": " << rep.cfg.readout_int4_scale_max
+       << R"(", "readout_int4_scale_max": )" << rep.cfg.readout_int4_scale_max
        << ", \"ci95_low_threshold\": " << kTrackA2DecisionCiLowMin
        << ", \"fp64_min_overall\": " << kTrackA2Fp64MinOverallAcc
        << ", \"fp64_min_retention_rehearsed\": " << kTrackA2Fp64MinRetentionAcc
        << ", \"num_seeds\": " << rep.cfg.seeds.size() << "},\n";
     if ( rep.has_verdict )
     {
-        os << "  \"verdict\": \"" << track_a2_verdict_name( rep.verdict ) << "\",\n";
+        os << R"(  "verdict": ")" << track_a2_verdict_name( rep.verdict ) << "\",\n";
     }
     else
     {
@@ -2276,13 +2372,13 @@ inline void write_track_a2_report_json( std::ostream& os, const TrackA2Report& r
     os << "  \"ci_retention_rehearsed_int4_minus_int16\": ";
     write_bootstrap_ci_json( os, rep.ci_retention_rehearsed );
     os << ",\n";
-    os << "  \"medians\": {\"fp64_overall\": " << rep.median_fp64_overall
+    os << R"(  "medians": {"fp64_overall": )" << rep.median_fp64_overall
        << ", \"fp64_old_p2_rehearsed\": " << rep.median_fp64_old_p2_rehearsed
        << ", \"int4_overall\": " << rep.median_int4_overall
        << ", \"int4_old_p2_rehearsed\": " << rep.median_int4_old_p2_rehearsed
        << ", \"int16_overall\": " << rep.median_int16_overall
        << ", \"int16_old_p2_rehearsed\": " << rep.median_int16_old_p2_rehearsed << "},\n";
-    os << "  \"informational_no_rehearsal\": {\"informational_only\": true, \"fp64_old_p2_no_rehearsal\": "
+    os << R"(  "informational_no_rehearsal": {"informational_only": true, "fp64_old_p2_no_rehearsal": )"
        << rep.median_fp64_old_p2_no_rehearsal << ", \"int4_old_p2_no_rehearsal\": "
        << rep.median_int4_old_p2_no_rehearsal << ", \"int16_old_p2_no_rehearsal\": "
        << rep.median_int16_old_p2_no_rehearsal << "},\n";
@@ -2323,7 +2419,7 @@ inline void write_exp_a_controls_json( std::ostream& os, const ExpAControlsRepor
     for ( std::size_t i = 0u; i < rep.rows.size(); ++i )
     {
         const ExpAControlRow& r = rep.rows[i];
-        os << "    {\"control\": \"" << run_mode_name( r.mode ) << "\", \"seed\": " << r.seed
+        os << R"(    {"control": ")" << run_mode_name( r.mode ) << R"(", "seed": )" << r.seed
            << ", \"exact_acc\": " << r.eval.exact_acc.mean << ", \"ci95_low\": " << r.eval.exact_acc.low
            << ", \"ci95_high\": " << r.eval.exact_acc.high << ", \"tie_rate\": " << r.eval.tie_rate
            << ", \"weights_changed\": " << ( r.weights_changed ? "true" : "false" )
