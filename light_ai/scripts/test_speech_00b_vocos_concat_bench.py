@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Self-contained unit test suite for PR-SPEECH-00b (fix1) Experiment B harness.
+"""Self-contained unit test suite for PR-SPEECH-00b Experiment B harness.
 
 Safe to run under `python3 -I scripts/test_speech_00b_vocos_concat_bench.py`.
 Uses deterministic 24 kHz harmonic signals and mock vocoders (zero external weights).
@@ -489,7 +489,30 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             self.assertEqual(report_warp["modes"]["hard_concat"]["pesq_evaluated_words"], 2)
             self.assertAlmostEqual(report_warp["modes"]["hard_concat"]["pesq_wb_mean"], 3.40)
 
-    def _run_mixed_words(self, voiced_words: int, donor_take: int = 1) -> dict:
+    def test_cross_fade_of_a_continuous_recording_changes_nothing(self) -> None:
+        """Both sides of the fade must show the same moments: cutting one mel and joining it again is the identity."""
+        src = np.random.default_rng(3).standard_normal((40, BENCH.MEL_BINS))
+        cuts = [(4, 14), (14, 22), (22, 36)]
+        for overlap in (2, 4):
+            halos = [(src[a - 3 : a], src[b : b + 3]) for a, b in cuts]  # one row more than needed on purpose
+            out, seams = BENCH.concatenate_mel_units([src[a:b] for a, b in cuts], overlap, halos=halos)
+            np.testing.assert_allclose(out, src[4:36], rtol=0.0, atol=1e-12)
+            self.assertEqual(seams, [10, 18])
+
+    def test_two_words_cannot_share_one_reference_recording(self) -> None:
+        with self.assertRaisesRegex(BENCH.BenchError, "same reference recording"):
+            self._run_mixed_words(voiced_words=2, same_reference=True)
+
+    def test_missing_mel_frame_is_a_duration_mismatch(self) -> None:
+        report = self._run_mixed_words(voiced_words=2, dropped_frames=1)
+        self.assertTrue(report["whole_ref_valid"])
+        hard = report["modes"]["hard_concat"]
+        self.assertEqual(hard["pesq_skipped_duration_mismatch"], 4)
+        self.assertEqual(hard["verdict"], "INCOMPLETE")
+
+    def _run_mixed_words(
+        self, voiced_words: int, donor_take: int = 1, same_reference: bool = False, dropped_frames: int = 0
+    ) -> dict:
         """Four words with a perfect vocoder; the first `voiced_words` are voiced, the rest are noise."""
         n = 32 * BENCH.HOP_LENGTH
         rng = np.random.default_rng(7)
@@ -498,7 +521,8 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             words = []
             by_len: dict[int, np.ndarray] = {}
             for i in range(4):
-                size = n + i * BENCH.HOP_LENGTH  # the length tells the mock vocoder which word it gets
+                # The length tells the mock vocoder which word it gets.
+                size = n + (0 if same_reference else 2 * i * BENCH.HOP_LENGTH)
                 if i < voiced_words:
                     ref = _synth_harmonic_24k(180.0, size / BENCH.SAMPLE_RATE_HZ)
                     donor = _synth_harmonic_24k(180.0, size / BENCH.SAMPLE_RATE_HZ, take=donor_take)
@@ -509,9 +533,10 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                 BENCH.write_pcm16_wav_24k(tmp / f"d{i}.wav", donor)
                 frames = BENCH.compute_mel100(ref).shape[0]
                 by_len[frames] = BENCH.read_wav_24k_mono(tmp / f"r{i}.wav")
+                by_len[frames - 1] = by_len[frames][: -BENCH.HOP_LENGTH]
                 units = [
                     {"source_wav": f"r{i}.wav", "start_frame": 0, "end_frame": frames // 2},
-                    {"source_wav": f"d{i}.wav", "start_frame": frames // 2, "end_frame": frames},
+                    {"source_wav": f"d{i}.wav", "start_frame": frames // 2, "end_frame": frames - dropped_frames},
                 ]
                 words.append({"word_id": f"w{i}", "ref_wav": f"r{i}.wav", "units": units})
             manifest = tmp / "m.json"

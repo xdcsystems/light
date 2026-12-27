@@ -22,7 +22,10 @@ via `scripts/voice_bank/build_vlb1.py::compute_vocos_log_mel`:
      is ignored).
    - A donor must be another recording: a copy of the same PCM under another file name is rejected.
    - The F0 jump counts only when it was measured in at least half of the words (voiced sound on both
-     sides of a donor seam); otherwise the result is `INCOMPLETE`. Choose voiced seams.
+     sides of a donor seam); otherwise the result is `INCOMPLETE`, even if the few measured jumps are
+     large. Choose voiced seams.
+   - Every word needs its own reference recording: the same PCM under two word entries is rejected.
+     Copies are found by exact PCM only; a copy with another gain or trimming is not detected.
 2. **Duration preservation & halo margins (Entry 104 B2):**
    - Total concatenated frame count `sum(u.end_frame - u.start_frame)` should match
      `ref_mel.shape[0]` so `equal_only` PESQ-WB evaluates 100% of words.
@@ -40,6 +43,11 @@ via `scripts/voice_bank/build_vlb1.py::compute_vocos_log_mel`:
      / 256)`).
    - Replace at least one target unit with a matching-phone unit sliced from a different word WAV
      (`donor_wav != ref_wav`), keeping the 2-frame halo margin available in the donor WAV.
+
+4. **How to read `r_mel`:** it compares the jump between the two frames at the seam with the median
+   jump inside units. A cross-fade spreads the jump over its window, so the same seam gives a much
+   smaller `r_mel` in `xfade_4` than in `hard_concat`: it is the step the vocoder sees, not the
+   difference between the two recordings.
 
 ## 3. JSON Manifest Schema & Example
 ```json

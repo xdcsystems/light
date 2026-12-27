@@ -496,7 +496,10 @@ def _default_pesq_wb(ref_24k: np.ndarray, cand_24k: np.ndarray) -> float | None:
         return None
     ref_16k = downsample_24k_to_16k_bandlimited(ref_24k).astype(np.float32)
     cand_16k = downsample_24k_to_16k_bandlimited(cand_24k).astype(np.float32)
-    return float(pesq_mod.pesq(16000, ref_16k, cand_16k, "wb"))
+    try:
+        return float(pesq_mod.pesq(16000, ref_16k, cand_16k, "wb"))
+    except Exception as exc:
+        raise BenchError(f"PESQ-WB failed: {exc}") from exc
 
 
 def evaluate_pesq_wb_guarded(
@@ -675,14 +678,21 @@ def parse_manifest(manifest_path: Path, min_words: int = MIN_WORDS) -> list[Word
 
 
 def _require_distinct_recordings(words: list[WordSpec]) -> None:
-    """A copy of the same recording under another name is not a donor: compare the PCM behind every cross-file seam."""
+    """Compare recordings by their PCM: every word needs its own reference, and a copy is not a donor."""
     pcm_sha: dict[Path, str] = {}
+
+    def _sha(path: Path) -> str:
+        if path not in pcm_sha:
+            pcm_sha[path] = hashlib.sha256(read_wav_24k_mono(path).tobytes()).hexdigest()
+        return pcm_sha[path]
+
+    ref_owner: dict[str, str] = {}
     for w in words:
-        for u in w.units:
-            if u.source_wav not in pcm_sha:
-                pcm_sha[u.source_wav] = hashlib.sha256(read_wav_24k_mono(u.source_wav).tobytes()).hexdigest()
+        owner = ref_owner.setdefault(_sha(w.ref_wav), w.word_id)
+        if owner != w.word_id:
+            raise BenchError(f"words '{owner}' and '{w.word_id}' use the same reference recording")
         for prev, curr in zip(w.units, w.units[1:]):
-            if prev.source_wav != curr.source_wav and pcm_sha[prev.source_wav] == pcm_sha[curr.source_wav]:
+            if prev.source_wav != curr.source_wav and _sha(prev.source_wav) == _sha(curr.source_wav):
                 raise BenchError(
                     f"word '{w.word_id}': {curr.source_wav.name} is a copy of {prev.source_wav.name}, not a donor"
                 )
@@ -788,7 +798,9 @@ def run_benchmark(
                 raise BenchError(f"vocoder returned invalid PCM for word '{w.word_id}' mode '{mode}'")
 
             # B2: align reference and Vocos PCM lengths within 1 hop STFT tolerance.
-            ref_eval, cand_eval, ref_len_delta = align_ref_to_vocos_len(ref_pcm, cand_pcm)
+            # It covers STFT framing only: a concatenation with another number of frames stays a duration mismatch.
+            tolerance = HOP_LENGTH if mel_in.shape[0] == ref_mel.shape[0] else 0
+            ref_eval, cand_eval, ref_len_delta = align_ref_to_vocos_len(ref_pcm, cand_pcm, tolerance)
 
             if ov < 0:
                 r_mel_donor = 1.0
@@ -904,7 +916,7 @@ def run_benchmark(
             "df0_seam_donor_median_st": med_f0,
             "df0_seam_self_median_st": med_f0_self,
             "df0_seam_p95_max_st": p95_f0,
-            "df0_voiced_words": len(f0_meds_donor),
+            "df0_voiced_words": len(f0_meds_donor) if mode != "whole_ref" else None,
             "lsd_db_median": med_lsd,
             "pesq_wb_mean": mean_pesq_full,
             "pesq_wb_mean_partial": mean_pesq_partial,
@@ -969,6 +981,7 @@ def run_self_check() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         pcm_ref = _synth_voiced_24k(180.0, n_samples)
+        pcm_ref_2 = _synth_voiced_24k(180.0, n_samples, take=2)
         pcm_good_donor = _synth_voiced_24k(180.0, n_samples, take=1)
         pcm_bad_donor = _synth_voiced_24k(360.0, n_samples, amp=0.45)
 
@@ -976,6 +989,8 @@ def run_self_check() -> dict[str, Any]:
         good_wav = tmp / "donor_180.wav"
         bad_wav = tmp / "donor_360.wav"
         write_pcm16_wav_24k(ref_wav, pcm_ref)
+        write_pcm16_wav_24k(tmp / "ref_180_2.wav", pcm_ref_2)
+        ref_names = (ref_wav.name, "ref_180_2.wav")
         write_pcm16_wav_24k(good_wav, pcm_good_donor)
         write_pcm16_wav_24k(bad_wav, pcm_bad_donor)
 
@@ -991,9 +1006,9 @@ def run_self_check() -> dict[str, Any]:
                         "words": [
                             {
                                 "word_id": f"sc_w{i}",
-                                "ref_wav": ref_wav.name,
+                                "ref_wav": ref_names[i],
                                 "units": [
-                                    {"source_wav": ref_wav.name, "start_frame": 0, "end_frame": mid},
+                                    {"source_wav": ref_names[i], "start_frame": 0, "end_frame": mid},
                                     {"source_wav": donor_name, "start_frame": mid, "end_frame": t_len},
                                 ],
                             }
