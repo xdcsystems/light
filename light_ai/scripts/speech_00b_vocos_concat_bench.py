@@ -13,8 +13,8 @@ Key invariants (Entry 096 + Entry 104 B1-B4):
   - B2 (Duration-preserving cross-fade + ref alignment): Cross-fade modes (`xfade_2`,
     `xfade_4`) blend across halo frames beyond unit boundaries so total Mel-100 frame
     count is identical across `hard_concat`, `xfade_2`, and `xfade_4`. Reference PCM is
-    aligned to Vocos output length only within 1 hop (STFT framing tolerance); larger
-    mismatches still fail closed under `equal_only`.
+    aligned to Vocos output length only within 1 hop (STFT framing tolerance), and only
+    when the mel frame counts are equal; other mismatches fail closed under `equal_only`.
   - B3 (`whole_ref` validity control): `whole_ref` is evaluated first. If Vocos fails
     thresholds on unmodified `whole_ref` (`verdict != "PASS"`), all concatenation modes
     emit `INVALID` (never `KILL`).
@@ -677,8 +677,11 @@ def parse_manifest(manifest_path: Path, min_words: int = MIN_WORDS) -> list[Word
     return specs
 
 
-def _require_distinct_recordings(words: list[WordSpec]) -> None:
-    """Compare recordings by their PCM: every word needs its own reference, and a copy is not a donor."""
+def _require_distinct_measurements(words: list[WordSpec]) -> None:
+    """Compare recordings by their PCM so that no measurement counts twice.
+
+    Every word needs its own reference and its own donor seams, and a copy of a recording is not a donor.
+    """
     pcm_sha: dict[Path, str] = {}
 
     def _sha(path: Path) -> str:
@@ -687,15 +690,22 @@ def _require_distinct_recordings(words: list[WordSpec]) -> None:
         return pcm_sha[path]
 
     ref_owner: dict[str, str] = {}
+    seam_owner: dict[tuple[str, int, str, int], str] = {}
     for w in words:
         owner = ref_owner.setdefault(_sha(w.ref_wav), w.word_id)
         if owner != w.word_id:
             raise BenchError(f"words '{owner}' and '{w.word_id}' use the same reference recording")
         for prev, curr in zip(w.units, w.units[1:]):
-            if prev.source_wav != curr.source_wav and _sha(prev.source_wav) == _sha(curr.source_wav):
+            if prev.source_wav.resolve() == curr.source_wav.resolve():
+                continue
+            if _sha(prev.source_wav) == _sha(curr.source_wav):
                 raise BenchError(
                     f"word '{w.word_id}': {curr.source_wav.name} is a copy of {prev.source_wav.name}, not a donor"
                 )
+            seam = (_sha(prev.source_wav), prev.end_frame, _sha(curr.source_wav), curr.start_frame)
+            owner = seam_owner.setdefault(seam, w.word_id)
+            if owner != w.word_id:
+                raise BenchError(f"words '{owner}' and '{w.word_id}' use the same donor seam")
 
 
 def _extract_unit_mels_and_halos(
@@ -752,7 +762,7 @@ def run_benchmark(
 ) -> dict[str, Any]:
     """Run all 4 modes (whole_ref, hard_concat, xfade_2, xfade_4) across manifest words."""
     words = parse_manifest(manifest_path, min_words=min_words)
-    _require_distinct_recordings(words)
+    _require_distinct_measurements(words)
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     wav_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -896,7 +906,7 @@ def run_benchmark(
         # Too few voiced words: no F0 result (INCOMPLETE), never a verdict from one or two words.
         f0_covered = bool(f0_meds_donor) and len(f0_meds_donor) >= MIN_VOICED_WORD_FRACTION * len(rows)
         med_f0 = float(np.median(f0_meds_donor)) if f0_covered else None
-        p95_f0 = float(np.max(f0_p95s_donor)) if f0_p95s_donor else None
+        p95_f0 = float(np.max(f0_p95s_donor)) if f0_covered and f0_p95s_donor else None
         med_f0_self = float(np.median(f0_meds_self)) if f0_meds_self else None
 
         # Entry 096 fail-closed: only full 100% word PESQ coverage can earn PASS.
@@ -1166,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
             raise BenchError("manifest, --out-json, and --vocos-onnx are required unless --self-check")
 
         # Validate manifest before loading ONNX so manifest errors are reported cleanly.
-        parse_manifest(args.manifest)
+        _require_distinct_measurements(parse_manifest(args.manifest))
         vocoder = _make_onnx_vocoder(args.vocos_onnx)
         report = run_benchmark(
             manifest_path=args.manifest,

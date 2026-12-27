@@ -8,7 +8,9 @@ Uses deterministic 24 kHz harmonic signals and mock vocoders (zero external weig
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -503,6 +505,30 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         with self.assertRaisesRegex(BENCH.BenchError, "same reference recording"):
             self._run_mixed_words(voiced_words=2, same_reference=True)
 
+    def test_two_words_cannot_share_one_donor_seam(self) -> None:
+        """A copied entry with only the word and the reference edited repeats one measurement."""
+        with self.assertRaisesRegex(BENCH.BenchError, "words 'w0' and 'w3' use the same donor seam"):
+            self._run_mixed_words(voiced_words=2, copied_units=True)
+
+    def test_repeated_measurement_is_reported_before_the_model_is_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            words = []
+            for i in range(BENCH.MIN_WORDS):
+                BENCH.write_pcm16_wav_24k(tmp / f"r{i}.wav", _synth_harmonic_24k(180.0, 0.3, take=i))
+                units = [
+                    {"source_wav": "r0.wav", "start_frame": 0, "end_frame": 8},
+                    {"source_wav": "r1.wav", "start_frame": 8, "end_frame": 16},
+                ]
+                words.append({"word_id": f"w{i}", "ref_wav": f"r{i}.wav", "units": units})
+            manifest = tmp / "m.json"
+            manifest.write_text(json.dumps({"words": words}), encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = BENCH.main([str(manifest), "--out-json", str(tmp / "o.json"), "--vocos-onnx", str(tmp / "none.onnx")])
+            self.assertEqual(rc, 2)
+            self.assertIn("same donor seam", stderr.getvalue())
+
     def test_missing_mel_frame_is_a_duration_mismatch(self) -> None:
         report = self._run_mixed_words(voiced_words=2, dropped_frames=1)
         self.assertTrue(report["whole_ref_valid"])
@@ -511,7 +537,12 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         self.assertEqual(hard["verdict"], "INCOMPLETE")
 
     def _run_mixed_words(
-        self, voiced_words: int, donor_take: int = 1, same_reference: bool = False, dropped_frames: int = 0
+        self,
+        voiced_words: int,
+        donor_take: int = 1,
+        same_reference: bool = False,
+        dropped_frames: int = 0,
+        copied_units: bool = False,
     ) -> dict:
         """Four words with a perfect vocoder; the first `voiced_words` are voiced, the rest are noise."""
         n = 32 * BENCH.HOP_LENGTH
@@ -539,6 +570,8 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                     {"source_wav": f"d{i}.wav", "start_frame": frames // 2, "end_frame": frames - dropped_frames},
                 ]
                 words.append({"word_id": f"w{i}", "ref_wav": f"r{i}.wav", "units": units})
+            if copied_units:
+                words[3]["units"] = words[0]["units"]
             manifest = tmp / "m.json"
             manifest.write_text(json.dumps({"words": words}), encoding="utf-8")
             return BENCH.run_benchmark(
@@ -549,6 +582,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         few = self._run_mixed_words(voiced_words=1)["modes"]["hard_concat"]
         self.assertEqual(few["df0_voiced_words"], 1)
         self.assertIsNone(few["df0_seam_donor_median_st"])
+        self.assertIsNone(few["df0_seam_p95_max_st"])
         self.assertEqual(few["verdict"], "INCOMPLETE")
         half = self._run_mixed_words(voiced_words=2)["modes"]["hard_concat"]
         self.assertEqual(half["df0_voiced_words"], 2)

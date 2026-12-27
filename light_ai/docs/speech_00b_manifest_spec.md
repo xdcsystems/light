@@ -20,10 +20,13 @@ via `scripts/voice_bank/build_vlb1.py::compute_vocos_log_mel`:
      where `units[i-1].source_wav.resolve() != units[i].source_wav.resolve()`.
    - Donor status is derived strictly from resolved `source_wav` paths (any JSON `is_donor` boolean
      is ignored).
-   - A donor must be another recording: a copy of the same PCM under another file name is rejected.
+   - A donor must be another recording: a unit whose WAV has the same PCM as the unit next to it, under
+     another file name, is rejected.
+   - Two words must not share a donor seam (the same two recordings cut at the same frames): it is one
+     measurement and must not count twice. A word may consist of units from other words only.
    - The F0 jump counts only when it was measured in at least half of the words (voiced sound on both
-     sides of a donor seam); otherwise the result is `INCOMPLETE`, even if the few measured jumps are
-     large. Choose voiced seams.
+     sides of a donor seam). With fewer words the F0 jump is not reported and `PASS` is impossible;
+     `KILL` is still possible by `r_mel` or PESQ. Choose voiced seams.
    - Every word needs its own reference recording: the same PCM under two word entries is rejected.
      Copies are found by exact PCM only; a copy with another gain or trimming is not detected.
 2. **Duration preservation & halo margins (Entry 104 B2):**
