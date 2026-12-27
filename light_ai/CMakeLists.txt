@@ -607,3 +607,30 @@ target_include_directories(vocos_npu_smoke PRIVATE include tools)
 target_include_directories(vocos_npu_smoke SYSTEM PRIVATE ${RKNN_API_INCLUDE_DIR})
 target_link_libraries(vocos_npu_smoke PRIVATE ${RKNN_RT_LIBRARY} pthread rt dl)
 target_compile_options(vocos_npu_smoke PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+# Standalone 4-scenario unattended ALSA/AEC/barge-in diagnostic probe (zero edits to light-ai-voice)
+add_executable(voice_scenarios_probe
+    tools/voice_scenarios_probe.cpp
+    src/audio/alsa_capture.cpp
+    src/audio/alsa_playback.cpp
+    src/audio/resampler_24k.cpp
+    src/audio/speex_aec.cpp
+    src/audio/vad_trigger.cpp
+    src/audio/mel_frontend.cpp
+    src/audio/curiosity_client.cpp
+    src/audio/companion_s2s_wire.cpp
+    src/audio/companion_s2s_jitter.cpp
+    src/audio/companion_s2s_arbiter.cpp
+    src/audio/voice_daemon_helpers.cpp
+    src/audio/vocos_contract.cpp
+    src/audio/vocos_istft.cpp
+    src/audio/voice_latent_bank.cpp
+    src/core/status.cpp
+    src/core/crc32c.cpp
+    src/sys/process_env.cpp
+    src/sys/signal_waiter.cpp
+    src/sys/cpu_affinity.cpp
+)
+target_include_directories(voice_scenarios_probe PRIVATE include tools)
+target_link_libraries(voice_scenarios_probe PRIVATE pthread rt dl)
+target_compile_options(voice_scenarios_probe PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
