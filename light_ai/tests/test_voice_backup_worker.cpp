@@ -532,8 +532,10 @@ void test_worker_remap_fifo_ordering_and_overflow( TestRun& t )
     CHECK( t, worker.submit( hold_cmd, 1770000000LL ) );
     {
         std::unique_lock<std::mutex> lk( gate.mu );
-        const bool entered = gate.cv.wait_for(
-            lk, std::chrono::milliseconds( 5000 ), [&gate]() { return gate.first_entered; } );
+        // GCC 10 TSan does not intercept pthread_cond_clockwait() (used by wait_for): wait on system_clock.
+        const bool entered = gate.cv.wait_until(
+            lk, std::chrono::system_clock::now() + std::chrono::milliseconds( 5000 ),
+            [&gate]() { return gate.first_entered; } );
         CHECK( t, entered );
     }
 
@@ -610,8 +612,10 @@ void test_worker_remap_fifo_ordering_and_overflow( TestRun& t )
     CHECK( t, ov_worker.submit( hold_cmd, 1770000001LL ) );
     {
         std::unique_lock<std::mutex> lk( ov_gate.mu );
-        const bool entered = ov_gate.cv.wait_for(
-            lk, std::chrono::milliseconds( 5000 ), [&ov_gate]() { return ov_gate.first_entered; } );
+        // GCC 10 TSan does not intercept pthread_cond_clockwait() (used by wait_for): wait on system_clock.
+        const bool entered = ov_gate.cv.wait_until(
+            lk, std::chrono::system_clock::now() + std::chrono::milliseconds( 5000 ),
+            [&ov_gate]() { return ov_gate.first_entered; } );
         CHECK( t, entered );
     }
     for ( size_t i = 0u; i < light_ai::speech::kVoiceBackupRemapQueueCapacity; ++i )
