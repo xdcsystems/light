@@ -112,11 +112,16 @@ class TestSight00dVisionBench(unittest.TestCase):
             self.assertGreater(stats["wilson_95_low"], 0.50)
 
     def test_reference_rows_are_not_decisive(self) -> None:
-        rows = {r["row_id"]: r for r in bench.run_benchmark(*fresh())["rows"]}
+        rows = {r["row_id"]: r for r in bench.run_benchmark(*fresh(), allow_self_check_foa=True)["rows"]}
         for row_id in ("ventral_roi_p4_foa_256x24", "ventral_roi_p4_manual_72x16"):
             self.assertFalse(rows[row_id]["decisive_row"])
             self.assertTrue(rows[row_id]["reference_only"])
             self.assertNotEqual(rows[row_id]["verdict"], "PASS")
+
+    def test_run_benchmark_rejects_self_check_foa_by_default(self) -> None:
+        samples, meta = fresh()
+        with self.assertRaisesRegex(bench.ManifestError, "self-check"):
+            bench.run_benchmark(samples, meta)
 
     def test_leakage_forces_invalid(self) -> None:
         for name in ("clip_id", "session_id"):
@@ -198,11 +203,120 @@ class TestSight00dVisionBench(unittest.TestCase):
         self.assertGreater(row["bg_random_top1_mean"], 0.9)
         self.assertEqual(row["verdict"], "PARTIAL")
 
-    def test_shuffled_labels_stay_near_chance(self) -> None:
-        # A renaming of whole objects with a few fixed points used to give a false INVALID.
+    def test_p4p5_is_reference_only_not_decisive(self) -> None:
+        # ventral_roi_p4p5 lacks a same-network P4+P5 background control, so it stays reference-only
+        # and can never emit a decisive PASS (even when p4p5_vec_foa is perfectly separable).
+        samples, meta = fresh()
+        for s in samples:
+            s.p4p5_vec_foa = list(s.p4_vec_foa)
+        rep = bench.run_benchmark(samples, meta, allow_self_check_foa=True)
+        rows = {r["row_id"]: r for r in rep["rows"]}
+        p4p5 = rows["ventral_roi_p4p5_foa_72x16"]
+        self.assertFalse(p4p5["decisive_row"])
+        self.assertTrue(p4p5["reference_only"])
+        self.assertNotEqual(p4p5["verdict"], "PASS")
+        self.assertEqual(p4p5["verdict"], "REFERENCE_PASS")
+        # ventral_roi_p4 72/16 remains the decisive row.
+        self.assertTrue(rows["ventral_roi_p4_foa_72x16"]["decisive_row"])
+        self.assertEqual(rows["ventral_roi_p4_foa_72x16"]["verdict"], "PASS")
+
+    def test_shuffled_labels_per_recording_and_invalid_path(self) -> None:
+        # 1) On positive dataset, per-recording shuffling stays below MAX_SHUFFLED_LABEL_TOP1.
         for r_seed in range(3):
             row = bench.evaluate_encoder_row(SAMPLES, META, "ventral_roi_p4", 72, 16, (1000 + r_seed,))
             self.assertLess(row["shuffled_top1_mean"], bench.MAX_SHUFFLED_LABEL_TOP1)
+
+        # 2) Deterministically distinguish per-recording shuffling from whole-object renaming:
+        #    12 well-separated objects, each with 20 train & 20 eval probes (identical prototype + tiny noise).
+        #    Under whole-object renaming with 1 repeat, every object hits either 0/20 or 20/20, so
+        #    shuffled_hits is ALWAYS a multiple of 20 across every seed. Under per-recording shuffling,
+        #    mixed centroids break object blocks and produce non-multiples of 20.
+        rng = random.Random(42)
+        n_obj, n_tr, n_ev, dim = 12, 20, 20, 48
+        tr_samples: List[Any] = []
+        ev_samples: List[Any] = []
+        tr_vecs: List[List[float]] = []
+        ev_vecs: List[List[float]] = []
+        for oid_i in range(n_obj):
+            proto = [0.0] * dim
+            for k in range(4):
+                proto[(oid_i * 4) + k] = 1.0
+            oid = f"obj_{oid_i:02d}"
+            for j in range(n_tr):
+                tr_samples.append(bench.SampleRecord(f"tr_{oid}_{j}", oid, "coco", "train", f"c_tr_{oid}_{j}", f"s_tr_{oid}_{j}", 6, 15.0))
+                tr_vecs.append(bench.l2_normalize([v + rng.gauss(0.0, 0.05) for v in proto]))
+            for j in range(n_ev):
+                ev_samples.append(bench.SampleRecord(f"ev_{oid}_{j}", oid, "coco", "eval", f"c_ev_{oid}_{j}", f"s_ev_{oid}_{j}", 6, 15.0))
+                ev_vecs.append(bench.l2_normalize([v + rng.gauss(0.0, 0.05) for v in proto]))
+        saved_rep = bench.SHUFFLED_LABEL_REPEATS
+        try:
+            bench.SHUFFLED_LABEL_REPEATS = 1
+            hits_list = [
+                bench._score_single_seed(tr_samples, ev_samples, tr_vecs, ev_vecs, [None] * len(ev_samples), 72, 16, 2000 + s, False)["shuffled_hits"]
+                for s in range(8)
+            ]
+        finally:
+            bench.SHUFFLED_LABEL_REPEATS = saved_rep
+        self.assertTrue(any(h % n_ev != 0 for h in hits_list), f"whole-object renaming pattern detected: {hits_list}")
+        self.assertTrue(any(h > 0 for h in hits_list), f"degenerate zero shuffled hits: {hits_list}")
+
+        # 3) Direct test of shuffled_top1 > MAX_SHUFFLED_LABEL_TOP1 -> INVALID verdict path.
+        samples, meta = fresh()
+        common_vec = [1.0] + [0.1] * 63
+        for s in samples:
+            s.p4_vec_foa = list(common_vec)
+            s.p4_vec_bg = list(common_vec)
+        # Concentrate majority of train+eval probes on one object so random shuffling still predicts it > 10%.
+        for idx in range(60):
+            samples.append(
+                bench.SampleRecord(
+                    sample_id=f"dom_tr_{idx}", object_id="coco_apple", group="coco", split="train",
+                    clip_id=f"dom_c_tr_{idx}", session_id=f"dom_s_tr_{idx}", num_frames=6, fps=15.0,
+                    view_tag="center", coco_cls=47, foa_bbox=bench.BBox(0.2, 0.2, 0.3, 0.3),
+                    p4_vec_foa=list(common_vec), p4_vec_bg=list(common_vec), foa_fallback_full=False,
+                )
+            )
+            samples.append(
+                bench.SampleRecord(
+                    sample_id=f"dom_ev_{idx}", object_id="coco_apple", group="coco", split="eval",
+                    clip_id=f"dom_c_ev_{idx}", session_id=f"dom_s_ev_{idx}", num_frames=6, fps=15.0,
+                    view_tag="center", coco_cls=47, foa_bbox=bench.BBox(0.2, 0.2, 0.3, 0.3),
+                    p4_vec_foa=list(common_vec), p4_vec_bg=list(common_vec), foa_fallback_full=False,
+                )
+            )
+        inv_row = p4_row(samples, meta)
+        self.assertGreater(inv_row["shuffled_top1_mean"], bench.MAX_SHUFFLED_LABEL_TOP1)
+        self.assert_reason(inv_row, "INVALID", "shuffled-label Top-1 exceeded")
+
+    def test_zscore_floor_survives_majority_constant_channels(self) -> None:
+        # 80% zero/constant channels must not collapse REL_STD_FLOOR to MIN_STD.
+        vecs = [[0.0] * 10 for _ in range(10)]
+        for i in range(10):
+            vecs[i][0] = float(i)
+            vecs[i][1] = float(i) * 2.0
+        _, stds = bench.fit_train_zscore(vecs)
+        self.assertGreater(stds[2], 0.1)
+
+    def test_intra_pair_eval_requires_distinct_sessions_and_member_balance(self) -> None:
+        # Duplicate sessions inside eval cannot inflate a pair to 40 independent probes.
+        samples, meta = fresh()
+        for s in samples:
+            if s.pair_id == "pair_cup_1" and s.split == "eval":
+                s.session_id = "shared_eval_sess"
+        self.assert_reason(p4_row(samples, meta), "INCOMPLETE", "independent eval probes")
+
+        # Heavily skewed pair (e.g. only 2 eval sessions for cup_b) is INCOMPLETE.
+        samples2, meta2 = fresh()
+        kept_b = 0
+        filtered: List[Any] = []
+        for s in samples2:
+            if s.object_id == "cup_b" and s.split == "eval":
+                if kept_b < 2:
+                    filtered.append(s)
+                    kept_b += 1
+                continue
+            filtered.append(s)
+        self.assert_reason(p4_row(filtered, meta2), "INCOMPLETE", "eval sessions")
 
     def test_almost_constant_channels_do_not_break_the_code(self) -> None:
         rng = random.Random(7)
@@ -230,12 +344,14 @@ class TestSight00dVisionBench(unittest.TestCase):
             ("all zero", lambda s: setattr(s[0], "p4_vec_foa", [0.0] * 64)),
             ("values, others have", lambda s: s[0].p4_vec_foa.append(1.0)),
             ("pair_id", lambda s: setattr(s[0], "pair_id", "p")),
+            ("not finite", lambda s: s[0].p4_vec_foa.__setitem__(0, True)),
+            ("foa_fallback_full", lambda s: setattr(s[0], "foa_fallback_full", 1)),
         )
         for text, spoil in cases:
             samples, meta = fresh()
             spoil(samples)
             with self.assertRaisesRegex(bench.ManifestError, text):
-                bench.run_benchmark(samples, meta)
+                bench.run_benchmark(samples, meta, allow_self_check_foa=True)
 
     def test_manifest_roundtrip_cli(self) -> None:
         payload = manifest_dict(*fresh())
@@ -255,6 +371,21 @@ class TestSight00dVisionBench(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(bench.main(["--manifest", str(mpath)]), 2)
             self.assertIn("self-check", err.getvalue())
+
+            # Non-object top-level JSON and null session_id must exit 2 cleanly (no unhandled AttributeError).
+            mpath.write_text("[]", encoding="utf-8")
+            err2 = io.StringIO()
+            with contextlib.redirect_stderr(err2):
+                self.assertEqual(bench.main(["--manifest", str(mpath)]), 2)
+            self.assertIn("JSON object", err2.getvalue())
+
+            bad_sess = manifest_dict(*fresh())
+            bad_sess["samples"][0]["session_id"] = None
+            mpath.write_text(json.dumps(bad_sess), encoding="utf-8")
+            err3 = io.StringIO()
+            with contextlib.redirect_stderr(err3):
+                self.assertEqual(bench.main(["--manifest", str(mpath)]), 2)
+            self.assertIn("session_id", err3.getvalue())
 
 
 if __name__ == "__main__":

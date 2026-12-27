@@ -15,8 +15,9 @@ following `sight_plan_neona_v2.md` (Z22), Entry 102 (V1-V3), and Entry 104 (Sect
   - `>= 12` COCO objects, including legacy `cls % 64` collision pairs (`person`/`mouse`,
     `cat`/`toothbrush`, `car`/`keyboard`).
   - `>= 4` intra-class pairs (e.g., 2 people, 2 cups, 2 mugs, 2 more people), each with
-    `>= 40` independent held-out evaluation probes from distinct recording sessions.
-    A pair is exactly 2 objects, and every pair is judged on its own.
+    `>= 40` independent held-out evaluation probes from distinct clips and recording
+    sessions, and `>= 15` distinct eval sessions per member object. A pair is exactly
+    2 objects, and every pair is judged on its own.
   - `>= 4` non-COCO objects (e.g., keys, Rubik's cube, soldering iron, notebook).
 - **Zero leakage:** `clip_id` and `(object_id, session_id)` sets MUST be strictly
   disjoint between `train` (60%) and `eval` (40%) splits; any overlap forces `INVALID`.
@@ -51,7 +52,7 @@ The top-level `_meta` object MUST include:
 - `foa_source`: `"cpp_vision_foa_loop"`, the only accepted value.
 
 A missing or malformed `weights_sha256`, an invalid `quantization` or another
-`foa_source` forces `INCOMPLETE` on decisive `ventral_roi_p4` / `ventral_roi_p4p5` rows.
+`foa_source` forces `INCOMPLETE` on `ventral_roi_p4` / `ventral_roi_p4p5` rows.
 So does a non-COCO sample without `foa_bbox` or `foa_fallback_full`, and an `eval` sample
 without `p4_vec_bg`.
 
@@ -66,16 +67,23 @@ without `p4_vec_bg`.
     (3 seeds `0x7777...`, `0x8888...`, `0x9999...` NEVER inflate `N`),
     and non-COCO with `VisionFoaLoop` bbox `>= 0.65`. The pair rule holds for EVERY pair.
     A non-COCO probe with `foa_fallback_full = true` (no motion found) counts as a miss.
-    For `ventral_roi_p4`, Top-1 CI low must also exceed the CI high of the same network
-    reading a random background box: the scene must not give the object away.
+    For decisive `ventral_roi_p4` (72/16), Top-1 CI low must also exceed the CI high of
+    the same network reading a random background box (`p4_vec_bg`, scored against
+    foreground-trained centroids): the scene must not give the object away. (Note: this
+    eval-only background probe catches foreground classifiers relying on background
+    spillover; if `bg` vectors are also collected on `train`, an auxiliary `bg`-on-`bg`
+    audit can be run offline for orthogonal scene confounders.)
   - **KILL:** `Top-1 < 0.40` OR `sdr_gap < 0.20` OR intra-class pairs `< 0.55`.
   - **INVALID:** shuffled-label Top-1 `> 0.10`, clip/session leakage, or `num_frames < 2`.
     Labels are shuffled between recordings, 10 times per seed, and the mean is used.
 - **Z-score floor:** a channel's std on `train` is never below `0.05` of the median std
-  (`rel_std_floor`) or `1e-6` (`min_std`), so an almost constant channel cannot dominate.
+  over active (`> 1e-6`) train channels (`rel_std_floor`) or `1e-6` (`min_std`), so an
+  almost constant channel cannot dominate even when `>= 50%` of channels are sparse/zero.
 - **Reference-only rows** (`decisive_row=false`): `256/24` SDR upper bound
-  (random Jaccard `0.050`, cosine `0.094`), manual-bbox non-COCO row, and optional
-  `osnet_x1_0` (MIT) person-pair row.
+  (random Jaccard `0.050`, cosine `0.094`), manual-bbox non-COCO row, optional
+  `ventral_roi_p4p5` (reference-only because it has no same-network P4+P5 background
+  control; `ventral_roi_p4` 72/16 remains the decisive row), and optional `osnet_x1_0`
+  (MIT) person-pair row.
 
 ## 4. Scope Boundary: DLPFC_W Retention (Entry 104 G.4)
 

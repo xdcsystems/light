@@ -88,6 +88,7 @@ MIN_INTRA_PAIRS = 4
 MIN_NON_COCO_OBJECTS = 4
 MIN_CLIPS_PER_OBJECT = 8
 MIN_INTRA_PAIR_EVAL_PROBES = 40
+MIN_INTRA_PAIR_EVAL_PER_MEMBER = 15
 
 # Scene feature vector constants matching include/vision/scene_feature_vector.hpp.
 SCENE_DIM = 256
@@ -409,7 +410,9 @@ def fit_train_zscore(vectors: Sequence[Sequence[float]]) -> Tuple[List[float], L
             d = float(v[j]) - means[j]
             stds[j] += d * d
     raw = [math.sqrt(s / n) for s in stds]
-    floor = max(MIN_STD, REL_STD_FLOOR * statistics.median(raw))
+    active_stds = [s for s in raw if s > MIN_STD]
+    median_std = statistics.median(active_stds) if active_stds else 0.0
+    floor = max(MIN_STD, REL_STD_FLOOR * median_std)
     return means, [max(s, floor) for s in raw]
 
 
@@ -519,34 +522,67 @@ def _parse_bbox(raw: Any) -> Optional[BBox]:
     raise ValueError(f"Unsupported bbox format: {raw!r}")
 
 
+def _require_str(mapping: Dict[str, Any], key: str, default: Optional[str] = None) -> str:
+    if key not in mapping:
+        if default is not None:
+            return default
+        raise ManifestError(f"missing required string field {key!r}")
+    val = mapping[key]
+    if not isinstance(val, str):
+        raise ManifestError(f"field {key!r} must be a string, got {type(val).__name__}")
+    return val
+
+
 def load_manifest(path: Path) -> Tuple[List[SampleRecord], ProvenanceMeta]:
     raw_bytes = path.read_bytes()
     manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
     payload = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ManifestError(f"manifest root must be a JSON object, got {type(payload).__name__}")
     meta_raw = payload.get("_meta", {})
+    if not isinstance(meta_raw, dict):
+        raise ManifestError(f"_meta must be a JSON object, got {type(meta_raw).__name__}")
+    samples_raw = payload.get("samples", [])
+    if not isinstance(samples_raw, list):
+        raise ManifestError(f"samples must be a JSON array, got {type(samples_raw).__name__}")
     meta = ProvenanceMeta(
-        weights_path=str(meta_raw.get("weights_path", "")),
-        weights_sha256=str(meta_raw.get("weights_sha256", "")),
-        quantization=str(meta_raw.get("quantization", "")),
-        feature_layer=str(meta_raw.get("feature_layer", "P4")),
-        foa_source=str(meta_raw.get("foa_source", "")),
+        weights_path=_require_str(meta_raw, "weights_path", ""),
+        weights_sha256=_require_str(meta_raw, "weights_sha256", ""),
+        quantization=_require_str(meta_raw, "quantization", ""),
+        feature_layer=_require_str(meta_raw, "feature_layer", "P4"),
+        foa_source=_require_str(meta_raw, "foa_source", ""),
         manifest_sha256=manifest_sha,
     )
     records: List[SampleRecord] = []
-    for item in payload.get("samples", []):
+    for idx, item in enumerate(samples_raw):
+        if not isinstance(item, dict):
+            raise ManifestError(f"samples[{idx}] must be a JSON object, got {type(item).__name__}")
+        clip_id = _require_str(item, "clip_id")
+        pair_raw = item.get("pair_id")
+        if pair_raw is not None and not isinstance(pair_raw, str):
+            raise ManifestError(f"samples[{idx}].pair_id must be a string or null")
+        num_frames_raw = item.get("num_frames", 0)
+        if isinstance(num_frames_raw, bool):
+            raise ManifestError(f"samples[{idx}].num_frames must be an integer")
+        fps_raw = item.get("fps", 0.0)
+        if isinstance(fps_raw, bool):
+            raise ManifestError(f"samples[{idx}].fps must be a number")
+        coco_cls_raw = item.get("coco_cls", -1)
+        if isinstance(coco_cls_raw, bool):
+            raise ManifestError(f"samples[{idx}].coco_cls must be an integer")
         records.append(
             SampleRecord(
-                sample_id=str(item["sample_id"]),
-                object_id=str(item["object_id"]),
-                group=str(item["group"]),
-                split=str(item["split"]),
-                clip_id=str(item["clip_id"]),
-                session_id=str(item.get("session_id", item["clip_id"])),
-                num_frames=int(item.get("num_frames", 0)),
-                fps=float(item.get("fps", 0.0)),
-                pair_id=item.get("pair_id"),
-                view_tag=str(item.get("view_tag", "center")),
-                coco_cls=int(item.get("coco_cls", -1)),
+                sample_id=_require_str(item, "sample_id"),
+                object_id=_require_str(item, "object_id"),
+                group=_require_str(item, "group"),
+                split=_require_str(item, "split"),
+                clip_id=clip_id,
+                session_id=_require_str(item, "session_id", clip_id),
+                num_frames=int(num_frames_raw),
+                fps=float(fps_raw),
+                pair_id=pair_raw,
+                view_tag=_require_str(item, "view_tag", "center"),
+                coco_cls=int(coco_cls_raw),
                 detections=list(item.get("detections", [])),
                 tracks=list(item.get("tracks", [])),
                 foa_bbox=_parse_bbox(item.get("foa_bbox")),
@@ -584,13 +620,15 @@ def validate_samples(samples: Sequence[SampleRecord]) -> None:
         role = (s.group, s.pair_id)
         if object_role.setdefault(s.object_id, role) != role:
             raise ManifestError(f"object {s.object_id!r} has more than one group or pair")
-        if s.foa_fallback_full not in (None, True, False):
+        if s.foa_fallback_full is not None and not isinstance(s.foa_fallback_full, bool):
             raise ManifestError(f"{s.sample_id}: foa_fallback_full must be true or false")
         for name in VECTOR_FIELDS:
             vec = getattr(s, name)
             if vec is None:
                 continue
-            if not vec or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vec):
+            if not isinstance(vec, (list, tuple)) or not vec or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vec
+            ):
                 raise ManifestError(f"{s.sample_id}: {name} is empty or not finite")
             if not any(vec):
                 raise ManifestError(f"{s.sample_id}: {name} is all zero")
@@ -650,14 +688,18 @@ def verify_dataset_and_validity(
 
     objects_by_group: Dict[str, set] = {"coco": set(), "intra_pair": set(), "non_coco": set()}
     clips_per_obj: Dict[str, set] = {}
-    intra_pair_eval_counts: Dict[str, int] = {}
+    intra_pair_eval_clips: Dict[str, set] = {}
+    intra_pair_eval_sessions: Dict[str, set] = {}
+    intra_pair_member_eval_sessions: Dict[str, Dict[str, set]] = {}
 
     for s in samples:
         if s.group in objects_by_group:
             objects_by_group[s.group].add(s.object_id)
         clips_per_obj.setdefault(s.object_id, set()).add(s.clip_id)
         if s.group == "intra_pair" and s.pair_id and s.split == "eval":
-            intra_pair_eval_counts[s.pair_id] = intra_pair_eval_counts.get(s.pair_id, 0) + 1
+            intra_pair_eval_clips.setdefault(s.pair_id, set()).add(s.clip_id)
+            intra_pair_eval_sessions.setdefault(s.pair_id, set()).add((s.object_id, s.session_id))
+            intra_pair_member_eval_sessions.setdefault(s.pair_id, {}).setdefault(s.object_id, set()).add(s.session_id)
 
     total_objs = sum(len(v) for v in objects_by_group.values())
     if total_objs < MIN_TOTAL_OBJECTS:
@@ -666,11 +708,20 @@ def verify_dataset_and_validity(
         incomplete.append(f"COCO objects {len(objects_by_group['coco'])} < {MIN_COCO_OBJECTS}")
     if len(objects_by_group["non_coco"]) < MIN_NON_COCO_OBJECTS:
         incomplete.append(f"non-COCO objects {len(objects_by_group['non_coco'])} < {MIN_NON_COCO_OBJECTS}")
-    if len(intra_pair_eval_counts) < MIN_INTRA_PAIRS:
-        incomplete.append(f"intra-class pairs {len(intra_pair_eval_counts)} < {MIN_INTRA_PAIRS}")
-    for pair_id, cnt in sorted(intra_pair_eval_counts.items()):
-        if cnt < MIN_INTRA_PAIR_EVAL_PROBES:
-            incomplete.append(f"intra-class pair {pair_id!r} eval probes {cnt} < {MIN_INTRA_PAIR_EVAL_PROBES}")
+    if len(intra_pair_eval_sessions) < MIN_INTRA_PAIRS:
+        incomplete.append(f"intra-class pairs {len(intra_pair_eval_sessions)} < {MIN_INTRA_PAIRS}")
+    for pair_id in sorted(intra_pair_eval_sessions):
+        n_indep = min(len(intra_pair_eval_clips[pair_id]), len(intra_pair_eval_sessions[pair_id]))
+        if n_indep < MIN_INTRA_PAIR_EVAL_PROBES:
+            incomplete.append(
+                f"intra-class pair {pair_id!r} independent eval probes {n_indep} < {MIN_INTRA_PAIR_EVAL_PROBES}"
+            )
+        for oid, sess_set in sorted(intra_pair_member_eval_sessions[pair_id].items()):
+            if len(sess_set) < MIN_INTRA_PAIR_EVAL_PER_MEMBER:
+                incomplete.append(
+                    f"intra-class pair {pair_id!r} member {oid!r} eval sessions "
+                    f"{len(sess_set)} < {MIN_INTRA_PAIR_EVAL_PER_MEMBER}"
+                )
     pair_members: Dict[str, set] = {}
     seen_parts: Dict[str, set] = {}
     coco_classes = {s.coco_cls for s in samples if s.group == "coco"}
@@ -971,7 +1022,7 @@ def evaluate_encoder_row(
             "wilson_95_high": round(p_hi, 4),
         }
 
-    # Background control: the row must beat the same network looking at a random background box.
+    # Background control: decisive ventral_roi_p4 must beat the same network looking at a random background box.
     bg_n = seed_results[0]["bg_total"]
     bg_ci_low, bg_ci_high = wilson_ci_95(max(r["bg_hits"] for r in seed_results), bg_n)
     beats_background = encoder_name != "ventral_roi_p4" or (bg_n > 0 and top1_ci_low > bg_ci_high)
@@ -1051,7 +1102,10 @@ def run_benchmark(
     samples: Sequence[SampleRecord],
     meta: ProvenanceMeta,
     seeds: Sequence[int] = DEFAULT_SEEDS,
+    allow_self_check_foa: bool = False,
 ) -> Dict[str, Any]:
+    if not allow_self_check_foa and meta.foa_source == FOA_SOURCE_SELF_CHECK:
+        raise ManifestError("foa_source of the self-check is not allowed in a manifest")
     validate_samples(samples)
     rows: List[Dict[str, Any]] = []
     # Decisive 72/16 rows.
@@ -1068,7 +1122,7 @@ def run_benchmark(
                 decisive_row=True,
             )
         )
-    # Optional P4+P5 decisive row if present.
+    # Optional P4+P5 reference-only row if present (no same-network P4+P5 background control -> cannot grant PASS).
     if any(s.p4p5_vec_foa is not None for s in samples):
         rows.append(
             evaluate_encoder_row(
@@ -1079,7 +1133,7 @@ def run_benchmark(
                 sdr_k=DECISIVE_SDR_K,
                 seeds=seeds,
                 bbox_mode="foa",
-                decisive_row=True,
+                decisive_row=False,
             )
         )
     # Reference-only rows: manual bbox (Entry 102 V3) & 256/24 upper bound (Entry 102 V1).
@@ -1287,7 +1341,8 @@ def build_synthetic_self_check_dataset(
             n_frames = 1 if (mode == "invalid_photo" and group == "non_coco") else 6
             # The object is where the last frame shows it; the features go there, not where the loop looks.
             half, side = 3, 28
-            end_r, end_c = start_rc[0] + (5 * vel_rc[0]), start_rc[1] + (5 * vel_rc[1])
+            steps = max(0, n_frames - 1)
+            end_r, end_c = start_rc[0] + (steps * vel_rc[0]), start_rc[1] + (steps * vel_rc[1])
             true_bbox = BBox(
                 (end_c - half) / side, (end_r - half) / side, (2 * half + 1) / side, (2 * half + 1) / side
             ).clamp()
@@ -1346,15 +1401,15 @@ def build_synthetic_self_check_dataset(
 
 def run_self_check() -> Dict[str, Any]:
     pos_samples, pos_meta = build_synthetic_self_check_dataset("positive")
-    pos_rep = run_benchmark(pos_samples, pos_meta, seeds=DEFAULT_SEEDS)
+    pos_rep = run_benchmark(pos_samples, pos_meta, seeds=DEFAULT_SEEDS, allow_self_check_foa=True)
     pos_row = next(r for r in pos_rep["rows"] if r["row_id"] == "ventral_roi_p4_foa_72x16")
 
     neg_samples, neg_meta = build_synthetic_self_check_dataset("negative")
-    neg_rep = run_benchmark(neg_samples, neg_meta, seeds=DEFAULT_SEEDS)
+    neg_rep = run_benchmark(neg_samples, neg_meta, seeds=DEFAULT_SEEDS, allow_self_check_foa=True)
     neg_row = next(r for r in neg_rep["rows"] if r["row_id"] == "ventral_roi_p4_foa_72x16")
 
     inv_samples, inv_meta = build_synthetic_self_check_dataset("invalid_photo")
-    inv_rep = run_benchmark(inv_samples, inv_meta, seeds=DEFAULT_SEEDS)
+    inv_rep = run_benchmark(inv_samples, inv_meta, seeds=DEFAULT_SEEDS, allow_self_check_foa=True)
     inv_row = next(r for r in inv_rep["rows"] if r["row_id"] == "ventral_roi_p4_foa_72x16")
 
     passed = (
@@ -1387,9 +1442,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         samples, meta = load_manifest(args.manifest)
-        if meta.foa_source == FOA_SOURCE_SELF_CHECK:
-            raise ManifestError("foa_source of the self-check is not allowed in a manifest")
-        report = run_benchmark(samples, meta, seeds=DEFAULT_SEEDS)
+        report = run_benchmark(samples, meta, seeds=DEFAULT_SEEDS, allow_self_check_foa=False)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         print(f"sight_00d: bad manifest: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
