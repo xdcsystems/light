@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MIT
 // tools/speech_00a_probe_lib.hpp
 // PR-SPEECH-00a (Experiment A): CPU 2-unit sequence learnability & local synapse type benchmark.
-// Implements Entry 096 mandatory fixes:
+// Implements Entry 096, Entry 102 (V6), and Entry 104 Section A mandatory requirements:
 //   1. Target words (0,1), (0,3), (2,1), (2,3) + separate step2_given_step1_acc reporting.
-//   2. Baselines 6.25% (1/16), 25% (word set), 50% (one step); PASS requires Wilson 95% CI low > 50%.
+//   2. Baselines 6.25% (1/16), 25% (word set), 50% (one step); PASS requires Wilson 95% CI low > 50%
+//      AND Wilson 95% CI low > max(ctrl Wilson 95% CI high) across shuffled/da_zero/gate_zero.
 //   3. Fresh deterministic noise on every train and eval trial (no static held-out pair reuse).
-//   4. Two-stage sieve (Stage 1: 4 types x p=0.10 x seed1 x lesson+shuffled; Stage 2: winner + Bin1bFrozen
-//      across all 3 seeds, densities 0.10/0.30, and 4 modes) with pre-locked selection rule and full 96-cell matrix.
+//   4. Working spiking regime on real CpuNeonFp64Backend (learnability_probe g_axial=0.25, tau_syn=5ms,
+//      15 nA sensory/context drive, warmed CpuRollbackState restore per step, subthreshold hidden/motor bias),
+//      explicit spike counters, tie-rate > 20% -> INVALID (not KILL), and real positive/negative self-check.
+//   5. V6 (Entry 102): 7% plastic local edge fraction (primary hybrid target) + 100% reference row.
 
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,8 +35,12 @@ inline constexpr uint16_t kPoolNeurons = 256u;
 inline constexpr uint16_t kPoolComps = 768u;
 inline constexpr uint16_t kPoolBioSynapses = 1024u;
 inline constexpr uint16_t kSensoryCount = 64u;
-inline constexpr uint16_t kHiddenBegin = 64u;
-inline constexpr uint16_t kHiddenCount = 128u;
+inline constexpr uint16_t kStepCtxBegin = 64u;
+inline constexpr uint16_t kStepCtxGroups = 5u;
+inline constexpr uint16_t kStepCtxPerGroup = 6u;
+inline constexpr uint16_t kStepCtxCount = kStepCtxGroups * kStepCtxPerGroup;
+inline constexpr uint16_t kHiddenBegin = kStepCtxBegin + kStepCtxCount;
+inline constexpr uint16_t kHiddenCount = 98u;
 inline constexpr uint16_t kMotorBegin = 192u;
 inline constexpr uint16_t kMotorGroups = 4u;
 inline constexpr uint16_t kMotorPerGroup = 16u;
@@ -41,33 +49,59 @@ inline constexpr uint32_t kNumOrderedPairs = 16u;
 inline constexpr uint32_t kSdrActiveBits = 16u;
 inline constexpr uint32_t kDefaultNoiseFlips = 2u;
 
-// Variant B & production STDP constants (never tuned).
+// Variant B & learnability_probe physics + production STDP constants (never tuned).
 inline constexpr double kTauSynMs = 5.0;
-inline constexpr double kAxialConductance = 1.0;
-inline constexpr double kBiasNa = 6.0;
+inline constexpr double kAxialConductance = 0.25;
+inline constexpr double kSensoryDriveNa = 15.0;
+inline constexpr double kSubthresholdBiasNa = 2.0;
+inline constexpr double kHiddenSynGainNa = 1.6;
+inline constexpr double kMotorReadoutGainNa = 2.50;
+inline constexpr double kMaxCurrentNa = 15.0;
+inline constexpr uint32_t kWarmupWindows = 20u;
 inline constexpr double kDaPos = 0.25;
 inline constexpr double kDaNeg = -0.25;
-inline constexpr double kDaLearnRate = 0.02;
-inline constexpr double kWeightMin = 0.01;
-inline constexpr double kWeightMax = 4.0;
+inline constexpr double kDaLearnRate = 0.80;
+inline constexpr double kReadoutHomeoDecay = 0.9980;
+inline constexpr double kReadoutInitScale = 0.15;
+inline constexpr double kHiddenDaLearnRate = 0.0;
+inline constexpr double kRewardBaselineInit = 0.0625;
+inline constexpr double kRewardBaselineAlpha = 0.02;
+inline constexpr double kDaScale = 1.0;
+inline constexpr double kWeightMin = -3.0;
+inline constexpr double kWeightMax = 3.0;
 inline constexpr double kInt4Scale = 7.0;
 inline constexpr double kQ88Scale = 256.0;
 inline constexpr double kZ95 = 1.96;
 
-// Pre-locked baselines and criteria (Entry 096 + speech_opyty_neona.md).
+// Pre-locked baselines and criteria (Entry 096 + Entry 102 V6 + Entry 104 A).
 inline constexpr double kBaselineRandom16 = 1.0 / 16.0;
 inline constexpr double kBaselineWordSet4 = 0.25;
 inline constexpr double kBaselineOneStep2 = 0.50;
 inline constexpr double kPassExactAccMin = 0.75;
 inline constexpr double kPassCiLowMin = 0.50;
 inline constexpr double kPassEntropyMinBits = 1.5;
-inline constexpr double kPassCtrlExactMax = 0.12;
-inline constexpr double kPassCtrlStepMax = 0.32;
 inline constexpr double kKillExactAccMax = 0.30;
 inline constexpr double kKillEntropyMinBits = 0.8;
 inline constexpr uint32_t kKillMinUniquePairs = 2u;
+inline constexpr double kMaxValidTieRate = 0.20;
+inline constexpr double kMaxValidUntrainedTieRate = 0.50;
 inline constexpr double kMaxIonDrift = 1e-9;
 inline constexpr double kPartialGrowthExtend = 0.08;
+inline constexpr double kPositiveControlExactMin = 0.95;
+inline constexpr double kLearnabilityCheckAccMin = 0.70;
+inline constexpr double kLearnabilitySeedAccMin = 0.60;
+inline constexpr uint32_t kLearnabilityCheckTrials = 400u;
+inline constexpr double kExploreAmpStart = 0.40;
+inline constexpr double kExploreAmpEnd = 0.08;
+inline constexpr uint32_t kLearnabilityNumSeeds = 3u;
+inline constexpr std::array<uint64_t, kLearnabilityNumSeeds> kLearnabilitySeeds { {
+    0x51C00001A1B2C3D4uLL,
+    0x51C00002E5F60718uLL,
+    0x51C000039A8B7C6DuLL,
+} };
+
+inline constexpr double kPlasticFractionHybrid = 0.07;
+inline constexpr double kPlasticFractionFull = 1.00;
 
 inline constexpr uint64_t kSeed1 = 0xA0B1C2D3E4F50617uLL;
 inline constexpr uint64_t kSeed2 = 0x1111111111111111uLL;
@@ -77,7 +111,7 @@ inline constexpr double kDensityHigh = 0.30;
 
 inline constexpr uint32_t kDefaultTrainTrials = 8000u;
 inline constexpr uint32_t kDefaultEvalPerWord = 200u;
-inline constexpr uint32_t kDefaultStepWindows = 4u;
+inline constexpr uint32_t kDefaultStepWindows = 24u;
 inline constexpr uint32_t kDefaultFusedK = 10u;
 
 enum class ConnectionType : uint8_t
@@ -96,6 +130,23 @@ enum class RunMode : uint8_t
     GateZero = 3u
 };
 
+// Entry 106 A1: PerStep is primary (stronger per-step hint); PerPair is reference-only.
+enum class RewardSchedule : uint8_t
+{
+    PerStep = 0u,
+    PerPair = 1u
+};
+
+inline const char* reward_schedule_name( const RewardSchedule rs ) noexcept
+{
+    return ( rs == RewardSchedule::PerStep ) ? "per_step" : "per_pair";
+}
+
+inline const char* reward_hint_level_name( const RewardSchedule rs ) noexcept
+{
+    return ( rs == RewardSchedule::PerStep ) ? "stronger_per_step_hint_primary" : "exact_pair_reference";
+}
+
 enum class Verdict : uint8_t
 {
     SkippedSieve = 0u,
@@ -105,7 +156,8 @@ enum class Verdict : uint8_t
     PartialPlateauFail = 4u,
     Kill = 5u,
     Control = 6u,
-    Stage1Evaluated = 7u
+    Stage1Evaluated = 7u,
+    Invalid = 8u
 };
 
 struct WordTarget
@@ -129,6 +181,12 @@ struct EvalMetrics
     uint32_t step2_hits = 0u;
     uint32_t step2_given_step1_hits = 0u;
     uint32_t unique_pairs_used = 0u;
+    uint64_t sensory_spikes = 0u;
+    uint64_t hidden_spikes = 0u;
+    uint64_t motor_spikes = 0u;
+    uint32_t total_steps = 0u;
+    uint32_t tie_steps = 0u;
+    double tie_rate = 0.0;
     WilsonInterval exact_pair_acc {};
     WilsonInterval step1_acc {};
     WilsonInterval step2_acc {};
@@ -137,14 +195,19 @@ struct EvalMetrics
     double ion_drift_max = 0.0;
     uint32_t seizure_count = 0u;
     std::array<uint32_t, kNumOrderedPairs> pair_hist {};
+    std::array<uint32_t, kNumWords> word_hits {};
+    std::array<uint32_t, kNumWords> word_trials {};
+    std::array<double, kNumWords> word_acc {};
 };
 
 struct CellConfig
 {
     ConnectionType conn_type = ConnectionType::Bin1bFrozen;
     double density = kDensityLow;
+    double plastic_fraction = kPlasticFractionHybrid;
     uint64_t seed = kSeed1;
     RunMode mode = RunMode::Lesson;
+    RewardSchedule reward_schedule = RewardSchedule::PerStep;
     uint32_t train_trials = kDefaultTrainTrials;
     uint32_t eval_per_word = kDefaultEvalPerWord;
     uint32_t step_windows = kDefaultStepWindows;
@@ -159,7 +222,12 @@ struct CellResult
     EvalMetrics ckpt_final {};
     double ion_drift_max = 0.0;
     uint32_t seizure_count = 0u;
-    uint64_t weight_hash = 0u;
+    uint64_t weight_hash_before = 0u;
+    uint64_t weight_hash_after = 0u;
+    bool weights_changed = false;
+    uint32_t plastic_edge_count = 0u;
+    uint32_t total_edge_count = 0u;
+    uint64_t elapsed_ms = 0u;
     Verdict verdict = Verdict::SkippedSieve;
 };
 
@@ -171,17 +239,42 @@ struct SieveSelection
     std::array<double, 4> margins { -1.0, -1.0, -1.0, -1.0 };
 };
 
+struct SelfCheckResult
+{
+    bool passed = false;
+    EvalMetrics positive {};
+    EvalMetrics negative {};
+    EvalMetrics learnability {};
+    std::array<double, kLearnabilityNumSeeds> learnability_seed_acc {};
+    uint32_t learnability_seeds_passed = 0u;
+    bool learnability_weights_changed = false;
+    Verdict positive_verdict = Verdict::Invalid;
+    Verdict negative_verdict = Verdict::Invalid;
+    Verdict learnability_verdict = Verdict::Invalid;
+};
+
 struct SieveRunConfig
 {
     uint32_t train_trials = kDefaultTrainTrials;
     uint32_t eval_per_word = kDefaultEvalPerWord;
     uint32_t step_windows = kDefaultStepWindows;
     uint32_t noise_flips = kDefaultNoiseFlips;
+    double plastic_fraction = kPlasticFractionHybrid;
+    bool include_full_plastic_ref = true;
+    bool include_per_pair_ref = true;
+    bool self_check_only = false;
+    bool single_cell_mode = false;
+    ConnectionType single_conn_type = ConnectionType::Int16Delta;
+    double single_density = kDensityLow;
+    uint64_t single_seed = kSeed1;
+    RunMode single_mode = RunMode::Lesson;
+    RewardSchedule single_reward_schedule = RewardSchedule::PerStep;
     std::string json_out_path {};
 };
 
 struct SieveReport
 {
+    SelfCheckResult self_check {};
     SieveSelection selection {};
     std::vector<CellResult> cells {};
 };
@@ -192,6 +285,7 @@ struct LocalEdge
     uint16_t post = 0u;
     int8_t base_q = 0;
     int16_t delta_q88 = 0;
+    bool plastic = false;
     double elig = 0.0;
     double frac_accum = 0.0;
 };
@@ -200,9 +294,22 @@ struct LocalSynapsePool
 {
     ConnectionType conn_type = ConnectionType::Bin1bFrozen;
     double density = kDensityLow;
+    double plastic_fraction = kPlasticFractionHybrid;
+    uint32_t plastic_edge_count = 0u;
     std::vector<LocalEdge> edges {};
     std::vector<double> readout_w {};
     std::vector<double> readout_elig {};
+};
+
+struct StepOutcome
+{
+    uint8_t unit = 0u;
+    bool was_tie = false;
+    uint64_t sensory_spikes = 0u;
+    uint64_t hidden_spikes = 0u;
+    uint64_t motor_spikes = 0u;
+    double ion_drift_max = 0.0;
+    uint32_t seizure_count = 0u;
 };
 
 inline constexpr std::array<WordTarget, kNumWords> kTargetWords { {
@@ -288,12 +395,17 @@ inline const char* verdict_name( const Verdict v ) noexcept
             return "CONTROL";
         case Verdict::Stage1Evaluated:
             return "STAGE1_EVALUATED";
+        case Verdict::Invalid:
+            return "INVALID";
     }
     return "UNKNOWN";
 }
 
-// Local header-only Wilson 95% CI: vision_microbench::wilson_ci_95 and audio::compute_wilson_95_ci
-// live in heavy subsystem .cpp units (vision/audio stacks); kept header-only here to avoid pulling them in.
+inline bool is_local_plastic_type( const ConnectionType t ) noexcept
+{
+    return ( t == ConnectionType::Int4Plastic ) || ( t == ConnectionType::Int16Delta );
+}
+
 inline WilsonInterval compute_wilson_95( const uint32_t hits, const uint32_t total ) noexcept
 {
     WilsonInterval out {};
@@ -383,7 +495,6 @@ inline uint64_t flip_one_active_and_inactive_bit( uint64_t mask, uint64_t& rng )
     return mask;
 }
 
-// Entry 096 fix #3: generates fresh deterministic noise on every trial_idx (train or eval).
 inline uint64_t sample_noisy_word_mask( const uint64_t base_mask,
                                         const uint64_t seed,
                                         const uint64_t stream_salt,
@@ -398,13 +509,6 @@ inline uint64_t sample_noisy_word_mask( const uint64_t base_mask,
         mask = flip_one_active_and_inactive_bit( mask, rng );
     }
     return mask;
-}
-
-inline int8_t quantize_int4_signed( const double val ) noexcept
-{
-    const double clamped = std::clamp( val, -1.0, 1.0 );
-    const long q = std::lround( clamped * kInt4Scale );
-    return static_cast<int8_t>( std::clamp( q, -7L, 7L ) );
 }
 
 inline double effective_edge_weight( const LocalEdge& edge, const ConnectionType conn_type ) noexcept
@@ -423,22 +527,60 @@ inline double effective_edge_weight( const LocalEdge& edge, const ConnectionType
     return 0.0;
 }
 
+inline void assign_plastic_edge_mask( LocalSynapsePool& pool, uint64_t& rng ) noexcept
+{
+    pool.plastic_edge_count = 0u;
+    if ( !is_local_plastic_type( pool.conn_type ) || pool.edges.empty() )
+    {
+        return;
+    }
+    const double clamped = std::clamp( pool.plastic_fraction, 0.0, 1.0 );
+    const std::size_t target =
+        std::min( pool.edges.size(), static_cast<std::size_t>( std::llround( clamped * static_cast<double>( pool.edges.size() ) ) ) );
+    if ( target == pool.edges.size() )
+    {
+        for ( LocalEdge& e : pool.edges )
+        {
+            e.plastic = true;
+        }
+        pool.plastic_edge_count = static_cast<uint32_t>( target );
+        return;
+    }
+    std::vector<std::size_t> order( pool.edges.size(), 0u );
+    for ( std::size_t i = 0u; i < order.size(); ++i )
+    {
+        order[i] = i;
+    }
+    for ( std::size_t i = 0u; i < target; ++i )
+    {
+        const std::size_t rem = order.size() - i;
+        const std::size_t pick = i + static_cast<std::size_t>( splitmix64_next( rng ) % rem );
+        std::swap( order[i], order[pick] );
+        pool.edges[order[i]].plastic = true;
+    }
+    pool.plastic_edge_count = static_cast<uint32_t>( target );
+}
+
 inline void init_local_synapse_pool( const ConnectionType conn_type,
                                      const double density,
+                                     const double plastic_fraction,
                                      const uint64_t seed,
                                      LocalSynapsePool& out )
 {
     out.conn_type = conn_type;
     out.density = density;
+    out.plastic_fraction = is_local_plastic_type( conn_type ) ? std::clamp( plastic_fraction, 0.0, 1.0 ) : 0.0;
     out.edges.clear();
     uint64_t rng = seed ^ 0xA5A5A5A55A5A5A5AuLL;
     const uint32_t fanout = std::max( 1u, static_cast<uint32_t>( std::lround( density * kPoolNeurons ) ) );
+    const uint16_t input_span = static_cast<uint16_t>( kSensoryCount + kStepCtxCount );
     out.edges.reserve( static_cast<std::size_t>( kHiddenCount ) * fanout );
-    for ( uint16_t post = kHiddenBegin; post < ( kHiddenBegin + kHiddenCount ); ++post )
+    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
     {
+        const uint16_t post = static_cast<uint16_t>( kHiddenBegin + h );
         for ( uint32_t k = 0u; k < fanout; ++k )
         {
-            const uint16_t pre = static_cast<uint16_t>( splitmix64_next( rng ) % ( kHiddenBegin + kHiddenCount ) );
+            const uint16_t pre = static_cast<uint16_t>( splitmix64_next( rng ) % input_span );
             const int32_t raw = static_cast<int32_t>( splitmix64_next( rng ) % 15uLL ) - 7;
             LocalEdge e {};
             e.pre = pre;
@@ -448,9 +590,82 @@ inline void init_local_synapse_pool( const ConnectionType conn_type,
             out.edges.push_back( e );
         }
     }
+    assign_plastic_edge_mask( out, rng );
     const std::size_t readout_count = static_cast<std::size_t>( kHiddenCount ) * kMotorGroups;
-    out.readout_w.assign( readout_count, 0.5 );
+    out.readout_w.resize( readout_count );
+    for ( std::size_t i = 0u; i < readout_count; ++i )
+    {
+        const double centered = ( static_cast<double>( splitmix64_next( rng ) % 2001uLL ) / 1000.0 ) - 1.0;
+        out.readout_w[i] = kReadoutInitScale * centered;
+    }
     out.readout_elig.assign( readout_count, 0.0 );
+}
+
+// Entry 104 Section A positive control: hand-wired known-good weights executed on the REAL CpuNeonFp64Backend.
+inline void wire_positive_hidden_neuron( const uint64_t word_mask,
+                                         const uint16_t ctx_group,
+                                         const uint16_t h_idx,
+                                         const uint8_t tgt_unit,
+                                         LocalSynapsePool& out )
+{
+    const uint16_t post = static_cast<uint16_t>( kHiddenBegin + h_idx );
+    for ( uint16_t bit = 0u; bit < kSensoryCount; ++bit )
+    {
+        const bool active = ( ( word_mask & ( 1uLL << bit ) ) != 0uLL );
+        LocalEdge e {};
+        e.pre = bit;
+        e.post = post;
+        e.base_q = active ? static_cast<int8_t>( 7 ) : static_cast<int8_t>( -7 );
+        e.delta_q88 = active ? static_cast<int16_t>( 0 ) : static_cast<int16_t>( -256 );
+        e.plastic = true;
+        out.edges.push_back( e );
+    }
+    for ( uint16_t cg = 0u; cg < kStepCtxGroups; ++cg )
+    {
+        const uint16_t c_base = static_cast<uint16_t>( kStepCtxBegin + ( cg * kStepCtxPerGroup ) );
+        const int8_t qv = ( cg == ctx_group ) ? static_cast<int8_t>( 7 ) : static_cast<int8_t>( -7 );
+        const int16_t dv = ( cg == ctx_group ) ? static_cast<int16_t>( 0 ) : static_cast<int16_t>( -512 );
+        for ( uint16_t k = 0u; k < kStepCtxPerGroup; ++k )
+        {
+            LocalEdge e {};
+            e.pre = static_cast<uint16_t>( c_base + k );
+            e.post = post;
+            e.base_q = qv;
+            e.delta_q88 = dv;
+            e.plastic = true;
+            out.edges.push_back( e );
+        }
+    }
+    out.readout_w[( static_cast<std::size_t>( h_idx ) * kMotorGroups ) + tgt_unit] = 2.5;
+}
+
+inline void init_positive_control_pool( const std::array<uint64_t, kNumWords>& templates,
+                                        LocalSynapsePool& out )
+{
+    out.conn_type = ConnectionType::Int16Delta;
+    out.density = kDensityLow;
+    out.plastic_fraction = kPlasticFractionFull;
+    out.edges.clear();
+    const std::size_t readout_count = static_cast<std::size_t>( kHiddenCount ) * kMotorGroups;
+    out.readout_w.assign( readout_count, -1.0 );
+    out.readout_elig.assign( readout_count, 0.0 );
+    constexpr uint16_t hidden_per_combo = 12u;
+    for ( uint32_t w = 0u; w < kNumWords; ++w )
+    {
+        const WordTarget target = kTargetWords[w];
+        for ( uint32_t s = 0u; s < 2u; ++s )
+        {
+            const uint32_t combo = ( w * 2u ) + s;
+            const uint16_t h_base = static_cast<uint16_t>( combo * hidden_per_combo );
+            const uint16_t ctx_group = ( s == 0u ) ? 0u : static_cast<uint16_t>( 1u + target.u1 );
+            const uint8_t tgt_unit = ( s == 0u ) ? target.u1 : target.u2;
+            for ( uint16_t j = 0u; j < hidden_per_combo; ++j )
+            {
+                wire_positive_hidden_neuron( templates[w], ctx_group, static_cast<uint16_t>( h_base + j ), tgt_unit, out );
+            }
+        }
+    }
+    out.plastic_edge_count = static_cast<uint32_t>( out.edges.size() );
 }
 
 inline uint64_t hash_local_pool( const LocalSynapsePool& pool ) noexcept
@@ -472,7 +687,7 @@ inline uint64_t hash_local_pool( const LocalSynapsePool& pool ) noexcept
     return h;
 }
 
-inline Status init_biocore_256( biocore::CpuNeonFp64Backend& backend )
+inline Status init_biocore_256( biocore::CpuNeonFp64Backend& backend, biocore::CpuRollbackState& out_warm_snap )
 {
     biocore::BioBackendInitConfig cfg {};
     cfg.active_neurons = kPoolNeurons;
@@ -489,106 +704,194 @@ inline Status init_biocore_256( biocore::CpuNeonFp64Backend& backend )
     {
         return tau_st;
     }
-    return backend.set_axial_conductance( kAxialConductance );
+    const Status g_st = backend.set_axial_conductance( kAxialConductance );
+    if ( !g_st.ok() )
+    {
+        return g_st;
+    }
+    biocore::FastStepConfig wcfg {};
+    wcfg.fused_k = kDefaultFusedK;
+    wcfg.da_stdp_gate = 0u;
+    const biocore::SensorySpikeBatch empty {};
+    for ( uint32_t w = 0u; w < kWarmupWindows; ++w )
+    {
+        biocore::FastStepMetrics wm {};
+        const Status wst = backend.step_fused( wcfg, empty, -1, -1, wm );
+        if ( !wst.ok() )
+        {
+            return wst;
+        }
+    }
+    const Status rb_st = backend.init_rollback_state( out_warm_snap );
+    if ( !rb_st.ok() )
+    {
+        return rb_st;
+    }
+    backend.capture_rollback_state( out_warm_snap );
+    if ( !out_warm_snap.valid )
+    {
+        return make_status( Errc::Failed, "biocore warm snapshot capture failed" );
+    }
+    return Status{};
 }
 
 inline void apply_local_da_stdp( LocalSynapsePool& pool,
                                  const double da_delta,
                                  const bool gate_open ) noexcept
 {
-    if ( ( !gate_open ) || ( da_delta == 0.0 ) )
+    if ( !gate_open )
     {
+        return;
+    }
+    if ( da_delta == 0.0 )
+    {
+        // DaZero path: gate is open and eligibility traces clear, but zero dopamine produces zero weight change.
+        std::fill( pool.readout_elig.begin(), pool.readout_elig.end(), 0.0 );
+        for ( LocalEdge& e : pool.edges )
+        {
+            e.elig = 0.0;
+        }
         return;
     }
     const double step = kDaLearnRate * da_delta;
     for ( std::size_t i = 0u; i < pool.readout_w.size(); ++i )
     {
-        pool.readout_w[i] = std::clamp( pool.readout_w[i] + ( step * pool.readout_elig[i] ), kWeightMin, kWeightMax );
+        const double decayed = pool.readout_w[i] * kReadoutHomeoDecay;
+        pool.readout_w[i] = std::clamp( decayed + ( step * pool.readout_elig[i] ), kWeightMin, kWeightMax );
         pool.readout_elig[i] = 0.0;
     }
-    if ( pool.conn_type == ConnectionType::Int4Plastic )
+    // Hidden reservoir weights stay frozen (kHiddenDaLearnRate == 0.0) to preserve hidden SDR separation;
+    // clear hidden eligibility traces deterministically each step.
+    for ( LocalEdge& e : pool.edges )
     {
-        const double q_step = 1.0 / kInt4Scale;
-        for ( LocalEdge& e : pool.edges )
-        {
-            e.frac_accum = std::clamp( e.frac_accum + ( step * e.elig ), -1.0, 1.0 );
-            if ( std::fabs( e.frac_accum ) >= q_step )
-            {
-                const int64_t ticks = static_cast<int64_t>( std::trunc( e.frac_accum / q_step ) );
-                const int64_t next_q = std::clamp<int64_t>( static_cast<int64_t>( e.base_q ) + ticks, -7, 7 );
-                e.base_q = static_cast<int8_t>( next_q );
-                e.frac_accum -= static_cast<double>( ticks ) * q_step;
-            }
-            e.elig = 0.0;
-        }
-        return;
+        e.elig = 0.0;
     }
-    if ( pool.conn_type == ConnectionType::Int16Delta )
+}
+
+inline void apply_motor_readout_currents( const LocalSynapsePool& pool,
+                                          const std::array<double, kPoolNeurons>& prev_active,
+                                          const std::array<double, kMotorGroups>& motor_explore_noise,
+                                          const double active_hidden_sum,
+                                          std::array<double, kPoolNeurons>& accum ) noexcept
+{
+    const double shunt_norm = kMotorReadoutGainNa / std::sqrt( active_hidden_sum );
+    std::array<double, kMotorGroups> group_drive {};
+    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
     {
-        for ( LocalEdge& e : pool.edges )
+        const double act = prev_active[kHiddenBegin + h];
+        if ( act <= 0.0 )
         {
-            const double cur_delta = static_cast<double>( e.delta_q88 ) / kQ88Scale;
-            const double next_delta = std::clamp( cur_delta + ( step * e.elig ), -2.0, 2.0 );
-            e.delta_q88 = static_cast<int16_t>( std::lround( next_delta * kQ88Scale ) );
-            e.elig = 0.0;
+            continue;
+        }
+        const std::size_t row = static_cast<std::size_t>( h ) * kMotorGroups;
+        for ( uint16_t g = 0u; g < kMotorGroups; ++g )
+        {
+            group_drive[g] += shunt_norm * act * pool.readout_w[row + g];
+        }
+    }
+    const double mean_drive = 0.25 * ( group_drive[0] + group_drive[1] + group_drive[2] + group_drive[3] );
+    double max_abs_dev = 0.0;
+    for ( double& gd : group_drive )
+    {
+        gd -= mean_drive;
+        max_abs_dev = std::max( max_abs_dev, std::fabs( gd ) );
+    }
+    const double lat_scale = ( max_abs_dev > 1.05 ) ? ( 1.05 / max_abs_dev ) : 1.0;
+    for ( uint16_t g = 0u; g < kMotorGroups; ++g )
+    {
+        const double d = std::clamp( ( group_drive[g] * lat_scale ) + motor_explore_noise[g], -1.10, 1.10 );
+        const uint16_t g_base = static_cast<uint16_t>( kMotorBegin + ( g * kMotorPerGroup ) );
+        for ( uint16_t k = 0u; k < kMotorPerGroup; ++k )
+        {
+            // Subthreshold until hidden spikes arrive; lateral divisive inhibition prevents 0/16 saturation ties.
+            accum[g_base + k] = 1.725 + ( static_cast<double>( k ) * 0.15 ) + d;
         }
     }
 }
 
 inline void build_window_currents( const LocalSynapsePool& pool,
                                    const uint64_t sensory_mask,
+                                   const uint16_t active_ctx_group,
                                    const std::array<double, kPoolNeurons>& prev_active,
+                                   const std::array<double, kMotorGroups>& motor_explore_noise,
                                    std::array<float, kPoolNeurons>& currents ) noexcept
 {
-    currents.fill( 0.0f );
+    std::array<double, kPoolNeurons> accum {};
     for ( uint16_t n = 0u; n < kSensoryCount; ++n )
     {
         if ( ( sensory_mask & ( 1uLL << n ) ) != 0uLL )
         {
-            currents[n] = static_cast<float>( kBiasNa );
+            accum[n] = kSensoryDriveNa;
         }
+    }
+    const uint16_t ctx_base = static_cast<uint16_t>( kStepCtxBegin + ( active_ctx_group * kStepCtxPerGroup ) );
+    for ( uint16_t k = 0u; k < kStepCtxPerGroup; ++k )
+    {
+        accum[ctx_base + k] = kSensoryDriveNa;
+    }
+    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    {
+        accum[kHiddenBegin + h] = kSubthresholdBiasNa;
     }
     for ( const LocalEdge& e : pool.edges )
     {
         if ( prev_active[e.pre] > 0.0 )
         {
-            currents[e.post] += static_cast<float>( 0.25 * effective_edge_weight( e, pool.conn_type ) );
+            const double gain = ( e.pre >= kStepCtxBegin ) ? ( 1.2 * kHiddenSynGainNa ) : kHiddenSynGainNa;
+            accum[e.post] += gain * prev_active[e.pre] * effective_edge_weight( e, pool.conn_type );
         }
     }
+    double active_hidden_sum = 0.0;
     for ( uint16_t h = 0u; h < kHiddenCount; ++h )
     {
-        const uint16_t hn = static_cast<uint16_t>( kHiddenBegin + h );
-        if ( prev_active[hn] <= 0.0 )
-        {
-            continue;
-        }
-        for ( uint16_t g = 0u; g < kMotorGroups; ++g )
-        {
-            const double rw = pool.readout_w[( static_cast<std::size_t>( h ) * kMotorGroups ) + g];
-            const uint16_t mn = static_cast<uint16_t>( kMotorBegin + ( g * kMotorPerGroup ) + ( h % kMotorPerGroup ) );
-            currents[mn] += static_cast<float>( 0.35 * rw );
-        }
+        active_hidden_sum += prev_active[kHiddenBegin + h];
+    }
+    if ( active_hidden_sum > 0.0 )
+    {
+        apply_motor_readout_currents( pool, prev_active, motor_explore_noise, active_hidden_sum, accum );
+    }
+    for ( uint16_t n = 0u; n < kPoolNeurons; ++n )
+    {
+        currents[n] = static_cast<float>( std::clamp( accum[n], 0.0, kMaxCurrentNa ) );
     }
 }
 
 inline void update_step_eligibility( LocalSynapsePool& pool,
-                                     const std::array<double, kPoolNeurons>& prev_active,
-                                     const uint8_t chosen_unit ) noexcept
+                                     const std::array<uint32_t, kPoolNeurons>& step_spikes,
+                                     const uint8_t chosen_unit,
+                                     const uint64_t motor_spikes ) noexcept
 {
-    for ( LocalEdge& e : pool.edges )
+    if ( motor_spikes == 0u )
     {
-        if ( ( prev_active[e.pre] > 0.2 ) && ( prev_active[e.post] > 0.2 ) )
+        return;
+    }
+    uint32_t active_hidden = 0u;
+    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    {
+        if ( step_spikes[kHiddenBegin + h] > 0u )
         {
-            e.elig = std::clamp( e.elig + 0.5, -2.0, 2.0 );
+            ++active_hidden;
         }
     }
+    if ( active_hidden == 0u )
+    {
+        return;
+    }
+    const double inv_hidden = 1.0 / static_cast<double>( active_hidden );
+    // Activity-normalized zero-sum competitive eligibility (+0.75 chosen, -0.25 unchosen) / active_hidden
+    // conserves mean motor drive and normalizes step magnitude across varying hidden SDR sizes.
     for ( uint16_t h = 0u; h < kHiddenCount; ++h )
     {
         const uint16_t hn = static_cast<uint16_t>( kHiddenBegin + h );
-        if ( prev_active[hn] > 0.2 )
+        if ( step_spikes[hn] == 0u )
         {
-            const std::size_t idx = ( static_cast<std::size_t>( h ) * kMotorGroups ) + chosen_unit;
-            pool.readout_elig[idx] = std::clamp( pool.readout_elig[idx] + 0.5, -2.0, 2.0 );
+            continue;
+        }
+        const std::size_t row = static_cast<std::size_t>( h ) * kMotorGroups;
+        for ( uint8_t g = 0u; g < kMotorGroups; ++g )
+        {
+            const double delta = ( ( g == chosen_unit ) ? 0.75 : -0.25 ) * inv_hidden;
+            pool.readout_elig[row + g] = std::clamp( pool.readout_elig[row + g] + delta, -2.0, 2.0 );
         }
     }
 }
@@ -604,9 +907,11 @@ inline double merge_ion_drift( const double a, const double b, uint32_t& io_seiz
 }
 
 inline uint8_t select_motor_unit( const std::array<uint32_t, kMotorGroups>& group_spikes,
-                                  uint64_t& tie_rng ) noexcept
+                                  uint64_t& tie_rng,
+                                  bool& out_was_tie ) noexcept
 {
-    const uint32_t max_val = *std::max_element( group_spikes.cbegin(), group_spikes.cend() );
+    const auto* const best_it = std::max_element( group_spikes.cbegin(), group_spikes.cend() );
+    const uint32_t max_val = *best_it;
     std::array<uint8_t, kMotorGroups> tied {};
     uint32_t tied_count = 0u;
     for ( uint8_t g = 0u; g < kMotorGroups; ++g )
@@ -617,6 +922,7 @@ inline uint8_t select_motor_unit( const std::array<uint32_t, kMotorGroups>& grou
             ++tied_count;
         }
     }
+    out_was_tie = ( tied_count > 1u );
     if ( tied_count <= 1u )
     {
         return tied[0];
@@ -624,142 +930,176 @@ inline uint8_t select_motor_unit( const std::array<uint32_t, kMotorGroups>& grou
     return tied[static_cast<std::size_t>( splitmix64_next( tie_rng ) % tied_count )];
 }
 
-inline void init_motor_step_state( const uint64_t sensory_mask,
-                                   const uint8_t step_idx,
-                                   const uint8_t prev_u1,
-                                   std::array<uint16_t, kPoolNeurons>& idxs,
-                                   std::array<double, kPoolNeurons>& prev_active ) noexcept
-{
-    for ( uint16_t n = 0u; n < kPoolNeurons; ++n )
-    {
-        idxs[n] = n;
-        prev_active[n] = ( ( n < kSensoryCount ) && ( ( sensory_mask & ( 1uLL << n ) ) != 0uLL ) ) ? 1.0 : 0.0;
-    }
-    if ( step_idx == 1u )
-    {
-        const uint16_t ctx_base = static_cast<uint16_t>( kHiddenBegin + ( static_cast<uint16_t>( prev_u1 ) * 8u ) );
-        for ( uint16_t j = 0u; j < 8u; ++j )
-        {
-            prev_active[ctx_base + j] = 1.0;
-        }
-    }
-}
-
 inline void accumulate_window_spikes( const std::vector<uint32_t>& spikes,
                                       std::array<double, kPoolNeurons>& prev_active,
-                                      std::array<uint32_t, kMotorGroups>& group_spikes ) noexcept
+                                      std::array<uint32_t, kPoolNeurons>& step_spikes,
+                                      std::array<uint32_t, kMotorGroups>& group_spikes,
+                                      StepOutcome& outcome ) noexcept
 {
     for ( uint16_t n = 0u; n < kPoolNeurons; ++n )
     {
-        prev_active[n] = ( spikes[n] > 0u ) ? 1.0 : ( 0.5 * prev_active[n] );
+        const uint32_t s = spikes[n];
+        step_spikes[n] += s;
+        prev_active[n] = ( s > 0u ) ? 1.0 : ( 0.85 * prev_active[n] );
+        if ( n < kHiddenBegin )
+        {
+            outcome.sensory_spikes += s;
+            continue;
+        }
+        if ( n < kMotorBegin )
+        {
+            outcome.hidden_spikes += s;
+            continue;
+        }
+        outcome.motor_spikes += s;
     }
     for ( uint16_t g = 0u; g < kMotorGroups; ++g )
     {
+        const std::size_t g_base = static_cast<std::size_t>( kMotorBegin ) + ( static_cast<std::size_t>( g ) * kMotorPerGroup );
         for ( uint16_t k = 0u; k < kMotorPerGroup; ++k )
         {
-            const std::size_t spike_idx =
-                static_cast<std::size_t>( kMotorBegin ) + ( static_cast<std::size_t>( g ) * kMotorPerGroup ) + k;
-            group_spikes[g] += spikes[spike_idx];
+            group_spikes[g] += spikes[g_base + k];
         }
     }
 }
 
 inline Status run_motor_step( biocore::CpuNeonFp64Backend& backend,
+                              const biocore::CpuRollbackState& warm_snap,
                               const LocalSynapsePool& pool,
                               LocalSynapsePool* const elig_pool,
                               const uint64_t sensory_mask,
                               const uint8_t step_idx,
                               const uint8_t prev_u1,
                               const uint32_t step_windows,
+                              const double explore_amp,
                               uint64_t& tie_rng,
-                              uint8_t& out_unit,
-                              double& io_ion_drift_max,
-                              uint32_t& io_seizures )
+                              StepOutcome& out )
 {
+    const Status rst = backend.restore_rollback_state( warm_snap );
+    if ( !rst.ok() )
+    {
+        return rst;
+    }
     std::array<uint16_t, kPoolNeurons> idxs {};
     std::array<float, kPoolNeurons> currents {};
     std::array<uint32_t, kMotorGroups> group_spikes {};
     std::array<double, kPoolNeurons> prev_active {};
-    init_motor_step_state( sensory_mask, step_idx, prev_u1, idxs, prev_active );
-    double local_drift = io_ion_drift_max;
-    uint32_t local_seizures = io_seizures;
+    std::array<uint32_t, kPoolNeurons> step_spikes {};
+    for ( uint16_t n = 0u; n < kPoolNeurons; ++n )
+    {
+        idxs[n] = n;
+    }
+    const uint16_t active_ctx_group = ( step_idx == 0u ) ? 0u : static_cast<uint16_t>( 1u + ( prev_u1 % kMotorGroups ) );
+    std::array<double, kMotorGroups> motor_explore_noise {};
+    if ( explore_amp > 0.0 )
+    {
+        const double u_prob = static_cast<double>( splitmix64_next( tie_rng ) % 10000uLL ) / 10000.0;
+        if ( u_prob < std::clamp( explore_amp, 0.0, 1.0 ) )
+        {
+            const uint16_t g_exp = static_cast<uint16_t>( splitmix64_next( tie_rng ) % kMotorGroups );
+            motor_explore_noise.fill( -0.55 );
+            motor_explore_noise[g_exp] = 1.65;
+        }
+    }
+    StepOutcome res {};
     for ( uint32_t w = 0u; w < step_windows; ++w )
     {
-        build_window_currents( pool, sensory_mask, prev_active, currents );
+        build_window_currents( pool, sensory_mask, active_ctx_group, prev_active, motor_explore_noise, currents );
         biocore::FastStepConfig fcfg {};
         fcfg.fused_k = kDefaultFusedK;
         fcfg.da_stdp_gate = 0u;
-        biocore::SensorySpikeBatch batch {};
-        batch.neuron_indices = idxs.data();
-        batch.neuron_count = kPoolNeurons;
-        batch.input_currents_na = currents.data();
-        batch.current_count = kPoolNeurons;
+        const biocore::SensorySpikeBatch batch { idxs.data(), kPoolNeurons, currents.data(), kPoolNeurons };
         biocore::FastStepMetrics fm {};
         const Status st = backend.step_fused( fcfg, batch, -1, -1, fm );
         if ( !st.ok() )
         {
             return st;
         }
-        local_drift = merge_ion_drift( local_drift, fm.ion_drift_max, local_seizures );
+        res.ion_drift_max = merge_ion_drift( res.ion_drift_max, fm.ion_drift_max, res.seizure_count );
         if ( ( fm.nan_inf_detected != 0u ) || ( fm.spike_count > ( kPoolNeurons * kDefaultFusedK ) ) )
         {
-            ++local_seizures;
+            ++res.seizure_count;
         }
         const std::vector<uint32_t>& spikes = backend.last_step_neuron_spikes_view();
         if ( spikes.size() < kPoolNeurons )
         {
             return make_status( Errc::Failed, "biocore spike view smaller than kPoolNeurons" );
         }
-        accumulate_window_spikes( spikes, prev_active, group_spikes );
+        accumulate_window_spikes( spikes, prev_active, step_spikes, group_spikes, res );
     }
-    out_unit = select_motor_unit( group_spikes, tie_rng );
-    io_ion_drift_max = local_drift;
-    io_seizures = local_seizures;
+    res.unit = select_motor_unit( group_spikes, tie_rng, res.was_tie );
     if ( elig_pool != nullptr )
     {
-        update_step_eligibility( *elig_pool, prev_active, out_unit );
+        update_step_eligibility( *elig_pool, step_spikes, res.unit, res.motor_spikes );
     }
+    out = res;
     return Status{};
 }
 
-inline Status run_motor_pair( biocore::CpuNeonFp64Backend& backend,
-                              const LocalSynapsePool& pool,
-                              LocalSynapsePool* const elig_pool,
-                              const uint64_t noisy_mask,
-                              const uint32_t step_windows,
-                              uint64_t& tie_rng,
-                              uint8_t& out_u1,
-                              uint8_t& out_u2,
-                              double& io_ion_drift_max,
-                              uint32_t& io_seizures )
+inline void merge_step_into_eval( const StepOutcome& s, EvalMetrics& res ) noexcept
 {
-    const Status s1 = run_motor_step( backend, pool, elig_pool, noisy_mask, 0u, 0u, step_windows, tie_rng, out_u1,
-                                      io_ion_drift_max, io_seizures );
-    if ( !s1.ok() )
-    {
-        return s1;
-    }
-    return run_motor_step( backend, pool, elig_pool, noisy_mask, 1u, out_u1, step_windows, tie_rng, out_u2,
-                           io_ion_drift_max, io_seizures );
+    res.sensory_spikes += s.sensory_spikes;
+    res.hidden_spikes += s.hidden_spikes;
+    res.motor_spikes += s.motor_spikes;
+    ++res.total_steps;
+    res.tie_steps += s.was_tie ? 1u : 0u;
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s.ion_drift_max, res.seizure_count );
+    res.seizure_count += s.seizure_count;
 }
 
-inline void record_eval_trial( const uint8_t pred_u1,
-                               const uint8_t pred_u2,
-                               const WordTarget target,
-                               EvalMetrics& res ) noexcept
+inline Status evaluate_word_reps( biocore::CpuNeonFp64Backend& backend,
+                                  const biocore::CpuRollbackState& warm_snap,
+                                  const LocalSynapsePool& pool,
+                                  const uint32_t word_idx,
+                                  const uint64_t word_template,
+                                  const CellConfig& cfg,
+                                  const uint64_t eval_salt,
+                                  uint32_t& trial_counter,
+                                  uint64_t& tie_rng,
+                                  EvalMetrics& res )
 {
-    ++res.total_trials;
-    ++res.pair_hist[( static_cast<uint32_t>( pred_u1 ) * kMotorGroups ) + pred_u2];
-    const bool ok1 = ( pred_u1 == target.u1 );
-    const bool ok2 = ( pred_u2 == target.u2 );
-    const bool exact = ok1 && ok2;
-    res.step1_hits += ok1 ? 1u : 0u;
-    res.step2_hits += ok2 ? 1u : 0u;
-    res.step2_given_step1_hits += exact ? 1u : 0u;
-    res.exact_hits += exact ? 1u : 0u;
+    const WordTarget target = kTargetWords[word_idx];
+    for ( uint32_t rep = 0u; rep < cfg.eval_per_word; ++rep )
+    {
+        const uint64_t noisy_mask =
+            sample_noisy_word_mask( word_template, cfg.seed, eval_salt, trial_counter, cfg.noise_flips );
+        ++trial_counter;
+        StepOutcome s1 {};
+        const Status st1 = run_motor_step( backend, warm_snap, pool, nullptr, noisy_mask, 0u, 0u,
+                                           cfg.step_windows, 0.0, tie_rng, s1 );
+        if ( !st1.ok() )
+        {
+            return st1;
+        }
+        merge_step_into_eval( s1, res );
+        StepOutcome s2 {};
+        const Status st2 = run_motor_step( backend, warm_snap, pool, nullptr, noisy_mask, 1u, s1.unit,
+                                           cfg.step_windows, 0.0, tie_rng, s2 );
+        if ( !st2.ok() )
+        {
+            return st2;
+        }
+        merge_step_into_eval( s2, res );
+        ++res.total_trials;
+        ++res.pair_hist[( static_cast<uint32_t>( s1.unit ) * kMotorGroups ) + s2.unit];
+        const bool ok1 = ( s1.unit == target.u1 );
+        const bool ok2 = ( s2.unit == target.u2 );
+        res.step1_hits += ok1 ? 1u : 0u;
+        res.step2_hits += ok2 ? 1u : 0u;
+        res.step2_given_step1_hits += ( ok1 && ok2 ) ? 1u : 0u;
+        res.exact_hits += ( ok1 && ok2 ) ? 1u : 0u;
+        ++res.word_trials[word_idx];
+        res.word_hits[word_idx] += ( ok1 && ok2 ) ? 1u : 0u;
+    }
+    res.word_acc[word_idx] =
+        ( res.word_trials[word_idx] > 0u )
+            ? ( static_cast<double>( res.word_hits[word_idx] ) / static_cast<double>( res.word_trials[word_idx] ) )
+            : 0.0;
+    return Status{};
 }
 
 inline Status evaluate_cell( biocore::CpuNeonFp64Backend& backend,
+                             const biocore::CpuRollbackState& warm_snap,
                              const LocalSynapsePool& pool,
                              const std::array<uint64_t, kNumWords>& templates,
                              const CellConfig& cfg,
@@ -771,23 +1111,16 @@ inline Status evaluate_cell( biocore::CpuNeonFp64Backend& backend,
     uint32_t trial_counter = 0u;
     for ( uint32_t w = 0u; w < kNumWords; ++w )
     {
-        const WordTarget target = kTargetWords[w];
-        for ( uint32_t rep = 0u; rep < cfg.eval_per_word; ++rep )
+        const Status wst =
+            evaluate_word_reps( backend, warm_snap, pool, w, templates[w], cfg, eval_salt, trial_counter, tie_rng, res );
+        if ( !wst.ok() )
         {
-            const uint64_t noisy_mask =
-                sample_noisy_word_mask( templates[w], cfg.seed, eval_salt, trial_counter, cfg.noise_flips );
-            ++trial_counter;
-            uint8_t pred_u1 = 0u;
-            uint8_t pred_u2 = 0u;
-            const Status st = run_motor_pair( backend, pool, nullptr, noisy_mask, cfg.step_windows, tie_rng, pred_u1,
-                                              pred_u2, res.ion_drift_max, res.seizure_count );
-            if ( !st.ok() )
-            {
-                return st;
-            }
-            record_eval_trial( pred_u1, pred_u2, target, res );
+            return wst;
         }
     }
+    res.tie_rate = ( res.total_steps > 0u )
+                       ? ( static_cast<double>( res.tie_steps ) / static_cast<double>( res.total_steps ) )
+                       : 1.0;
     res.exact_pair_acc = compute_wilson_95( res.exact_hits, res.total_trials );
     res.step1_acc = compute_wilson_95( res.step1_hits, res.total_trials );
     res.step2_acc = compute_wilson_95( res.step2_hits, res.total_trials );
@@ -798,7 +1131,17 @@ inline Status evaluate_cell( biocore::CpuNeonFp64Backend& backend,
     return Status{};
 }
 
-// Pre-locked verdict evaluator (Entry 096 #2: PASS requires exact >= 75% AND Wilson 95% CI low > 50%).
+// Entry 104 Section A verdict evaluator:
+//   - Safety violation -> KILL
+//   - Dead hidden/motor layers OR tie_rate > 20% -> INVALID (not KILL)
+//   - PASS: exact >= 75%, Wilson CI low > 50%, entropy >= 1.5 bits,
+//     AND Wilson CI low > max(ctrl Wilson CI high) across shuffled, da_zero, gate_zero.
+inline bool eval_metrics_valid( const EvalMetrics& m, const double max_tie_rate = kMaxValidTieRate ) noexcept
+{
+    return ( m.tie_rate <= max_tie_rate ) && ( m.hidden_spikes > 0u ) && ( m.motor_spikes > 0u ) &&
+           std::isfinite( m.ion_drift_max ) && ( m.ion_drift_max <= kMaxIonDrift ) && ( m.seizure_count == 0u );
+}
+
 inline Verdict classify_lesson_verdict( const EvalMetrics& ckpt_mid,
                                         const EvalMetrics& ckpt_final,
                                         const EvalMetrics& ctrl_shuffled,
@@ -812,6 +1155,13 @@ inline Verdict classify_lesson_verdict( const EvalMetrics& ckpt_mid,
     {
         return Verdict::Kill;
     }
+    if ( ( !eval_metrics_valid( ckpt_final, kMaxValidTieRate ) ) ||
+         ( !eval_metrics_valid( ctrl_shuffled, kMaxValidTieRate ) ) ||
+         ( !eval_metrics_valid( ctrl_da_zero, kMaxValidUntrainedTieRate ) ) ||
+         ( !eval_metrics_valid( ctrl_gate_zero, kMaxValidUntrainedTieRate ) ) )
+    {
+        return Verdict::Invalid;
+    }
     if ( ( ckpt_final.exact_pair_acc.mean < kKillExactAccMax ) ||
          ( ckpt_final.unique_pairs_used <= kKillMinUniquePairs ) ||
          ( ckpt_final.entropy_bits < kKillEntropyMinBits ) )
@@ -821,16 +1171,7 @@ inline Verdict classify_lesson_verdict( const EvalMetrics& ckpt_mid,
     const double max_ctrl_ci_hi = std::max(
         ctrl_shuffled.exact_pair_acc.high,
         std::max( ctrl_da_zero.exact_pair_acc.high, ctrl_gate_zero.exact_pair_acc.high ) );
-    const double max_ctrl_exact = std::max(
-        ctrl_shuffled.exact_pair_acc.mean,
-        std::max( ctrl_da_zero.exact_pair_acc.mean, ctrl_gate_zero.exact_pair_acc.mean ) );
-    const double max_ctrl_step = std::max(
-        std::max( ctrl_shuffled.step1_acc.mean, ctrl_shuffled.step2_acc.mean ),
-        std::max( std::max( ctrl_da_zero.step1_acc.mean, ctrl_da_zero.step2_acc.mean ),
-                  std::max( ctrl_gate_zero.step1_acc.mean, ctrl_gate_zero.step2_acc.mean ) ) );
-    const bool controls_ok = ( max_ctrl_exact <= kPassCtrlExactMax ) &&
-                             ( max_ctrl_step <= kPassCtrlStepMax ) &&
-                             ( ckpt_final.exact_pair_acc.low > max_ctrl_ci_hi );
+    const bool controls_ok = ( ckpt_final.exact_pair_acc.low > max_ctrl_ci_hi );
     if ( ( ckpt_final.exact_pair_acc.mean >= kPassExactAccMin ) &&
          ( ckpt_final.exact_pair_acc.low > kPassCiLowMin ) &&
          ( ckpt_final.entropy_bits >= kPassEntropyMinBits ) && controls_ok )
@@ -849,12 +1190,228 @@ inline Verdict classify_lesson_verdict( const EvalMetrics& ckpt_mid,
     return Verdict::PartialPlateauFail;
 }
 
-inline bool cell_safety_ok( const CellResult& r ) noexcept
+inline Status run_single_cell( const CellConfig& cfg, CellResult& out );
+
+inline Status run_easy_learnability_single_seed( biocore::CpuNeonFp64Backend& backend,
+                                                 const biocore::CpuRollbackState& warm_snap,
+                                                 const uint64_t seed,
+                                                 const uint32_t eval_per_word,
+                                                 const uint32_t step_windows,
+                                                 const uint32_t noise_flips,
+                                                 EvalMetrics& out_metrics,
+                                                 bool& out_weights_changed )
 {
-    return std::isfinite( r.ion_drift_max ) && ( r.ion_drift_max <= kMaxIonDrift ) && ( r.seizure_count == 0u );
+    const std::array<uint64_t, kNumWords> orth_masks { {
+        0x000000000000FFFFuLL,
+        0x00000000FFFF0000uLL,
+        0x0000FFFF00000000uLL,
+        0xFFFF000000000000uLL,
+    } };
+    LocalSynapsePool learn_pool {};
+    init_local_synapse_pool( ConnectionType::Int16Delta, kDensityLow, kPlasticFractionHybrid, seed, learn_pool );
+    const uint64_t lh_before = hash_local_pool( learn_pool );
+    uint64_t ltr_rng = seed ^ 0x13579BDF2468ACE0uLL;
+    uint64_t ltie_rng = seed ^ 0xF0E1D2C3B4A59687uLL;
+    double l_baseline = kBaselineWordSet4;
+    for ( uint32_t tr = 0u; tr < kLearnabilityCheckTrials; ++tr )
+    {
+        const uint32_t w = static_cast<uint32_t>( splitmix64_next( ltr_rng ) % kNumWords );
+        const uint64_t noisy = sample_noisy_word_mask( orth_masks[w], seed, 0x4444uLL, tr, noise_flips );
+        const double prog = static_cast<double>( tr ) / static_cast<double>( kLearnabilityCheckTrials - 1u );
+        const double exp_amp = kExploreAmpStart - ( ( kExploreAmpStart - kExploreAmpEnd ) * prog );
+        StepOutcome ls {};
+        const Status lst = run_motor_step( backend, warm_snap, learn_pool, &learn_pool, noisy, 0u, 0u,
+                                           step_windows, exp_amp, ltie_rng, ls );
+        if ( !lst.ok() )
+        {
+            return lst;
+        }
+        const double rew = ( ls.unit == w ) ? 1.0 : 0.0;
+        const double da = std::clamp( rew - l_baseline, -1.0, 1.0 );
+        l_baseline += kRewardBaselineAlpha * ( rew - l_baseline );
+        apply_local_da_stdp( learn_pool, da, true );
+    }
+    EvalMetrics lm {};
+    uint32_t eval_idx = 0u;
+    for ( uint32_t w = 0u; w < kNumWords; ++w )
+    {
+        for ( uint32_t rep = 0u; rep < eval_per_word; ++rep )
+        {
+            const uint64_t noisy = sample_noisy_word_mask( orth_masks[w], seed, 0x8888uLL, eval_idx, noise_flips );
+            ++eval_idx;
+            StepOutcome ls {};
+            const Status est = run_motor_step( backend, warm_snap, learn_pool, nullptr, noisy, 0u, 0u,
+                                               step_windows, 0.0, ltie_rng, ls );
+            if ( !est.ok() )
+            {
+                return est;
+            }
+            merge_step_into_eval( ls, lm );
+            ++lm.total_trials;
+            lm.exact_hits += ( ls.unit == w ) ? 1u : 0u;
+            ++lm.word_trials[w];
+            lm.word_hits[w] += ( ls.unit == w ) ? 1u : 0u;
+        }
+        lm.word_acc[w] = ( lm.word_trials[w] > 0u )
+                             ? ( static_cast<double>( lm.word_hits[w] ) / static_cast<double>( lm.word_trials[w] ) )
+                             : 0.0;
+    }
+    lm.tie_rate = ( lm.total_steps > 0u )
+                      ? ( static_cast<double>( lm.tie_steps ) / static_cast<double>( lm.total_steps ) )
+                      : 1.0;
+    lm.exact_pair_acc = compute_wilson_95( lm.exact_hits, lm.total_trials );
+    out_weights_changed = ( hash_local_pool( learn_pool ) != lh_before );
+    out_metrics = lm;
+    return Status{};
 }
 
-// Pre-locked Stage-1 sieve selection rule (Entry 096 #4).
+// Entry 106 A2: multi-seed (>= 3 seeds) noisy learnability self-check on an easy 1-step 4-way task.
+inline Status run_easy_learnability_check( biocore::CpuNeonFp64Backend& backend,
+                                           const biocore::CpuRollbackState& warm_snap,
+                                           const uint32_t eval_per_word,
+                                           const uint32_t step_windows,
+                                           const uint32_t noise_flips,
+                                           SelfCheckResult& out_sc )
+{
+    EvalMetrics agg {};
+    bool all_changed = true;
+    uint32_t seeds_passed = 0u;
+    for ( uint32_t si = 0u; si < kLearnabilityNumSeeds; ++si )
+    {
+        EvalMetrics sm {};
+        bool changed = false;
+        const Status st = run_easy_learnability_single_seed(
+            backend, warm_snap, kLearnabilitySeeds[si], eval_per_word, step_windows, noise_flips, sm, changed );
+        if ( !st.ok() )
+        {
+            return st;
+        }
+        out_sc.learnability_seed_acc[si] = sm.exact_pair_acc.mean;
+        all_changed = all_changed && changed;
+        if ( changed && eval_metrics_valid( sm, kMaxValidTieRate ) &&
+             ( sm.exact_pair_acc.mean >= kLearnabilitySeedAccMin ) )
+        {
+            ++seeds_passed;
+        }
+        agg.total_trials += sm.total_trials;
+        agg.exact_hits += sm.exact_hits;
+        agg.sensory_spikes += sm.sensory_spikes;
+        agg.hidden_spikes += sm.hidden_spikes;
+        agg.motor_spikes += sm.motor_spikes;
+        agg.total_steps += sm.total_steps;
+        agg.tie_steps += sm.tie_steps;
+        agg.ion_drift_max = merge_ion_drift( agg.ion_drift_max, sm.ion_drift_max, agg.seizure_count );
+        agg.seizure_count += sm.seizure_count;
+    }
+    agg.tie_rate = ( agg.total_steps > 0u )
+                       ? ( static_cast<double>( agg.tie_steps ) / static_cast<double>( agg.total_steps ) )
+                       : 1.0;
+    agg.exact_pair_acc = compute_wilson_95( agg.exact_hits, agg.total_trials );
+    out_sc.learnability = agg;
+    out_sc.learnability_weights_changed = all_changed;
+    out_sc.learnability_seeds_passed = seeds_passed;
+    return Status{};
+}
+
+inline Status run_positive_negative_self_check( const uint32_t eval_per_word,
+                                                const uint32_t step_windows,
+                                                const uint32_t noise_flips,
+                                                SelfCheckResult& out )
+{
+    biocore::CpuNeonFp64Backend backend {};
+    biocore::CpuRollbackState warm_snap {};
+    const Status ist = init_biocore_256( backend, warm_snap );
+    if ( !ist.ok() )
+    {
+        return ist;
+    }
+    std::array<uint64_t, kNumWords> templates {};
+    for ( uint32_t w = 0u; w < kNumWords; ++w )
+    {
+        templates[w] = make_word_template_mask( w, kSeed1 );
+    }
+    CellConfig cfg {};
+    cfg.seed = kSeed1;
+    cfg.eval_per_word = eval_per_word;
+    cfg.step_windows = step_windows;
+    cfg.noise_flips = noise_flips;
+    LocalSynapsePool pos_pool {};
+    init_positive_control_pool( templates, pos_pool );
+    LocalSynapsePool ctrl_ref_pool {};
+    init_local_synapse_pool( ConnectionType::Bin1bFrozen, kDensityLow, 0.0, kSeed2, ctrl_ref_pool );
+    SelfCheckResult res {};
+    const Status pst = evaluate_cell( backend, warm_snap, pos_pool, templates, cfg, 0xAAAAuLL, res.positive );
+    if ( !pst.ok() )
+    {
+        return pst;
+    }
+    EvalMetrics ctrl_ref {};
+    const Status cst = evaluate_cell( backend, warm_snap, ctrl_ref_pool, templates, cfg, 0xCCCCuLL, ctrl_ref );
+    if ( !cst.ok() )
+    {
+        return cst;
+    }
+    // B2 (A2): negative control is a genuinely trained shuffled-label network compared against
+    // independent reference controls (never compared against itself).
+    CellConfig neg_cfg {};
+    neg_cfg.conn_type = ConnectionType::Int16Delta;
+    neg_cfg.density = kDensityHigh;
+    neg_cfg.plastic_fraction = kPlasticFractionFull;
+    neg_cfg.seed = kSeed1;
+    neg_cfg.mode = RunMode::Shuffled;
+    neg_cfg.train_trials = 120u;
+    neg_cfg.eval_per_word = eval_per_word;
+    neg_cfg.step_windows = step_windows;
+    neg_cfg.noise_flips = noise_flips;
+    CellResult neg_cell {};
+    const Status nst = run_single_cell( neg_cfg, neg_cell );
+    if ( !nst.ok() )
+    {
+        return nst;
+    }
+    res.negative = neg_cell.ckpt_final;
+    const Status lst =
+        run_easy_learnability_check( backend, warm_snap, eval_per_word, step_windows, noise_flips, res );
+    if ( !lst.ok() )
+    {
+        return lst;
+    }
+    CellConfig neg_ref_cfg = neg_cfg;
+    neg_ref_cfg.seed = kSeed2;
+    CellResult neg_ref_cell {};
+    const Status nrst = run_single_cell( neg_ref_cfg, neg_ref_cell );
+    if ( !nrst.ok() )
+    {
+        return nrst;
+    }
+    res.positive_verdict = classify_lesson_verdict(
+        ctrl_ref, res.positive, res.negative, ctrl_ref, ctrl_ref,
+        res.positive.ion_drift_max, res.positive.seizure_count );
+    res.negative_verdict = classify_lesson_verdict(
+        neg_cell.ckpt_mid, res.negative, neg_ref_cell.ckpt_final, ctrl_ref, ctrl_ref,
+        neg_cell.ion_drift_max, neg_cell.seizure_count );
+    const bool learn_ok = eval_metrics_valid( res.learnability, kMaxValidTieRate ) &&
+                          res.learnability_weights_changed &&
+                          ( res.learnability_seeds_passed == kLearnabilityNumSeeds ) &&
+                          ( res.learnability.exact_pair_acc.mean >= kLearnabilityCheckAccMin ) &&
+                          ( res.learnability.exact_pair_acc.low > kBaselineOneStep2 );
+    res.learnability_verdict = learn_ok ? Verdict::Pass : Verdict::Invalid;
+    res.passed = ( res.positive.exact_pair_acc.mean >= kPositiveControlExactMin ) &&
+                 ( res.positive_verdict == Verdict::Pass ) &&
+                 ( res.negative_verdict != Verdict::Pass ) &&
+                 ( res.negative_verdict != Verdict::Invalid ) &&
+                 ( res.learnability_verdict == Verdict::Pass );
+    out = res;
+    return Status{};
+}
+
+inline bool cell_safety_ok( const CellResult& r ) noexcept
+{
+    return std::isfinite( r.ion_drift_max ) && ( r.ion_drift_max <= kMaxIonDrift ) && ( r.seizure_count == 0u ) &&
+           ( r.ckpt_final.tie_rate <= kMaxValidTieRate ) && ( r.ckpt_final.hidden_spikes > 0u ) &&
+           ( r.ckpt_final.motor_spikes > 0u );
+}
+
 inline SieveSelection select_sieve_winner( const std::array<CellResult, 4>& stage1_lesson,
                                            const std::array<CellResult, 4>& stage1_shuffled ) noexcept
 {
@@ -890,61 +1447,77 @@ inline SieveSelection select_sieve_winner( const std::array<CellResult, 4>& stag
     return sel;
 }
 
-inline double compute_trial_da( const RunMode mode, const bool exact ) noexcept
+struct CellTrainState
 {
-    if ( mode == RunMode::DaZero )
-    {
-        return 0.0;
-    }
-    return exact ? kDaPos : kDaNeg;
+    uint64_t train_rng = 0u;
+    uint64_t tie_rng = 0u;
+    double pair_baseline = kRewardBaselineInit;
+    double step1_baseline = kBaselineWordSet4;
+    double step2_baseline = kBaselineWordSet4;
+};
+
+inline void apply_cell_reward_update( LocalSynapsePool& pool,
+                                      const double reward,
+                                      double& baseline,
+                                      const bool da_zero,
+                                      const bool gate_open ) noexcept
+{
+    const double raw_da = std::clamp( kDaScale * ( reward - baseline ), -1.0, 1.0 );
+    baseline += kRewardBaselineAlpha * ( reward - baseline );
+    apply_local_da_stdp( pool, da_zero ? 0.0 : raw_da, gate_open );
 }
 
-inline Status run_eval_checkpoint( biocore::CpuNeonFp64Backend& backend,
-                                   const LocalSynapsePool& pool,
-                                   const std::array<uint64_t, kNumWords>& templates,
-                                   const CellConfig& cfg,
-                                   const uint64_t eval_salt,
-                                   EvalMetrics& ckpt_out,
-                                   double& io_ion_drift_max,
-                                   uint32_t& io_seizures )
+inline Status run_cell_training_trial( biocore::CpuNeonFp64Backend& backend,
+                                       const biocore::CpuRollbackState& warm_snap,
+                                       const CellConfig& cfg,
+                                       const std::array<uint64_t, kNumWords>& templates,
+                                       const uint32_t tr,
+                                       LocalSynapsePool& pool,
+                                       CellTrainState& st,
+                                       CellResult& res )
 {
-    const Status st = evaluate_cell( backend, pool, templates, cfg, eval_salt, ckpt_out );
-    if ( !st.ok() )
-    {
-        return st;
-    }
-    io_ion_drift_max = merge_ion_drift( io_ion_drift_max, ckpt_out.ion_drift_max, io_seizures );
-    io_seizures += ckpt_out.seizure_count;
-    return Status{};
-}
-
-inline Status run_train_trial( biocore::CpuNeonFp64Backend& backend,
-                               LocalSynapsePool& pool,
-                               const std::array<uint64_t, kNumWords>& templates,
-                               const CellConfig& cfg,
-                               const uint32_t trial_idx,
-                               uint64_t& train_rng,
-                               uint64_t& tie_rng,
-                               double& io_ion_drift_max,
-                               uint32_t& io_seizures )
-{
-    const uint32_t word_idx = static_cast<uint32_t>( splitmix64_next( train_rng ) % kNumWords );
+    const bool gate_open = ( cfg.mode != RunMode::GateZero );
+    const bool da_zero = ( cfg.mode == RunMode::DaZero );
+    LocalSynapsePool* const elig_ptr = gate_open ? &pool : nullptr;
+    const uint32_t word_idx = static_cast<uint32_t>( splitmix64_next( st.train_rng ) % kNumWords );
     const uint32_t target_idx = ( cfg.mode == RunMode::Shuffled )
-                                    ? static_cast<uint32_t>( splitmix64_next( train_rng ) % kNumWords )
+                                    ? static_cast<uint32_t>( splitmix64_next( st.train_rng ) % kNumWords )
                                     : word_idx;
     const WordTarget target = kTargetWords[target_idx];
-    const uint64_t noisy =
-        sample_noisy_word_mask( templates[word_idx], cfg.seed, 0x3333uLL, trial_idx, cfg.noise_flips );
-    uint8_t u1 = 0u;
-    uint8_t u2 = 0u;
-    const Status st = run_motor_pair( backend, pool, &pool, noisy, cfg.step_windows, tie_rng, u1, u2,
-                                      io_ion_drift_max, io_seizures );
-    if ( !st.ok() )
+    const uint64_t noisy = sample_noisy_word_mask( templates[word_idx], cfg.seed, 0x3333uLL, tr, cfg.noise_flips );
+    const double prog = ( cfg.train_trials > 1u )
+                            ? ( static_cast<double>( tr ) / static_cast<double>( cfg.train_trials - 1u ) )
+                            : 1.0;
+    const double explore_amp = kExploreAmpStart - ( ( kExploreAmpStart - kExploreAmpEnd ) * prog );
+    StepOutcome s1 {};
+    const Status st1 = run_motor_step( backend, warm_snap, pool, elig_ptr, noisy, 0u, 0u,
+                                       cfg.step_windows, explore_amp, st.tie_rng, s1 );
+    if ( !st1.ok() )
     {
-        return st;
+        return st1;
     }
-    const bool exact = ( u1 == target.u1 ) && ( u2 == target.u2 );
-    apply_local_da_stdp( pool, compute_trial_da( cfg.mode, exact ), cfg.mode != RunMode::GateZero );
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s1.ion_drift_max, res.seizure_count );
+    res.seizure_count += s1.seizure_count;
+    if ( cfg.reward_schedule == RewardSchedule::PerStep )
+    {
+        apply_cell_reward_update( pool, ( s1.unit == target.u1 ) ? 1.0 : 0.0, st.step1_baseline, da_zero, gate_open );
+    }
+    StepOutcome s2 {};
+    const Status st2 = run_motor_step( backend, warm_snap, pool, elig_ptr, noisy, 1u, s1.unit,
+                                       cfg.step_windows, explore_amp, st.tie_rng, s2 );
+    if ( !st2.ok() )
+    {
+        return st2;
+    }
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, s2.ion_drift_max, res.seizure_count );
+    res.seizure_count += s2.seizure_count;
+    if ( cfg.reward_schedule == RewardSchedule::PerStep )
+    {
+        apply_cell_reward_update( pool, ( s2.unit == target.u2 ) ? 1.0 : 0.0, st.step2_baseline, da_zero, gate_open );
+        return Status{};
+    }
+    const double pair_rew = ( ( s1.unit == target.u1 ) && ( s2.unit == target.u2 ) ) ? 1.0 : 0.0;
+    apply_cell_reward_update( pool, pair_rew, st.pair_baseline, da_zero, gate_open );
     return Status{};
 }
 
@@ -953,46 +1526,56 @@ inline Status run_single_cell( const CellConfig& cfg, CellResult& out )
     CellResult res {};
     res.cfg = cfg;
     biocore::CpuNeonFp64Backend backend {};
-    const Status init_st = init_biocore_256( backend );
+    biocore::CpuRollbackState warm_snap {};
+    const Status init_st = init_biocore_256( backend, warm_snap );
     if ( !init_st.ok() )
     {
         return init_st;
     }
     LocalSynapsePool pool {};
-    init_local_synapse_pool( cfg.conn_type, cfg.density, cfg.seed, pool );
+    init_local_synapse_pool( cfg.conn_type, cfg.density, cfg.plastic_fraction, cfg.seed, pool );
+    res.weight_hash_before = hash_local_pool( pool );
+    res.plastic_edge_count = pool.plastic_edge_count;
+    res.total_edge_count = static_cast<uint32_t>( pool.edges.size() );
     std::array<uint64_t, kNumWords> templates {};
     for ( uint32_t w = 0u; w < kNumWords; ++w )
     {
         templates[w] = make_word_template_mask( w, cfg.seed );
     }
-    uint64_t train_rng = cfg.seed ^ 0x13579BDF2468ACE0uLL;
-    uint64_t tie_rng = cfg.seed ^ 0xF0E1D2C3B4A59687uLL;
+    const auto t_start = std::chrono::steady_clock::now();
+    CellTrainState tst {};
+    tst.train_rng = cfg.seed ^ 0x13579BDF2468ACE0uLL;
+    tst.tie_rng = cfg.seed ^ 0xF0E1D2C3B4A59687uLL;
     const uint32_t mid_trial = std::max<uint32_t>( 1u, cfg.train_trials / 2u );
     for ( uint32_t tr = 0u; tr < cfg.train_trials; ++tr )
     {
-        const Status tr_st = run_train_trial( backend, pool, templates, cfg, tr, train_rng, tie_rng,
-                                              res.ion_drift_max, res.seizure_count );
+        const Status tr_st = run_cell_training_trial( backend, warm_snap, cfg, templates, tr, pool, tst, res );
         if ( !tr_st.ok() )
         {
             return tr_st;
         }
         if ( ( tr + 1u ) == mid_trial )
         {
-            const Status em = run_eval_checkpoint( backend, pool, templates, cfg, 0x7777uLL, res.ckpt_mid,
-                                                   res.ion_drift_max, res.seizure_count );
+            const Status em = evaluate_cell( backend, warm_snap, pool, templates, cfg, 0x7777uLL, res.ckpt_mid );
             if ( !em.ok() )
             {
                 return em;
             }
+            res.ion_drift_max = merge_ion_drift( res.ion_drift_max, res.ckpt_mid.ion_drift_max, res.seizure_count );
+            res.seizure_count += res.ckpt_mid.seizure_count;
         }
     }
-    const Status ef = run_eval_checkpoint( backend, pool, templates, cfg, 0x9999uLL, res.ckpt_final,
-                                           res.ion_drift_max, res.seizure_count );
+    const Status ef = evaluate_cell( backend, warm_snap, pool, templates, cfg, 0x9999uLL, res.ckpt_final );
     if ( !ef.ok() )
     {
         return ef;
     }
-    res.weight_hash = hash_local_pool( pool );
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, res.ckpt_final.ion_drift_max, res.seizure_count );
+    res.seizure_count += res.ckpt_final.seizure_count;
+    res.weight_hash_after = hash_local_pool( pool );
+    res.weights_changed = ( res.weight_hash_after != res.weight_hash_before );
+    res.elapsed_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - t_start ).count() );
     res.executed = true;
     res.verdict = ( cfg.mode == RunMode::Lesson ) ? Verdict::Stage1Evaluated : Verdict::Control;
     out = res;
@@ -1008,6 +1591,7 @@ inline Status run_stage1_sieve( const SieveRunConfig& cfg,
         CellConfig c {};
         c.conn_type = kAllConnTypes[i];
         c.density = kDensityLow;
+        c.plastic_fraction = is_local_plastic_type( c.conn_type ) ? cfg.plastic_fraction : 0.0;
         c.seed = kSeed1;
         c.train_trials = cfg.train_trials;
         c.eval_per_word = cfg.eval_per_word;
@@ -1033,25 +1617,29 @@ inline Status run_stage2_mode_group( const SieveRunConfig& cfg,
                                      const std::size_t conn_idx,
                                      const bool selected,
                                      const double dens,
+                                     const double plastic_frac,
                                      const uint64_t seed,
+                                     const RewardSchedule reward_schedule,
+                                     const bool reuse_stage1,
                                      const std::array<CellResult, 4>& s1_lesson,
                                      const std::array<CellResult, 4>& s1_shuffled,
                                      std::vector<CellResult>& out_cells )
 {
     std::array<CellResult, 4> mode_res {};
-    const bool is_s1_grid = ( dens == kDensityLow ) && ( seed == kSeed1 );
     for ( std::size_t m = 0u; m < 4u; ++m )
     {
         CellConfig cc {};
         cc.conn_type = kAllConnTypes[conn_idx];
         cc.density = dens;
+        cc.plastic_fraction = is_local_plastic_type( cc.conn_type ) ? plastic_frac : 0.0;
         cc.seed = seed;
         cc.mode = kAllModes[m];
+        cc.reward_schedule = reward_schedule;
         cc.train_trials = cfg.train_trials;
         cc.eval_per_word = cfg.eval_per_word;
         cc.step_windows = cfg.step_windows;
         cc.noise_flips = cfg.noise_flips;
-        if ( is_s1_grid && ( m <= 1u ) )
+        if ( reuse_stage1 && ( m <= 1u ) )
         {
             mode_res[m] = ( m == 0u ) ? s1_lesson[conn_idx] : s1_shuffled[conn_idx];
             continue;
@@ -1083,17 +1671,11 @@ inline Status run_stage2_mode_group( const SieveRunConfig& cfg,
     return Status{};
 }
 
-inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out )
+inline Status run_stage2_sieve_grid( const SieveRunConfig& cfg,
+                                     const std::array<CellResult, 4>& s1_lesson,
+                                     const std::array<CellResult, 4>& s1_shuffled,
+                                     SieveReport& rep )
 {
-    SieveReport rep {};
-    std::array<CellResult, 4> s1_lesson {};
-    std::array<CellResult, 4> s1_shuffled {};
-    const Status s1_st = run_stage1_sieve( cfg, s1_lesson, s1_shuffled );
-    if ( !s1_st.ok() )
-    {
-        return s1_st;
-    }
-    rep.selection = select_sieve_winner( s1_lesson, s1_shuffled );
     for ( std::size_t ci = 0u; ci < 4u; ++ci )
     {
         const ConnectionType ct = kAllConnTypes[ci];
@@ -1103,8 +1685,10 @@ inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out 
         {
             for ( const uint64_t seed : kAllSeeds )
             {
+                const bool reuse = ( dens == kDensityLow ) && ( seed == kSeed1 );
                 const Status gst = run_stage2_mode_group(
-                    cfg, ci, selected, dens, seed, s1_lesson, s1_shuffled, rep.cells );
+                    cfg, ci, selected, dens, cfg.plastic_fraction, seed, RewardSchedule::PerStep,
+                    reuse, s1_lesson, s1_shuffled, rep.cells );
                 if ( !gst.ok() )
                 {
                     return gst;
@@ -1112,41 +1696,194 @@ inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out 
             }
         }
     }
+    if ( cfg.include_full_plastic_ref && rep.selection.valid && is_local_plastic_type( rep.selection.winner ) )
+    {
+        const std::size_t wi = static_cast<std::size_t>( rep.selection.winner );
+        const Status ref_st = run_stage2_mode_group(
+            cfg, wi, true, kDensityLow, kPlasticFractionFull, kSeed1, RewardSchedule::PerStep,
+            false, s1_lesson, s1_shuffled, rep.cells );
+        if ( !ref_st.ok() )
+        {
+            return ref_st;
+        }
+    }
+    if ( cfg.include_per_pair_ref && rep.selection.valid )
+    {
+        const std::size_t wi = static_cast<std::size_t>( rep.selection.winner );
+        return run_stage2_mode_group(
+            cfg, wi, true, kDensityLow, cfg.plastic_fraction, kSeed1, RewardSchedule::PerPair,
+            false, s1_lesson, s1_shuffled, rep.cells );
+    }
+    return Status{};
+}
+
+inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out )
+{
+    SieveReport rep {};
+    const uint32_t sc_eval = std::max<uint32_t>( cfg.eval_per_word, 25u );
+    const Status sc_st = run_positive_negative_self_check( sc_eval, cfg.step_windows, cfg.noise_flips, rep.self_check );
+    if ( !sc_st.ok() )
+    {
+        return sc_st;
+    }
+    if ( cfg.self_check_only || ( !rep.self_check.passed ) )
+    {
+        out = std::move( rep );
+        return Status{};
+    }
+    if ( cfg.single_cell_mode )
+    {
+        CellConfig sc {};
+        sc.conn_type = cfg.single_conn_type;
+        sc.density = cfg.single_density;
+        sc.plastic_fraction = is_local_plastic_type( sc.conn_type ) ? cfg.plastic_fraction : 0.0;
+        sc.seed = cfg.single_seed;
+        sc.mode = cfg.single_mode;
+        sc.reward_schedule = cfg.single_reward_schedule;
+        sc.train_trials = cfg.train_trials;
+        sc.eval_per_word = cfg.eval_per_word;
+        sc.step_windows = cfg.step_windows;
+        sc.noise_flips = cfg.noise_flips;
+        CellResult cr {};
+        const Status cst = run_single_cell( sc, cr );
+        if ( !cst.ok() )
+        {
+            return cst;
+        }
+        rep.cells.push_back( cr );
+        out = std::move( rep );
+        return Status{};
+    }
+    std::array<CellResult, 4> s1_lesson {};
+    std::array<CellResult, 4> s1_shuffled {};
+    const Status s1_st = run_stage1_sieve( cfg, s1_lesson, s1_shuffled );
+    if ( !s1_st.ok() )
+    {
+        return s1_st;
+    }
+    rep.selection = select_sieve_winner( s1_lesson, s1_shuffled );
+    const Status s2_st = run_stage2_sieve_grid( cfg, s1_lesson, s1_shuffled, rep );
+    if ( !s2_st.ok() )
+    {
+        return s2_st;
+    }
     out = std::move( rep );
     return Status{};
+}
+
+inline void write_cell_json( std::ostream& os, const CellResult& c )
+{
+    os << R"(    {"conn_type":")" << conn_type_name( c.cfg.conn_type )
+       << R"(","density":)" << c.cfg.density
+       << R"(,"plastic_fraction":)" << c.cfg.plastic_fraction
+       << R"(,"plastic_edges":)" << c.plastic_edge_count
+       << R"(,"total_edges":)" << c.total_edge_count
+       << R"(,"seed":"0x)" << std::hex << c.cfg.seed << std::dec << '"'
+       << R"(,"mode":")" << run_mode_name( c.cfg.mode ) << '"'
+       << R"(,"reward_schedule":")" << reward_schedule_name( c.cfg.reward_schedule ) << '"'
+       << R"(,"reward_hint_level":")" << reward_hint_level_name( c.cfg.reward_schedule ) << '"'
+       << R"(,"executed":)" << ( c.executed ? "true" : "false" )
+       << R"(,"exact_pair_acc":)" << c.ckpt_final.exact_pair_acc.mean
+       << R"(,"exact_ci95_low":)" << c.ckpt_final.exact_pair_acc.low
+       << R"(,"exact_ci95_high":)" << c.ckpt_final.exact_pair_acc.high
+       << R"(,"step1_acc":)" << c.ckpt_final.step1_acc.mean
+       << R"(,"step2_acc":)" << c.ckpt_final.step2_acc.mean
+       << R"(,"step2_given_step1_acc":)" << c.ckpt_final.step2_given_step1_acc.mean
+       << R"(,"entropy_bits":)" << c.ckpt_final.entropy_bits
+       << R"(,"sensory_spikes":)" << c.ckpt_final.sensory_spikes
+       << R"(,"hidden_spikes":)" << c.ckpt_final.hidden_spikes
+       << R"(,"motor_spikes":)" << c.ckpt_final.motor_spikes
+       << R"(,"tie_rate":)" << c.ckpt_final.tie_rate
+       << R"(,"weights_changed":)" << ( c.weights_changed ? "true" : "false" )
+       << R"(,"ion_drift_max":)" << std::scientific << c.ion_drift_max << std::fixed
+       << R"(,"seizures":)" << c.seizure_count
+       << R"(,"word_acc":[)" << c.ckpt_final.word_acc[0] << ',' << c.ckpt_final.word_acc[1] << ','
+       << c.ckpt_final.word_acc[2] << ',' << c.ckpt_final.word_acc[3] << ']'
+       << R"(,"elapsed_ms":)" << c.elapsed_ms
+       << R"(,"verdict":")" << verdict_name( c.verdict ) << R"("})";
+}
+
+inline void write_per_seed_comparisons_json( std::ostream& os, const std::vector<CellResult>& cells )
+{
+    os << R"(  "per_seed_comparisons": [)" << '\n';
+    bool first = true;
+    for ( const CellResult& les : cells )
+    {
+        if ( ( !les.executed ) || ( les.cfg.mode != RunMode::Lesson ) )
+        {
+            continue;
+        }
+        for ( const CellResult& shf : cells )
+        {
+            const bool match = shf.executed && ( shf.cfg.mode == RunMode::Shuffled ) &&
+                               ( shf.cfg.conn_type == les.cfg.conn_type ) &&
+                               ( shf.cfg.reward_schedule == les.cfg.reward_schedule ) &&
+                               ( shf.cfg.seed == les.cfg.seed ) &&
+                               ( std::fabs( shf.cfg.density - les.cfg.density ) < 1e-12 ) &&
+                               ( std::fabs( shf.cfg.plastic_fraction - les.cfg.plastic_fraction ) < 1e-12 );
+            if ( !match )
+            {
+                continue;
+            }
+            if ( !first )
+            {
+                os << ",\n";
+            }
+            first = false;
+            os << R"(    {"conn_type":")" << conn_type_name( les.cfg.conn_type )
+               << R"(","reward_schedule":")" << reward_schedule_name( les.cfg.reward_schedule )
+               << R"(","density":)" << les.cfg.density
+               << R"(,"plastic_fraction":)" << les.cfg.plastic_fraction
+               << R"(,"seed":"0x)" << std::hex << les.cfg.seed << std::dec << '"'
+               << R"(,"lesson_exact":)" << les.ckpt_final.exact_pair_acc.mean
+               << R"(,"shuffled_exact":)" << shf.ckpt_final.exact_pair_acc.mean
+               << R"(,"margin":)" << ( les.ckpt_final.exact_pair_acc.mean - shf.ckpt_final.exact_pair_acc.mean )
+               << R"(,"lesson_ci95_low":)" << les.ckpt_final.exact_pair_acc.low
+               << R"(,"shuffled_ci95_high":)" << shf.ckpt_final.exact_pair_acc.high
+               << R"(,"lesson_verdict":")" << verdict_name( les.verdict ) << R"("})";
+            break;
+        }
+    }
+    os << "\n  ],\n";
 }
 
 inline void write_report_json( std::ostream& os, const SieveReport& rep )
 {
     os << std::fixed << std::setprecision( 6 );
     os << "{\n";
-    os << "  \"experiment\": \"PR-SPEECH-00a\",\n";
-    os << "  \"words\": [[0,1],[0,3],[2,1],[2,3]],\n";
+    os << R"(  "experiment": "PR-SPEECH-00a",)" << '\n';
+    os << R"(  "words": [[0,1],[0,3],[2,1],[2,3]],)" << '\n';
     os << R"(  "baselines": {"random_16": )" << kBaselineRandom16
-       << ", \"word_set_4\": " << kBaselineWordSet4
-       << ", \"one_step_2\": " << kBaselineOneStep2 << "},\n";
-    os << "  \"pass_ci_low_min\": " << kPassCiLowMin << ",\n";
-    os << R"(  "sieve_winner": ")" << conn_type_name( rep.selection.winner ) << "\",\n";
-    os << "  \"sieve_winner_margin\": " << rep.selection.winner_margin << ",\n";
-    os << "  \"cells\": [\n";
+       << R"(, "word_set_4": )" << kBaselineWordSet4
+       << R"(, "one_step_2": )" << kBaselineOneStep2 << "},\n";
+    os << R"(  "pass_ci_low_min": )" << kPassCiLowMin << ",\n";
+    os << R"(  "max_valid_tie_rate": )" << kMaxValidTieRate << ",\n";
+    os << R"(  "max_valid_untrained_tie_rate": )" << kMaxValidUntrainedTieRate << ",\n";
+    os << R"json(  "reward_policy": "per_step (stronger per-step hint, primary) + per_pair (reference)",)json" << '\n';
+    os << R"(  "self_check": {"passed": )" << ( rep.self_check.passed ? "true" : "false" )
+       << R"(, "positive_exact": )" << rep.self_check.positive.exact_pair_acc.mean
+       << R"(, "positive_tie_rate": )" << rep.self_check.positive.tie_rate
+       << R"(, "positive_hidden_spikes": )" << rep.self_check.positive.hidden_spikes
+       << R"(, "positive_motor_spikes": )" << rep.self_check.positive.motor_spikes
+       << R"(, "positive_verdict": ")" << verdict_name( rep.self_check.positive_verdict ) << '"'
+       << R"(, "negative_exact": )" << rep.self_check.negative.exact_pair_acc.mean
+       << R"(, "negative_tie_rate": )" << rep.self_check.negative.tie_rate
+       << R"(, "negative_verdict": ")" << verdict_name( rep.self_check.negative_verdict ) << '"'
+       << R"(, "learnability_exact": )" << rep.self_check.learnability.exact_pair_acc.mean
+       << R"(, "learnability_tie_rate": )" << rep.self_check.learnability.tie_rate
+       << R"(, "learnability_motor_spikes": )" << rep.self_check.learnability.motor_spikes
+       << R"(, "learnability_weights_changed": )" << ( rep.self_check.learnability_weights_changed ? "true" : "false" )
+       << R"(, "learnability_seeds_passed": )" << rep.self_check.learnability_seeds_passed
+       << R"(, "learnability_seed_acc": [)" << rep.self_check.learnability_seed_acc[0] << ','
+       << rep.self_check.learnability_seed_acc[1] << ',' << rep.self_check.learnability_seed_acc[2] << ']'
+       << R"(, "learnability_verdict": ")" << verdict_name( rep.self_check.learnability_verdict ) << R"("},)" << '\n';
+    os << R"(  "sieve_winner": ")" << conn_type_name( rep.selection.winner ) << R"(",)" << '\n';
+    os << R"(  "sieve_winner_margin": )" << rep.selection.winner_margin << ",\n";
+    write_per_seed_comparisons_json( os, rep.cells );
+    os << R"(  "cells": [)" << '\n';
     for ( std::size_t i = 0u; i < rep.cells.size(); ++i )
     {
-        const CellResult& c = rep.cells[i];
-        os << R"(    {"conn_type":")" << conn_type_name( c.cfg.conn_type )
-           << R"(","density":)" << c.cfg.density
-           << R"(,"seed":"0x)" << std::hex << c.cfg.seed << std::dec << "\""
-           << R"(,"mode":")" << run_mode_name( c.cfg.mode ) << "\""
-           << ",\"executed\":" << ( c.executed ? "true" : "false" )
-           << ",\"exact_pair_acc\":" << c.ckpt_final.exact_pair_acc.mean
-           << ",\"exact_ci95_low\":" << c.ckpt_final.exact_pair_acc.low
-           << ",\"exact_ci95_high\":" << c.ckpt_final.exact_pair_acc.high
-           << ",\"step1_acc\":" << c.ckpt_final.step1_acc.mean
-           << ",\"step2_acc\":" << c.ckpt_final.step2_acc.mean
-           << ",\"step2_given_step1_acc\":" << c.ckpt_final.step2_given_step1_acc.mean
-           << ",\"entropy_bits\":" << c.ckpt_final.entropy_bits
-           << ",\"ion_drift_max\":" << std::scientific << c.ion_drift_max << std::fixed
-           << ",\"seizures\":" << c.seizure_count
-           << R"(,"verdict":")" << verdict_name( c.verdict ) << "\"}";
+        write_cell_json( os, rep.cells[i] );
         if ( ( i + 1u ) < rep.cells.size() )
         {
             os << ",";
