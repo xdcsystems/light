@@ -1308,7 +1308,14 @@ def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
 class _JsonWindow:
     """Reads one JSON file piece by piece and decodes a single value at a time."""
 
+    # One utterance takes a few MB; a longer value is a broken file, not a reason to read all of it into memory.
+    MAX_VALUE_CHARS = 1 << 28
+    # The end of a piece can cut a number, a literal or an escape, all far shorter than this.
+    CUT_TOKEN_CHARS = 64
+
     def __init__(self, stream: TextIO, chunk_chars: int) -> None:
+        if chunk_chars < 1:
+            raise ValueError(f"chunk_chars must be positive, got {chunk_chars}")
         self._stream = stream
         self._chunk_chars = chunk_chars
         self._text = ""
@@ -1344,11 +1351,19 @@ class _JsonWindow:
         self.peek()
         while True:
             try:
-                result, self._pos = self._decoder.raw_decode(self._text, self._pos)
-                return result
-            except json.JSONDecodeError:
-                if self._eof:
+                result, end = self._decoder.raw_decode(self._text, self._pos)
+                if end + 2 < len(self._text) or self._eof:
+                    self._pos = end
+                    return result
+                # Too close to the end of the piece: '1' could be the start of '12', '1.5' or '1e-5'.
+            except json.JSONDecodeError as exc:
+                cut = exc.msg.startswith("Unterminated string") or exc.pos + self.CUT_TOKEN_CHARS >= len(self._text)
+                if self._eof or not cut:
                     raise
+            except RecursionError as exc:
+                raise ValueError("malformed JSON: nested too deeply") from exc
+            if len(self._text) - self._pos > self.MAX_VALUE_CHARS:
+                raise ValueError(f"malformed JSON: a value is longer than {self.MAX_VALUE_CHARS} characters")
             self._read_more()
 
 
@@ -1371,7 +1386,6 @@ def _iter_top_level_json_items(path: Path, chunk_chars: int = 1 << 24) -> Iterat
             window.take(":")
             value = window.value()
             if window.peek() not in (",", "}"):
-                # Also refuses a bare number that the end of a piece could have cut in two.
                 raise ValueError(f"malformed JSON after the value of {key}")
             yield key, value
             if window.peek() == "}":
@@ -1407,11 +1421,15 @@ def load_precomputed_ssl_features(features_json: Path) -> SslFeatureBundle:
     digest = sha256_file(features_json)
     meta: Any = None
     out: Dict[str, Sequence[Sequence[float]]] = {}
+    width = 0
     for key, value in _iter_top_level_json_items(features_json):
         if key == "_meta":
             meta = value
-        else:
-            out[key] = _parse_ssl_utterance(key, value, features_json)
+            continue
+        out[key] = _parse_ssl_utterance(key, value, features_json)
+        width = width or len(out[key][0])
+        if any(len(frame) != width for frame in out[key]):
+            raise ValueError(f"frames of different width for {key} in {features_json}")
 
     model_rev = "unspecified"
     layer_idx = -1
@@ -1619,7 +1637,7 @@ def run_benchmark(
                     continue
                 try:
                     bundle = load_precomputed_ssl_features(feat_path)
-                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                except (OSError, ValueError) as exc:
                     if is_optional_ref:
                         reason = f"optional reference_only SSL features unreadable: {ssl_key}.json ({exc})"
                         failed_optional_ssl[ssl_key] = reason
@@ -1942,7 +1960,7 @@ def run_positive_negative_self_check(cfg: Optional[BenchConfig] = None) -> Dict[
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="PR-SPEECH-00c (fix3): Experiment C Russian speech hearing benchmark."
+        description="PR-SPEECH-00c: Experiment C Russian speech hearing benchmark."
     )
     parser.add_argument("--manifest", type=Path, default=None, help="Path to CSV manifest.")
     parser.add_argument(

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Unit tests for PR-SPEECH-00c (fix4) Experiment C hearing benchmark."""
+"""Unit tests for the PR-SPEECH-00c Experiment C hearing benchmark."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import wave
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -468,12 +468,42 @@ class Speech00cHearingBenchTests(unittest.TestCase):
         self.assertLess(row["sdr_thirds_ref_shuffled_frames_top1_mean"], 0.90)
 
     def test_entry106_c3_self_check_negative_controls_strict_kill(self) -> None:
-        """Entry 106 C3: self-check requires all negative controls to be strictly KILL."""
-        res = bench.run_positive_negative_self_check(bench.BenchConfig())
+        """Entry 106 C3, Entry 109 NB-1: every positive control must be PASS and every negative one exactly KILL."""
+        real_eval = bench.evaluate_encoder_multiseed
+        real_results: List[Dict[str, Any]] = []
+
+        def _record(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            real_results.append(real_eval(*args, **kwargs))
+            return real_results[-1]
+
+        with patch.object(bench, "evaluate_encoder_multiseed", side_effect=_record):
+            res = bench.run_positive_negative_self_check(bench.BenchConfig())
         self.assertTrue(res["passed"])
         self.assertEqual(res["negative_verdict"], "KILL")
         self.assertEqual(res["mel_baseline_negative_verdict"], "KILL")
         self.assertEqual(res["ssl_negative_verdict"], "KILL")
+        self.assertEqual([r["verdict"] for r in real_results], ["PASS", "KILL"] * 3)
+
+        def _passed_with(results: List[Dict[str, Any]]) -> bool:
+            # Nothing is synthesized, encoded or scored again: the recorded results are judged.
+            with patch.object(bench, "evaluate_encoder_multiseed", side_effect=results), patch.multiple(
+                bench,
+                _synth_formant_frames=lambda *_a, **_k: [],
+                _synth_ssl_frames=lambda *_a, **_k: [],
+                fit_train_channel_stats=lambda *_a, **_k: ([], []),
+                project_frames_to_sdr256=lambda *_a, **_k: [],
+                BuiltinSdrImprovedEncoder=MagicMock(),
+                BuiltinSdrMelBaselineEncoder=MagicMock(),
+            ):
+                return bool(bench.run_positive_negative_self_check(bench.BenchConfig())["passed"])
+
+        self.assertTrue(_passed_with(real_results))
+        for idx, res_i in enumerate(real_results):
+            for bad_verdict in {"PASS", "KILL", "FAIL", "INVALID", "INCOMPLETE"} - {res_i["verdict"]}:
+                with self.subTest(idx=idx, bad_verdict=bad_verdict):
+                    changed = list(real_results)
+                    changed[idx] = {**res_i, "verdict": bad_verdict}
+                    self.assertFalse(_passed_with(changed))
 
     def test_entry106_c4_default_run_skips_missing_optional_mhubert(self) -> None:
         """Entry 106 C4: default encoder list skips missing optional mhubert_147.json without failing."""
@@ -507,28 +537,6 @@ class Speech00cHearingBenchTests(unittest.TestCase):
             self.assertEqual(by_enc["mhubert_147_sdr256"]["verdict"], "SKIPPED")
             self.assertTrue(by_enc["mhubert_147_sdr256"]["skipped"])
             self.assertIn("mhubert_147.json", by_enc["mhubert_147_sdr256"]["skip_reason"])
-
-
-    def test_entry109_nb1_self_check_rejects_non_kill_negative_controls(self) -> None:
-        """Entry 109 NB-1: mocked FAIL or INVALID negative control must fail self-check."""
-        real_eval = bench.evaluate_encoder_multiseed
-        for bad_verdict in ("FAIL", "INVALID"):
-            for neg_call_idx in (1, 3, 5):
-                call_counter = {"n": 0}
-
-                def _wrapped(*args: Any, **kwargs: Any) -> Dict[str, Any]:
-                    idx = call_counter["n"]
-                    call_counter["n"] += 1
-                    res = real_eval(*args, **kwargs)
-                    if idx == neg_call_idx:
-                        res = dict(res)
-                        res["verdict"] = bad_verdict
-                    return res
-
-                with self.subTest(bad_verdict=bad_verdict, neg_call_idx=neg_call_idx):
-                    with patch.object(bench, "evaluate_encoder_multiseed", side_effect=_wrapped):
-                        sc = bench.run_positive_negative_self_check(bench.BenchConfig(seeds=(101,)))
-                    self.assertFalse(sc["passed"])
 
     def test_entry109_nb2_default_encoder_order_and_cli_skip_missing_mhubert(self) -> None:
         """Entry 109 NB-2: default ENCODER_ORDER and CLI skip missing mhubert_147_sdr256/float."""
@@ -667,9 +675,11 @@ class Speech00cHearingBenchTests(unittest.TestCase):
             meta = {"model_rev": "rev-110", "layer_idx": 6, "sample_rate_hz": 16000}
             path.write_text(json.dumps({**src, "_meta": meta}, indent=1), encoding="utf-8")
             tracemalloc.start()
-            bundle = bench.load_precomputed_ssl_features(path)
-            kept_bytes, _ = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
+            try:
+                bundle = bench.load_precomputed_ssl_features(path)
+                kept_bytes, _ = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
         self.assertTrue(bundle.has_valid_meta)
         self.assertEqual(bundle.model_rev, "rev-110")
         self.assertEqual({u: [list(f) for f in seq] for u, seq in bundle.frames_by_utt.items()}, src)
@@ -692,6 +702,8 @@ class Speech00cHearingBenchTests(unittest.TestCase):
             "string": '{"u0": [["1.0"]]}',
             "empty frame": '{"u0": [[]]}',
             "empty utterance": '{"u0": []}',
+            "frames of different width": '{"u0": [[1.0, 2.0]], "u1": [[1.0]]}',
+            "nested too deeply": '{"u0": ' + "[" * 200000 + "}",
         }
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "mhubert_147.json"
@@ -700,6 +712,115 @@ class Speech00cHearingBenchTests(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         bench.load_precomputed_ssl_features(path)
+
+    def test_entry110_json_pieces_agree_with_the_json_module(self) -> None:
+        """For any piece size the items, or the refusal, are those of json.loads() with the same strict hooks."""
+        texts = [
+            '{"_meta": 123456, "u0": [[1]]}',
+            '{"a": -12.5e-3, "b": true, "c": null, "d": "x\\u0416\\ud83d\\ude00\\n"}',
+            ' {"a" : 0 , "b":[ ] , "c":{"d":1}}\r\n',
+            '{"a": 1e-5, "b": 1E+05, "c": 1.25}',
+            '{"a": 12 34}',
+            '{"a": 01}',
+            '{"a": 1.}',
+            '{"a": 1e}',
+            '{"a": -}',
+            '{"a": tru}',
+            '{"a": NaN}',
+            '{"a": -Infinity}',
+            '{"a": "\\x"}',
+            '{"a": "open}',
+            '{"a": {"b": 1, "b": 2}}',
+            '{"a": 1, "\\u0061": 2}',
+            '{"a": 1,}',
+            '{,"a": 1}',
+            '{"a": 1,, "b": 2}',
+            '{"a" 1}',
+            '{1: 2}',
+            '{"a": [1, 2}',
+            '{"a": 1',
+            '{"a": 1} x',
+            '{"a": ' + " " * 200 + "7" + " " * 200 + "}",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "x.json"
+            for text in texts:
+                path.write_bytes(text.encode("utf-8"))
+                try:
+                    want: Any = json.loads(
+                        text,
+                        parse_constant=bench._reject_json_constant,
+                        object_pairs_hook=bench._reject_duplicate_json_keys,
+                    )
+                except ValueError:
+                    want = ValueError
+                for chunk_chars in range(1, len(text) + 2):
+                    with self.subTest(text=text[:40], chunk_chars=chunk_chars):
+                        if want is ValueError:
+                            with self.assertRaises(ValueError):
+                                list(bench._iter_top_level_json_items(path, chunk_chars))
+                        else:
+                            self.assertEqual(dict(bench._iter_top_level_json_items(path, chunk_chars)), want)
+
+    def test_entry110_broken_value_does_not_pull_in_the_whole_file(self) -> None:
+        tail = "[1.0, 2.0], " * 20000
+        window = bench._JsonWindow(io.StringIO("[[1.0, oops], " + tail), 256)
+        with self.assertRaises(ValueError):
+            window.value()
+        self.assertLess(window._stream.tell(), 2048)
+        window = bench._JsonWindow(io.StringIO('["never closed ' + tail), 256)
+        with patch.object(bench._JsonWindow, "MAX_VALUE_CHARS", 4096):
+            with self.assertRaisesRegex(ValueError, "longer than"):
+                window.value()
+        self.assertLess(window._stream.tell(), 20000)
+        with self.assertRaises(ValueError):
+            bench._JsonWindow(io.StringIO("{}"), 0)
+
+    def test_entry110_broken_feature_files_in_run_benchmark(self) -> None:
+        """A decisive encoder with a broken file ends the run; an optional file without an utterance is SKIPPED."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = bench.BenchConfig(
+                seeds=(55,),
+                min_heldout_speakers=2,
+                min_heldout_utterances=4,
+                min_utterances_per_speaker=2,
+                min_heldout_utterances_per_word=2,
+                min_words=2,
+            )
+            items = _make_manifest_items(n_words=2, n_train_speakers=1, n_heldout_speakers=2, heldout_repeats=2)
+            words = sorted({it.word_id for it in items})
+            lines = ["utt_id,word_id,speaker_id,split,source_mode,wav_path"]
+            feats: Dict[str, object] = {"_meta": {"model_rev": "rev-110", "layer_idx": 6, "sample_rate_hz": 16000}}
+            for idx, it in enumerate(items):
+                lines.append(f"{it.utt_id},{it.word_id},{it.speaker_id},{it.split},{it.source_mode},{it.wav_path}")
+                feats[it.utt_id] = bench._synth_ssl_frames(words.index(it.word_id), 100 + idx, [0.0] * 16, False, 16)
+            manifest_path = root / "manifest.csv"
+            manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            good = root / "distilhubert.json"
+            optional = root / "mhubert_147.json"
+            optional.write_text(json.dumps({k: v for k, v in feats.items() if k != items[-1].utt_id}), encoding="utf-8")
+
+            def _run(encoders: List[str]) -> Dict[str, Any]:
+                return bench.run_benchmark(manifest_path, encoders, cfg, ssl_features_dir=root)
+
+            for bad_text in ("{not valid json", json.dumps({"u0": [[1.0]]})):
+                good.write_text(bad_text, encoding="utf-8")
+                for encoders in (["distilhubert_sdr256"], ["distilhubert_float", "distilhubert_sdr256"]):
+                    with self.subTest(bad_text=bad_text, encoders=encoders):
+                        with self.assertRaises((ValueError, KeyError)):
+                            _run(encoders)
+
+            good.write_text(json.dumps(feats), encoding="utf-8")
+            alone = _run(["distilhubert_sdr256"])
+            report = _run(["distilhubert_sdr256", "mhubert_147_sdr256", "mhubert_147_float"])
+            by_enc = {r["encoder"]: r for r in report["results"]}
+            for name in ("mhubert_147_sdr256", "mhubert_147_float"):
+                self.assertEqual(by_enc[name]["verdict"], "SKIPPED")
+                self.assertIn(items[-1].utt_id, by_enc[name]["skip_reason"])
+            # A skipped optional row changes nothing at the experiment level.
+            self.assertEqual(report["incomplete_reasons"], alone["incomplete_reasons"])
+            self.assertEqual(report["experiment_verdict"], alone["experiment_verdict"])
 
 
 if __name__ == "__main__":
