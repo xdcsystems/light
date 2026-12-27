@@ -94,6 +94,7 @@ void test_bio_engine_threads( TestRun& t );
 void test_biocore( TestRun& t );
 void test_biocore_ab( TestRun& t );
 void test_biocore_state( TestRun& t );
+void test_synapse_variant_c( TestRun& t );
 void test_biocore_soak_16n( TestRun& t );
 void test_biocore_retina( TestRun& t );
 void test_biocore_ion_soak_2h( TestRun& t );

@@ -107,6 +107,7 @@ namespace biocore
         void* buf_post_trace = nullptr;
         void* buf_firing_rate_ema = nullptr;
         void* buf_homeo_scale = nullptr;
+        void* buf_comp_i_syn = nullptr;
         void* buf_d_ring = nullptr;
         // Packed per-launch outputs of biocore_tick_neuron (NaN flags, DD ion partials, tile spike counts).
         void* buf_readback = nullptr;
@@ -196,6 +197,14 @@ namespace biocore
         uint64_t tick_count() const noexcept { return tick_count_; }
         uint32_t delay_ring_cursor() const noexcept { return delay_ring_cursor_; }
         uint64_t init_generation() const noexcept { return init_generation_; }
+        // Exponential synaptic current decay time constant tau_syn (ms). 0.0 = single-tick impulse.
+        Status set_synaptic_decay_tau_ms( double tau_ms ) noexcept;
+        double synaptic_decay_tau_ms() const noexcept { return tau_syn_ms_; }
+        // Uniform dendritic axial conductance g_axial (S) for lc >= 1; uploads to buf_g_axial.
+        Status set_axial_conductance( double g_axial ) noexcept;
+        double axial_conductance() const noexcept { return g_axial_scalar_; }
+        // Applies Variant C synaptic profile (tau_syn=5.0 ms, g_axial=1.0, 6.0 nA scale; PR-SYN-01).
+        Status apply_variant_c_synapse_profile() noexcept;
         MaliOclSharedContext shared_ocl_context() const noexcept;
         const NeuromodulatorState& neuromodulators() const noexcept { return mods_; }
         BgState& bg_state() noexcept { return bg_state_; }
@@ -274,6 +283,8 @@ namespace biocore
         uint64_t tick_count_ { 0uLL };
         double last_dt_ms_ { 0.05 };
         uint32_t last_fused_k_ { 10u };
+        double tau_syn_ms_ { kDefaultTauSynMs };
+        double g_axial_scalar_ { kDefaultAxialConductance };
         uint64_t init_generation_ { 0uLL };
         uint64_t retina_use_counter_ { 0uLL };
         RetinaGeometry retina_geo_ {};

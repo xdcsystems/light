@@ -37,6 +37,11 @@ namespace biocore
             Status init( const BioBackendInitConfig& cfg );
             Status select_backend( BioBackendKind kind );
             Status run_canary() noexcept;
+            Status set_synaptic_decay_tau_ms( double tau_ms ) noexcept;
+            double synaptic_decay_tau_ms() const noexcept;
+            Status set_axial_conductance( double g_axial ) noexcept;
+            double axial_conductance() const noexcept;
+            Status apply_variant_c_synapse_profile() noexcept;
 
             Status step_fused( const FastStepConfig& cfg,
                                const SensorySpikeBatch& spikes,

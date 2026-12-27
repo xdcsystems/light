@@ -57,6 +57,12 @@ namespace biocore
     // Per-pass DA-STDP RPE clamp (exact power of two so FP64 CPU and FP32 Mali match bit-for-bit).
     inline constexpr double kDaDeltaClampAbs = 0.25;
     inline constexpr uint32_t kModTableEntries = 256u;
+    // Canonical default and Variant C synaptic dynamics constants (PR-SYN-01, shared by CPU and Mali).
+    inline constexpr double kDefaultTauSynMs = 0.0;
+    inline constexpr double kDefaultAxialConductance = 0.25;
+    inline constexpr double kVariantCTauSynMs = 5.0;
+    inline constexpr double kVariantCAxialConductance = 1.0;
+    inline constexpr double kSynapticCurrentScaleNa = 6.0;
 
     struct alignas( 8 ) FastStepConfig
     {
@@ -155,6 +161,7 @@ namespace biocore
         std::vector<double> gate_h {};           // [neuron]
         std::vector<double> gate_n {};           // [neuron]
         std::vector<uint64_t> d_ring {};         // [slot * 6 + word]
+        std::vector<double> comp_i_syn {};       // [comp], persistent synaptic current (nA)
         NeuromodulatorState mods {};
         uint32_t delay_ring_cursor = 0u;
         uint16_t comps_per_neuron = 0u;
@@ -201,6 +208,8 @@ namespace biocore
         uint64_t tick_count = 0uLL;
         double last_dt_ms = 0.05;
         uint32_t last_fused_k = 10u;
+        double tau_syn_ms = kDefaultTauSynMs;
+        double g_axial_scalar = kDefaultAxialConductance;
     };
 
     // Deterministic initial weight of canonical synapse s (D2 every fifth synapse), shared by both backends.
@@ -285,6 +294,8 @@ namespace biocore
         // CPU-only opt-in axial conductance override for probes (0.25 = production default).
         Status set_axial_conductance( double g_axial ) noexcept;
         double axial_conductance() const noexcept { return g_axial_scalar_; }
+        // Applies Variant C synaptic profile (tau_syn=5.0 ms, g_axial=1.0, 6.0 nA scale; PR-SYN-01).
+        Status apply_variant_c_synapse_profile() noexcept;
 
         StateDigest compute_state_digest() const noexcept;
 
