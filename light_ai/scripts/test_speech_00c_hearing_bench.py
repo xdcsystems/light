@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Unit tests for PR-SPEECH-00c (fix2) Experiment C hearing benchmark."""
+"""Unit tests for PR-SPEECH-00c (fix4) Experiment C hearing benchmark."""
 
 from __future__ import annotations
 
 import io
 import json
 import math
+import random
 import struct
 import sys
 import tempfile
 import unittest
 import wave
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Any, Dict, List, Sequence
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -90,7 +92,6 @@ def _make_disjoint_sdr_by_seed(
             base = (target_idx * 12) % bench.DEFAULT_SDR_DIM
             for offset in range(12):
                 vec[(base + offset) % bench.DEFAULT_SDR_DIM] = 1.0
-            base2 = (target_idx * 12 + 12) % bench.DEFAULT_SDR_DIM
             if accuracy_mode == "low_gap":
                 # Shared 18 bits across all words -> high jaccard_diff, low sdr_gap
                 vec = [0.0] * bench.DEFAULT_SDR_DIM
@@ -352,7 +353,6 @@ class Speech00cHearingBenchTests(unittest.TestCase):
             manifest_path = root / "manifest.csv"
             lines = ["utt_id,word_id,speaker_id,split,source_mode,wav_path"]
             # Build SSL frames with large sigma=20 constant channel offset.
-            import random
             rng = random.Random(12345)
             offset = [rng.gauss(0.0, 20.0) for _ in range(32)]
             words = sorted({it.word_id for it in items})
@@ -380,6 +380,8 @@ class Speech00cHearingBenchTests(unittest.TestCase):
                 ssl_features_dir=ssl_dir,
             )
             self.assertEqual(report["channel_standardization"], "train_only_zscore")
+            self.assertAlmostEqual(report["rel_std_floor"], bench.DEFAULT_REL_STD_FLOOR)
+            self.assertAlmostEqual(report["min_std"], bench.DEFAULT_MIN_STD)
             # C4: dataset_coverage populated by run_benchmark
             self.assertIn("dataset_coverage", report)
             self.assertTrue(report["dataset_coverage"]["meets_entry104_minimums"])
@@ -505,6 +507,145 @@ class Speech00cHearingBenchTests(unittest.TestCase):
             self.assertTrue(by_enc["mhubert_147_sdr256"]["skipped"])
             self.assertIn("mhubert_147.json", by_enc["mhubert_147_sdr256"]["skip_reason"])
 
+
+    def test_entry109_nb1_self_check_rejects_non_kill_negative_controls(self) -> None:
+        """Entry 109 NB-1: mocked FAIL or INVALID negative control must fail self-check."""
+        real_eval = bench.evaluate_encoder_multiseed
+        for bad_verdict in ("FAIL", "INVALID"):
+            for neg_call_idx in (1, 3, 5):
+                call_counter = {"n": 0}
+
+                def _wrapped(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+                    idx = call_counter["n"]
+                    call_counter["n"] += 1
+                    res = real_eval(*args, **kwargs)
+                    if idx == neg_call_idx:
+                        res = dict(res)
+                        res["verdict"] = bad_verdict
+                    return res
+
+                with self.subTest(bad_verdict=bad_verdict, neg_call_idx=neg_call_idx):
+                    with patch.object(bench, "evaluate_encoder_multiseed", side_effect=_wrapped):
+                        sc = bench.run_positive_negative_self_check(bench.BenchConfig(seeds=(101,)))
+                    self.assertFalse(sc["passed"])
+
+    def test_entry109_nb2_default_encoder_order_and_cli_skip_missing_mhubert(self) -> None:
+        """Entry 109 NB-2: default ENCODER_ORDER and CLI skip missing mhubert_147_sdr256/float."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = bench.BenchConfig(
+                seeds=(55,),
+                min_heldout_speakers=2,
+                min_heldout_utterances=4,
+                min_utterances_per_speaker=2,
+                min_heldout_utterances_per_word=2,
+                min_words=2,
+            )
+            items = _make_manifest_items(n_words=2, n_train_speakers=1, n_heldout_speakers=2, heldout_repeats=2)
+            manifest_path = root / "manifest.csv"
+            lines = ["utt_id,word_id,speaker_id,split,source_mode,wav_path"]
+            ssl_meta: Dict[str, object] = {
+                "_meta": {"model_rev": "rev-nb2", "layer_idx": 6, "sample_rate_hz": 16000}
+            }
+            words = sorted({it.word_id for it in items})
+            w2i = {w: i for i, w in enumerate(words)}
+            for idx, it in enumerate(items):
+                _write_pcm16_wav(root / it.wav_path, 16000, 300.0 + 180.0 * w2i[it.word_id], duration_sec=0.12)
+                lines.append(f"{it.utt_id},{it.word_id},{it.speaker_id},{it.split},{it.source_mode},{it.wav_path}")
+                ssl_meta[it.utt_id] = bench._synth_ssl_frames(w2i[it.word_id], 8000 + idx, [0.0] * 16, False, 16)
+            manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ssl_dir = root / "ssl"
+            ssl_dir.mkdir()
+            (ssl_dir / "distilhubert.json").write_text(json.dumps(ssl_meta), encoding="utf-8")
+
+            report = bench.run_benchmark(
+                manifest_path=manifest_path,
+                encoders=list(bench.ENCODER_ORDER),
+                cfg=cfg,
+                ssl_features_dir=ssl_dir,
+            )
+            by_enc = {r["encoder"]: r for r in report["results"]}
+            self.assertEqual(set(by_enc.keys()), set(bench.ENCODER_ORDER))
+            for opt_name in ("mhubert_147_sdr256", "mhubert_147_float"):
+                row = by_enc[opt_name]
+                self.assertEqual(row["verdict"], "SKIPPED")
+                self.assertTrue(row["skipped"])
+                self.assertIn("top1_accuracy_mean", row)
+                self.assertIsNone(row["top1_accuracy_mean"])
+                self.assertTrue(row["incomplete_reasons"])
+
+            # Verify CLI default invocation succeeds with missing optional mHuBERT.
+            out_json = root / "cli_report.json"
+            buf = io.StringIO()
+            with patch.object(bench, "BenchConfig", return_value=cfg), redirect_stdout(buf):
+                rc = bench.main([
+                    "--manifest", str(manifest_path),
+                    "--ssl-features-dir", str(ssl_dir),
+                    "--output-json", str(out_json),
+                ])
+            self.assertEqual(rc, 0)
+            cli_rep = json.loads(out_json.read_text(encoding="utf-8"))
+            cli_by_enc = {r["encoder"]: r for r in cli_rep["results"]}
+            self.assertEqual(cli_by_enc["mhubert_147_sdr256"]["verdict"], "SKIPPED")
+            self.assertEqual(cli_by_enc["mhubert_147_float"]["verdict"], "SKIPPED")
+
+    def test_entry109_nb3_corrupted_optional_mhubert_is_skipped(self) -> None:
+        """Entry 109 NB-3: corrupted or invalid optional mhubert_147.json emits SKIPPED, never aborts."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = bench.BenchConfig(seeds=(55, 56, 57))
+            items = _make_manifest_items(n_words=20, n_train_speakers=2, n_heldout_speakers=8, heldout_repeats=3)
+            manifest_path = root / "manifest.csv"
+            lines = ["utt_id,word_id,speaker_id,split,source_mode,wav_path"]
+            ssl_meta: Dict[str, object] = {
+                "_meta": {"model_rev": "rev-nb3", "layer_idx": 6, "sample_rate_hz": 16000}
+            }
+            words = sorted({it.word_id for it in items})
+            w2i = {w: i for i, w in enumerate(words)}
+            for idx, it in enumerate(items):
+                lines.append(f"{it.utt_id},{it.word_id},{it.speaker_id},{it.split},{it.source_mode},{it.wav_path}")
+                ssl_meta[it.utt_id] = bench._synth_ssl_frames(w2i[it.word_id], 9000 + idx, [0.0] * 16, False, 16)
+            manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ssl_dir = root / "ssl"
+            ssl_dir.mkdir()
+            (ssl_dir / "distilhubert.json").write_text(json.dumps(ssl_meta), encoding="utf-8")
+
+            for label, bad_text in [
+                ("invalid_json", "{not valid json"),
+                ("bad_sample_rate", json.dumps({"_meta": {"model_rev": "r", "layer_idx": 6, "sample_rate_hz": 48000}})),
+            ]:
+                with self.subTest(label=label):
+                    (ssl_dir / "mhubert_147.json").write_text(bad_text, encoding="utf-8")
+                    rep = bench.run_benchmark(
+                        manifest_path=manifest_path,
+                        encoders=["distilhubert_sdr256", "mhubert_147_sdr256", "mhubert_147_float"],
+                        cfg=cfg,
+                        ssl_features_dir=ssl_dir,
+                    )
+                    by_enc = {r["encoder"]: r for r in rep["results"]}
+                    self.assertEqual(by_enc["distilhubert_sdr256"]["verdict"], "PASS")
+                    for opt_name in ("mhubert_147_sdr256", "mhubert_147_float"):
+                        self.assertEqual(by_enc[opt_name]["verdict"], "SKIPPED")
+                        self.assertTrue(by_enc[opt_name]["skipped"])
+                        self.assertIn("mhubert_147.json", by_enc[opt_name]["skip_reason"])
+                        self.assertTrue(by_enc[opt_name]["incomplete_reasons"])
+
+    def test_entry109_nb5_near_zero_median_std_emits_warning(self) -> None:
+        """Entry 109 NB-5: all-constant train features warn on stderr and fall back to min_std."""
+        items = [
+            bench.UtteranceItem("u0", "w0", "s0", "train", "real", "u0.wav"),
+            bench.UtteranceItem("u1", "w1", "s1", "train", "real", "u1.wav"),
+        ]
+        const_utts = {
+            "u0": [[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]],
+            "u1": [[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]],
+        }
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            _, stds = bench.fit_train_channel_stats(items, const_utts)
+        self.assertIn("median train channel std is near zero", err_buf.getvalue())
+        for sd in stds:
+            self.assertAlmostEqual(sd, bench.DEFAULT_MIN_STD)
 
 if __name__ == "__main__":
     unittest.main()
