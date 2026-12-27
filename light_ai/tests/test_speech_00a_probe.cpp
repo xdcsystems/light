@@ -13,6 +13,7 @@
 
 #include "check.hpp"
 #include "speech_00a_probe_lib.hpp"
+#include "speech_00a_exp_a_lib.hpp"
 #include "suites.hpp"
 
 namespace
@@ -530,6 +531,353 @@ void test_single_cell_and_replay( TestRun& t, const speech_00a::SelfCheckResult&
     CHECK_EQ( t, pair_res.ckpt_final.word_trials[3], 2u );
 }
 
+
+void test_exp_a_bit_budget_and_seed_hygiene( TestRun& t )
+{
+    // Condition 1: int16_delta = 4 + 16 = 20 bits/synapse -> 93%*1 + 7%*20 = 2.33 bits/synapse.
+    CHECK( t, std::fabs( speech_00a::kBitsPerSynInt16DeltaTotal - 20.0 ) < 1e-12 );
+    CHECK( t, std::fabs( speech_00a::kHybridBitsInt16Delta - 2.33 ) < 1e-12 );
+    CHECK( t, std::fabs( speech_00a::kHybridBitsInt4 - 1.21 ) < 1e-12 );
+    // Condition 8: explicit readout-only scope boundary.
+    CHECK( t, std::string( speech_00a::kPlasticityScope ) == "readout_layer_only_input_hidden_frozen" );
+    // Seed disjointness across legacy, dev, learnability, Track A1, and Track A2.
+    CHECK( t, speech_00a::all_exp_a_seeds_disjoint() );
+    for ( const uint64_t s : speech_00a::kAllSeeds )
+    {
+        CHECK( t, speech_00a::is_reserved_experiment_seed( s ) );
+    }
+    for ( const uint64_t s : speech_00a::kTrackA1Seeds )
+    {
+        CHECK( t, speech_00a::is_reserved_experiment_seed( s ) );
+    }
+    for ( const uint64_t s : speech_00a::kTrackA2Seeds )
+    {
+        CHECK( t, speech_00a::is_reserved_experiment_seed( s ) );
+    }
+    for ( const uint64_t s : speech_00a::kDevSeeds )
+    {
+        CHECK( t, !speech_00a::is_reserved_experiment_seed( s ) );
+    }
+    // Dev-only functions must reject reserved experiment seeds.
+    speech_00a::TrackA1CalibReport cal {};
+    const std::vector<speech_00a::TrackA1CalibCandidate> grid { { 8u, 2u, 64u, 0.0, 0.0, 0.0, 0.0, false, false } };
+    CHECK( t, !speech_00a::run_track_a1_calibrate_ref( { speech_00a::kTrackA1Seeds[0] }, 4u, 2u, 4u, grid, cal ).ok() );
+    speech_00a::TrackA2Config a2_cfg {};
+    speech_00a::TrackA2DevSelectReport dev_sel {};
+    CHECK( t, !speech_00a::run_track_a2_dev_select( a2_cfg, { speech_00a::kTrackA2Seeds[0] }, dev_sel ).ok() );
+    speech_00a::ExpAControlsReport ctrl {};
+    CHECK( t, !speech_00a::run_exp_a_controls( { speech_00a::kSeed1 }, 8u, 2u, 64u, 4u, 2u, 4u, false, ctrl ).ok() );
+}
+
+void test_exp_a_paired_bootstrap_and_verdicts( TestRun& t )
+{
+    const std::vector<double> pos_diffs { 0.04, 0.05, 0.06, 0.04, 0.05, 0.07, 0.03, 0.05, 0.06, 0.04, 0.05, 0.06 };
+    const speech_00a::PairedBootstrapCi ci1 =
+        speech_00a::compute_paired_median_bootstrap_ci95( pos_diffs, speech_00a::kBootstrapSeedA1, 2000u );
+    const speech_00a::PairedBootstrapCi ci2 =
+        speech_00a::compute_paired_median_bootstrap_ci95( pos_diffs, speech_00a::kBootstrapSeedA1, 2000u );
+    CHECK( t, std::fabs( ci1.median_diff - ci2.median_diff ) < 1e-12 );
+    CHECK( t, std::fabs( ci1.ci95_low - ci2.ci95_low ) < 1e-12 );
+    CHECK( t, ci1.median_diff >= 0.049 );
+    CHECK( t, ci1.ci95_low > 0.0 );
+    CHECK( t, speech_00a::classify_track_a1_verdict( ci1, 0.80, true ) == speech_00a::TrackA1Verdict::Int4Wins );
+    CHECK( t, speech_00a::classify_track_a1_verdict( ci1, 0.80, false ) == speech_00a::TrackA1Verdict::Invalid );
+
+    // Entry 116 §B #1: fp_ref outside [0.65, 0.90] -> INCONCLUSIVE (ceiling > 0.90 and floor < 0.65).
+    speech_00a::PairedBootstrapCi small_ci = ci1;
+    small_ci.median_diff = 0.025;
+    small_ci.ci95_low = 0.010;
+    CHECK( t, speech_00a::classify_track_a1_verdict( small_ci, 0.80, true ) ==
+                  speech_00a::TrackA1Verdict::Bin1bSufficient );
+    CHECK( t, speech_00a::classify_track_a1_verdict( small_ci, 0.95, true ) ==
+                  speech_00a::TrackA1Verdict::Inconclusive );
+    CHECK( t, speech_00a::classify_track_a1_verdict( small_ci, 0.60, true ) ==
+                  speech_00a::TrackA1Verdict::Inconclusive );
+    CHECK( t, speech_00a::classify_track_a1_verdict( ci1, 0.95, true ) == speech_00a::TrackA1Verdict::Inconclusive );
+    CHECK( t, speech_00a::classify_track_a1_verdict( ci1, 0.60, true ) == speech_00a::TrackA1Verdict::Inconclusive );
+
+    // Track A2: fp64_plastic failure -> INCONCLUSIVE.
+    speech_00a::PairedBootstrapCi ok_a2 {};
+    ok_a2.n_pairs = 12u;
+    ok_a2.ci95_low = -0.01;
+    CHECK( t, speech_00a::classify_track_a2_verdict( 0.55, 0.70, ok_a2, ok_a2, true ) ==
+                  speech_00a::TrackA2Verdict::Inconclusive );
+    CHECK( t, speech_00a::classify_track_a2_verdict( 0.80, 0.45, ok_a2, ok_a2, true ) ==
+                  speech_00a::TrackA2Verdict::Inconclusive );
+    // Track A2 binary decision: both > -0.02 -> INT4; otherwise INT16_DELTA (no gray zone).
+    CHECK( t, speech_00a::classify_track_a2_verdict( 0.80, 0.75, ok_a2, ok_a2, true ) == speech_00a::TrackA2Verdict::Int4 );
+    speech_00a::PairedBootstrapCi fail_a2 = ok_a2;
+    fail_a2.ci95_low = -0.025;
+    CHECK( t, speech_00a::classify_track_a2_verdict( 0.80, 0.75, ok_a2, fail_a2, true ) ==
+                  speech_00a::TrackA2Verdict::Int16Delta );
+    CHECK( t, speech_00a::classify_track_a2_verdict( 0.80, 0.75, fail_a2, ok_a2, true ) ==
+                  speech_00a::TrackA2Verdict::Int16Delta );
+}
+
+void test_exp_a_tie_separation_protocol_lock_and_aggregation( TestRun& t )
+{
+    // Entry 116 §B #2: high tie_rate ONLY on int4 does NOT invalidate Track A2; CI rule still picks INT16_DELTA.
+    speech_00a::TrackA2Config a2_cfg {};
+    std::vector<speech_00a::TrackA2SeedRow> a2_rows {};
+    for ( const uint64_t seed : speech_00a::kTrackA2Seeds )
+    {
+        speech_00a::TrackA2SeedRow row {};
+        row.seed = seed;
+        row.fp64.overall_acc_p2 = 0.85;
+        row.fp64.old_word_acc_p2_rehearsed = 0.82;
+        row.fp64.old_word_acc_p2_no_rehearsal = 0.40;
+        row.fp64.mean_active_hidden_per_step = 18.0;
+        row.fp64.max_tie_rate = 0.05;
+        row.fp64.biophysical_ok = true;
+        row.fp64.tie_ok = true;
+        row.fp64.safety_ok = true;
+        row.int4.overall_acc_p2 = 0.45;
+        row.int4.old_word_acc_p2_rehearsed = 0.40;
+        row.int4.old_word_acc_p2_no_rehearsal = 0.15;
+        row.int4.max_tie_rate = 0.45;  // > 0.20 ONLY on int4 (informational!)
+        row.int4.biophysical_ok = true;
+        row.int4.tie_ok = false;
+        row.int4.safety_ok = true;
+        row.int16_delta.overall_acc_p2 = 0.83;
+        row.int16_delta.old_word_acc_p2_rehearsed = 0.80;
+        row.int16_delta.old_word_acc_p2_no_rehearsal = 0.35;
+        row.int16_delta.max_tie_rate = 0.06;
+        row.int16_delta.biophysical_ok = true;
+        row.int16_delta.tie_ok = true;
+        row.int16_delta.safety_ok = true;
+        row.diff_overall_int4_minus_int16 = row.int4.overall_acc_p2 - row.int16_delta.overall_acc_p2;
+        row.diff_retention_int4_minus_int16 =
+            row.int4.old_word_acc_p2_rehearsed - row.int16_delta.old_word_acc_p2_rehearsed;
+        row.biophysical_ok = true;
+        row.fp64_tie_ok = true;
+        row.safety_ok = true;
+        a2_rows.push_back( row );
+    }
+    const speech_00a::TrackA2Report a2_rep = speech_00a::aggregate_track_a2_rows( a2_cfg, a2_rows );
+    CHECK( t, a2_rep.protocol_ok );
+    CHECK( t, a2_rep.all_safety_ok );
+    CHECK( t, a2_rep.has_verdict );
+    CHECK( t, a2_rep.verdict == speech_00a::TrackA2Verdict::Int16Delta );
+    // Entry 116 §B #4: JSON exposes rehearsed retention and informational no-rehearsal probe.
+    std::ostringstream oss_a2;
+    speech_00a::write_track_a2_report_json( oss_a2, a2_rep );
+    const std::string j_a2 = oss_a2.str();
+    CHECK( t, j_a2.find( "\"protocol_ok\": true" ) != std::string::npos );
+    CHECK( t, j_a2.find( "\"phase2_protocol\": \"rehearsed_all_words\"" ) != std::string::npos );
+    CHECK( t, j_a2.find( "\"verdict\": \"INT16_DELTA\"" ) != std::string::npos );
+    CHECK( t, j_a2.find( "\"fp64_old_p2_rehearsed\":" ) != std::string::npos );
+    CHECK( t, j_a2.find( "\"informational_no_rehearsal\": {\"informational_only\": true" ) != std::string::npos );
+
+    // High tie_rate on fp64_plastic DOES invalidate Track A2 -> INCONCLUSIVE.
+    std::vector<speech_00a::TrackA2SeedRow> a2_bad_ref = a2_rows;
+    a2_bad_ref[0].fp64_tie_ok = false;
+    a2_bad_ref[0].safety_ok = false;
+    const speech_00a::TrackA2Report a2_bad_rep = speech_00a::aggregate_track_a2_rows( a2_cfg, a2_bad_ref );
+    CHECK( t, !a2_bad_rep.all_safety_ok );
+    CHECK( t, a2_bad_rep.verdict == speech_00a::TrackA2Verdict::Inconclusive );
+
+    // Entry 116 §B #5: protocol lock suppresses verdict ("verdict": null) on any parameter deviation.
+    speech_00a::TrackA2Config modified_a2 = a2_cfg;
+    modified_a2.num_words = 12u;
+    const speech_00a::TrackA2Report a2_unlocked = speech_00a::aggregate_track_a2_rows( modified_a2, a2_rows );
+    CHECK( t, !a2_unlocked.protocol_ok );
+    CHECK( t, !a2_unlocked.has_verdict );
+    std::ostringstream oss_a2_null;
+    speech_00a::write_track_a2_report_json( oss_a2_null, a2_unlocked );
+    CHECK( t, oss_a2_null.str().find( "\"protocol_ok\": false" ) != std::string::npos );
+    CHECK( t, oss_a2_null.str().find( "\"verdict\": null" ) != std::string::npos );
+
+    // Entry 116 §B #7: Track A2 single-seed JSON round-trip & 12-seed aggregation.
+    std::vector<std::string> a2_blobs {};
+    for ( const speech_00a::TrackA2SeedRow& r : a2_rows )
+    {
+        std::ostringstream s;
+        speech_00a::write_track_a2_seed_json( s, a2_cfg, r );
+        a2_blobs.push_back( s.str() );
+    }
+    speech_00a::TrackA2Report a2_agg {};
+    CHECK( t, speech_00a::aggregate_track_a2_seed_jsons( a2_blobs, a2_agg ).ok() );
+    CHECK( t, a2_agg.protocol_ok );
+    CHECK( t, a2_agg.has_verdict );
+    CHECK( t, a2_agg.verdict == speech_00a::TrackA2Verdict::Int16Delta );
+    // Duplicate seed rejected.
+    std::vector<std::string> dup_a2 = a2_blobs;
+    dup_a2[11] = dup_a2[0];
+    CHECK( t, !speech_00a::aggregate_track_a2_seed_jsons( dup_a2, a2_agg ).ok() );
+    // Missing seed rejected.
+    std::vector<std::string> short_a2( a2_blobs.begin(), a2_blobs.begin() + 11 );
+    CHECK( t, !speech_00a::aggregate_track_a2_seed_jsons( short_a2, a2_agg ).ok() );
+    // Mismatched config across seed JSONs marks protocol_ok = false and suppresses verdict.
+    std::vector<std::string> mismatch_a2 = a2_blobs;
+    speech_00a::TrackA2Config alt_a2 = a2_cfg;
+    alt_a2.readout_int4_scale_max = 0.7;
+    std::ostringstream s_alt;
+    speech_00a::write_track_a2_seed_json( s_alt, alt_a2, a2_rows[11] );
+    mismatch_a2[11] = s_alt.str();
+    CHECK( t, speech_00a::aggregate_track_a2_seed_jsons( mismatch_a2, a2_agg ).ok() );
+    CHECK( t, !a2_agg.protocol_ok );
+    CHECK( t, !a2_agg.has_verdict );
+
+    // Track A1 single-seed JSON round-trip, protocol lock & fp_ref corridor check.
+    // Entry 118 §V: separated A1/A2 frozen constants, int4 scale max=1.944448, selected variant=Int4PlasticStoch.
+    CHECK_EQ( t, speech_00a::kTrackA1CalibratedNumWords, 8u );
+    CHECK_EQ( t, speech_00a::kTrackA1CalibratedNoiseFlips, 3u );
+    CHECK_EQ( t, speech_00a::kTrackA1CalibratedActiveHidden, static_cast<uint16_t>( 64u ) );
+    CHECK_EQ( t, speech_00a::kTrackA2CalibratedNumWords, 8u );
+    CHECK_EQ( t, speech_00a::kTrackA2DefaultPhase1Words, 4u );
+    CHECK_EQ( t, speech_00a::kTrackA2CalibratedNoiseFlips, 3u );
+    CHECK_EQ( t, speech_00a::kTrackA2CalibratedActiveHidden, static_cast<uint16_t>( 64u ) );
+    CHECK_EQ( t, speech_00a::kTrackA2DefaultPhase1Trials, 4000u );
+    CHECK_EQ( t, speech_00a::kTrackA2DefaultPhase2Trials, 4000u );
+    CHECK( t, std::fabs( speech_00a::kReadoutInt4ScaleMax - 1.944448 ) < 1e-9 );
+    CHECK( t, speech_00a::kTrackA2SelectedInt4Variant == speech_00a::ReadoutPlasticity::Int4PlasticStoch );
+    CHECK( t, speech_00a::is_track_a1_protocol_locked( speech_00a::TrackA1Config {} ) );
+    CHECK( t, speech_00a::is_track_a2_protocol_locked( speech_00a::TrackA2Config {} ) );
+    {
+        speech_00a::TrackA2Config det_cfg {};
+        det_cfg.selected_int4_variant = speech_00a::ReadoutPlasticity::Int4PlasticDet;
+        CHECK( t, !speech_00a::is_track_a2_protocol_locked( det_cfg ) );
+    }
+    speech_00a::TrackA1Config a1_cfg {};
+    std::vector<std::string> a1_blobs {};
+    for ( const uint64_t seed : speech_00a::kTrackA1Seeds )
+    {
+        speech_00a::TrackA1SeedRow r {};
+        r.seed = seed;
+        r.bin1b.exact_acc.mean = 0.70;
+        r.int4.exact_acc.mean = 0.78;
+        r.fp_ref.exact_acc.mean = 0.80;
+        r.bin1b.tie_rate = 0.35;  // informational on bin1b
+        r.int4.tie_rate = 0.04;
+        r.fp_ref.tie_rate = 0.04;
+        r.diff_int4_minus_bin1b = 0.08;
+        r.biophysical_ok = true;
+        r.fp_ref_tie_ok = true;
+        r.safety_ok = true;
+        std::ostringstream s;
+        speech_00a::write_track_a1_seed_json( s, a1_cfg, r );
+        a1_blobs.push_back( s.str() );
+    }
+    speech_00a::TrackA1Report a1_agg {};
+    CHECK( t, speech_00a::aggregate_track_a1_seed_jsons( a1_blobs, a1_agg ).ok() );
+    CHECK( t, a1_agg.protocol_ok );
+    CHECK( t, a1_agg.has_verdict );
+    CHECK( t, a1_agg.verdict == speech_00a::TrackA1Verdict::Int4Wins );
+    // Protocol unlock on Track A1 -> verdict null.
+    speech_00a::TrackA1Config unlocked_a1 = a1_cfg;
+    unlocked_a1.train_trials = 50u;
+    const speech_00a::TrackA1Report a1_null = speech_00a::aggregate_track_a1_rows( unlocked_a1, a1_agg.rows );
+    CHECK( t, !a1_null.protocol_ok );
+    CHECK( t, !a1_null.has_verdict );
+    std::ostringstream oss_a1_null;
+    speech_00a::write_track_a1_report_json( oss_a1_null, a1_null );
+    CHECK( t, oss_a1_null.str().find( "\"verdict\": null" ) != std::string::npos );
+}
+
+void test_exp_a_paired_init_and_int4_det_viability( TestRun& t )
+{
+    // Paired Track A1 init shares exact topology and initial readout_w across all 3 formats.
+    speech_00a::LocalSynapsePool p_bin {};
+    speech_00a::LocalSynapsePool p_i4 {};
+    speech_00a::LocalSynapsePool p_fp {};
+    speech_00a::init_paired_track_a1_pool( speech_00a::TrackA1Format::Bin1bFrozen, 0.10, 64u, speech_00a::kDevSeed1, p_bin );
+    speech_00a::init_paired_track_a1_pool( speech_00a::TrackA1Format::Int4Frozen, 0.10, 64u, speech_00a::kDevSeed1, p_i4 );
+    speech_00a::init_paired_track_a1_pool( speech_00a::TrackA1Format::FpRefFrozen, 0.10, 64u, speech_00a::kDevSeed1, p_fp );
+    CHECK_EQ( t, p_bin.edges.size(), p_i4.edges.size() );
+    CHECK_EQ( t, p_i4.edges.size(), p_fp.edges.size() );
+    CHECK( t, !p_bin.use_fp_weight && !p_i4.use_fp_weight && p_fp.use_fp_weight );
+    for ( std::size_t i = 0u; i < p_bin.edges.size(); ++i )
+    {
+        CHECK_EQ( t, p_bin.edges[i].pre, p_i4.edges[i].pre );
+        CHECK_EQ( t, p_bin.edges[i].post, p_fp.edges[i].post );
+        CHECK( t, std::fabs( p_bin.edges[i].fp_weight - p_fp.edges[i].fp_weight ) < 1e-12 );
+    }
+    CHECK_EQ( t, p_bin.readout_w.size(), p_fp.readout_w.size() );
+    for ( std::size_t i = 0u; i < p_bin.readout_w.size(); ++i )
+    {
+        CHECK( t, std::fabs( p_bin.readout_w[i] - p_fp.readout_w[i] ) < 1e-12 );
+    }
+
+    // Entry 116 §B #3 & #6: readout weight stats, grounded scale selection, and recalculated int4_det viability.
+    std::vector<double> sample_w( speech_00a::kHiddenCount * speech_00a::kMotorGroups, 0.0 );
+    for ( std::size_t i = 0u; i < 64u * speech_00a::kMotorGroups; ++i )
+    {
+        sample_w[i] = 0.01 * static_cast<double>( ( i % 70u ) + 1u );
+    }
+    const speech_00a::ReadoutWeightStats ws = speech_00a::compute_readout_weight_stats( sample_w, 64u );
+    CHECK( t, ( ws.p50 >= 0.30 ) && ( ws.p50 <= 0.40 ) );
+    CHECK( t, ( ws.p99 >= 0.68 ) && ( ws.p99 <= 0.70 ) );
+    CHECK( t, std::fabs( ws.max_abs - 0.70 ) < 1e-9 );
+    CHECK( t, std::fabs( speech_00a::select_int4_scale_from_p99( 0.70 ) - 0.70 ) < 1e-9 );
+    CHECK( t, std::fabs( speech_00a::select_int4_scale_from_p99( 0.02 ) - speech_00a::kReadoutInitScale ) < 1e-9 );
+    CHECK( t, std::fabs( speech_00a::select_int4_scale_from_p99( 9.50 ) - speech_00a::kWeightMax ) < 1e-9 );
+
+    // Viability with scale_max = 3.0 (dead for active >= 3) vs scale_max = 0.7 (dead for active >= 13).
+    const speech_00a::Int4DetStepAnalysis a64 = speech_00a::analyze_int4_det_step_viability( 64u, 3.0 );
+    CHECK( t, a64.det_is_dead );
+    CHECK( t, a64.max_single_step_dw < a64.half_step_int4 );
+    CHECK( t, speech_00a::analyze_int4_det_step_viability( 3u, 3.0 ).det_is_dead );
+    CHECK( t, !speech_00a::analyze_int4_det_step_viability( 2u, 3.0 ).det_is_dead );
+    CHECK( t, !speech_00a::analyze_int4_det_step_viability( 12u, 0.7 ).det_is_dead );
+    CHECK( t, speech_00a::analyze_int4_det_step_viability( 13u, 0.7 ).det_is_dead );
+
+    // Shared int4 scale_max = 0.7 between Int4PlasticStoch and Int16DeltaPlastic base while keeping [-3, +3] clip.
+    speech_00a::LocalSynapsePool p_scaled = p_i4;
+    speech_00a::QuantizedReadoutState qs_scaled {};
+    speech_00a::init_quantized_readout_state( speech_00a::ReadoutPlasticity::Int16DeltaPlastic, speech_00a::kDevSeed1,
+                                              p_scaled, qs_scaled, 0.7 );
+    CHECK( t, std::fabs( qs_scaled.scale_max - 0.7 ) < 1e-12 );
+    CHECK( t, std::fabs( qs_scaled.int4_step - 0.1 ) < 1e-12 );
+    // Initial weights in [-0.15, +0.15] quantize to nonzero int4 codes when step = 0.1 (vs all zero when step = 3/7).
+    uint32_t nonzero_codes = 0u;
+    for ( const int8_t c : qs_scaled.base_q )
+    {
+        nonzero_codes += ( c != 0 ) ? 1u : 0u;
+    }
+    CHECK( t, nonzero_codes > 0u );
+
+    // Empirical check: small readout step stalls Int4PlasticDet (at scale=3.0), moves Int16DeltaPlastic.
+    speech_00a::LocalSynapsePool det_pool = p_i4;
+    speech_00a::QuantizedReadoutState det_qs {};
+    speech_00a::init_quantized_readout_state( speech_00a::ReadoutPlasticity::Int4PlasticDet, speech_00a::kDevSeed1,
+                                              det_pool, det_qs, 3.0 );
+    const uint64_t det_before = speech_00a::hash_local_pool( det_pool );
+    std::fill( det_pool.readout_elig_success.begin(), det_pool.readout_elig_success.end(), 0.05 );
+    speech_00a::apply_quantized_readout_da_stdp( det_pool, det_qs, 0.5, true );
+    CHECK_EQ( t, speech_00a::hash_local_pool( det_pool ), det_before );
+
+    speech_00a::LocalSynapsePool i16_pool = p_i4;
+    speech_00a::QuantizedReadoutState i16_qs {};
+    speech_00a::init_quantized_readout_state( speech_00a::ReadoutPlasticity::Int16DeltaPlastic, speech_00a::kDevSeed1,
+                                              i16_pool, i16_qs, 3.0 );
+    const uint64_t i16_before = speech_00a::hash_local_pool( i16_pool );
+    std::fill( i16_pool.readout_elig_success.begin(), i16_pool.readout_elig_success.end(), 0.05 );
+    speech_00a::apply_quantized_readout_da_stdp( i16_pool, i16_qs, 0.5, true );
+    CHECK( t, speech_00a::hash_local_pool( i16_pool ) != i16_before );
+}
+
+void test_exp_a_dev_smoke_calibration_and_controls( TestRun& t )
+{
+    const std::vector<uint64_t> one_dev { speech_00a::kDevSeed1 };
+    const std::vector<speech_00a::TrackA1CalibCandidate> grid { { 8u, 2u, 64u, 0.0, 0.0, 0.0, 0.0, false, false } };
+    speech_00a::TrackA1CalibReport cal {};
+    CHECK( t, speech_00a::run_track_a1_calibrate_ref( one_dev, 6u, 2u, 8u, grid, cal ).ok() );
+    CHECK_EQ( t, cal.candidates.size(), static_cast<std::size_t>( 1u ) );
+    std::ostringstream oss_cal;
+    speech_00a::write_track_a1_calib_json( oss_cal, cal );
+    const std::string j_cal = oss_cal.str();
+    CHECK( t, j_cal.find( "\"plasticity_scope\": \"readout_layer_only_input_hidden_frozen\"" ) != std::string::npos );
+    CHECK( t, j_cal.find( "\"int16_delta_total_bits\": 20.000000" ) != std::string::npos );
+    CHECK( t, j_cal.find( "\"hybrid_int16_delta_bits_per_synapse\": 2.330000" ) != std::string::npos );
+
+    speech_00a::ExpAControlsReport ctrl {};
+    CHECK( t, speech_00a::run_exp_a_controls( one_dev, 8u, 2u, 64u, 6u, 2u, 8u, false, ctrl ).ok() );
+    CHECK_EQ( t, ctrl.rows.size(), static_cast<std::size_t>( 3u ) );
+    // DaZero and GateZero must not mutate weights.
+    CHECK( t, !ctrl.rows[0].weights_changed );
+    CHECK( t, !ctrl.rows[1].weights_changed );
+}
+
 }  // namespace
 
 void test_speech_00a_probe( TestRun& t )
@@ -546,4 +894,9 @@ void test_speech_00a_probe( TestRun& t )
     test_sieve_grid_lists_untestable_formats( t );
     test_sieve_selection_and_fault_rejection( t );
     test_single_cell_and_replay( t, self_check );
+    test_exp_a_bit_budget_and_seed_hygiene( t );
+    test_exp_a_paired_bootstrap_and_verdicts( t );
+    test_exp_a_tie_separation_protocol_lock_and_aggregation( t );
+    test_exp_a_paired_init_and_int4_det_viability( t );
+    test_exp_a_dev_smoke_calibration_and_controls( t );
 }

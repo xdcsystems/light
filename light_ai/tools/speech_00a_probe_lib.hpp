@@ -312,6 +312,7 @@ struct LocalEdge
     bool plastic = false;
     double elig = 0.0;
     double frac_accum = 0.0;
+    double fp_weight = 0.0;
 };
 
 struct LocalSynapsePool
@@ -320,6 +321,8 @@ struct LocalSynapsePool
     double density = kDensityLow;
     double plastic_fraction = kPlasticFractionHybrid;
     uint32_t plastic_edge_count = 0u;
+    bool use_fp_weight = false;
+    uint16_t active_hidden = kHiddenCount;
     std::vector<LocalEdge> edges {};
     std::vector<double> readout_w {};
     std::vector<double> readout_elig {};           // trace of the choice, used by negative dopamine
@@ -335,6 +338,7 @@ struct StepOutcome
     uint64_t motor_spikes = 0u;
     double ion_drift_max = 0.0;
     uint32_t seizure_count = 0u;
+    uint32_t active_hidden_neurons = 0u;
 };
 
 inline constexpr std::array<WordTarget, kNumWords> kTargetWords { {
@@ -810,9 +814,10 @@ inline void apply_motor_readout_currents( const LocalSynapsePool& pool,
                                           const double active_hidden_sum,
                                           std::array<double, kPoolNeurons>& accum ) noexcept
 {
+    const uint16_t h_limit = std::min( pool.active_hidden, kHiddenCount );
     const double shunt_norm = kMotorReadoutGainNa / std::sqrt( active_hidden_sum );
     std::array<double, kMotorGroups> group_drive {};
-    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    for ( uint16_t h = 0u; h < h_limit; ++h )
     {
         const double act = prev_active[kHiddenBegin + h];
         if ( act <= 0.0 )
@@ -866,20 +871,22 @@ inline void build_window_currents( const LocalSynapsePool& pool,
     {
         accum[ctx_base + k] = kSensoryDriveNa;
     }
-    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    const uint16_t h_limit = std::min( pool.active_hidden, kHiddenCount );
+    for ( uint16_t h = 0u; h < h_limit; ++h )
     {
         accum[kHiddenBegin + h] = kSubthresholdBiasNa;
     }
     for ( const LocalEdge& e : pool.edges )
     {
-        if ( prev_active[e.pre] > 0.0 )
+        if ( ( prev_active[e.pre] > 0.0 ) && ( e.post < ( kHiddenBegin + h_limit ) ) )
         {
             const double gain = ( e.pre >= kStepCtxBegin ) ? ( 1.2 * kHiddenSynGainNa ) : kHiddenSynGainNa;
-            accum[e.post] += gain * prev_active[e.pre] * effective_edge_weight( e, pool.conn_type );
+            const double w = pool.use_fp_weight ? e.fp_weight : effective_edge_weight( e, pool.conn_type );
+            accum[e.post] += gain * prev_active[e.pre] * w;
         }
     }
     double active_hidden_sum = 0.0;
-    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    for ( uint16_t h = 0u; h < h_limit; ++h )
     {
         active_hidden_sum += prev_active[kHiddenBegin + h];
     }
@@ -902,8 +909,9 @@ inline double missing_success_margin( const LocalSynapsePool& pool,
                                       const uint8_t chosen_unit,
                                       const uint32_t active_hidden ) noexcept
 {
+    const uint16_t h_limit = std::min( pool.active_hidden, kHiddenCount );
     std::array<double, kMotorGroups> drive {};
-    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    for ( uint16_t h = 0u; h < h_limit; ++h )
     {
         if ( step_spikes[kHiddenBegin + h] == 0u )
         {
@@ -936,8 +944,9 @@ inline void update_step_eligibility( LocalSynapsePool& pool,
     {
         return;
     }
+    const uint16_t h_limit = std::min( pool.active_hidden, kHiddenCount );
     uint32_t active_hidden = 0u;
-    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    for ( uint16_t h = 0u; h < h_limit; ++h )
     {
         if ( step_spikes[kHiddenBegin + h] > 0u )
         {
@@ -952,7 +961,7 @@ inline void update_step_eligibility( LocalSynapsePool& pool,
     const double success_gain = missing_success_margin( pool, step_spikes, chosen_unit, active_hidden );
     // Activity-normalized zero-sum competitive eligibility (+0.75 chosen, -0.25 unchosen) / active_hidden
     // conserves mean motor drive and normalizes step magnitude across varying hidden SDR sizes.
-    for ( uint16_t h = 0u; h < kHiddenCount; ++h )
+    for ( uint16_t h = 0u; h < h_limit; ++h )
     {
         const uint16_t hn = static_cast<uint16_t>( kHiddenBegin + h );
         if ( step_spikes[hn] == 0u )
@@ -1100,6 +1109,14 @@ inline Status run_motor_step( biocore::CpuNeonFp64Backend& backend,
             return make_status( Errc::Failed, "biocore spike view smaller than kPoolNeurons" );
         }
         accumulate_window_spikes( spikes, prev_active, step_spikes, group_spikes, res );
+    }
+    const uint16_t h_limit = std::min( pool.active_hidden, kHiddenCount );
+    for ( uint16_t h = 0u; h < h_limit; ++h )
+    {
+        if ( step_spikes[kHiddenBegin + h] > 0u )
+        {
+            ++res.active_hidden_neurons;
+        }
     }
     res.unit = select_motor_unit( group_spikes, tie_rng, res.was_tie );
     if ( elig_pool != nullptr )
