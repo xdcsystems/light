@@ -11,6 +11,7 @@ import random
 import struct
 import sys
 import tempfile
+import tracemalloc
 import unittest
 import wave
 from contextlib import redirect_stderr, redirect_stdout
@@ -646,6 +647,60 @@ class Speech00cHearingBenchTests(unittest.TestCase):
         self.assertIn("median train channel std is near zero", err_buf.getvalue())
         for sd in stds:
             self.assertAlmostEqual(sd, bench.DEFAULT_MIN_STD)
+
+    def test_entry110_json_pieces_of_any_size_give_the_same_items(self) -> None:
+        data = {"_meta": {"layer_idx": 6, "note": 'a, b} \\ " c'}, "u0": [[1.5, -2e-3], [3, 4]], "u1": [[0.25]]}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "f.json"
+            for text in (json.dumps(data), json.dumps(data, indent=2) + "\n"):
+                path.write_text(text, encoding="utf-8")
+                for chunk_chars in range(1, 40):
+                    self.assertEqual(dict(bench._iter_top_level_json_items(path, chunk_chars)), data)
+
+    def test_entry110_ssl_loader_keeps_exact_values_in_compact_arrays(self) -> None:
+        """The loader returns the same numbers as json.loads() but keeps about 8 bytes per number, not 32."""
+        rng = random.Random(110)
+        n_utts, n_frames, dim = 6, 40, 256
+        src = {f"u{i}": [[rng.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(n_frames)] for i in range(n_utts)}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "distilhubert.json"
+            meta = {"model_rev": "rev-110", "layer_idx": 6, "sample_rate_hz": 16000}
+            path.write_text(json.dumps({**src, "_meta": meta}, indent=1), encoding="utf-8")
+            tracemalloc.start()
+            bundle = bench.load_precomputed_ssl_features(path)
+            kept_bytes, _ = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        self.assertTrue(bundle.has_valid_meta)
+        self.assertEqual(bundle.model_rev, "rev-110")
+        self.assertEqual({u: [list(f) for f in seq] for u, seq in bundle.frames_by_utt.items()}, src)
+        self.assertLess(kept_bytes, 12 * n_utts * n_frames * dim)
+
+    def test_entry110_ssl_loader_rejects_malformed_files(self) -> None:
+        bad_files = {
+            "empty file": "",
+            "not an object": "[[1.0]]",
+            "no utterances": "{}",
+            "cut off": '{"u0": [[1.0, 2.0]], "u1": [[1.0',
+            "no closing brace": '{"u0": [[1.0]]',
+            "trailing comma": '{"u0": [[1.0]],}',
+            "extra data": '{"u0": [[1.0]]} {}',
+            "duplicate key": '{"u0": [[1.0]], "u0": [[2.0]]}',
+            "NaN": '{"u0": [[NaN]]}',
+            "overflow to infinity": '{"u0": [[1e999]]}',
+            "huge integer": '{"u0": [[1' + "0" * 400 + "]]}",
+            "boolean": '{"u0": [[true]]}',
+            "string": '{"u0": [["1.0"]]}',
+            "empty frame": '{"u0": [[]]}',
+            "empty utterance": '{"u0": []}',
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "mhubert_147.json"
+            for label, text in bad_files.items():
+                with self.subTest(label=label):
+                    path.write_text(text, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        bench.load_precomputed_ssl_features(path)
+
 
 if __name__ == "__main__":
     unittest.main()

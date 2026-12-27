@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""PR-SPEECH-00c (fix4): Experiment C Russian speech hearing benchmark harness.
+"""PR-SPEECH-00c (fix5): Experiment C Russian speech hearing benchmark harness.
 
 Implements Entry 096 + Entry 104 Section V + Entry 105 Section V contract:
   - Entry 096 thresholds:
@@ -28,6 +28,7 @@ Implements Entry 096 + Entry 104 Section V + Entry 105 Section V contract:
 from __future__ import annotations
 
 import argparse
+from array import array
 import csv
 from dataclasses import dataclass
 import hashlib
@@ -38,7 +39,7 @@ import random
 import statistics
 import struct
 import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, TextIO, Tuple
 import wave
 
 
@@ -226,7 +227,7 @@ class UtteranceItem:
 class SslFeatureBundle:
     """Loaded precomputed SSL features with provenance metadata."""
 
-    frames_by_utt: Dict[str, List[List[float]]]
+    frames_by_utt: Dict[str, Sequence[Sequence[float]]]
     sha256: str
     model_rev: str
     layer_idx: int
@@ -1304,20 +1305,114 @@ def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+class _JsonWindow:
+    """Reads one JSON file piece by piece and decodes a single value at a time."""
+
+    def __init__(self, stream: TextIO, chunk_chars: int) -> None:
+        self._stream = stream
+        self._chunk_chars = chunk_chars
+        self._text = ""
+        self._pos = 0
+        self._eof = False
+        self._decoder = json.JSONDecoder(
+            parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_json_keys
+        )
+
+    def _read_more(self) -> None:
+        # At least doubles the unread text, so a long value is retried only a few times.
+        chunk = self._stream.read(max(self._chunk_chars, len(self._text) - self._pos))
+        self._eof = not chunk
+        self._text = self._text[self._pos :] + chunk
+        self._pos = 0
+
+    def peek(self) -> str:
+        """Next character that is not white space, or an empty string at the end of the file."""
+        while True:
+            while self._pos < len(self._text) and self._text[self._pos] in " \t\r\n":
+                self._pos += 1
+            if self._pos < len(self._text) or self._eof:
+                return self._text[self._pos : self._pos + 1]
+            self._read_more()
+
+    def take(self, expected: str) -> None:
+        found = self.peek()
+        if found != expected:
+            raise ValueError(f"malformed JSON: expected {expected!r}, found {found!r}")
+        self._pos += 1
+
+    def value(self) -> Any:
+        self.peek()
+        while True:
+            try:
+                result, self._pos = self._decoder.raw_decode(self._text, self._pos)
+                return result
+            except json.JSONDecodeError:
+                if self._eof:
+                    raise
+            self._read_more()
+
+
+def _iter_top_level_json_items(path: Path, chunk_chars: int = 1 << 24) -> Iterator[Tuple[str, Any]]:
+    """Yields (key, value) of the top-level JSON object of a file.
+
+    json.loads() of a whole feature file keeps every number as a Python object (over 2 GB for 1000 utterances).
+    """
+    with path.open("r", encoding="utf-8") as stream:
+        window = _JsonWindow(stream, chunk_chars)
+        window.take("{")
+        seen: Set[str] = set()
+        while window.peek() != "}" or seen:
+            if window.peek() != '"':
+                raise ValueError(f"malformed JSON: expected a key, found {window.peek()!r}")
+            key = window.value()
+            if key in seen:
+                raise ValueError(f"duplicate JSON key: {key}")
+            seen.add(key)
+            window.take(":")
+            value = window.value()
+            if window.peek() not in (",", "}"):
+                # Also refuses a bare number that the end of a piece could have cut in two.
+                raise ValueError(f"malformed JSON after the value of {key}")
+            yield key, value
+            if window.peek() == "}":
+                break
+            window.take(",")
+        window.take("}")
+        if window.peek():
+            raise ValueError("malformed JSON: extra data after the object")
+
+
+def _parse_ssl_utterance(utt_id: str, seq: Any, features_json: Path) -> List[Sequence[float]]:
+    """Checks every number of one utterance and packs each frame into a compact array of doubles."""
+    if not utt_id.strip():
+        raise ValueError(f"invalid utt_id key in {features_json}")
+    if not isinstance(seq, list) or not seq:
+        raise ValueError(f"invalid frame sequence for {utt_id} in {features_json}")
+    parsed_seq: List[Sequence[float]] = []
+    for frame in seq:
+        if not isinstance(frame, list) or not frame:
+            raise ValueError(f"invalid frame entry for {utt_id} in {features_json}")
+        for x in frame:
+            if isinstance(x, bool) or not isinstance(x, (int, float)):
+                raise ValueError(f"non-numeric SSL feature for {utt_id} in {features_json}")
+            if not -sys.float_info.max <= x <= sys.float_info.max:
+                raise ValueError(f"non-finite SSL feature for {utt_id} in {features_json}")
+        parsed_seq.append(array("d", frame))
+    return parsed_seq
+
+
 def load_precomputed_ssl_features(features_json: Path) -> SslFeatureBundle:
     """Loads and validates precomputed SSL features + provenance metadata."""
     _validate_no_nul(str(features_json), "features_json")
     digest = sha256_file(features_json)
-    raw_text = features_json.read_text(encoding="utf-8")
-    data = json.loads(
-        raw_text,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_json_keys,
-    )
-    if not isinstance(data, dict) or not data:
-        raise ValueError(f"expected non-empty JSON object in {features_json}")
+    meta: Any = None
+    out: Dict[str, Sequence[Sequence[float]]] = {}
+    for key, value in _iter_top_level_json_items(features_json):
+        if key == "_meta":
+            meta = value
+        else:
+            out[key] = _parse_ssl_utterance(key, value, features_json)
 
-    meta = data.get("_meta")
     model_rev = "unspecified"
     layer_idx = -1
     sample_rate_hz = DEFAULT_SAMPLE_RATE
@@ -1347,28 +1442,6 @@ def load_precomputed_ssl_features(features_json: Path) -> SslFeatureBundle:
             if sample_rate_hz != DEFAULT_SAMPLE_RATE:
                 raise ValueError(f"SSL feature sample_rate_hz={sample_rate_hz} != 16000 in {features_json}")
 
-    out: Dict[str, List[List[float]]] = {}
-    for utt_id, seq in data.items():
-        if utt_id == "_meta":
-            continue
-        if not isinstance(utt_id, str) or not utt_id.strip():
-            raise ValueError(f"invalid utt_id key in {features_json}")
-        if not isinstance(seq, list) or not seq:
-            raise ValueError(f"invalid frame sequence for {utt_id} in {features_json}")
-        parsed_seq: List[List[float]] = []
-        for frame in seq:
-            if not isinstance(frame, list) or not frame:
-                raise ValueError(f"invalid frame entry for {utt_id} in {features_json}")
-            vals: List[float] = []
-            for x in frame:
-                if isinstance(x, bool) or not isinstance(x, (int, float)):
-                    raise ValueError(f"non-numeric SSL feature for {utt_id} in {features_json}")
-                v = float(x)
-                if not math.isfinite(v):
-                    raise ValueError(f"non-finite SSL feature for {utt_id} in {features_json}")
-                vals.append(v)
-            parsed_seq.append(vals)
-        out[utt_id] = parsed_seq
     if not out:
         raise ValueError(f"no utterance features found in {features_json}")
     return SslFeatureBundle(
