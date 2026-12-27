@@ -23,7 +23,9 @@ via `scripts/voice_bank/build_vlb1.py::compute_vocos_log_mel`:
    - A donor must be another recording: a unit whose WAV has the same PCM as the unit next to it, under
      another file name, is rejected.
    - Two words must not share a donor seam (the same two recordings cut at the same frames): it is one
-     measurement and must not count twice. A word may consist of units from other words only.
+     measurement and must not count twice, within one word either. A word may consist of units from
+     other words only, as long as its donor seams are new. Do not cut near-duplicates (seams moved by a
+     frame or two): the benchmark cannot detect them.
    - The F0 jump counts only when it was measured in at least half of the words (voiced sound on both
      sides of a donor seam). With fewer words the F0 jump is not reported and `PASS` is impossible;
      `KILL` is still possible by `r_mel` or PESQ. Choose voiced seams.

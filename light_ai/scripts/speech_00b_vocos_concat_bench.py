@@ -703,9 +703,11 @@ def _require_distinct_measurements(words: list[WordSpec]) -> None:
                     f"word '{w.word_id}': {curr.source_wav.name} is a copy of {prev.source_wav.name}, not a donor"
                 )
             seam = (_sha(prev.source_wav), prev.end_frame, _sha(curr.source_wav), curr.start_frame)
-            owner = seam_owner.setdefault(seam, w.word_id)
-            if owner != w.word_id:
-                raise BenchError(f"words '{owner}' and '{w.word_id}' use the same donor seam")
+            if seam_owner.get(seam) == w.word_id:
+                raise BenchError(f"word '{w.word_id}' repeats one donor seam")
+            if seam in seam_owner:
+                raise BenchError(f"words '{seam_owner[seam]}' and '{w.word_id}' use the same donor seam")
+            seam_owner[seam] = w.word_id
 
 
 def _extract_unit_mels_and_halos(

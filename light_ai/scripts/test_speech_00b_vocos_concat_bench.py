@@ -510,6 +510,19 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         with self.assertRaisesRegex(BENCH.BenchError, "words 'w0' and 'w3' use the same donor seam"):
             self._run_mixed_words(voiced_words=2, copied_units=True)
 
+    def test_one_word_cannot_repeat_its_own_donor_seam(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for i in range(2):
+                BENCH.write_pcm16_wav_24k(tmp / f"r{i}.wav", _synth_harmonic_24k(180.0, 0.3, take=i))
+            cuts = [("r0.wav", 0, 8), ("r1.wav", 8, 12), ("r0.wav", 4, 8), ("r1.wav", 8, 16)]
+            units = [{"source_wav": n, "start_frame": a, "end_frame": b} for n, a, b in cuts]
+            manifest = tmp / "m.json"
+            words = [{"word_id": "w0", "ref_wav": "r0.wav", "units": units}]
+            manifest.write_text(json.dumps({"words": words}), encoding="utf-8")
+            with self.assertRaisesRegex(BENCH.BenchError, "word 'w0' repeats one donor seam"):
+                BENCH.run_benchmark(manifest, vocoder_fn=lambda m: _synth_harmonic_24k(180.0, 0.3), min_words=1)
+
     def test_repeated_measurement_is_reported_before_the_model_is_loaded(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -628,7 +641,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             good_wav = tmp / "good.wav"
             donor_wav = tmp / "donor.wav"
             BENCH.write_pcm16_wav_24k(good_wav, _synth_harmonic_24k(200.0, 0.30))
-            BENCH.write_pcm16_wav_24k(donor_wav, _synth_harmonic_24k(200.0, 0.30))
+            BENCH.write_pcm16_wav_24k(donor_wav, _synth_harmonic_24k(200.0, 0.30, take=1))
             for label, payload in [
                 (
                     "traversal_ref",
@@ -699,7 +712,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with self.assertRaises(BENCH.BenchError):
+            with self.assertRaisesRegex(BENCH.BenchError, "exceeds mel length"):
                 BENCH.run_benchmark(
                     oob_mp,
                     vocoder_fn=lambda m: _synth_harmonic_24k(200.0, 0.30),
@@ -724,7 +737,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with self.assertRaises(BENCH.BenchError):
+            with self.assertRaisesRegex(BENCH.BenchError, "vocoder returned invalid PCM"):
                 BENCH.run_benchmark(
                     ok_mp,
                     vocoder_fn=lambda m: np.array([0.0, float("nan"), 0.1]),
