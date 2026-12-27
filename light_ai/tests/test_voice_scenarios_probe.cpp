@@ -367,6 +367,8 @@ void test_verdicts_catch_all_four_failure_modes( TestRun& t )
     base.s3.stall_actual_ms = cfg.scenario3_stall_ms;
     base.s3.expected_min_stall_frames = 6720uLL;
     base.s3.frames_written_during_stall = 9600uLL;
+    base.s3.expected_min_prequeue_sounding_frames = 16200uLL;
+    base.s3.prequeue_sounding_frames_48k = 21600uLL;
     base.s3.post_stall_phrase.audible = true;
     base.s4.barge_in_armed = true;
     base.s4.armed_speaking_frames = light_ai::audio::kDefaultBargeInWarmupFrames;
@@ -428,6 +430,13 @@ void test_verdicts_catch_all_four_failure_modes( TestRun& t )
     evaluate_probe_verdicts( cfg, starved_s3 );
     CHECK( t, !starved_s3.s3.passed && !starved_s3.all_passed );
 
+    // B2: all-zero prequeue must fail even when prequeue_gap_count == 0 and feeder wrote silence frames.
+    VoiceProbeReport silent_prequeue_s3 = base;
+    silent_prequeue_s3.s3.prequeue_sounding_frames_48k = 0uLL;
+    silent_prequeue_s3.s3.prequeue_gap_count = 0u;
+    evaluate_probe_verdicts( cfg, silent_prequeue_s3 );
+    CHECK( t, !silent_prequeue_s3.s3.passed && !silent_prequeue_s3.all_passed );
+
     VoiceProbeReport steady_bad = base;
     steady_bad.s4.steady_delay_est_valid = true;
     steady_bad.s4.steady_delay_est_samples = +80.0f;
@@ -488,8 +497,11 @@ void test_gap_finder( TestRun& t )
     CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 0u );
     CHECK( t, find_gaps( pcm.data(), pcm.size() ).sounding_end == 0u );
     std::fill( pcm.begin() + 50, pcm.begin() + 300, static_cast<int16_t>( 100 ) );
-    CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 0u );  // lead-in and tail are not holes
-    CHECK( t, find_gaps( pcm.data(), pcm.size() ).sounding_end == 300u );
+    const auto full_gaps = find_gaps( pcm.data(), pcm.size() );
+    CHECK( t, full_gaps.count == 0u );  // lead-in and tail are not holes
+    CHECK( t, full_gaps.sounding_start == 50u );
+    CHECK( t, full_gaps.sounding_end == 300u );
+    CHECK( t, full_gaps.nonzero_frames_48k == 250uLL );
     std::fill( pcm.begin() + 100, pcm.begin() + 123, static_cast<int16_t>( 0 ) );
     CHECK( t, find_gaps( pcm.data(), pcm.size() ).count == 0u );  // 23 samples: below the threshold
     pcm[123] = 0;
@@ -641,6 +653,63 @@ void test_end_to_end_real_feeder_thread_stall( TestRun& t )
     CHECK( t, report.s3.write_busy_or_err == 0uLL );
 }
 
+void test_audible_rejects_short_sounding_span( TestRun& t )
+{
+    const VoiceProbeConfig cfg {};
+    light_ai::tools::PhraseMetrics m {};
+    m.frames_written_48k = 20000uLL;
+    m.peak_ref_rms = 1000.0f;
+    m.peak_mic_rms = 800.0f;
+    m.mean_mic_rms = 500.0f;
+    m.mic_frames = 40u;
+    m.mic_corr = 0.80f;
+    m.mic_corr_control = 0.05f;
+    m.sounding_span_48k = 14999uLL;
+    CHECK( t, !light_ai::tools::is_phrase_audible( cfg, 10.0f, 15000uLL, m ) );
+    m.sounding_span_48k = 15000uLL;
+    CHECK( t, light_ai::tools::is_phrase_audible( cfg, 10.0f, 15000uLL, m ) );
+}
+
+// B1 TSan test: StopFlag requested concurrently while real AlsaPlaybackSink feeder thread writes into PlaybackTap.
+void test_end_to_end_real_feeder_mid_run_stop_tsan( TestRun& t )
+{
+    MockAudioBus bus {};
+    bus.pace_writei_ms.store( 5u, std::memory_order_release );
+    const MockBusHandle handle { &bus };
+    const PlaybackPcmOps pb_ops = make_mock_pb_ops( handle );
+    const PcmOps cap_ops = make_mock_cap_ops( handle );
+    const SpeexAecOps aec_ops = make_mock_aec_ops( handle );
+    const ProbeClockOps clk_ops { &handle, &mock_now_ns, &mock_realtime_sleep_ms };
+
+    VoiceProbeConfig cfg {};
+    cfg.capture_device = "mock_cap";
+    cfg.playback_device = "mock_pb";
+    cfg.phrase_ms = 200u;
+    cfg.pause_ms = 100u;
+    cfg.baseline_ms = 50u;
+    cfg.scenario1_phrases = 3u;
+    cfg.scenario2_interrupted = 1u;
+    cfg.scenario2_full_after = 1u;
+    cfg.scenario3_stall_ms = 100u;
+    cfg.scenario3_prequeue_ms = 260u;
+    cfg.require_barge_in_armed = false;
+    cfg.manual_feeder_step = false;
+
+    std::ostringstream oss;
+    const Log log( oss, oss, Log::Level::Error );
+    StopFlag stop;
+    std::thread stopper( [&stop]() {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 110 ) );
+        stop.request();
+    } );
+    VoiceProbeReport report {};
+    const Status st = run_voice_scenarios_probe( cfg, log, stop, report, &cap_ops, &pb_ops, &aec_ops, &clk_ops );
+    stopper.join();
+    CHECK( t, st.ok() );
+    CHECK( t, report.aborted_by_signal );
+    CHECK( t, !report.all_passed );
+}
+
 }  // namespace
 
 void test_voice_scenarios_probe( TestRun& t )
@@ -648,10 +717,12 @@ void test_voice_scenarios_probe( TestRun& t )
     test_config_validation( t );
     test_phrase_generator_bounds( t );
     test_gap_finder( t );
+    test_audible_rejects_short_sounding_span( t );
     test_verdicts_catch_all_four_failure_modes( t );
     test_end_to_end_probe_passes_with_mock_loopback( t );
     test_end_to_end_detects_muted_speaker_bug( t );
     test_end_to_end_mute_speaker_in_noisy_room( t );
     test_end_to_end_detects_xrun_and_self_barge( t );
     test_end_to_end_real_feeder_thread_stall( t );
+    test_end_to_end_real_feeder_mid_run_stop_tsan( t );
 }

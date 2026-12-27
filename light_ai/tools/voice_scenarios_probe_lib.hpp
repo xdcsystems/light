@@ -8,12 +8,12 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -105,6 +105,7 @@ struct PhraseMetrics
     // Silence inside the phrase as it was sent to ALSA (tx ring starved between two sounding samples).
     uint32_t gap_count = 0u;
     uint64_t gap_frames_48k = 0uLL;
+    uint64_t sounding_span_48k = 0uLL;
     float mic_corr = 0.0f;
     float mic_corr_control = 0.0f;
     bool interrupted = false;
@@ -163,6 +164,8 @@ struct Scenario3Report
     // Prequeued sound must reach ALSA without holes while the main loop sleeps.
     uint32_t prequeue_gap_count = 0u;
     uint64_t prequeue_gap_frames_48k = 0uLL;
+    uint64_t prequeue_sounding_frames_48k = 0uLL;
+    uint64_t expected_min_prequeue_sounding_frames = 0uLL;
     uint64_t aec_desync_delta = 0uLL;
     // The same stall in the middle of a phrase fed with the production hop cadence (no prequeue).
     PhraseMetrics stalled_phrase {};
@@ -216,30 +219,32 @@ struct ProbeClockOps
 };
 
 // Pass-through layer between the production sink and ALSA: records the samples really accepted by writei().
-// Only the thread that calls writei() writes `sent`; the main loop reads [0, sent_count) and starts a new
-// recording through `phrase_id`, so the two never touch the same element at the same time.
+// `mu` synchronizes feeder writes (`record_tap_frames`, `tap_set_params`) against main-loop phrase resets
+// and buffer swaps (`begin_tap_phrase`, `take_tap_phrase`), with zero heap allocation on the feeder thread.
 struct PlaybackTap
 {
     audio::PlaybackPcmOps inner {};
-    std::atomic<uint32_t> phrase_id { 0u };
     // mutable: PlaybackPcmOps hands its context back as const void*.
-    mutable std::atomic<std::size_t> sent_count { 0u };
+    mutable std::mutex mu;
+    mutable std::size_t sent_count = 0u;
     mutable std::vector<int16_t> sent;  // mono @ 48 kHz, preallocated
     mutable uint32_t channels = 1u;
-    mutable uint32_t seen_phrase_id = 0u;
 };
 
 struct GapStats
 {
     uint32_t count = 0u;
     uint64_t frames_48k = 0uLL;
-    std::size_t sounding_end = 0u;  // one past the last non-zero sample
+    std::size_t sounding_start = 0u;  // first non-zero sample (0 if none)
+    std::size_t sounding_end = 0u;    // one past the last non-zero sample (0 if none)
+    uint64_t nonzero_frames_48k = 0uLL;
 };
 
 struct ProbeRuntime
 {
     audio::AlsaPlaybackLibHandle pb_lib;  // must outlive s2s.sink
     PlaybackTap tap {};                   // must outlive s2s.sink
+    std::vector<int16_t> tap_scratch;     // preallocated swap buffer for race-free phrase scoring
     VoiceProbeConfig cfg {};
     audio::VoiceDaemonConfig dcfg {};
     audio::AlsaCapture capture;
@@ -309,12 +314,12 @@ inline const PlaybackTap& tap_of( const void* const ctx ) noexcept
 
 inline void record_tap_frames( const PlaybackTap& tap, const int16_t* const pcm, const std::size_t frames ) noexcept
 {
-    const uint32_t id = tap.phrase_id.load( std::memory_order_acquire );
-    std::size_t n = ( id == tap.seen_phrase_id ) ? tap.sent_count.load( std::memory_order_relaxed ) : 0u;
-    tap.seen_phrase_id = id;
+    const std::lock_guard<std::mutex> lk( tap.mu );
+    std::size_t n = tap.sent_count;
+    const uint32_t ch = tap.channels;
     for ( std::size_t i = 0u; i < frames && n < tap.sent.size(); ++i, ++n )
-        tap.sent[n] = pcm[i * tap.channels];
-    tap.sent_count.store( n, std::memory_order_release );
+        tap.sent[n] = pcm[i * ch];
+    tap.sent_count = n;
 }
 
 // Holes: runs of digital silence between two sounding samples.
@@ -329,15 +334,25 @@ inline GapStats find_gaps( const int16_t* const pcm, const std::size_t count ) n
             ++zero_run;
             continue;
         }
+        if ( out.sounding_end == 0u )
+            out.sounding_start = i;
         if ( out.sounding_end > 0u && zero_run >= kProbeGapMinZeroFrames48k )
         {
             ++out.count;
             out.frames_48k += zero_run;
         }
         zero_run = 0uLL;
+        ++out.nonzero_frames_48k;
         out.sounding_end = i + 1u;
     }
     return out;
+}
+
+inline uint64_t gap_sounding_span( const GapStats& gaps ) noexcept
+{
+    return ( gaps.sounding_end > gaps.sounding_start )
+               ? static_cast<uint64_t>( gaps.sounding_end - gaps.sounding_start )
+               : 0uLL;
 }
 
 inline int tap_open( const void* const ctx, void** const pcm, const char* const name, const int stream,
@@ -360,7 +375,10 @@ inline int tap_set_params( const void* const ctx, void* const pcm, const int for
     const PlaybackTap& tap = tap_of( ctx );
     const int rc = tap.inner.set_params( tap.inner.ctx, pcm, format, access, channels, rate, soft_resample, latency_us );
     if ( rc >= 0 )
+    {
+        const std::lock_guard<std::mutex> lk( tap.mu );
         tap.channels = std::max( channels, 1u );
+    }
     return rc;
 }
 
@@ -439,7 +457,17 @@ inline audio::PlaybackPcmOps make_tap_ops( const PlaybackTap& tap ) noexcept
 
 inline void begin_tap_phrase( PlaybackTap& tap ) noexcept
 {
-    tap.phrase_id.fetch_add( 1u, std::memory_order_release );
+    const std::lock_guard<std::mutex> lk( tap.mu );
+    tap.sent_count = 0u;
+}
+
+inline std::size_t take_tap_phrase( PlaybackTap& tap, std::vector<int16_t>& scratch ) noexcept
+{
+    const std::lock_guard<std::mutex> lk( tap.mu );
+    const std::size_t n = tap.sent_count;
+    std::swap( tap.sent, scratch );
+    tap.sent_count = 0u;
+    return n;
 }
 
 inline Status validate_probe_config( const VoiceProbeConfig& cfg ) noexcept
@@ -530,6 +558,8 @@ inline bool is_phrase_audible( const VoiceProbeConfig& cfg,
     if ( m.write_busy_or_err > 0uLL )
         return false;
     if ( m.frames_written_48k < expected_min_frames_48k )
+        return false;
+    if ( m.sounding_span_48k < expected_min_frames_48k )
         return false;
     if ( m.peak_ref_rms < cfg.min_ref_rms )
         return false;
@@ -637,7 +667,7 @@ inline void drain_probe_capture_tick( ProbeRuntime& rt,
         const int64_t now_ns = probe_now_ns( rt );
         const bool triggered = audio::should_trigger_post_aec_barge_in(
             rt.s2s, speaking, aec_ok, clean_vad, rt.dcfg.barge_in, now_ns );
-        if ( speaking && rt.s2s.barge_in.g_valid )
+        if ( speaking && aec_ok && rt.s2s.barge_in.g_valid )
             ++rt.armed_speaking_frames;
         if ( triggered )
         {
@@ -761,10 +791,12 @@ inline PhraseMetrics run_single_phrase( ProbeRuntime& rt,
 
     step_probe_idle_window( rt, pause_ms );
     rt.mic_rec = nullptr;
-    const GapStats gaps = find_gaps( rt.tap.sent.data(), rt.tap.sent_count.load( std::memory_order_acquire ) );
+    const std::size_t tap_n = take_tap_phrase( rt.tap, rt.tap_scratch );
+    const GapStats gaps = find_gaps( rt.tap_scratch.data(), tap_n );
     m.gap_count = gaps.count;
     m.gap_frames_48k = gaps.frames_48k;
-    m.sent_8k = reduce_rate( rt.tap.sent.data(), gaps.sounding_end, kProbeRate48kHz / kProbeCorrRate );
+    m.sounding_span_48k = gap_sounding_span( gaps );
+    m.sent_8k = reduce_rate( rt.tap_scratch.data(), gaps.sounding_end, kProbeRate48kHz / kProbeCorrRate );
     return m;
 }
 
@@ -857,9 +889,14 @@ inline void run_scenario_3( ProbeRuntime& rt, Scenario3Report& out )
                                 ? ( rt.cfg.scenario3_prequeue_ms - rt.cfg.scenario3_stall_ms )
                                 : 0u;
     step_probe_idle_window( rt, std::max<uint32_t>( rt.cfg.pause_ms, rem_ms + 100u ) );
-    const GapStats gaps = find_gaps( rt.tap.sent.data(), rt.tap.sent_count.load( std::memory_order_acquire ) );
+    const std::size_t tap_n = take_tap_phrase( rt.tap, rt.tap_scratch );
+    const GapStats gaps = find_gaps( rt.tap_scratch.data(), tap_n );
     out.prequeue_gap_count = gaps.count;
     out.prequeue_gap_frames_48k = gaps.frames_48k;
+    out.prequeue_sounding_frames_48k = gap_sounding_span( gaps );
+    out.expected_min_prequeue_sounding_frames = static_cast<uint64_t>(
+        static_cast<double>( rt.cfg.scenario3_prequeue_ms ) * 48.0 *
+        static_cast<double>( kProbeMinPhraseFramesRatio ) );
     out.stalled_phrase =
         run_single_phrase( rt, rt.cfg.phrase_ms, false, rt.cfg.pause_ms, rt.cfg.scenario3_stall_ms );
     out.write_busy_or_err += out.stalled_phrase.write_busy_or_err;
@@ -911,8 +948,14 @@ inline void evaluate_probe_verdicts( const VoiceProbeConfig& cfg, VoiceProbeRepo
                        ( report.s2.delay_err_delta == 0uLL ) &&
                        ( report.s2.reopen_delta == 0uLL );
 
+    const uint64_t min_prequeue_sounding =
+        ( report.s3.expected_min_prequeue_sounding_frames > 0uLL )
+            ? report.s3.expected_min_prequeue_sounding_frames
+            : static_cast<uint64_t>( static_cast<double>( cfg.scenario3_prequeue_ms ) * 48.0 *
+                                     static_cast<double>( kProbeMinPhraseFramesRatio ) );
     report.s3.passed = ( report.s3.stall_actual_ms + 5uLL >= cfg.scenario3_stall_ms ) &&
                        ( report.s3.frames_written_during_stall >= report.s3.expected_min_stall_frames ) &&
+                       ( report.s3.prequeue_sounding_frames_48k >= min_prequeue_sounding ) &&
                        ( report.s3.prequeue_gap_count == 0u ) &&
                        ( report.s3.write_busy_or_err == 0uLL ) &&
                        ( report.s3.playback_xrun_delta == 0uLL ) &&
@@ -965,7 +1008,11 @@ inline Status init_probe_runtime( const VoiceProbeConfig& cfg,
     if ( !cst.ok() )
         return cst;
 
-    rt.tap.sent.assign( kProbeSentCapFrames, static_cast<int16_t>( 0 ) );
+    const std::size_t tap_cap = std::max<std::size_t>(
+        kProbeSentCapFrames,
+        static_cast<std::size_t>( cfg.phrase_ms + cfg.scenario3_stall_ms + cfg.pause_ms + 500u ) * 48u );
+    rt.tap.sent.assign( tap_cap, static_cast<int16_t>( 0 ) );
+    rt.tap_scratch.assign( tap_cap, static_cast<int16_t>( 0 ) );
     if ( pb_ops != nullptr )
     {
         rt.tap.inner = *pb_ops;
