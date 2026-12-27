@@ -694,12 +694,51 @@ Status Pipeline::run()
     return fatal_st;
 }
 
+void Pipeline::feed_bio_arbiter_and_memory( const std::size_t traj_n,
+                                            const bool active,
+                                            const uint64_t cap_ns ) noexcept
+{
+    constexpr double sbf_target_ms = 300.0;
+    constexpr double sbf_threshold = 0.70;
+
+    const bool task_switch = ( traj_n != last_bio_traj_count_ );
+    last_bio_traj_count_ = traj_n;
+
+    std::array<double, biocore::kBgChannelCount> elig {};
+    const bool idle_scene = ( !active && traj_n == 0u );
+    elig[0] = active ? 0.65 : 0.0;
+    elig[1] = ( traj_n > 0u ) ? std::min( 0.85, 0.35 + ( 0.10 * static_cast<double>( traj_n ) ) ) : 0.0;
+    elig[2] = ( traj_n > 0u && active ) ? 0.55 : 0.0;
+    elig[3] = task_switch ? 0.60 : 0.0;
+    elig[4] = idle_scene ? 0.45 : 0.0;
+
+    const double acc_conflict = ( traj_n >= 3u ) ? 0.35 : 0.05;
+    const double pace_curiosity = idle_scene ? 0.40 : 0.05;
+    static_cast<void>( bio_.note_bg_arbiter_input( elig, acc_conflict, pace_curiosity, false, task_switch ) );
+
+    const bool scene_active = !idle_scene;
+    if ( !last_bio_sbf_armed_ && scene_active )
+        last_bio_sbf_armed_ = bio_.request_sbf_arm( sbf_target_ms, sbf_threshold );
+    if ( last_bio_sbf_armed_ && idle_scene )
+    {
+        static_cast<void>( bio_.request_sbf_reset() );
+        last_bio_sbf_armed_ = false;
+    }
+
+    bio_.note_visual_presence( traj_n > 0u, cap_ns );
+    // MemoryIndexBridge registration is strictly reserved for real persisted sqlite_rowid > 0
+    // received from light-ai-voice / EpisodePodMailbox; never synthesize fake rowids here.
+}
+
 void Pipeline::note_bio_vision_activity( const FrameView& view,
                                          const int64_t pub_now_us,
                                          const float frame_luma,
                                          const bool luma_valid ) noexcept
 {
     const core::VisionTelemetrySummary vis = vision_telem_.record_frame( view.cap_us, pub_now_us );
+    const uint64_t act_ns = ( view.cap_us > 0 )
+                                ? ( static_cast<uint64_t>( view.cap_us ) * 1000uLL )
+                                : ( static_cast<uint64_t>( std::max<int64_t>( 0, pub_now_us ) ) * 1000uLL );
     if ( view.src_idx >= 0 )
     {
         const TrajList& trajs = analytics_.trajs();
@@ -709,12 +748,8 @@ void Pipeline::note_bio_vision_activity( const FrameView& view,
             static_cast<std::size_t>( view.src_idx ), trajs.d.data(), traj_n, view.src_w, view.src_h, frame_luma,
             luma_valid );
         if ( vact.active )
-        {
-            const uint64_t act_ns = ( view.cap_us > 0 )
-                                        ? ( static_cast<uint64_t>( view.cap_us ) * 1000uLL )
-                                        : ( static_cast<uint64_t>( std::max<int64_t>( 0, pub_now_us ) ) * 1000uLL );
             bio_.note_activity( act_ns );
-        }
+        feed_bio_arbiter_and_memory( traj_n, vact.active, act_ns );
     }
     if ( view.cap_us <= 0 )
         return;

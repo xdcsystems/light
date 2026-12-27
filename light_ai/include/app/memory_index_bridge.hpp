@@ -101,6 +101,7 @@ public:
                                bool bion_ab_flipped,
                                bool& out_notify_voice ) noexcept;
     void discard_tier1_remap() noexcept;
+    size_t collect_live_tier1_attrs( Tier1RemapPair* out_pairs, size_t max_pairs ) const noexcept;
 
     size_t size() const noexcept { return count_; }
     constexpr size_t capacity() const noexcept { return kMemoryBridgeCapacity; }

@@ -904,6 +904,197 @@ void test_schema_v1_to_v2_migration_and_modality( TestRun& t )
     remove_db_files( db_path );
 }
 
+void test_apply_tier1_remap_batch_swap_chain_and_idempotency( TestRun& t )
+{
+    const std::string db_path = make_temp_db_path( "tier1_remap_batch" );
+    remove_db_files( db_path );
+
+    SqliteConfig cfg {};
+    cfg.db_path = db_path.c_str();
+    SqliteWalStore store;
+    CHECK( t, store.open( cfg ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "knowledge_schema.sql" ).c_str() ).ok() );
+
+    const auto make_ep = []( const uint64_t t0, const uint32_t attr, const char* id ) {
+        EpisodicRecord r {};
+        r.tier0_key = t0;
+        r.tier1_attr_id = attr;
+        r.ts_utc_ms = 1767225600000LL;
+        r.clip_id = id;
+        r.clip_path = std::string( "/var/lib/light_ai/clips/" ) + id + ".mp4";
+        r.summary = std::string( "summary_" ) + id;
+        r.source_trust = SourceTrust::SensorObserved;
+        return r;
+    };
+    const auto make_kn = []( const uint64_t t0, const uint32_t attr, const char* subj ) {
+        KnowledgeRecord k {};
+        k.tier0_key = t0;
+        k.tier1_attr_id = attr;
+        k.subject = subj;
+        k.predicate = "is";
+        k.object = "object";
+        k.updated_utc_ms = 1767225600000LL;
+        k.source_trust = SourceTrust::SensorObserved;
+        return k;
+    };
+
+    int64_t ep10 = 0;
+    int64_t ep20 = 0;
+    int64_t ep30 = 0;
+    int64_t ep40 = 0;
+    CHECK( t, store.insert_episode( make_ep( 1001uLL, 10u, "ep10" ), ep10 ).ok() );
+    CHECK( t, store.insert_episode( make_ep( 1002uLL, 20u, "ep20" ), ep20 ).ok() );
+    CHECK( t, store.insert_episode( make_ep( 1003uLL, 30u, "ep30" ), ep30 ).ok() );
+    CHECK( t, store.insert_episode( make_ep( 1004uLL, 40u, "ep40" ), ep40 ).ok() );
+
+    int64_t kn10 = 0;
+    int64_t kn20 = 0;
+    CHECK( t, store.insert_knowledge( make_kn( 2001uLL, 10u, "s10" ), kn10 ).ok() );
+    CHECK( t, store.insert_knowledge( make_kn( 2002uLL, 20u, "s20" ), kn20 ).ok() );
+
+    // Swap 10<->20 and chain 30->40, 40->50 in one batch: must NOT corrupt via chained updates.
+    const light_ai::speech::Tier1RemapPair pairs[4] = {
+        { 10u, 20u },
+        { 20u, 10u },
+        { 30u, 40u },
+        { 40u, 50u },
+    };
+    bool applied = false;
+    CHECK( t, store.apply_tier1_remap_batch( 7uLL, pairs, 4u, applied ).ok() );
+    CHECK( t, applied );
+
+    EpisodicRecord out_ep {};
+    CHECK( t, store.get_episode( ep10, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 20u );
+    CHECK( t, store.get_episode( ep20, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 10u );
+    CHECK( t, store.get_episode( ep30, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 40u );
+    CHECK( t, store.get_episode( ep40, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 50u );
+
+    KnowledgeRecord out_kn {};
+    CHECK( t, store.get_knowledge( kn10, false, out_kn ).ok() );
+    CHECK_EQ( t, out_kn.tier1_attr_id, 20u );
+    CHECK( t, store.get_knowledge( kn20, false, out_kn ).ok() );
+    CHECK_EQ( t, out_kn.tier1_attr_id, 10u );
+
+    uint64_t meta_gen = 0uLL;
+    CHECK( t, store.query_schema_meta_u64( light_ai::speech::kMetaLastRemapBionGenId, meta_gen ).ok() );
+    CHECK_EQ( t, meta_gen, 7uLL );
+
+    // Idempotent on same or older generation.
+    applied = true;
+    CHECK( t, store.apply_tier1_remap_batch( 7uLL, pairs, 4u, applied ).ok() );
+    CHECK( t, !applied );
+    CHECK( t, store.apply_tier1_remap_batch( 5uLL, pairs, 4u, applied ).ok() );
+    CHECK( t, !applied );
+    CHECK( t, store.get_episode( ep10, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 20u );
+
+    // Duplicate old_attr_id must fail and roll back atomically.
+    const light_ai::speech::Tier1RemapPair dup_pairs[2] = { { 20u, 99u }, { 20u, 88u } };
+    const Status dup_st = store.apply_tier1_remap_batch( 8uLL, dup_pairs, 2u, applied );
+    CHECK_EQ( t, static_cast<int>( dup_st.code() ), static_cast<int>( Errc::Invalid ) );
+    CHECK( t, !applied );
+    CHECK( t, store.get_episode( ep10, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 20u );
+    CHECK( t, store.query_schema_meta_u64( light_ai::speech::kMetaLastRemapBionGenId, meta_gen ).ok() );
+    CHECK_EQ( t, meta_gen, 7uLL );
+
+    store.close();
+    remove_db_files( db_path );
+}
+
+void test_apply_tier1_remap_attractor_links_collision_merge( TestRun& t )
+{
+    const std::string db_path = make_temp_db_path( "tier1_remap_attractor_links_merge" );
+    remove_db_files( db_path );
+
+    SqliteConfig cfg {};
+    cfg.db_path = db_path.c_str();
+    SqliteWalStore store;
+    CHECK( t, store.open( cfg ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "knowledge_schema.sql" ).c_str() ).ok() );
+
+    KnowledgeRecord kn {};
+    kn.tier0_key = 5001uLL;
+    kn.tier1_attr_id = 10u;
+    kn.subject = "merge_subject";
+    kn.predicate = "relates_to";
+    kn.object = "attractor";
+    kn.updated_utc_ms = 1767225600000LL;
+    kn.source_trust = SourceTrust::SensorObserved;
+    int64_t fact_id = 0;
+    CHECK( t, store.insert_knowledge( kn, fact_id ).ok() );
+    CHECK( t, fact_id > 0 );
+
+    const std::string f_str = std::to_string( fact_id );
+    const std::string seed_sql =
+        "INSERT INTO attractor_links(tier0_key, tier1_attr_id, fact_id, weight_q15) VALUES "
+        "(5001, 10, " + f_str + ", 12000),"
+        "(5001, 20, " + f_str + ", 8000),"
+        "(5002, 10, " + f_str + ", 25000),"
+        "(5002, 20, " + f_str + ", 20000),"
+        "(5003, 10, " + f_str + ", -25000),"
+        "(5003, 20, " + f_str + ", -20000),"
+        "(5004, 30, " + f_str + ", -20000),"
+        "(5004, 10, " + f_str + ", 25000),"
+        "(5004, 20, " + f_str + ", 20000),"
+        "(5005, 40, " + f_str + ", 1111),"
+        "(5005, 50, " + f_str + ", 2222),"
+        "(5006, 60, " + f_str + ", 3333);";
+    CHECK( t, store.exec_schema( seed_sql ).ok() );
+
+    const light_ai::speech::Tier1RemapPair pairs[5] = {
+        { 10u, 30u },
+        { 20u, 30u },
+        { 40u, 50u },
+        { 50u, 40u },
+        { 60u, 60u },
+    };
+    bool applied = false;
+    CHECK( t, store.apply_tier1_remap_batch( 12uLL, pairs, 5u, applied ).ok() );
+    CHECK( t, applied );
+
+    int32_t w = 0;
+    CHECK_EQ( t, static_cast<int>( store.query_attractor_link_weight( 5001uLL, 10u, fact_id, w ).code() ),
+              static_cast<int>( Errc::Absent ) );
+    CHECK_EQ( t, static_cast<int>( store.query_attractor_link_weight( 5001uLL, 20u, fact_id, w ).code() ),
+              static_cast<int>( Errc::Absent ) );
+    CHECK( t, store.query_attractor_link_weight( 5001uLL, 30u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 20000 );
+
+    CHECK( t, store.query_attractor_link_weight( 5002uLL, 30u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 32767 );
+    CHECK( t, store.query_attractor_link_weight( 5003uLL, 30u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, -32768 );
+
+    CHECK( t, store.query_attractor_link_weight( 5004uLL, 30u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 25000 );
+
+    CHECK( t, store.query_attractor_link_weight( 5005uLL, 50u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 1111 );
+    CHECK( t, store.query_attractor_link_weight( 5005uLL, 40u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 2222 );
+
+    CHECK( t, store.query_attractor_link_weight( 5006uLL, 60u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 3333 );
+
+    CHECK( t, store.exec_schema(
+                  "INSERT OR REPLACE INTO schema_meta(key, value) "
+                  "SELECT 'al_count', CAST(COUNT(*) AS TEXT) FROM attractor_links;" )
+                  .ok() );
+    uint64_t total_rows = 0uLL;
+    CHECK( t, store.query_schema_meta_u64( "al_count", total_rows ).ok() );
+    CHECK_EQ( t, total_rows, 7uLL );
+
+    store.close();
+    remove_db_files( db_path );
+}
+
 } // namespace
 
 void test_sqlite( TestRun& t )
@@ -922,4 +1113,6 @@ void test_sqlite( TestRun& t )
     test_wal_budget_utc_day_rollover_and_persistence( t );
     test_insert_knowledge_curator_token_required( t );
     test_schema_v1_to_v2_migration_and_modality( t );
+    test_apply_tier1_remap_batch_swap_chain_and_idempotency( t );
+    test_apply_tier1_remap_attractor_links_collision_merge( t );
 }

@@ -26,6 +26,13 @@ inline constexpr int64_t kSecondsPerUtcDay = 86400;
 inline constexpr int kWalCheckpointPassive = 0;
 inline constexpr int kWalCheckpointTruncate = 3;
 inline constexpr uint64_t kEpisodicSchemaVersionV2 = 2u;
+inline constexpr const char* kMetaLastRemapBionGenId = "last_remap_bion_gen_id";
+
+struct Tier1RemapPair
+{
+    uint32_t old_attr_id = 0u;
+    uint32_t new_attr_id = 0u;
+};
 
 using UnixSecClockFn = int64_t ( * )( const void* ) noexcept;
 
@@ -210,6 +217,14 @@ public:
     Status get_knowledge( int64_t fact_id, bool include_quarantined, KnowledgeRecord& out_record );
     Status lookup_knowledge_by_tier0_key( uint64_t tier0_key, bool include_quarantined, KnowledgeRecord& out_record );
     Status promote_knowledge_trust( int64_t fact_id, SourceTrust new_trust, bool curator_verified_token );
+    Status apply_tier1_remap_batch( uint64_t bion_generation_id,
+                                    const Tier1RemapPair* pairs,
+                                    size_t pair_count,
+                                    bool& out_applied ) noexcept;
+    Status query_attractor_link_weight( uint64_t tier0_key,
+                                        uint32_t tier1_attr_id,
+                                        int64_t fact_id,
+                                        int32_t& out_weight_q15 ) noexcept;
 
     // Cumulative UTC-day WAL bytes observed via sqlite3_wal_hook (persisted in schema_meta and preserved across close).
     uint64_t estimated_wal_bytes_written() const noexcept
@@ -232,6 +247,8 @@ private:
     Status exec_simple_sql( const char* sql ) noexcept;
     Status read_episode_row( void* stmt, EpisodicRecord& out_record ) const;
     Status read_knowledge_row( void* stmt, KnowledgeRecord& out_record ) const;
+    Status apply_remap_tables_tx( const Tier1RemapPair* pairs, size_t pair_count,
+                                  uint64_t bion_generation_id ) noexcept;
 
 private:
     SqliteLibHandle lib_ {};

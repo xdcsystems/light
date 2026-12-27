@@ -278,6 +278,7 @@ struct VoiceDaemonConfig
     bool allow_unlocked_mem = false;
     bool enable_companion_s2s = false;
     bool enable_aec = true;
+    bool enable_social_reward = false;
 };
 
 struct CoreIpcVoiceTickState

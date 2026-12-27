@@ -232,6 +232,7 @@ namespace light_ai::app
                                             const bool arbiter_failed,
                                             const bool arbiter_paused,
                                             const biocore::BgArbiterStepResult& arbiter_res,
+                                            const ipc::CuratorDirectivePayload& curator_dir,
                                             ipc::TelemetrySnapshotShm& snap ) noexcept
         {
             const biocore::BgState& bg = backend.bg_state();
@@ -252,6 +253,9 @@ namespace light_ai::app
                 finite_or_zero_masked( bg.stn_gpe[biocore::kBgMeanGoSlot], ipc::kNonFiniteBg, snap.nonfinite_mask );
 
             const biocore::CuratorVoiceState& cs = backend.curator().state();
+            snap.curator_directive = curator_dir.directive;
+            snap.curator_tone_tag = curator_dir.tone_tag;
+            snap.curator_proactive_allowed = curator_dir.proactive_allowed;
             snap.curator_backoff_stage = static_cast<uint8_t>( std::min<uint32_t>( cs.backoff_stage, 255u ) );
             snap.curator_hourly_count = cs.hourly_count;
             snap.curator_daily_curiosity_count = cs.daily_curiosity_count;
@@ -575,6 +579,19 @@ namespace light_ai::app
         last_sbf_interval_ready_.store( false, std::memory_order_release );
         last_sbf_coincidence_.store( 0.0f, std::memory_order_release );
         last_sbf_cmd_seq_ = 0u;
+        person_present_.store( false, std::memory_order_release );
+        last_person_seen_ns_.store( 0uLL, std::memory_order_release );
+        person_return_absence_ns_.store( 0uLL, std::memory_order_release );
+        bg_task_switch_count_.store( 0uLL, std::memory_order_release );
+        bg_pace_curiosity_count_.store( 0uLL, std::memory_order_release );
+        curator_directives_pushed_.store( 0uLL, std::memory_order_release );
+        last_curator_directive_ = ipc::CuratorDirectivePayload {};
+        last_pushed_curator_dir_ = ipc::CuratorDirectivePayload {};
+        last_curator_eval_ns_ = 0uLL;
+        last_curator_push_ns_ = 0uLL;
+        last_voice_active_ns_ = t_init;
+        last_curator_voice_epoch_ = 0u;
+        has_pushed_curator_dir_ = false;
         ipc::seqlock_write( bg_arbiter_box_, BgArbiterRuntimeInput {} );
         ipc::seqlock_write( sbf_cmd_box_, SbfCommandInput {} );
         periodic_ckpt_req_seq_.store( 0uLL, std::memory_order_release );
@@ -732,7 +749,7 @@ namespace light_ai::app
             cleanup_init_resources();
             throw;
         }
-        next_gen_id_ = ab_writer_.active_generation_id();
+        next_gen_id_.store( ab_writer_.active_generation_id(), std::memory_order_release );
         const Status wk_st = start_checkpoint_worker();
         if ( !wk_st.ok() )
         {
@@ -852,6 +869,19 @@ namespace light_ai::app
             {
                 return;
             }
+        }
+    }
+
+    void BioRuntimeStage::note_visual_presence( const bool person_present, const uint64_t mono_ns ) noexcept
+    {
+        const bool was_present = person_present_.exchange( person_present, std::memory_order_acq_rel );
+        if ( person_present && mono_ns > 0uLL )
+        {
+            const uint64_t prev_seen = last_person_seen_ns_.exchange( mono_ns, std::memory_order_acq_rel );
+            if ( !was_present && prev_seen > 0uLL && mono_ns > prev_seen )
+                person_return_absence_ns_.store( mono_ns - prev_seen, std::memory_order_release );
+            if ( was_present )
+                person_return_absence_ns_.store( 0uLL, std::memory_order_release );
         }
     }
 
@@ -1231,6 +1261,102 @@ namespace light_ai::app
         commit_bg_arbiter_outcome( st, res );
     }
 
+    void BioRuntimeStage::apply_bg_arbiter_directive( bool& out_wants_proactive,
+                                                      bool& out_is_curiosity ) noexcept
+    {
+        out_wants_proactive = false;
+        out_is_curiosity = false;
+        if ( !last_arbiter_ok_ || last_arbiter_failed_ || last_arbiter_paused_ )
+            return;
+        switch ( last_arbiter_result_.directive )
+        {
+        case core::BgActionDirective::kChannel2:
+            out_wants_proactive = last_arbiter_result_.speech_disinhibited;
+            break;
+        case core::BgActionDirective::kChannel3:
+            bg_task_switch_count_.fetch_add( 1uLL, std::memory_order_release );
+            break;
+        case core::BgActionDirective::kChannel4:
+            bg_pace_curiosity_count_.fetch_add( 1uLL, std::memory_order_release );
+            out_is_curiosity = true;
+            out_wants_proactive = last_arbiter_result_.speech_disinhibited;
+            break;
+        case core::BgActionDirective::kChannel0:
+        case core::BgActionDirective::kChannel1:
+        case core::BgActionDirective::kQuietWatch:
+        case core::BgActionDirective::kNone:
+            break;
+        }
+    }
+
+    void BioRuntimeStage::maybe_push_curator_directive( const uint64_t mono_ns,
+                                                        const ipc::CuratorDirectivePayload& dir ) noexcept
+    {
+        constexpr uint64_t curator_push_heartbeat_ns = 1000000000uLL;
+        if ( !core_ipc_.is_open() || !voice_alive_cached_ )
+            return;
+        const uint32_t v_epoch = ipc::atomic_load_acquire( core_ipc_.shm()->ctrl.voice_epoch );
+        const bool changed = !has_pushed_curator_dir_ || ( v_epoch != last_curator_voice_epoch_ ) ||
+                             ( dir.directive != last_pushed_curator_dir_.directive ) ||
+                             ( dir.tone_tag != last_pushed_curator_dir_.tone_tag ) ||
+                             ( dir.proactive_allowed != last_pushed_curator_dir_.proactive_allowed );
+        const bool hb_due =
+            ( mono_ns >= last_curator_push_ns_ ) && ( ( mono_ns - last_curator_push_ns_ ) >= curator_push_heartbeat_ns );
+        if ( !changed && !hb_due )
+            return;
+        if ( core_ipc_.push_curator_directive( dir ) )
+        {
+            last_pushed_curator_dir_ = dir;
+            last_curator_push_ns_ = mono_ns;
+            last_curator_voice_epoch_ = v_epoch;
+            has_pushed_curator_dir_ = true;
+            curator_directives_pushed_.fetch_add( 1uLL, std::memory_order_release );
+        }
+    }
+
+    void BioRuntimeStage::step_curator_voice_tick( const uint64_t mono_ns ) noexcept
+    {
+        bool wants_proactive = false;
+        bool is_curiosity = false;
+        apply_bg_arbiter_directive( wants_proactive, is_curiosity );
+
+        const uint32_t fsm = last_voice_dialog_fsm_;
+        const bool listening_or_thinking =
+            voice_alive_cached_ &&
+            ( fsm == static_cast<uint32_t>( ipc::DialogFsmState::Listening ) ||
+              fsm == static_cast<uint32_t>( ipc::DialogFsmState::Thinking ) );
+        const bool voice_busy =
+            listening_or_thinking ||
+            ( voice_alive_cached_ && fsm == static_cast<uint32_t>( ipc::DialogFsmState::Speaking ) );
+        if ( voice_busy )
+            last_voice_active_ns_ = mono_ns;
+
+        const double dt_sec = ( last_curator_eval_ns_ > 0uLL && mono_ns > last_curator_eval_ns_ )
+                                  ? std::min( static_cast<double>( mono_ns - last_curator_eval_ns_ ) / 1.0e9, 1.0 )
+                                  : 0.0;
+        last_curator_eval_ns_ = mono_ns;
+
+        const bool frozen = thermal_freeze_idle_.load( std::memory_order_acquire );
+        const biocore::NeuromodulatorState& mods = backend_.neuromodulators();
+        biocore::CuratorInputs cin {};
+        cin.now_ns = mono_ns;
+        cin.bio_phase = frozen ? ipc::BioPhase::DegradedFreeze : static_cast<ipc::BioPhase>( engine_.phase() );
+        cin.human_addressed = listening_or_thinking;
+        cin.wants_proactive_speak = wants_proactive;
+        cin.is_curiosity_candidate = is_curiosity;
+        cin.person_present = person_present_.load( std::memory_order_acquire );
+        cin.person_absence_before_return_ns = person_return_absence_ns_.load( std::memory_order_acquire );
+        cin.vad_silence_ns = ( mono_ns >= last_voice_active_ns_ ) ? ( mono_ns - last_voice_active_ns_ ) : 0uLL;
+        cin.da_level = std::isfinite( mods.da ) ? mods.da : 0.5;
+        cin.ne_level = std::isfinite( mods.ne ) ? mods.ne : 0.5;
+        cin.sht_level = std::isfinite( mods.sht ) ? mods.sht : 0.5;
+        cin.gen_id = static_cast<uint32_t>( std::min<uint64_t>( ckpt_worker_.active_generation_id(), 0xFFFFFFFFuLL ) );
+
+        const ipc::CuratorDirectivePayload dir = backend_.curator().evaluate( cin, dt_sec );
+        last_curator_directive_ = dir;
+        maybe_push_curator_directive( mono_ns, dir );
+    }
+
     std::size_t BioRuntimeStage::read_sanitized_spikes( const uint16_t active_neurons,
                                                         std::array<uint16_t, kMaxSensorySpikes>& out_idx,
                                                         std::array<float, kMaxSensorySpikes>& out_cur ) noexcept
@@ -1552,8 +1678,8 @@ namespace light_ai::app
                                       std::memory_order_release );
             last_speech_disinhibited_.store( false, std::memory_order_release );
         }
-        fill_bg_and_curator_telemetry(
-            backend_, last_arbiter_ok_, last_arbiter_failed_, arbiter_paused, last_arbiter_result_, snap );
+        fill_bg_and_curator_telemetry( backend_, last_arbiter_ok_, last_arbiter_failed_, arbiter_paused,
+                                       last_arbiter_result_, last_curator_directive_, snap );
 
         snap.bion_active_slot = static_cast<uint8_t>( ckpt_worker_.active_slot() );
         if ( engine_.horizon_configured() )
@@ -1624,7 +1750,7 @@ namespace light_ai::app
         std::vector<uint8_t>* const stage_buf = ckpt_worker_.try_acquire_stage_buffer();
         if ( stage_buf == nullptr )
             return;
-        const uint64_t gen_id = next_gen_id_ + 1uLL;
+        const uint64_t gen_id = next_gen_id_.load( std::memory_order_acquire ) + 1uLL;
         const uint64_t remap_seq = remap_prep_seq_atomic_.load( std::memory_order_acquire );
         const uint64_t cap_mono = now_mono_ns();
         const uint64_t ts_utc_ns = now_utc_ns();
@@ -1640,7 +1766,7 @@ namespace light_ai::app
             return;
         }
         last_export_fail_mono_ns_ = 0uLL;
-        next_gen_id_ = gen_id;
+        next_gen_id_.store( gen_id, std::memory_order_release );
         BionCheckpointRequestMeta meta {};
         meta.generation_id = gen_id;
         meta.request_seq = target_req_seq;
@@ -1809,6 +1935,7 @@ namespace light_ai::app
             poll_guard_and_abort_sleep();
             sync_core_ipc_tick( tick_start_ns );
             step_bg_arbiter_tick();
+            step_curator_voice_tick( tick_start_ns );
             bool slow_stdp_due = false;
             const biocore::FastStepConfig step_cfg = make_tick_step_config( tick_start_ns, slow_stdp_due );
             bool step_ok = false;
@@ -1868,8 +1995,38 @@ namespace light_ai::app
         sleep_deferred_rtc_.store( false, std::memory_order_release );
         const Status st = engine_.run_sleep_consolidation( &allow_sleep_after_phase_capture, this );
         if ( !st.ok() )
+        {
             discard_memory_tier1_remap();
+            return st;
+        }
+        stage_live_sleep_tier1_remap();
         return st;
+    }
+
+    void BioRuntimeStage::stage_live_sleep_tier1_remap() noexcept
+    {
+        bool staged_ok = false;
+        {
+            const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+            if ( !memory_bridge_ready_ || memory_bridge_.empty() || memory_remap_staged_ ||
+                 sleep_remap_scratch_.empty() )
+            {
+                return;
+            }
+            const std::size_t pair_count = memory_bridge_[0].collect_live_tier1_attrs(
+                sleep_remap_scratch_.data(), sleep_remap_scratch_.size() );
+            if ( pair_count == 0u )
+                return;
+            const uint64_t base_gen =
+                std::max( next_gen_id_.load( std::memory_order_acquire ), ckpt_worker_.active_generation_id() );
+            const uint64_t target_gen = base_gen + 1uLL;
+            // PR-INT-05a live plumbing: identity-validated live Tier-1 map until sleep emits reassigned attr_ids.
+            staged_ok = stage_memory_tier1_remap_locked(
+                            sleep_remap_scratch_.data(), pair_count, target_gen, 1.0, true )
+                            .ok();
+        }
+        if ( staged_ok && cfg_.guard_required == 0 )
+            request_periodic_checkpoint( true );
     }
 
     Status BioRuntimeStage::run_nightly_sleep_consolidation() noexcept
@@ -1932,12 +2089,12 @@ namespace light_ai::app
         {
             return {};
         }
-        const uint64_t gen_id = std::max( next_gen_id_, ckpt_worker_.active_generation_id() ) + 1uLL;
+        const uint64_t gen_id = std::max( next_gen_id_.load( std::memory_order_acquire ), ckpt_worker_.active_generation_id() ) + 1uLL;
         const uint64_t remap_seq = remap_prep_seq_atomic_.load( std::memory_order_acquire );
         const Status exp_st = engine_.export_bion_v15_locked( gen_id, now_utc_ns(), bion_export_buf_ );
         if ( !exp_st.ok() )
             return exp_st;
-        next_gen_id_ = gen_id;
+        next_gen_id_.store( gen_id, std::memory_order_release );
         BionCheckpointRequestMeta meta {};
         meta.generation_id = gen_id;
         meta.request_seq = 0uLL;
@@ -2027,6 +2184,7 @@ namespace light_ai::app
         }
         staged_remap_ipc_buf_.assign( kMemoryBridgeCapacity, ipc::MemoryRemapEntry {} );
         committed_remap_ipc_buf_.assign( kMemoryBridgeCapacity, ipc::MemoryRemapEntry {} );
+        sleep_remap_scratch_.assign( kMemoryBridgeCapacity, Tier1RemapPair {} );
     }
 
     void BioRuntimeStage::clear_memory_bridge_buffers() noexcept
@@ -2038,6 +2196,8 @@ namespace light_ai::app
         staged_remap_ipc_buf_.swap( empty_staged );
         std::vector<ipc::MemoryRemapEntry> empty_committed {};
         committed_remap_ipc_buf_.swap( empty_committed );
+        std::vector<Tier1RemapPair> empty_scratch {};
+        sleep_remap_scratch_.swap( empty_scratch );
         memory_bridge_ready_ = false;
         staged_remap_count_ = 0u;
         committed_remap_count_ = 0u;
@@ -2100,6 +2260,16 @@ namespace light_ai::app
                                                       const bool sleep_gate_passed ) noexcept
     {
         const std::lock_guard<std::mutex> lk( memory_bridge_mx_ );
+        return stage_memory_tier1_remap_locked(
+            pairs, count, target_bion_gen_id, jaccard_score, sleep_gate_passed );
+    }
+
+    Status BioRuntimeStage::stage_memory_tier1_remap_locked( const Tier1RemapPair* const pairs,
+                                                             const std::size_t count,
+                                                             const uint64_t target_bion_gen_id,
+                                                             const double jaccard_score,
+                                                             const bool sleep_gate_passed ) noexcept
+    {
         if ( !memory_bridge_ready_ || memory_bridge_.empty() )
             return make_status( Errc::Invalid, "bio_runtime: memory bridge not initialized" );
         if ( faulted() || engine_.faulted() )

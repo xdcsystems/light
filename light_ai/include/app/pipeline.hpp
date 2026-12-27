@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 #include "app/analytics_stage.hpp"
@@ -80,6 +81,7 @@ private:
     void step_foa_from_frame( const FrameView& view, int64_t pub_now_us, float frame_luma ) noexcept;
     void encode_and_push_vision_spikes( const FrameView& view, uint64_t capture_mono_ns ) noexcept;
     void note_bio_vision_activity( const FrameView& view, int64_t pub_now_us, float frame_luma, bool luma_valid ) noexcept;
+    void feed_bio_arbiter_and_memory( std::size_t traj_n, bool active, uint64_t cap_ns ) noexcept;
     // The per-step upkeep of idle_perf() and step_done_perf(): watchdog ping, RT fault sample; returns now.
     PerfClock::time_point common_perf() noexcept;
     void step_done_perf( PerfClock::time_point t0 ) noexcept;
@@ -118,6 +120,8 @@ private:
     PerfClock::time_point last_frame_dispatch_ {};
     bool thermal_polled_ = false;
     bool has_dispatched_frame_ = false;
+    std::size_t last_bio_traj_count_ = 0u;
+    bool last_bio_sbf_armed_ = false;
     light_ai::vision::FoaController foa_ {};
     light_ai::vision::VisionSdrEncoder vision_sdr_ {};
     bool foa_enabled_ = false;

@@ -657,4 +657,22 @@ void MemoryIndexBridge::discard_tier1_remap() noexcept
     stage_ = Tier1RemapStage {};
 }
 
+size_t MemoryIndexBridge::collect_live_tier1_attrs( Tier1RemapPair* const out_pairs,
+                                                    const size_t max_pairs ) const noexcept
+{
+    if ( out_pairs == nullptr || max_pairs == 0u || count_ == 0u )
+        return 0u;
+    size_t written = 0u;
+    for ( size_t i = 0u; i < kMemoryBridgeCapacity && written < max_pairs; ++i )
+    {
+        const MemoryBridgeEntry& entry = entries_[i];
+        if ( !entry.occupied || entry.tier1_attr_id == 0u )
+            continue;
+        out_pairs[written].old_attr_id = entry.tier1_attr_id;
+        out_pairs[written].new_attr_id = entry.tier1_attr_id;
+        ++written;
+    }
+    return written;
+}
+
 } // namespace light_ai::app

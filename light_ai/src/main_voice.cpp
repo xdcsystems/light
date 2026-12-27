@@ -110,6 +110,7 @@ void print_usage( std::ostream& os )
        << "  --curiosity-sock <path>   Curiosity AF_UNIX socket (default: /run/light_ai_curiosity/curiosity.sock)\n"
        << "  --kws-threshold <float>   KWS wake trigger score threshold in (0, 1] (default: 0.5)\n"
        << "  --enable-s2s              Enable optional Companion S2S UDP receiver + ALSA playback sink\n"
+       << "  --enable-social-reward    Enable EventSocialReward IPC emission (default: OFF)\n"
        << "  --playback-device <dev>   ALSA playback device for Companion S2S (default: plughw:2,0)\n"
        << "  --s2s-bind <ipv4>         Companion S2S UDP bind IPv4 (default: 127.0.0.1)\n"
        << "  --s2s-port <port>         Companion S2S UDP port 1..65535 (default: 18424)\n"
@@ -302,6 +303,11 @@ VoiceCliStatus parse_cli( int argc, const char* const* argv, VoiceDaemonConfig& 
         if ( arg == "--enable-s2s" )
         {
             cfg.enable_companion_s2s = true;
+            continue;
+        }
+        if ( arg == "--enable-social-reward" )
+        {
+            cfg.enable_social_reward = true;
             continue;
         }
         if ( is_disallowed_s2s_key_arg( arg ) )
@@ -540,6 +546,39 @@ void drain_and_submit_backup_cmd( light_ai::sys::CoreIpcShmClient& core_ipc,
     (void)backup_worker.submit( cmd, now_realtime_epoch_sec() );
 }
 
+void poll_and_dispatch_remap_batch( light_ai::sys::CoreIpcShmClient& core_ipc,
+                                    light_ai::speech::VoiceBackupWorker& backup_worker,
+                                    const uint64_t mono_ns ) noexcept
+{
+    if ( !core_ipc.is_attached() )
+        return;
+    ipc::MemoryRemapMailbox batch {};
+    bool resync_needed = false;
+    if ( core_ipc.try_poll_remap_batch( batch, resync_needed ) )
+        static_cast<void>( backup_worker.submit_remap( batch ) );
+
+    uint64_t ack_gen_id = 0uLL;
+    uint32_t ack_status = 0u;
+    for ( size_t i = 0u; i < light_ai::speech::kVoiceBackupRemapQueueCapacity; ++i )
+    {
+        if ( !backup_worker.take_completed_remap_ack( ack_gen_id, ack_status ) )
+            break;
+        static_cast<void>( core_ipc.ack_remap_batch( mono_ns, ack_gen_id, ack_status ) );
+    }
+}
+
+void maybe_push_social_reward_on_wake( const VoiceDaemonConfig& cfg,
+                                       light_ai::sys::CoreIpcShmClient& core_ipc,
+                                       const uint64_t mono_ns,
+                                       const bool kws_wake ) noexcept
+{
+    if ( !cfg.enable_social_reward || !kws_wake || !core_ipc.is_attached() )
+        return;
+    constexpr int32_t default_social_reward_q16 = 16384;  // +0.25 bounded social reward pulse
+    const ipc::EventSocialReward ev { mono_ns, 0uLL, default_social_reward_q16, 0u };
+    static_cast<void>( core_ipc.push_social_reward( ev ) );
+}
+
 void handle_s2s_rx_poll_error( pollfd& s2s_fd,
                                VoiceS2sContext& s2s,
                                const VoiceLatentContext& latent,
@@ -640,6 +679,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         const CoreIpcVoiceTickState ipc_st = sync_core_ipc_voice_tick(
             cfg, core_ipc, curio, mono_ns, last_attach_try_ns, prev_pause_curiosity, log );
         drain_and_submit_backup_cmd( core_ipc, backup_worker );
+        poll_and_dispatch_remap_batch( core_ipc, backup_worker, mono_ns );
 
         VoiceTickEvents events {};
         if ( ( fds[0].revents & POLLIN ) != 0 )
@@ -659,6 +699,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         if ( core_ipc.is_attached() )
             core_ipc.publish_voice_state(
                 step_ns, resolve_dialog_fsm( npu, s2s, latent ), events.barge_in, events.kws_wake );
+        maybe_push_social_reward_on_wake( cfg, core_ipc, step_ns, events.kws_wake );
         const light_ai::audio::AlsaCaptureStats cap_stats = capture.stats();
         log_aec_sync_telemetry_if_due( s2s, cap_stats, step_ns, last_aec_telemetry_ns, log );
         if ( !cap_stats.running )

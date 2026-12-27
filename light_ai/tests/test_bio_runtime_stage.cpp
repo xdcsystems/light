@@ -52,6 +52,17 @@ namespace light_ai::app
     {
         void pause_arbiter() noexcept { stage.pause_bg_arbiter_state(); }
         void step_arbiter() noexcept { stage.step_bg_arbiter_tick(); }
+        void apply_bg_dir( const core::BgActionDirective dir,
+                           bool& out_wants_proactive,
+                           bool& out_is_curiosity ) noexcept
+        {
+            stage.last_arbiter_ok_ = true;
+            stage.last_arbiter_failed_ = false;
+            stage.last_arbiter_paused_ = false;
+            stage.last_arbiter_result_.directive = dir;
+            stage.last_arbiter_result_.speech_disinhibited = true;
+            stage.apply_bg_arbiter_directive( out_wants_proactive, out_is_curiosity );
+        }
         biocore::FastStepConfig make_step_cfg( const uint64_t mono_ns, bool& out_slow_due ) const noexcept
         {
             return stage.make_tick_step_config( mono_ns, out_slow_due );
@@ -3962,6 +3973,176 @@ namespace
         CHECK( t, !engine.last_run_logged_delta() );
     }
 
+    void check_pr_int_05a_curator_directive_and_bg_consumer( TestRun& t )
+    {
+        // 1. Direct CoreIpcShmHost::push_curator_directive -> Client take_curator_directive roundtrip.
+        const std::string ipc_name = "/light_ai_int05a_ipc_" + std::to_string( ::getpid() );
+        light_ai::sys::CoreIpcShmHost host;
+        light_ai::sys::CoreIpcShmClient client;
+        CHECK( t, host.open( ipc_name, true ).ok() );
+        CHECK( t, client.try_attach( ipc_name ) );
+
+        ipc::CuratorDirectivePayload sent {};
+        sent.ts_mono_ns = 123456789uLL;
+        sent.gen_id = 7u;
+        sent.directive = static_cast<uint8_t>( ipc::ActionDirective::SpeakRespond );
+        sent.tone_tag = 1u;
+        sent.scene_tag = 2u;
+        sent.proactive_allowed = 1u;
+        sent.topic_hash_hint = 0xCAFEuLL;
+        CHECK( t, host.push_curator_directive( sent ) );
+        uint32_t bp = 0u;
+        uint32_t tl = 0u;
+        bool pc = false;
+        bool pv = false;
+        client.poll_core_state( bp, tl, pc, pv );
+        ipc::CuratorDirectivePayload got {};
+        CHECK( t, client.take_curator_directive( got ) );
+        CHECK_EQ( t, got.ts_mono_ns, sent.ts_mono_ns );
+        CHECK_EQ( t, got.gen_id, sent.gen_id );
+        CHECK_EQ( t, static_cast<int>( got.directive ), static_cast<int>( sent.directive ) );
+        CHECK_EQ( t, static_cast<int>( got.tone_tag ), static_cast<int>( sent.tone_tag ) );
+        CHECK_EQ( t, static_cast<int>( got.proactive_allowed ), 1 );
+        CHECK( t, !client.take_curator_directive( got ) );
+        host.close();
+
+        // 2. Live BioRuntimeStage: CuratorVoice evaluate + telemetry + BG consumer (kChannel3 / kChannel4).
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "int05a_live" );
+        const std::string shm_name = "/light_ai_int05a_telem_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_int05a_core_" + std::to_string( ::getpid() );
+        BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, core_ipc_name );
+        cfg.step_ms = 5;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+
+        const auto wait_until_steady = []( const std::chrono::milliseconds timeout,
+                                           const std::chrono::milliseconds poll_interval,
+                                           auto&& pred ) noexcept {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            while ( std::chrono::steady_clock::now() < deadline )
+            {
+                if ( pred() )
+                    return true;
+                std::this_thread::sleep_for( poll_interval );
+            }
+            return pred();
+        };
+        constexpr std::chrono::milliseconds wait_timeout { 5000 };
+        constexpr std::chrono::milliseconds wait_poll { 2 };
+
+        light_ai::sys::CoreIpcShmClient vclient;
+        CHECK( t, vclient.try_attach( core_ipc_name ) );
+        const uint64_t now_ns = test_mono_now_ns();
+        vclient.publish_voice_state( now_ns, static_cast<uint32_t>( ipc::DialogFsmState::Listening ), true, false );
+
+        const std::array<double, biocore::kBgChannelCount> ch3_elig = { 0.05, 0.05, 0.05, 0.95, 0.05 };
+        CHECK( t, stage.note_bg_arbiter_input( ch3_elig, 0.0, 0.0, false, true ) );
+        stage.note_visual_presence( true, now_ns );
+
+        ipc::CuratorDirectivePayload live_dir {};
+        const bool got_directive = wait_until_steady( wait_timeout, wait_poll, [&]() noexcept {
+            vclient.publish_voice_state(
+                test_mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::Listening ), true, false );
+            uint32_t vbp = 0u;
+            uint32_t vtl = 0u;
+            bool vpc = false;
+            bool vpv = false;
+            vclient.poll_core_state( vbp, vtl, vpc, vpv );
+            return vclient.take_curator_directive( live_dir );
+        } );
+        CHECK( t, got_directive );
+        CHECK( t, stage.curator_directives_pushed() >= 1uLL );
+        CHECK_EQ( t, static_cast<int>( live_dir.directive ),
+                  static_cast<int>( ipc::ActionDirective::SpeakRespond ) );
+
+        // Verify TelemetrySnapshotShm carries live curator_directive (wait for post-step telemetry publish).
+        telemetry::TelemetryShmReader reader( shm_name );
+        ipc::TelemetrySnapshotShm snap {};
+        bool attached = false;
+        const bool telem_saw_directive = wait_until_steady( wait_timeout, wait_poll, [&]() noexcept {
+            vclient.publish_voice_state(
+                test_mono_now_ns(), static_cast<uint32_t>( ipc::DialogFsmState::Listening ), true, false );
+            return read_snapshot_retry( reader, test_mono_now_ns(), snap, attached ).ok() && attached &&
+                   ( snap.curator_directive == static_cast<uint8_t>( ipc::ActionDirective::SpeakRespond ) );
+        } );
+        CHECK( t, attached );
+        CHECK( t, telem_saw_directive );
+        CHECK_EQ( t, static_cast<int>( snap.curator_directive ),
+                  static_cast<int>( ipc::ActionDirective::SpeakRespond ) );
+
+        // Drive live BG arbiter + SBF arm/reset on running RT thread.
+        const std::array<double, biocore::kBgChannelCount> ch4_elig = { 0.0, 0.0, 0.0, 0.0, 0.95 };
+        CHECK( t, stage.note_bg_arbiter_input( ch4_elig, 0.0, 0.95, false, false ) );
+        CHECK( t, stage.request_sbf_arm( 300.0, 0.70 ) );
+        CHECK( t, stage.request_sbf_reset() );
+        const bool arbiter_stepped = wait_until_steady(
+            wait_timeout, wait_poll, [&]() noexcept { return stage.bg_arbiter_steps() >= 1uLL; } );
+        CHECK( t, arbiter_stepped );
+
+        CHECK( t, stage.shutdown().ok() );
+
+        // Verify kChannel2 (SpeechGate), kChannel3 (TaskSwitch), and kChannel4 (PaceCuriosity) consumer routing.
+        light_ai::app::BioRuntimeStageTestPeer peer { stage };
+        bool wants_pro = false;
+        bool is_cur = false;
+        peer.apply_bg_dir( core::BgActionDirective::kChannel3, wants_pro, is_cur );
+        CHECK_EQ( t, stage.bg_task_switch_count(), 1uLL );
+        CHECK( t, !wants_pro );
+        CHECK( t, !is_cur );
+        peer.apply_bg_dir( core::BgActionDirective::kChannel4, wants_pro, is_cur );
+        CHECK_EQ( t, stage.bg_pace_curiosity_count(), 1uLL );
+        CHECK( t, wants_pro );
+        CHECK( t, is_cur );
+        peer.apply_bg_dir( core::BgActionDirective::kChannel2, wants_pro, is_cur );
+        CHECK( t, wants_pro );
+        CHECK( t, !is_cur );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    void check_pr_int_05a_live_sleep_tier1_remap( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "int05a_remap" );
+        const std::string shm_name = "/light_ai_int05a_remap_telem_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_int05a_remap_ipc_" + std::to_string( ::getpid() );
+        BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, core_ipc_name );
+        cfg.step_ms = 5;
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+
+        light_ai::app::MemoryBridgeEntry evicted {};
+        bool did_evict = false;
+        CHECK( t, stage.register_memory_episode(
+                      make_test_bridge_entry( 0x105A0001uLL, 42u, 101LL, 1u,
+                                              light_ai::app::kMemoryModalityVision, false ),
+                      evicted, did_evict ).ok() );
+        CHECK_EQ( t, stage.memory_bridge_size(), static_cast<std::size_t>( 1u ) );
+
+        // Nightly sleep consolidation auto-stages Tier-1 remap for live episodes and requests checkpoint.
+        CHECK( t, stage.run_nightly_sleep_consolidation_at( 1770000000LL ).ok() );
+        const auto remap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( 5000 );
+        while ( stage.memory_remap_commits() == 0uLL && std::chrono::steady_clock::now() < remap_deadline )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+        CHECK( t, stage.memory_remap_commits() >= 1uLL );
+        CHECK( t, stage.memory_bridge_last_committed_gen() >= 1uLL );
+
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -4019,5 +4200,7 @@ void test_bio_runtime_stage( TestRun& t )
     check_guard_nb4_safe_hold_during_sleep_preserves_weights( t );
     check_guard_p2b_weight_stats_sleep_concurrent_tsan( t );
     check_guard_p2b_try_snapshot_and_sleep_recheck( t );
+    check_pr_int_05a_curator_directive_and_bg_consumer( t );
+    check_pr_int_05a_live_sleep_tier1_remap( t );
 }
 

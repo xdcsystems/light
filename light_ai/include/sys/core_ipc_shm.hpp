@@ -63,6 +63,9 @@ namespace light_ai::sys
         // Enqueues a CmdConsolidateEpisodes message into the lock-free core_to_voice ring.
         bool push_consolidate_episodes( const ipc::CmdConsolidateEpisodes& cmd ) noexcept;
 
+        // Enqueues a CuratorDirectivePayload message into the lock-free core_to_voice ring.
+        bool push_curator_directive( const ipc::CuratorDirectivePayload& dir ) noexcept;
+
         // Publishes a versioned Tier 1 remap batch via SeqlockBox + CL2 generation/seq + MemoryRemapReady event.
         Status publish_remap_batch( uint64_t mono_ns,
                                     uint64_t bion_generation_id,
@@ -135,6 +138,9 @@ namespace light_ai::sys
 
         // Records remap ack in CL1 and pushes VoiceToCoreType::RemapAck into voice_to_core ring.
         Status ack_remap_batch( uint64_t mono_ns, uint64_t acked_gen_id, uint32_t status_code ) noexcept;
+
+        // Non-blocking push of EventSocialReward into voice_to_core ring.
+        bool push_social_reward( const ipc::EventSocialReward& ev ) noexcept;
 
         bool is_attached() const noexcept { return shm_ != nullptr; }
         ipc::CoreIpcShm* shm() noexcept { return shm_; }

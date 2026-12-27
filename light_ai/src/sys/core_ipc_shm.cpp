@@ -496,6 +496,14 @@ namespace light_ai::sys
                                    static_cast<uint16_t>( ipc::CoreToVoiceType::CmdConsolidateEpisodes ), cmd );
     }
 
+    bool CoreIpcShmHost::push_curator_directive( const ipc::CuratorDirectivePayload& dir ) noexcept
+    {
+        if ( shm_ == nullptr )
+            return false;
+        return ipc::ring_try_push( shm_->core_to_voice,
+                                   static_cast<uint16_t>( ipc::CoreToVoiceType::CuratorDirective ), dir );
+    }
+
     Status CoreIpcShmHost::publish_remap_batch( const uint64_t mono_ns,
                                                 const uint64_t bion_generation_id,
                                                 const ipc::MemoryRemapEntry* const entries,
@@ -880,5 +888,15 @@ namespace light_ai::sys
             static_cast<uint16_t>( ipc::VoiceToCoreType::RemapAck ),
             ack ) );
         return {};
+    }
+
+    bool CoreIpcShmClient::push_social_reward( const ipc::EventSocialReward& ev ) noexcept
+    {
+        if ( shm_ == nullptr || ev.ts_mono_ns == 0uLL )
+            return false;
+        return ipc::ring_try_push(
+            shm_->voice_to_core,
+            static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ),
+            ev );
     }
 }  // namespace light_ai::sys

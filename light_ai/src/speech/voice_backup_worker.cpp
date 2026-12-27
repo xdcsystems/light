@@ -2,6 +2,7 @@
 // src/speech/voice_backup_worker.cpp
 // Low-priority non-RT worker thread for paired eMMC backup (.bion + episodic.db) in light-ai-voice.
 
+#include <array>
 #include <cerrno>
 #include <exception>
 #include <mutex>
@@ -96,6 +97,12 @@ Status VoiceBackupWorker::start( const VoiceBackupWorkerConfig& cfg, const Log& 
     has_pending_ = false;
     pending_cmd_ = {};
     pending_epoch_sec_ = 0;
+    remap_queue_ = {};
+    remap_queue_count_ = 0u;
+    remap_ack_queue_ = {};
+    remap_ack_count_ = 0u;
+    remap_overflows_.store( 0u, std::memory_order_relaxed );
+    remap_resync_needed_.store( false, std::memory_order_release );
     started_ = true;
     lk.unlock();
 
@@ -129,6 +136,8 @@ void VoiceBackupWorker::stop() noexcept
     const std::unique_lock<platform::PiMutex> lk( mu_ );
     started_ = false;
     has_pending_ = false;
+    remap_queue_count_ = 0u;
+    remap_ack_count_ = 0u;
     log_ = nullptr;
 }
 
@@ -160,7 +169,106 @@ VoiceBackupWorkerStats VoiceBackupWorker::stats() const noexcept
     out.completed = completed_.load( std::memory_order_acquire );
     out.failed = failed_.load( std::memory_order_relaxed );
     out.last_completed_gen = last_completed_gen_.load( std::memory_order_relaxed );
+    out.remap_submitted = remap_submitted_.load( std::memory_order_relaxed );
+    out.remap_coalesced = remap_coalesced_.load( std::memory_order_relaxed );
+    out.remap_completed = remap_completed_.load( std::memory_order_acquire );
+    out.remap_failed = remap_failed_.load( std::memory_order_relaxed );
+    out.remap_overflows = remap_overflows_.load( std::memory_order_relaxed );
+    out.last_remapped_gen = last_remapped_gen_.load( std::memory_order_relaxed );
+    out.remap_resync_needed = remap_resync_needed_.load( std::memory_order_acquire );
     return out;
+}
+
+bool VoiceBackupWorker::submit_remap( const ipc::MemoryRemapMailbox& batch ) noexcept
+{
+    if ( batch.bion_generation_id == 0uLL || batch.entry_count > ipc::kMemoryRemapMaxEntries )
+    {
+        return false;
+    }
+    std::unique_lock<platform::PiMutex> lk( mu_ );
+    if ( !started_ || stop_requested_ )
+    {
+        return false;
+    }
+    for ( size_t i = 0u; i < remap_queue_count_; ++i )
+    {
+        if ( remap_queue_[i].bion_generation_id == batch.bion_generation_id )
+        {
+            remap_queue_[i] = batch;
+            remap_coalesced_.fetch_add( 1u, std::memory_order_relaxed );
+            remap_submitted_.fetch_add( 1u, std::memory_order_relaxed );
+            lk.unlock();
+            cv_.notify_one();
+            return true;
+        }
+    }
+    if ( remap_queue_count_ >= kVoiceBackupRemapQueueCapacity )
+    {
+        remap_overflows_.fetch_add( 1u, std::memory_order_relaxed );
+        remap_resync_needed_.store( true, std::memory_order_release );
+        return false;
+    }
+    size_t insert_pos = remap_queue_count_;
+    while ( insert_pos > 0u && remap_queue_[insert_pos - 1u].bion_generation_id > batch.bion_generation_id )
+    {
+        remap_queue_[insert_pos] = remap_queue_[insert_pos - 1u];
+        --insert_pos;
+    }
+    remap_queue_[insert_pos] = batch;
+    ++remap_queue_count_;
+    remap_submitted_.fetch_add( 1u, std::memory_order_relaxed );
+    lk.unlock();
+    cv_.notify_one();
+    return true;
+}
+
+bool VoiceBackupWorker::take_completed_remap_ack( uint64_t& out_gen_id, uint32_t& out_status_code ) noexcept
+{
+    const std::unique_lock<platform::PiMutex> lk( mu_ );
+    if ( remap_ack_count_ == 0u )
+    {
+        return false;
+    }
+    out_gen_id = remap_ack_queue_[0].gen_id;
+    out_status_code = remap_ack_queue_[0].status_code;
+    for ( size_t i = 1u; i < remap_ack_count_; ++i )
+    {
+        remap_ack_queue_[i - 1u] = remap_ack_queue_[i];
+    }
+    --remap_ack_count_;
+    remap_ack_queue_[remap_ack_count_] = VoiceRemapAckEntry {};
+    return true;
+}
+
+bool VoiceBackupWorker::pop_next_remap_locked( ipc::MemoryRemapMailbox& out_batch ) noexcept
+{
+    if ( remap_queue_count_ == 0u )
+    {
+        return false;
+    }
+    out_batch = remap_queue_[0];
+    for ( size_t i = 1u; i < remap_queue_count_; ++i )
+    {
+        remap_queue_[i - 1u] = remap_queue_[i];
+    }
+    --remap_queue_count_;
+    remap_queue_[remap_queue_count_] = ipc::MemoryRemapMailbox {};
+    return true;
+}
+
+void VoiceBackupWorker::push_remap_ack_locked( const uint64_t gen_id, const uint32_t status_code ) noexcept
+{
+    if ( remap_ack_count_ >= kVoiceBackupRemapQueueCapacity )
+    {
+        for ( size_t i = 1u; i < remap_ack_count_; ++i )
+        {
+            remap_ack_queue_[i - 1u] = remap_ack_queue_[i];
+        }
+        --remap_ack_count_;
+        remap_resync_needed_.store( true, std::memory_order_release );
+    }
+    remap_ack_queue_[remap_ack_count_] = VoiceRemapAckEntry { gen_id, status_code };
+    ++remap_ack_count_;
 }
 
 bool VoiceBackupWorker::running() const noexcept
@@ -261,6 +369,40 @@ void VoiceBackupWorker::run_one( const ipc::CmdConsolidateEpisodes& cmd, const i
     log_warn_status_safe( log_, "light-ai-voice: paired eMMC backup gen=", cmd.bion_generation_id, st );
 }
 
+void VoiceBackupWorker::run_one_remap( const ipc::MemoryRemapMailbox& batch ) noexcept
+{
+    if ( !open_worker_store() )
+    {
+        remap_failed_.fetch_add( 1u, std::memory_order_relaxed );
+        remap_resync_needed_.store( true, std::memory_order_release );
+        const std::unique_lock<platform::PiMutex> lk( mu_ );
+        push_remap_ack_locked( batch.bion_generation_id, 1u );
+        return;
+    }
+    std::array<Tier1RemapPair, ipc::kMemoryRemapMaxEntries> pairs {};
+    const size_t count = static_cast<size_t>( batch.entry_count );
+    for ( size_t i = 0u; i < count; ++i )
+    {
+        pairs[i].old_attr_id = batch.entries[i].old_attr_id;
+        pairs[i].new_attr_id = batch.entries[i].new_attr_id;
+    }
+    bool applied = false;
+    const Status st = store_.apply_tier1_remap_batch( batch.bion_generation_id, pairs.data(), count, applied );
+    {
+        const std::unique_lock<platform::PiMutex> lk( mu_ );
+        push_remap_ack_locked( batch.bion_generation_id, st.ok() ? 0u : 1u );
+    }
+    if ( st.ok() )
+    {
+        last_remapped_gen_.store( batch.bion_generation_id, std::memory_order_relaxed );
+        remap_completed_.fetch_add( 1u, std::memory_order_release );
+        return;
+    }
+    remap_resync_needed_.store( true, std::memory_order_release );
+    remap_failed_.fetch_add( 1u, std::memory_order_relaxed );
+    log_warn_status_safe( log_, "light-ai-voice: Tier-1 remap batch gen=", batch.bion_generation_id, st );
+}
+
 void VoiceBackupWorker::worker_main() noexcept
 {
     apply_low_priority();
@@ -271,21 +413,40 @@ void VoiceBackupWorker::worker_main() noexcept
     bool keep_running = true;
     while ( keep_running )
     {
+        bool do_backup = false;
+        bool do_remap = false;
         ipc::CmdConsolidateEpisodes cmd {};
         int64_t epoch_sec = 0;
+        ipc::MemoryRemapMailbox remap_batch {};
         {
             std::unique_lock<platform::PiMutex> lk( mu_ );
-            cv_.wait( lk, [this]() { return stop_requested_ || has_pending_; } );
+            cv_.wait( lk, [this]() { return stop_requested_ || has_pending_ || ( remap_queue_count_ > 0u ); } );
             if ( stop_requested_ )
             {
                 keep_running = false;
                 continue;
             }
-            cmd = pending_cmd_;
-            epoch_sec = pending_epoch_sec_;
-            has_pending_ = false;
+            if ( pop_next_remap_locked( remap_batch ) )
+            {
+                do_remap = true;
+            }
+            if ( !do_remap && has_pending_ )
+            {
+                cmd = pending_cmd_;
+                epoch_sec = pending_epoch_sec_;
+                has_pending_ = false;
+                do_backup = true;
+            }
         }
-        run_one( cmd, epoch_sec );
+        if ( do_remap )
+        {
+            run_one_remap( remap_batch );
+            continue;
+        }
+        if ( do_backup )
+        {
+            run_one( cmd, epoch_sec );
+        }
     }
     store_.close();
 }

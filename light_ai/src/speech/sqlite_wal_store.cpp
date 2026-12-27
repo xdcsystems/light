@@ -320,6 +320,112 @@ Status read_schema_meta_u64( const SqliteLibHandle& lib, void* const db, const c
     return Status {};
 }
 
+Status write_schema_meta_u64( const SqliteLibHandle& lib,
+                              void* const db,
+                              const char* const key,
+                              const uint64_t val ) noexcept
+{
+    if ( db == nullptr || key == nullptr || lib.prepare_v2 == nullptr || lib.bind_text == nullptr ||
+         lib.step == nullptr )
+    {
+        return make_status( Errc::Invalid, "sqlite_write_schema_meta_invalid" );
+    }
+    std::array<char, 32> buf {};
+    const auto conv = std::to_chars( buf.data(), buf.data() + buf.size(), val );
+    if ( conv.ec != std::errc {} )
+    {
+        return make_status( Errc::Failed, "sqlite_write_schema_meta_fmt" );
+    }
+    constexpr const char* sql = "INSERT OR REPLACE INTO schema_meta(key, value) VALUES(?1, ?2);";
+    void* raw_stmt = nullptr;
+    const int prep_rc = lib.prepare_v2( db, sql, -1, &raw_stmt, nullptr );
+    if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
+    {
+        return sdk_status( Errc::Failed, "sqlite_prepare_write_meta", prep_rc );
+    }
+    const SqliteStmtGuard guard( lib, raw_stmt );
+    const std::string_view val_view( buf.data(), static_cast<size_t>( conv.ptr - buf.data() ) );
+    const bool bound = bind_str_param( lib, guard.get(), 1, key ) && bind_str_param( lib, guard.get(), 2, val_view );
+    if ( !bound )
+    {
+        return make_status( Errc::Failed, "sqlite_bind_write_meta_failed" );
+    }
+    const int step_rc = lib.step( guard.get() );
+    if ( step_rc != kSqliteDone )
+    {
+        return sdk_status( Errc::Failed, "sqlite_step_write_meta", step_rc );
+    }
+    return Status {};
+}
+
+bool sqlite_table_exists( const SqliteLibHandle& lib, void* const db, const char* const table_name ) noexcept
+{
+    if ( db == nullptr || table_name == nullptr || lib.prepare_v2 == nullptr || lib.bind_text == nullptr ||
+         lib.step == nullptr )
+    {
+        return false;
+    }
+    constexpr const char* sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;";
+    void* raw_stmt = nullptr;
+    if ( lib.prepare_v2( db, sql, -1, &raw_stmt, nullptr ) != kSqliteOk || raw_stmt == nullptr )
+    {
+        return false;
+    }
+    const SqliteStmtGuard guard( lib, raw_stmt );
+    if ( lib.bind_text( guard.get(), 1, table_name, -1, sqlite_transient_dtor() ) != kSqliteOk )
+    {
+        return false;
+    }
+    return lib.step( guard.get() ) == kSqliteRow;
+}
+
+Status validate_tier1_remap_pairs( const Tier1RemapPair* const pairs, const size_t pair_count ) noexcept
+{
+    if ( pair_count > 0u && pairs == nullptr )
+    {
+        return make_status( Errc::Invalid, "sqlite_remap_null_pairs" );
+    }
+    for ( size_t i = 0u; i < pair_count; ++i )
+    {
+        if ( pairs[i].old_attr_id > kMaxTier1AttractorId || pairs[i].new_attr_id > kMaxTier1AttractorId )
+        {
+            return make_status( Errc::Invalid, "sqlite_remap_attr_out_of_range" );
+        }
+    }
+    return Status {};
+}
+
+Status populate_temp_remap_table( const SqliteLibHandle& lib,
+                                  void* const db,
+                                  const Tier1RemapPair* const pairs,
+                                  const size_t pair_count ) noexcept
+{
+    constexpr const char* insert_sql = "INSERT INTO _tier1_remap_map(old_id, new_id) VALUES(?1, ?2);";
+    for ( size_t i = 0u; i < pair_count; ++i )
+    {
+        void* raw_row = nullptr;
+        const int row_prep = lib.prepare_v2( db, insert_sql, -1, &raw_row, nullptr );
+        if ( row_prep != kSqliteOk || raw_row == nullptr )
+        {
+            return sdk_status( Errc::Failed, "sqlite_prepare_remap_row", row_prep );
+        }
+        const SqliteStmtGuard row_guard( lib, raw_row );
+        const bool bound =
+            lib.bind_int64( row_guard.get(), 1, static_cast<int64_t>( pairs[i].old_attr_id ) ) == kSqliteOk &&
+            lib.bind_int64( row_guard.get(), 2, static_cast<int64_t>( pairs[i].new_attr_id ) ) == kSqliteOk;
+        if ( !bound )
+        {
+            return make_status( Errc::Failed, "sqlite_bind_remap_row" );
+        }
+        const int step_rc = lib.step( row_guard.get() );
+        if ( step_rc != kSqliteDone )
+        {
+            return make_status( Errc::Invalid, "sqlite_remap_duplicate_or_insert_failed" );
+        }
+    }
+    return Status {};
+}
+
 bool write_schema_meta_pair_u64( const SqliteLibHandle& lib,
                                  void* const db,
                                  const char* const key_a,
@@ -1522,6 +1628,158 @@ Status SqliteWalStore::promote_knowledge_trust( const int64_t fact_id,
     }
     persist_wal_budget_meta();
     return commit_st;
+}
+
+Status SqliteWalStore::apply_remap_tables_tx( const Tier1RemapPair* const pairs,
+                                              const size_t pair_count,
+                                              const uint64_t bion_generation_id ) noexcept
+{
+    Status st = exec_simple_sql(
+        "CREATE TEMP TABLE IF NOT EXISTS _tier1_remap_map "
+        "(old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL); "
+        "DELETE FROM _tier1_remap_map;" );
+    if ( st.ok() && pair_count > 0u )
+    {
+        st = populate_temp_remap_table( lib_, db_, pairs, pair_count );
+    }
+    if ( st.ok() && pair_count > 0u && sqlite_table_exists( lib_, db_, "episodes" ) )
+    {
+        st = exec_simple_sql(
+            "UPDATE episodes SET tier1_attr_id = "
+            "(SELECT new_id FROM _tier1_remap_map WHERE old_id = episodes.tier1_attr_id) "
+            "WHERE tier1_attr_id IN (SELECT old_id FROM _tier1_remap_map);" );
+    }
+    if ( st.ok() && pair_count > 0u && sqlite_table_exists( lib_, db_, "knowledge_facts" ) )
+    {
+        st = exec_simple_sql(
+            "UPDATE knowledge_facts SET tier1_attr_id = "
+            "(SELECT new_id FROM _tier1_remap_map WHERE old_id = knowledge_facts.tier1_attr_id) "
+            "WHERE tier1_attr_id IN (SELECT old_id FROM _tier1_remap_map);" );
+    }
+    if ( st.ok() && pair_count > 0u && sqlite_table_exists( lib_, db_, "attractor_links" ) )
+    {
+        st = exec_simple_sql(
+            "CREATE TEMP TABLE IF NOT EXISTS _tier1_remap_links "
+            "(tier0_key INTEGER NOT NULL, tier1_attr_id INTEGER NOT NULL, "
+            "fact_id INTEGER NOT NULL, weight_sum INTEGER NOT NULL, "
+            "PRIMARY KEY (tier0_key, tier1_attr_id, fact_id)); "
+            "DELETE FROM _tier1_remap_links; "
+            "INSERT INTO _tier1_remap_links(tier0_key, tier1_attr_id, fact_id, weight_sum) "
+            "SELECT al.tier0_key, m.new_id, al.fact_id, SUM(al.weight_q15) "
+            "FROM attractor_links AS al "
+            "INNER JOIN _tier1_remap_map AS m ON m.old_id = al.tier1_attr_id "
+            "GROUP BY al.tier0_key, m.new_id, al.fact_id; "
+            "DELETE FROM attractor_links "
+            "WHERE tier1_attr_id IN (SELECT old_id FROM _tier1_remap_map); "
+            "INSERT INTO attractor_links(tier0_key, tier1_attr_id, fact_id, weight_q15) "
+            "SELECT r.tier0_key, r.tier1_attr_id, r.fact_id, MAX(-32768, MIN(32767, r.weight_sum)) "
+            "FROM _tier1_remap_links AS r WHERE 1 "
+            "ON CONFLICT(tier0_key, tier1_attr_id, fact_id) DO UPDATE SET "
+            "weight_q15 = MAX(-32768, MIN(32767, attractor_links.weight_q15 + "
+            "(SELECT r2.weight_sum FROM _tier1_remap_links AS r2 "
+            "WHERE r2.tier0_key = attractor_links.tier0_key "
+            "AND r2.tier1_attr_id = attractor_links.tier1_attr_id "
+            "AND r2.fact_id = attractor_links.fact_id))); "
+            "DELETE FROM _tier1_remap_links;" );
+    }
+    if ( st.ok() )
+    {
+        st = write_schema_meta_u64( lib_, db_, kMetaLastRemapBionGenId, bion_generation_id );
+    }
+    if ( st.ok() )
+    {
+        st = exec_simple_sql( "DELETE FROM _tier1_remap_map;" );
+    }
+    return st;
+}
+
+Status SqliteWalStore::apply_tier1_remap_batch( const uint64_t bion_generation_id,
+                                                const Tier1RemapPair* const pairs,
+                                                const size_t pair_count,
+                                                bool& out_applied ) noexcept
+{
+    out_applied = false;
+    if ( db_ == nullptr || bion_generation_id == 0uLL )
+    {
+        return make_status( Errc::Invalid, "sqlite_remap_invalid_args" );
+    }
+    const Status val_st = validate_tier1_remap_pairs( pairs, pair_count );
+    if ( !val_st.ok() )
+    {
+        return val_st;
+    }
+    const Status budget_st = check_wal_budget();
+    if ( !budget_st.ok() )
+    {
+        return budget_st;
+    }
+    uint64_t prev_gen = 0uLL;
+    if ( read_schema_meta_u64( lib_, db_, kMetaLastRemapBionGenId, prev_gen ).ok() &&
+         prev_gen >= bion_generation_id )
+    {
+        return Status {};
+    }
+
+    const Status tx_st = begin_transaction();
+    if ( !tx_st.ok() )
+    {
+        return tx_st;
+    }
+    Status op_st = apply_remap_tables_tx( pairs, pair_count, bion_generation_id );
+    if ( !op_st.ok() )
+    {
+        (void)rollback_transaction();
+        return op_st;
+    }
+    const Status cmt_st = commit_transaction();
+    if ( !cmt_st.ok() )
+    {
+        (void)rollback_transaction();
+        return cmt_st;
+    }
+    persist_wal_budget_meta();
+    out_applied = true;
+    return Status {};
+}
+
+Status SqliteWalStore::query_attractor_link_weight( const uint64_t tier0_key,
+                                                    const uint32_t tier1_attr_id,
+                                                    const int64_t fact_id,
+                                                    int32_t& out_weight_q15 ) noexcept
+{
+    out_weight_q15 = 0;
+    if ( db_ == nullptr || tier1_attr_id > kMaxTier1AttractorId || fact_id <= 0 )
+    {
+        return make_status( Errc::Invalid, "sqlite_query_attractor_link_invalid" );
+    }
+    constexpr const char* sql =
+        "SELECT weight_q15 FROM attractor_links "
+        "WHERE tier0_key = ?1 AND tier1_attr_id = ?2 AND fact_id = ?3 LIMIT 1;";
+    void* raw_stmt = nullptr;
+    const int prep_rc = lib_.prepare_v2( db_, sql, -1, &raw_stmt, nullptr );
+    if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
+    {
+        return sdk_status( Errc::Failed, "sqlite_prepare_query_attractor_link", prep_rc );
+    }
+    const SqliteStmtGuard guard( lib_, raw_stmt );
+    const bool bound = lib_.bind_int64( guard.get(), 1, core::bit_cast<int64_t>( tier0_key ) ) == kSqliteOk &&
+                       lib_.bind_int64( guard.get(), 2, static_cast<int64_t>( tier1_attr_id ) ) == kSqliteOk &&
+                       lib_.bind_int64( guard.get(), 3, fact_id ) == kSqliteOk;
+    if ( !bound )
+    {
+        return make_status( Errc::Failed, "sqlite_bind_query_attractor_link" );
+    }
+    const int step_rc = lib_.step( guard.get() );
+    if ( step_rc == kSqliteRow )
+    {
+        out_weight_q15 = static_cast<int32_t>( lib_.column_int64( guard.get(), 0 ) );
+        return Status {};
+    }
+    if ( step_rc == kSqliteDone )
+    {
+        return make_status( Errc::Absent, "sqlite_attractor_link_not_found" );
+    }
+    return sdk_status( Errc::Failed, "sqlite_step_query_attractor_link", step_rc );
 }
 
 } // namespace light_ai::speech

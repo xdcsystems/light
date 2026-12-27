@@ -189,6 +189,7 @@ namespace light_ai::app
         bool request_sbf_arm( double target_ms,
                               double coincidence_threshold = biocore::kSbfDefaultCoincidenceThreshold ) noexcept;
         bool request_sbf_reset() noexcept;
+        void note_visual_presence( bool person_present, uint64_t mono_ns ) noexcept;
 
         // Lock-free RSS handoff sampled off the RT thread (e.g. Pipeline::poll_thermal_if_due).
         void set_rss_kib( uint32_t kib ) noexcept { rss_kib_.store( kib, std::memory_order_release ); }
@@ -291,6 +292,18 @@ namespace light_ai::app
         {
             return last_sbf_coincidence_.load( std::memory_order_acquire );
         }
+        uint64_t bg_task_switch_count() const noexcept
+        {
+            return bg_task_switch_count_.load( std::memory_order_acquire );
+        }
+        uint64_t bg_pace_curiosity_count() const noexcept
+        {
+            return bg_pace_curiosity_count_.load( std::memory_order_acquire );
+        }
+        uint64_t curator_directives_pushed() const noexcept
+        {
+            return curator_directives_pushed_.load( std::memory_order_acquire );
+        }
         bion::BionFormatTag active_bion_format() const noexcept { return active_bion_format_; }
         // Thread-safe atomic accessors backed by BionCheckpointWorker (ab_writer_ owned exclusively by worker).
         biocore::BionSlotId active_bion_slot() const noexcept { return ckpt_worker_.active_slot(); }
@@ -392,6 +405,17 @@ namespace light_ai::app
         void pause_bg_arbiter_state() noexcept;
         void commit_bg_arbiter_outcome( const Status& st, const biocore::BgArbiterStepResult& res ) noexcept;
         void step_bg_arbiter_tick() noexcept;
+        void apply_bg_arbiter_directive( bool& out_wants_proactive,
+                                         bool& out_is_curiosity ) noexcept;
+        void maybe_push_curator_directive( uint64_t mono_ns,
+                                           const ipc::CuratorDirectivePayload& dir ) noexcept;
+        void step_curator_voice_tick( uint64_t mono_ns ) noexcept;
+        Status stage_memory_tier1_remap_locked( const Tier1RemapPair* pairs,
+                                                std::size_t count,
+                                                uint64_t target_bion_gen_id,
+                                                double jaccard_score,
+                                                bool sleep_gate_passed ) noexcept;
+        void stage_live_sleep_tier1_remap() noexcept;
         void fill_thermal_snapshot( ipc::TelemetrySnapshotShm& snap ) noexcept;
         void fill_ipc_and_vision_snapshot( ipc::TelemetrySnapshotShm& snap,
                                            uint64_t mono_ns,
@@ -491,7 +515,7 @@ namespace light_ai::app
         std::atomic<bool> periodic_ckpt_backup_req_ { false };
         std::atomic<bool> periodic_retry_needed_ { false };
         uint64_t last_submitted_periodic_seq_ = 0uLL;
-        uint64_t next_gen_id_ = 0uLL;
+        std::atomic<uint64_t> next_gen_id_ { 0uLL };
         std::atomic<uint64_t> periodic_ckpt_count_ { 0uLL };
         uint64_t last_periodic_ckpt_ns_ = 0uLL;
         std::atomic<int64_t> last_sleep_day_id_ { -1LL };
@@ -501,6 +525,7 @@ namespace light_ai::app
         std::vector<MemoryIndexBridge> memory_bridge_ {};
         std::vector<ipc::MemoryRemapEntry> staged_remap_ipc_buf_ {};
         std::vector<ipc::MemoryRemapEntry> committed_remap_ipc_buf_ {};
+        std::vector<Tier1RemapPair> sleep_remap_scratch_ {};
         uint32_t staged_remap_count_ = 0u;
         uint32_t committed_remap_count_ = 0u;
         uint64_t committed_remap_gen_id_ = 0uLL;
@@ -520,6 +545,19 @@ namespace light_ai::app
         std::atomic<uint64_t> guard_session_id_ { 0uLL };
         std::atomic<bool> guard_arming_ { false };
         ::sys::BioRateMonitor rate_monitor_ {};
+        std::atomic<bool> person_present_ { false };
+        std::atomic<uint64_t> last_person_seen_ns_ { 0uLL };
+        std::atomic<uint64_t> person_return_absence_ns_ { 0uLL };
+        std::atomic<uint64_t> bg_task_switch_count_ { 0uLL };
+        std::atomic<uint64_t> bg_pace_curiosity_count_ { 0uLL };
+        std::atomic<uint64_t> curator_directives_pushed_ { 0uLL };
+        ipc::CuratorDirectivePayload last_curator_directive_ {};
+        ipc::CuratorDirectivePayload last_pushed_curator_dir_ {};
+        uint64_t last_curator_eval_ns_ = 0uLL;
+        uint64_t last_curator_push_ns_ = 0uLL;
+        uint64_t last_voice_active_ns_ = 0uLL;
+        uint32_t last_curator_voice_epoch_ = 0u;
+        bool has_pushed_curator_dir_ = false;
         ::sys::BioRateOutcome last_rate_outcome_ {};
         std::atomic<bool> rate_stop_flag_ { false };
         std::atomic<uint32_t> rate_stop_reason_ { 0u };
