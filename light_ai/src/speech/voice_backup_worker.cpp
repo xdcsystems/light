@@ -99,6 +99,7 @@ Status VoiceBackupWorker::start( const VoiceBackupWorkerConfig& cfg, const Log& 
     pending_epoch_sec_ = 0;
     remap_queue_ = {};
     remap_queue_count_ = 0u;
+    remap_stalled_ = false;
     remap_ack_queue_ = {};
     remap_ack_count_ = 0u;
     remap_overflows_.store( 0u, std::memory_order_relaxed );
@@ -155,6 +156,7 @@ bool VoiceBackupWorker::submit( const ipc::CmdConsolidateEpisodes& cmd, const in
     pending_cmd_ = cmd;
     pending_epoch_sec_ = epoch_sec;
     has_pending_ = true;
+    remap_stalled_ = false;
     submitted_.fetch_add( 1u, std::memory_order_relaxed );
     lk.unlock();
     cv_.notify_one();
@@ -190,6 +192,7 @@ bool VoiceBackupWorker::submit_remap( const ipc::MemoryRemapMailbox& batch ) noe
     {
         return false;
     }
+    remap_stalled_ = false;
     for ( size_t i = 0u; i < remap_queue_count_; ++i )
     {
         if ( remap_queue_[i].bion_generation_id == batch.bion_generation_id )
@@ -204,6 +207,8 @@ bool VoiceBackupWorker::submit_remap( const ipc::MemoryRemapMailbox& batch ) noe
     }
     if ( remap_queue_count_ >= kVoiceBackupRemapQueueCapacity )
     {
+        lk.unlock();
+        cv_.notify_one();
         remap_overflows_.fetch_add( 1u, std::memory_order_relaxed );
         remap_resync_needed_.store( true, std::memory_order_release );
         return false;
@@ -240,20 +245,22 @@ bool VoiceBackupWorker::take_completed_remap_ack( uint64_t& out_gen_id, uint32_t
     return true;
 }
 
-bool VoiceBackupWorker::pop_next_remap_locked( ipc::MemoryRemapMailbox& out_batch ) noexcept
+void VoiceBackupWorker::remove_remap_locked( const uint64_t gen_id ) noexcept
 {
-    if ( remap_queue_count_ == 0u )
+    size_t kept = 0u;
+    for ( size_t i = 0u; i < remap_queue_count_; ++i )
     {
-        return false;
+        if ( remap_queue_[i].bion_generation_id == gen_id )
+        {
+            continue;
+        }
+        if ( kept != i )
+        {
+            remap_queue_[kept] = remap_queue_[i];
+        }
+        ++kept;
     }
-    out_batch = remap_queue_[0];
-    for ( size_t i = 1u; i < remap_queue_count_; ++i )
-    {
-        remap_queue_[i - 1u] = remap_queue_[i];
-    }
-    --remap_queue_count_;
-    remap_queue_[remap_queue_count_] = ipc::MemoryRemapMailbox {};
-    return true;
+    remap_queue_count_ = kept;
 }
 
 void VoiceBackupWorker::push_remap_ack_locked( const uint64_t gen_id, const uint32_t status_code ) noexcept
@@ -369,14 +376,40 @@ void VoiceBackupWorker::run_one( const ipc::CmdConsolidateEpisodes& cmd, const i
     log_warn_status_safe( log_, "light-ai-voice: paired eMMC backup gen=", cmd.bion_generation_id, st );
 }
 
+void VoiceBackupWorker::finish_remap( const uint64_t gen_id, const Status& st ) noexcept
+{
+    const bool rejected = st.code() == Errc::Invalid;  // the batch itself is wrong: another try cannot help
+    {
+        const std::unique_lock<platform::PiMutex> lk( mu_ );
+        if ( st.ok() || rejected )
+        {
+            remove_remap_locked( gen_id );
+            push_remap_ack_locked( gen_id, st.ok() ? 0u : 1u );
+        }
+        else
+        {
+            remap_stalled_ = true;
+        }
+    }
+    if ( st.ok() )
+    {
+        last_remapped_gen_.store( gen_id, std::memory_order_relaxed );
+        remap_completed_.fetch_add( 1u, std::memory_order_release );
+        return;
+    }
+    if ( rejected )
+    {
+        remap_resync_needed_.store( true, std::memory_order_release );
+    }
+    remap_failed_.fetch_add( 1u, std::memory_order_relaxed );
+    log_warn_status_safe( log_, "light-ai-voice: Tier-1 remap batch gen=", gen_id, st );
+}
+
 void VoiceBackupWorker::run_one_remap( const ipc::MemoryRemapMailbox& batch ) noexcept
 {
     if ( !open_worker_store() )
     {
-        remap_failed_.fetch_add( 1u, std::memory_order_relaxed );
-        remap_resync_needed_.store( true, std::memory_order_release );
-        const std::unique_lock<platform::PiMutex> lk( mu_ );
-        push_remap_ack_locked( batch.bion_generation_id, 1u );
+        finish_remap( batch.bion_generation_id, make_status( Errc::Failed, "voice_backup_worker_store_unavailable" ) );
         return;
     }
     std::array<Tier1RemapPair, ipc::kMemoryRemapMaxEntries> pairs {};
@@ -387,20 +420,8 @@ void VoiceBackupWorker::run_one_remap( const ipc::MemoryRemapMailbox& batch ) no
         pairs[i].new_attr_id = batch.entries[i].new_attr_id;
     }
     bool applied = false;
-    const Status st = store_.apply_tier1_remap_batch( batch.bion_generation_id, pairs.data(), count, applied );
-    {
-        const std::unique_lock<platform::PiMutex> lk( mu_ );
-        push_remap_ack_locked( batch.bion_generation_id, st.ok() ? 0u : 1u );
-    }
-    if ( st.ok() )
-    {
-        last_remapped_gen_.store( batch.bion_generation_id, std::memory_order_relaxed );
-        remap_completed_.fetch_add( 1u, std::memory_order_release );
-        return;
-    }
-    remap_resync_needed_.store( true, std::memory_order_release );
-    remap_failed_.fetch_add( 1u, std::memory_order_relaxed );
-    log_warn_status_safe( log_, "light-ai-voice: Tier-1 remap batch gen=", batch.bion_generation_id, st );
+    finish_remap( batch.bion_generation_id,
+                  store_.apply_tier1_remap_batch( batch.bion_generation_id, pairs.data(), count, applied ) );
 }
 
 void VoiceBackupWorker::worker_main() noexcept
@@ -420,14 +441,15 @@ void VoiceBackupWorker::worker_main() noexcept
         ipc::MemoryRemapMailbox remap_batch {};
         {
             std::unique_lock<platform::PiMutex> lk( mu_ );
-            cv_.wait( lk, [this]() { return stop_requested_ || has_pending_ || ( remap_queue_count_ > 0u ); } );
+            cv_.wait( lk, [this]() { return stop_requested_ || has_pending_ || remap_ready_locked(); } );
             if ( stop_requested_ )
             {
                 keep_running = false;
                 continue;
             }
-            if ( pop_next_remap_locked( remap_batch ) )
+            if ( remap_ready_locked() )
             {
+                remap_batch = remap_queue_[0];
                 do_remap = true;
             }
             if ( !do_remap && has_pending_ )

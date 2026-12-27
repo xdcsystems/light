@@ -637,6 +637,110 @@ void test_worker_remap_fifo_ordering_and_overflow( TestRun& t )
     std::filesystem::remove_all( base, ec );
 }
 
+// A generation that fails for a passing reason is neither acknowledged nor overtaken by the next one.
+void test_worker_remap_failure_keeps_the_order( TestRun& t )
+{
+    const std::string base =
+        "/tmp/light_ai_voice_remap_retry_" + std::to_string( static_cast<long long>( ::getpid() ) );
+    std::error_code ec;
+    std::filesystem::remove_all( base, ec );
+    const std::string db_path = base + "/episodic.db";
+
+    std::ostringstream out_s;
+    std::ostringstream err_s;
+    const Log log( out_s, err_s );
+    VoiceBackupWorkerConfig wcfg {};
+    wcfg.episodic_db_path = db_path;
+    wcfg.lower_thread_priority = false;
+    VoiceBackupWorker worker;
+    CHECK( t, worker.start( wcfg, log ).ok() );
+
+    const auto make_batch = []( const uint64_t gen, const uint32_t old_id, const uint32_t new_id )
+    {
+        ipc::MemoryRemapMailbox b {};
+        b.bion_generation_id = gen;
+        b.entry_count = 1u;
+        b.entries[0] = ipc::MemoryRemapEntry { old_id, new_id };
+        return b;
+    };
+    const auto wait_for = [&worker]( const uint64_t done, const uint64_t failed )
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( 5000 );
+        while ( std::chrono::steady_clock::now() < deadline )
+        {
+            const VoiceBackupWorkerStats st = worker.stats();
+            if ( st.remap_completed >= done && st.remap_failed >= failed )
+            {
+                return true;
+            }
+            std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+        }
+        return false;
+    };
+
+    // The directory does not exist yet: the store cannot be opened.
+    CHECK( t, worker.submit_remap( make_batch( 1uLL, 10u, 20u ) ) );
+    CHECK( t, wait_for( 0uLL, 1uLL ) );
+    CHECK( t, worker.submit_remap( make_batch( 2uLL, 20u, 30u ) ) );
+    CHECK( t, wait_for( 0uLL, 2uLL ) );
+    uint64_t ack_gen = 0uLL;
+    uint32_t ack_status = 99u;
+    CHECK( t, !worker.take_completed_remap_ack( ack_gen, ack_status ) );
+    CHECK_EQ( t, worker.stats().remap_completed, 0uLL );
+
+    std::filesystem::create_directories( base, ec );
+    SqliteConfig scfg {};
+    scfg.db_path = db_path.c_str();
+    {
+        SqliteWalStore seed;
+        CHECK( t, seed.open( scfg ).ok() );
+        CHECK( t, seed.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+        EpisodicRecord ep {};
+        ep.tier0_key = 777uLL;
+        ep.tier1_attr_id = 10u;
+        ep.ts_utc_ms = 1767225600000LL;
+        ep.clip_id = "remap_retry_ep";
+        ep.clip_path = "/var/lib/light_ai/clips/remap_retry_ep.mp4";
+        ep.summary = "remap_retry";
+        ep.source_trust = SourceTrust::SensorObserved;
+        int64_t rowid = 0;
+        CHECK( t, seed.insert_episode( ep, rowid ).ok() );
+        seed.close();
+    }
+    // The next submission wakes the queue: 10 -> 20 -> 30 -> 40, each generation acknowledged once.
+    CHECK( t, worker.submit_remap( make_batch( 3uLL, 30u, 40u ) ) );
+    CHECK( t, wait_for( 3uLL, 2uLL ) );
+    for ( uint64_t gen = 1uLL; gen <= 3uLL; ++gen )
+    {
+        CHECK( t, worker.take_completed_remap_ack( ack_gen, ack_status ) );
+        CHECK_EQ( t, ack_gen, gen );
+        CHECK_EQ( t, ack_status, 0u );
+    }
+    CHECK( t, !worker.remap_resync_needed() );
+
+    // A batch that can never be applied is rejected once and does not block the queue.
+    ipc::MemoryRemapMailbox twice = make_batch( 4uLL, 40u, 50u );
+    twice.entry_count = 2u;
+    twice.entries[1] = ipc::MemoryRemapEntry { 40u, 60u };
+    CHECK( t, worker.submit_remap( twice ) );
+    CHECK( t, wait_for( 3uLL, 3uLL ) );
+    CHECK( t, worker.take_completed_remap_ack( ack_gen, ack_status ) );
+    CHECK_EQ( t, ack_gen, 4uLL );
+    CHECK_EQ( t, ack_status, 1u );
+    CHECK( t, worker.remap_resync_needed() );
+    CHECK( t, worker.submit_remap( make_batch( 5uLL, 40u, 70u ) ) );
+    CHECK( t, wait_for( 4uLL, 3uLL ) );
+    worker.stop();
+
+    SqliteWalStore verify;
+    CHECK( t, verify.open( scfg ).ok() );
+    EpisodicRecord out_ep {};
+    CHECK( t, verify.lookup_episode_by_tier1_attr( 70u, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier0_key, 777uLL );
+    verify.close();
+    std::filesystem::remove_all( base, ec );
+}
+
 }  // namespace
 
 void test_voice_backup_worker( TestRun& t )
@@ -647,4 +751,5 @@ void test_voice_backup_worker( TestRun& t )
     test_validate_voice_backup_config_warnings( t );
     test_worker_remap_queue_and_core_ipc_ack( t );
     test_worker_remap_fifo_ordering_and_overflow( t );
+    test_worker_remap_failure_keeps_the_order( t );
 }

@@ -683,6 +683,29 @@ namespace
         CHECK( t, !light_ai::app::can_run_non_emergency_bio_ops( in ) );
     }
 
+    // Two cameras in turn, one with a person and one empty: the scene must not flip with every frame.
+    void check_scene_aggregator_two_sources( TestRun& t )
+    {
+        light_ai::app::SceneAggregator scene {};
+        CHECK( t, scene.observe( 0u, 1u, true ).task_switch );
+        for ( int i = 0; i < 3; ++i )
+        {
+            const light_ai::app::SceneSummary empty_cam = scene.observe( 1u, 0u, false );
+            CHECK_EQ( t, empty_cam.tracks, static_cast<std::size_t>( 1u ) );
+            CHECK( t, empty_cam.active );
+            CHECK( t, !empty_cam.task_switch );
+            CHECK( t, !scene.observe( 0u, 1u, true ).task_switch );
+        }
+        CHECK_EQ( t, scene.observe( 1u, 2u, false ).tracks, static_cast<std::size_t>( 3u ) );
+        scene.reset_source( 0u );
+        const light_ai::app::SceneSummary rest = scene.observe( 1u, 2u, false );
+        CHECK_EQ( t, rest.tracks, static_cast<std::size_t>( 2u ) );
+        CHECK( t, !rest.active );
+        // An unknown source changes nothing.
+        CHECK_EQ( t, scene.observe( light_ai::app::kMaxSleepActivitySources, 5u, true ).tracks,
+                  static_cast<std::size_t>( 2u ) );
+    }
+
     // -------------------------------------------------------------------------
     // Test 9: Sleep visual activity — stationary jitter allows sleep;
     //         motion, track appear/disappear, scene luma change, and KWS defer it;
@@ -1203,6 +1226,7 @@ void test_bion_checkpoint_worker( TestRun& t )
     check_shutdown_during_inflight_write( t );
     check_v15_and_v16_byte_parity_and_recovery( t );
     check_thermal_decoupling_scheduler( t );
+    check_scene_aggregator_two_sources( t );
     check_sleep_visual_activity_and_kws( t );
     check_sleep_dialog_defers_then_allows( t );
     check_sleep_stale_voice_does_not_block( t );

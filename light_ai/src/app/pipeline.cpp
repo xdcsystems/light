@@ -377,8 +377,10 @@ void Pipeline::reset_source( int src ) noexcept
     analytics_.reset_source_analytics( src );
     output_.reset_source( src );
     perf_.source_reset( src );
-    if ( src >= 0 )
-        visual_activity_.reset_source( static_cast<std::size_t>( src ) );
+    if ( src < 0 )
+        return;
+    visual_activity_.reset_source( static_cast<std::size_t>( src ) );
+    bio_scene_.reset_source( static_cast<std::size_t>( src ) );
 }
 
 void Pipeline::drain_done_slots( int& ok ) noexcept
@@ -694,15 +696,13 @@ Status Pipeline::run()
     return fatal_st;
 }
 
-void Pipeline::feed_bio_arbiter_and_memory( const std::size_t traj_n,
-                                            const bool active,
-                                            const uint64_t cap_ns ) noexcept
+void Pipeline::feed_bio_arbiter_and_memory( const light_ai::app::SceneSummary& scene, const uint64_t cap_ns ) noexcept
 {
+    const std::size_t traj_n = scene.tracks;
+    const bool active = scene.active;
+    const bool task_switch = scene.task_switch;
     constexpr double sbf_target_ms = 300.0;
     constexpr double sbf_threshold = 0.70;
-
-    const bool task_switch = ( traj_n != last_bio_traj_count_ );
-    last_bio_traj_count_ = traj_n;
 
     std::array<double, biocore::kBgChannelCount> elig {};
     const bool idle_scene = ( !active && traj_n == 0u );
@@ -721,8 +721,7 @@ void Pipeline::feed_bio_arbiter_and_memory( const std::size_t traj_n,
         last_bio_sbf_armed_ = bio_.request_sbf_arm( sbf_target_ms, sbf_threshold );
     if ( last_bio_sbf_armed_ && idle_scene )
     {
-        static_cast<void>( bio_.request_sbf_reset() );
-        last_bio_sbf_armed_ = false;
+        last_bio_sbf_armed_ = !bio_.request_sbf_reset();  // not taken: ask again with the next frame
     }
 
     bio_.note_visual_presence( traj_n > 0u, cap_ns );
@@ -749,7 +748,8 @@ void Pipeline::note_bio_vision_activity( const FrameView& view,
             luma_valid );
         if ( vact.active )
             bio_.note_activity( act_ns );
-        feed_bio_arbiter_and_memory( traj_n, vact.active, act_ns );
+        feed_bio_arbiter_and_memory(
+            bio_scene_.observe( static_cast<std::size_t>( view.src_idx ), traj_n, vact.active ), act_ns );
     }
     if ( view.cap_us <= 0 )
         return;

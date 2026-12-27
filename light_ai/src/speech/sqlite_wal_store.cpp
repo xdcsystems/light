@@ -27,6 +27,8 @@ namespace
 {
 
 constexpr int kSqliteOk = 0;
+constexpr int kSqliteConstraint = 19;
+constexpr int kSqlitePrimaryCodeMask = 0xff;
 constexpr int kSqliteRow = 100;
 constexpr int kSqliteDone = 101;
 constexpr int kSqliteOpenReadWrite = 0x00000002;
@@ -403,6 +405,10 @@ Status populate_temp_remap_table( const SqliteLibHandle& lib,
     constexpr const char* insert_sql = "INSERT INTO _tier1_remap_map(old_id, new_id) VALUES(?1, ?2);";
     for ( size_t i = 0u; i < pair_count; ++i )
     {
+        if ( pairs[i].old_attr_id == pairs[i].new_attr_id )
+        {
+            continue;  // the row stays as it is: do not rewrite it (the daily WAL budget)
+        }
         void* raw_row = nullptr;
         const int row_prep = lib.prepare_v2( db, insert_sql, -1, &raw_row, nullptr );
         if ( row_prep != kSqliteOk || raw_row == nullptr )
@@ -418,9 +424,13 @@ Status populate_temp_remap_table( const SqliteLibHandle& lib,
             return make_status( Errc::Failed, "sqlite_bind_remap_row" );
         }
         const int step_rc = lib.step( row_guard.get() );
+        if ( ( step_rc & kSqlitePrimaryCodeMask ) == kSqliteConstraint )
+        {
+            return make_status( Errc::Invalid, "sqlite_remap_duplicate_old_id" );
+        }
         if ( step_rc != kSqliteDone )
         {
-            return make_status( Errc::Invalid, "sqlite_remap_duplicate_or_insert_failed" );
+            return sdk_status( Errc::Failed, "sqlite_step_remap_row", step_rc );
         }
     }
     return Status {};
@@ -1714,8 +1724,12 @@ Status SqliteWalStore::apply_tier1_remap_batch( const uint64_t bion_generation_i
         return budget_st;
     }
     uint64_t prev_gen = 0uLL;
-    if ( read_schema_meta_u64( lib_, db_, kMetaLastRemapBionGenId, prev_gen ).ok() &&
-         prev_gen >= bion_generation_id )
+    const Status prev_st = read_schema_meta_u64( lib_, db_, kMetaLastRemapBionGenId, prev_gen );
+    if ( !prev_st.ok() && prev_st.code() != Errc::Absent )
+    {
+        return prev_st;  // unknown is not "never applied": a map such as a swap must not run twice
+    }
+    if ( prev_st.ok() && prev_gen >= bion_generation_id )
     {
         return Status {};
     }

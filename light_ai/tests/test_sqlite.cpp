@@ -1007,6 +1007,47 @@ void test_apply_tier1_remap_batch_swap_chain_and_idempotency( TestRun& t )
     remove_db_files( db_path );
 }
 
+// An unchanged id writes no row, and an unreadable generation mark is not taken for "never applied".
+void test_apply_tier1_remap_identity_and_unreadable_mark( TestRun& t )
+{
+    const std::string db_path = make_temp_db_path( "tier1_remap_identity" );
+    remove_db_files( db_path );
+    SqliteConfig cfg {};
+    cfg.db_path = db_path.c_str();
+    SqliteWalStore store;
+    CHECK( t, store.open( cfg ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+    EpisodicRecord ep {};
+    ep.tier0_key = 1uLL;
+    ep.tier1_attr_id = 10u;
+    ep.ts_utc_ms = 1767225600000LL;
+    ep.clip_id = "identity";
+    ep.clip_path = "/var/lib/light_ai/clips/identity.mp4";
+    ep.summary = "identity";
+    ep.source_trust = SourceTrust::SensorObserved;
+    int64_t rowid = 0;
+    CHECK( t, store.insert_episode( ep, rowid ).ok() );
+
+    CHECK( t, store.exec_schema( "CREATE TRIGGER no_update BEFORE UPDATE ON episodes "
+                                 "BEGIN SELECT RAISE(ABORT, 'row rewritten'); END;" ).ok() );
+    const light_ai::speech::Tier1RemapPair same[1] = { { 10u, 10u } };
+    const light_ai::speech::Tier1RemapPair moved[1] = { { 10u, 11u } };
+    bool applied = false;
+    CHECK( t, store.apply_tier1_remap_batch( 3uLL, same, 1u, applied ).ok() );
+    CHECK( t, applied );
+    CHECK( t, !store.apply_tier1_remap_batch( 4uLL, moved, 1u, applied ).ok() );
+    CHECK( t, store.exec_schema( "DROP TRIGGER no_update;" ).ok() );
+
+    CHECK( t, store.exec_schema( "UPDATE schema_meta SET value = 'broken' WHERE key = 'last_remap_bion_gen_id';" ).ok() );
+    CHECK( t, !store.apply_tier1_remap_batch( 4uLL, moved, 1u, applied ).ok() );
+    CHECK( t, !applied );
+    EpisodicRecord out_ep {};
+    CHECK( t, store.get_episode( rowid, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 10u );
+    store.close();
+    remove_db_files( db_path );
+}
+
 void test_apply_tier1_remap_attractor_links_collision_merge( TestRun& t )
 {
     const std::string db_path = make_temp_db_path( "tier1_remap_attractor_links_merge" );
@@ -1114,5 +1155,6 @@ void test_sqlite( TestRun& t )
     test_insert_knowledge_curator_token_required( t );
     test_schema_v1_to_v2_migration_and_modality( t );
     test_apply_tier1_remap_batch_swap_chain_and_idempotency( t );
+    test_apply_tier1_remap_identity_and_unreadable_mark( t );
     test_apply_tier1_remap_attractor_links_collision_merge( t );
 }

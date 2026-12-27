@@ -69,6 +69,50 @@ namespace light_ai::app
         return std::clamp( scaled, cfg.min_speed_pxs, cfg.max_speed_pxs );
     }
 
+    struct SceneSummary
+    {
+        std::size_t tracks = 0u;   // tracks of all sources together
+        bool active = false;       // at least one source is active
+        bool task_switch = false;  // the number of tracks of the observed source changed
+    };
+
+    // Joins the frames of all video sources into one scene. Frames of different sources come in turn, so a decision made
+    // on the last frame alone would flip on every frame when one camera sees somebody and another one does not.
+    class SceneAggregator
+    {
+    public:
+        SceneSummary observe( const std::size_t src_idx, const std::size_t tracks, const bool active ) noexcept
+        {
+            SceneSummary out {};
+            if ( src_idx < kMaxSleepActivitySources )
+            {
+                out.task_switch = ( tracks != tracks_[src_idx] );
+                tracks_[src_idx] = tracks;
+                active_[src_idx] = active;
+            }
+            for ( std::size_t i = 0u; i < kMaxSleepActivitySources; ++i )
+            {
+                out.tracks += tracks_[i];
+                out.active = out.active || active_[i];
+            }
+            return out;
+        }
+
+        // A source that went off no longer counts.
+        void reset_source( const std::size_t src_idx ) noexcept
+        {
+            if ( src_idx < kMaxSleepActivitySources )
+            {
+                tracks_[src_idx] = 0u;
+                active_[src_idx] = false;
+            }
+        }
+
+    private:
+        std::array<std::size_t, kMaxSleepActivitySources> tracks_ {};
+        std::array<bool, kMaxSleepActivitySources> active_ {};
+    };
+
     class VisualActivityDetector
     {
     public:

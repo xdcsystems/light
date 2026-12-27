@@ -548,14 +548,16 @@ void drain_and_submit_backup_cmd( light_ai::sys::CoreIpcShmClient& core_ipc,
 
 void poll_and_dispatch_remap_batch( light_ai::sys::CoreIpcShmClient& core_ipc,
                                     light_ai::speech::VoiceBackupWorker& backup_worker,
-                                    const uint64_t mono_ns ) noexcept
+                                    const uint64_t mono_ns,
+                                    const Log& log )
 {
     if ( !core_ipc.is_attached() )
         return;
     ipc::MemoryRemapMailbox batch {};
-    bool resync_needed = false;
-    if ( core_ipc.try_poll_remap_batch( batch, resync_needed ) )
-        static_cast<void>( backup_worker.submit_remap( batch ) );
+    bool core_restarted = false;
+    const bool have_batch = core_ipc.try_poll_remap_batch( batch, core_restarted );
+    if ( have_batch && !backup_worker.submit_remap( batch ) )
+        log.warn() << "light-ai-voice: Tier-1 remap batch gen=" << batch.bion_generation_id << " not queued\n";
 
     uint64_t ack_gen_id = 0uLL;
     uint32_t ack_status = 0u;
@@ -679,7 +681,7 @@ Status run_voice_loop( const VoiceDaemonConfig& cfg,
         const CoreIpcVoiceTickState ipc_st = sync_core_ipc_voice_tick(
             cfg, core_ipc, curio, mono_ns, last_attach_try_ns, prev_pause_curiosity, log );
         drain_and_submit_backup_cmd( core_ipc, backup_worker );
-        poll_and_dispatch_remap_batch( core_ipc, backup_worker, mono_ns );
+        poll_and_dispatch_remap_batch( core_ipc, backup_worker, mono_ns, log );
 
         VoiceTickEvents events {};
         if ( ( fds[0].revents & POLLIN ) != 0 )

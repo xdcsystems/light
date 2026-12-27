@@ -88,6 +88,8 @@ class VoiceBackupWorker : private NonMovable<VoiceBackupWorker>
 
     // Bounded zero-heap submission of a Tier-1 remap batch into an ascending bion_generation_id FIFO queue.
     // Coalesces only duplicates of the same bion_generation_id; on overflow sets remap_resync_needed and returns false.
+    // A batch that failed for a passing reason stays first in the queue, unacknowledged, and is tried again with the
+    // next submission: a later generation is never applied over a missing one.
     bool submit_remap( const ipc::MemoryRemapMailbox& batch ) noexcept;
 
     // Consumes the oldest completed remap ack {gen_id, status_code} in FIFO order so the voice loop can ack CoreIpcShm.
@@ -105,7 +107,9 @@ class VoiceBackupWorker : private NonMovable<VoiceBackupWorker>
     bool open_worker_store() noexcept;
     void run_one( const ipc::CmdConsolidateEpisodes& cmd, int64_t epoch_sec ) noexcept;
     void run_one_remap( const ipc::MemoryRemapMailbox& batch ) noexcept;
-    bool pop_next_remap_locked( ipc::MemoryRemapMailbox& out_batch ) noexcept;
+    bool remap_ready_locked() const noexcept { return remap_queue_count_ > 0u && !remap_stalled_; }
+    void remove_remap_locked( uint64_t gen_id ) noexcept;
+    void finish_remap( uint64_t gen_id, const Status& st ) noexcept;
     void push_remap_ack_locked( uint64_t gen_id, uint32_t status_code ) noexcept;
 
   private:
@@ -121,6 +125,7 @@ class VoiceBackupWorker : private NonMovable<VoiceBackupWorker>
     int64_t pending_epoch_sec_ = 0;
     std::array<ipc::MemoryRemapMailbox, kVoiceBackupRemapQueueCapacity> remap_queue_ {};
     size_t remap_queue_count_ = 0u;
+    bool remap_stalled_ = false;  // the first batch failed; wait for the next submission before trying again
     std::array<VoiceRemapAckEntry, kVoiceBackupRemapQueueCapacity> remap_ack_queue_ {};
     size_t remap_ack_count_ = 0u;
     std::atomic<uint64_t> submitted_ { 0u };
