@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // tests/test_speech_00a_probe.cpp
-// Unit tests for PR-SPEECH-00a (Experiment A, Entry 096 + Entry 102 V6 + Entry 104 A + Entry 105 B).
+// Unit tests for PR-SPEECH-00a (Experiment A, Entries 096, 102, 104-106, 109, 110).
 
 #include <algorithm>
 #include <array>
@@ -324,7 +324,8 @@ void test_reward_strengthens_only_unsure_choices( TestRun& t )
 }
 
 // Hidden edges do not learn, so the plastic formats drive the network exactly as the frozen int4 one does: after the same
-// lesson the full-plastic cells end bit-identical to it. The sieve must not report them as separate results.
+// lesson the full-plastic cells end bit-identical to it. (At a smaller plastic fraction the edge mask draws random numbers
+// first, so the start weights differ, not the synapse.) The sieve must not report them as separate results.
 void test_plastic_formats_equal_frozen_and_are_not_tested( TestRun& t )
 {
     speech_00a::CellConfig cfg {};
@@ -358,6 +359,17 @@ void test_plastic_formats_equal_frozen_and_are_not_tested( TestRun& t )
     CHECK( t, !speech_00a::run_sieve_experiment( plastic_cell, rejected ).ok() );
     CHECK( t, rejected.cells.empty() );
 
+    // A single cell never runs on an experiment seed, whatever the caller asks for.
+    speech_00a::SieveRunConfig reserved_seed {};
+    reserved_seed.single_cell_mode = true;
+    reserved_seed.single_conn_type = speech_00a::ConnectionType::Int4Frozen;
+    for ( const uint64_t seed : speech_00a::kAllSeeds )
+    {
+        reserved_seed.single_seed = seed;
+        CHECK( t, !speech_00a::run_sieve_experiment( reserved_seed, rejected ).ok() );
+        CHECK( t, rejected.cells.empty() );
+    }
+
     // The experiment seeds are not the seeds of the self-check, the learnability check or these tests.
     for ( const uint64_t seed : speech_00a::kAllSeeds )
     {
@@ -390,7 +402,75 @@ void test_sieve_grid_lists_untestable_formats( TestRun& t )
     CHECK_EQ( t, not_tested, 48u );
 }
 
-void test_single_cell_and_eval_immutability( TestRun& t, const speech_00a::SelfCheckResult& self_check )
+void test_sieve_selection_and_fault_rejection( TestRun& t )
+{
+    std::array<speech_00a::CellResult, 4> les {};
+    std::array<speech_00a::CellResult, 4> shf {};
+    const std::array<double, 4> lesson_acc { { 0.80, 0.90, 0.99, 1.00 } };
+    for ( std::size_t i = 0u; i < 4u; ++i )
+    {
+        les[i].cfg.conn_type = speech_00a::kAllConnTypes[i];
+        les[i].cfg.mode = speech_00a::RunMode::Lesson;
+        shf[i].cfg.conn_type = speech_00a::kAllConnTypes[i];
+        shf[i].cfg.mode = speech_00a::RunMode::Shuffled;
+        for ( speech_00a::CellResult* const r : { &les[i], &shf[i] } )
+        {
+            r->executed = true;
+            r->ckpt_final.hidden_spikes = 100u;
+            r->ckpt_final.motor_spikes = 100u;
+        }
+        les[i].ckpt_final.exact_pair_acc.mean = lesson_acc[i];
+        shf[i].ckpt_final.exact_pair_acc.mean = 0.25;
+    }
+    const auto winner_is = [&t]( const std::array<speech_00a::CellResult, 4>& l,
+                                 const std::array<speech_00a::CellResult, 4>& s,
+                                 const speech_00a::ConnectionType want )
+    {
+        const speech_00a::SieveSelection sel = speech_00a::select_sieve_winner( l, s );
+        CHECK( t, sel.valid );
+        CHECK( t, sel.winner == want );
+    };
+    // The plastic formats never win, even with better numbers in their slots.
+    winner_is( les, shf, speech_00a::ConnectionType::Int4Frozen );
+    CHECK( t, std::fabs( speech_00a::select_sieve_winner( les, shf ).winner_margin - 0.65 ) < 1e-9 );
+    // The margin over the shuffled control decides, not the accuracy.
+    std::array<speech_00a::CellResult, 4> high_ctrl = shf;
+    high_ctrl[1].ckpt_final.exact_pair_acc.mean = 0.60;
+    winner_is( les, high_ctrl, speech_00a::ConnectionType::Bin1bFrozen );
+
+    // Every fault of the lesson or of its control removes the best format.
+    using Fault = void ( * )( speech_00a::CellResult& );
+    const std::array<Fault, 7> faults { {
+        []( speech_00a::CellResult& r ) { r.executed = false; },
+        []( speech_00a::CellResult& r ) { r.seizure_count = 1u; },
+        []( speech_00a::CellResult& r ) { r.ion_drift_max = std::numeric_limits<double>::quiet_NaN(); },
+        []( speech_00a::CellResult& r ) { r.ion_drift_max = 2.0 * speech_00a::kMaxIonDrift; },
+        []( speech_00a::CellResult& r ) { r.ckpt_final.tie_rate = 0.55; },
+        []( speech_00a::CellResult& r ) { r.ckpt_final.hidden_spikes = 0u; },
+        []( speech_00a::CellResult& r ) { r.ckpt_final.motor_spikes = 0u; },
+    } };
+    for ( const Fault fault : faults )
+    {
+        std::array<speech_00a::CellResult, 4> bad_les = les;
+        fault( bad_les[1] );
+        winner_is( bad_les, shf, speech_00a::ConnectionType::Bin1bFrozen );
+        std::array<speech_00a::CellResult, 4> bad_shf = shf;
+        fault( bad_shf[1] );
+        winner_is( les, bad_shf, speech_00a::ConnectionType::Bin1bFrozen );
+        // Both testable formats faulty: no winner, although the plastic slots look perfect.
+        fault( bad_les[0] );
+        CHECK( t, !speech_00a::select_sieve_winner( bad_les, shf ).valid );
+    }
+    // 35% ties: too many for a lesson, allowed for its shuffled control.
+    std::array<speech_00a::CellResult, 4> tie_les = les;
+    tie_les[1].ckpt_final.tie_rate = 0.35;
+    winner_is( tie_les, shf, speech_00a::ConnectionType::Bin1bFrozen );
+    std::array<speech_00a::CellResult, 4> tie_shf = shf;
+    tie_shf[1].ckpt_final.tie_rate = 0.35;
+    winner_is( les, tie_shf, speech_00a::ConnectionType::Int4Frozen );
+}
+
+void test_single_cell_and_replay( TestRun& t, const speech_00a::SelfCheckResult& self_check )
 {
     // A7: single-cell mode executes 1 cell and emits elapsed_ms + learnability self-check JSON.
     speech_00a::SieveRunConfig cfg {};
@@ -405,6 +485,7 @@ void test_single_cell_and_eval_immutability( TestRun& t, const speech_00a::SelfC
     speech_00a::SieveReport rep {};
     CHECK( t, speech_00a::run_sieve_after_self_check( cfg, speech_00a::SelfCheckResult {}, rep ).ok() );
     CHECK( t, rep.cells.empty() );  // a failed self-check runs no cell
+    CHECK( t, !rep.self_check.passed );
     CHECK( t, speech_00a::run_sieve_after_self_check( cfg, self_check, rep ).ok() );
     CHECK( t, rep.self_check.passed );
     CHECK_EQ( t, rep.cells.size(), static_cast<std::size_t>( 1u ) );
@@ -436,6 +517,14 @@ void test_single_cell_and_eval_immutability( TestRun& t, const speech_00a::SelfC
     speech_00a::CellResult pair_res {};
     CHECK( t, speech_00a::run_single_cell( pair_cfg, pair_res ).ok() );
     CHECK( t, pair_res.executed );
+    speech_00a::CellResult replay {};
+    CHECK( t, speech_00a::run_single_cell( pair_cfg, replay ).ok() );
+    CHECK_EQ( t, replay.weight_hash_before, pair_res.weight_hash_before );
+    CHECK_EQ( t, replay.weight_hash_after, pair_res.weight_hash_after );
+    CHECK_EQ( t, replay.ckpt_final.exact_hits, pair_res.ckpt_final.exact_hits );
+    CHECK_EQ( t, replay.ckpt_final.hidden_spikes, pair_res.ckpt_final.hidden_spikes );
+    CHECK_EQ( t, replay.ckpt_final.motor_spikes, pair_res.ckpt_final.motor_spikes );
+    CHECK_EQ( t, replay.ckpt_final.tie_steps, pair_res.ckpt_final.tie_steps );
     CHECK( t, pair_res.cfg.reward_schedule == speech_00a::RewardSchedule::PerPair );
     CHECK_EQ( t, pair_res.ckpt_final.word_trials[0], 2u );
     CHECK_EQ( t, pair_res.ckpt_final.word_trials[3], 2u );
@@ -455,5 +544,6 @@ void test_speech_00a_probe( TestRun& t )
     test_reward_strengthens_only_unsure_choices( t );
     test_plastic_formats_equal_frozen_and_are_not_tested( t );
     test_sieve_grid_lists_untestable_formats( t );
-    test_single_cell_and_eval_immutability( t, self_check );
+    test_sieve_selection_and_fault_rejection( t );
+    test_single_cell_and_replay( t, self_check );
 }

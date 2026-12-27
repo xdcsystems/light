@@ -49,7 +49,9 @@ inline constexpr uint32_t kNumOrderedPairs = 16u;
 inline constexpr uint32_t kSdrActiveBits = 16u;
 inline constexpr uint32_t kDefaultNoiseFlips = 2u;
 
-// Variant B & learnability_probe physics + production STDP constants (never tuned).
+// Variant B and learnability_probe physics. The readout rule (kDaLearnRate, kSuccessMargin, kReadoutInitScale, the motor
+// drive and the exploration constants below) WAS tuned, on development seeds and, for kSuccessMargin, after a look at
+// held-out seeds. Only the experiment seeds kSeed1..3 are free of tuning.
 inline constexpr double kTauSynMs = 5.0;
 inline constexpr double kAxialConductance = 0.25;
 inline constexpr double kSensoryDriveNa = 15.0;
@@ -66,6 +68,11 @@ inline constexpr double kDaLearnRate = 0.80;
 // are already learned keep strengthening shared weights and lock the remaining words out.
 inline constexpr double kSuccessMargin = 2.0;
 inline constexpr double kReadoutInitScale = 0.15;
+// Motor drive: a subthreshold bias per group, a fixed step between its neurons and a limited readout term.
+inline constexpr double kMotorBiasNa = 1.725;
+inline constexpr double kMotorBiasStepNa = 0.15;
+inline constexpr double kMotorDriveScaleMax = 1.05;
+inline constexpr double kMotorDriveClip = 1.10;
 // The input-to-hidden edges do not learn: only the readout does. Int4Frozen, Int4Plastic and Int16Delta then drive the
 // hidden layer with the same weights, so the sieve runs only the formats that differ (is_testable_conn_type).
 inline constexpr bool kHiddenLearningEnabled = false;
@@ -101,6 +108,7 @@ inline constexpr uint32_t kLearnabilityCheckTrials = 400u;
 inline constexpr double kExploreAmpStart = 0.40;
 inline constexpr double kExploreAmpEnd = 0.08;
 inline constexpr uint32_t kLearnabilityNumSeeds = 3u;
+// Seen while the rule was developed: the check shows that the build still learns, it is not independent evidence.
 inline constexpr std::array<uint64_t, kLearnabilityNumSeeds> kLearnabilitySeeds { {
     0x51C00001A1B2C3D4uLL,
     0x51C00002E5F60718uLL,
@@ -118,6 +126,8 @@ inline constexpr uint64_t kSeed3 = 0xFE5B35145B2BCAFAuLL;
 // Self-check and unit-test seeds (seen during development, so no result of the experiment may come from them).
 inline constexpr uint64_t kDevSeed1 = 0xA0B1C2D3E4F50617uLL;
 inline constexpr uint64_t kDevSeed2 = 0x1111111111111111uLL;
+// The only seeds of --run-mode single_cell: a tuning run cannot reach the experiment seeds.
+inline constexpr std::array<uint64_t, 2> kDevSeeds { { kDevSeed1, kDevSeed2 } };
 inline constexpr double kDensityLow = 0.10;
 inline constexpr double kDensityHigh = 0.30;
 
@@ -822,15 +832,16 @@ inline void apply_motor_readout_currents( const LocalSynapsePool& pool,
         gd -= mean_drive;
         max_abs_dev = std::max( max_abs_dev, std::fabs( gd ) );
     }
-    const double lat_scale = ( max_abs_dev > 1.05 ) ? ( 1.05 / max_abs_dev ) : 1.0;
+    const double lat_scale = ( max_abs_dev > kMotorDriveScaleMax ) ? ( kMotorDriveScaleMax / max_abs_dev ) : 1.0;
     for ( uint16_t g = 0u; g < kMotorGroups; ++g )
     {
-        const double d = std::clamp( ( group_drive[g] * lat_scale ) + motor_explore_noise[g], -1.10, 1.10 );
+        const double d = std::clamp( ( group_drive[g] * lat_scale ) + motor_explore_noise[g],
+                                     -kMotorDriveClip, kMotorDriveClip );
         const uint16_t g_base = static_cast<uint16_t>( kMotorBegin + ( g * kMotorPerGroup ) );
         for ( uint16_t k = 0u; k < kMotorPerGroup; ++k )
         {
             // Subthreshold until hidden spikes arrive; lateral divisive inhibition prevents 0/16 saturation ties.
-            accum[g_base + k] = 1.725 + ( static_cast<double>( k ) * 0.15 ) + d;
+            accum[g_base + k] = kMotorBiasNa + ( static_cast<double>( k ) * kMotorBiasStepNa ) + d;
         }
     }
 }
@@ -882,7 +893,9 @@ inline void build_window_currents( const LocalSynapsePool& pool,
     }
 }
 
-// 1 while the chosen unit does not lead the others by its own (noise-free) readout drive, 0 from kSuccessMargin on.
+// 1 while the chosen unit does not lead the others, 0 from kSuccessMargin on. The lead is an estimate of the readout
+// drive: raw weights of the hidden neurons that spiked in the step, without the decay, centering and limits of
+// apply_motor_readout_currents() and without the exploration noise.
 // Uses only the active hidden neurons, their weights and the choice: no information about the target.
 inline double missing_success_margin( const LocalSynapsePool& pool,
                                       const std::array<uint32_t, kPoolNeurons>& step_spikes,
@@ -1356,6 +1369,10 @@ inline Status run_easy_learnability_check( biocore::CpuNeonFp64Backend& backend,
     bool all_changed = true;
     uint32_t seeds_passed = 0u;
     double word_acc_min = 1.0;
+    if ( num_seeds > kLearnabilityNumSeeds )
+    {
+        return make_status( Errc::Invalid, "learnability check: too many seeds" );
+    }
     for ( uint32_t si = 0u; si < num_seeds; ++si )
     {
         EvalMetrics sm {};
@@ -1511,7 +1528,7 @@ inline SieveSelection select_sieve_winner( const std::array<CellResult, 4>& stag
     {
         const CellResult& les = stage1_lesson[i];
         const CellResult& shf = stage1_shuffled[i];
-        if ( ( !les.executed ) || ( !shf.executed ) )
+        if ( ( !les.executed ) || ( !shf.executed ) || ( !is_testable_conn_type( les.cfg.conn_type ) ) )
         {
             continue;
         }
@@ -1825,12 +1842,30 @@ inline Status run_stage2_sieve_grid( const SieveRunConfig& cfg,
     return Status{};
 }
 
+inline Status check_single_cell_config( const SieveRunConfig& cfg )
+{
+    if ( !cfg.single_cell_mode )
+    {
+        return Status{};
+    }
+    if ( !is_testable_conn_type( cfg.single_conn_type ) )
+    {
+        return make_status( Errc::Failed, "connection type not testable: hidden learning is off" );
+    }
+    if ( std::find( kAllSeeds.cbegin(), kAllSeeds.cend(), cfg.single_seed ) != kAllSeeds.cend() )
+    {
+        return make_status( Errc::Failed, "experiment seeds are reserved for the sieve" );
+    }
+    return Status{};
+}
+
 // Runs the cells only when the given self-check has passed.
 inline Status run_sieve_after_self_check( const SieveRunConfig& cfg, const SelfCheckResult& self_check, SieveReport& out )
 {
-    if ( cfg.single_cell_mode && ( !is_testable_conn_type( cfg.single_conn_type ) ) )
+    const Status cfg_st = check_single_cell_config( cfg );
+    if ( !cfg_st.ok() )
     {
-        return make_status( Errc::Failed, "connection type not testable: hidden learning is off" );
+        return cfg_st;
     }
     SieveReport rep {};
     rep.self_check = self_check;
@@ -1881,9 +1916,10 @@ inline Status run_sieve_after_self_check( const SieveRunConfig& cfg, const SelfC
 
 inline Status run_sieve_experiment( const SieveRunConfig& cfg, SieveReport& out )
 {
-    if ( cfg.single_cell_mode && ( !is_testable_conn_type( cfg.single_conn_type ) ) )
+    const Status cfg_st = check_single_cell_config( cfg );
+    if ( !cfg_st.ok() )
     {
-        return make_status( Errc::Failed, "connection type not testable: hidden learning is off" );
+        return cfg_st;
     }
     const uint32_t sc_eval = std::max<uint32_t>( cfg.eval_per_word, 25u );
     SelfCheckResult self_check {};

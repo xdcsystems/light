@@ -14,13 +14,13 @@
 namespace
 {
 
-bool parse_u32_arg( const std::string_view text, uint32_t& out ) noexcept
+bool parse_u32_arg( const std::string_view text, const uint32_t min_value, uint32_t& out ) noexcept
 {
     uint32_t val = 0u;
     const char* const begin = text.data();
     const char* const end = begin + text.size();
     const std::from_chars_result res = std::from_chars( begin, end, val );
-    if ( ( res.ec != std::errc {} ) || ( res.ptr != end ) || ( val == 0u ) || ( val > 1000000u ) )
+    if ( ( res.ec != std::errc {} ) || ( res.ptr != end ) || ( val < min_value ) || ( val > 1000000u ) )
     {
         return false;
     }
@@ -127,11 +127,11 @@ bool apply_single_cell_param_flag( const std::string_view arg,
     if ( arg == "--seed-idx" )
     {
         uint32_t idx = 0u;
-        if ( !parse_u32_arg( val, idx ) || ( idx >= speech_00a::kAllSeeds.size() ) )
+        if ( !parse_u32_arg( val, 0u, idx ) || ( idx >= speech_00a::kDevSeeds.size() ) )
         {
             return false;
         }
-        parsed.single_seed = speech_00a::kAllSeeds[idx];
+        parsed.single_seed = speech_00a::kDevSeeds[idx];
         return true;
     }
     return false;
@@ -178,24 +178,19 @@ bool apply_cli_flag( const std::string_view arg, const std::string_view val, spe
 {
     if ( arg == "--train-trials" )
     {
-        return parse_u32_arg( val, parsed.train_trials );
+        return parse_u32_arg( val, 1u, parsed.train_trials );
     }
     if ( arg == "--eval-per-word" )
     {
-        return parse_u32_arg( val, parsed.eval_per_word );
+        return parse_u32_arg( val, 1u, parsed.eval_per_word );
     }
     if ( arg == "--step-windows" )
     {
-        return parse_u32_arg( val, parsed.step_windows );
+        return parse_u32_arg( val, 1u, parsed.step_windows );
     }
     if ( arg == "--noise-flips" )
     {
-        if ( val == "0" )
-        {
-            parsed.noise_flips = 0u;
-            return true;
-        }
-        return parse_u32_arg( val, parsed.noise_flips ) && ( parsed.noise_flips <= 16u );
+        return parse_u32_arg( val, 0u, parsed.noise_flips ) && ( parsed.noise_flips <= 16u );
     }
     if ( ( arg == "--json-out" ) && ( !val.empty() ) )
     {
@@ -232,7 +227,7 @@ int main( const int argc, char* const* const argv )
     {
         std::cerr << "Usage: speech_00a_probe [--run-mode sieve|self_check|single_cell] "
                      "[--conn-type bin1b_frozen|int4_frozen|int4_plastic|int16_delta] "
-                     "[--density 0.10|0.30] [--plastic-fraction 0.07|1.0] [--seed-idx 0|1|2] "
+                     "[--density 0.10|0.30] [--plastic-fraction 0.07|1.0] [--seed-idx 0|1] "
                      "[--cell-mode lesson|shuffled|da_zero|gate_zero] [--reward-schedule per_step|per_pair] "
                      "[--train-trials N] [--eval-per-word N] [--step-windows N] [--noise-flips N] [--json-out PATH]\n";
         return 2;
