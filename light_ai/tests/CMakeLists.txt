@@ -398,6 +398,7 @@ target_include_directories(light_ai_tests_tsan PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${LIGHT_AI_ROOT}/include
     ${LIGHT_AI_ROOT}/modules/telemetry
+    ${LIGHT_AI_ROOT}/tools
 )
 target_compile_options(light_ai_tests_tsan PRIVATE -Wall -Wextra -fsanitize=thread -O1 -g)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
