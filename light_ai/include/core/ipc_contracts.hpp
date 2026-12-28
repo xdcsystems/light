@@ -31,7 +31,7 @@ namespace ipc
     inline constexpr uint32_t kTelemExtVoice = 1u << 5u;
     inline constexpr uint32_t kTelemExtBionSlot = 1u << 6u;
     inline constexpr uint32_t kTelemExtVision = 1u << 7u;
-    // Bit 8 (1u << 8u) is reserved for PR-W8-01 predictor.
+    inline constexpr uint32_t kTelemExtPredictor = 1u << 8u;
     inline constexpr uint32_t kTelemExtTraining = 1u << 9u;
     inline constexpr uint32_t kTelemExtRateStop = 1u << 10u;
     // Non-finite telemetry bitmask (PR-GUARD-01a G9): bits 0..8 cover base/ext groups, bits 9..19 cover training floats.
@@ -162,6 +162,7 @@ namespace ipc
         EpisodePodReady = 6,        // notification -> EpisodePodMailbox (seqlock <= 4 KiB)
         KwsWakeTrigger = 7,         // exit SleepConsolidation -> WakeOnDemand (< 200 ms)
         RemapAck = 8,               // ack for CoreToVoiceType::MemoryRemapReady
+        FastPredictorFeedback = 9,  // <= 4 Hz clamped RPE [-0.25, +0.25] feedback
     };
 
     enum class CoreToVoiceType : uint16_t
@@ -260,6 +261,19 @@ namespace ipc
     };
     static_assert( sizeof( KwsWakeTrigger ) == 16 && alignof( KwsWakeTrigger ) <= 8 );
     static_assert( sizeof( KwsWakeTrigger ) <= kRingPayloadMaxBytes && std::is_trivially_copyable_v<KwsWakeTrigger> );
+
+    struct alignas( 8 ) FastPredictorFeedback
+    {
+        uint64_t ts_mono_ns;  // CLOCK_MONOTONIC ns
+        float rpe_clamped;    // clamped strictly to [-0.25, +0.25]
+        uint16_t pred_class;  // predicted reflex class id
+        uint16_t trust_q16;   // online head trust [0..65535]
+        uint32_t veto_mask;   // active veto bitmask (0 = allowed)
+        uint32_t latency_us;  // predictor latency (us)
+    };
+    static_assert( sizeof( FastPredictorFeedback ) == 24 && alignof( FastPredictorFeedback ) <= 8 );
+    static_assert( sizeof( FastPredictorFeedback ) <= kRingPayloadMaxBytes &&
+                   std::is_trivially_copyable_v<FastPredictorFeedback> );
 
     struct alignas( 8 ) CuratorDirectivePayload
     {
@@ -802,7 +816,16 @@ namespace ipc
         uint32_t cgroup_mem_kib;      // offset 492: service memory.current (KiB)
         uint32_t safe_hold_reason;    // offset 496: GuardStopReason code (0 = none, 1..17)
         uint32_t train_pad;           // offset 500: alignment pad, always 0
-        uint32_t padding_to_4096[898];
+        // Fast predictor state & veto block (32 B, 8-byte aligned at offset 504; ABI stays v3, kTelemExtPredictor = 1u << 8u).
+        uint64_t predictor_last_mono_ns;  // offset 504: CLOCK_MONOTONIC ns of last predictor step
+        uint32_t predictor_veto_mask;     // offset 512: fail-closed veto bitmask (0 = allowed)
+        uint16_t predictor_trust_q16;     // offset 516: [0..65535] online head trust
+        uint16_t predictor_active_class;  // offset 518: latest predicted reflex class
+        uint32_t predictor_inferences;    // offset 520: total predictor runs
+        uint32_t predictor_veto_drops;    // offset 524: total fail-closed veto drops
+        float predictor_last_rpe;         // offset 528: last clamped RPE in [-0.25, +0.25]
+        uint32_t predictor_pad;           // offset 532: alignment pad, always 0
+        uint32_t padding_to_4096[890];
     };
     static_assert( sizeof( TelemetrySnapshotShm ) == 4096 && offsetof( TelemetrySnapshotShm, seq ) == 0 );
     static_assert( offsetof( TelemetrySnapshotShm, ext_flags ) == 356u );
@@ -834,7 +857,15 @@ namespace ipc
     static_assert( offsetof( TelemetrySnapshotShm, cgroup_mem_kib ) == 492u );
     static_assert( offsetof( TelemetrySnapshotShm, safe_hold_reason ) == 496u );
     static_assert( offsetof( TelemetrySnapshotShm, train_pad ) == 500u );
-    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 504u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_last_mono_ns ) == 504u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_veto_mask ) == 512u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_trust_q16 ) == 516u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_active_class ) == 518u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_inferences ) == 520u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_veto_drops ) == 524u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_last_rpe ) == 528u );
+    static_assert( offsetof( TelemetrySnapshotShm, predictor_pad ) == 532u );
+    static_assert( offsetof( TelemetrySnapshotShm, padding_to_4096 ) == 536u );
     static_assert( sizeof( SeqlockBox<TelemetrySnapshotShm> ) == 4096 );
     static_assert( std::is_trivially_copyable_v<TelemetrySnapshotShm> );
 

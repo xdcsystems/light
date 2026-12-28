@@ -113,6 +113,7 @@ VoiceNpuOps VoiceRknnBackend::make_ops() noexcept
 
 void VoiceRknnBackend::unload_all() noexcept
 {
+    unload_slot( VoiceModelSlot::Predictor );
     unload_slot( VoiceModelSlot::Tts );
     unload_slot( VoiceModelSlot::Asr );
     unload_slot( VoiceModelSlot::Kws );
@@ -128,8 +129,17 @@ Status VoiceRknnBackend::load_slot( const VoiceModelSlot slot, const char* const
         return make_status( Errc::Invalid, "voice model path is empty" );
     if ( core_mask != kVoiceNpuCoreMask )
         return make_status( Errc::Invalid, "VoiceRknnBackend strictly requires RKNN_NPU_CORE_2" );
-    if ( input_slots < kVoiceMinInputSlots || input_slots > kVoiceMaxInputSlots )
-        return make_status( Errc::Invalid, "VoiceRknnBackend input_slots out of [1, 2]" );
+    const int slot_cap = voice_slot_input_cap( slot );
+    if ( input_slots < kVoiceMinInputSlots || input_slots > slot_cap )
+        return make_status( Errc::Invalid, "VoiceRknnBackend input_slots exceeds per-slot DMA32 cap" );
+    int other_slots = 0;
+    for ( std::size_t i = 0u; i < kVoiceModelSlotCount; ++i )
+    {
+        if ( i != idx )
+            other_slots += slot_input_slots_[i];
+    }
+    if ( other_slots + input_slots > kVoiceMaxTotalDma32Slots )
+        return make_status( Errc::NoMemory, "VoiceRknnBackend total DMA32 input slots exceed 6" );
 
     try
     {

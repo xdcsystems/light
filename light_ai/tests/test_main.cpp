@@ -165,6 +165,7 @@ int main( int argc, char** argv )
         { "aurora_guard", &test_aurora_guard },
         { "aurora_guard_sensors", &test_aurora_guard_sensors },
         { "guard_main", &test_guard_main },
+        { "fast_predictor_w8_01", &test_fast_predictor_w8_01 },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

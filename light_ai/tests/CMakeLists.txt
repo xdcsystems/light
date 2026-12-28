@@ -177,6 +177,7 @@ add_executable(light_ai_tests
     test_vocos_npu_smoke.cpp
     test_voice_latent_bank.cpp
     test_voice_sprt_aec_reactive.cpp
+    test_fast_predictor_w8_01.cpp
     test_training_lesson.cpp
     test_teacher_exam.cpp
     test_training_trial.cpp
@@ -218,6 +219,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/alsa_capture.cpp
     ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
+    ${LIGHT_AI_ROOT}/src/audio/fast_predictor_ipc.cpp
     ${LIGHT_AI_ROOT}/src/audio/resampler_24k.cpp
     ${LIGHT_AI_ROOT}/src/audio/vocos_contract.cpp
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
@@ -351,6 +353,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_companion_s2s.cpp
     test_vision_latent_sdr.cpp
     test_vocos_contract.cpp
+    test_fast_predictor_w8_01.cpp
     test_voice_backup_worker.cpp
     test_bio_runtime_stage.cpp
     test_bion_checkpoint_worker.cpp
@@ -373,6 +376,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/voice_daemon_helpers.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
+    ${LIGHT_AI_ROOT}/src/audio/fast_predictor_ipc.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp

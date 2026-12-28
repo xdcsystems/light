@@ -576,6 +576,7 @@ add_executable(light-ai-voice
     src/main_voice.cpp
     src/audio/mel_frontend.cpp
     src/audio/voice_npu_stage.cpp
+    src/audio/fast_predictor_ipc.cpp
     src/audio/voice_rknn_backend.cpp
     src/audio/alsa_capture.cpp
     src/audio/alsa_playback.cpp

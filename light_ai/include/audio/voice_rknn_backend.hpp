@@ -19,8 +19,6 @@ class Log;
 namespace light_ai::audio
 {
 
-constexpr std::size_t kVoiceModelSlotCount = 3u;
-
 struct VoiceSlotIoMeta
 {
     rknn_tensor::TensorAttrDesc in_desc {};
@@ -30,7 +28,7 @@ struct VoiceSlotIoMeta
     bool valid = false;
 };
 
-// Owns up to 3 RknnEngine instances (KWS, ASR, TTS) strictly bound to RKNN_NPU_CORE_2.
+// Owns up to 4 RknnEngine instances (KWS, ASR, TTS, Predictor) strictly bound to RKNN_NPU_CORE_2.
 // All calls are serialized by VoiceNpuStage's intra-process PiMutex.
 class VoiceRknnBackend : private NonMovable<VoiceRknnBackend>
 {

@@ -152,6 +152,22 @@ Status check_lazy_load_budget( uint64_t mem_available_kib, uint64_t min_required
     return {};
 }
 
+int voice_slot_input_cap( const VoiceModelSlot slot ) noexcept
+{
+    const auto idx = static_cast<std::size_t>( slot );
+    if ( idx >= kVoiceModelSlotCount )
+        return 0;
+    return kVoiceSlotMaxInputSlots[idx];
+}
+
+int effective_voice_input_slots( const VoiceModelSlot slot, const int requested_slots ) noexcept
+{
+    const int cap = voice_slot_input_cap( slot );
+    if ( cap <= 0 || requested_slots < kVoiceMinInputSlots )
+        return 0;
+    return std::min( requested_slots, cap );
+}
+
 namespace
 {
 
@@ -163,8 +179,9 @@ Status load_optional_kws_slot( const VoiceNpuConfig& cfg,
 {
     if ( cfg.kws_model_path.empty() )
         return {};
+    const int kws_slots = effective_voice_input_slots( VoiceModelSlot::Kws, cfg.input_slots );
     const Status load_st = ops.load( ops.ctx, VoiceModelSlot::Kws, cfg.kws_model_path.c_str(),
-                                     kVoiceNpuCoreMask, cfg.input_slots, cfg.require_dma32 );
+                                     kVoiceNpuCoreMask, kws_slots, cfg.require_dma32 );
     if ( !load_st.ok() )
         return load_st;
 
@@ -244,6 +261,7 @@ Status VoiceNpuStage::start( const VoiceNpuConfig& cfg, const VoiceNpuOps& ops, 
     vocos_priority_enabled_.store( cfg_.vocos_priority_enabled, std::memory_order_release );
     vocos_priority_active_.store( false, std::memory_order_release );
     deferred_by_vocos_priority_.store( 0u, std::memory_order_release );
+    predictor_vetoed_.store( 0u, std::memory_order_release );
     set_state_locked( VoiceState::IdleListening );
     started_ = true;
 
@@ -262,6 +280,11 @@ void VoiceNpuStage::stop() noexcept
     if ( !started_ )
         return;
 
+    if ( stats_.predictor_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Predictor );
+        stats_.predictor_loaded = false;
+    }
     if ( stats_.tts_loaded )
     {
         ops_.unload( ops_.ctx, VoiceModelSlot::Tts );
@@ -328,8 +351,11 @@ Status VoiceNpuStage::ensure_lazy_slot_locked( VoiceModelSlot slot, const std::s
         return budget_st;
     }
 
+    const int eff_slots = effective_voice_input_slots( slot, cfg_.input_slots );
+    if ( eff_slots < kVoiceMinInputSlots )
+        return make_status( Errc::Invalid, "VoiceModelSlot has invalid DMA32 input slot cap" );
     const Status load_st = ops_.load( ops_.ctx, slot, path.c_str(),
-                                      kVoiceNpuCoreMask, cfg_.input_slots, cfg_.require_dma32 );
+                                      kVoiceNpuCoreMask, eff_slots, cfg_.require_dma32 );
     if ( !load_st.ok() )
     {
         stats_.last_error = load_st.code();
@@ -562,6 +588,87 @@ void VoiceNpuStage::unload_tts() noexcept
     }
 }
 
+Status VoiceNpuStage::ensure_predictor_loaded() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    return ensure_lazy_slot_locked( VoiceModelSlot::Predictor, cfg_.predictor_model_path, stats_.predictor_loaded );
+}
+
+Status VoiceNpuStage::run_predictor( const void* const feat_data, const std::size_t feat_bytes,
+                                     void* const out_data, const std::size_t out_cap,
+                                     std::size_t& out_bytes ) noexcept
+{
+    if ( feat_data == nullptr || feat_bytes == 0u || out_data == nullptr || out_cap == 0u )
+        return make_status( Errc::Invalid, "run_predictor requires valid input and output buffers" );
+
+    // Pre-lock fast veto check on barge-in abort or active Vocos priority.
+    const bool pre_abort = abort_req_.load( std::memory_order_acquire );
+    const bool pre_vocos = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
+                           vocos_priority_active_.load( std::memory_order_acquire );
+    if ( pre_abort || pre_vocos )
+    {
+        predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
+        if ( pre_vocos )
+            deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
+        return make_status( Errc::Busy, "run_predictor vetoed before CORE_2 lock" );
+    }
+
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( !started_ )
+        return make_status( Errc::Invalid, "VoiceNpuStage is not started" );
+
+    // Post-lock re-check to close the TOCTOU window while waiting on npu_mx_.
+    const bool post_abort = abort_req_.load( std::memory_order_acquire );
+    const bool post_vocos = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
+                            vocos_priority_active_.load( std::memory_order_acquire );
+    if ( post_abort || post_vocos )
+    {
+        predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
+        if ( post_vocos )
+            deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
+        return make_status( Errc::Busy, "run_predictor vetoed after CORE_2 lock" );
+    }
+
+    const Status load_st = ensure_lazy_slot_locked( VoiceModelSlot::Predictor,
+                                                    cfg_.predictor_model_path, stats_.predictor_loaded );
+    if ( !load_st.ok() )
+        return load_st;
+
+    std::size_t produced = 0u;
+    const Status st = ops_.infer( ops_.ctx, VoiceModelSlot::Predictor, 0,
+                                  feat_data, feat_bytes, out_data, out_cap, produced );
+    if ( !st.ok() )
+    {
+        stats_.last_error = st.code();
+        return st;
+    }
+
+    const bool post_infer_abort = abort_req_.load( std::memory_order_acquire );
+    const bool post_infer_vocos = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
+                                  vocos_priority_active_.load( std::memory_order_acquire );
+    if ( post_infer_abort || post_infer_vocos )
+    {
+        predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
+        if ( post_infer_vocos )
+            deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
+        return make_status( Errc::Busy, "run_predictor result discarded by barge-in or Vocos priority" );
+    }
+
+    out_bytes = produced;
+    ++stats_.predictor_runs;
+    return {};
+}
+
+void VoiceNpuStage::unload_predictor() noexcept
+{
+    const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
+    if ( started_ && stats_.predictor_loaded )
+    {
+        ops_.unload( ops_.ctx, VoiceModelSlot::Predictor );
+        stats_.predictor_loaded = false;
+    }
+}
+
 void VoiceNpuStage::unload_asr() noexcept
 {
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
@@ -579,6 +686,7 @@ VoiceNpuStats VoiceNpuStage::stats() const noexcept
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
     VoiceNpuStats out = stats_;
     out.deferred_by_vocos_priority = deferred_by_vocos_priority_.load( std::memory_order_relaxed );
+    out.predictor_vetoed = predictor_vetoed_.load( std::memory_order_relaxed );
     return out;
 }
 

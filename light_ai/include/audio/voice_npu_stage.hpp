@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,12 @@ constexpr uint32_t kVoiceMaxRssBudgetMiB = 260u;
 constexpr uint32_t kVoiceBargeInHardGateMs = 200u;
 constexpr uint32_t kVoiceBargeInTargetMs = 150u;
 constexpr int kVoiceMinInputSlots = 1;
-constexpr int kVoiceMaxInputSlots = 2;  // 3 model slots x 2 inputs <= 6 system-dma32 buffers
+constexpr std::size_t kVoiceModelSlotCount = 4u;
+constexpr int kVoiceMaxInputSlots = 2;
+constexpr int kVoiceMaxTotalDma32Slots = 6;  // per-slot caps {1, 2, 2, 1} <= 6 system-dma32 buffers
+constexpr std::array<int, kVoiceModelSlotCount> kVoiceSlotMaxInputSlots = { 1, 2, 2, 1 };
+static_assert( kVoiceSlotMaxInputSlots[0] + kVoiceSlotMaxInputSlots[1] +
+               kVoiceSlotMaxInputSlots[2] + kVoiceSlotMaxInputSlots[3] <= kVoiceMaxTotalDma32Slots );
 constexpr std::size_t kVoiceMaxDma32Bytes = 2u * 1024u * 1024u;
 constexpr std::size_t kProcMeminfoMaxReadBytes = 16384u;
 
@@ -40,6 +46,7 @@ enum class VoiceModelSlot : uint8_t
     Kws = 0,
     Asr = 1,
     Tts = 2,
+    Predictor = 3,
 };
 
 enum class VoiceState : uint8_t
@@ -56,6 +63,7 @@ struct VoiceNpuConfig
     std::string kws_model_path;
     std::string asr_model_path;
     std::string tts_model_path;
+    std::string predictor_model_path;
     std::string proc_meminfo_path = "/proc/meminfo";
     unsigned npu_core_mask = kVoiceNpuCoreMask;
     uint64_t min_mem_available_kib = kVoiceLazyLoadMinMemAvailableKiB;
@@ -70,6 +78,8 @@ struct VoiceNpuStats
     uint64_t kws_runs = 0;
     uint64_t asr_runs = 0;
     uint64_t tts_chunks = 0;
+    uint64_t predictor_runs = 0;
+    uint64_t predictor_vetoed = 0;
     uint64_t barge_in_aborts = 0;
     uint64_t lazy_load_denials = 0;
     uint64_t deferred_by_vocos_priority = 0;
@@ -79,6 +89,7 @@ struct VoiceNpuStats
     bool kws_loaded = false;
     bool asr_loaded = false;
     bool tts_loaded = false;
+    bool predictor_loaded = false;
     VoiceState state = VoiceState::Stopped;
     Errc last_error = Errc::Ok;
 };
@@ -107,6 +118,8 @@ Status validate_voice_npu_config( const VoiceNpuConfig& cfg ) noexcept;
 Status parse_mem_available_kib( std::string_view meminfo_text, uint64_t& out_kib ) noexcept;
 Status read_mem_available_kib( uint64_t& out_kib, const char* path = "/proc/meminfo" ) noexcept;
 Status check_lazy_load_budget( uint64_t mem_available_kib, uint64_t min_required_kib ) noexcept;
+int voice_slot_input_cap( VoiceModelSlot slot ) noexcept;
+int effective_voice_input_slots( VoiceModelSlot slot, int requested_slots ) noexcept;
 
 // Serializes all KWS / ASR / TTS execution on RKNN_NPU_CORE_2 under a single intra-process PiMutex.
 // Single-owner lifecycle for start()/stop(); request_barge_in(), stats(), state() are thread-safe.
@@ -167,6 +180,12 @@ public:
 
     // Explicitly releases lazy slots to reclaim RAM on memory pressure or utterance end.
     void unload_tts() noexcept;
+    // Lazy-loads and executes the 4th CORE_2 slot (Fast Predictor) with double veto check
+    // on abort_req_ and vocos_priority_active_ both before and after acquiring npu_mx_.
+    Status ensure_predictor_loaded() noexcept;
+    Status run_predictor( const void* feat_data, std::size_t feat_bytes,
+                          void* out_data, std::size_t out_cap, std::size_t& out_bytes ) noexcept;
+    void unload_predictor() noexcept;
     void unload_asr() noexcept;
 
     VoiceNpuStats stats() const noexcept;
@@ -193,6 +212,7 @@ private:
     std::atomic<bool> vocos_priority_enabled_ { false };
     std::atomic<bool> vocos_priority_active_ { false };
     std::atomic<uint64_t> deferred_by_vocos_priority_ { 0u };
+    std::atomic<uint64_t> predictor_vetoed_ { 0u };
 
     bool kws_disabled_ = false;
     KwsIoContract kws_contract_ {};

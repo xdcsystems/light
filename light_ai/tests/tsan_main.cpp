@@ -35,6 +35,7 @@ int main( int argc, char** argv )
         { "bio_runtime_stage", &test_bio_runtime_stage },
         { "bion_checkpoint_worker", &test_bion_checkpoint_worker },
         { "voice_scenarios_probe", &test_voice_scenarios_probe },
+        { "fast_predictor_w8_01", &test_fast_predictor_w8_01 },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }
