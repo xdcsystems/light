@@ -137,6 +137,7 @@ add_executable(light_ai_tests
     test_biocore.cpp
     test_biocore_ab.cpp
     test_biocore_state.cpp
+    test_synapse_variant_c.cpp
     test_biocore_soak_16n.cpp
     test_biocore_ion_soak_2h.cpp
     test_biocore_retina.cpp

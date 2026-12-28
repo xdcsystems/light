@@ -93,6 +93,81 @@ namespace biocore
         return make_status( Errc::Failed, "biocore invalid backend variant state" );
     }
 
+    Status BioBackend::set_synaptic_decay_tau_ms( const double tau_ms ) noexcept
+    {
+        if ( auto* const cpu = std::get_if<CpuNeonFp64Backend>( &impl_ ) )
+        {
+            return cpu->set_synaptic_decay_tau_ms( tau_ms );
+        }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        if ( auto* const gpu = std::get_if<MaliOpenCl3Backend>( &impl_ ) )
+        {
+            return gpu->set_synaptic_decay_tau_ms( tau_ms );
+        }
+#endif
+        return make_status( Errc::Failed, "biocore invalid backend variant state" );
+    }
+
+    double BioBackend::synaptic_decay_tau_ms() const noexcept
+    {
+        if ( const auto* const cpu = std::get_if<CpuNeonFp64Backend>( &impl_ ) )
+        {
+            return cpu->synaptic_decay_tau_ms();
+        }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        if ( const auto* const gpu = std::get_if<MaliOpenCl3Backend>( &impl_ ) )
+        {
+            return gpu->synaptic_decay_tau_ms();
+        }
+#endif
+        return kDefaultTauSynMs;
+    }
+
+    Status BioBackend::set_axial_conductance( const double g_axial ) noexcept
+    {
+        if ( auto* const cpu = std::get_if<CpuNeonFp64Backend>( &impl_ ) )
+        {
+            return cpu->set_axial_conductance( g_axial );
+        }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        if ( auto* const gpu = std::get_if<MaliOpenCl3Backend>( &impl_ ) )
+        {
+            return gpu->set_axial_conductance( g_axial );
+        }
+#endif
+        return make_status( Errc::Failed, "biocore invalid backend variant state" );
+    }
+
+    double BioBackend::axial_conductance() const noexcept
+    {
+        if ( const auto* const cpu = std::get_if<CpuNeonFp64Backend>( &impl_ ) )
+        {
+            return cpu->axial_conductance();
+        }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        if ( const auto* const gpu = std::get_if<MaliOpenCl3Backend>( &impl_ ) )
+        {
+            return gpu->axial_conductance();
+        }
+#endif
+        return kDefaultAxialConductance;
+    }
+
+    Status BioBackend::apply_variant_c_synapse_profile() noexcept
+    {
+        if ( auto* const cpu = std::get_if<CpuNeonFp64Backend>( &impl_ ) )
+        {
+            return cpu->apply_variant_c_synapse_profile();
+        }
+#if defined( BIOCORE_ENABLE_OPENCL ) && ( BIOCORE_ENABLE_OPENCL != 0 )
+        if ( auto* const gpu = std::get_if<MaliOpenCl3Backend>( &impl_ ) )
+        {
+            return gpu->apply_variant_c_synapse_profile();
+        }
+#endif
+        return make_status( Errc::Failed, "biocore invalid backend variant state" );
+    }
+
     Status BioBackend::step_fused( const FastStepConfig& cfg,
                                    const SensorySpikeBatch& spikes,
                                    const int retina_y8_dma_fd,

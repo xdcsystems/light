@@ -37,7 +37,7 @@ namespace
 {
     constexpr double kRestVmMv = -65.0;
     constexpr float kCapUfCm2 = 1.0f;
-    constexpr float kAxialConductance = 0.25f;
+    constexpr float kAxialConductance = static_cast<float>( biocore::kDefaultAxialConductance );
     constexpr float kInitGateM = 0.0529f;
     constexpr float kInitGateH = 0.5961f;
     constexpr float kInitGateN = 0.3177f;
@@ -147,6 +147,7 @@ namespace
         release_mem_handle( h.buf_post_trace );
         release_mem_handle( h.buf_firing_rate_ema );
         release_mem_handle( h.buf_homeo_scale );
+        release_mem_handle( h.buf_comp_i_syn );
         release_mem_handle( h.buf_d_ring );
         release_mem_handle( h.buf_readback );
 
@@ -623,6 +624,7 @@ namespace
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_post_trace ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, n_pad * sizeof( float ), h.buf_firing_rate_ema ) &&
             alloc_device_buf( ctx, CL_MEM_READ_ONLY, n_pad * sizeof( float ), h.buf_homeo_scale ) &&
+            alloc_device_buf( ctx, CL_MEM_READ_WRITE, c_pad * sizeof( float ), h.buf_comp_i_syn ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, ring_words * sizeof( uint64_t ), h.buf_d_ring ) &&
             alloc_device_buf( ctx, CL_MEM_READ_WRITE, rb_len * sizeof( uint32_t ), h.buf_readback );
         if ( !alloc_ok )
@@ -674,6 +676,7 @@ namespace
             }
         }
         const std::vector<float> zeros_n( p.n_padded, 0.0f );
+        const std::vector<float> zeros_c( p.c_padded, 0.0f );
         const std::vector<float> gm_init( p.n_padded, kInitGateM );
         const std::vector<float> gh_init( p.n_padded, kInitGateH );
         const std::vector<float> gn_init( p.n_padded, kInitGateN );
@@ -697,6 +700,7 @@ namespace
             upload_buf( q, h.buf_firing_rate_ema, zeros_n.data(), zeros_n.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_homeo_scale, staging.host_homeo_scale.data(),
                         staging.host_homeo_scale.size() * sizeof( float ) ) &&
+            upload_buf( q, h.buf_comp_i_syn, zeros_c.data(), zeros_c.size() * sizeof( float ) ) &&
             upload_buf( q, h.buf_d_ring, d_ring_zero.data(), d_ring_zero.size() * sizeof( uint64_t ) ) &&
             upload_buf( q, h.buf_readback, staging.host_readback.data(), staging.host_readback.size() * sizeof( uint32_t ) );
         const cl_int fin = clFinish( q );
@@ -753,13 +757,14 @@ namespace
         const uint32_t slots = tile_ptr[tiles];
         const biocore::BucketSpec bucket { p.active_neurons, p.comps_per_neuron };
         const biocore::LayoutBudgetResult budget = biocore::compute_l2_budget( &bucket, 1u, slots, p.delay_ring_depth );
-        // W_hot also covers per-tile CSR offsets, packed readback, DD lo word of ext_current, and homeo_scale.
+        // W_hot also covers per-tile CSR offsets, packed readback, DD lo word of ext_current, homeo_scale, comp_i_syn.
         const std::size_t tile_ptr_bytes = tile_ptr.size() * sizeof( uint32_t );
         const std::size_t readback_bytes = readback_words( p.max_fused_ticks ) * sizeof( uint32_t );
         const std::size_t ext_dd_extra_bytes = static_cast<std::size_t>( p.n_padded ) * sizeof( float );
         const std::size_t homeo_scale_bytes = static_cast<std::size_t>( p.n_padded ) * sizeof( float );
+        const std::size_t comp_isyn_bytes = static_cast<std::size_t>( p.c_padded ) * sizeof( float );
         const std::size_t w_hot_total = static_cast<std::size_t>( budget.w_hot_bytes ) + tile_ptr_bytes + readback_bytes +
-                                        ext_dd_extra_bytes + homeo_scale_bytes;
+                                        ext_dd_extra_bytes + homeo_scale_bytes + comp_isyn_bytes;
         if ( w_hot_total > biocore::kL2HotBudgetBytes )
         {
             return make_status( Errc::Invalid,
@@ -880,7 +885,7 @@ namespace
                set_mem_arg( k, 32u, h.buf_firing_rate_ema ) && set_mem_arg( k, 33u, h.buf_d_ring ) &&
                set_mem_arg( k, 34u, h.buf_readback ) && set_arg( k, 35u, max_delay ) &&
                ( clSetKernelArg( k, 36u, tick_dynamic_local_bytes( c_per_n ), nullptr ) == CL_SUCCESS ) &&
-               set_mem_arg( k, 37u, h.buf_homeo_scale );
+               set_mem_arg( k, 37u, h.buf_homeo_scale ) && set_mem_arg( k, 39u, h.buf_comp_i_syn );
     }
 
     bool bind_slow_stdp_invariant_args( const biocore::MaliOclDeviceHandles& h, const biocore::MaliOclInitTopology& p ) noexcept
@@ -1161,6 +1166,26 @@ namespace
         return true;
     }
 
+    bool read_comp_floats_as_double( cl_command_queue q, void* const buf, const uint16_t neurons, const uint16_t cpn,
+                                     const uint32_t c_padded, std::vector<float>& scratch, std::vector<double>& out )
+    {
+        if ( !read_floats( q, buf, static_cast<std::size_t>( c_padded ), scratch ) )
+        {
+            return false;
+        }
+        out.assign( static_cast<std::size_t>( neurons ) * cpn, 0.0 );
+        for ( uint16_t n = 0u; n < neurons; ++n )
+        {
+            for ( uint16_t lc = 0u; lc < cpn; ++lc )
+            {
+                const std::size_t flat = ( static_cast<std::size_t>( n ) * cpn ) + lc;
+                const std::size_t slot = biocore::aosoa16_offset( n, lc, cpn );
+                out[flat] = static_cast<double>( scratch[slot] );
+            }
+        }
+        return true;
+    }
+
     // Blocking read-modify-write of one DD float2 (hi, lo) at float index `first`; debug seams only (queue drained).
     bool rmw_device_dd( cl_command_queue q, void* const buf, const std::size_t first, const double add_hi, const double add_lo,
                         const bool replace )
@@ -1230,6 +1255,8 @@ namespace biocore
         tick_count_ = 0uLL;
         last_dt_ms_ = 0.05;
         last_fused_k_ = 10u;
+        tau_syn_ms_ = kDefaultTauSynMs;
+        g_axial_scalar_ = kDefaultAxialConductance;
         m_total_ref_mol_.fill( 0.0 );
         mods_ = NeuromodulatorState {};
         bg_state_ = BgState {};
@@ -1312,6 +1339,16 @@ namespace biocore
         }
 
         // Commit phase is strictly noexcept.
+        commit_init_state( scoped, params, retina_geo, cfg.ocl_profiling, staging );
+        return {};
+    }
+
+    void MaliOpenCl3Backend::commit_init_state( MaliOclScopedHandles& scoped,
+                                                const MaliOclInitTopology& params,
+                                                const RetinaGeometry& retina_geo,
+                                                const bool ocl_profiling,
+                                                MaliOclInitStaging& staging ) noexcept
+    {
         reset();
         ocl_ = scoped.handles;
         scoped.committed = true;
@@ -1330,8 +1367,10 @@ namespace biocore
         tick_count_ = 0uLL;
         last_dt_ms_ = 0.05;
         last_fused_k_ = ( params.min_axonal_delay_ticks < 10u ) ? params.min_axonal_delay_ticks : 10u;
+        tau_syn_ms_ = kDefaultTauSynMs;
+        g_axial_scalar_ = kDefaultAxialConductance;
         retina_geo_ = retina_geo;
-        ocl_profiling_ = cfg.ocl_profiling;
+        ocl_profiling_ = ocl_profiling;
         last_profile_ = MaliStepProfile {};
         last_telemetry_ = BioInvariantTelemetry {};
         m_total_ref_mol_ = staging.m_total_ref_mol;
@@ -1349,12 +1388,66 @@ namespace biocore
         syn_canonical_to_slot_.swap( staging.syn_canonical_to_slot );
         initialized_ = true;
         ++init_generation_;
-        return {};
     }
 
     Status MaliOpenCl3Backend::run_canary() noexcept
     {
         return run_canary_handles( ocl_ );
+    }
+
+    Status MaliOpenCl3Backend::set_synaptic_decay_tau_ms( const double tau_ms ) noexcept
+    {
+        if ( !std::isfinite( tau_ms ) || tau_ms < 0.0 )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 invalid tau_syn_ms" );
+        }
+        tau_syn_ms_ = ( tau_ms == 0.0 ) ? 0.0 : tau_ms;
+        return {};
+    }
+
+    Status MaliOpenCl3Backend::set_axial_conductance( const double g_axial ) noexcept
+    {
+        if ( !initialized_ )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 backend not initialized" );
+        }
+        const float g_f = static_cast<float>( g_axial );
+        if ( !std::isfinite( g_axial ) || g_axial <= 0.0 || !std::isfinite( g_f ) || g_f <= 0.0f )
+        {
+            return make_status( Errc::Invalid, "biocore MaliOpenCl3 invalid g_axial" );
+        }
+        try
+        {
+            std::vector<float> buf( c_padded_, 0.0f );
+            for ( uint16_t n = 0u; n < active_neurons_; ++n )
+            {
+                for ( uint16_t lc = 1u; lc < comps_per_neuron_; ++lc )
+                {
+                    buf[aosoa16_offset( n, lc, comps_per_neuron_ )] = g_f;
+                }
+            }
+            cl_command_queue q = as_queue( ocl_.queue );
+            if ( !upload_buf( q, ocl_.buf_g_axial, buf.data(), buf.size() * sizeof( float ) ) || clFinish( q ) != CL_SUCCESS )
+            {
+                return make_status( Errc::Failed, "biocore MaliOpenCl3 g_axial upload failed" );
+            }
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return make_status( Errc::NoMemory, "biocore MaliOpenCl3 g_axial staging allocation failed" );
+        }
+        g_axial_scalar_ = g_axial;
+        return {};
+    }
+
+    Status MaliOpenCl3Backend::apply_variant_c_synapse_profile() noexcept
+    {
+        const Status gst = set_axial_conductance( kVariantCAxialConductance );
+        if ( !gst.ok() )
+        {
+            return gst;
+        }
+        return set_synaptic_decay_tau_ms( kVariantCTauSynMs );
     }
 
     Status MaliOpenCl3Backend::run_dd_oracle( const uint32_t* const ops,
@@ -1373,9 +1466,10 @@ namespace biocore
         cl_kernel k = as_kernel( ocl_.kernel_tick );
         const float dt_f = static_cast<float>( cfg.dt_ms );
         const uint32_t gate = cfg.da_stdp_gate;
+        const float syn_decay = ( tau_syn_ms_ > 0.0 ) ? static_cast<float>( std::exp( -cfg.dt_ms / tau_syn_ms_ ) ) : 0.0f;
         // Invariant arguments were bound once in init (bind_tick_invariant_args).
         const bool args_ok = set_arg( k, 5u, base_cursor ) && set_arg( k, 6u, tick_count ) && set_arg( k, 8u, dt_f ) &&
-                             set_arg( k, 9u, gate );
+                             set_arg( k, 9u, gate ) && set_arg( k, 38u, syn_decay );
         if ( !args_ok )
         {
             return make_status( Errc::Failed, "biocore MaliOpenCl3: clSetKernelArg(biocore_tick_neuron) failed" );
@@ -1975,7 +2069,9 @@ namespace biocore
                             read_floats_as_double( q, ocl_.buf_gate_h, active_neurons_, f32, tmp.gate_h ) &&
                             read_floats_as_double( q, ocl_.buf_gate_n, active_neurons_, f32, tmp.gate_n ) &&
                             read_dd_ions( q, ocl_.buf_ion_intra, active_neurons_, comps_per_neuron_, c_padded_, f32, tmp.ion_intra ) &&
-                            read_dd_ions( q, ocl_.buf_ion_extra, active_neurons_, comps_per_neuron_, c_padded_, f32, tmp.ion_extra );
+                            read_dd_ions( q, ocl_.buf_ion_extra, active_neurons_, comps_per_neuron_, c_padded_, f32, tmp.ion_extra ) &&
+                            read_comp_floats_as_double( q, ocl_.buf_comp_i_syn, active_neurons_, comps_per_neuron_, c_padded_,
+                                                        f32, tmp.comp_i_syn );
             if ( !ok )
             {
                 return make_status( Errc::Failed, "biocore MaliOpenCl3 export_parity_state readback failed" );
@@ -2037,6 +2133,7 @@ namespace biocore
             };
             const CanonicalParitySnapshot snap {
                 &parity, &v_m, &grn_matrix_, m_total_ref_mol_, bg_state_, tick_count_, last_dt_ms_, last_fused_k_,
+                tau_syn_ms_, g_axial_scalar_,
             };
             return export_bion_v15_from_parity( init_cfg, snap, generation_id, timestamp_utc_ns, out_bytes );
         }

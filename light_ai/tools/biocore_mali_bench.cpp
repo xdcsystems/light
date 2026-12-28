@@ -506,17 +506,18 @@ namespace
     int check_state_fields( const biocore::BiocoreParityState& c, const biocore::BiocoreParityState& g )
     {
         int failures = 0;
-        const std::array<const char*, 9> names { "w_curr", "w_late",   "e_ij",   "pre_trace", "post_trace",
-                                                 "firing_rate_ema", "gate_m", "gate_h", "gate_n" };
-        const std::array<double, 9> diffs { max_mixed_diff( c.w_curr, g.w_curr ),
-                                            max_mixed_diff( c.w_late, g.w_late ),
-                                            max_mixed_diff( c.e_ij, g.e_ij ),
-                                            max_mixed_diff( c.pre_trace, g.pre_trace ),
-                                            max_mixed_diff( c.post_trace, g.post_trace ),
-                                            max_mixed_diff( c.firing_rate_ema, g.firing_rate_ema ),
-                                            max_mixed_diff( c.gate_m, g.gate_m ),
-                                            max_mixed_diff( c.gate_h, g.gate_h ),
-                                            max_mixed_diff( c.gate_n, g.gate_n ) };
+        const std::array<const char*, 10> names { "w_curr", "w_late", "e_ij", "pre_trace", "post_trace",
+                                                  "firing_rate_ema", "gate_m", "gate_h", "gate_n", "comp_i_syn" };
+        const std::array<double, 10> diffs { max_mixed_diff( c.w_curr, g.w_curr ),
+                                             max_mixed_diff( c.w_late, g.w_late ),
+                                             max_mixed_diff( c.e_ij, g.e_ij ),
+                                             max_mixed_diff( c.pre_trace, g.pre_trace ),
+                                             max_mixed_diff( c.post_trace, g.post_trace ),
+                                             max_mixed_diff( c.firing_rate_ema, g.firing_rate_ema ),
+                                             max_mixed_diff( c.gate_m, g.gate_m ),
+                                             max_mixed_diff( c.gate_h, g.gate_h ),
+                                             max_mixed_diff( c.gate_n, g.gate_n ),
+                                             max_mixed_diff( c.comp_i_syn, g.comp_i_syn ) };
         bool fields_ok = true;
         for ( std::size_t i = 0U; i < names.size(); ++i )
         {
@@ -1976,6 +1977,142 @@ namespace
         return failures == 0 ? kExitOk : kExitFail;
     }
 
+
+    double max_abs_vec( const std::vector<double>& v ) noexcept
+    {
+        double m = 0.0;
+        for ( const double x : v )
+        {
+            const double a = std::abs( x );
+            if ( a > m )
+            {
+                m = a;
+            }
+        }
+        return m;
+    }
+
+    int check_variant_c_fail_closed( biocore::MaliOpenCl3Backend& gpu )
+    {
+        int failures = 0;
+        biocore::MaliOpenCl3Backend uninit_gpu {};
+        expect( !uninit_gpu.set_axial_conductance( 1.0 ).ok(), "variant C: uninit mali set_axial_conductance fails", failures );
+        expect( !uninit_gpu.apply_variant_c_synapse_profile().ok(), "variant C: uninit mali apply_variant_c fails", failures );
+        const double nan_v = std::numeric_limits<double>::quiet_NaN();
+        const double inf_v = std::numeric_limits<double>::infinity();
+        expect( !gpu.set_synaptic_decay_tau_ms( -1.0 ).ok(), "variant C: negative tau_syn rejected", failures );
+        expect( !gpu.set_synaptic_decay_tau_ms( nan_v ).ok(), "variant C: NaN tau_syn rejected", failures );
+        expect( !gpu.set_synaptic_decay_tau_ms( inf_v ).ok(), "variant C: Inf tau_syn rejected", failures );
+        expect( !gpu.set_axial_conductance( 0.0 ).ok(), "variant C: zero g_axial rejected", failures );
+        expect( !gpu.set_axial_conductance( -0.5 ).ok(), "variant C: negative g_axial rejected", failures );
+        expect( !gpu.set_axial_conductance( nan_v ).ok(), "variant C: NaN g_axial rejected", failures );
+        expect( !gpu.set_axial_conductance( inf_v ).ok(), "variant C: Inf g_axial rejected", failures );
+        expect( gpu.synaptic_decay_tau_ms() == biocore::kVariantCTauSynMs, "variant C: tau_syn unchanged on error", failures );
+        expect( gpu.axial_conductance() == biocore::kVariantCAxialConductance, "variant C: g_axial unchanged on error", failures );
+        return failures;
+    }
+
+    int run_variant_c_quiescent_stability( biocore::CpuNeonFp64Backend& cpu,
+                                           biocore::MaliOpenCl3Backend& gpu,
+                                           const double peak_isyn_cpu )
+    {
+        constexpr int stability_steps = 200;
+        const biocore::FastStepConfig qcfg { kDtMs, kFusedK, 0.0f, 0U, 0U };
+        const biocore::SensorySpikeBatch empty_batch {};
+        ParityTally t {};
+        bool ok = true;
+        int step = 0;
+        while ( ok && step < stability_steps )
+        {
+            biocore::FastStepMetrics cm {};
+            biocore::FastStepMetrics gm {};
+            const Status sc = cpu.step_fused( qcfg, empty_batch, -1, -1, cm );
+            const Status sg = gpu.step_fused( qcfg, empty_batch, -1, -1, gm );
+            ok = expect( sc.ok() && sg.ok(), "variant C quiescent step_fused ok", t.failures );
+            if ( ok )
+            {
+                tally_step( t, step, cm, gm );
+            }
+            ++step;
+        }
+        int failures = t.failures;
+        expect( t.first_mismatch_step < 0 && t.cpu_spikes == t.gpu_spikes, "variant C quiescent spike parity", failures );
+        expect( t.cpu_drift_max <= kIonDriftLimit && t.gpu_drift_max <= kIonDriftLimit,
+                "variant C quiescent ion drift <= 1e-9", failures );
+        failures += check_invariant_healthy( cpu, gpu );
+        biocore::BiocoreParityState c_end {};
+        biocore::BiocoreParityState g_end {};
+        const bool ex_ok = cpu.export_parity_state( c_end ).ok() && gpu.export_parity_state( g_end ).ok();
+        if ( expect( ex_ok, "variant C quiescent export_parity_state ok", failures ) )
+        {
+            const double end_isyn_cpu = max_abs_vec( c_end.comp_i_syn );
+            const double end_isyn_gpu = max_abs_vec( g_end.comp_i_syn );
+            const double isyn_diff = max_mixed_diff( c_end.comp_i_syn, g_end.comp_i_syn );
+            print_field( "variant_c_peak_isyn_cpu", peak_isyn_cpu );
+            print_field( "variant_c_end_isyn_cpu", end_isyn_cpu );
+            print_field( "variant_c_end_isyn_gpu", end_isyn_gpu );
+            print_field( "variant_c_end_isyn_diff", isyn_diff );
+            expect( isyn_diff <= kStateFieldLimit, "variant C quiescent comp_i_syn parity <= 1e-5", failures );
+            expect( peak_isyn_cpu > 0.0 && end_isyn_cpu < peak_isyn_cpu && end_isyn_gpu < peak_isyn_cpu,
+                    "variant C comp_i_syn decays without runaway", failures );
+        }
+        failures += check_vm_parity( cpu, gpu );
+        return failures;
+    }
+
+    int run_variant_c_parity_and_stability( const std::string& cache_dir )
+    {
+        std::cout << "[variant C parity + stability] tau_syn=" << biocore::kVariantCTauSynMs
+                  << " ms, g_axial=" << biocore::kVariantCAxialConductance
+                  << ", I_syn=" << biocore::kSynapticCurrentScaleNa << " nA\n";
+        biocore::CpuNeonFp64Backend cpu {};
+        biocore::MaliOpenCl3Backend gpu {};
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        int failures = 0;
+        if ( !expect( cpu.init( icfg ).ok() && gpu.init( icfg ).ok(), "variant C cpu+gpu init", failures ) )
+        {
+            return failures;
+        }
+        const Status sc = cpu.apply_variant_c_synapse_profile();
+        const Status sg = gpu.apply_variant_c_synapse_profile();
+        if ( !expect( sc.ok() && sg.ok(), "variant C apply_variant_c_synapse_profile", failures ) )
+        {
+            return failures;
+        }
+        expect( gpu.w_hot_bytes() <= kHybridMaxWHotBytes, "variant C gpu W_hot <= 768 KiB", failures );
+        failures += check_variant_c_fail_closed( gpu );
+        biocore::BiocoreParityState rest {};
+        if ( !expect( cpu.export_parity_state( rest ).ok(), "variant C rest export", failures ) )
+        {
+            return failures;
+        }
+        failures += run_parity_steps( cpu, gpu );
+        failures += check_invariant_healthy( cpu, gpu );
+        biocore::BiocoreParityState driven_c {};
+        biocore::BiocoreParityState driven_g {};
+        double peak_isyn = 0.0;
+        if ( expect( cpu.export_parity_state( driven_c ).ok() && gpu.export_parity_state( driven_g ).ok(),
+                     "variant C driven export_parity_state", failures ) )
+        {
+            peak_isyn = max_abs_vec( driven_c.comp_i_syn );
+            const double driven_isyn_diff = max_mixed_diff( driven_c.comp_i_syn, driven_g.comp_i_syn );
+            print_field( "variant_c_driven_isyn_diff", driven_isyn_diff );
+            expect( peak_isyn > 0.0, "variant C driven comp_i_syn non-zero", failures );
+            expect( driven_isyn_diff <= kStateFieldLimit, "variant C driven comp_i_syn parity <= 1e-5", failures );
+        }
+        failures += check_full_state( cpu, gpu, rest );
+        failures += run_variant_c_quiescent_stability( cpu, gpu, peak_isyn );
+        return failures;
+    }
+
+    int run_variant_c_mode( const std::string& cache_dir )
+    {
+        print_environment();
+        const int failures = run_variant_c_parity_and_stability( cache_dir );
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " variant_c failures=" << failures << '\n';
+        return failures == 0 ? kExitOk : kExitFail;
+    }
+
     int run_bench( const std::string& cache_dir )
     {
         print_environment();
@@ -2012,6 +2149,7 @@ namespace
                   << " fused steps\n";
         failures += run_latency( cpu, gpu );
         failures += run_stage2( cache_dir, gpu );
+        failures += run_variant_c_parity_and_stability( cache_dir );
         std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " failures=" << failures << '\n';
         return failures == 0 ? kExitOk : kExitFail;
     }
@@ -2029,10 +2167,12 @@ int main( int argc, char** argv )
         const bool oracle = args.size() == 4U && args[3] == "--verify-dd-oracle";
         const bool blowup = args.size() == 4U && args[3] == "--verify-blowup-canary";
         const bool hybrid = args.size() == 4U && args[3] == "--hybrid";
-        if ( flag != "--cache-dir" || cache_dir.empty() || ( args.size() == 4U && !oracle && !blowup && !hybrid ) )
+        const bool variant_c = args.size() == 4U && args[3] == "--verify-variant-c";
+        if ( flag != "--cache-dir" || cache_dir.empty() ||
+             ( args.size() == 4U && !oracle && !blowup && !hybrid && !variant_c ) )
         {
             std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> "
-                         "[--verify-dd-oracle|--verify-blowup-canary|--hybrid]\n";
+                         "[--verify-dd-oracle|--verify-blowup-canary|--hybrid|--verify-variant-c]\n";
             return kExitBadCli;
         }
         if ( oracle )
@@ -2046,6 +2186,10 @@ int main( int argc, char** argv )
         if ( hybrid )
         {
             return run_hybrid_mode( cache_dir );
+        }
+        if ( variant_c )
+        {
+            return run_variant_c_mode( cache_dir );
         }
         return run_bench( cache_dir );
     }

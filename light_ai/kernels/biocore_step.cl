@@ -58,6 +58,7 @@
 #define BIO_WEIGHT_MAX 4.0f
 #define BIO_DA_STDP_LEARN_RATE 0.02f
 #define BIO_DA_DELTA_CLAMP_ABS 0.25f
+#define BIO_SYN_CURRENT_SCALE_NA 6.0f
 
 // Exact IEEE-754 float2 DD splits of FP64 kRestIntraMol = {0.15, 1.40, 0.001, 0.10} (recon err <= 4.44e-16).
 __constant float2 BIO_REST_INTRA_DD[BIOCORE_ION_COUNT] = {
@@ -334,7 +335,8 @@ static inline void gather_lane_synapses(uint n, uint nl, uint lane, uint lid, ui
             const float sign = (syn_type[s] == (uchar)0u) ? 1.0f : -1.0f;
             const uint pc = (uint)syn_post_comp[s];
             if (pc >= base_comp && pc < (base_comp + comps_per_neuron)) {
-                l_isyn[isyn_index(lane, pc - base_comp, nl, comps_per_neuron)] += sign * w_curr[s] * 6.0f;
+                const float delta_i = sign * w_curr[s] * BIO_SYN_CURRENT_SCALE_NA;
+                l_isyn[isyn_index(lane, pc - base_comp, nl, comps_per_neuron)] += delta_i;
             }
             pt += 1.0f;
             if (da_stdp_gate != 0u) {
@@ -599,7 +601,9 @@ __kernel void biocore_tick_neuron(
     __global uint* readback,
     const uint max_delay_ticks,
     __local float2* l_dyn,
-    __global const float* homeo_scale
+    __global const float* homeo_scale,
+    const float syn_decay,
+    __global float* comp_i_syn
 ) {
     const uint nl = (uint)get_local_id(0);
     const uint lane = (uint)get_local_id(1);
@@ -638,7 +642,8 @@ __kernel void biocore_tick_neuron(
                              // Exactly one work-group per 16-neuron tile: syn_tile_ptr holds num_wg + 1 entries.
                              (num_wg <= BIOCORE_RING_TILES_PER_SLOT) &&
                              (num_wg == ((active_neurons + 15u) / BIOCORE_TICK_NEURONS)) &&
-                             isfinite(dt_ms) && (dt_ms > 0.0f) && (max_delay_ticks > 0u) &&
+                             isfinite(dt_ms) && (dt_ms > 0.0f) && isfinite(syn_decay) &&
+                             (syn_decay >= 0.0f) && (syn_decay <= 1.0f) && (max_delay_ticks > 0u) &&
                              // Subtraction guards (each operand checked first) instead of sums that could wrap.
                              (delay_ring_depth >= tick_count) && (delay_ring_depth - tick_count >= max_delay_ticks) &&
                              (max_delay_ticks >= BIOCORE_SYN_DELAY_SPREAD_TICKS) &&
@@ -704,6 +709,7 @@ __kernel void biocore_tick_neuron(
     float gn = 0.0f;
     dd_t ext_dd = dd_from_f32(0.0f);
     const float n_homeo = active ? homeo_scale[n] : 1.0f;
+    float comp_isyn_state = active ? comp_i_syn[slot] : 0.0f;
     if (lane == 0u) {
         l_post[nl] = 0.0f;
         l_flags[nl] = 0u;
@@ -771,11 +777,13 @@ __kernel void biocore_tick_neuron(
         if (active) {
             // The per-lane synaptic reduction stays fp32 (a DD reduction cost ~20 us p50 and did not change parity); the
             // soma drive then combines the DD retina/external current with i_syn and the HH gate currents in DD.
-            float i_syn = 0.0f;
+            float i_syn_step = 0.0f;
             for (uint l = 0u; l < comps_per_neuron; ++l) {
-                i_syn += l_isyn[isyn_index(l, lane, nl, comps_per_neuron)];
+                i_syn_step += l_isyn[isyn_index(l, lane, nl, comps_per_neuron)];
             }
-            i_syn *= n_homeo;
+            i_syn_step *= n_homeo;
+            comp_isyn_state = (syn_decay > 0.0f) ? ((comp_isyn_state * syn_decay) + i_syn_step) : i_syn_step;
+            const float i_syn = comp_isyn_state;
             const dd_t v_old = dd_from_float2(l_v[li]);
             const int is_soma = (lane == 0u);
             const float v_clamped = clamp(v_old.hi, -150.0f, 150.0f);
@@ -868,6 +876,7 @@ __kernel void biocore_tick_neuron(
     }
     if (in_range && active) {
         v_m[slot] = l_v[li];
+        comp_i_syn[slot] = comp_isyn_state;
     }
     // Reuse l_dyn (4 * comps float2: dead l_v/l_rhs/l_inv_d/l_factor) for the epilogue ion-total tree reduction.
     // Each work-item already consumed its own l_v[li] above and writes only its own (ion * comps + li) slots.

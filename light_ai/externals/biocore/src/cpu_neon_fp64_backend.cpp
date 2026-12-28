@@ -29,7 +29,7 @@ namespace
     constexpr double kRestVmMv = -65.0;
     constexpr double kSpikeThresholdMv = 0.0;
     constexpr double kCapUfCm2 = 1.0;
-    constexpr double kAxialConductance = 0.25;
+    constexpr double kAxialConductance = biocore::kDefaultAxialConductance;
     constexpr double kFaradayScale = 1.0e-7;
     // Na+/K+ ATPase linearized around the resting intracellular Na+ level (1/ms): every cycle moves 3 Na+ out, 2 K+ in.
     constexpr double kNaKPumpRatePerMs = 2.0e-3;
@@ -539,6 +539,16 @@ namespace biocore
         return {};
     }
 
+    Status CpuNeonFp64Backend::apply_variant_c_synapse_profile() noexcept
+    {
+        const Status gst = set_axial_conductance( kVariantCAxialConductance );
+        if ( !gst.ok() )
+        {
+            return gst;
+        }
+        return set_synaptic_decay_tau_ms( kVariantCTauSynMs );
+    }
+
     void CpuNeonFp64Backend::apply_synaptic_inputs_and_stdp( const FastStepConfig& cfg ) noexcept
     {
         if ( tau_syn_ms_ == 0.0 )
@@ -570,7 +580,7 @@ namespace biocore
                 const double sign = ( syn_type_[s] == 0u ) ? 1.0 : -1.0;
                 const uint16_t post_comp = syn_post_comp_[s];
                 const uint16_t post_n = static_cast<uint16_t>( post_comp / comps_per_neuron_ );
-                comp_i_syn_[post_comp] += sign * w_curr_[s] * 6.0 * homeo_scale_[post_n];
+                comp_i_syn_[post_comp] += sign * w_curr_[s] * kSynapticCurrentScaleNa * homeo_scale_[post_n];
                 pre_trace_[s] += 1.0;
 
                 if ( cfg.da_stdp_gate != 0u )
@@ -1081,6 +1091,7 @@ namespace biocore
                 tmp.gate_n[n] = g.n;
             }
             tmp.d_ring = d_ring_;
+            tmp.comp_i_syn = comp_i_syn_;
         }
         catch ( const std::bad_alloc& )
         {
@@ -1624,6 +1635,9 @@ namespace biocore
                               ( p.gate_m.size() == active_neurons_ ) && ( p.gate_h.size() == active_neurons_ ) &&
                               ( p.gate_n.size() == active_neurons_ ) && ( p.ion_intra.size() == ion_len ) &&
                               ( p.ion_extra.size() == ion_len ) && ( p.d_ring.size() == d_ring_.size() ) &&
+                              ( p.comp_i_syn.empty() || ( p.comp_i_syn.size() == comp_i_syn_.size() ) ) &&
+                              std::isfinite( snap.tau_syn_ms ) && ( snap.tau_syn_ms >= 0.0 ) &&
+                              std::isfinite( snap.g_axial_scalar ) && ( snap.g_axial_scalar > 0.0 ) &&
                               ( p.delay_ring_cursor < delay_ring_depth_ );
         if ( !sizes_ok )
         {
@@ -1648,6 +1662,16 @@ namespace biocore
         std::copy_n( p.post_trace.data(), post_trace_.size(), post_trace_.data() );
         std::copy_n( p.firing_rate_ema.data(), firing_rate_ema_.size(), firing_rate_ema_.data() );
         std::copy_n( p.d_ring.data(), d_ring_.size(), d_ring_.data() );
+        if ( !p.comp_i_syn.empty() )
+        {
+            std::copy_n( p.comp_i_syn.data(), comp_i_syn_.size(), comp_i_syn_.data() );
+        }
+        else
+        {
+            std::fill( comp_i_syn_.begin(), comp_i_syn_.end(), 0.0 );
+        }
+        (void) set_axial_conductance( snap.g_axial_scalar );
+        (void) set_synaptic_decay_tau_ms( snap.tau_syn_ms );
         std::copy_n( snap.grn_matrix->data(), grn_matrix_.size(), grn_matrix_.data() );
         grn68_compute_homeo_scale_per_neuron( grn_matrix_.data(), active_neurons_, homeo_scale_.data() );
         grn_flags_ = grn_invariant_flags( grn_matrix_.data(), grn_matrix_.size() );
