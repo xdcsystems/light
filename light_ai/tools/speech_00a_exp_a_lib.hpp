@@ -1246,6 +1246,123 @@ inline bool is_track_a2_protocol_locked( const TrackA2Config& cfg )
     return is_track_a2_params_locked( cfg ) && seeds_match_exact_set( cfg.seeds, kTrackA2Seeds );
 }
 
+inline Status run_track_a2_phase2_eval_pair( biocore::CpuNeonFp64Backend& backend,
+                                             const biocore::CpuRollbackState& warm_snap,
+                                             const TrackA2Config& cfg,
+                                             const ExpATrainPhaseConfig& phase_cfg,
+                                             const std::vector<WordTarget>& words,
+                                             const std::vector<uint64_t>& templates,
+                                             const uint64_t old_eval_salt,
+                                             const uint64_t new_eval_salt,
+                                             LocalSynapsePool& pool,
+                                             QuantizedReadoutState& qstate,
+                                             CellTrainState& st,
+                                             double& ion_drift,
+                                             uint32_t& seizures,
+                                             ExpAEvalSummary& ev_old_out,
+                                             ExpAEvalSummary& ev_new_out )
+{
+    const Status st_tr =
+        run_exp_a_train_phase( backend, warm_snap, phase_cfg, words, templates, pool, &qstate, st, ion_drift, seizures );
+    if ( !st_tr.ok() )
+    {
+        return st_tr;
+    }
+    const Status st_old = evaluate_exp_a_word_range( backend, warm_snap, pool, words, templates, 0u, cfg.phase1_words,
+                                                     phase_cfg.seed, old_eval_salt, cfg.eval_per_word, cfg.step_windows,
+                                                     cfg.noise_flips, ev_old_out );
+    if ( !st_old.ok() )
+    {
+        return st_old;
+    }
+    return evaluate_exp_a_word_range( backend, warm_snap, pool, words, templates, cfg.phase1_words, cfg.num_words,
+                                      phase_cfg.seed, new_eval_salt, cfg.eval_per_word, cfg.step_windows,
+                                      cfg.noise_flips, ev_new_out );
+}
+
+struct TrackA2Phase1Snapshot
+{
+    LocalSynapsePool pool {};
+    QuantizedReadoutState qstate {};
+    CellTrainState st {};
+};
+
+struct TrackA2Phase2Evals
+{
+    ExpAEvalSummary p2_old {};
+    ExpAEvalSummary p2_new {};
+    ExpAEvalSummary nr_old {};
+    ExpAEvalSummary nr_new {};
+};
+
+inline Status run_track_a2_phase2_noreh_probe( biocore::CpuNeonFp64Backend& backend,
+                                               const biocore::CpuRollbackState& warm_snap,
+                                               const TrackA2Config& cfg,
+                                               const uint64_t seed,
+                                               const std::vector<WordTarget>& words,
+                                               const std::vector<uint64_t>& templates,
+                                               const TrackA2Phase1Snapshot& p1_snap,
+                                               ExpAEvalSummary& ev_nr_old,
+                                               ExpAEvalSummary& ev_nr_new )
+{
+    LocalSynapsePool pool_noreh = p1_snap.pool;
+    QuantizedReadoutState qstate_noreh = p1_snap.qstate;
+    CellTrainState st_noreh = p1_snap.st;
+    const ExpATrainPhaseConfig p2_nr { cfg.phase1_words, cfg.num_words, cfg.phase2_trials, cfg.step_windows,
+                                       cfg.noise_flips,  seed,          0x4333uLL };
+    double nr_ion = 0.0;
+    uint32_t nr_seiz = 0u;
+    return run_track_a2_phase2_eval_pair( backend, warm_snap, cfg, p2_nr, words, templates, 0x5444uLL, 0x5555uLL,
+                                          pool_noreh, qstate_noreh, st_noreh, nr_ion, nr_seiz, ev_nr_old, ev_nr_new );
+}
+
+inline TrackA2CellMetrics assemble_track_a2_cell_metrics( const TrackA2Config& cfg,
+                                                          const ReadoutPlasticity plasticity,
+                                                          const uint64_t seed,
+                                                          const LocalSynapsePool& pool,
+                                                          const ExpAEvalSummary& ev_p1_old,
+                                                          const TrackA2Phase2Evals& p2_evals,
+                                                          double ion_drift,
+                                                          uint32_t seizures )
+{
+    TrackA2CellMetrics res {};
+    res.plasticity = plasticity;
+    res.seed = seed;
+    res.old_word_acc_p1 = ev_p1_old.exact_acc.mean;
+    res.old_word_acc_p2_rehearsed = p2_evals.p2_old.exact_acc.mean;
+    res.new_word_acc_p2_rehearsed = p2_evals.p2_new.exact_acc.mean;
+    const uint32_t total_p2 = p2_evals.p2_old.total_trials + p2_evals.p2_new.total_trials;
+    res.overall_acc_p2 = ( total_p2 > 0u )
+                             ? ( static_cast<double>( p2_evals.p2_old.exact_hits + p2_evals.p2_new.exact_hits ) /
+                                 static_cast<double>( total_p2 ) )
+                             : 0.0;
+    res.old_word_retention_delta_rehearsed = res.old_word_acc_p2_rehearsed - res.old_word_acc_p1;
+    res.old_word_acc_p2_no_rehearsal = p2_evals.nr_old.exact_acc.mean;
+    res.new_word_acc_p2_no_rehearsal = p2_evals.nr_new.exact_acc.mean;
+    const uint32_t eval_steps = p2_evals.p2_old.total_steps + p2_evals.p2_new.total_steps;
+    res.mean_active_hidden_per_step =
+        ( eval_steps > 0u )
+            ? ( static_cast<double>( p2_evals.p2_old.sum_active_hidden_neurons +
+                                     p2_evals.p2_new.sum_active_hidden_neurons ) /
+                static_cast<double>( eval_steps ) )
+            : 0.0;
+    res.weight_stats = compute_readout_weight_stats( pool.readout_w, cfg.active_hidden );
+    res.max_tie_rate =
+        std::max( ev_p1_old.tie_rate, std::max( p2_evals.p2_old.tie_rate, p2_evals.p2_new.tie_rate ) );
+    ion_drift = merge_ion_drift( ion_drift, ev_p1_old.ion_drift_max, seizures );
+    ion_drift = merge_ion_drift( ion_drift, p2_evals.p2_old.ion_drift_max, seizures );
+    ion_drift = merge_ion_drift( ion_drift, p2_evals.p2_new.ion_drift_max, seizures );
+    seizures += ev_p1_old.seizure_count + p2_evals.p2_old.seizure_count + p2_evals.p2_new.seizure_count;
+    res.ion_drift_max = ion_drift;
+    res.seizure_count = seizures;
+    res.biophysical_ok = exp_a_biophysical_safety_ok( ev_p1_old ) && exp_a_biophysical_safety_ok( p2_evals.p2_old ) &&
+                         exp_a_biophysical_safety_ok( p2_evals.p2_new ) && std::isfinite( ion_drift ) &&
+                         ( ion_drift <= kMaxIonDrift ) && ( seizures == 0u );
+    res.tie_ok = ( res.max_tie_rate <= kMaxValidTieRate );
+    res.safety_ok = res.biophysical_ok && ( ( plasticity == ReadoutPlasticity::Fp64Plastic ) ? res.tie_ok : true );
+    return res;
+}
+
 inline Status run_track_a2_single_seed_format( const TrackA2Config& cfg,
                                                const ReadoutPlasticity plasticity,
                                                const uint64_t seed,
@@ -1275,16 +1392,11 @@ inline Status run_track_a2_single_seed_format( const TrackA2Config& cfg,
     uint32_t seizures = 0u;
 
     // Phase 1: train on old words [0 .. phase1_words - 1].
-    ExpATrainPhaseConfig p1 {};
-    p1.word_begin = 0u;
-    p1.word_end = cfg.phase1_words;
-    p1.trials = cfg.phase1_trials;
-    p1.step_windows = cfg.step_windows;
-    p1.noise_flips = cfg.noise_flips;
-    p1.seed = seed;
-    p1.noise_salt = 0x4111uLL;
-    const Status st_p1 =
-        run_exp_a_train_phase( backend, warm_snap, p1, words, templates, pool, &qstate, st, ion_drift, seizures );
+    const Status st_p1 = run_exp_a_train_phase(
+        backend, warm_snap,
+        ExpATrainPhaseConfig { 0u, cfg.phase1_words, cfg.phase1_trials, cfg.step_windows, cfg.noise_flips, seed,
+                               0x4111uLL },
+        words, templates, pool, &qstate, st, ion_drift, seizures );
     if ( !st_p1.ok() )
     {
         return st_p1;
@@ -1299,104 +1411,30 @@ inline Status run_track_a2_single_seed_format( const TrackA2Config& cfg,
     }
 
     // Snapshot Phase-1 state for informational no-rehearsal Phase-2 probe (new words only).
-    LocalSynapsePool pool_noreh = pool;
-    QuantizedReadoutState qstate_noreh = qstate;
-    CellTrainState st_noreh = st;
+    const TrackA2Phase1Snapshot p1_snap { pool, qstate, st };
+    TrackA2Phase2Evals p2_evals {};
 
     // Main Phase 2 (rehearsed): adapt to all words [0 .. num_words - 1].
-    ExpATrainPhaseConfig p2 = p1;
-    p2.word_begin = 0u;
-    p2.word_end = cfg.num_words;
-    p2.trials = cfg.phase2_trials;
-    p2.noise_salt = 0x4222uLL;
-    const Status st_p2 =
-        run_exp_a_train_phase( backend, warm_snap, p2, words, templates, pool, &qstate, st, ion_drift, seizures );
-    if ( !st_p2.ok() )
+    const Status sp2 = run_track_a2_phase2_eval_pair(
+        backend, warm_snap, cfg,
+        ExpATrainPhaseConfig { 0u, cfg.num_words, cfg.phase2_trials, cfg.step_windows, cfg.noise_flips, seed,
+                               0x4222uLL },
+        words, templates, 0x5222uLL, 0x5333uLL, pool, qstate, st, ion_drift, seizures, p2_evals.p2_old,
+        p2_evals.p2_new );
+    if ( !sp2.ok() )
     {
-        return st_p2;
-    }
-    ExpAEvalSummary ev_p2_old {};
-    const Status se2_old = evaluate_exp_a_word_range( backend, warm_snap, pool, words, templates, 0u, cfg.phase1_words,
-                                                      seed, 0x5222uLL, cfg.eval_per_word, cfg.step_windows,
-                                                      cfg.noise_flips, ev_p2_old );
-    if ( !se2_old.ok() )
-    {
-        return se2_old;
-    }
-    ExpAEvalSummary ev_p2_new {};
-    const Status se2_new = evaluate_exp_a_word_range( backend, warm_snap, pool, words, templates, cfg.phase1_words,
-                                                      cfg.num_words, seed, 0x5333uLL, cfg.eval_per_word,
-                                                      cfg.step_windows, cfg.noise_flips, ev_p2_new );
-    if ( !se2_new.ok() )
-    {
-        return se2_new;
+        return sp2;
     }
 
     // Informational Phase 2 (no rehearsal): train ONLY on new words [phase1_words .. num_words - 1].
-    ExpATrainPhaseConfig p2_nr = p1;
-    p2_nr.word_begin = cfg.phase1_words;
-    p2_nr.word_end = cfg.num_words;
-    p2_nr.trials = cfg.phase2_trials;
-    p2_nr.noise_salt = 0x4333uLL;
-    double nr_ion = 0.0;
-    uint32_t nr_seiz = 0u;
-    const Status st_nr = run_exp_a_train_phase( backend, warm_snap, p2_nr, words, templates, pool_noreh, &qstate_noreh,
-                                                st_noreh, nr_ion, nr_seiz );
-    if ( !st_nr.ok() )
+    const Status snr = run_track_a2_phase2_noreh_probe( backend, warm_snap, cfg, seed, words, templates, p1_snap,
+                                                        p2_evals.nr_old, p2_evals.nr_new );
+    if ( !snr.ok() )
     {
-        return st_nr;
-    }
-    ExpAEvalSummary ev_nr_old {};
-    const Status snr_old = evaluate_exp_a_word_range( backend, warm_snap, pool_noreh, words, templates, 0u,
-                                                      cfg.phase1_words, seed, 0x5444uLL, cfg.eval_per_word,
-                                                      cfg.step_windows, cfg.noise_flips, ev_nr_old );
-    if ( !snr_old.ok() )
-    {
-        return snr_old;
-    }
-    ExpAEvalSummary ev_nr_new {};
-    const Status snr_new = evaluate_exp_a_word_range( backend, warm_snap, pool_noreh, words, templates,
-                                                      cfg.phase1_words, cfg.num_words, seed, 0x5555uLL,
-                                                      cfg.eval_per_word, cfg.step_windows, cfg.noise_flips, ev_nr_new );
-    if ( !snr_new.ok() )
-    {
-        return snr_new;
+        return snr;
     }
 
-    TrackA2CellMetrics res {};
-    res.plasticity = plasticity;
-    res.seed = seed;
-    res.old_word_acc_p1 = ev_p1_old.exact_acc.mean;
-    res.old_word_acc_p2_rehearsed = ev_p2_old.exact_acc.mean;
-    res.new_word_acc_p2_rehearsed = ev_p2_new.exact_acc.mean;
-    const uint32_t total_p2 = ev_p2_old.total_trials + ev_p2_new.total_trials;
-    res.overall_acc_p2 = ( total_p2 > 0u )
-                             ? ( static_cast<double>( ev_p2_old.exact_hits + ev_p2_new.exact_hits ) /
-                                 static_cast<double>( total_p2 ) )
-                             : 0.0;
-    res.old_word_retention_delta_rehearsed = res.old_word_acc_p2_rehearsed - res.old_word_acc_p1;
-    res.old_word_acc_p2_no_rehearsal = ev_nr_old.exact_acc.mean;
-    res.new_word_acc_p2_no_rehearsal = ev_nr_new.exact_acc.mean;
-    const uint32_t eval_steps = ev_p2_old.total_steps + ev_p2_new.total_steps;
-    res.mean_active_hidden_per_step =
-        ( eval_steps > 0u )
-            ? ( static_cast<double>( ev_p2_old.sum_active_hidden_neurons + ev_p2_new.sum_active_hidden_neurons ) /
-                static_cast<double>( eval_steps ) )
-            : 0.0;
-    res.weight_stats = compute_readout_weight_stats( pool.readout_w, cfg.active_hidden );
-    res.max_tie_rate = std::max( ev_p1_old.tie_rate, std::max( ev_p2_old.tie_rate, ev_p2_new.tie_rate ) );
-    ion_drift = merge_ion_drift( ion_drift, ev_p1_old.ion_drift_max, seizures );
-    ion_drift = merge_ion_drift( ion_drift, ev_p2_old.ion_drift_max, seizures );
-    ion_drift = merge_ion_drift( ion_drift, ev_p2_new.ion_drift_max, seizures );
-    seizures += ev_p1_old.seizure_count + ev_p2_old.seizure_count + ev_p2_new.seizure_count;
-    res.ion_drift_max = ion_drift;
-    res.seizure_count = seizures;
-    res.biophysical_ok = exp_a_biophysical_safety_ok( ev_p1_old ) && exp_a_biophysical_safety_ok( ev_p2_old ) &&
-                         exp_a_biophysical_safety_ok( ev_p2_new ) && std::isfinite( ion_drift ) &&
-                         ( ion_drift <= kMaxIonDrift ) && ( seizures == 0u );
-    res.tie_ok = ( res.max_tie_rate <= kMaxValidTieRate );
-    res.safety_ok = res.biophysical_ok && ( ( plasticity == ReadoutPlasticity::Fp64Plastic ) ? res.tie_ok : true );
-    out = res;
+    out = assemble_track_a2_cell_metrics( cfg, plasticity, seed, pool, ev_p1_old, p2_evals, ion_drift, seizures );
     return Status{};
 }
 

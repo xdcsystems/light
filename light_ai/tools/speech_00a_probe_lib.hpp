@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -1046,6 +1047,61 @@ inline void accumulate_window_spikes( const std::vector<uint32_t>& spikes,
     }
 }
 
+inline void sample_motor_explore_noise( const double explore_amp,
+                                        uint64_t& tie_rng,
+                                        std::array<double, kMotorGroups>& motor_explore_noise ) noexcept
+{
+    motor_explore_noise.fill( 0.0 );
+    if ( explore_amp <= 0.0 )
+    {
+        return;
+    }
+    const double u_prob = static_cast<double>( splitmix64_next( tie_rng ) % 10000uLL ) / 10000.0;
+    if ( u_prob < std::clamp( explore_amp, 0.0, 1.0 ) )
+    {
+        const uint16_t g_exp = static_cast<uint16_t>( splitmix64_next( tie_rng ) % kMotorGroups );
+        motor_explore_noise.fill( -0.55 );
+        motor_explore_noise[g_exp] = 1.65;
+    }
+}
+
+inline Status run_motor_step_window( biocore::CpuNeonFp64Backend& backend,
+                                     const LocalSynapsePool& pool,
+                                     const uint64_t sensory_mask,
+                                     const uint16_t active_ctx_group,
+                                     const std::array<uint16_t, kPoolNeurons>& idxs,
+                                     const std::array<double, kMotorGroups>& motor_explore_noise,
+                                     std::array<float, kPoolNeurons>& currents,
+                                     std::array<double, kPoolNeurons>& prev_active,
+                                     std::array<uint32_t, kPoolNeurons>& step_spikes,
+                                     std::array<uint32_t, kMotorGroups>& group_spikes,
+                                     StepOutcome& res )
+{
+    build_window_currents( pool, sensory_mask, active_ctx_group, prev_active, motor_explore_noise, currents );
+    biocore::FastStepConfig fcfg {};
+    fcfg.fused_k = kDefaultFusedK;
+    fcfg.da_stdp_gate = 0u;
+    const biocore::SensorySpikeBatch batch { idxs.data(), kPoolNeurons, currents.data(), kPoolNeurons };
+    biocore::FastStepMetrics fm {};
+    const Status st = backend.step_fused( fcfg, batch, -1, -1, fm );
+    if ( !st.ok() )
+    {
+        return st;
+    }
+    res.ion_drift_max = merge_ion_drift( res.ion_drift_max, fm.ion_drift_max, res.seizure_count );
+    if ( ( fm.nan_inf_detected != 0u ) || ( fm.spike_count > ( kPoolNeurons * kDefaultFusedK ) ) )
+    {
+        ++res.seizure_count;
+    }
+    const std::vector<uint32_t>& spikes = backend.last_step_neuron_spikes_view();
+    if ( spikes.size() < kPoolNeurons )
+    {
+        return make_status( Errc::Failed, "biocore spike view smaller than kPoolNeurons" );
+    }
+    accumulate_window_spikes( spikes, prev_active, step_spikes, group_spikes, res );
+    return Status{};
+}
+
 inline Status run_motor_step( biocore::CpuNeonFp64Backend& backend,
                               const biocore::CpuRollbackState& warm_snap,
                               const LocalSynapsePool& pool,
@@ -1064,51 +1120,24 @@ inline Status run_motor_step( biocore::CpuNeonFp64Backend& backend,
         return rst;
     }
     std::array<uint16_t, kPoolNeurons> idxs {};
+    std::iota( idxs.begin(), idxs.end(), static_cast<uint16_t>( 0u ) );
     std::array<float, kPoolNeurons> currents {};
     std::array<uint32_t, kMotorGroups> group_spikes {};
     std::array<double, kPoolNeurons> prev_active {};
     std::array<uint32_t, kPoolNeurons> step_spikes {};
-    for ( uint16_t n = 0u; n < kPoolNeurons; ++n )
-    {
-        idxs[n] = n;
-    }
     const uint16_t active_ctx_group = ( step_idx == 0u ) ? 0u : static_cast<uint16_t>( 1u + ( prev_u1 % kMotorGroups ) );
     std::array<double, kMotorGroups> motor_explore_noise {};
-    if ( explore_amp > 0.0 )
-    {
-        const double u_prob = static_cast<double>( splitmix64_next( tie_rng ) % 10000uLL ) / 10000.0;
-        if ( u_prob < std::clamp( explore_amp, 0.0, 1.0 ) )
-        {
-            const uint16_t g_exp = static_cast<uint16_t>( splitmix64_next( tie_rng ) % kMotorGroups );
-            motor_explore_noise.fill( -0.55 );
-            motor_explore_noise[g_exp] = 1.65;
-        }
-    }
+    sample_motor_explore_noise( explore_amp, tie_rng, motor_explore_noise );
     StepOutcome res {};
     for ( uint32_t w = 0u; w < step_windows; ++w )
     {
-        build_window_currents( pool, sensory_mask, active_ctx_group, prev_active, motor_explore_noise, currents );
-        biocore::FastStepConfig fcfg {};
-        fcfg.fused_k = kDefaultFusedK;
-        fcfg.da_stdp_gate = 0u;
-        const biocore::SensorySpikeBatch batch { idxs.data(), kPoolNeurons, currents.data(), kPoolNeurons };
-        biocore::FastStepMetrics fm {};
-        const Status st = backend.step_fused( fcfg, batch, -1, -1, fm );
-        if ( !st.ok() )
+        const Status wst = run_motor_step_window( backend, pool, sensory_mask, active_ctx_group, idxs,
+                                                  motor_explore_noise, currents, prev_active, step_spikes, group_spikes,
+                                                  res );
+        if ( !wst.ok() )
         {
-            return st;
+            return wst;
         }
-        res.ion_drift_max = merge_ion_drift( res.ion_drift_max, fm.ion_drift_max, res.seizure_count );
-        if ( ( fm.nan_inf_detected != 0u ) || ( fm.spike_count > ( kPoolNeurons * kDefaultFusedK ) ) )
-        {
-            ++res.seizure_count;
-        }
-        const std::vector<uint32_t>& spikes = backend.last_step_neuron_spikes_view();
-        if ( spikes.size() < kPoolNeurons )
-        {
-            return make_status( Errc::Failed, "biocore spike view smaller than kPoolNeurons" );
-        }
-        accumulate_window_spikes( spikes, prev_active, step_spikes, group_spikes, res );
     }
     const uint16_t h_limit = std::min( pool.active_hidden, kHiddenCount );
     for ( uint16_t h = 0u; h < h_limit; ++h )
