@@ -168,6 +168,7 @@ add_executable(light_ai_tests
     test_voice_sink_vocos_aec.cpp
     test_voice_aec_barge_in.cpp
     test_voice_aec_continuous_sync.cpp
+    test_voice_scenarios_probe.cpp
     test_companion_s2s.cpp
     test_kws_contract.cpp
     test_vocos_contract.cpp
@@ -343,6 +344,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_voice_sink_vocos_aec.cpp
     test_voice_aec_barge_in.cpp
     test_voice_aec_continuous_sync.cpp
+    test_voice_scenarios_probe.cpp
     test_companion_s2s.cpp
     test_vision_latent_sdr.cpp
     test_vocos_contract.cpp
@@ -396,6 +398,7 @@ target_include_directories(light_ai_tests_tsan PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${LIGHT_AI_ROOT}/include
     ${LIGHT_AI_ROOT}/modules/telemetry
+    ${LIGHT_AI_ROOT}/tools
 )
 target_compile_options(light_ai_tests_tsan PRIVATE -Wall -Wextra -fsanitize=thread -O1 -g)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
