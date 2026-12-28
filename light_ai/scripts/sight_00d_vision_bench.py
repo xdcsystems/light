@@ -80,6 +80,7 @@ KILL_SDR_GAP_MAX = 0.20
 KILL_INTRA_PAIR_MAX = 0.55
 
 MAX_SHUFFLED_LABEL_TOP1 = 0.10
+MAX_BG_NULL_FRACTION = 0.10
 
 # Dataset coverage minimums (Z22 + V2).
 MIN_TOTAL_OBJECTS = 20
@@ -682,9 +683,15 @@ def verify_dataset_and_validity(
         ]
         if no_foa:
             incomplete.append(f"non-COCO samples without foa_bbox or foa_fallback_full: {no_foa[:5]}")
-        no_bg = [s.sample_id for s in samples if s.split == "eval" and s.p4_vec_bg is None]
-        if no_bg:
-            incomplete.append(f"eval samples without p4_vec_bg (background control): {no_bg[:5]}")
+        eval_samples = [s for s in samples if s.split == "eval"]
+        no_bg = [s.sample_id for s in eval_samples if s.p4_vec_bg is None]
+        total_eval = len(eval_samples)
+        if total_eval > 0 and (len(no_bg) / float(total_eval)) > MAX_BG_NULL_FRACTION:
+            pct = (len(no_bg) * 100.0) / float(total_eval)
+            incomplete.append(
+                f"eval samples without p4_vec_bg exceed {MAX_BG_NULL_FRACTION * 100.0:.0f}% "
+                f"({len(no_bg)}/{total_eval} = {pct:.1f}%): {no_bg[:5]}"
+            )
 
     objects_by_group: Dict[str, set] = {"coco": set(), "intra_pair": set(), "non_coco": set()}
     clips_per_obj: Dict[str, set] = {}

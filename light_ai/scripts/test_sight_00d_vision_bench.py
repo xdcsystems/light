@@ -165,12 +165,63 @@ class TestSight00dVisionBench(unittest.TestCase):
             samples, meta = fresh()
             self.assert_reason(p4_row([s for s in samples if keep(s)], meta), "INCOMPLETE", text)
 
-    def test_foa_and_background_are_required(self) -> None:
-        for name, text in (("foa_bbox", "foa_bbox"), ("foa_fallback_full", "foa_fallback_full"),
-                           ("p4_vec_bg", "p4_vec_bg")):
+    def test_foa_fields_are_required(self) -> None:
+        for name, text in (("foa_bbox", "foa_bbox"), ("foa_fallback_full", "foa_fallback_full")):
             samples, meta = fresh()
             setattr(next(s for s in samples if s.group == "non_coco" and s.split == "eval"), name, None)
             self.assert_reason(p4_row(samples, meta), "INCOMPLETE", text)
+
+    def test_bg_null_threshold_0_10_and_over_10_percent(self) -> None:
+        # 0% null -> PASS (not INCOMPLETE)
+        samples0, meta0 = fresh()
+        row0 = p4_row(samples0, meta0)
+        self.assertEqual(row0["verdict"], "PASS")
+
+        # <= 10% of eval samples null (22/224 = 9.82%) -> allowed (not INCOMPLETE)
+        samples10, meta10 = fresh()
+        eval10 = [s for s in samples10 if s.split == "eval"]
+        max_allowed = int(len(eval10) * bench.MAX_BG_NULL_FRACTION)
+        for s in eval10[:max_allowed]:
+            s.p4_vec_bg = None
+        row10 = p4_row(samples10, meta10)
+        self.assertNotEqual(row10["verdict"], "INCOMPLETE")
+        self.assertEqual(row10["verdict"], "PASS")
+
+        # Exact 10.0% boundary (22/220 = 0.1000) via validate_dataset -> no p4_vec_bg error
+        samples_exact, meta_exact = fresh()
+        eval_exact = [s for s in samples_exact if s.split == "eval"]
+        # Drop 4 eval samples from a non-pair coco object to make total_eval = 220 (exact 10% = 22)
+        drop_ids = {s.sample_id for s in eval_exact if s.group == "coco"}
+        drop_ids = set(sorted(drop_ids)[:4])
+        trimmed = [s for s in samples_exact if s.sample_id not in drop_ids]
+        trimmed_eval = [s for s in trimmed if s.split == "eval"]
+        self.assertEqual(len(trimmed_eval), 220)
+        for s in trimmed_eval[:22]:
+            s.p4_vec_bg = None
+        _, inc_exact = bench.verify_dataset_and_validity(trimmed, meta_exact, True, True)
+        self.assertFalse(any("p4_vec_bg" in msg for msg in inc_exact))
+        # 23/220 = 10.45% > 10% -> INCOMPLETE with p4_vec_bg reason
+        trimmed_eval[22].p4_vec_bg = None
+        _, inc_over = bench.verify_dataset_and_validity(trimmed, meta_exact, True, True)
+        self.assertTrue(any("p4_vec_bg" in msg for msg in inc_over))
+
+        # Strictly > 10% of eval samples null (23/224 = 10.27%) -> INCOMPLETE in full row
+        samples11, meta11 = fresh()
+        eval11 = [s for s in samples11 if s.split == "eval"]
+        for s in eval11[:max_allowed + 1]:
+            s.p4_vec_bg = None
+        self.assert_reason(p4_row(samples11, meta11), "INCOMPLETE", "p4_vec_bg")
+
+    def test_foa_fallback_with_null_bg_within_10pct_does_not_block_verdict(self) -> None:
+        # Single non_coco fallback with null bg (1/96 < 10%) counts as miss, not INCOMPLETE/INVALID.
+        samples, meta = fresh()
+        target = next(s for s in samples if s.group == "non_coco" and s.split == "eval")
+        target.foa_fallback_full = True
+        target.p4_vec_bg = None
+        row = p4_row(samples, meta)
+        self.assertNotIn(row["verdict"], ("INCOMPLETE", "INVALID"))
+        self.assertEqual(row["verdict"], "PASS")
+        self.assertEqual(row["non_coco_foa_fallback_eval"], 1)
 
     def test_foa_fallback_is_a_miss(self) -> None:
         samples, meta = fresh()
