@@ -90,3 +90,22 @@ without `p4_vec_bg`.
 Working-memory retention in `DLPFC_W` over `1-2 s` for word-object binding (Stage P4)
 is an unverified hypothesis requiring a separate small experiment before `PR-SIGHT-05`.
 It is intentionally excluded from Experiment D.
+
+## 5. Extractor Scope Boundary & Frozen Motion-Target Constants (Entry 115)
+
+- **Tool-only motion target (not yet in production `pipeline.cpp`):** In `tools/vision_foa_feature_dump_lib.hpp`,
+  the FOA target for unlabeled/non-COCO clips is computed by `compute_retina_motion_target()` from
+  `RetinaTemporalDiff` currents, and then fed into the real `vision::FoaController`. In the production
+  runtime (`src/app/pipeline.cpp`), `select_foa_target()` currently selects targets from YOLO detections
+  only, so an unknown non-COCO object does not become an FOA target in production yet. Experiment D
+  validates this motion-target path offline first; moving `compute_retina_motion_target()` into `src/`
+  and wiring it into `pipeline.cpp` is a separate follow-up PR if Experiment D passes.
+- **Frozen motion-target constants (locked prior to Experiment D):**
+  - `kDumpMotionActiveFloorNa = 0.12f`
+  - `kDumpMotionScaleMult = 1.4f`, clamped to `[0.25f, 1.0f]`
+  - `confidence = clamp(0.35f + 0.65f * salience, 0.0f, 1.0f)` where `salience = clamp(peak_na / kRetinaMaxCurrentNa, 0.0f, 1.0f)`
+- **Causal keyframe rule (unified for video and Y8):** `keyframe_idx = decoded_frames / 2` (after flushing
+  the video decoder at EOF). `VisionFoaLoop` processes frames `0..keyframe_idx` only (never future frames),
+  and both `foa_bbox`/`foa_fallback_full` and the P4/P5 features are taken from that exact `keyframe_idx`.
+- **Box area transparency:** Because `bg_random_bbox` width/height are clamped to `[0.15, 0.40]` while
+  `foa_bbox` can reach `[0.0, 1.0]`, every record exports both `foa_bbox_area` and `bg_bbox_area`.
