@@ -15,7 +15,6 @@
 #include "biocore/grn68.hpp"
 #include "check.hpp"
 #include "core/bion_format.hpp"
-#include "suites.hpp"
 
 namespace
 {

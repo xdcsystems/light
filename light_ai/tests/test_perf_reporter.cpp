@@ -8,7 +8,6 @@
 #include "core/net_perf.hpp"
 #include "core/perf_clock.hpp"
 #include "core/perf_reporter.hpp"
-#include "suites.hpp"
 
 namespace
 {

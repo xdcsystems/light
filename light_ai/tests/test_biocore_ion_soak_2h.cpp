@@ -12,7 +12,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/hines_cn_sg.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

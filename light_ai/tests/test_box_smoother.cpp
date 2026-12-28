@@ -7,7 +7,6 @@
 
 #include "render/box_smoother.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

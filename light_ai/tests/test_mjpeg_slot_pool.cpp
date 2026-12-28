@@ -3,7 +3,6 @@
 
 #include "check.hpp"
 #include "source/mjpeg_slot_pool.hpp"
-#include "suites.hpp"
 
 // The mmap failure itself (the constructor throws) cannot be forced on the
 // host without poisoning the test process: covered by review only.

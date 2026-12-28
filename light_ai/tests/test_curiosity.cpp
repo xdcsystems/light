@@ -35,7 +35,6 @@
 #include "curiosity_policy.hpp"
 #include "html_sanitizer.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 
 namespace
 {

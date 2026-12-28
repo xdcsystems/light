@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "check.hpp"
-#include "suites.hpp"
 #include "platform/tcp_pull_server.hpp"
 
 namespace

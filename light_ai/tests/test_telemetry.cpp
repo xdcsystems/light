@@ -31,7 +31,6 @@
 #include "fixed_buf.hpp"
 #include "http_server.hpp"
 #include "shm_reader.hpp"
-#include "suites.hpp"
 #include "telemetry_config.hpp"
 #include "telemetry_json.hpp"
 

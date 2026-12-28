@@ -37,7 +37,6 @@
 #include "core/ipc_contracts.hpp"
 #include "platform/pi_mutex.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 
 namespace
 {

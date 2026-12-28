@@ -18,7 +18,6 @@
 #include "biocore/bion_sidecar_store.hpp"
 #include "check.hpp"
 #include "core/ipc_contracts.hpp"
-#include "suites.hpp"
 #include "sys/core_ipc_shm.hpp"
 
 namespace

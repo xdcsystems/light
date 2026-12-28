@@ -6,7 +6,6 @@
 
 #include "check.hpp"
 #include "core/non_copyable.hpp"
-#include "suites.hpp"
 
 namespace
 {

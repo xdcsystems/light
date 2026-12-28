@@ -5,7 +5,6 @@
 
 #include "core/trail_window.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 void test_trail_window( TestRun& t )
 {

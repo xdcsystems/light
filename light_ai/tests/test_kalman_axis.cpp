@@ -4,7 +4,6 @@
 #include <cmath>
 #include "core/kalman_axis.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 void test_kalman_axis( TestRun& t )
 {

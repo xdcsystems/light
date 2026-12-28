@@ -4,7 +4,6 @@
 #include <cstdint>
 
 #include "check.hpp"
-#include "suites.hpp"
 #include "core/tracker.hpp"
 
 namespace

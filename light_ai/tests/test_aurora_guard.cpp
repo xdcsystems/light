@@ -14,7 +14,6 @@
 #include "guard_limits.hpp"
 #include "guard_protocol.hpp"
 #include "guard_rules.hpp"
-#include "suites.hpp"
 
 namespace
 {

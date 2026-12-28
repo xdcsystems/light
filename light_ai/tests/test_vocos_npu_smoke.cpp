@@ -17,7 +17,6 @@
 #include "audio/vocos_contract.hpp"
 #include "check.hpp"
 #include "core/fp16.hpp"
-#include "suites.hpp"
 #include "vocos_npu_smoke_lib.hpp"
 
 namespace

@@ -17,7 +17,6 @@
 #include "loopback.hpp"
 #include "platform/buffered_socket.hpp"
 #include "status_text.hpp"
-#include "suites.hpp"
 
 using Fill = BufferedSocket::Fill;
 using loopback::Listener;

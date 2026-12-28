@@ -10,7 +10,6 @@
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/sleep_replay_planner.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

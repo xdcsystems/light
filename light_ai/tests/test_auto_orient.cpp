@@ -3,7 +3,6 @@
 
 #include "check.hpp"
 #include "core/auto_orient.hpp"
-#include "suites.hpp"
 
 namespace
 {

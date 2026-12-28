@@ -7,7 +7,6 @@
 
 #include "check.hpp"
 #include "core/preview_ring.hpp"
-#include "suites.hpp"
 
 namespace
 {

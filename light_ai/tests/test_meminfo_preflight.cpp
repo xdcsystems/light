@@ -10,7 +10,6 @@
 
 #include "check.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 #include "sys/meminfo_preflight.hpp"
 
 namespace

@@ -1,6 +1,5 @@
 #include "check.hpp"
 #include "core/session_warmup.hpp"
-#include "suites.hpp"
 
 namespace
 {

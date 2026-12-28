@@ -9,7 +9,6 @@
 
 #include "check.hpp"
 #include "core/perf_clock.hpp"
-#include "suites.hpp"
 #include "sys/sd_watchdog.hpp"
 
 namespace

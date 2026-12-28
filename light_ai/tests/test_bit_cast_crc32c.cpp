@@ -10,7 +10,6 @@
 #include "check.hpp"
 #include "core/bit_cast.hpp"
 #include "core/crc32c.hpp"
-#include "suites.hpp"
 
 #if defined( __aarch64__ ) && !defined( __ARM_FEATURE_CRYPTO )
 #error "aarch64 unit tests must be compiled with +crypto so PMULL CRC32C folding is active"

@@ -24,7 +24,6 @@
 #include "core/bion_sidecar.hpp"
 #include "core/crc32c.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 
 namespace
 {

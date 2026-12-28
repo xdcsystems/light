@@ -12,7 +12,6 @@
 #include "config/cli.hpp"
 #include "config/option_registry.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 
 namespace
 {

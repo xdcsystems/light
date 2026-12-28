@@ -6,7 +6,6 @@
 
 #include "core/line_scan.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

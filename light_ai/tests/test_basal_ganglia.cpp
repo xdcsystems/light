@@ -14,7 +14,6 @@
 #include "biocore/basal_ganglia.hpp"
 #include "check.hpp"
 #include "core/bg_action_directive.hpp"
-#include "suites.hpp"
 
 namespace
 {

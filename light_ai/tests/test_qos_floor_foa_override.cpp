@@ -12,7 +12,6 @@
 #include "biocore/adex_tier1_event_qos.hpp"
 #include "biocore/area_registry.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 #include "vision/vision_foa_loop.hpp"
 
 namespace

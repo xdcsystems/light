@@ -19,7 +19,6 @@
 #include "loopback.hpp"
 #include "mjpeg_stream.hpp"
 #include "source/net_mjpeg_source.hpp"
-#include "suites.hpp"
 
 using loopback::Listener;
 using mjpeg_test::Bytes;

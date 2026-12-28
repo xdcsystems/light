@@ -21,7 +21,6 @@
 #include "check.hpp"
 #include "core/bit_cast.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 
 namespace
 {

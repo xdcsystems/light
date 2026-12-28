@@ -14,7 +14,6 @@
 #include "check.hpp"
 #include "speech_00a_probe_lib.hpp"
 #include "speech_00a_exp_a_lib.hpp"
-#include "suites.hpp"
 
 namespace
 {

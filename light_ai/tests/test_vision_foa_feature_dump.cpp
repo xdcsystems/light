@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "check.hpp"
-#include "suites.hpp"
 #include "vision_foa_feature_dump_lib.hpp"
 
 namespace

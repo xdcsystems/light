@@ -19,7 +19,6 @@
 #include "audio/voice_npu_stage.hpp"
 #include "check.hpp"
 #include "core/crc32c.hpp"
-#include "suites.hpp"
 
 namespace
 {

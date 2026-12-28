@@ -4,7 +4,6 @@
 
 #include "check.hpp"
 #include "core/byte_window.hpp"
-#include "suites.hpp"
 
 void test_byte_window( TestRun& t )
 {

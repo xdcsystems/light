@@ -16,7 +16,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/ocl_kernel_abi.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 #include "check.hpp"
 
 namespace

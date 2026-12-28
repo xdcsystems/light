@@ -8,7 +8,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/curator_voice.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 void test_biocore_soak_16n( TestRun& t )
 {

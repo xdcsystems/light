@@ -10,7 +10,6 @@
 #include <string>
 
 #include "check.hpp"
-#include "suites.hpp"
 #include "sys/thermal_sysfs.hpp"
 
 namespace

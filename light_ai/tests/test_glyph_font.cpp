@@ -6,7 +6,6 @@
 
 #include "check.hpp"
 #include "core/glyph_font.hpp"
-#include "suites.hpp"
 
 namespace
 {

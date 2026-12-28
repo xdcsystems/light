@@ -16,7 +16,6 @@
 #include "check.hpp"
 #include "config/config.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 
 namespace
 {

@@ -2,7 +2,6 @@
 
 #include "core/box_math.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 void test_box_math( TestRun& t )
 {

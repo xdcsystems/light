@@ -5,7 +5,6 @@
 
 #include "check.hpp"
 #include "core/vision_telemetry_tracker.hpp"
-#include "suites.hpp"
 
 void test_vision_telemetry_tracker( TestRun& t )
 {

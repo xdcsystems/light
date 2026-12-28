@@ -9,7 +9,6 @@
 
 #include "check.hpp"
 #include "core/box_filter.hpp"
-#include "suites.hpp"
 
 namespace
 {

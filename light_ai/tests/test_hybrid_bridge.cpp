@@ -12,7 +12,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/hybrid_bridge.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

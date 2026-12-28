@@ -6,7 +6,6 @@
 #include "check.hpp"
 #include "core/encode_pacer.hpp"
 #include "core/net_perf.hpp"
-#include "suites.hpp"
 
 namespace
 {

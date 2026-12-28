@@ -9,7 +9,6 @@
 
 #include "check.hpp"
 #include "npu/rknn_tensor_attr.hpp"
-#include "suites.hpp"
 
 namespace
 {

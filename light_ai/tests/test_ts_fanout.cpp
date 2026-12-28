@@ -11,7 +11,6 @@
 
 #include "../modules/ts_fanout/ts_framing.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {
