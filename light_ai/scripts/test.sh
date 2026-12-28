@@ -4,14 +4,14 @@
 # so it runs on the board and on any PC.
 # Usage: bash scripts/test.sh   (SKIP_TSAN=1: skip the ThreadSanitizer run of the threaded suites;
 #                                BUILD_ON_A76=auto|1|0, default auto (scripts/a76_env.sh): 1 runs compiles and
-#                                the two single-threaded BioCore soak suites on A76 cores via scripts/a76_slot.sh)
+#                                heavy single-threaded suites on A76 cores via scripts/a76_slot.sh)
 # Build dir: build/tests (separate CMake project, the main build/ cache is untouched).
 set -e
 
 PROJ_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)"
 TEST_BUILD_DIR="$PROJ_ROOT/build/tests"
 
-# Compiles and the two single-threaded BioCore soak suites use A76 slots when BUILD_ON_A76=1.
+# Compiles and heavy single-threaded CPU suites use A76 slots when BUILD_ON_A76=1.
 # All other light_ai_tests suites (including threaded ones) and light_ai_tests_tsan stay unpinned on
 # CFS-balanced cores so multi-thread interleaving and TSan coverage are never collapsed onto one core.
 # a76_resolve exports the resolved value: the compile launcher (a76_slot.sh) reads it from the environment
@@ -30,48 +30,68 @@ cmake --build "$TEST_BUILD_DIR" --target light_ai_tests -j"$JOBS"
 # The config tests write a temporary INI into the working directory.
 cd "$TEST_BUILD_DIR"
 if [ -n "$LAUNCH" ]; then
-    soak_2h_log="$TEST_BUILD_DIR/soak_2h.log"
-    soak_16n_log="$TEST_BUILD_DIR/soak_16n.log"
-    rm -f "$soak_2h_log" "$soak_16n_log"
-    pid_soak_2h=""
-    pid_soak_16n=""
-    cleanup_soaks() {
-        if [ -n "$pid_soak_2h" ]; then
-            kill "$pid_soak_2h" 2>/dev/null || true
-            wait "$pid_soak_2h" 2>/dev/null || true
-            pid_soak_2h=""
-        fi
-        if [ -n "$pid_soak_16n" ]; then
-            kill "$pid_soak_16n" 2>/dev/null || true
-            wait "$pid_soak_16n" 2>/dev/null || true
-            pid_soak_16n=""
-        fi
-        rm -f "$soak_2h_log" "$soak_16n_log"
+    # Verified single-threaded CPU-heavy suites (0 threads/sleeps/SHM) spread across the 4 A76 slots.
+    # All multi-threaded suites remain in the unpinned CFS run below.
+    A76_SUITES=(
+        biocore_ion_soak_2h
+        biocore_soak_16n
+        speech_00a_probe
+        learnability_probe
+        aurora_guard
+    )
+    A76_PIDS=()
+    A76_LOGS=()
+    cleanup_a76() {
+        for p in "${A76_PIDS[@]}"; do
+            if [ -n "$p" ]; then
+                kill "$p" 2>/dev/null || true
+                wait "$p" 2>/dev/null || true
+            fi
+        done
+        A76_PIDS=()
+        for lf in "${A76_LOGS[@]}"; do
+            [ -n "$lf" ] && rm -f "$lf"
+        done
+        A76_LOGS=()
     }
-    trap cleanup_soaks EXIT
-    trap 'cleanup_soaks; trap - EXIT; exit 130' INT
-    trap 'cleanup_soaks; trap - EXIT; exit 143' TERM
-    "$LAUNCH" ./light_ai_tests biocore_ion_soak_2h > "$soak_2h_log" 2>&1 &
-    pid_soak_2h=$!
-    "$LAUNCH" ./light_ai_tests biocore_soak_16n > "$soak_16n_log" 2>&1 &
-    pid_soak_16n=$!
+    trap cleanup_a76 EXIT
+    trap 'cleanup_a76; trap - EXIT; exit 130' INT
+    trap 'cleanup_a76; trap - EXIT; exit 143' TERM
+
+    EXCLUDE_ARGS=()
+    for s in "${A76_SUITES[@]}"; do
+        lf="$TEST_BUILD_DIR/a76_${s}.log"
+        rm -f "$lf"
+        "$LAUNCH" ./light_ai_tests "$s" > "$lf" 2>&1 &
+        A76_PIDS+=("$!")
+        A76_LOGS+=("$lf")
+        EXCLUDE_ARGS+=("--exclude=$s")
+    done
+
     rc_main=0
-    ./light_ai_tests --exclude=biocore_ion_soak_2h --exclude=biocore_soak_16n || rc_main=$?
+    ./light_ai_tests "${EXCLUDE_ARGS[@]}" || rc_main=$?
     if [ "$rc_main" -eq 2 ]; then
-        cleanup_soaks
+        cleanup_a76
         trap - EXIT INT TERM
         exit 2
     fi
-    rc_16n=0
-    wait "$pid_soak_16n" || rc_16n=$?
-    pid_soak_16n=""
-    rc_2h=0
-    wait "$pid_soak_2h" || rc_2h=$?
-    pid_soak_2h=""
-    cat "$soak_16n_log" "$soak_2h_log"
-    rm -f "$soak_16n_log" "$soak_2h_log"
+
+    rc_any=$rc_main
+    for i in "${!A76_PIDS[@]}"; do
+        rc_w=0
+        wait "${A76_PIDS[$i]}" || rc_w=$?
+        A76_PIDS[$i]=""
+        if [ "$rc_w" -ne 0 ]; then
+            rc_any=1
+        fi
+    done
+    for lf in "${A76_LOGS[@]}"; do
+        cat "$lf"
+        rm -f "$lf"
+    done
+    A76_LOGS=()
     trap - EXIT INT TERM
-    if [ "$rc_main" -ne 0 ] || [ "$rc_16n" -ne 0 ] || [ "$rc_2h" -ne 0 ]; then
+    if [ "$rc_any" -ne 0 ]; then
         exit 1
     fi
 else
