@@ -380,7 +380,9 @@ void Pipeline::reset_source( int src ) noexcept
     if ( src < 0 )
         return;
     visual_activity_.reset_source( static_cast<std::size_t>( src ) );
-    bio_scene_.reset_source( static_cast<std::size_t>( src ) );
+    const light_ai::app::SceneSummary scene = bio_scene_.reset_source( static_cast<std::size_t>( src ) );
+    if ( bio_.enabled() )
+        feed_bio_arbiter_and_memory( scene, 0uLL );
 }
 
 void Pipeline::drain_done_slots( int& ok ) noexcept

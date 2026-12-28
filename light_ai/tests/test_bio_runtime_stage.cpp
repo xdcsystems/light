@@ -79,6 +79,15 @@ namespace light_ai::app
         biocore::BioEngine& engine() noexcept { return stage.engine_; }
         biocore::CpuNeonFp64Backend& backend() noexcept { return stage.backend_; }
         bool last_arbiter_paused() const noexcept { return stage.last_arbiter_paused_; }
+        bool person_present() const noexcept { return stage.person_present_.load( std::memory_order_acquire ); }
+        uint64_t last_person_seen_ns() const noexcept
+        {
+            return stage.last_person_seen_ns_.load( std::memory_order_acquire );
+        }
+        uint64_t person_return_absence_ns() const noexcept
+        {
+            return stage.person_return_absence_ns_.load( std::memory_order_acquire );
+        }
         void clear_weight_stats_timestamp() noexcept { stage.last_weight_stats_ns_ = 0uLL; }
         void update_weight_stats_now( const uint64_t mono_ns ) noexcept { stage.update_weight_stats_if_due( mono_ns ); }
 
@@ -4143,6 +4152,55 @@ namespace
         std::filesystem::remove_all( dir, ec );
     }
 
+    void check_pr_int_05a_reset_presence_and_short_reconnect( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "int05a_reset_presence" );
+        const std::string shm_name = "/light_ai_int05a_pres_telem_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_int05a_pres_ipc_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, core_ipc_name );
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        const light_ai::app::BioRuntimeStageTestPeer peer { stage };
+
+        constexpr uint64_t t_seen = 100000000000uLL;
+        constexpr uint64_t short_outage_ns = 5000000000uLL;  // 5 seconds
+        stage.note_visual_presence( true, t_seen );
+        CHECK( t, peer.person_present() );
+        CHECK_EQ( t, peer.last_person_seen_ns(), t_seen );
+
+        // Camera reset passes mono_ns = 0: clears presence without clobbering last_person_seen_ns_.
+        stage.note_visual_presence( false, 0uLL );
+        CHECK( t, !peer.person_present() );
+        CHECK_EQ( t, peer.last_person_seen_ns(), t_seen );
+
+        // Reconnect after 5s: absence is 5s (< 10 min threshold), so CuratorVoice must NOT greet.
+        stage.note_visual_presence( true, t_seen + short_outage_ns );
+        CHECK( t, peer.person_present() );
+        CHECK_EQ( t, peer.last_person_seen_ns(), t_seen + short_outage_ns );
+        CHECK_EQ( t, peer.person_return_absence_ns(), short_outage_ns );
+
+        biocore::CuratorVoice curator {};
+        biocore::CuratorInputs cin {};
+        cin.now_ns = t_seen + short_outage_ns;
+        cin.wants_proactive_speak = true;
+        cin.person_present = peer.person_present();
+        cin.person_absence_before_return_ns = peer.person_return_absence_ns();
+        cin.vad_silence_ns = 10uLL * biocore::kNsPerSec;
+        const ipc::CuratorDirectivePayload dir_out = curator.evaluate( cin, 0.01 );
+        CHECK_EQ( t, static_cast<int>( dir_out.scene_tag ), 1 );  // person_near, not person_returned
+        CHECK_EQ( t, static_cast<int>( dir_out.directive ),
+                  static_cast<int>( ipc::ActionDirective::OrientTrack ) );
+
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -4202,5 +4260,6 @@ void test_bio_runtime_stage( TestRun& t )
     check_guard_p2b_try_snapshot_and_sleep_recheck( t );
     check_pr_int_05a_curator_directive_and_bg_consumer( t );
     check_pr_int_05a_live_sleep_tier1_remap( t );
+    check_pr_int_05a_reset_presence_and_short_reconnect( t );
 }
 

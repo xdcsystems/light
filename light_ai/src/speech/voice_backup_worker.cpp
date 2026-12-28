@@ -378,7 +378,10 @@ void VoiceBackupWorker::run_one( const ipc::CmdConsolidateEpisodes& cmd, const i
 
 void VoiceBackupWorker::finish_remap( const uint64_t gen_id, const Status& st ) noexcept
 {
-    const bool rejected = st.code() == Errc::Invalid;  // the batch itself is wrong: another try cannot help
+    // A permanently invalid batch G (Errc::Invalid) cannot succeed on retry: it is dropped with
+    // ack status=1 and remap_resync_needed_=true while later queued G+1 may still proceed so the
+    // worker does not deadlock waiting for an unrecoverable batch; full resync reconciles the gap.
+    const bool rejected = st.code() == Errc::Invalid;
     {
         const std::unique_lock<platform::PiMutex> lk( mu_ );
         if ( st.ok() || rejected )
@@ -393,7 +396,13 @@ void VoiceBackupWorker::finish_remap( const uint64_t gen_id, const Status& st ) 
     }
     if ( st.ok() )
     {
-        last_remapped_gen_.store( gen_id, std::memory_order_relaxed );
+        uint64_t prev_gen = last_remapped_gen_.load( std::memory_order_relaxed );
+        bool updated = false;
+        while ( !updated && prev_gen < gen_id )
+        {
+            updated = last_remapped_gen_.compare_exchange_weak(
+                prev_gen, gen_id, std::memory_order_relaxed, std::memory_order_relaxed );
+        }
         remap_completed_.fetch_add( 1u, std::memory_order_release );
         return;
     }

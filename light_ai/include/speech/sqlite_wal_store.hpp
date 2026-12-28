@@ -182,8 +182,12 @@ private:
     void* stmt_ = nullptr;
 };
 
+struct SqliteWalStoreTestPeer;
+
 class SqliteWalStore : private NonMovable<SqliteWalStore>
 {
+    friend struct SqliteWalStoreTestPeer;
+
 public:
     SqliteWalStore() noexcept = default;
     ~SqliteWalStore() noexcept { close(); }

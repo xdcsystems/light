@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
@@ -360,25 +361,42 @@ Status write_schema_meta_u64( const SqliteLibHandle& lib,
     return Status {};
 }
 
-bool sqlite_table_exists( const SqliteLibHandle& lib, void* const db, const char* const table_name ) noexcept
+Status sqlite_table_exists( const SqliteLibHandle& lib,
+                            void* const db,
+                            const char* const table_name,
+                            bool& out_exists ) noexcept
 {
+    out_exists = false;
     if ( db == nullptr || table_name == nullptr || lib.prepare_v2 == nullptr || lib.bind_text == nullptr ||
          lib.step == nullptr )
     {
-        return false;
+        return make_status( Errc::Invalid, "sqlite_table_exists_invalid" );
     }
     constexpr const char* sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;";
     void* raw_stmt = nullptr;
-    if ( lib.prepare_v2( db, sql, -1, &raw_stmt, nullptr ) != kSqliteOk || raw_stmt == nullptr )
+    const int prep_rc = lib.prepare_v2( db, sql, -1, &raw_stmt, nullptr );
+    if ( prep_rc != kSqliteOk || raw_stmt == nullptr )
     {
-        return false;
+        return sdk_status( Errc::Failed, "sqlite_prepare_table_exists", prep_rc );
     }
     const SqliteStmtGuard guard( lib, raw_stmt );
-    if ( lib.bind_text( guard.get(), 1, table_name, -1, sqlite_transient_dtor() ) != kSqliteOk )
+    const int bind_rc = lib.bind_text( guard.get(), 1, table_name, -1, sqlite_transient_dtor() );
+    if ( bind_rc != kSqliteOk )
     {
-        return false;
+        return sdk_status( Errc::Failed, "sqlite_bind_table_exists", bind_rc );
     }
-    return lib.step( guard.get() ) == kSqliteRow;
+    const int step_rc = lib.step( guard.get() );
+    if ( step_rc == kSqliteRow )
+    {
+        out_exists = true;
+        return Status {};
+    }
+    if ( step_rc == kSqliteDone )
+    {
+        out_exists = false;
+        return Status {};
+    }
+    return sdk_status( Errc::Failed, "sqlite_step_table_exists", step_rc );
 }
 
 Status validate_tier1_remap_pairs( const Tier1RemapPair* const pairs, const size_t pair_count ) noexcept
@@ -387,12 +405,18 @@ Status validate_tier1_remap_pairs( const Tier1RemapPair* const pairs, const size
     {
         return make_status( Errc::Invalid, "sqlite_remap_null_pairs" );
     }
+    std::bitset<kMaxTier1AttractorId + 1u> seen_old {};
     for ( size_t i = 0u; i < pair_count; ++i )
     {
         if ( pairs[i].old_attr_id > kMaxTier1AttractorId || pairs[i].new_attr_id > kMaxTier1AttractorId )
         {
             return make_status( Errc::Invalid, "sqlite_remap_attr_out_of_range" );
         }
+        if ( seen_old.test( pairs[i].old_attr_id ) )
+        {
+            return make_status( Errc::Invalid, "sqlite_remap_duplicate_old_id" );
+        }
+        seen_old.set( pairs[i].old_attr_id );
     }
     return Status {};
 }
@@ -1652,23 +1676,34 @@ Status SqliteWalStore::apply_remap_tables_tx( const Tier1RemapPair* const pairs,
     {
         st = populate_temp_remap_table( lib_, db_, pairs, pair_count );
     }
-    if ( st.ok() && pair_count > 0u && sqlite_table_exists( lib_, db_, "episodes" ) )
+    const auto exec_if_table = [this]( const char* const table_name, const char* const sql ) noexcept -> Status
     {
-        st = exec_simple_sql(
+        bool exists = false;
+        const Status ex_st = sqlite_table_exists( lib_, db_, table_name, exists );
+        if ( !ex_st.ok() || !exists )
+            return ex_st;
+        return exec_simple_sql( sql );
+    };
+    if ( st.ok() && pair_count > 0u )
+    {
+        st = exec_if_table(
+            "episodes",
             "UPDATE episodes SET tier1_attr_id = "
             "(SELECT new_id FROM _tier1_remap_map WHERE old_id = episodes.tier1_attr_id) "
             "WHERE tier1_attr_id IN (SELECT old_id FROM _tier1_remap_map);" );
     }
-    if ( st.ok() && pair_count > 0u && sqlite_table_exists( lib_, db_, "knowledge_facts" ) )
+    if ( st.ok() && pair_count > 0u )
     {
-        st = exec_simple_sql(
+        st = exec_if_table(
+            "knowledge_facts",
             "UPDATE knowledge_facts SET tier1_attr_id = "
             "(SELECT new_id FROM _tier1_remap_map WHERE old_id = knowledge_facts.tier1_attr_id) "
             "WHERE tier1_attr_id IN (SELECT old_id FROM _tier1_remap_map);" );
     }
-    if ( st.ok() && pair_count > 0u && sqlite_table_exists( lib_, db_, "attractor_links" ) )
+    if ( st.ok() && pair_count > 0u )
     {
-        st = exec_simple_sql(
+        st = exec_if_table(
+            "attractor_links",
             "CREATE TEMP TABLE IF NOT EXISTS _tier1_remap_links "
             "(tier0_key INTEGER NOT NULL, tier1_attr_id INTEGER NOT NULL, "
             "fact_id INTEGER NOT NULL, weight_sum INTEGER NOT NULL, "

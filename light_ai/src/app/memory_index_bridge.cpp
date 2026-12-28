@@ -668,6 +668,12 @@ size_t MemoryIndexBridge::collect_live_tier1_attrs( Tier1RemapPair* const out_pa
         const MemoryBridgeEntry& entry = entries_[i];
         if ( !entry.occupied || entry.tier1_attr_id == 0u )
             continue;
+        const bool already_seen = std::any_of(
+            out_pairs,
+            out_pairs + written,
+            [attr_id = entry.tier1_attr_id]( const Tier1RemapPair& pair ) noexcept { return pair.old_attr_id == attr_id; } );
+        if ( already_seen )
+            continue;
         out_pairs[written].old_attr_id = entry.tier1_attr_id;
         out_pairs[written].new_attr_id = entry.tier1_attr_id;
         ++written;

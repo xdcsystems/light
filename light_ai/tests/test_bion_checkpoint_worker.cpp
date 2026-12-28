@@ -697,13 +697,37 @@ namespace
             CHECK( t, !scene.observe( 0u, 1u, true ).task_switch );
         }
         CHECK_EQ( t, scene.observe( 1u, 2u, false ).tracks, static_cast<std::size_t>( 3u ) );
-        scene.reset_source( 0u );
+        // Two cameras: resetting source 0 keeps source 1 and sets task_switch = true (source 0 had tracks).
+        const light_ai::app::SceneSummary after_reset_0 = scene.reset_source( 0u );
+        CHECK_EQ( t, after_reset_0.tracks, static_cast<std::size_t>( 2u ) );
+        CHECK( t, !after_reset_0.active );
+        CHECK( t, after_reset_0.task_switch );
+        // Repeated reset on already-cleared source 0: task_switch = false, source 1 stays.
+        const light_ai::app::SceneSummary repeat_reset_0 = scene.reset_source( 0u );
+        CHECK_EQ( t, repeat_reset_0.tracks, static_cast<std::size_t>( 2u ) );
+        CHECK( t, !repeat_reset_0.task_switch );
+        // Invalid source index changes nothing and sets task_switch = false.
+        const light_ai::app::SceneSummary bad_reset = scene.reset_source( light_ai::app::kMaxSleepActivitySources );
+        CHECK_EQ( t, bad_reset.tracks, static_cast<std::size_t>( 2u ) );
+        CHECK( t, !bad_reset.task_switch );
         const light_ai::app::SceneSummary rest = scene.observe( 1u, 2u, false );
         CHECK_EQ( t, rest.tracks, static_cast<std::size_t>( 2u ) );
         CHECK( t, !rest.active );
         // An unknown source changes nothing.
         CHECK_EQ( t, scene.observe( light_ai::app::kMaxSleepActivitySources, 5u, true ).tracks,
                   static_cast<std::size_t>( 2u ) );
+
+        // Single camera with person: reset clears sum and sets task_switch = true; repeat reset has task_switch = false.
+        light_ai::app::SceneAggregator single {};
+        CHECK( t, single.observe( 0u, 1u, true ).task_switch );
+        const light_ai::app::SceneSummary cleared = single.reset_source( 0u );
+        CHECK_EQ( t, cleared.tracks, static_cast<std::size_t>( 0u ) );
+        CHECK( t, !cleared.active );
+        CHECK( t, cleared.task_switch );
+        const light_ai::app::SceneSummary cleared_again = single.reset_source( 0u );
+        CHECK_EQ( t, cleared_again.tracks, static_cast<std::size_t>( 0u ) );
+        CHECK( t, !cleared_again.active );
+        CHECK( t, !cleared_again.task_switch );
     }
 
     // -------------------------------------------------------------------------

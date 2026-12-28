@@ -70,8 +70,12 @@ struct MemoryBridgeEntry
 
 Status set_clip_ref_strings( MemoryClipRef& ref, std::string_view clip_id, std::string_view file_path ) noexcept;
 
+struct MemoryIndexBridgeTestPeer;
+
 class MemoryIndexBridge : private NonMovable<MemoryIndexBridge>
 {
+    friend struct MemoryIndexBridgeTestPeer;
+
 public:
     MemoryIndexBridge() noexcept;
 

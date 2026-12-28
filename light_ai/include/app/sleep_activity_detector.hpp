@@ -98,14 +98,23 @@ namespace light_ai::app
             return out;
         }
 
-        // A source that went off no longer counts.
-        void reset_source( const std::size_t src_idx ) noexcept
+        // A source that went off no longer counts. Returns the updated scene summary;
+        // task_switch is true only if the reset source had tracks. Invalid index changes nothing.
+        SceneSummary reset_source( const std::size_t src_idx ) noexcept
         {
+            SceneSummary out {};
             if ( src_idx < kMaxSleepActivitySources )
             {
+                out.task_switch = ( tracks_[src_idx] > 0u );
                 tracks_[src_idx] = 0u;
                 active_[src_idx] = false;
             }
+            for ( std::size_t i = 0u; i < kMaxSleepActivitySources; ++i )
+            {
+                out.tracks += tracks_[i];
+                out.active = out.active || active_[i];
+            }
+            return out;
         }
 
     private:

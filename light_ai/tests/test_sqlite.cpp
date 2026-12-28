@@ -2,9 +2,12 @@
 // tests/test_sqlite.cpp
 // Unit tests for PR-W4-01 (PR-C5-CLS-MEMORY-TIER2): SqliteWalStore (WAL, quarantine, SIGKILL recovery) & MemoryIndexBridge.
 
+#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
@@ -18,6 +21,32 @@
 #include "speech/sqlite_wal_store.hpp"
 #include "check.hpp"
 #include "suites.hpp"
+
+namespace light_ai::app
+{
+struct MemoryIndexBridgeTestPeer
+{
+    void set_entry_tier1_attr( const size_t slot, const uint32_t attr_id ) const noexcept
+    {
+        if ( slot < kMemoryBridgeCapacity )
+        {
+            bridge.entries_[slot].tier1_attr_id = attr_id;
+        }
+    }
+
+    MemoryIndexBridge& bridge;
+};
+} // namespace light_ai::app
+
+namespace light_ai::speech
+{
+struct SqliteWalStoreTestPeer
+{
+    SqliteLibHandle& lib() const noexcept { return store.lib_; }
+
+    SqliteWalStore& store;
+};
+} // namespace light_ai::speech
 
 namespace
 {
@@ -1136,6 +1165,230 @@ void test_apply_tier1_remap_attractor_links_collision_merge( TestRun& t )
     remove_db_files( db_path );
 }
 
+using SqliteExpandedSqlFn = char* ( * )( void* );
+
+constexpr const char* busy_target_table_literal( const int idx ) noexcept
+{
+    switch ( idx )
+    {
+    case 0:
+        return "'episodes'";
+    case 1:
+        return "'knowledge_facts'";
+    case 2:
+        return "'attractor_links'";
+    default:
+        return "";
+    }
+}
+
+template <int TableIdx>
+int busy_step_on_master_table( void* const stmt ) noexcept
+{
+    constexpr int test_sqlite_busy = 5;
+    void* const dl = ::dlopen( "libsqlite3.so.0", RTLD_LAZY | RTLD_NOLOAD );
+    if ( dl == nullptr )
+    {
+        return test_sqlite_busy;
+    }
+    light_ai::speech::SqliteStepFn real_step = nullptr;
+    SqliteExpandedSqlFn expanded_sql = nullptr;
+    light_ai::speech::SqliteFreeFn free_fn = nullptr;
+    const void* const raw_step = ::dlsym( dl, "sqlite3_step" );
+    const void* const raw_exp = ::dlsym( dl, "sqlite3_expanded_sql" );
+    const void* const raw_free = ::dlsym( dl, "sqlite3_free" );
+    std::memcpy( &real_step, &raw_step, sizeof( real_step ) );
+    std::memcpy( &expanded_sql, &raw_exp, sizeof( expanded_sql ) );
+    std::memcpy( &free_fn, &raw_free, sizeof( free_fn ) );
+    bool should_fail = false;
+    if ( expanded_sql != nullptr && free_fn != nullptr )
+    {
+        char* const sql = expanded_sql( stmt );
+        if ( sql != nullptr )
+        {
+            if ( std::strstr( sql, "sqlite_master" ) != nullptr &&
+                 std::strstr( sql, busy_target_table_literal( TableIdx ) ) != nullptr )
+            {
+                should_fail = true;
+            }
+            free_fn( sql );
+        }
+    }
+    const int rc = ( !should_fail && real_step != nullptr ) ? real_step( stmt ) : test_sqlite_busy;
+    (void)::dlclose( dl );
+    return rc;
+}
+
+template <int TableIdx>
+void check_table_exists_busy_for_one_table( TestRun& t, const char* const tag )
+{
+    const std::string db_path = make_temp_db_path( tag );
+    remove_db_files( db_path );
+
+    SqliteConfig cfg {};
+    cfg.db_path = db_path.c_str();
+    SqliteWalStore store;
+    CHECK( t, store.open( cfg ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "knowledge_schema.sql" ).c_str() ).ok() );
+
+    EpisodicRecord ep {};
+    ep.tier0_key = 9001uLL;
+    ep.tier1_attr_id = 10u;
+    ep.ts_utc_ms = 1767225600000LL;
+    ep.clip_id = "busy_ep";
+    ep.clip_path = "/var/lib/light_ai/clips/busy_ep.mp4";
+    ep.summary = "busy_test";
+    ep.source_trust = SourceTrust::SensorObserved;
+    int64_t ep_id = 0;
+    CHECK( t, store.insert_episode( ep, ep_id ).ok() );
+
+    KnowledgeRecord kn {};
+    kn.tier0_key = 9002uLL;
+    kn.tier1_attr_id = 10u;
+    kn.subject = "busy_subj";
+    kn.predicate = "is";
+    kn.object = "obj";
+    kn.updated_utc_ms = 1767225600000LL;
+    kn.source_trust = SourceTrust::SensorObserved;
+    int64_t fact_id = 0;
+    CHECK( t, store.insert_knowledge( kn, fact_id ).ok() );
+
+    const std::string link_sql =
+        "INSERT INTO attractor_links(tier0_key, tier1_attr_id, fact_id, weight_q15) VALUES (9003, 10, " +
+        std::to_string( fact_id ) + ", 4321);";
+    CHECK( t, store.exec_schema( link_sql ).ok() );
+
+    // Establish prior generation mark = 3.
+    const std::array<light_ai::speech::Tier1RemapPair, 1> seed_pair = { { { 99u, 99u } } };
+    bool applied = false;
+    CHECK( t, store.apply_tier1_remap_batch( 3uLL, seed_pair.data(), seed_pair.size(), applied ).ok() );
+    CHECK( t, applied );
+
+    // Inject SQLITE_BUSY on sqlite_master lookup for the selected table only.
+    const light_ai::speech::SqliteWalStoreTestPeer peer { store };
+    auto& lib = peer.lib();
+    const light_ai::speech::SqliteStepFn orig_step = lib.step;
+    lib.step = &busy_step_on_master_table<TableIdx>;
+
+    const std::array<light_ai::speech::Tier1RemapPair, 1> remap_pair = { { { 10u, 20u } } };
+    applied = true;
+    const Status busy_st = store.apply_tier1_remap_batch( 4uLL, remap_pair.data(), remap_pair.size(), applied );
+    lib.step = orig_step;
+
+    CHECK( t, !busy_st.ok() );
+    CHECK( t, !applied );
+
+    // Transaction must have rolled back: all three tables still hold 10 and generation mark stays 3.
+    EpisodicRecord out_ep {};
+    CHECK( t, store.get_episode( ep_id, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 10u );
+
+    KnowledgeRecord out_kn {};
+    CHECK( t, store.get_knowledge( fact_id, false, out_kn ).ok() );
+    CHECK_EQ( t, out_kn.tier1_attr_id, 10u );
+
+    int32_t w = 0;
+    CHECK( t, store.query_attractor_link_weight( 9003uLL, 10u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 4321 );
+
+    uint64_t meta_gen = 0uLL;
+    CHECK( t, store.query_schema_meta_u64( light_ai::speech::kMetaLastRemapBionGenId, meta_gen ).ok() );
+    CHECK_EQ( t, meta_gen, 3uLL );
+
+    // Retry with real sqlite3_step succeeds and remaps all three tables to 20.
+    CHECK( t, store.apply_tier1_remap_batch( 4uLL, remap_pair.data(), remap_pair.size(), applied ).ok() );
+    CHECK( t, applied );
+    CHECK( t, store.get_episode( ep_id, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 20u );
+    CHECK( t, store.get_knowledge( fact_id, false, out_kn ).ok() );
+    CHECK_EQ( t, out_kn.tier1_attr_id, 20u );
+    CHECK( t, store.query_attractor_link_weight( 9003uLL, 20u, fact_id, w ).ok() );
+    CHECK_EQ( t, w, 4321 );
+    CHECK( t, store.query_schema_meta_u64( light_ai::speech::kMetaLastRemapBionGenId, meta_gen ).ok() );
+    CHECK_EQ( t, meta_gen, 4uLL );
+
+    store.close();
+    remove_db_files( db_path );
+}
+
+void test_apply_tier1_remap_table_exists_busy_rolls_back( TestRun& t )
+{
+    check_table_exists_busy_for_one_table<0>( t, "remap_busy_episodes" );
+    check_table_exists_busy_for_one_table<1>( t, "remap_busy_knowledge" );
+    check_table_exists_busy_for_one_table<2>( t, "remap_busy_attractor_links" );
+}
+
+void test_apply_tier1_remap_identity_plus_dup_and_bridge_dedup( TestRun& t )
+{
+    // 1. MemoryIndexBridge::collect_live_tier1_attrs deduplicates shared tier1_attr_id without allocating.
+    MemoryIndexBridge bridge;
+    MemoryBridgeEntry e1 {};
+    e1.tier0_key = 0xA001uLL;
+    e1.tier1_attr_id = 42u;
+    e1.sqlite_rowid = 1;
+    e1.source_trust = 1u;
+    e1.occupied = true;
+    MemoryBridgeEntry e2 = e1;
+    e2.tier0_key = 0xA002uLL;
+    e2.tier1_attr_id = 43u;
+    e2.sqlite_rowid = 2;
+    MemoryBridgeEntry e3 = e1;
+    e3.tier0_key = 0xA003uLL;
+    e3.tier1_attr_id = 77u;
+    e3.sqlite_rowid = 3;
+    MemoryBridgeEntry evicted {};
+    bool did_evict = false;
+    CHECK( t, bridge.insert_or_evict( e1, evicted, did_evict ).ok() );
+    CHECK( t, bridge.insert_or_evict( e2, evicted, did_evict ).ok() );
+    CHECK( t, bridge.insert_or_evict( e3, evicted, did_evict ).ok() );
+    // Two occupied episodes sharing tier1_attr_id == 42 must be deduplicated by collect_live_tier1_attrs().
+    const light_ai::app::MemoryIndexBridgeTestPeer bpeer { bridge };
+    bpeer.set_entry_tier1_attr( 1u, 42u );
+    std::array<light_ai::app::Tier1RemapPair, 8> collected {};
+    const size_t n_attrs = bridge.collect_live_tier1_attrs( collected.data(), collected.size() );
+    CHECK_EQ( t, n_attrs, static_cast<size_t>( 2u ) );
+    CHECK( t, collected[0].old_attr_id != collected[1].old_attr_id );
+    CHECK( t, ( collected[0].old_attr_id == 42u && collected[1].old_attr_id == 77u ) ||
+                  ( collected[0].old_attr_id == 77u && collected[1].old_attr_id == 42u ) );
+
+    // 2. Contradictory batch {{10, 10}, {10, 20}} must be rejected with Errc::Invalid before any write.
+    const std::string db_path = make_temp_db_path( "remap_identity_dup" );
+    remove_db_files( db_path );
+    SqliteConfig cfg {};
+    cfg.db_path = db_path.c_str();
+    SqliteWalStore store;
+    CHECK( t, store.open( cfg ).ok() );
+    CHECK( t, store.exec_schema_file( sql_file_path( "episodic_schema.sql" ).c_str() ).ok() );
+
+    EpisodicRecord ep {};
+    ep.tier0_key = 6001uLL;
+    ep.tier1_attr_id = 10u;
+    ep.ts_utc_ms = 1767225600000LL;
+    ep.clip_id = "id_dup_ep";
+    ep.clip_path = "/var/lib/light_ai/clips/id_dup_ep.mp4";
+    ep.summary = "id_dup";
+    ep.source_trust = SourceTrust::SensorObserved;
+    int64_t ep_id = 0;
+    CHECK( t, store.insert_episode( ep, ep_id ).ok() );
+
+    const std::array<light_ai::speech::Tier1RemapPair, 2> bad_pairs = { { { 10u, 10u }, { 10u, 20u } } };
+    bool applied = true;
+    const Status st = store.apply_tier1_remap_batch( 2uLL, bad_pairs.data(), bad_pairs.size(), applied );
+    CHECK_EQ( t, static_cast<int>( st.code() ), static_cast<int>( Errc::Invalid ) );
+    CHECK( t, !applied );
+
+    EpisodicRecord out_ep {};
+    CHECK( t, store.get_episode( ep_id, false, out_ep ).ok() );
+    CHECK_EQ( t, out_ep.tier1_attr_id, 10u );
+    uint64_t meta_gen = 0uLL;
+    CHECK_EQ( t, static_cast<int>( store.query_schema_meta_u64( light_ai::speech::kMetaLastRemapBionGenId, meta_gen ).code() ),
+              static_cast<int>( Errc::Absent ) );
+
+    store.close();
+    remove_db_files( db_path );
+}
+
 } // namespace
 
 void test_sqlite( TestRun& t )
@@ -1157,4 +1410,6 @@ void test_sqlite( TestRun& t )
     test_apply_tier1_remap_batch_swap_chain_and_idempotency( t );
     test_apply_tier1_remap_identity_and_unreadable_mark( t );
     test_apply_tier1_remap_attractor_links_collision_merge( t );
+    test_apply_tier1_remap_table_exists_busy_rolls_back( t );
+    test_apply_tier1_remap_identity_plus_dup_and_bridge_dedup( t );
 }

@@ -734,6 +734,11 @@ void test_worker_remap_failure_keeps_the_order( TestRun& t )
     CHECK( t, worker.remap_resync_needed() );
     CHECK( t, worker.submit_remap( make_batch( 5uLL, 40u, 70u ) ) );
     CHECK( t, wait_for( 4uLL, 3uLL ) );
+    CHECK_EQ( t, worker.stats().last_remapped_gen, 5uLL );
+    // An older generation arriving later must not decrease last_remapped_gen_.
+    CHECK( t, worker.submit_remap( make_batch( 2uLL, 70u, 80u ) ) );
+    CHECK( t, wait_for( 5uLL, 3uLL ) );
+    CHECK_EQ( t, worker.stats().last_remapped_gen, 5uLL );
     worker.stop();
 
     SqliteWalStore verify;
