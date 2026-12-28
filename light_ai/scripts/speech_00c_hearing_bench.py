@@ -34,11 +34,13 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import statistics
 import struct
 import sys
+import tempfile
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, TextIO, Tuple
 import wave
 
@@ -891,10 +893,80 @@ def _contract_incomplete_reasons(manifest_stats: Dict[str, Any], cfg: BenchConfi
     return reasons
 
 
+def _reject_symlinks_in_output_path(path: Path, label: str) -> Path:
+    """Fail closed if path contains NUL, is a directory, or traverses any symlink."""
+    _validate_no_nul(str(path), label)
+    abs_path = Path(os.path.abspath(str(path)))
+    cur = Path(abs_path.anchor) if abs_path.anchor else Path(".")
+    parts = abs_path.parts[1:] if abs_path.anchor else abs_path.parts
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink not allowed in {label}: {cur}")
+    if abs_path.exists() and abs_path.is_dir():
+        raise ValueError(f"{label} must not be a directory: {abs_path}")
+    return abs_path
+
+
+def _atomic_write_predictions_jsonl(path: Path, records: Sequence[Dict[str, Any]]) -> None:
+    """Atomically write per-utterance predictions JSONL with 0644 permissions and .tmp cleanup."""
+    abs_path = _reject_symlinks_in_output_path(path, "dump_predictions")
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(abs_path.parent),
+            prefix=f".{abs_path.name}.tmp.",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            for rec in records:
+                fh.write(json.dumps(rec, sort_keys=False, allow_nan=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), 0o644)
+        os.replace(str(tmp_path), str(abs_path))
+        if os.name == "posix":
+            dir_fd = os.open(str(abs_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    except BaseException:
+        if tmp_path is not None and (tmp_path.exists() or tmp_path.is_symlink()):
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _make_prediction_record(it: UtteranceItem, predicted_word: str, hit: int) -> Dict[str, Any]:
+    """Build one per-utterance prediction dict compatible with exp_c_short_slice_audit.py."""
+    duration_ms: Optional[float] = (
+        round(it.end_ms - it.start_ms, 6)
+        if (it.start_ms is not None and it.end_ms is not None)
+        else None
+    )
+    return {
+        "utt_id": it.utt_id,
+        "wav_path": it.wav_path,
+        "expected_word": it.word_id,
+        "predicted_word": predicted_word,
+        "predicted_word_id": predicted_word,
+        "correct": bool(hit),
+        "duration_ms": duration_ms,
+        "split": it.split,
+    }
+
+
 def _classify_nearest_centroid(
     items: Sequence[UtteranceItem],
     pooled_by_utt: Dict[str, List[float]],
     train_word_override: Optional[Dict[str, str]] = None,
+    predictions_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, int, Dict[str, float], float, float]:
     """Builds train centroids and scores held-out utterances deterministically."""
     train_by_word: Dict[str, List[Tuple[str, List[float]]]] = {}
@@ -938,6 +1010,8 @@ def _classify_nearest_centroid(
         total_correct += hit
         total_heldout += 1
         per_speaker_hits.setdefault(it.speaker_id, []).append(hit)
+        if predictions_out is not None:
+            predictions_out.append(_make_prediction_record(it, best_word, hit))
 
     per_speaker_acc = {
         spk: float(sum(hits)) / float(len(hits))
@@ -952,6 +1026,7 @@ def _classify_binary_sdr_jaccard(
     items: Sequence[UtteranceItem],
     sdr_by_utt: Dict[str, List[float]],
     train_word_override: Optional[Dict[str, str]] = None,
+    predictions_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, int, Dict[str, float], float, float, float]:
     """Classifies held-out 256/24 binary SDRs against train 256/24 binary word centroids via Jaccard."""
     train_by_word: Dict[str, List[List[float]]] = {}
@@ -987,6 +1062,8 @@ def _classify_binary_sdr_jaccard(
         total_correct += hit
         total_heldout += 1
         per_speaker_hits.setdefault(it.speaker_id, []).append(hit)
+        if predictions_out is not None:
+            predictions_out.append(_make_prediction_record(it, best_word, hit))
 
     per_speaker_acc = {
         spk: float(sum(hits)) / float(len(hits))
@@ -1076,6 +1153,7 @@ def _evaluate_single_seed(
     cfg: BenchConfig,
     manifest_stats: Dict[str, Any],
     extra_incomplete_reasons: Sequence[str] = (),
+    predictions_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Evaluates one encoder on one seed plus shuffled-label and shuffled-frame controls."""
     pooled_by_utt: Dict[str, List[float]] = {}
@@ -1105,7 +1183,10 @@ def _evaluate_single_seed(
             shuffled_frames_sdr_thirds[it.utt_id] = pool_utterance_binary_sdr_thirds(shuf_seq, DEFAULT_SDR_K)
 
     # Always compute 3-third float-pooled metrics as reference diagnostics.
-    f_corr, f_tot, f_per_spk_acc, intra_cos, inter_cos = _classify_nearest_centroid(items, pooled_by_utt)
+    float_preds = predictions_out if (predictions_out is not None and not spec.is_binary_sdr) else None
+    f_corr, f_tot, f_per_spk_acc, intra_cos, inter_cos = _classify_nearest_centroid(
+        items, pooled_by_utt, predictions_out=float_preds
+    )
     float_ref_top1 = float(f_corr) / float(f_tot)
     f_shuf_corr, f_shuf_tot, _, _, _ = _classify_nearest_centroid(items, shuffled_frames_pooled)
     float_ref_shuf_frames_top1 = float(f_shuf_corr) / float(f_shuf_tot)
@@ -1115,7 +1196,9 @@ def _evaluate_single_seed(
 
     if spec.is_binary_sdr:
         # Entry 105 C1: decisive binary SDR rows score Top-1, worst-speaker, and controls on 256/24 SDR.
-        correct, total, per_spk_acc, j_same, j_diff, sdr_gap = _classify_binary_sdr_jaccard(items, sdr_by_utt)
+        correct, total, per_spk_acc, j_same, j_diff, sdr_gap = _classify_binary_sdr_jaccard(
+            items, sdr_by_utt, predictions_out=predictions_out
+        )
         shuf_accs: List[float] = []
         for perm_idx in range(5):
             shuf_labels = list(base_labels)
@@ -1150,6 +1233,11 @@ def _evaluate_single_seed(
         sdr_thirds_ref_top1 = None
         sdr_thirds_ref_shuf_frames_top1 = None
 
+    if predictions_out is not None:
+        seed_hex = f"0x{seed:016x}"
+        for rec in predictions_out:
+            rec["encoder"] = spec.name
+            rec["seed"] = seed_hex
     top1 = float(correct) / float(total)
     ci_low, ci_high = wilson_ci95(correct, total)
     spk_vals = list(per_spk_acc.values())
@@ -1218,6 +1306,7 @@ def evaluate_encoder_multiseed(
     cfg: BenchConfig,
     manifest_stats: Dict[str, Any],
     extra_incomplete_reasons: Sequence[str] = (),
+    predictions_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Aggregates 3-seed evaluation for one encoder row under Entry 096 + 104 V + 105 V."""
     if encoder_name not in ENCODER_REGISTRY:
@@ -1225,10 +1314,18 @@ def evaluate_encoder_multiseed(
     spec = ENCODER_REGISTRY[encoder_name]
 
     seed_rows: List[Dict[str, Any]] = []
-    for seed in cfg.seeds:
+    for seed_idx, seed in enumerate(cfg.seeds):
+        seed_preds = predictions_out if (predictions_out is not None and seed_idx == 0) else None
         seed_rows.append(
             _evaluate_single_seed(
-                spec, items, frames_by_seed[seed], seed, cfg, manifest_stats, extra_incomplete_reasons
+                spec,
+                items,
+                frames_by_seed[seed],
+                seed,
+                cfg,
+                manifest_stats,
+                extra_incomplete_reasons,
+                predictions_out=seed_preds,
             )
         )
 
@@ -1513,6 +1610,7 @@ def run_benchmark(
     cfg: BenchConfig,
     ssl_features_dir: Optional[Path] = None,
     custom_extractors: Optional[Dict[str, Callable[[UtteranceItem, int], Sequence[Sequence[float]]]]] = None,
+    dump_predictions_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Runs Experiment C across requested encoders and 3 seeds."""
     if not encoders:
@@ -1522,6 +1620,8 @@ def run_benchmark(
     for enc_name in encoders:
         if enc_name not in ENCODER_REGISTRY:
             raise ValueError(f"unknown encoder '{enc_name}'")
+    if dump_predictions_path is not None:
+        _reject_symlinks_in_output_path(dump_predictions_path, "dump_predictions")
 
     items = load_manifest_csv(manifest_path)
     manifest_sha256 = sha256_file(manifest_path)
@@ -1591,6 +1691,7 @@ def run_benchmark(
 
     ssl_train_stats: Dict[str, Tuple[List[float], List[float]]] = {}
     rows: List[Dict[str, Any]] = []
+    dumped_by_encoder: Dict[str, List[Dict[str, Any]]] = {}
     for enc_name in encoders:
         spec = ENCODER_REGISTRY[enc_name]
         frames_by_seed: Dict[int, Dict[str, Sequence[Sequence[float]]]] = {}
@@ -1690,11 +1791,20 @@ def run_benchmark(
                     continue
                 raise
 
+        enc_preds: Optional[List[Dict[str, Any]]] = [] if dump_predictions_path is not None else None
         rows.append(
             evaluate_encoder_multiseed(
-                enc_name, items, frames_by_seed, cfg, manifest_stats, extra_incomplete_reasons=extra_incomplete
+                enc_name,
+                items,
+                frames_by_seed,
+                cfg,
+                manifest_stats,
+                extra_incomplete_reasons=extra_incomplete,
+                predictions_out=enc_preds,
             )
         )
+        if enc_preds is not None:
+            dumped_by_encoder[enc_name] = enc_preds
 
     decisive_required = [name for name in ENCODER_ORDER if ENCODER_REGISTRY[name].decisive_row]
     missing_encoders = [name for name in decisive_required if name not in encoders]
@@ -1736,6 +1846,21 @@ def run_benchmark(
     else:
         experiment_verdict = "FAIL"
         verdict_note = "No commercial-safe decisive encoder met Entry 096 PASS thresholds."
+
+    if dump_predictions_path is not None:
+        selected_enc: Optional[str] = None
+        for r in rows:
+            if not r.get("skipped") and r.get("decisive_row") and r["encoder"] in dumped_by_encoder:
+                selected_enc = r["encoder"]
+                break
+        if selected_enc is None:
+            for r in rows:
+                if not r.get("skipped") and r["encoder"] in dumped_by_encoder:
+                    selected_enc = r["encoder"]
+                    break
+        if selected_enc is None or not dumped_by_encoder.get(selected_enc):
+            raise ValueError("no evaluated encoder produced predictions to dump")
+        _atomic_write_predictions_jsonl(dump_predictions_path, dumped_by_encoder[selected_enc])
 
     return {
         "schema_version": 3,
@@ -1976,6 +2101,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Directory with precomputed <ssl_key>.json frame sequences.",
     )
     parser.add_argument("--output-json", type=Path, default=None, help="Output JSON report path.")
+    parser.add_argument(
+        "--dump-predictions",
+        type=Path,
+        default=None,
+        help="Optional path to atomically dump per-utterance heldout predictions JSONL (0644, no symlinks).",
+    )
     parser.add_argument("--self-check", action="store_true", help="Run real-path positive/negative self-check.")
     return parser.parse_args(argv)
 
@@ -2001,6 +2132,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             encoders=encoders,
             cfg=cfg,
             ssl_features_dir=args.ssl_features_dir,
+            dump_predictions_path=args.dump_predictions,
         )
     except Exception as exc:  # pylint: disable=broad-except
         print(f"error: {exc}", file=sys.stderr)

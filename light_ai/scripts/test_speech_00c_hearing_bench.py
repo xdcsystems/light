@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import math
 import random
+import stat
 import struct
 import sys
 import tempfile
@@ -822,6 +824,139 @@ class Speech00cHearingBenchTests(unittest.TestCase):
             self.assertEqual(report["incomplete_reasons"], alone["incomplete_reasons"])
             self.assertEqual(report["experiment_verdict"], alone["experiment_verdict"])
 
+
+    def test_k19_dump_predictions_optional_default_identical_and_short_slice_compat(self) -> None:
+        """K-19 Task 2: --dump-predictions is opt-in, atomic 0644 JSONL, and exp_c_short_slice_audit compatible."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = bench.BenchConfig(
+                seeds=(101, 202),
+                min_heldout_speakers=2,
+                min_heldout_utterances=4,
+                min_utterances_per_speaker=2,
+                min_heldout_utterances_per_word=2,
+                min_words=2,
+            )
+            items = _make_manifest_items(n_words=2, n_train_speakers=1, n_heldout_speakers=2, heldout_repeats=2)
+            words = sorted({it.word_id for it in items})
+            lines = ["utt_id,word_id,speaker_id,split,source_mode,wav_path,start_ms,end_ms"]
+            feats: Dict[str, object] = {"_meta": {"model_rev": "rev-k19", "layer_idx": 6, "sample_rate_hz": 16000}}
+            heldout_idx = 0
+            for idx, it in enumerate(items):
+                if it.split == "heldout":
+                    dur = 120.0 if heldout_idx < 2 else 300.0
+                    heldout_idx += 1
+                else:
+                    dur = 250.0
+                lines.append(
+                    f"{it.utt_id},{it.word_id},{it.speaker_id},{it.split},forced_aligned_slice,{it.wav_path},0.000,{dur:.3f}"
+                )
+                feats[it.utt_id] = bench._synth_ssl_frames(words.index(it.word_id), 500 + idx, [0.0] * 16, False, 16)
+            manifest_path = root / "manifest_fa.csv"
+            manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (root / "distilhubert.json").write_text(json.dumps(feats), encoding="utf-8")
+
+            rep_default = bench.run_benchmark(manifest_path, ["distilhubert_sdr256"], cfg, ssl_features_dir=root)
+            dump_path = root / "preds.jsonl"
+            rep_dumped = bench.run_benchmark(
+                manifest_path,
+                ["distilhubert_sdr256"],
+                cfg,
+                ssl_features_dir=root,
+                dump_predictions_path=dump_path,
+            )
+            # Default report must remain 100% byte-identical when --dump-predictions is used.
+            self.assertEqual(json.dumps(rep_default, sort_keys=True), json.dumps(rep_dumped, sort_keys=True))
+            self.assertTrue(dump_path.is_file())
+            self.assertEqual(stat.S_IMODE(dump_path.stat().st_mode), 0o644)
+            self.assertEqual(list(root.glob(".*tmp*")), [])
+
+            records = [json.loads(ln) for ln in dump_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            heldout_items = [it for it in items if it.split == "heldout"]
+            self.assertEqual(len(records), len(heldout_items))
+            seen_utts = set()
+            short_hits = 0
+            short_tot = 0
+            for rec in records:
+                for key in (
+                    "utt_id", "wav_path", "expected_word", "predicted_word",
+                    "predicted_word_id", "correct", "duration_ms", "split", "encoder", "seed",
+                ):
+                    self.assertIn(key, rec)
+                self.assertEqual(rec["split"], "heldout")
+                self.assertIsInstance(rec["correct"], bool)
+                self.assertEqual(rec["predicted_word"], rec["predicted_word_id"])
+                self.assertEqual(rec["correct"], rec["predicted_word_id"] == rec["expected_word"])
+                self.assertEqual(rec["encoder"], "distilhubert_sdr256")
+                self.assertNotIn(rec["utt_id"], seen_utts)
+                seen_utts.add(rec["utt_id"])
+                if rec["duration_ms"] < 150.0:
+                    short_tot += 1
+                    short_hits += 1 if rec["correct"] else 0
+            self.assertEqual(short_tot, 2)
+            self.assertGreaterEqual(short_hits, 0)
+            seed0_acc = rep_dumped["results"][0]["per_seed"][0]["top1_accuracy"]
+            dumped_acc = round(sum(1 for r in records if r["correct"]) / float(len(records)), 6)
+            self.assertAlmostEqual(dumped_acc, seed0_acc, places=6)
+
+            # CLI flag wiring check.
+            out_json = root / "bench_out.json"
+            cli_dump = root / "cli_preds.jsonl"
+            with patch.object(bench, "BenchConfig", return_value=cfg):
+                rc = bench.main([
+                    "--manifest", str(manifest_path),
+                    "--encoders", "distilhubert_sdr256",
+                    "--ssl-features-dir", str(root),
+                    "--output-json", str(out_json),
+                    "--dump-predictions", str(cli_dump),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(cli_dump.is_file())
+
+    def test_k19_dump_predictions_rejects_symlink_target_and_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = bench.BenchConfig(
+                seeds=(77,),
+                min_heldout_speakers=2,
+                min_heldout_utterances=4,
+                min_utterances_per_speaker=2,
+                min_heldout_utterances_per_word=2,
+                min_words=2,
+            )
+            items = _make_manifest_items(n_words=2, n_train_speakers=1, n_heldout_speakers=2, heldout_repeats=2)
+            words = sorted({it.word_id for it in items})
+            lines = ["utt_id,word_id,speaker_id,split,source_mode,wav_path"]
+            feats: Dict[str, object] = {"_meta": {"model_rev": "rev-k19", "layer_idx": 6, "sample_rate_hz": 16000}}
+            for idx, it in enumerate(items):
+                lines.append(f"{it.utt_id},{it.word_id},{it.speaker_id},{it.split},{it.source_mode},{it.wav_path}")
+                feats[it.utt_id] = bench._synth_ssl_frames(words.index(it.word_id), 700 + idx, [0.0] * 16, False, 16)
+            manifest_path = root / "manifest.csv"
+            manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (root / "distilhubert.json").write_text(json.dumps(feats), encoding="utf-8")
+
+            real_file = root / "real.jsonl"
+            real_file.write_text("sentinel\n", encoding="utf-8")
+            sym_file = root / "sym.jsonl"
+            os.symlink(str(real_file), str(sym_file))
+            with self.assertRaises(ValueError):
+                bench.run_benchmark(
+                    manifest_path, ["distilhubert_sdr256"], cfg, ssl_features_dir=root, dump_predictions_path=sym_file
+                )
+            self.assertEqual(real_file.read_text(encoding="utf-8"), "sentinel\n")
+
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            sym_dir = root / "sym_dir"
+            os.symlink(str(real_dir), str(sym_dir))
+            with self.assertRaises(ValueError):
+                bench.run_benchmark(
+                    manifest_path,
+                    ["distilhubert_sdr256"],
+                    cfg,
+                    ssl_features_dir=root,
+                    dump_predictions_path=sym_dir / "preds.jsonl",
+                )
 
 if __name__ == "__main__":
     unittest.main()
