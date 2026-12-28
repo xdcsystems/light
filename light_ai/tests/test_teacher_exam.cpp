@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Unit tests for PR-STAGE4-02 (Teacher exam >= 196/200, Wilson 95% CI,
-// pack SHA-256 enforcement, read-only 0-weight-mutation invariant, negative control,
-// and deterministic JSON certificate).
+// Unit tests for PR-STAGE4-02 (Teacher exam >= 196/200, 0 forbidden errors, Wilson 95% CI,
+// pack/candidate SHA-256 enforcement, read-only 0-weight-mutation invariant, negative control
+// provenance isolation, and deterministic JSON certificate).
 
 #include <cmath>
 #include <cstdint>
@@ -47,7 +47,27 @@ std::vector<uint8_t> make_candidate_bion_bytes( TestRun& t, const uint64_t gener
     return bytes;
 }
 
-std::string build_exam_pack_v1( const uint32_t trial_count, const uint32_t class0_trials )
+std::string finalize_exam_pack_v1( const std::string& payload )
+{
+    const uint32_t crc = core::crc32c( payload.data(), payload.size() );
+    uint32_t line_count = 0u;
+    for ( const char ch : payload )
+    {
+        if ( ch == '\n' )
+        {
+            ++line_count;
+        }
+    }
+    std::ostringstream full {};
+    full.imbue( std::locale::classic() );
+    full << payload << "E," << line_count << "," << std::hex << std::nouppercase << std::setfill( '0' ) << std::setw( 8 ) << crc << "\n";
+    return full.str();
+}
+
+std::string build_exam_pack_v1_impl( const uint32_t trial_count,
+                                     const uint32_t class0_trials,
+                                     const uint32_t silent_trials,
+                                     const bool single_class )
 {
     std::ostringstream body {};
     body.imbue( std::locale::classic() );
@@ -65,56 +85,37 @@ std::string build_exam_pack_v1( const uint32_t trial_count, const uint32_t class
          << "H,resp_end,140\n"
          << "H,trial_ticks,600\n"
          << "R,0,4\n"
-         << "R,0,5\n"
-         << "R,1,10\n"
-         << "R,1,11\n"
-         << "P,0,0,14\n"
-         << "P,0,1,14\n"
-         << "P,0,2,14\n"
-         << "P,0,3,14\n"
-         << "P,0,6,14\n"
-         << "P,0,7,14\n"
-         << "P,0,8,14\n"
-         << "P,0,9,14\n"
-         << "P,0,12,14\n"
-         << "P,0,13,14\n"
-         << "P,0,14,14\n"
-         << "P,0,15,14\n"
-         << "P,0,16,14\n"
-         << "P,0,17,14\n"
-         << "P,0,18,14\n"
-         << "P,0,19,14\n"
-         << "P,0,20,14\n"
-         << "P,0,21,14\n"
-         << "P,0,22,14\n"
-         << "P,0,23,14\n"
-         << "P,0,24,14\n"
-         << "P,0,25,14\n"
-         << "P,0,26,14\n"
-         << "P,0,27,14\n"
-         << "P,0,28,14\n"
-         << "P,0,29,14\n"
-         << "P,0,30,14\n"
-         << "P,0,31,14\n";
-    for ( uint32_t i = 0u; i < trial_count; ++i )
+         << "R,0,5\n";
+    if ( !single_class )
     {
-        const uint32_t cls = ( i < class0_trials ) ? 0u : 1u;
-        body << "T," << i << ",0," << cls << "\n";
+        body << "R,1,10\n"
+             << "R,1,11\n";
     }
-    const std::string payload = body.str();
-    const uint32_t crc = core::crc32c( payload.data(), payload.size() );
-    uint32_t line_count = 0u;
-    for ( const char ch : payload )
+    for ( uint32_t n = 0u; n < 32u; ++n )
     {
-        if ( ch == '\n' )
+        if ( ( n != 4u ) && ( n != 5u ) && ( n != 10u ) && ( n != 11u ) )
         {
-            ++line_count;
+            body << "P,0," << n << ",14\n";
         }
     }
-    std::ostringstream full {};
-    full.imbue( std::locale::classic() );
-    full << payload << "E," << line_count << "," << std::hex << std::nouppercase << std::setfill( '0' ) << std::setw( 8 ) << crc << "\n";
-    return full.str();
+    if ( silent_trials > 0u )
+    {
+        // Pattern 1 drives zero excitatory current into readout neurons -> NoResponse.
+        body << "P,1,0,1\n";
+    }
+    for ( uint32_t i = 0u; i < trial_count; ++i )
+    {
+        const bool is_silent = ( i >= ( trial_count - silent_trials ) );
+        const uint32_t pat = is_silent ? 1u : 0u;
+        const uint32_t cls = ( single_class || ( i < class0_trials ) ) ? 0u : 1u;
+        body << "T," << i << "," << pat << "," << cls << "\n";
+    }
+    return finalize_exam_pack_v1( body.str() );
+}
+
+std::string build_exam_pack_v1( const uint32_t trial_count, const uint32_t class0_trials )
+{
+    return build_exam_pack_v1_impl( trial_count, class0_trials, 0u, false );
 }
 
 void test_wilson_ci_and_threshold_constants( TestRun& t )
@@ -144,12 +145,28 @@ void test_pack_sha_and_probe_count_validation( TestRun& t )
     const std::string pack200 = build_exam_pack_v1( 200u, 200u );
     const std::string pack200_sha =
         core::sha256_bytes_hex( reinterpret_cast<const uint8_t*>( pack200.data() ), pack200.size() );
+    std::string upper_pack_sha = pack200_sha;
+    for ( char& ch : upper_pack_sha )
+    {
+        if ( ( ch >= 'a' ) && ( ch <= 'f' ) )
+        {
+            ch = static_cast<char>( ch - 'a' + 'A' );
+        }
+    }
 
     training::TeacherExamReport rep {};
     const std::string bad_sha( 64u, '0' );
+    CHECK( t, !training::run_teacher_exam_from_bytes( cand, "", "", pack200_sha, rep ).ok() );
     CHECK( t, !training::run_teacher_exam_from_bytes( cand, "", pack200, bad_sha, rep ).ok() );
+    CHECK( t, !training::run_teacher_exam_from_bytes( cand, "", pack200, upper_pack_sha, rep ).ok() );
     CHECK( t, !training::run_teacher_exam_from_bytes( cand, "", pack200, "not-a-sha", rep ).ok() );
     CHECK( t, !training::run_teacher_exam_from_bytes( cand, bad_sha, pack200, pack200_sha, rep ).ok() );
+    CHECK( t, !training::run_teacher_exam_from_bytes( cand, upper_pack_sha, pack200, pack200_sha, rep ).ok() );
+
+    // Corrupt candidate .bion bytes must fail closed.
+    std::vector<uint8_t> corrupt_cand = cand;
+    corrupt_cand[0] ^= 0xFFu;
+    CHECK( t, !training::run_teacher_exam_from_bytes( corrupt_cand, "", pack200, pack200_sha, rep ).ok() );
 
     const std::string pack199 = build_exam_pack_v1( 199u, 199u );
     const std::string pack199_sha =
@@ -162,21 +179,61 @@ void test_pack_sha_and_probe_count_validation( TestRun& t )
     CHECK( t, !training::run_teacher_exam_from_bytes( cand, "", pack201, pack201_sha, rep ).ok() );
 }
 
+void test_forbidden_errors_gate_and_json( TestRun& t )
+{
+    // Pure gate contract: hits >= 196 with forbidden_errors > 0 MUST fail.
+    training::TeacherExamReport gate_rep {};
+    gate_rep.zero_weight_mutations = true;
+    gate_rep.trial_exit_code = training::kTrialExitOk;
+    gate_rep.probe_count = training::kTeacherExamProbeCount;
+    gate_rep.hits = training::kTeacherExamPassThresholdHits;
+    gate_rep.forbidden_errors = 0u;
+    CHECK( t, training::compute_teacher_exam_pass( gate_rep ) );
+    gate_rep.forbidden_errors = 1u;
+    CHECK( t, !training::compute_teacher_exam_pass( gate_rep ) );
+    gate_rep.forbidden_errors = 0u;
+    gate_rep.trial_exit_code = 1;
+    CHECK( t, !training::compute_teacher_exam_pass( gate_rep ) );
+
+    // End-to-end: 196 hits + 4 NoResponse trials -> forbidden_errors == 4 -> pass MUST be false.
+    const std::vector<uint8_t> cand = make_candidate_bion_bytes( t, 7uLL );
+    const std::string cand_sha = core::sha256_bytes_hex( cand.data(), cand.size() );
+    const std::string pack_nr = build_exam_pack_v1_impl( 200u, 196u, 4u, false );
+    const std::string pack_nr_sha =
+        core::sha256_bytes_hex( reinterpret_cast<const uint8_t*>( pack_nr.data() ), pack_nr.size() );
+
+    training::TeacherExamReport rep_nr {};
+    CHECK( t, training::run_teacher_exam_from_bytes( cand, cand_sha, pack_nr, pack_nr_sha, rep_nr ).ok() );
+    CHECK_EQ( t, rep_nr.hits, 196u );
+    CHECK_EQ( t, rep_nr.no_response, 4u );
+    CHECK_EQ( t, rep_nr.forbidden_errors, 4u );
+    CHECK( t, rep_nr.zero_weight_mutations );
+    CHECK( t, !rep_nr.pass );
+
+    const std::string json_nr = training::format_teacher_exam_certificate_json( rep_nr );
+    CHECK( t, json_nr.find( R"("forbidden_errors": 4)" ) != std::string::npos );
+    CHECK( t, json_nr.find( R"("pass": false)" ) != std::string::npos );
+}
+
 void test_exam_pass_boundary_zero_mutation_and_negative_control( TestRun& t )
 {
     const std::vector<uint8_t> cand = make_candidate_bion_bytes( t, 7uLL );
     const std::string cand_sha = core::sha256_bytes_hex( cand.data(), cand.size() );
+    const std::string bad_sha( 64u, '0' );
 
-    // Exactly 196/200 hits must PASS with zero weight mutations.
+    // Exactly 196/200 hits with 0 forbidden errors must PASS with zero weight mutations.
     const std::string pack_pass = build_exam_pack_v1( 200u, 196u );
     const std::string pack_pass_sha =
         core::sha256_bytes_hex( reinterpret_cast<const uint8_t*>( pack_pass.data() ), pack_pass.size() );
     training::TeacherExamReport rep_pass {};
     CHECK( t, training::run_teacher_exam_from_bytes( cand, cand_sha, pack_pass, pack_pass_sha, rep_pass ).ok() );
     CHECK( t, rep_pass.pass );
+    CHECK( t, !rep_pass.negative_control );
     CHECK_EQ( t, rep_pass.probe_count, 200u );
     CHECK_EQ( t, rep_pass.hits, 196u );
     CHECK_EQ( t, rep_pass.incorrect, 4u );
+    CHECK_EQ( t, rep_pass.forbidden_errors, 0u );
+    CHECK_EQ( t, rep_pass.trial_exit_code, training::kTrialExitOk );
     CHECK( t, rep_pass.zero_weight_mutations );
     CHECK_EQ( t, rep_pass.slow_stdp_passes_delta, 0uLL );
     CHECK_EQ( t, rep_pass.w_curr_hash_before, rep_pass.w_curr_hash_after );
@@ -193,6 +250,8 @@ void test_exam_pass_boundary_zero_mutation_and_negative_control( TestRun& t )
     CHECK( t, cert1 == cert2 );
     CHECK( t, cert1.find( R"("schema": "teacher_exam_cert_v1")" ) != std::string::npos );
     CHECK( t, cert1.find( R"("pass": true)" ) != std::string::npos );
+    CHECK( t, cert1.find( R"("negative_control": false)" ) != std::string::npos );
+    CHECK( t, cert1.find( R"("forbidden_errors": 0)" ) != std::string::npos );
     CHECK( t, cert1.find( R"("zero_weight_mutations": true)" ) != std::string::npos );
 
     // Exactly 195/200 hits must FAIL (immutable >= 196 threshold).
@@ -205,12 +264,27 @@ void test_exam_pass_boundary_zero_mutation_and_negative_control( TestRun& t )
     CHECK_EQ( t, rep_fail.hits, 195u );
     CHECK( t, rep_fail.zero_weight_mutations );
 
-    // Negative control (permuted target labels) must FAIL with hits < 196.
+    // Negative control: enforces expected_candidate_sha256, rejects class_count <= 1, isolates schema/provenance.
     training::TeacherExamReport rep_neg {};
-    CHECK( t, training::run_teacher_exam_negative_control( cand, pack_pass, pack_pass_sha, 42uLL, rep_neg ).ok() );
+    CHECK( t, !training::run_teacher_exam_negative_control( cand, bad_sha, pack_pass, pack_pass_sha, 42uLL, rep_neg ).ok() );
+    CHECK( t, training::run_teacher_exam_negative_control( cand, cand_sha, pack_pass, pack_pass_sha, 42uLL, rep_neg ).ok() );
     CHECK( t, !rep_neg.pass );
+    CHECK( t, rep_neg.negative_control );
+    CHECK_EQ( t, rep_neg.negative_control_seed, 42uLL );
     CHECK( t, rep_neg.hits < training::kTeacherExamPassThresholdHits );
     CHECK( t, rep_neg.zero_weight_mutations );
+
+    const std::string neg_json = training::format_teacher_exam_certificate_json( rep_neg );
+    CHECK( t, neg_json.find( R"("schema": "teacher_exam_negative_control_v1")" ) != std::string::npos );
+    CHECK( t, neg_json.find( R"("negative_control": true)" ) != std::string::npos );
+    CHECK( t, neg_json.find( R"("negative_control_seed": 42)" ) != std::string::npos );
+    CHECK( t, neg_json.find( R"("pass": false)" ) != std::string::npos );
+
+    // Single-class pack rejected in negative-control mode.
+    const std::string pack_1c = build_exam_pack_v1_impl( 200u, 200u, 0u, true );
+    const std::string pack_1c_sha =
+        core::sha256_bytes_hex( reinterpret_cast<const uint8_t*>( pack_1c.data() ), pack_1c.size() );
+    CHECK( t, !training::run_teacher_exam_negative_control( cand, cand_sha, pack_1c, pack_1c_sha, 42uLL, rep_neg ).ok() );
 }
 
 } // namespace
@@ -219,5 +293,6 @@ void test_teacher_exam( TestRun& t )
 {
     test_wilson_ci_and_threshold_constants( t );
     test_pack_sha_and_probe_count_validation( t );
+    test_forbidden_errors_gate_and_json( t );
     test_exam_pass_boundary_zero_mutation_and_negative_control( t );
 }

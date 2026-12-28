@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
@@ -23,6 +24,7 @@ constexpr int kExitOk = 0;
 constexpr int kExitFail = 1;
 constexpr int kExitUsage = 2;
 constexpr std::size_t kMaxPackBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kMaxAtomicTmpAttempts = 64u;
 
 struct TeacherExamCli
 {
@@ -61,6 +63,10 @@ bool parse_u64_arg( const std::string_view text, uint64_t& out ) noexcept
 
 bool apply_cli_pair( const std::string_view arg, const std::string_view val, TeacherExamCli& cli )
 {
+    if ( val.empty() )
+    {
+        return false;
+    }
     if ( arg == "--candidate" )
     {
         cli.candidate_path = std::string( val );
@@ -131,13 +137,33 @@ bool parse_cli( const int argc, char* const* const argv, TeacherExamCli& out )
     return true;
 }
 
+int open_unique_temp_file( const std::string& path, std::string& out_tmp_path )
+{
+    const long pid = static_cast<long>( ::getpid() );
+    for ( uint32_t attempt = 0u; attempt < kMaxAtomicTmpAttempts; ++attempt )
+    {
+        const std::string candidate = path + ".tmp." + std::to_string( pid ) + "." + std::to_string( attempt );
+        const int fd = ::open( candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640 );
+        if ( fd >= 0 )
+        {
+            out_tmp_path = candidate;
+            return fd;
+        }
+        if ( errno != EEXIST )
+        {
+            return -1;
+        }
+    }
+    return -1;
+}
+
 Status write_file_atomic( const std::string& path, const std::string_view content )
 {
-    const std::string tmp_path = path + ".tmp";
-    const int fd = ::open( tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640 );
+    std::string tmp_path {};
+    const int fd = open_unique_temp_file( path, tmp_path );
     if ( fd < 0 )
     {
-        return make_status( Errc::Failed, "teacher_exam: failed to open cert temp file" );
+        return make_status( Errc::Failed, "teacher_exam: failed to open unique cert temp file" );
     }
     std::size_t off = 0u;
     while ( off < content.size() )
@@ -219,7 +245,7 @@ int main( const int argc, char* const* const argv )
     training::TeacherExamReport rep {};
     const Status est = cli.negative_control
         ? training::run_teacher_exam_negative_control(
-              cand_bytes, pack_text, cli.pack_sha256, cli.negative_control_seed, rep )
+              cand_bytes, cli.candidate_sha256, pack_text, cli.pack_sha256, cli.negative_control_seed, rep )
         : training::run_teacher_exam_from_bytes(
               cand_bytes, cli.candidate_sha256, pack_text, cli.pack_sha256, rep );
     if ( !est.ok() )

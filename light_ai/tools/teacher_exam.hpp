@@ -2,7 +2,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +27,7 @@ inline constexpr uint32_t kTeacherExamProbeCount = 200u;
 inline constexpr uint32_t kTeacherExamPassThresholdHits = 196u;
 inline constexpr double kTeacherExamWilsonZ95 = 1.959963984540054;
 inline constexpr const char* kTeacherExamCertSchema = "teacher_exam_cert_v1";
+inline constexpr const char* kTeacherExamNegControlSchema = "teacher_exam_negative_control_v1";
 
 struct WilsonCi95
 {
@@ -39,11 +39,15 @@ struct WilsonCi95
 struct TeacherExamReport
 {
     bool pass = false;
+    bool negative_control = false;
+    uint64_t negative_control_seed = 0u;
     uint32_t probe_count = 0u;
     uint32_t threshold_hits = kTeacherExamPassThresholdHits;
     uint32_t hits = 0u;
     uint32_t incorrect = 0u;
     uint32_t no_response = 0u;
+    uint32_t forbidden_errors = 0u;
+    int trial_exit_code = kTrialExitOk;
     WilsonCi95 ci95 {};
     std::string pack_sha256 {};
     std::string candidate_sha256 {};
@@ -55,6 +59,15 @@ struct TeacherExamReport
     uint64_t w_late_hash_before = 0u;
     uint64_t w_late_hash_after = 0u;
 };
+
+inline bool compute_teacher_exam_pass( const TeacherExamReport& rep ) noexcept
+{
+    return !rep.negative_control && rep.zero_weight_mutations &&
+           ( rep.trial_exit_code == kTrialExitOk ) &&
+           ( rep.probe_count == kTeacherExamProbeCount ) &&
+           ( rep.hits >= kTeacherExamPassThresholdHits ) &&
+           ( rep.forbidden_errors == 0u );
+}
 
 inline bool is_valid_lower_sha256_hex( const std::string_view hex ) noexcept
 {
@@ -151,6 +164,10 @@ inline Status validate_and_parse_exam_pack( const std::string_view pack_text,
                                             Lesson& out_lesson,
                                             std::string& out_pack_sha256 )
 {
+    if ( pack_text.empty() )
+    {
+        return make_status( Errc::Invalid, "teacher_exam: pack text is empty" );
+    }
     if ( !is_valid_lower_sha256_hex( expected_pack_sha256 ) )
     {
         return make_status( Errc::Invalid, "teacher_exam: pack sha256 must be 64 lowercase hex" );
@@ -176,11 +193,26 @@ inline Status validate_and_parse_exam_pack( const std::string_view pack_text,
     return Status{};
 }
 
+inline uint32_t count_fatal_trial_aborts( const TrialSessionSummary& summary ) noexcept
+{
+    uint32_t aborts = 0u;
+    for ( const TrialResult& tr : summary.trials )
+    {
+        if ( tr.invariant_aborted || tr.ion_drift_aborted || tr.governor_aborted || tr.guard_aborted )
+        {
+            ++aborts;
+        }
+    }
+    return aborts;
+}
+
 inline Status evaluate_loaded_exam_readonly( biocore::CpuNeonFp64Backend& backend,
                                              const Lesson& lesson,
                                              const std::string& pack_sha256,
                                              const std::string& candidate_sha256,
                                              const uint64_t candidate_generation,
+                                             const bool is_negative_control,
+                                             const uint64_t negative_control_seed,
                                              TeacherExamReport& out_report )
 {
     std::vector<double> w_curr_before {};
@@ -210,26 +242,28 @@ inline Status evaluate_loaded_exam_readonly( biocore::CpuNeonFp64Backend& backen
     const bool curr_unchanged = double_vectors_bit_equal( w_curr_before, w_curr_after );
     const bool late_unchanged = double_vectors_bit_equal( w_late_before, w_late_after );
     const bool slow_unchanged = ( slow_after == slow_before );
-    const bool no_mutation = curr_unchanged && late_unchanged && slow_unchanged && ( summary.exit_code == kTrialExitOk );
 
     TeacherExamReport rep {};
+    rep.negative_control = is_negative_control;
+    rep.negative_control_seed = is_negative_control ? negative_control_seed : 0uLL;
     rep.probe_count = summary.trials_executed;
     rep.threshold_hits = kTeacherExamPassThresholdHits;
     rep.hits = summary.correct_count;
     rep.incorrect = summary.incorrect_count;
     rep.no_response = summary.no_response_count;
+    rep.forbidden_errors = summary.no_response_count + count_fatal_trial_aborts( summary );
+    rep.trial_exit_code = summary.exit_code;
     rep.ci95 = compute_wilson_ci95( rep.hits, rep.probe_count );
     rep.pack_sha256 = pack_sha256;
     rep.candidate_sha256 = candidate_sha256;
     rep.candidate_generation = candidate_generation;
-    rep.zero_weight_mutations = no_mutation;
+    rep.zero_weight_mutations = curr_unchanged && late_unchanged && slow_unchanged;
     rep.slow_stdp_passes_delta = ( slow_after >= slow_before ) ? ( slow_after - slow_before ) : 0u;
     rep.w_curr_hash_before = w_curr_hash_before;
     rep.w_curr_hash_after = w_curr_hash_after;
     rep.w_late_hash_before = w_late_hash_before;
     rep.w_late_hash_after = w_late_hash_after;
-    rep.pass = no_mutation && ( rep.probe_count == kTeacherExamProbeCount ) &&
-               ( rep.hits >= kTeacherExamPassThresholdHits );
+    rep.pass = compute_teacher_exam_pass( rep );
     out_report = std::move( rep );
     return Status{};
 }
@@ -258,10 +292,12 @@ inline Status run_teacher_exam_from_bytes( const std::vector<uint8_t>& candidate
     {
         return cst;
     }
-    return exam_detail::evaluate_loaded_exam_readonly( backend, lesson, pack_sha, cand_sha, cand_gen, out_report );
+    return exam_detail::evaluate_loaded_exam_readonly(
+        backend, lesson, pack_sha, cand_sha, cand_gen, false, 0uLL, out_report );
 }
 
 inline Status run_teacher_exam_negative_control( const std::vector<uint8_t>& candidate_bion_bytes,
+                                                 const std::string_view expected_candidate_sha256,
                                                  const std::string_view pack_text,
                                                  const std::string_view expected_pack_sha256,
                                                  const uint64_t shuffle_seed,
@@ -274,40 +310,63 @@ inline Status run_teacher_exam_negative_control( const std::vector<uint8_t>& can
     {
         return pst;
     }
+    const uint32_t class_count = lesson.num_classes;
+    if ( class_count <= 1u )
+    {
+        return make_status( Errc::Invalid, "teacher_exam: negative control requires at least 2 classes" );
+    }
     biocore::CpuNeonFp64Backend backend {};
     std::string cand_sha {};
     uint64_t cand_gen = 0u;
-    const Status cst = exam_detail::validate_and_load_candidate( candidate_bion_bytes, "", backend, cand_sha, cand_gen );
+    const Status cst =
+        exam_detail::validate_and_load_candidate( candidate_bion_bytes, expected_candidate_sha256, backend, cand_sha, cand_gen );
     if ( !cst.ok() )
     {
         return cst;
     }
-    uint64_t rng = shuffle_seed ^ 0x9E3779B97F4A7C15uLL;
-    const uint32_t class_count = lesson.num_classes;
-    if ( class_count > 1u )
+
+    // Seeded Fisher-Yates shuffle over balanced target labels so binary classes depend on shuffle_seed
+    // rather than deterministically inverting 100% of labels.
+    const std::size_t n_trials = lesson.trials.size();
+    std::vector<uint32_t> shuffled_labels( n_trials, 0u );
+    for ( std::size_t i = 0u; i < n_trials; ++i )
     {
-        for ( LessonTrial& tr : lesson.trials )
-        {
-            const uint32_t offset = 1u + static_cast<uint32_t>( splitmix64_next( rng ) % ( class_count - 1u ) );
-            tr.class_id = ( tr.class_id + offset ) % class_count;
-        }
+        shuffled_labels[i] = static_cast<uint32_t>( i % static_cast<std::size_t>( class_count ) );
     }
-    return exam_detail::evaluate_loaded_exam_readonly( backend, lesson, pack_sha, cand_sha, cand_gen, out_report );
+    uint64_t rng = shuffle_seed ^ 0x9E3779B97F4A7C15uLL;
+    for ( std::size_t i = n_trials; i > 1u; --i )
+    {
+        const std::size_t j = static_cast<std::size_t>( splitmix64_next( rng ) % static_cast<uint64_t>( i ) );
+        std::swap( shuffled_labels[i - 1u], shuffled_labels[j] );
+    }
+    for ( std::size_t i = 0u; i < n_trials; ++i )
+    {
+        lesson.trials[i].class_id = shuffled_labels[i];
+    }
+
+    return exam_detail::evaluate_loaded_exam_readonly(
+        backend, lesson, pack_sha, cand_sha, cand_gen, true, shuffle_seed, out_report );
 }
 
 inline std::string format_teacher_exam_certificate_json( const TeacherExamReport& r )
 {
+    const char* const schema = r.negative_control ? kTeacherExamNegControlSchema : kTeacherExamCertSchema;
+    const bool cert_pass = !r.negative_control && r.pass;
     std::ostringstream os {};
     os.imbue( std::locale::classic() );
     os << std::fixed << std::setprecision( 6 );
     os << "{\n";
-    os << R"(  "schema": ")" << kTeacherExamCertSchema << "\",\n";
-    os << R"(  "pass": )" << ( r.pass ? "true" : "false" ) << ",\n";
+    os << R"(  "schema": ")" << schema << "\",\n";
+    os << R"(  "pass": )" << ( cert_pass ? "true" : "false" ) << ",\n";
+    os << R"(  "negative_control": )" << ( r.negative_control ? "true" : "false" ) << ",\n";
+    os << R"(  "negative_control_seed": )" << r.negative_control_seed << ",\n";
     os << R"(  "threshold_hits": )" << r.threshold_hits << ",\n";
     os << R"(  "probe_count": )" << r.probe_count << ",\n";
     os << R"(  "hits": )" << r.hits << ",\n";
     os << R"(  "incorrect": )" << r.incorrect << ",\n";
     os << R"(  "no_response": )" << r.no_response << ",\n";
+    os << R"(  "forbidden_errors": )" << r.forbidden_errors << ",\n";
+    os << R"(  "trial_exit_code": )" << r.trial_exit_code << ",\n";
     os << R"(  "accuracy": )" << r.ci95.mean << ",\n";
     os << R"(  "wilson_ci95_low": )" << r.ci95.low << ",\n";
     os << R"(  "wilson_ci95_high": )" << r.ci95.high << ",\n";
