@@ -536,70 +536,6 @@ Status send_av_packet_checked( AVCodecContext* const cctx, const AVPacket* const
     return {};
 }
 
-Status extract_video_keyframe_rgb640_av( const std::string& path,
-                                         const uint32_t target_idx,
-                                         std::vector<uint8_t>& rgb_out,
-                                         LbGeom& lb_out )
-{
-    AvFormatGuard fmt {};
-    if ( avformat_open_input( &fmt.ptr, path.c_str(), nullptr, nullptr ) < 0 )
-        return make_status( Errc::Failed, "avformat_open_input failed on keyframe pass" );
-    if ( avformat_find_stream_info( fmt.ptr, nullptr ) < 0 )
-        return make_status( Errc::Failed, "avformat_find_stream_info failed on keyframe pass" );
-    const int stream_idx = av_find_best_stream( fmt.ptr, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0 );
-    if ( stream_idx < 0 )
-        return make_status( Errc::Invalid, "no video stream on keyframe pass" );
-    const AVStream* const st = fmt.ptr->streams[stream_idx];
-    const AVCodec* const codec = avcodec_find_decoder( st->codecpar->codec_id );
-    AvCodecCtxGuard cctx( ( codec != nullptr ) ? avcodec_alloc_context3( codec ) : nullptr );
-    if ( cctx.ptr == nullptr || avcodec_parameters_to_context( cctx.ptr, st->codecpar ) < 0 ||
-         avcodec_open2( cctx.ptr, codec, nullptr ) < 0 )
-    {
-        return make_status( Errc::Failed, "avcodec_open2 failed on keyframe pass" );
-    }
-    AvPacketGuard pkt {};
-    AvFrameGuard frm {};
-    if ( pkt.ptr == nullptr || frm.ptr == nullptr )
-        return make_status( Errc::Failed, "failed to allocate AVPacket or AVFrame" );
-
-    uint32_t seen = 0u;
-    bool found = false;
-    bool eof = false;
-    while ( !found && !eof )
-    {
-        const int rret = av_read_frame( fmt.ptr, pkt.ptr );
-        if ( rret == AVERROR_EOF )
-        {
-            eof = true;
-            continue;
-        }
-        if ( rret < 0 )
-            return make_status( Errc::Failed, "av_read_frame failed on keyframe pass" );
-        Status dst {};
-        if ( pkt.ptr->stream_index == stream_idx )
-        {
-            dst = send_av_packet_checked( cctx.ptr, pkt.ptr, "avcodec_send_packet failed on keyframe pass" );
-            if ( dst.ok() )
-                dst = drain_av_target_keyframe( cctx.ptr, frm.ptr, target_idx, seen, found, rgb_out, lb_out );
-        }
-        av_packet_unref( pkt.ptr );
-        if ( !dst.ok() )
-            return dst;
-    }
-    if ( !found )
-    {
-        const Status sst = send_av_packet_checked( cctx.ptr, nullptr, "avcodec_send_packet(flush) failed on keyframe pass" );
-        if ( !sst.ok() )
-            return sst;
-        const Status fst = drain_av_target_keyframe( cctx.ptr, frm.ptr, target_idx, seen, found, rgb_out, lb_out );
-        if ( !fst.ok() )
-            return fst;
-    }
-    if ( !found )
-        return make_status( Errc::Failed, "target keyframe index not reached during second pass" );
-    return {};
-}
-
 Status open_av_video_decoder( const std::string& path,
                               AvFormatGuard& fmt,
                               AvCodecCtxGuard& cctx,
@@ -628,6 +564,112 @@ Status open_av_video_decoder( const std::string& path,
     return {};
 }
 
+Status read_av_keyframe_packets( AVFormatContext* const fmt_ctx,
+                                 AVCodecContext* const codec_ctx,
+                                 AVPacket* const pkt,
+                                 AVFrame* const frm,
+                                 const int stream_idx,
+                                 const uint32_t target_idx,
+                                 uint32_t& seen,
+                                 bool& found,
+                                 std::vector<uint8_t>& rgb_out,
+                                 LbGeom& lb_out )
+{
+    bool eof = false;
+    while ( !found && !eof )
+    {
+        const int rret = av_read_frame( fmt_ctx, pkt );
+        if ( rret == AVERROR_EOF )
+        {
+            eof = true;
+            continue;
+        }
+        if ( rret < 0 )
+            return make_status( Errc::Failed, "av_read_frame failed on keyframe pass" );
+        Status dst {};
+        if ( pkt->stream_index == stream_idx )
+        {
+            dst = send_av_packet_checked( codec_ctx, pkt, "avcodec_send_packet failed on keyframe pass" );
+            if ( dst.ok() )
+                dst = drain_av_target_keyframe( codec_ctx, frm, target_idx, seen, found, rgb_out, lb_out );
+        }
+        av_packet_unref( pkt );
+        if ( !dst.ok() )
+            return dst;
+    }
+    return {};
+}
+
+Status extract_video_keyframe_rgb640_av( const std::string& path,
+                                         const uint32_t target_idx,
+                                         std::vector<uint8_t>& rgb_out,
+                                         LbGeom& lb_out )
+{
+    AvFormatGuard fmt {};
+    AvCodecCtxGuard cctx( nullptr );
+    int stream_idx = -1;
+    float unused_fps = 0.0f;
+    const Status ost = open_av_video_decoder( path, fmt, cctx, stream_idx, unused_fps );
+    if ( !ost.ok() )
+        return ost;
+    const AvPacketGuard pkt {};
+    const AvFrameGuard frm {};
+    if ( pkt.ptr == nullptr || frm.ptr == nullptr )
+        return make_status( Errc::Failed, "failed to allocate AVPacket or AVFrame" );
+
+    uint32_t seen = 0u;
+    bool found = false;
+    const Status rst =
+        read_av_keyframe_packets( fmt.ptr, cctx.ptr, pkt.ptr, frm.ptr, stream_idx, target_idx, seen, found, rgb_out, lb_out );
+    if ( !rst.ok() )
+        return rst;
+    if ( !found )
+    {
+        const Status sst = send_av_packet_checked( cctx.ptr, nullptr, "avcodec_send_packet(flush) failed on keyframe pass" );
+        if ( !sst.ok() )
+            return sst;
+        const Status fst = drain_av_target_keyframe( cctx.ptr, frm.ptr, target_idx, seen, found, rgb_out, lb_out );
+        if ( !fst.ok() )
+            return fst;
+    }
+    if ( !found )
+        return make_status( Errc::Failed, "target keyframe index not reached during second pass" );
+    return {};
+}
+
+Status read_av_y8_packets( AVFormatContext* const fmt_ctx,
+                           AVCodecContext* const codec_ctx,
+                           AVPacket* const pkt,
+                           AVFrame* const frm,
+                           const int stream_idx,
+                           const uint32_t max_frames,
+                           DecodedClip& clip )
+{
+    bool eof = false;
+    while ( clip.y8_frames.size() < max_frames && !eof )
+    {
+        const int rret = av_read_frame( fmt_ctx, pkt );
+        if ( rret == AVERROR_EOF )
+        {
+            eof = true;
+            continue;
+        }
+        if ( rret < 0 )
+            return make_status( Errc::Failed, "av_read_frame failed during Y8 decode" );
+        Status dst {};
+        if ( pkt->stream_index == stream_idx )
+        {
+            dst = send_av_packet_checked( codec_ctx, pkt, "avcodec_send_packet failed during Y8 decode" );
+            if ( dst.ok() )
+                dst = drain_av_y8_frames( codec_ctx, frm, max_frames, clip );
+        }
+        av_packet_unref( pkt );
+        if ( !dst.ok() )
+            return dst;
+    }
+    return {};
+}
+
 Status decode_video_clip_av( const std::string& path, const uint32_t max_frames, DecodedClip& out )
 {
     AvFormatGuard fmt {};
@@ -638,32 +680,13 @@ Status decode_video_clip_av( const std::string& path, const uint32_t max_frames,
     if ( !ost.ok() )
         return ost;
 
-    AvPacketGuard pkt {};
-    AvFrameGuard frm {};
+    const AvPacketGuard pkt {};
+    const AvFrameGuard frm {};
     if ( pkt.ptr == nullptr || frm.ptr == nullptr )
         return make_status( Errc::Failed, "failed to allocate AVPacket or AVFrame" );
-    bool eof = false;
-    while ( clip.y8_frames.size() < max_frames && !eof )
-    {
-        const int rret = av_read_frame( fmt.ptr, pkt.ptr );
-        if ( rret == AVERROR_EOF )
-        {
-            eof = true;
-            continue;
-        }
-        if ( rret < 0 )
-            return make_status( Errc::Failed, "av_read_frame failed during Y8 decode" );
-        Status dst {};
-        if ( pkt.ptr->stream_index == stream_idx )
-        {
-            dst = send_av_packet_checked( cctx.ptr, pkt.ptr, "avcodec_send_packet failed during Y8 decode" );
-            if ( dst.ok() )
-                dst = drain_av_y8_frames( cctx.ptr, frm.ptr, max_frames, clip );
-        }
-        av_packet_unref( pkt.ptr );
-        if ( !dst.ok() )
-            return dst;
-    }
+    const Status rst = read_av_y8_packets( fmt.ptr, cctx.ptr, pkt.ptr, frm.ptr, stream_idx, max_frames, clip );
+    if ( !rst.ok() )
+        return rst;
     if ( clip.y8_frames.size() < max_frames )
     {
         const Status sst = send_av_packet_checked( cctx.ptr, nullptr, "avcodec_send_packet(flush) failed during Y8 decode" );
@@ -738,7 +761,7 @@ Status rknn_attr_to_view( const rknn_tensor_attr& attr, const int8_t* const data
     return {};
 }
 
-Status pool_rknn_output_pair( RknnEngine& eng,
+Status pool_rknn_output_pair( const RknnEngine& eng,
                               const int out_idx_signed,
                               const NormBBox& lb_foa_bbox,
                               const NormBBox& lb_bg_bbox,
@@ -773,7 +796,7 @@ Status pool_rknn_output_pair( RknnEngine& eng,
     return {};
 }
 
-Status pool_rknn_p4_p5( RknnEngine& eng,
+Status pool_rknn_p4_p5( const RknnEngine& eng,
                         const DumpCliOptions& opts,
                         const LbGeom& keyframe_lb,
                         const ClipFoaSummary& sum,
