@@ -3,9 +3,12 @@
 // Wave 8 (PR-W8-01): Read-only --bio-shm-name freshness validator and <= 4 Hz FastPredictorFeedback sender.
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -21,12 +24,17 @@ namespace light_ai::audio
 namespace
 {
 
-bool is_disallowed_bio_phase( const uint8_t phase ) noexcept
+bool is_allowed_bio_phase( const uint8_t phase ) noexcept
 {
-    const auto p = static_cast<ipc::BioPhase>( phase );
-    return p == ipc::BioPhase::SleepConsolidation ||
-           p == ipc::BioPhase::DegradedFreeze ||
-           p == ipc::BioPhase::DegradedSlowTime;
+    switch ( phase )
+    {
+        case static_cast<uint8_t>( ipc::BioPhase::Awake ):
+        case static_cast<uint8_t>( ipc::BioPhase::QuietWatch ):
+        case static_cast<uint8_t>( ipc::BioPhase::WakeOnDemand ):
+            return true;
+        default:
+            return false;
+    }
 }
 
 }  // namespace
@@ -74,7 +82,7 @@ BioShmFreshnessResult evaluate_bio_shm_freshness( const BioShmFreshnessInput& in
             out.veto_mask |= kFastPredVetoTelemStale;
     }
 
-    if ( is_disallowed_bio_phase( in.snapshot.bio_phase ) )
+    if ( !is_allowed_bio_phase( in.snapshot.bio_phase ) )
         out.veto_mask |= kFastPredVetoBioPhaseDisallowed;
 
     out.allowed = ( out.veto_mask == kFastPredVetoNone );
@@ -99,8 +107,13 @@ Status BioShmRoValidator::attach( const std::string_view shm_name ) noexcept
     if ( !light_ai::sys::is_valid_posix_shm_name( shm_name ) )
         return make_status( Errc::Invalid, "invalid --bio-shm-name POSIX SHM name" );
 
-    const std::string name_str( shm_name );
-    const light_ai::platform::UniqueFd fd( ::shm_open( name_str.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0 ) );
+    std::array<char, static_cast<std::size_t>( NAME_MAX ) + 2u> name_buf {};
+    if ( shm_name.size() >= name_buf.size() )
+        return make_status( Errc::Invalid, "--bio-shm-name exceeds POSIX NAME_MAX" );
+    std::memcpy( name_buf.data(), shm_name.data(), shm_name.size() );
+    name_buf[shm_name.size()] = '\0';
+
+    const light_ai::platform::UniqueFd fd( ::shm_open( name_buf.data(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0 ) );
     if ( !fd.valid() )
         return make_status( Errc::Absent, "cannot open --bio-shm-name read-only" );
 
@@ -115,7 +128,6 @@ Status BioShmRoValidator::attach( const std::string_view shm_name ) noexcept
         return make_status( Errc::Failed, "mmap PROT_READ failed for --bio-shm-name" );
 
     map_ptr_ = ptr;
-    shm_name_ = name_str;
     return {};
 }
 
@@ -126,7 +138,6 @@ void BioShmRoValidator::detach() noexcept
         ::munmap( map_ptr_, sizeof( ipc::TelemetrySnapshotShm ) );
         map_ptr_ = nullptr;
     }
-    shm_name_.clear();
 }
 
 BioShmFreshnessResult BioShmRoValidator::validate( const uint64_t now_mono_ns,
@@ -149,13 +160,14 @@ BioShmFreshnessResult BioShmRoValidator::validate( const uint64_t now_mono_ns,
     ipc::TelemetrySnapshotShm snap {};
     if ( !ipc::seqlock_read( *box, snap ) )
     {
+        // Torn/contended seqlock read fails closed with kFastPredVetoShmUnmapped.
         in.snapshot_valid = false;
         return evaluate_bio_shm_freshness( in );
     }
 
+    in.core_heartbeat_ns = ipc::atomic_load_acquire( ctrl->core_heartbeat_ns );
     const uint32_t epoch_after = ipc::atomic_load_acquire( ctrl->core_epoch );
     in.observed_core_epoch = ( epoch_before == epoch_after ) ? epoch_after : 0u;
-    in.core_heartbeat_ns = ipc::atomic_load_acquire( ctrl->core_heartbeat_ns );
     in.snapshot = snap;
     in.snapshot_valid = true;
 
@@ -197,7 +209,7 @@ Status FastPredictorFeedbackSender::try_send( ipc::MpmcRing256<64>& voice_to_cor
 
     ipc::FastPredictorFeedback msg {};
     msg.ts_mono_ns = now_mono_ns;
-    msg.rpe_clamped = clamp_fast_predictor_rpe( raw_rpe );
+    msg.rpe_clamped = ( veto_mask == kFastPredVetoNone ) ? clamp_fast_predictor_rpe( raw_rpe ) : 0.0f;
     msg.pred_class = pred_class;
     msg.trust_q16 = trust_q16;
     msg.veto_mask = veto_mask;

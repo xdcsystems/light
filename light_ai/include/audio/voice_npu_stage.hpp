@@ -195,6 +195,7 @@ public:
 private:
     Status read_available_mem_locked( uint64_t& out_kib ) const noexcept;
     Status ensure_lazy_slot_locked( VoiceModelSlot slot, const std::string& path, bool& loaded_flag ) noexcept;
+    Status check_predictor_veto( const char* reason ) noexcept;
     void set_state_locked( VoiceState next ) noexcept;
     void complete_barge_in_locked() noexcept;
 

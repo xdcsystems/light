@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 #include "core/ipc_contracts.hpp"
@@ -49,7 +48,8 @@ struct BioShmFreshnessResult
 };
 
 // Pure fail-closed freshness evaluator for --bio-shm-name + SharedControlBlock CL2.
-// Any ABI mismatch, core_epoch mismatch, heartbeat > 3 s, telemetry > 500 ms, or clock underflow sets veto bits.
+// Any ABI mismatch, core_epoch mismatch, heartbeat > 3 s, telemetry > 500 ms, disallowed/unknown
+// bio_phase, or clock underflow sets veto bits.
 BioShmFreshnessResult evaluate_bio_shm_freshness( const BioShmFreshnessInput& in ) noexcept;
 
 // Clamps raw RPE strictly to [-0.25, +0.25]. Non-finite inputs fail-closed to 0.0f.
@@ -62,12 +62,12 @@ public:
     BioShmRoValidator() noexcept = default;
     ~BioShmRoValidator();
 
-    // Attaches strictly O_RDONLY + PROT_READ without O_CREAT. Validates POSIX name, S_ISREG, and size.
+    // Attaches strictly O_RDONLY + PROT_READ without O_CREAT. Zero-heap; validates POSIX name, S_ISREG, and size.
     Status attach( std::string_view shm_name ) noexcept;
     void detach() noexcept;
     bool is_attached() const noexcept { return map_ptr_ != nullptr; }
 
-    // Reads TelemetrySnapshotShm via seqlock_read and evaluates freshness against SharedControlBlock CL2.
+    // Reads TelemetrySnapshotShm via seqlock_read and core_heartbeat_ns inside a double core_epoch bracket.
     // Fails closed (allowed=false, veto_mask!=0) on unmapped SHM, torn seqlock, stale heartbeat/telem, or epoch mismatch.
     BioShmFreshnessResult validate( uint64_t now_mono_ns,
                                     uint32_t expected_core_epoch,
@@ -75,11 +75,11 @@ public:
                                     ipc::TelemetrySnapshotShm* out_snapshot = nullptr ) const noexcept;
 
 private:
-    std::string shm_name_ {};
     void* map_ptr_ = nullptr;
 };
 
 // Zero-heap <= 4 Hz rate-limited FastPredictorFeedback emitter for voice_to_core MPMC ring.
+// Thread safety: single-owner / single-thread only (counters and timestamps are non-atomic).
 class FastPredictorFeedbackSender
 {
 public:
@@ -87,8 +87,9 @@ public:
 
     void reset() noexcept;
 
-    // Attempts to clamp RPE and push FastPredictorFeedback into voice_to_core if >= 250 ms elapsed since last emit.
-    // Returns Errc::Busy when rate-limited; Errc::NoMemory when ring is full; Ok when enqueued.
+    // Attempts to clamp RPE (forced to 0.0f when veto_mask != 0) and push FastPredictorFeedback into
+    // voice_to_core if >= 250 ms elapsed since last emit.
+    // Returns Errc::Invalid when now_mono_ns == 0; Errc::Busy when rate-limited; Errc::NoMemory when ring is full.
     Status try_send( ipc::MpmcRing256<64>& voice_to_core,
                      uint64_t now_mono_ns,
                      float raw_rpe,

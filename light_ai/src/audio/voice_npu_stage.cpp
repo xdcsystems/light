@@ -594,6 +594,19 @@ Status VoiceNpuStage::ensure_predictor_loaded() noexcept
     return ensure_lazy_slot_locked( VoiceModelSlot::Predictor, cfg_.predictor_model_path, stats_.predictor_loaded );
 }
 
+Status VoiceNpuStage::check_predictor_veto( const char* const reason ) noexcept
+{
+    const bool abort_now = abort_req_.load( std::memory_order_acquire );
+    const bool vocos_now = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
+                           vocos_priority_active_.load( std::memory_order_acquire );
+    if ( !abort_now && !vocos_now )
+        return {};
+    predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
+    if ( vocos_now )
+        deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
+    return make_status( Errc::Busy, reason );
+}
+
 Status VoiceNpuStage::run_predictor( const void* const feat_data, const std::size_t feat_bytes,
                                      void* const out_data, const std::size_t out_cap,
                                      std::size_t& out_bytes ) noexcept
@@ -601,38 +614,29 @@ Status VoiceNpuStage::run_predictor( const void* const feat_data, const std::siz
     if ( feat_data == nullptr || feat_bytes == 0u || out_data == nullptr || out_cap == 0u )
         return make_status( Errc::Invalid, "run_predictor requires valid input and output buffers" );
 
-    // Pre-lock fast veto check on barge-in abort or active Vocos priority.
-    const bool pre_abort = abort_req_.load( std::memory_order_acquire );
-    const bool pre_vocos = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
-                           vocos_priority_active_.load( std::memory_order_acquire );
-    if ( pre_abort || pre_vocos )
-    {
-        predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
-        if ( pre_vocos )
-            deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
-        return make_status( Errc::Busy, "run_predictor vetoed before CORE_2 lock" );
-    }
+    if ( state_.load( std::memory_order_acquire ) == VoiceState::Stopped )
+        return make_status( Errc::Invalid, "VoiceNpuStage is not started" );
+
+    const Status pre_st = check_predictor_veto( "run_predictor vetoed before CORE_2 lock" );
+    if ( !pre_st.ok() )
+        return pre_st;
 
     const std::lock_guard<light_ai::platform::PiMutex> lock( npu_mx_ );
     if ( !started_ )
         return make_status( Errc::Invalid, "VoiceNpuStage is not started" );
 
-    // Post-lock re-check to close the TOCTOU window while waiting on npu_mx_.
-    const bool post_abort = abort_req_.load( std::memory_order_acquire );
-    const bool post_vocos = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
-                            vocos_priority_active_.load( std::memory_order_acquire );
-    if ( post_abort || post_vocos )
-    {
-        predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
-        if ( post_vocos )
-            deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
-        return make_status( Errc::Busy, "run_predictor vetoed after CORE_2 lock" );
-    }
+    const Status post_lock_st = check_predictor_veto( "run_predictor vetoed after CORE_2 lock" );
+    if ( !post_lock_st.ok() )
+        return post_lock_st;
 
     const Status load_st = ensure_lazy_slot_locked( VoiceModelSlot::Predictor,
                                                     cfg_.predictor_model_path, stats_.predictor_loaded );
     if ( !load_st.ok() )
         return load_st;
+
+    const Status post_load_st = check_predictor_veto( "run_predictor vetoed after lazy load" );
+    if ( !post_load_st.ok() )
+        return post_load_st;
 
     std::size_t produced = 0u;
     const Status st = ops_.infer( ops_.ctx, VoiceModelSlot::Predictor, 0,
@@ -643,16 +647,9 @@ Status VoiceNpuStage::run_predictor( const void* const feat_data, const std::siz
         return st;
     }
 
-    const bool post_infer_abort = abort_req_.load( std::memory_order_acquire );
-    const bool post_infer_vocos = vocos_priority_enabled_.load( std::memory_order_acquire ) &&
-                                  vocos_priority_active_.load( std::memory_order_acquire );
-    if ( post_infer_abort || post_infer_vocos )
-    {
-        predictor_vetoed_.fetch_add( 1u, std::memory_order_relaxed );
-        if ( post_infer_vocos )
-            deferred_by_vocos_priority_.fetch_add( 1u, std::memory_order_relaxed );
-        return make_status( Errc::Busy, "run_predictor result discarded by barge-in or Vocos priority" );
-    }
+    const Status post_infer_st = check_predictor_veto( "run_predictor result discarded by barge-in or Vocos priority" );
+    if ( !post_infer_st.ok() )
+        return post_infer_st;
 
     out_bytes = produced;
     ++stats_.predictor_runs;
