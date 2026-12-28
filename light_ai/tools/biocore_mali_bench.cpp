@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "bench_stats.hpp"
@@ -2113,6 +2115,257 @@ namespace
         return failures == 0 ? kExitOk : kExitFail;
     }
 
+    constexpr int kVariantCLongDefaultSteps = 2000;
+    constexpr int kVariantCLongMinSteps = 1000;
+    constexpr int kVariantCLongMaxSteps = 50000;
+    constexpr double kVariantCLongMinDeltaW = 1.0e-3;
+    // Relative tolerance for long CPU (fp64) vs Mali (fp32) Variant C plasticity parity:
+    // FP32 EMA decay quantization (float(0.999) - 0.999 = +1.2875e-8) produces <= ~0.2% asymptotic bias
+    // once |delta_w_late| >= 1e-3 (above the 1-ULP short-run floor); 2.0e-2 (2%) provides ~10x margin.
+    constexpr double kVariantCLongRelTol = 2.0e-2;
+    constexpr double kVariantCLongAbsTol = 3.0e-5;
+    constexpr double kVariantCLongSignFloor = 1.0e-4;
+    constexpr double kVariantCLongRelEps = 1.0e-12;
+
+    bool parse_positive_int_strict( const std::string_view text, int& out ) noexcept
+    {
+        if ( text.empty() )
+        {
+            return false;
+        }
+        int parsed = 0;
+        const char* const begin = text.data();
+        const char* const end = begin + text.size();
+        const auto res = std::from_chars( begin, end, parsed );
+        if ( ( res.ec != std::errc {} ) || ( res.ptr != end ) || ( parsed <= 0 ) )
+        {
+            return false;
+        }
+        out = parsed;
+        return true;
+    }
+
+    struct LongDeltaSummary
+    {
+        double max_cpu_abs = 0.0;
+        double max_gpu_abs = 0.0;
+        double argmax_rel_err = 0.0;
+        double max_rel_err_over_floor = 0.0;
+        double max_abs_err_over_floor = 0.0;
+        std::size_t argmax_idx = 0U;
+        std::size_t checked_count = 0U;
+        std::size_t sign_mismatches = 0U;
+        std::size_t tol_violations = 0U;
+        bool argmax_sign_match = false;
+        bool has_nan = false;
+    };
+
+    LongDeltaSummary make_nan_long_delta_summary( const bool fill_max_abs ) noexcept
+    {
+        LongDeltaSummary out {};
+        out.has_nan = true;
+        out.argmax_rel_err = std::numeric_limits<double>::quiet_NaN();
+        out.max_rel_err_over_floor = std::numeric_limits<double>::quiet_NaN();
+        if ( fill_max_abs )
+        {
+            out.max_cpu_abs = std::numeric_limits<double>::quiet_NaN();
+            out.max_gpu_abs = std::numeric_limits<double>::quiet_NaN();
+        }
+        return out;
+    }
+
+    void accumulate_long_delta_over_floor( const double dc,
+                                           const double dg,
+                                           const double ac,
+                                           LongDeltaSummary& out ) noexcept
+    {
+        if ( ac < kVariantCLongSignFloor )
+        {
+            return;
+        }
+        const double abs_diff = std::fabs( dg - dc );
+        const double rel = abs_diff / std::max( ac, kVariantCLongRelEps );
+        const double allowed = std::max( kVariantCLongAbsTol, kVariantCLongRelTol * ac );
+        out.max_abs_err_over_floor = max_nan( out.max_abs_err_over_floor, abs_diff );
+        out.max_rel_err_over_floor = max_nan( out.max_rel_err_over_floor, rel );
+        ++out.checked_count;
+        if ( abs_diff > allowed )
+        {
+            ++out.tol_violations;
+        }
+        const bool pos_flip = ( dc > 0.0 ) && ( dg <= 0.0 );
+        const bool neg_flip = ( dc < 0.0 ) && ( dg >= 0.0 );
+        if ( pos_flip || neg_flip )
+        {
+            ++out.sign_mismatches;
+        }
+    }
+
+    void finalize_long_delta_argmax( const double dc_top,
+                                     const double dg_top,
+                                     LongDeltaSummary& out ) noexcept
+    {
+        out.argmax_rel_err = std::fabs( dg_top - dc_top ) / std::max( std::fabs( dc_top ), kVariantCLongRelEps );
+        const bool both_pos = ( dc_top > 0.0 ) && ( dg_top > 0.0 );
+        const bool both_neg = ( dc_top < 0.0 ) && ( dg_top < 0.0 );
+        out.argmax_sign_match = both_pos || both_neg;
+    }
+
+    LongDeltaSummary analyze_long_delta_w( const std::vector<double>& cpu_w,
+                                           const std::vector<double>& gpu_w,
+                                           const std::vector<double>& w_init ) noexcept
+    {
+        const bool sized = !cpu_w.empty() && ( cpu_w.size() == gpu_w.size() ) && ( cpu_w.size() == w_init.size() );
+        if ( !sized )
+        {
+            return make_nan_long_delta_summary( false );
+        }
+        LongDeltaSummary out {};
+        for ( std::size_t i = 0U; i < cpu_w.size(); ++i )
+        {
+            const double dc = cpu_w[i] - w_init[i];
+            const double dg = gpu_w[i] - w_init[i];
+            const double ac = std::fabs( dc );
+            const double ag = std::fabs( dg );
+            if ( std::isnan( ac ) || std::isnan( ag ) )
+            {
+                return make_nan_long_delta_summary( true );
+            }
+            if ( ac > out.max_cpu_abs )
+            {
+                out.max_cpu_abs = ac;
+                out.argmax_idx = i;
+            }
+            out.max_gpu_abs = max_nan( out.max_gpu_abs, ag );
+            accumulate_long_delta_over_floor( dc, dg, ac, out );
+        }
+        const double dc_top = cpu_w[out.argmax_idx] - w_init[out.argmax_idx];
+        const double dg_top = gpu_w[out.argmax_idx] - w_init[out.argmax_idx];
+        finalize_long_delta_argmax( dc_top, dg_top, out );
+        return out;
+    }
+
+    int check_variant_c_long_delta_summary( const biocore::BiocoreParityState& c,
+                                            const biocore::BiocoreParityState& g,
+                                            const biocore::BiocoreParityState& rest )
+    {
+        int failures = 0;
+        const LongDeltaSummary curr_sum = analyze_long_delta_w( c.w_curr, g.w_curr, rest.w_init );
+        const LongDeltaSummary late_sum = analyze_long_delta_w( c.w_late, g.w_late, rest.w_init );
+        print_field( "long_w_curr_max_cpu_delta", curr_sum.max_cpu_abs );
+        print_field( "long_w_curr_max_gpu_delta", curr_sum.max_gpu_abs );
+        print_field( "long_w_curr_argmax_rel_err", curr_sum.argmax_rel_err );
+        print_field( "long_w_curr_max_rel_err_over_floor", curr_sum.max_rel_err_over_floor );
+        print_field( "long_w_curr_max_abs_err_over_floor", curr_sum.max_abs_err_over_floor );
+        print_field( "long_w_late_max_cpu_delta", late_sum.max_cpu_abs );
+        print_field( "long_w_late_max_gpu_delta", late_sum.max_gpu_abs );
+        print_field( "long_w_late_argmax_rel_err", late_sum.argmax_rel_err );
+        print_field( "long_w_late_max_rel_err_over_floor", late_sum.max_rel_err_over_floor );
+        print_field( "long_w_late_max_abs_err_over_floor", late_sum.max_abs_err_over_floor );
+        std::cout << "  long_w_late checked=" << late_sum.checked_count
+                  << " sign_mismatches=" << late_sum.sign_mismatches
+                  << " tol_violations=" << late_sum.tol_violations << '\n';
+        std::cout << "  long_w_curr checked=" << curr_sum.checked_count
+                  << " sign_mismatches=" << curr_sum.sign_mismatches
+                  << " tol_violations=" << curr_sum.tol_violations << '\n';
+
+        expect( !curr_sum.has_nan && !late_sum.has_nan, "variant C long delta_w has zero NaN", failures );
+        expect( late_sum.max_cpu_abs >= kVariantCLongMinDeltaW,
+                "variant C long max|delta_w_late_cpu| >= 1e-3 (above FP32 1-ULP floor)",
+                failures );
+        expect( late_sum.argmax_sign_match && ( late_sum.sign_mismatches == 0U ),
+                "variant C long delta_w_late sign matches CPU on argmax and all |delta_w| >= 1e-4",
+                failures );
+        expect( curr_sum.argmax_sign_match && ( curr_sum.sign_mismatches == 0U ),
+                "variant C long delta_w_curr sign matches CPU on argmax and all |delta_w| >= 1e-4",
+                failures );
+        expect( ( late_sum.argmax_rel_err <= kVariantCLongRelTol ) && ( late_sum.tol_violations == 0U ),
+                "variant C long delta_w_late: argmax <= 2.0e-2 and |dg-dc| <= max(3e-5, 0.02*|dc|)",
+                failures );
+        expect( ( curr_sum.argmax_rel_err <= kVariantCLongRelTol ) && ( curr_sum.tol_violations == 0U ),
+                "variant C long delta_w_curr: argmax <= 2.0e-2 and |dg-dc| <= max(3e-5, 0.02*|dc|)",
+                failures );
+        return failures;
+    }
+
+    int run_variant_c_long_parity( const std::string& cache_dir, const int steps )
+    {
+        const biocore::FastStepConfig cfg = make_step_config( 1U );
+        std::cout << "[variant C long training parity] steps=" << steps
+                  << " da_delta=" << cfg.da_delta
+                  << " tau_syn=" << biocore::kVariantCTauSynMs
+                  << " ms, g_axial=" << biocore::kVariantCAxialConductance
+                  << ", rel_tol=" << kVariantCLongRelTol << '\n';
+        biocore::CpuNeonFp64Backend cpu {};
+        biocore::MaliOpenCl3Backend gpu {};
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        int failures = 0;
+        expect( cfg.da_delta != 0.0F, "variant C long da_delta != 0 (avoids da_delta==0 e_ij divergence)", failures );
+        if ( !expect( cpu.init( icfg ).ok() && gpu.init( icfg ).ok(), "variant C long cpu+gpu init", failures ) )
+        {
+            return failures;
+        }
+        if ( !expect( cpu.apply_variant_c_synapse_profile().ok() && gpu.apply_variant_c_synapse_profile().ok(),
+                      "variant C long apply_variant_c_synapse_profile",
+                      failures ) )
+        {
+            return failures;
+        }
+        biocore::BiocoreParityState rest {};
+        if ( !expect( cpu.export_parity_state( rest ).ok(), "variant C long rest export", failures ) )
+        {
+            return failures;
+        }
+        ParityTally t {};
+        Stimulus s {};
+        bool ok = true;
+        int step = 0;
+        while ( ok && step < steps )
+        {
+            fill_stimulus( s, static_cast<uint32_t>( step ) );
+            biocore::FastStepMetrics mc {};
+            biocore::FastStepMetrics mg {};
+            const Status sc = cpu.step_fused( cfg, s.batch, -1, -1, mc );
+            const Status sg = gpu.step_fused( cfg, s.batch, -1, -1, mg );
+            ok = sc.ok() && sg.ok();
+            report_step_error( "cpu long step", sc );
+            report_step_error( "gpu long step", sg );
+            if ( ok )
+            {
+                tally_step( t, step, mc, mg );
+            }
+            ++step;
+        }
+        failures += ok ? 0 : 1;
+        std::cout << std::setprecision( 3 ) << std::scientific;
+        std::cout << "  long spikes cpu=" << t.cpu_spikes << " gpu=" << t.gpu_spikes
+                  << " ion_drift_max cpu=" << t.cpu_drift_max << " gpu=" << t.gpu_drift_max << '\n'
+                  << std::defaultfloat;
+        expect( t.cpu_spikes > 0U && t.gpu_spikes > 0U, "variant C long spikes > 0", failures );
+        expect( t.failures == 0, "variant C long nan_inf == 0 and ion_drift_max <= 1e-9", failures );
+        failures += check_invariant_healthy( cpu, gpu );
+
+        biocore::BiocoreParityState c {};
+        biocore::BiocoreParityState g {};
+        if ( !expect( cpu.export_parity_state( c ).ok() && gpu.export_parity_state( g ).ok(),
+                      "variant C long export_parity_state",
+                      failures ) )
+        {
+            return failures;
+        }
+        failures += check_variant_c_long_delta_summary( c, g, rest );
+        return failures;
+    }
+
+    int run_variant_c_long_mode( const std::string& cache_dir, const int steps )
+    {
+        print_environment();
+        const int failures = run_variant_c_long_parity( cache_dir, steps );
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" )
+                  << " variant_c_long steps=" << steps << " failures=" << failures << '\n';
+        return failures == 0 ? kExitOk : kExitFail;
+    }
+
     int run_bench( const std::string& cache_dir )
     {
         print_environment();
@@ -2153,45 +2406,115 @@ namespace
         std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" ) << " failures=" << failures << '\n';
         return failures == 0 ? kExitOk : kExitFail;
     }
+    enum class BenchCliMode
+    {
+        Invalid,
+        Default,
+        DdOracle,
+        BlowupCanary,
+        Hybrid,
+        VariantC,
+        VariantCLong
+    };
+
+    struct BenchCliOptions
+    {
+        BenchCliMode mode = BenchCliMode::Invalid;
+        std::string cache_dir;
+        int long_steps = kVariantCLongDefaultSteps;
+    };
+
+    BenchCliMode parse_four_arg_mode( const std::string& flag ) noexcept
+    {
+        if ( flag == "--verify-dd-oracle" )
+        {
+            return BenchCliMode::DdOracle;
+        }
+        if ( flag == "--verify-blowup-canary" )
+        {
+            return BenchCliMode::BlowupCanary;
+        }
+        if ( flag == "--hybrid" )
+        {
+            return BenchCliMode::Hybrid;
+        }
+        if ( flag == "--verify-variant-c" )
+        {
+            return BenchCliMode::VariantC;
+        }
+        if ( flag == "--verify-variant-c-long" )
+        {
+            return BenchCliMode::VariantCLong;
+        }
+        return BenchCliMode::Invalid;
+    }
+
+    BenchCliOptions parse_bench_cli( const std::vector<std::string>& args )
+    {
+        // Exactly: --cache-dir <dir> [--verify-dd-oracle | --verify-blowup-canary | --hybrid |
+        // --verify-variant-c | --verify-variant-c-long [--steps N]]; else fails closed.
+        BenchCliOptions opts {};
+        if ( ( args.size() < 3U ) || ( args[1] != "--cache-dir" ) || args[2].empty() )
+        {
+            return opts;
+        }
+        opts.cache_dir = args[2];
+        if ( args.size() == 3U )
+        {
+            opts.mode = BenchCliMode::Default;
+            return opts;
+        }
+        if ( args.size() == 4U )
+        {
+            opts.mode = parse_four_arg_mode( args[3] );
+            return opts;
+        }
+        const bool valid_long_steps = ( args.size() == 6U ) &&
+                                      ( args[3] == "--verify-variant-c-long" ) &&
+                                      ( args[4] == "--steps" ) &&
+                                      parse_positive_int_strict( args[5], opts.long_steps ) &&
+                                      ( opts.long_steps >= kVariantCLongMinSteps ) &&
+                                      ( opts.long_steps <= kVariantCLongMaxSteps );
+        if ( valid_long_steps )
+        {
+            opts.mode = BenchCliMode::VariantCLong;
+        }
+        return opts;
+    }
+
+    int dispatch_bench_mode( const BenchCliOptions& opts )
+    {
+        switch ( opts.mode )
+        {
+            case BenchCliMode::Default:
+                return run_bench( opts.cache_dir );
+            case BenchCliMode::DdOracle:
+                return run_dd_oracle_mode( opts.cache_dir );
+            case BenchCliMode::BlowupCanary:
+                return run_blowup_canary_mode( opts.cache_dir );
+            case BenchCliMode::Hybrid:
+                return run_hybrid_mode( opts.cache_dir );
+            case BenchCliMode::VariantC:
+                return run_variant_c_mode( opts.cache_dir );
+            case BenchCliMode::VariantCLong:
+                return run_variant_c_long_mode( opts.cache_dir, opts.long_steps );
+            case BenchCliMode::Invalid:
+                break;
+        }
+        std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> "
+                     "[--verify-dd-oracle|--verify-blowup-canary|--hybrid|--verify-variant-c|"
+                     "--verify-variant-c-long [--steps N]]\n";
+        return kExitBadCli;
+    }
 }  // namespace
 
 int main( int argc, char** argv )
 {
     try
     {
-        // Exactly: --cache-dir <dir> [--verify-dd-oracle | --verify-blowup-canary | --hybrid]; else fails closed.
         const std::vector<std::string> args( argv, argv + argc );
-        const bool shape_ok = args.size() == 3U || args.size() == 4U;
-        const std::string flag = shape_ok ? args[1] : std::string();
-        const std::string cache_dir = shape_ok ? args[2] : std::string();
-        const bool oracle = args.size() == 4U && args[3] == "--verify-dd-oracle";
-        const bool blowup = args.size() == 4U && args[3] == "--verify-blowup-canary";
-        const bool hybrid = args.size() == 4U && args[3] == "--hybrid";
-        const bool variant_c = args.size() == 4U && args[3] == "--verify-variant-c";
-        if ( flag != "--cache-dir" || cache_dir.empty() ||
-             ( args.size() == 4U && !oracle && !blowup && !hybrid && !variant_c ) )
-        {
-            std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> "
-                         "[--verify-dd-oracle|--verify-blowup-canary|--hybrid|--verify-variant-c]\n";
-            return kExitBadCli;
-        }
-        if ( oracle )
-        {
-            return run_dd_oracle_mode( cache_dir );
-        }
-        if ( blowup )
-        {
-            return run_blowup_canary_mode( cache_dir );
-        }
-        if ( hybrid )
-        {
-            return run_hybrid_mode( cache_dir );
-        }
-        if ( variant_c )
-        {
-            return run_variant_c_mode( cache_dir );
-        }
-        return run_bench( cache_dir );
+        const BenchCliOptions opts = parse_bench_cli( args );
+        return dispatch_bench_mode( opts );
     }
     catch ( const std::exception& e )
     {
