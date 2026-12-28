@@ -6,7 +6,6 @@
 
 #include "core/fixed_fmt.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 void test_fixed_fmt( TestRun& t )
 {

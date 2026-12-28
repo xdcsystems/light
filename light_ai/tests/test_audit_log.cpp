@@ -20,7 +20,6 @@
 #include "platform/audit_file_sink.hpp"
 #include "platform/unique_fd.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

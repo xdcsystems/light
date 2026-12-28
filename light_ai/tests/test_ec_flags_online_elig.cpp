@@ -10,7 +10,6 @@
 #include "biocore/sparse_elig_table.hpp"
 #include "check.hpp"
 #include "suite_runner.hpp"
-#include "suites.hpp"
 
 namespace
 {

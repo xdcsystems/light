@@ -22,7 +22,6 @@
 #include "biocore/basal_ganglia.hpp"
 #include "check.hpp"
 #include "core/perf_clock.hpp"
-#include "suites.hpp"
 #include "vision/scene_feature_vector.hpp"
 #include "vision/vision_latent_sdr.hpp"
 

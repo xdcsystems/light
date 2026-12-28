@@ -2,7 +2,6 @@
 
 #include "check.hpp"
 #include "core/geometry.hpp"
-#include "suites.hpp"
 
 namespace
 {

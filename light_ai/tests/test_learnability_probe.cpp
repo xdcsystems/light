@@ -20,7 +20,6 @@
 #include "p4_context_probe.hpp"
 #include "p6a_stdp_probe.hpp"
 #include "p6d_random_probe.hpp"
-#include "suites.hpp"
 
 namespace
 {

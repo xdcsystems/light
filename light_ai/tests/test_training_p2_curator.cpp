@@ -33,7 +33,6 @@
 #include "core/bion_format.hpp"
 #include "core/crc32c.hpp"
 #include "platform/audit_file_sink.hpp"
-#include "suites.hpp"
 #include "training/lesson_format.hpp"
 #include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"

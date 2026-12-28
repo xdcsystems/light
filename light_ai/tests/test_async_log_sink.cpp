@@ -23,7 +23,6 @@
 #include "check.hpp"
 #include "core/log.hpp"
 #include "platform/log_sink.hpp"
-#include "suites.hpp"
 
 namespace
 {

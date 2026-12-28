@@ -26,7 +26,6 @@
 #include "biocore/retina_y8.hpp"
 #include "check.hpp"
 #include "media/dma_heap.hpp"
-#include "suites.hpp"
 
 namespace
 {

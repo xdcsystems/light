@@ -17,7 +17,6 @@
 #include "audio/mel_frontend.hpp"
 #include "audio/voice_npu_stage.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

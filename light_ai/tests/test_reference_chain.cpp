@@ -58,7 +58,6 @@
 #include "render/box_smoother.hpp"
 #include "check.hpp"
 #include "core/geometry.hpp"
-#include "suites.hpp"
 #include "core/tracker.hpp"
 
 #ifndef LIGHT_AI_TEST_DATA_DIR

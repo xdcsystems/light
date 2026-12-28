@@ -4,7 +4,6 @@
 
 #include "check.hpp"
 #include "core/perf_clock.hpp"
-#include "suites.hpp"
 
 namespace
 {

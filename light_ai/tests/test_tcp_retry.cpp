@@ -8,7 +8,6 @@
 #include "check.hpp"
 #include "core/log.hpp"
 #include "core/status.hpp"
-#include "suites.hpp"
 #include "platform/tcp_pull_server.hpp"
 
 void test_tcp_retry( TestRun& t )

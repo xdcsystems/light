@@ -4,7 +4,6 @@
 
 #include "check.hpp"
 #include "core/stop_flag.hpp"
-#include "suites.hpp"
 
 void test_stop_flag( TestRun& t )
 {

@@ -1,7 +1,6 @@
 #include "check.hpp"
 #include "core/encoder_config.hpp"
 #include "core/geometry.hpp"
-#include "suites.hpp"
 
 namespace
 {

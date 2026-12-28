@@ -11,7 +11,6 @@
 #include "biocore/hybrid_bridge.hpp"
 #include "biocore/modular_cortex_scale.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

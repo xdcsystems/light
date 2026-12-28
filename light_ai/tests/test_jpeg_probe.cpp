@@ -4,7 +4,6 @@
 
 #include "check.hpp"
 #include "core/jpeg_probe.hpp"
-#include "suites.hpp"
 
 namespace
 {

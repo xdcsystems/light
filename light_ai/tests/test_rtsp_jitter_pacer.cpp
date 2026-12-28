@@ -6,7 +6,6 @@
 #include "check.hpp"
 #include "core/rtp_clock.hpp"
 #include "core/rtsp_jitter_pacer.hpp"
-#include "suites.hpp"
 
 namespace
 {

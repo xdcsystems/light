@@ -34,7 +34,6 @@
 #include "core/thermal_policy.hpp"
 #include "platform/audit_file_sink.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 #include "training/lesson_format.hpp"
 #include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"

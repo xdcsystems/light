@@ -17,7 +17,6 @@
 #include "biocore/retina_temporal_diff.hpp"
 #include "biocore/retina_y8.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 #include "vision/vision_foa_loop.hpp"
 
 namespace

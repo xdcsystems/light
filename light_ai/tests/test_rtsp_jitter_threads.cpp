@@ -19,7 +19,6 @@
 #include "platform/pi_mutex.hpp"
 #include "platform/rtsp_jitter_wait.hpp"
 #include "platform/stack_thread.hpp"
-#include "suites.hpp"
 
 namespace
 {

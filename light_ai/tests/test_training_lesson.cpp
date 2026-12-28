@@ -16,7 +16,6 @@
 #include "biocore/gen0_seed.hpp"
 #include "check.hpp"
 #include "core/crc32c.hpp"
-#include "suites.hpp"
 #include "training/lesson_format.hpp"
 
 namespace

@@ -18,7 +18,6 @@
 #include "core/perf_clock.hpp"
 #include "mock_alsa.hpp"
 #include "platform/event_fd.hpp"
-#include "suites.hpp"
 
 namespace
 {

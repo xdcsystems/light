@@ -24,7 +24,6 @@
 #include "core/spsc_ring.hpp"
 #include "platform/event_fd.hpp"
 #include "platform/pi_mutex.hpp"
-#include "suites.hpp"
 
 namespace
 {

@@ -17,7 +17,6 @@
 #include "check.hpp"
 #include "core/status.hpp"
 #include "platform/tcp_pull_server.hpp"
-#include "suites.hpp"
 
 namespace
 {

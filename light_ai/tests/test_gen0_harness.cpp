@@ -21,7 +21,6 @@
 #include "gen0_seed_cli.hpp"
 #include "training_session_card.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

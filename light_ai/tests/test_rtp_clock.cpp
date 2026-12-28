@@ -3,7 +3,6 @@
 
 #include "check.hpp"
 #include "core/rtp_clock.hpp"
-#include "suites.hpp"
 
 namespace
 {

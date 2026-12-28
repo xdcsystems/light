@@ -19,7 +19,6 @@
 #include "core/glyph_font.hpp"
 #include "core/gpu_box.hpp"
 #include "core/overlay_raster.hpp"
-#include "suites.hpp"
 
 namespace
 {

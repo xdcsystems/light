@@ -5,7 +5,6 @@
 
 #include "check.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 #include "sys/rpath_verify.hpp"
 
 void test_rpath_verify( TestRun& t )

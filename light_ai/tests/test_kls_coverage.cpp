@@ -11,7 +11,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/kls_coverage.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

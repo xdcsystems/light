@@ -4,7 +4,6 @@
 
 #include "check.hpp"
 #include "core/http_url.hpp"
-#include "suites.hpp"
 
 namespace
 {

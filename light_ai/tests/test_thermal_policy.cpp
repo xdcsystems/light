@@ -6,7 +6,6 @@
 
 #include "check.hpp"
 #include "core/thermal_policy.hpp"
-#include "suites.hpp"
 
 namespace
 {

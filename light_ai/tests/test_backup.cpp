@@ -19,7 +19,6 @@
 #include "core/crc32c.hpp"
 #include "speech/emmc_backup.hpp"
 #include "speech/sqlite_wal_store.hpp"
-#include "suites.hpp"
 
 namespace
 {

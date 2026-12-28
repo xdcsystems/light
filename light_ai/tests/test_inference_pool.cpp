@@ -30,7 +30,6 @@
 #include "npu/infer_slot.hpp"
 #include "npu/inference_pool.hpp"
 #include "platform/pi_mutex.hpp"
-#include "suites.hpp"
 
 namespace
 {

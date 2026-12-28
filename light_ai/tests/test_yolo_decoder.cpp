@@ -13,7 +13,6 @@
 
 #include "core/yolo_decoder.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

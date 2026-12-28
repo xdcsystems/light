@@ -6,7 +6,6 @@
 #include <limits>
 
 #include "check.hpp"
-#include "suites.hpp"
 #include "vision/vision_microbench.hpp"
 
 namespace

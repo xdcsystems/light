@@ -7,7 +7,6 @@
 #include "check.hpp"
 #include "core/log.hpp"
 #include "core/param_set_cache.hpp"
-#include "suites.hpp"
 
 namespace
 {

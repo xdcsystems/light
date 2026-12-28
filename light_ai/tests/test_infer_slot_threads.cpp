@@ -15,7 +15,6 @@
 #include "core/status.hpp"
 #include "npu/infer_slot.hpp"
 #include "npu/inference_pool.hpp"
-#include "suites.hpp"
 
 namespace
 {

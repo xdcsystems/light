@@ -6,7 +6,6 @@
 #include "biocore/hybrid_bridge.hpp"
 #include "check.hpp"
 #include "suite_runner.hpp"
-#include "suites.hpp"
 
 namespace
 {

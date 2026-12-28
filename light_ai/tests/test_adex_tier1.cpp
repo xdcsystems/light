@@ -9,7 +9,6 @@
 
 #include "biocore/adex_tier1_backend.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

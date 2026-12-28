@@ -7,7 +7,6 @@
 #include "core/http_head.hpp"
 #include "core/multipart_reader.hpp"
 #include "mjpeg_stream.hpp"
-#include "suites.hpp"
 
 namespace
 {

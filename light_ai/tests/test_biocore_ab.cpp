@@ -19,7 +19,6 @@
 #include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

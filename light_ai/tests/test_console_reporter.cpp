@@ -5,7 +5,6 @@
 #include "check.hpp"
 #include "app/console_reporter.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 
 namespace
 {

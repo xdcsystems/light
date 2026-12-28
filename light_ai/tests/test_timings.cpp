@@ -3,7 +3,6 @@
 
 #include "check.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 #include "core/timings.hpp"
 
 namespace

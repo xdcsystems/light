@@ -9,7 +9,6 @@
 #include "core/multipart_reader.hpp"
 #include "core/jpeg_probe.hpp"
 #include "mjpeg_stream.hpp"
-#include "suites.hpp"
 
 using mjpeg_test::Bytes;
 using mjpeg_test::Chunks;

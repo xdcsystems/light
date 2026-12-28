@@ -19,7 +19,6 @@
 #include "biocore/adex_tier1_soa.hpp"
 #include "check.hpp"
 #include "core/audit_log.hpp"
-#include "suites.hpp"
 
 namespace
 {

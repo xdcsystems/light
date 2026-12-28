@@ -13,7 +13,6 @@
 #include "guard_limits.hpp"
 #include "guard_rules.hpp"
 #include "guard_sensors.hpp"
-#include "suites.hpp"
 
 namespace
 {

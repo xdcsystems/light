@@ -8,7 +8,6 @@
 #include "check.hpp"
 #include "platform/event_fd.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 
 namespace
 {

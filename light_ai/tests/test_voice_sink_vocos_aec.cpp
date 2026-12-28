@@ -26,7 +26,6 @@
 #include "core/audio_ring.hpp"
 #include "core/ipc_contracts.hpp"
 #include "platform/pi_mutex.hpp"
-#include "suites.hpp"
 
 namespace
 {

@@ -6,7 +6,6 @@
 
 #include "check.hpp"
 #include "platform/joining_thread.hpp"
-#include "suites.hpp"
 
 void test_joining_thread( TestRun& t )
 {

@@ -6,7 +6,6 @@
 #include "core/log.hpp"
 #include "source/usb_node_locator.hpp"
 #include "source_fakes.hpp"
-#include "suites.hpp"
 
 namespace
 {

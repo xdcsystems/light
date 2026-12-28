@@ -22,7 +22,6 @@
 #include "core/audio_ring.hpp"
 #include "core/log.hpp"
 #include "core/stop_flag.hpp"
-#include "suites.hpp"
 #include "voice_scenarios_probe_lib.hpp"
 
 namespace

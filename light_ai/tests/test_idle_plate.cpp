@@ -8,7 +8,6 @@
 #include "core/encoder_config.hpp"
 #include "core/glyph_font.hpp"
 #include "core/idle_plate.hpp"
-#include "suites.hpp"
 
 namespace
 {

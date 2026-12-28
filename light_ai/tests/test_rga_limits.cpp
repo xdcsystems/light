@@ -8,7 +8,6 @@
 
 #include "core/rga_limits.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

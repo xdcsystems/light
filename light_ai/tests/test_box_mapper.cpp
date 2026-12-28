@@ -3,7 +3,6 @@
 
 #include "render/box_mapper.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

@@ -10,7 +10,6 @@
 #include "biocore/da_stdp_math.hpp"
 #include "check.hpp"
 #include "core/bit_cast.hpp"
-#include "suites.hpp"
 
 namespace
 {

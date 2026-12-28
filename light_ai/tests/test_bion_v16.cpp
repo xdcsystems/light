@@ -23,7 +23,6 @@
 #include "core/file_io.hpp"
 #include "platform/unique_dir.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 
 namespace
 {

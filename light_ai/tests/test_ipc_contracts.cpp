@@ -7,7 +7,6 @@
 
 #include "check.hpp"
 #include "core/ipc_contracts.hpp"
-#include "suites.hpp"
 
 namespace
 {

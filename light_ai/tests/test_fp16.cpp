@@ -5,7 +5,6 @@
 
 #include "core/fp16.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

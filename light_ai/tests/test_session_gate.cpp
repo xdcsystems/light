@@ -4,7 +4,6 @@
 
 #include "check.hpp"
 #include "core/session_gate.hpp"
-#include "suites.hpp"
 
 namespace
 {

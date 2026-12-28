@@ -25,7 +25,6 @@
 #include "core/sha256.hpp"
 #include "check.hpp"
 #include "platform/audit_file_sink.hpp"
-#include "suites.hpp"
 #include "training_guard_telem.hpp"
 #include "training_harness_cli.hpp"
 #include "training_harness_io.hpp"

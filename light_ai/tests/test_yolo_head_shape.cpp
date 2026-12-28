@@ -2,7 +2,6 @@
 
 #include "check.hpp"
 #include "core/yolo_decoder.hpp"
-#include "suites.hpp"
 
 void test_yolo_head_shape( TestRun& t )
 {

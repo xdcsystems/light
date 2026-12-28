@@ -24,7 +24,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "check.hpp"
 #include "core/bion_format.hpp"
-#include "suites.hpp"
 
 namespace
 {

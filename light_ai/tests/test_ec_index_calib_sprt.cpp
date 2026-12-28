@@ -11,7 +11,6 @@
 #include "app/memory_index_bridge.hpp"
 #include "audio/ec_index_calib_sprt.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

@@ -28,7 +28,6 @@
 #include "guard_incident.hpp"
 #include "guard_link_socket.hpp"
 #include "platform/unique_fd.hpp"
-#include "suites.hpp"
 #include "sys/core_ipc_shm.hpp"
 #include "sys/sd_watchdog.hpp"
 

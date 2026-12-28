@@ -5,7 +5,6 @@
 
 #include "core/associator.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 
 namespace
 {

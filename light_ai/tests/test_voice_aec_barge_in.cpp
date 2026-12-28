@@ -19,7 +19,6 @@
 #include "audio/voice_daemon_helpers.hpp"
 #include "check.hpp"
 #include "core/log.hpp"
-#include "suites.hpp"
 
 namespace
 {

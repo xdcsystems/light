@@ -16,7 +16,6 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "bion_patch.hpp"
 #include "check.hpp"
-#include "suites.hpp"
 #include "training/lesson_format.hpp"
 #include "training_harness_lib.hpp"
 #include "training_trial.hpp"

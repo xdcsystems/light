@@ -6,7 +6,6 @@
 
 #include "check.hpp"
 #include "core/packet_queue.hpp"
-#include "suites.hpp"
 
 namespace
 {

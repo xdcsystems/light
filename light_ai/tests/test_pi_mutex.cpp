@@ -12,7 +12,6 @@
 #include "platform/log_sink.hpp"
 #include "platform/pi_mutex.hpp"
 #include "platform/posix_mutex.hpp"
-#include "suites.hpp"
 
 namespace
 {
