@@ -111,7 +111,7 @@ Status BioShmRoValidator::attach( const std::string_view shm_name ) noexcept
         return make_status( Errc::Invalid, "--bio-shm-name segment smaller than TelemetrySnapshotShm" );
 
     void* const ptr = ::mmap( nullptr, sizeof( ipc::TelemetrySnapshotShm ), PROT_READ, MAP_SHARED, fd.get(), 0 );
-    if ( ptr == MAP_FAILED )
+    if ( ptr == reinterpret_cast<void*>( -1 ) || ptr == nullptr )
         return make_status( Errc::Failed, "mmap PROT_READ failed for --bio-shm-name" );
 
     map_ptr_ = ptr;

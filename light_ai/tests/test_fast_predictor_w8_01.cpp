@@ -210,9 +210,9 @@ void test_double_veto_pre_and_post_lock( TestRun& t )
     std::atomic<bool> entered { false };
     std::atomic<bool> release { false };
     const PostLockGateCtx ctx { &stage, &entered, &release, true };
-    std::thread holder( [&stage, &ctx]() {
-        const Status st = stage.run_serialized_core2( &hold_core2_and_veto, &ctx );
-        (void)st;
+    Status holder_st {};
+    std::thread holder( [&stage, &ctx, &holder_st]() {
+        holder_st = stage.run_serialized_core2( &hold_core2_and_veto, &ctx );
     } );
     while ( !entered.load( std::memory_order_acquire ) )
         std::this_thread::yield();
@@ -227,6 +227,7 @@ void test_double_veto_pre_and_post_lock( TestRun& t )
     holder.join();
     waiter.join();
 
+    CHECK( t, holder_st.ok() );
     CHECK_EQ( t, waiter_st.code(), Errc::Busy );
     CHECK_EQ( t, waiter_bytes, 55u );
     CHECK_EQ( t, mock.predictor_infer_calls.load(), 0u );
@@ -279,9 +280,25 @@ void test_freshness_validator_and_ro_shm( TestRun& t )
     ::shm_unlink( shm_name.c_str() );
     const light_ai::platform::UniqueFd fd( ::shm_open( shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600 ) );
     CHECK( t, fd.valid() );
-    CHECK_EQ( t, ::ftruncate( fd.get(), static_cast<off_t>( sizeof( ipc::TelemetrySnapshotShm ) ) ), 0 );
+    if ( !fd.valid() )
+    {
+        ::shm_unlink( shm_name.c_str() );
+        return;
+    }
+    const int trunc_rc = ::ftruncate( fd.get(), static_cast<off_t>( sizeof( ipc::TelemetrySnapshotShm ) ) );
+    CHECK_EQ( t, trunc_rc, 0 );
+    if ( trunc_rc != 0 )
+    {
+        ::shm_unlink( shm_name.c_str() );
+        return;
+    }
     void* const rw_ptr = ::mmap( nullptr, sizeof( ipc::TelemetrySnapshotShm ), PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0 );
-    CHECK( t, rw_ptr != MAP_FAILED );
+    CHECK( t, rw_ptr != reinterpret_cast<void*>( -1 ) && rw_ptr != nullptr );
+    if ( rw_ptr == reinterpret_cast<void*>( -1 ) || rw_ptr == nullptr )
+    {
+        ::shm_unlink( shm_name.c_str() );
+        return;
+    }
     auto* const box = static_cast<ipc::SeqlockBox<ipc::TelemetrySnapshotShm>*>( rw_ptr );
     std::memset( rw_ptr, 0, sizeof( ipc::TelemetrySnapshotShm ) );
     ipc::seqlock_write( *box, in.snapshot );
