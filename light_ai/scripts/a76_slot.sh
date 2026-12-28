@@ -39,14 +39,29 @@ if [ "$1" = "--check" ]; then
     exit 0
 fi
 
+# Lock files and optional ccache stay inside disposable build/ on NVMe (never /tmp or eMMC home).
+LOCK_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)/build"
+
+# Wrap only actual C/C++ compilers with ccache when installed (strictly excludes clang-tidy and test binaries).
+use_ccache=0
+if [ "${NO_CCACHE:-0}" != "1" ] && command -v ccache > /dev/null 2>&1; then
+    case "$(basename -- "$1")" in
+        gcc|g++|cc|c++|clang|clang++|gcc-[0-9]*|g++-[0-9]*|clang-[0-9]*|clang++-[0-9]*|*-gcc|*-g++|*-gcc-[0-9]*|*-g++-[0-9]*)
+            export CCACHE_DIR="${CCACHE_DIR:-$LOCK_DIR/ccache}"
+            export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
+            mkdir -p "$CCACHE_DIR" || exit 1
+            use_ccache=1
+            ;;
+    esac
+fi
+
 # The CMake cache of a build tree keeps this launcher after a BUILD_ON_A76=1 run. A later manual cmake --build, make
 # or IDE build runs no preflight, so it must not reach the A76 cores.
 if [ "${BUILD_ON_A76:-0}" != "1" ]; then
+    if [ "$use_ccache" = "1" ]; then exec ccache "$@"; fi
     exec "$@"
 fi
 
-# the lock files stay inside the project (build/), never in /tmp
-LOCK_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)/build"
 mkdir -p "$LOCK_DIR" || exit 1
 while :; do
     for cpu in 4 5 6 7; do
@@ -56,6 +71,7 @@ while :; do
         rc=$?
         if [ "$rc" -eq 0 ]; then
             # "--" before the CPU list: taskset of util-linux 2.36 takes one after it as the command to run
+            if [ "$use_ccache" = "1" ]; then exec taskset -c -- "$cpu" ccache "$@"; fi
             exec taskset -c -- "$cpu" "$@"
         fi
         exec {fd}>&-   # a busy slot: close at once, or the waiting loop runs out of descriptors
