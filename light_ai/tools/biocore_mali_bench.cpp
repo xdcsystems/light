@@ -2016,13 +2016,13 @@ namespace
                                            biocore::MaliOpenCl3Backend& gpu,
                                            const double peak_isyn_cpu )
     {
-        constexpr int kStabilitySteps = 200;
+        constexpr int stability_steps = 200;
         const biocore::FastStepConfig qcfg { kDtMs, kFusedK, 0.0f, 0U, 0U };
         const biocore::SensorySpikeBatch empty_batch {};
         ParityTally t {};
         bool ok = true;
         int step = 0;
-        while ( ok && step < kStabilitySteps )
+        while ( ok && step < stability_steps )
         {
             biocore::FastStepMetrics cm {};
             biocore::FastStepMetrics gm {};

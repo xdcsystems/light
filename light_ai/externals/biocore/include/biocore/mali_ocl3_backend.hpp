@@ -237,6 +237,11 @@ namespace biocore
 
     private:
         Status init_impl( const BioBackendInitConfig& cfg );
+        void commit_init_state( MaliOclScopedHandles& scoped,
+                                const MaliOclInitTopology& params,
+                                const RetinaGeometry& retina_geo,
+                                bool ocl_profiling,
+                                MaliOclInitStaging& staging ) noexcept;
         Status upload_sensory_currents( const SensorySpikeBatch& spikes, void** prof_event ) noexcept;
         Status readback_step_outputs( uint32_t fused_k, void** prof_event ) noexcept;
         double ion_conservation_rel_err() const noexcept;

@@ -53,7 +53,7 @@ namespace
         CHECK( t, uninit.axial_conductance() == biocore::kDefaultAxialConductance );
 
         std::ostringstream oss {};
-        Log log( oss, oss );
+        const Log log( oss, oss );
         biocore::BioBackend be( log, biocore::BioBackendKind::CpuNeonFp64 );
         const biocore::BioBackendInitConfig cfg { 16u, 80u, 128u, 10u, nullptr };
         CHECK( t, be.init( cfg ).ok() );

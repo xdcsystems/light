@@ -1339,6 +1339,16 @@ namespace biocore
         }
 
         // Commit phase is strictly noexcept.
+        commit_init_state( scoped, params, retina_geo, cfg.ocl_profiling, staging );
+        return {};
+    }
+
+    void MaliOpenCl3Backend::commit_init_state( MaliOclScopedHandles& scoped,
+                                                const MaliOclInitTopology& params,
+                                                const RetinaGeometry& retina_geo,
+                                                const bool ocl_profiling,
+                                                MaliOclInitStaging& staging ) noexcept
+    {
         reset();
         ocl_ = scoped.handles;
         scoped.committed = true;
@@ -1360,7 +1370,7 @@ namespace biocore
         tau_syn_ms_ = kDefaultTauSynMs;
         g_axial_scalar_ = kDefaultAxialConductance;
         retina_geo_ = retina_geo;
-        ocl_profiling_ = cfg.ocl_profiling;
+        ocl_profiling_ = ocl_profiling;
         last_profile_ = MaliStepProfile {};
         last_telemetry_ = BioInvariantTelemetry {};
         m_total_ref_mol_ = staging.m_total_ref_mol;
@@ -1378,7 +1388,6 @@ namespace biocore
         syn_canonical_to_slot_.swap( staging.syn_canonical_to_slot );
         initialized_ = true;
         ++init_generation_;
-        return {};
     }
 
     Status MaliOpenCl3Backend::run_canary() noexcept
