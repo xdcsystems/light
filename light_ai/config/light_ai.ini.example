@@ -52,3 +52,8 @@ label_lang = ru
 
 # Diagnostics (debug | info | warn | error | off)
 log_level = info
+
+# Voice Wake-Word KWS profile (PR-KWS-01; configured via light-ai-voice.service CLI, not flat light_ai.ini keys)
+# Model: kws_mel80_slovo_t96_fp16.rknn (222 KiB, input [1, 96, 80] FP16 -> output [1, 1] FP16, NPU CORE_2)
+# --kws-model /opt/light_ai/models/kws_mel80_slovo_t96_fp16.rknn
+# --kws-threshold 0.90

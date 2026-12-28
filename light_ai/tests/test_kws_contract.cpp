@@ -705,6 +705,73 @@ void run_kws_cli_option_parsing( TestRun& t )
     CHECK( t, cfg.kws_model_path == "/opt/models/kws.rknn" );
 }
 
+void run_pr_kws_01_slovo_t96_fp16_contract( TestRun& t )
+{
+    constexpr std::size_t t96_frames = 96u;
+    constexpr std::size_t expected_in = t96_frames * light_ai::audio::kMelBins * sizeof( uint16_t );
+    constexpr std::size_t expected_out = sizeof( uint16_t );
+
+    const TensorAttrDesc in_desc = make_kws_in_desc( static_cast<uint32_t>( t96_frames ), TensorDType::Fp16 );
+    const TensorAttrDesc out_desc = make_kws_out_desc( TensorDType::Fp16, 1u );
+    KwsIoContract contract {};
+    CHECK( t, light_ai::audio::validate_kws_io_contract( in_desc, out_desc, contract ).ok() );
+    CHECK( t, contract.valid );
+    CHECK_EQ( t, contract.window_frames, t96_frames );
+    CHECK_EQ( t, contract.expected_in_bytes, expected_in );
+    CHECK_EQ( t, contract.expected_out_bytes, expected_out );
+    CHECK( t, contract.in_dtype == TensorDType::Fp16 );
+    CHECK( t, contract.out_dtype == TensorDType::Fp16 );
+
+    KwsMelWindowRing ring {};
+    CHECK( t, ring.configure( contract.window_frames, contract.in_dtype ).ok() );
+    CHECK_EQ( t, ring.expected_in_bytes(), expected_in );
+
+    std::array<float, light_ai::audio::kMelBins> mel {};
+    for ( std::size_t f = 0u; f < t96_frames; ++f )
+    {
+        mel.fill( static_cast<float>( f ) * 0.01f );
+        CHECK( t, ring.push( mel.data(), mel.size() ) );
+        CHECK_EQ( t, ring.ready(), ( f + 1u ) == t96_frames );
+    }
+
+    std::array<uint8_t, expected_in> packed {};
+    CHECK( t, ring.pack( packed.data(), packed.size() ) );
+    uint16_t first_bits = 0u;
+    uint16_t last_bits = 0u;
+    std::memcpy( &first_bits, packed.data(), sizeof( uint16_t ) );
+    std::memcpy( &last_bits, packed.data() + ( expected_in - sizeof( uint16_t ) ), sizeof( uint16_t ) );
+    CHECK_EQ( t, first_bits, float_to_fp16( 0.0f ) );
+    CHECK_EQ( t, last_bits, float_to_fp16( 0.95f ) );
+
+    // Wrap-around on frame 97 shifts window oldest frame to index 1 (0.01f) and newest to 0.96f.
+    mel.fill( 0.96f );
+    CHECK( t, ring.push( mel.data(), mel.size() ) );
+    CHECK( t, ring.pack( packed.data(), packed.size() ) );
+    std::memcpy( &first_bits, packed.data(), sizeof( uint16_t ) );
+    std::memcpy( &last_bits, packed.data() + ( expected_in - sizeof( uint16_t ) ), sizeof( uint16_t ) );
+    CHECK_EQ( t, first_bits, float_to_fp16( 0.01f ) );
+    CHECK_EQ( t, last_bits, float_to_fp16( 0.96f ) );
+
+    // evaluate_kws_wake at PR-KWS-01 threshold=0.9 (below, wake, cooldown suppress, post-cooldown wake).
+    const KwsWakeConfig wake_cfg { 0.9f, light_ai::audio::kDefaultKwsCooldownNs };
+    KwsWakeState wake_st {};
+    const uint16_t score_low = float_to_fp16( 0.85f );
+    const uint16_t score_hi = float_to_fp16( 0.95f );
+    std::array<uint8_t, 2u> out_low {};
+    std::array<uint8_t, 2u> out_hi {};
+    std::memcpy( out_low.data(), &score_low, sizeof( uint16_t ) );
+    std::memcpy( out_hi.data(), &score_hi, sizeof( uint16_t ) );
+
+    CHECK( t, !light_ai::audio::evaluate_kws_wake( out_low.data(), out_low.size(), TensorDType::Fp16,
+                                                   wake_cfg, 1000000000uLL, wake_st ) );
+    CHECK( t, light_ai::audio::evaluate_kws_wake( out_hi.data(), out_hi.size(), TensorDType::Fp16,
+                                                  wake_cfg, 2000000000uLL, wake_st ) );
+    CHECK( t, !light_ai::audio::evaluate_kws_wake( out_hi.data(), out_hi.size(), TensorDType::Fp16,
+                                                   wake_cfg, 2500000000uLL, wake_st ) );
+    CHECK( t, light_ai::audio::evaluate_kws_wake( out_hi.data(), out_hi.size(), TensorDType::Fp16,
+                                                  wake_cfg, 4000000000uLL, wake_st ) );
+}
+
 }  // namespace
 
 void test_kws_contract( TestRun& t )
@@ -719,4 +786,5 @@ void test_kws_contract( TestRun& t )
     run_drain_mel_window_backlog( t );
     run_kws_omitted_and_explicit_load_fail( t );
     run_kws_cli_option_parsing( t );
+    run_pr_kws_01_slovo_t96_fp16_contract( t );
 }
