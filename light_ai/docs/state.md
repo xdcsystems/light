@@ -69,6 +69,16 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 - **Wave 7 verification & ops gates:** `cognitive_kpi_bench` (`PR-W7-06a`, AX-12 / DMS / Monsell gates), `sleep_retention_gate`
   (`PR-W7-06b`, `abs_recall_floor >= 0.70`, `n >= 200` held-out episodes, `0`-ULP KWS abort), and `scripts/nvme_retention_cleanup.sh`
   (`PR-SEC-01`, runtime NVMe TTL/quota timer separate from build-time `storage_guard.sh`).
+- **Pre-Phase-7 calibration & feedback gates:** `PR-PS-01` runs a 3-arm (`A: 5120/8192/4096/3072`, `C: 8192/5120/4096/3072`,
+  `B: 10240/4096/4096/2048`) DG/CA3 pattern-separation & mossy-gate calibration inside locked `20,480 N` `Col 9 CA3_CA1`
+  (`CompactInt4Csr`, `0` RAM growth, paired Phase 1 static `n=1000` -> Phase 2 plastic `n=500`, `M1-M7`, `GO/C/KILL`, Dual-Key gated
+  after `PR-SYN-01` and Exps A-D). Macro-connectome calibration verifies `Col 8 EC_MEM` split-stream routing (`V2_IT/ATL_SEM -> LEC`
+  "what", `PAR_ATT -> MEC` "where"). Feedback loops (Wave 8 Phase 2 `FastPredictorFeedback`, speech P2 self-voice babble) require a
+  mandatory `da_stdp_gate = 0` frozen-core pre-check before enabling plasticity.
+- **Extended telemetry & conditional backlog:** `training_harness` / `aurora-guard` / 72h soak track global weight norm `||W||` and BG
+  `Ch 0..4` max starvation time; `Phase 3b` checks layer linear decodability (`V2_IT`/`A1_AUD`/`STS_BIND`); `cognitive_kpi_bench` adds
+  contour ablations (`STS_BIND`/`FOA`/`FastPredictorFeedback`). EWC-like sleep protection on `CompactInt4Csr`/EC and schema-consistent
+  fast consolidation (Tse et al., 2007) stay in conditional Phase 4-7 research backlog (only if triggered by gates).
 - **Zero-stub / fail-closed policy:** No placeholder stubs, no silent fallbacks, no error-path state mutation, and zero post-init heap
   allocations on RT paths.
 
@@ -117,7 +127,9 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 1. **`PR-INT-05..N` (Next, `01-04` done) -> `PR-W8-01..05` (Wave 8):** Wave 7 binary wiring (incl. `MppClipEncoder`, Y8 retina / FOA)
    and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
-2. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
+2. **`PR-PS-01` (Pre-Phase-7 Gate):** Dual-Key gated DG/CA3 & mossy-gate calibration in `Col 9 CA3_CA1` plus `Col 8 EC_MEM` LEC/MEC
+   split-stream check after `PR-SYN-01` and Exps A-D.
+3. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
    restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
 
 ## Recent PR Log (Gate 0 & Wave 7 on `feat/bio-ai`)

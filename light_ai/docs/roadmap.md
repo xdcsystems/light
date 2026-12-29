@@ -66,5 +66,22 @@ file strictly under **150 lines**.
 | `PR-INT-04` | Done | Wire `VocosRknnBackend` (`--vocos-model`, `CORE_2` serialized, fixed-grid hop pacing, barge-in dedup) |
 | `PR-INT-05..N` | **Next** | Remaining Wave 7 binary wiring (`MppClipEncoder`, Y8 retina/Tier 1) |
 | `PR-W8-01..05` | Queued | Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head + nightly swap, before 72h soak) |
+| `PR-PS-01` | Gated | Pre-Phase-7 DG/CA3 & mossy-gate calibration in `Col 9 CA3_CA1` (Dual-Key after `PR-SYN-01`, Exps A-D) |
 | `PR-W5-03` | Queued | 72h CoolPi soak (`AC-SOAK-300K`, bridge paused; pre-soak `light-ai-voice` restart w/o `curiosity`) |
 | `PR-W5-04` | Queued | Signed Stage-2/3 300K release & final acceptance metrics sign-off |
+
+## Pre-Phase-7 Verification Gates & Conditional Backlog
+
+- **`PR-PS-01` (DG/CA3 Pattern Separation, Pre-Phase-7 Gate):** 3-arm (`A: 5120/8192/4096/3072`, `C: 8192/5120/4096/3072`,
+  `B: 10240/4096/4096/2048`) DG/CA3 & mossy-gate calibration inside the locked `20,480 N` `Col 9 CA3_CA1` (`CompactInt4Csr`, `0` RAM
+  growth, paired design, static Phase 1 `n=1000` -> plastic Phase 2 `n=500`, `M1-M7`, `GO/C/KILL`, gated by Dual-Key after `PR-SYN-01`
+  and Exps A-D).
+- **`Col 8 EC_MEM` Split-Stream Check:** Verify separate `V2_IT/ATL_SEM -> LEC` ("what") and `PAR_ATT -> MEC` ("where") routing during
+  macro-connectome calibration.
+- **Frozen-Core Feedback Gate:** Mandatory `da_stdp_gate = 0` pre-check before enabling plasticity on feedback loops (Wave 8 Phase 2
+  `FastPredictorFeedback` and speech P2 self-voice babble).
+- **Verification & Telemetry Additions:** Track global weight norm `||W||` and BG `Ch 0..4` max starvation time in `training_harness` /
+  `aurora-guard` / 72h soak; check layer linear decodability (`V2_IT`/`A1_AUD`/`STS_BIND`) on `Phase 3b`; run contour ablation checks
+  (`STS_BIND`/`FOA`/`FastPredictorFeedback`) in `cognitive_kpi_bench`.
+- **Conditional Phase 4-7 Research Backlog (Gate-Triggered Only):** EWC-like synaptic protection on `CompactInt4Csr`/EC during sleep
+  and schema-consistent fast consolidation (Tse et al., 2007).
