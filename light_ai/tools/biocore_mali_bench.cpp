@@ -2120,8 +2120,8 @@ namespace
     constexpr int kVariantCLongMaxSteps = 50000;
     constexpr double kVariantCLongMinDeltaW = 1.0e-3;
     // Relative tolerance for long CPU (fp64) vs Mali (fp32) Variant C plasticity parity:
-    // FP32 EMA decay quantization (float(0.999) - 0.999 = +1.2875e-8) produces <= ~0.2% asymptotic bias
-    // once |delta_w_late| >= 1e-3 (above the 1-ULP short-run floor); 2.0e-2 (2%) provides ~10x margin.
+    // FP32 EMA decay quantization (float(0.999) - 0.999 = +1.2875e-8) produces ~1.5% estimated relative
+    // bias at |delta_w_late| = 1e-3 (abs up to ~2.8e-5 vs 3e-5 floor); 2.0e-2 (2%) covers this bound.
     constexpr double kVariantCLongRelTol = 2.0e-2;
     constexpr double kVariantCLongAbsTol = 3.0e-5;
     constexpr double kVariantCLongSignFloor = 1.0e-4;
@@ -2288,6 +2288,34 @@ namespace
         return failures;
     }
 
+    bool init_variant_c_long_backends( const std::string& cache_dir,
+                                       biocore::CpuNeonFp64Backend& cpu,
+                                       biocore::MaliOpenCl3Backend& gpu,
+                                       biocore::BiocoreParityState& rest,
+                                       int& failures )
+    {
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        const Status sc_init = cpu.init( icfg );
+        const Status sg_init = gpu.init( icfg );
+        report_step_error( "variant C long cpu init", sc_init );
+        report_step_error( "variant C long gpu init", sg_init );
+        if ( !expect( sc_init.ok() && sg_init.ok(), "variant C long cpu+gpu init", failures ) )
+        {
+            return false;
+        }
+        const Status sc_prof = cpu.apply_variant_c_synapse_profile();
+        const Status sg_prof = gpu.apply_variant_c_synapse_profile();
+        report_step_error( "variant C long cpu apply_variant_c_synapse_profile", sc_prof );
+        report_step_error( "variant C long gpu apply_variant_c_synapse_profile", sg_prof );
+        if ( !expect( sc_prof.ok() && sg_prof.ok(), "variant C long apply_variant_c_synapse_profile", failures ) )
+        {
+            return false;
+        }
+        const Status s_rest = cpu.export_parity_state( rest );
+        report_step_error( "variant C long rest export", s_rest );
+        return expect( s_rest.ok(), "variant C long rest export", failures );
+    }
+
     int run_variant_c_long_parity( const std::string& cache_dir, const int steps )
     {
         const biocore::FastStepConfig cfg = make_step_config( 1U );
@@ -2298,21 +2326,10 @@ namespace
                   << ", rel_tol=" << kVariantCLongRelTol << '\n';
         biocore::CpuNeonFp64Backend cpu {};
         biocore::MaliOpenCl3Backend gpu {};
-        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        biocore::BiocoreParityState rest {};
         int failures = 0;
         expect( cfg.da_delta != 0.0F, "variant C long da_delta != 0 (avoids da_delta==0 e_ij divergence)", failures );
-        if ( !expect( cpu.init( icfg ).ok() && gpu.init( icfg ).ok(), "variant C long cpu+gpu init", failures ) )
-        {
-            return failures;
-        }
-        if ( !expect( cpu.apply_variant_c_synapse_profile().ok() && gpu.apply_variant_c_synapse_profile().ok(),
-                      "variant C long apply_variant_c_synapse_profile",
-                      failures ) )
-        {
-            return failures;
-        }
-        biocore::BiocoreParityState rest {};
-        if ( !expect( cpu.export_parity_state( rest ).ok(), "variant C long rest export", failures ) )
+        if ( !init_variant_c_long_backends( cache_dir, cpu, gpu, rest, failures ) )
         {
             return failures;
         }
@@ -2347,9 +2364,11 @@ namespace
 
         biocore::BiocoreParityState c {};
         biocore::BiocoreParityState g {};
-        if ( !expect( cpu.export_parity_state( c ).ok() && gpu.export_parity_state( g ).ok(),
-                      "variant C long export_parity_state",
-                      failures ) )
+        const Status sc_exp = cpu.export_parity_state( c );
+        const Status sg_exp = gpu.export_parity_state( g );
+        report_step_error( "variant C long cpu export_parity_state", sc_exp );
+        report_step_error( "variant C long gpu export_parity_state", sg_exp );
+        if ( !expect( sc_exp.ok() && sg_exp.ok(), "variant C long export_parity_state", failures ) )
         {
             return failures;
         }
