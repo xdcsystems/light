@@ -354,7 +354,7 @@ namespace biocore
             const uint8_t ch0 = static_cast<uint8_t>( core::BgActionDirective::kChannel0 );
             const bool has_winner = ( raw >= ch0 ) && ( static_cast<std::size_t>( raw - ch0 ) < kBgChannelCount );
             const std::size_t winner = has_winner ? static_cast<std::size_t>( raw - ch0 ) : kBgChannelCount;
-            constexpr uint32_t kMaxTicks = std::numeric_limits<uint32_t>::max();
+            constexpr uint32_t max_ticks = std::numeric_limits<uint32_t>::max();
             for ( std::size_t i = 0u; i < kBgChannelCount; ++i )
             {
                 if ( has_winner && ( i == winner ) )
@@ -362,7 +362,7 @@ namespace biocore
                     telemetry.starvation_ticks[i] = 0u;
                     continue;
                 }
-                if ( telemetry.starvation_ticks[i] < kMaxTicks )
+                if ( telemetry.starvation_ticks[i] < max_ticks )
                 {
                     ++telemetry.starvation_ticks[i];
                 }

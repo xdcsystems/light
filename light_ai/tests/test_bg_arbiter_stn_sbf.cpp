@@ -348,14 +348,14 @@ namespace
         }
 
         // Saturation at UINT32_MAX and explicit reset.
-        constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
-        telem.starvation_ticks[4] = kMaxU32;
-        telem.max_starvation_ticks[4] = kMaxU32;
+        constexpr uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        telem.starvation_ticks[4] = max_u32;
+        telem.max_starvation_ticks[4] = max_u32;
         biocore::BgArbiterStepResult quiet_res {};
         quiet_res.directive = core::BgActionDirective::kQuietWatch;
         biocore::bg_starvation_telemetry_update( quiet_res, telem );
-        CHECK_EQ( t, telem.starvation_ticks[4], kMaxU32 );
-        CHECK_EQ( t, telem.max_starvation_ticks[4], kMaxU32 );
+        CHECK_EQ( t, telem.starvation_ticks[4], max_u32 );
+        CHECK_EQ( t, telem.max_starvation_ticks[4], max_u32 );
 
         biocore::bg_starvation_telemetry_reset( telem );
         for ( std::size_t ch = 0u; ch < biocore::kBgChannelCount; ++ch )

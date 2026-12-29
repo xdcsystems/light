@@ -381,6 +381,71 @@ namespace
         return kExitOk;
     }
 
+    bool load_and_parse_lesson( const std::string& lesson_path,
+                                training::Lesson& out_lesson,
+                                std::string& out_lesson_sha256 )
+    {
+        std::string lesson_text;
+        const Status lst = training::read_lesson_file_secure( lesson_path, lesson_text );
+        if ( !lst.ok() )
+        {
+            std::cerr << "training_harness: lesson read error: " << lst.what() << "\n";
+            return false;
+        }
+        const Status pst = training::parse_lesson_v1( lesson_text, out_lesson );
+        if ( !pst.ok() )
+        {
+            std::cerr << "training_harness: lesson parse error: " << pst.what() << "\n";
+            return false;
+        }
+        out_lesson_sha256 =
+            core::sha256_bytes_hex( reinterpret_cast<const uint8_t*>( lesson_text.data() ), lesson_text.size() );
+        return true;
+    }
+
+    training::LessonHarnessRequest build_lesson_harness_request( const CliArgs& cli,
+                                                                 const training::TrainingConfig& cfg,
+                                                                 const training::TrialMode mode,
+                                                                 const uint64_t base_gen,
+                                                                 const std::string& lesson_sha256 )
+    {
+        training::LessonHarnessRequest req {};
+        req.cfg = cfg;
+        req.mode = mode;
+        req.base_generation_id = base_gen;
+        req.base_sha256 = cli.base_sha256;
+        req.base_card_path = cli.base_card_path;
+        req.require_base_card = true;
+        req.lesson_sha256 = lesson_sha256;
+        req.candidate_dir = cli.candidate_dir;
+        req.has_cli_crc32c = cli.has_base_crc32c;
+        req.cli_crc32c = cli.base_crc32c;
+        return req;
+    }
+
+    void emit_lesson_summary_line( const training::TrainingConfig& cfg,
+                                   const training::TrialMode mode,
+                                   const uint64_t lesson_seq,
+                                   const training::LessonHarnessResult& res,
+                                   const training::SessionGuardContext& guard_ctx,
+                                   const biocore::CpuNeonFp64Backend& backend )
+    {
+        std::cout << "training_harness: phase=" << cfg.phase << " mode=" << training::trial_mode_name( mode )
+                  << " seq=" << lesson_seq << " trials=" << res.trial_summary.trials_executed
+                  << " correct=" << res.trial_summary.correct_count
+                  << " incorrect=" << res.trial_summary.incorrect_count
+                  << " no_resp=" << res.trial_summary.no_response_count << " sleep=" << res.sleep_cycles_completed
+                  << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
+                  << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
+                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx );
+        emit_weight_norm_diag( std::cout, backend );
+        if ( res.candidate_written )
+        {
+            std::cout << " candidate=" << res.candidate_path << " card=" << res.session_card_path;
+        }
+        std::cout << "\n";
+    }
+
     int run_lesson_cli( const CliArgs& cli,
                         const training::TrainingConfig& cfg,
                         const std::vector<uint8_t>& input_bytes,
@@ -396,18 +461,10 @@ namespace
         {
             return vrc;
         }
-        std::string lesson_text;
-        const Status lst = training::read_lesson_file_secure( cli.lesson_path, lesson_text );
-        if ( !lst.ok() )
-        {
-            std::cerr << "training_harness: lesson read error: " << lst.what() << "\n";
-            return kExitError;
-        }
         training::Lesson lesson {};
-        const Status pst = training::parse_lesson_v1( lesson_text, lesson );
-        if ( !pst.ok() )
+        std::string lesson_sha256;
+        if ( !load_and_parse_lesson( cli.lesson_path, lesson, lesson_sha256 ) )
         {
-            std::cerr << "training_harness: lesson parse error: " << pst.what() << "\n";
             return kExitError;
         }
         ::sys::GuardShmReader guard_reader;
@@ -421,19 +478,7 @@ namespace
             return handle_guard_setup_failure( cli.audit_path, audit_log, audit_sink, gst, guard_ctx, false );
         }
 
-        training::LessonHarnessRequest req {};
-        req.cfg = cfg;
-        req.mode = mode;
-        req.base_generation_id = base_gen;
-        req.base_sha256 = cli.base_sha256;
-        req.base_card_path = cli.base_card_path;
-        req.require_base_card = true;
-        req.lesson_sha256 = core::sha256_bytes_hex(
-            reinterpret_cast<const uint8_t*>( lesson_text.data() ), lesson_text.size() );
-        req.candidate_dir = cli.candidate_dir;
-        req.has_cli_crc32c = cli.has_base_crc32c;
-        req.cli_crc32c = cli.base_crc32c;
-
+        const training::LessonHarnessRequest req = build_lesson_harness_request( cli, cfg, mode, base_gen, lesson_sha256 );
         const training::TrialStepHook step_hook = training::make_session_step_hook( guard_ctx, guard_ctx );
         core::AuditLog* const log_ptr = cli.audit_path.empty() ? nullptr : &audit_log;
         light_ai::platform::AuditFileSink* const sink_ptr = cli.audit_path.empty() ? nullptr : &audit_sink;
@@ -457,19 +502,7 @@ namespace
             emit_leftover_artifact_warnings( res.candidate_path, res.session_card_path );
             return kExitError;
         }
-        std::cout << "training_harness: phase=" << cfg.phase << " mode=" << training::trial_mode_name( mode )
-                  << " seq=" << lesson.header.lesson_seq << " trials=" << res.trial_summary.trials_executed
-                  << " correct=" << res.trial_summary.correct_count << " incorrect=" << res.trial_summary.incorrect_count
-                  << " no_resp=" << res.trial_summary.no_response_count << " sleep=" << res.sleep_cycles_completed
-                  << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
-                  << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
-                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx );
-        emit_weight_norm_diag( std::cout, backend );
-        if ( res.candidate_written )
-        {
-            std::cout << " candidate=" << res.candidate_path << " card=" << res.session_card_path;
-        }
-        std::cout << "\n";
+        emit_lesson_summary_line( cfg, mode, lesson.header.lesson_seq, res, guard_ctx, backend );
         return kExitOk;
     }
 }  // namespace
