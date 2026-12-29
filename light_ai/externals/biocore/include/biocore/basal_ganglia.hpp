@@ -139,6 +139,16 @@ namespace biocore
             bool sbf_interval_ready { false };
         };
 
+        // Per-channel BG Ch 0..4 starvation telemetry (kept strictly outside 208 B BgState ABI).
+        struct BgStarvationTelemetry
+        {
+            std::array<uint32_t, kBgChannelCount> starvation_ticks {};
+            std::array<uint32_t, kBgChannelCount> max_starvation_ticks {};
+        };
+
+        static_assert( std::is_trivially_copyable_v<BgStarvationTelemetry>,
+                       "BgStarvationTelemetry must remain trivially copyable" );
+
         // Exact 768 B (+0.75 KiB) hot state for the 64N logical intent-readout adapter on Col 14 (VLPFC_E).
         struct IntentReadoutHotState
         {
@@ -227,7 +237,17 @@ namespace biocore
                                           const BgArbiterInput& in,
                                           BgState& st,
                                           SbfTimingState& sbf,
-                                          BgArbiterStepResult& out ) noexcept;
+                                          BgArbiterStepResult& out,
+                                          BgStarvationTelemetry* out_starvation = nullptr ) noexcept;
+
+        // Resets per-channel BG starvation telemetry counters to zero.
+        void bg_starvation_telemetry_reset( BgStarvationTelemetry& telemetry ) noexcept;
+
+        // Updates per-channel BG Ch 0..4 starvation counters from a completed arbiter step result:
+        // the serviced winning channel resets starvation_ticks[i] to 0 (preserving max_starvation_ticks[i]);
+        // all unserviced channels increment with uint32_t saturation and update max_starvation_ticks[i].
+        void bg_starvation_telemetry_update( const BgArbiterStepResult& result,
+                                             BgStarvationTelemetry& telemetry ) noexcept;
 
         // Resets 64N logical intent-readout hot state to zero with default identity intent_class[i] = i.
         void intent_readout_reset( IntentReadoutHotState& state ) noexcept;

@@ -284,6 +284,86 @@ namespace
         CHECK_NEAR( t, state.activity[7], saved_act7, 1e-6 );
         CHECK_EQ( t, sentinel.top_node, 42u );
     }
+
+    void test_bg_starvation_telemetry_and_abi_preserved( TestRun& t )
+    {
+        static_assert( sizeof( biocore::BgState ) == 208u, "BgState ABI must remain 208 bytes" );
+        static_assert( std::is_trivially_copyable_v<biocore::BgStarvationTelemetry>,
+                       "BgStarvationTelemetry must be trivially copyable" );
+
+        biocore::BgStarvationTelemetry telem {};
+        biocore::BgState st {};
+        st.go = { 0.72, 0.20, 0.15, 0.10, 0.10 };
+        st.no_go = { 0.05, 0.10, 0.10, 0.10, 0.10 };
+        biocore::SbfTimingState sbf {};
+        const biocore::BgArbiterConfig cfg {};
+        biocore::BgArbiterInput in {};
+        in.eligibility = { 1.0, 0.0, 0.0, 0.0, 0.0 };
+        in.rpe = 0.20;
+        in.dt_ms = 0.5;
+        biocore::BgArbiterStepResult out {};
+
+        // Step 1 & 2: Ch 0 wins -> Ch 0 stays 0, Ch 1..4 increment to 2.
+        CHECK( t, biocore::bg_cognitive_arbiter_step( cfg, in, st, sbf, out, &telem ).ok() );
+        CHECK( t, out.directive == core::BgActionDirective::kChannel0 );
+        CHECK( t, biocore::bg_cognitive_arbiter_step( cfg, in, st, sbf, out, &telem ).ok() );
+        CHECK_EQ( t, telem.starvation_ticks[0], 0u );
+        CHECK_EQ( t, telem.max_starvation_ticks[0], 0u );
+        for ( std::size_t ch = 1u; ch < biocore::kBgChannelCount; ++ch )
+        {
+            CHECK_EQ( t, telem.starvation_ticks[ch], 2u );
+            CHECK_EQ( t, telem.max_starvation_ticks[ch], 2u );
+        }
+
+        // Step 3: Ch 2 wins -> Ch 2 resets to 0 while preserving max == 2; Ch 0 increments to 1; Ch 1,3,4 -> 3.
+        st.go = { 0.10, 0.10, 0.75, 0.10, 0.10 };
+        st.no_go = { 0.10, 0.10, 0.05, 0.10, 0.10 };
+        in.eligibility = { 0.0, 0.0, 1.0, 0.0, 0.0 };
+        CHECK( t, biocore::bg_cognitive_arbiter_step( cfg, in, st, sbf, out, &telem ).ok() );
+        CHECK( t, out.directive == core::BgActionDirective::kChannel2 );
+        CHECK_EQ( t, telem.starvation_ticks[2], 0u );
+        CHECK_EQ( t, telem.max_starvation_ticks[2], 2u );
+        CHECK_EQ( t, telem.starvation_ticks[0], 1u );
+        CHECK_EQ( t, telem.max_starvation_ticks[0], 1u );
+        CHECK_EQ( t, telem.starvation_ticks[1], 3u );
+        CHECK_EQ( t, telem.max_starvation_ticks[1], 3u );
+
+        // Step 4: ACC brake forces kQuietWatch -> all 5 channels increment.
+        in.acc_conflict = 0.90;
+        CHECK( t, biocore::bg_cognitive_arbiter_step( cfg, in, st, sbf, out, &telem ).ok() );
+        CHECK( t, out.directive == core::BgActionDirective::kQuietWatch );
+        CHECK_EQ( t, telem.starvation_ticks[2], 1u );
+        CHECK_EQ( t, telem.max_starvation_ticks[2], 2u );
+        CHECK_EQ( t, telem.starvation_ticks[0], 2u );
+        CHECK_EQ( t, telem.starvation_ticks[1], 4u );
+
+        // Fail-closed: invalid input (NaN rpe) must not mutate telemetry.
+        const biocore::BgStarvationTelemetry saved = telem;
+        in.rpe = std::numeric_limits<double>::quiet_NaN();
+        CHECK( t, !biocore::bg_cognitive_arbiter_step( cfg, in, st, sbf, out, &telem ).ok() );
+        for ( std::size_t ch = 0u; ch < biocore::kBgChannelCount; ++ch )
+        {
+            CHECK_EQ( t, telem.starvation_ticks[ch], saved.starvation_ticks[ch] );
+            CHECK_EQ( t, telem.max_starvation_ticks[ch], saved.max_starvation_ticks[ch] );
+        }
+
+        // Saturation at UINT32_MAX and explicit reset.
+        constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+        telem.starvation_ticks[4] = kMaxU32;
+        telem.max_starvation_ticks[4] = kMaxU32;
+        biocore::BgArbiterStepResult quiet_res {};
+        quiet_res.directive = core::BgActionDirective::kQuietWatch;
+        biocore::bg_starvation_telemetry_update( quiet_res, telem );
+        CHECK_EQ( t, telem.starvation_ticks[4], kMaxU32 );
+        CHECK_EQ( t, telem.max_starvation_ticks[4], kMaxU32 );
+
+        biocore::bg_starvation_telemetry_reset( telem );
+        for ( std::size_t ch = 0u; ch < biocore::kBgChannelCount; ++ch )
+        {
+            CHECK_EQ( t, telem.starvation_ticks[ch], 0u );
+            CHECK_EQ( t, telem.max_starvation_ticks[ch], 0u );
+        }
+    }
 }  // namespace
 
 void test_bg_arbiter_stn_sbf( TestRun& t )
@@ -293,4 +373,5 @@ void test_bg_arbiter_stn_sbf( TestRun& t )
     test_stn_brake_acc_conflict_and_speech_inhibit( t );
     test_sbf_zero_cerebellum_timing_and_fail_closed( t );
     test_intent_readout_64n_and_col14_hot_budget( t );
+    test_bg_starvation_telemetry_and_abi_preserved( t );
 }

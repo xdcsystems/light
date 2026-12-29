@@ -23,6 +23,7 @@
 #include "platform/audit_file_sink.hpp"
 #include "sys/guard_shm_reader.hpp"
 #include "training/lesson_format.hpp"
+#include "training/weight_norm.hpp"
 #include "training_guard_telem.hpp"
 #include "training_harness_cli.hpp"
 #include "training_harness_io.hpp"
@@ -38,6 +39,19 @@ namespace
     constexpr int kExitUsage = 2;
 
     using CliArgs = training::TrainingCliArgs;
+
+    void emit_weight_norm_diag( std::ostream& os, const biocore::CpuNeonFp64Backend& backend )
+    {
+        std::vector<double> active_weights;
+        training::snapshot_active_w_curr( backend, active_weights );
+        training::WeightNormStats wstats {};
+        if ( training::compute_weight_norm( active_weights.data(), active_weights.size(), wstats ) )
+        {
+            os << " weight_norm_l2=" << wstats.l2_norm << " weight_norm_max_abs=" << wstats.max_abs;
+            return;
+        }
+        os << " weight_norm_l2=nonfinite weight_norm_max_abs=nonfinite";
+    }
 
     void print_usage()
     {
@@ -361,8 +375,9 @@ namespace
                   << " sleep=" << summary.sleep_cycles_completed
                   << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
                   << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
-                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx )
-                  << " candidate=" << cand_path << " card=" << card_path << "\n";
+                  << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx );
+        emit_weight_norm_diag( std::cout, backend );
+        std::cout << " candidate=" << cand_path << " card=" << card_path << "\n";
         return kExitOk;
     }
 
@@ -449,6 +464,7 @@ namespace
                   << " real_sec_per_bio_sec=" << training::compute_real_sec_per_bio_sec( guard_ctx )
                   << " biocore_time_scale=" << training::compute_session_biocore_time_scale( guard_ctx )
                   << " max_post_step_pause_ms=" << training::compute_max_post_step_pause_ms( guard_ctx );
+        emit_weight_norm_diag( std::cout, backend );
         if ( res.candidate_written )
         {
             std::cout << " candidate=" << res.candidate_path << " card=" << res.session_card_path;

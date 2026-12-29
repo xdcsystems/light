@@ -17,6 +17,7 @@
 #include "bion_patch.hpp"
 #include "check.hpp"
 #include "training/lesson_format.hpp"
+#include "training/weight_norm.hpp"
 #include "training_harness_lib.hpp"
 #include "training_trial.hpp"
 
@@ -987,6 +988,66 @@ namespace
         CHECK_EQ( t, summary.trials.size(), 2u );
         CHECK( t, summary.outcome == training::TrialSessionStatus::BackendError );
     }
+
+    void test_weight_norm_telemetry_and_fail_closed( TestRun& t )
+    {
+        training::WeightNormStats st {};
+
+        // Empty array succeeds with zeros.
+        CHECK( t, training::compute_weight_norm( nullptr, 0u, st ) );
+        CHECK_NEAR( t, st.l2_norm, 0.0, 1e-15 );
+        CHECK_NEAR( t, st.max_abs, 0.0, 1e-15 );
+        CHECK_EQ( t, st.count, 0u );
+        CHECK( t, st.all_finite );
+
+        // All-zero weights.
+        const std::array<double, 4> zeros { 0.0, -0.0, 0.0, 0.0 };
+        CHECK( t, training::compute_weight_norm( zeros.data(), zeros.size(), st ) );
+        CHECK_NEAR( t, st.l2_norm, 0.0, 1e-15 );
+        CHECK_NEAR( t, st.max_abs, 0.0, 1e-15 );
+        CHECK_EQ( t, st.count, 4u );
+        CHECK( t, st.all_finite );
+
+        // Known 3-4-5 vector with negative sign.
+        const std::array<double, 3> known { -3.0, 4.0, 0.0 };
+        CHECK( t, training::compute_weight_norm( known.data(), known.size(), st ) );
+        CHECK_NEAR( t, st.l2_norm, 5.0, 1e-12 );
+        CHECK_NEAR( t, st.max_abs, 4.0, 1e-12 );
+        CHECK_EQ( t, st.count, 3u );
+        CHECK( t, st.all_finite );
+
+        // Overflow-safe and underflow-safe scaling.
+        const std::array<double, 2> huge { 3.0e200, -4.0e200 };
+        CHECK( t, training::compute_weight_norm( huge.data(), huge.size(), st ) );
+        CHECK_NEAR( t, st.l2_norm / 5.0e200, 1.0, 1e-12 );
+        CHECK_NEAR( t, st.max_abs / 4.0e200, 1.0, 1e-12 );
+        CHECK( t, st.all_finite );
+
+        const std::array<double, 2> tiny { 3.0e-200, 4.0e-200 };
+        CHECK( t, training::compute_weight_norm( tiny.data(), tiny.size(), st ) );
+        CHECK_NEAR( t, st.l2_norm / 5.0e-200, 1.0, 1e-12 );
+        CHECK_NEAR( t, st.max_abs / 4.0e-200, 1.0, 1e-12 );
+        CHECK( t, st.all_finite );
+
+        // Fail-closed on nullptr with count > 0, NaN, +Inf, and -Inf (clears stale output).
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        CHECK( t, !training::compute_weight_norm( nullptr, 2u, st ) );
+        CHECK( t, !st.all_finite );
+        CHECK_EQ( t, st.count, 0u );
+
+        const std::array<double, 3> bad_cases { qnan, inf, -inf };
+        for ( const double bad : bad_cases )
+        {
+            st = training::WeightNormStats { 9.0, 9.0, 9u, true };
+            const std::array<double, 2> arr { 1.0, bad };
+            CHECK( t, !training::compute_weight_norm( arr.data(), arr.size(), st ) );
+            CHECK( t, !st.all_finite );
+            CHECK_NEAR( t, st.l2_norm, 0.0, 1e-15 );
+            CHECK_NEAR( t, st.max_abs, 0.0, 1e-15 );
+            CHECK_EQ( t, st.count, 0u );
+        }
+    }
 }  // namespace
 
 void test_training_trial( TestRun& t )
@@ -1010,4 +1071,5 @@ void test_training_trial( TestRun& t )
     test_n4_invariant_flags_abort_and_indicators( t );
     test_n6_exit_14_and_full_lesson_high_rate_abort( t );
     test_entry075_n7_backend_fail_preserves_trials_executed( t );
+    test_weight_norm_telemetry_and_fail_closed( t );
 }

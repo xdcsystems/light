@@ -341,11 +341,44 @@ namespace biocore
             return Status {};
         }
 
+        void bg_starvation_telemetry_reset( BgStarvationTelemetry& telemetry ) noexcept
+        {
+            telemetry.starvation_ticks.fill( 0u );
+            telemetry.max_starvation_ticks.fill( 0u );
+        }
+
+        void bg_starvation_telemetry_update( const BgArbiterStepResult& result,
+                                             BgStarvationTelemetry& telemetry ) noexcept
+        {
+            const uint8_t raw = static_cast<uint8_t>( result.directive );
+            const uint8_t ch0 = static_cast<uint8_t>( core::BgActionDirective::kChannel0 );
+            const bool has_winner = ( raw >= ch0 ) && ( static_cast<std::size_t>( raw - ch0 ) < kBgChannelCount );
+            const std::size_t winner = has_winner ? static_cast<std::size_t>( raw - ch0 ) : kBgChannelCount;
+            constexpr uint32_t kMaxTicks = std::numeric_limits<uint32_t>::max();
+            for ( std::size_t i = 0u; i < kBgChannelCount; ++i )
+            {
+                if ( has_winner && ( i == winner ) )
+                {
+                    telemetry.starvation_ticks[i] = 0u;
+                    continue;
+                }
+                if ( telemetry.starvation_ticks[i] < kMaxTicks )
+                {
+                    ++telemetry.starvation_ticks[i];
+                }
+                if ( telemetry.starvation_ticks[i] > telemetry.max_starvation_ticks[i] )
+                {
+                    telemetry.max_starvation_ticks[i] = telemetry.starvation_ticks[i];
+                }
+            }
+        }
+
         Status bg_cognitive_arbiter_step( const BgArbiterConfig& cfg,
                                           const BgArbiterInput& in,
                                           BgState& st,
                                           SbfTimingState& sbf,
-                                          BgArbiterStepResult& out ) noexcept
+                                          BgArbiterStepResult& out,
+                                          BgStarvationTelemetry* const out_starvation ) noexcept
         {
             if ( !validate_arbiter_inputs( cfg, in, st, sbf ) )
             {
@@ -415,6 +448,10 @@ namespace biocore
             st = next_st;
             sbf = next_sbf;
             out = next_out;
+            if ( out_starvation != nullptr )
+            {
+                bg_starvation_telemetry_update( next_out, *out_starvation );
+            }
             return Status {};
         }
 
