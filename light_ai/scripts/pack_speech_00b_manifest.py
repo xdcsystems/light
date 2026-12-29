@@ -218,12 +218,16 @@ def _write_pcm16_wav_atomic(out_path: Path, samples_i16: np.ndarray) -> None:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
-        with wave.open(str(tmp_path), "wb") as wf:
-            wf.setnchannels(CHANNELS)
-            wf.setsampwidth(SAMPWIDTH_BYTES)
-            wf.setframerate(SAMPLE_RATE_HZ)
-            wf.writeframes(samples_i16.astype("<i2").tobytes())
+            with wave.open(fh, "wb") as wf:
+                wf.setnchannels(CHANNELS)
+                wf.setsampwidth(SAMPWIDTH_BYTES)
+                wf.setframerate(SAMPLE_RATE_HZ)
+                wf.writeframes(samples_i16.astype("<i2").tobytes())
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), 0o644)
         os.replace(str(tmp_path), str(out_path))
+        _fsync_parent_dir(out_path)
     except Exception:
         if tmp_path is not None and (tmp_path.exists() or tmp_path.is_symlink()):
             try:
@@ -1179,6 +1183,7 @@ def write_manifest_atomic_verified(
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), 0o644)
         summary = validate_manifest_file(tmp_path, min_words=min_words, halo_frames=halo_frames)
         os.replace(str(tmp_path), str(output_path))
         _fsync_parent_dir(output_path)

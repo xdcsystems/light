@@ -8,6 +8,7 @@ import csv
 import json
 import math
 import os
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -350,6 +351,41 @@ class TestPackSpeech00bManifestV3(unittest.TestCase):
             res_part = packer_00b.direct_splice_precheck(out_m, min_words=10, require_pesq=False, pesq_fn=partial_pesq)
             self.assertFalse(res_part["direct_splice_pass"])
             self.assertEqual(res_part["status"], "FAIL_PESQ_PARTIAL_ERROR")
+
+
+    def test_atomic_manifest_and_trimmed_wav_permissions_are_0644(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_dir = root / "raw_wavs"
+            trim_dir = root / "trim_wavs"
+            ph_rows = []
+            for idx in range(10):
+                fname = f"spkP_w{idx:02d}.wav"
+                voiced = _make_voiced_word(150.0 + 3.0 * idx, duration_sec=0.32, phase=0.1 * idx)
+                padded = np.concatenate([np.zeros(2400, dtype=np.int16), voiced, np.zeros(2400, dtype=np.int16)])
+                _write_wav(raw_dir / fname, padded)
+                ph_rows.append((fname, "a", 15, 25))
+            ph_csv = root / "ph.csv"
+            _write_phonemes_csv(ph_csv, ph_rows)
+            out_manifest = root / "manifest_0644.json"
+            old_umask = os.umask(0o077)
+            try:
+                summary = packer_00b.pack_manifest(
+                    raw_dir,
+                    out_manifest,
+                    phonemes_csv=ph_csv,
+                    min_words=10,
+                    trim_silence=True,
+                    trimmed_dir=trim_dir,
+                )
+            finally:
+                os.umask(old_umask)
+            self.assertTrue(summary["valid"])
+            self.assertEqual(stat.S_IMODE(out_manifest.stat().st_mode), 0o644)
+            trimmed_wavs = sorted(trim_dir.glob("*.wav"))
+            self.assertEqual(len(trimmed_wavs), 10)
+            for tw in trimmed_wavs:
+                self.assertEqual(stat.S_IMODE(tw.stat().st_mode), 0o644)
 
 if __name__ == "__main__":
     unittest.main()
