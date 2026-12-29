@@ -514,7 +514,7 @@ void test_feedback_rpe_clamp_and_rate_limit( TestRun& t )
     CHECK_EQ( t, sender.sent_count(), 2u );
 
     // Fill remaining ring slots and verify Errc::NoMemory does not advance last_emit_mono_ns_.
-    ipc::FastPredictorFeedback filler {};
+    const ipc::FastPredictorFeedback filler {};
     for ( std::size_t i = 0u; i < 100u; ++i )
     {
         if ( !ipc::ring_try_push( ring, static_cast<uint16_t>( ipc::VoiceToCoreType::FastPredictorFeedback ), filler ) )
