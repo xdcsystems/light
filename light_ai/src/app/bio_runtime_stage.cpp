@@ -540,12 +540,63 @@ namespace light_ai::app
             return eng_st;
         }
         if ( !has_horizon )
-            return {};
+        {
+            const Status mst = init_modular_cortex_if_enabled();
+            if ( !mst.ok() )
+                clear_loaded_bion();
+            return mst;
+        }
         const Status hz_st = engine_.configure_horizon( horizon_contract );
         if ( !hz_st.ok() )
         {
             clear_loaded_bion();
             return hz_st;
+        }
+        const Status mst = init_modular_cortex_if_enabled();
+        if ( !mst.ok() )
+            clear_loaded_bion();
+        return mst;
+    }
+
+    Status BioRuntimeStage::init_modular_cortex_if_enabled() noexcept
+    {
+        modular_rt_.clear();
+        modular_steps_completed_.store( 0uLL, std::memory_order_release );
+        modular_last_spikes_.store( 0u, std::memory_order_release );
+        if ( !cfg_.modular_cortex_enabled )
+        {
+            return {};
+        }
+        if ( !is_valid_modular_trace_mode( cfg_.modular_trace_mode ) )
+        {
+            return make_status( Errc::Invalid, "bio_runtime_stage: invalid modular_trace_mode" );
+        }
+        ModularCortexRuntimeConfig mcfg {};
+        try
+        {
+            modular_rt_.emplace_back();
+            mcfg.enabled = true;
+            mcfg.use_opencl = cfg_.modular_use_opencl;
+            mcfg.scale_divisor = cfg_.modular_scale_divisor;
+            mcfg.enable_int16_delta = cfg_.modular_enable_int16_delta;
+            mcfg.trace_mode = decode_modular_trace_mode( cfg_.modular_trace_mode );
+            mcfg.trace_sr_seed = cfg_.modular_trace_sr_seed;
+            mcfg.trainable_synapses = cfg_.modular_trainable_synapses;
+            mcfg.sidecar_dir = cfg_.sidecar_dir;
+            mcfg.emmc_backup_dir = cfg_.emmc_backup_dir;
+            mcfg.meminfo_path = cfg_.meminfo_path;
+            mcfg.require_cma = cfg_.modular_require_cma;
+        }
+        catch ( const std::bad_alloc& )
+        {
+            modular_rt_.clear();
+            return make_status( Errc::NoMemory, "bio_runtime_stage: OOM preparing modular cortex config" );
+        }
+        const Status mst = modular_rt_[0].init( mcfg, backend_, log_ );
+        if ( !mst.ok() )
+        {
+            modular_rt_.clear();
+            return mst;
         }
         return {};
     }
@@ -555,6 +606,8 @@ namespace light_ai::app
         shutdown_done_ = false;
         consecutive_step_failures_ = 0u;
         faulted_.store( engine_.faulted(), std::memory_order_release );
+        modular_steps_completed_.store( 0uLL, std::memory_order_release );
+        modular_last_spikes_.store( 0u, std::memory_order_release );
         emergency_ckpt_req_seq_.store( 0uLL, std::memory_order_release );
         emergency_retry_needed_.store( false, std::memory_order_release );
         last_submitted_emergency_seq_ = 0uLL;
@@ -599,6 +652,12 @@ namespace light_ai::app
         periodic_retry_needed_.store( false, std::memory_order_release );
         last_submitted_periodic_seq_ = 0uLL;
         last_export_fail_mono_ns_ = 0uLL;
+        (void)retina_tdiff_.init( kMaxSensorySpikes, biocore::RetinaTemporalDiffConfig {} );
+        const uint64_t reset_epoch = ( foa_cd_state_.load( std::memory_order_acquire ) >> 1u ) + 1uLL;
+        foa_cd_state_.store( reset_epoch << 1u, std::memory_order_release );
+        foa_cd_events_.store( 0uLL, std::memory_order_release );
+        retina_last_cd_epoch_ = reset_epoch;
+        retina_y8_frames_.store( 0uLL, std::memory_order_release );
         reset_remap_guard_and_rate_state();
         initialized_ = true;
     }
@@ -857,6 +916,64 @@ namespace light_ai::app
             payload.count = out_n;
         }
         ipc::seqlock_write( spike_box_, payload );
+    }
+
+    void BioRuntimeStage::notify_foa_corollary_discharge() noexcept
+    {
+        foa_cd_events_.fetch_add( 1uLL, std::memory_order_relaxed );
+        uint64_t cur = foa_cd_state_.load( std::memory_order_acquire );
+        for ( uint32_t tries = 0u; tries < 64u; ++tries )
+        {
+            const uint64_t desired = ( ( cur >> 1u ) + 1uLL ) << 1u;  // bump epoch, clear settled bit
+            if ( foa_cd_state_.compare_exchange_weak(
+                     cur, desired, std::memory_order_acq_rel, std::memory_order_acquire ) )
+            {
+                return;
+            }
+        }
+        const uint64_t fallback = ( ( foa_cd_state_.load( std::memory_order_acquire ) >> 1u ) + 1uLL ) << 1u;
+        foa_cd_state_.store( fallback, std::memory_order_release );
+    }
+
+    Status BioRuntimeStage::feed_retina_y8_frame( const uint64_t capture_mono_ns,
+                                                  const uint8_t* const y8,
+                                                  const biocore::RetinaGeometry& geo ) noexcept
+    {
+        if ( !cfg_.enabled || !initialized_ || !retina_tdiff_.initialized() )
+            return make_status( Errc::Invalid, "bio: retina temporal diff not initialized" );
+        const uint64_t cd_epoch = foa_cd_state_.load( std::memory_order_acquire ) >> 1u;
+        if ( cd_epoch != retina_last_cd_epoch_ )
+        {
+            retina_tdiff_.reset_history();
+            retina_last_cd_epoch_ = cd_epoch;
+        }
+        const Status st = retina_tdiff_.process_frame( y8, geo, kMaxSensorySpikes, retina_cur_scratch_.data() );
+        if ( !st.ok() )
+            return st;
+
+        const uint64_t desired_bit = retina_tdiff_.settled() ? 1uLL : 0uLL;
+        uint64_t expected = foa_cd_state_.load( std::memory_order_acquire );
+        if ( ( expected >> 1u ) == retina_last_cd_epoch_ )
+        {
+            const uint64_t desired = ( retina_last_cd_epoch_ << 1u ) | desired_bit;
+            (void)foa_cd_state_.compare_exchange_strong(
+                expected, desired, std::memory_order_acq_rel, std::memory_order_acquire );
+        }
+        retina_y8_frames_.fetch_add( 1uLL, std::memory_order_relaxed );
+
+        std::size_t out_n = 0u;
+        for ( uint16_t i = 0u; i < static_cast<uint16_t>( kMaxSensorySpikes ); ++i )
+        {
+            const float cur = retina_cur_scratch_[i];
+            if ( cur != 0.0f && std::isfinite( cur ) )
+            {
+                retina_idx_scratch_[out_n] = i;
+                retina_val_scratch_[out_n] = cur;
+                ++out_n;
+            }
+        }
+        note_sensory_spikes( capture_mono_ns, retina_idx_scratch_.data(), retina_val_scratch_.data(), out_n );
+        return {};
     }
 
     void BioRuntimeStage::note_activity( const uint64_t mono_ns ) noexcept
@@ -1898,7 +2015,33 @@ namespace light_ai::app
     {
         uint32_t step_spikes = 0u;
         bool step_had_stim = false;
-        const float step_wall_ms = step_bio_once( step_cfg, idx_buf, cur_buf, out_step_ok, step_spikes, step_had_stim );
+        float step_wall_ms = step_bio_once( step_cfg, idx_buf, cur_buf, out_step_ok, step_spikes, step_had_stim );
+        if ( out_step_ok && !modular_rt_.empty() && modular_rt_[0].ready() )
+        {
+            biocore::AdexTier1StepConfig mod_cfg {};
+            mod_cfg.write_gate = !safe_hold_latched();
+            mod_cfg.recall_gate = true;
+            mod_cfg.replay_gate = ( engine_.phase() != biocore::SleepPhase::kIdle );
+            mod_cfg.run_plasticity = slow_stdp_due && !safe_hold_latched();
+            biocore::AdexTier1StepMetrics mod_metrics {};
+            const uint64_t mod_t0_ns = now_mono_ns();
+            const Status mod_st = modular_rt_[0].step_noalloc( mod_cfg, mod_metrics );
+            const uint64_t mod_t1_ns = now_mono_ns();
+            if ( mod_t1_ns > mod_t0_ns )
+            {
+                step_wall_ms += static_cast<float>( mod_t1_ns - mod_t0_ns ) / static_cast<float>( kNsPerMs );
+            }
+            if ( !mod_st.ok() || ( mod_metrics.sat_flag != 0u ) )
+            {
+                out_step_ok = false;
+                faulted_.store( true, std::memory_order_release );
+            }
+            if ( out_step_ok )
+            {
+                modular_last_spikes_.store( mod_metrics.spike_count, std::memory_order_release );
+                modular_steps_completed_.fetch_add( 1uLL, std::memory_order_release );
+            }
+        }
         if ( out_step_ok )
             handle_rate_observation( step_cfg, step_spikes, step_had_stim );
         if ( slow_stdp_due && out_step_ok )

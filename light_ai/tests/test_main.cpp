@@ -113,6 +113,7 @@ int main( int argc, char** argv )
         { "adex_tier1_event_qos", &test_adex_tier1_event_qos },
         { "modular_cortex_scale", &test_modular_cortex_scale },
         { "area_registry", &test_area_registry },
+        { "ec_split_and_frozen_gate", &test_ec_split_and_frozen_gate },
         { "ec_flags_online_elig", &test_ec_flags_online_elig },
         { "ec_gini_allocator", &test_ec_gini_allocator },
         { "voice_sdr_zipformer", &test_voice_sdr_zipformer },
@@ -166,6 +167,10 @@ int main( int argc, char** argv )
         { "aurora_guard_sensors", &test_aurora_guard_sensors },
         { "guard_main", &test_guard_main },
         { "fast_predictor_w8_01", &test_fast_predictor_w8_01 },
+        { "ps01_dg_ca3", &test_ps01_dg_ca3 },
+        { "fast_predictor_w8_02", &test_fast_predictor_w8_02 },
+        { "ewc_sleep_guard", &test_ewc_sleep_guard },
+        { "schema_consolidation_gate", &test_schema_consolidation_gate },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

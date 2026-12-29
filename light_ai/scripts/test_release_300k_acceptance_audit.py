@@ -43,7 +43,17 @@ def _build_valid_bundle(base: Path) -> tuple:
             },
         ),
         "mali_long_parity": _write_artifact(
-            base, "ev/mali_long_parity.json", {"passed": True, "nan_inf_count": 0, "max_state_err": 4.2e-5, "max_delta_w_err": 1.8e-4}
+            base,
+            "ev/mali_long_parity.json",
+            {
+                "passed": True,
+                "nan_inf_count": 0,
+                "max_abs_vm_err_mv": 5.0e-4,
+                "ion_drift": 2.85e-14,
+                "argmax_rel_err": 1.66e-4,
+                "delta_w_ref": 2.0e-3,
+                "max_delta_w_err": 2.5e-5,
+            },
         ),
         "grid_118g": _write_artifact(
             base,
@@ -261,13 +271,70 @@ class TestRelease300kAcceptanceAudit(unittest.TestCase):
             self.assertEqual(rc_empty, 2)
 
 
+    def test_mali_123_4_strict_thresholds_and_anti_relaxation(self) -> None:
+        self.assertLessEqual(audit.MAX_MALI_DELTA_W_ABS_FLOOR, 3.0e-5)
+        self.assertLessEqual(audit.MAX_MALI_DELTA_W_REL_TOL, 2.0e-2)
+        self.assertLessEqual(audit.MAX_MALI_ARGMAX_REL_ERR, 2.0e-2)
+        self.assertLessEqual(audit.MAX_MALI_VM_ERR_MV, 1.0e-3)
+        self.assertLessEqual(audit.MAX_MALI_ION_DRIFT, 1.0e-9)
+        self.assertEqual(audit.MAX_MALI_NAN_INF, 0)
+        self.assertFalse(hasattr(audit, "MAX_MALI_DELTA_W_ERR"))
+        self.assertFalse(hasattr(audit, "MAX_MALI_STATE_ERR"))
+
+        base_ok = {
+            "passed": True,
+            "nan_inf_count": 0,
+            "max_abs_vm_err_mv": 1.0e-3,
+            "ion_drift": 1.0e-9,
+            "argmax_rel_err": 2.0e-2,
+            "delta_w_ref": 0.0,
+            "max_delta_w_err": 3.0e-5,
+        }
+        self.assertEqual(audit._check_mali_long_parity(base_ok), [])
+        rel_ok = dict(base_ok, delta_w_ref=1.0e-2, max_delta_w_err=2.0e-4)
+        self.assertEqual(audit._check_mali_long_parity(rel_ok), [])
+
+        # Negative anti-relaxation cases (values that old 5e-4/1e-4 would wrongly accept must fail).
+        strict_fails = [
+            dict(base_ok, delta_w_ref=1.0e-3, max_delta_w_err=1.8e-4),
+            dict(base_ok, delta_w_ref=1.0e-3, max_delta_w_err=3.01e-5),
+            dict(base_ok, delta_w_ref=1.0e-2, max_delta_w_err=2.01e-4),
+            dict(base_ok, argmax_rel_err=2.01e-2, max_delta_w_err=1.0e-6),
+            dict(base_ok, max_abs_vm_err_mv=1.01e-3),
+            dict(base_ok, max_abs_vm_err_mv=-1.0e-6),
+            dict(base_ok, ion_drift=1.01e-9),
+            dict(base_ok, ion_drift=-1.0e-12),
+            dict(base_ok, nan_inf_count=1),
+            dict(base_ok, nan_inf_count=-1),
+            dict(base_ok, delta_w_ref=-1.0e-3),
+            dict(base_ok, max_delta_w_err=-1.0e-6),
+            dict(base_ok, passed=False),
+        ]
+        for key in ("passed", "nan_inf_count", "max_abs_vm_err_mv", "ion_drift",
+                    "argmax_rel_err", "delta_w_ref", "max_delta_w_err"):
+            missing = dict(base_ok)
+            del missing[key]
+            strict_fails.append(missing)
+        for idx, payload in enumerate(strict_fails):
+            self.assertTrue(audit._check_mali_long_parity(payload), f"case {idx} must fail")
+
     def test_mali_123_4_bounds_rss_nonpositive_and_hardening(self) -> None:
+        mali_base = {
+            "passed": True,
+            "nan_inf_count": 0,
+            "max_abs_vm_err_mv": 5.0e-4,
+            "ion_drift": 1.0e-12,
+            "argmax_rel_err": 1.0e-3,
+            "delta_w_ref": 1.0e-3,
+            "max_delta_w_err": 2.0e-5,
+        }
         bad_cases = [
-            ("mali_long_parity", {"passed": True, "nan_inf_count": 0, "max_state_err": 1.01e-4, "max_delta_w_err": 1.0e-4}),
-            ("mali_long_parity", {"passed": True, "nan_inf_count": 0, "max_state_err": 1.0e-5, "max_delta_w_err": 5.01e-4}),
-            ("mali_long_parity", {"passed": True, "nan_inf_count": 0, "max_state_err": -1.0e-6, "max_delta_w_err": 1.0e-4}),
+            ("mali_long_parity", dict(mali_base, max_abs_vm_err_mv=1.01e-3)),
+            ("mali_long_parity", dict(mali_base, max_delta_w_err=3.01e-5)),
+            ("mali_long_parity", dict(mali_base, ion_drift=1.01e-9)),
+            ("mali_long_parity", dict(mali_base, argmax_rel_err=2.01e-2)),
             ("mali_long_parity", {"passed": True, "nan_inf_count": 0}),
-            ("mali_long_parity", {"passed": False, "nan_inf_count": 0, "max_state_err": 1.0e-5, "max_delta_w_err": 1.0e-4}),
+            ("mali_long_parity", dict(mali_base, passed=False)),
             (
                 "rss_300k",
                 {

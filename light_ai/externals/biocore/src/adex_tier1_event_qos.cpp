@@ -620,7 +620,8 @@ inline namespace BIOCORE_FLAVOUR_NS
                 return false;
             }
             const bool fmt_ok = ( view.format == CompactCsrFormat::Bin1bU16Col ) ||
-                                ( view.format == CompactCsrFormat::Int4U16Col );
+                                ( view.format == CompactCsrFormat::Int4U16Col ) ||
+                                ( view.format == CompactCsrFormat::Int8U16Col );
             if ( !fmt_ok || !std::isfinite( view.scale_pa ) || ( view.scale_pa <= 0.0f ) )
             {
                 return false;
@@ -636,6 +637,11 @@ inline namespace BIOCORE_FLAVOUR_NS
                 const uint8_t byte_val = view.weights_packed[ edge_idx >> 3u ];
                 const uint8_t bit = static_cast<uint8_t>( ( byte_val >> ( edge_idx & 7u ) ) & 1u );
                 return static_cast<double>( unpack_bin1b_weight_pa( bit, view.scale_pa ) );
+            }
+            if ( view.format == CompactCsrFormat::Int8U16Col )
+            {
+                const int8_t q_val = static_cast<int8_t>( view.weights_packed[ edge_idx ] );
+                return dequantize_int8_weight_pa_fp64( q_val, view.scale_pa );
             }
             const uint8_t byte_val = view.weights_packed[ edge_idx >> 1u ];
             const int8_t q_val = unpack_int4_nibble( byte_val, ( edge_idx & 1u ) != 0u );

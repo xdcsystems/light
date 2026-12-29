@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -102,14 +103,14 @@ namespace
                       Errc::NoMemory );
         CHECK( t, sentinel.total_cortex_bytes == 42uLL );
 
-        // Per-column Int8U16Col (even under 890 MiB) MUST fail closed with Errc::Invalid.
+        // Unknown per-column SynapseStorageFormat enum value MUST fail closed with Errc::Invalid.
         biocore::ModularCortexConfig bad_fmt{};
         bad_fmt.num_columns = 2u;
         bad_fmt.neurons_per_col = 1000u;
         bad_fmt.fanout_per_neuron = 100u;
         bad_fmt.use_per_column_formats = true;
         bad_fmt.col_formats[ 0 ] = biocore::SynapseStorageFormat::Int4U16Col;
-        bad_fmt.col_formats[ 1 ] = biocore::SynapseStorageFormat::Int8U16Col;
+        bad_fmt.col_formats[ 1 ] = static_cast<biocore::SynapseStorageFormat>( 99u );
         CHECK( t, biocore::validate_modular_cortex_config( bad_fmt, nullptr, sentinel ).code() ==
                       Errc::Invalid );
         CHECK( t, sentinel.total_cortex_bytes == 42uLL );
@@ -319,7 +320,7 @@ namespace
 
         // Transactional init failure must preserve initialized engine.
         biocore::ModularCortexConfig bad_cfg = cfg;
-        bad_cfg.syn_format = biocore::SynapseStorageFormat::Int8U16Col;
+        bad_cfg.syn_format = static_cast<biocore::SynapseStorageFormat>( 99u );
         CHECK( t, !engine.init( bad_cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
         CHECK( t, engine.is_initialized() && engine.num_columns() == cols );
 
@@ -748,6 +749,405 @@ namespace
         CHECK( t, col1_n1_peak_i > 5000 );
     }
 
+    void check_int8_quant_and_fp64_exact( TestRun& t )
+    {
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( 0.0f, 1.0f ) ), 0 );
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( 12.5f, 1.0f ) ), 13 );
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( -12.5f, 1.0f ) ), -13 );
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( 5000.0f, 1.0f ) ), 127 );
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( -5000.0f, 1.0f ) ), -127 );
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( std::numeric_limits<float>::quiet_NaN(), 1.0f ) ), 0 );
+        CHECK_EQ( t, static_cast<int32_t>( biocore::quantize_int8_sym( 10.0f, 0.0f ) ), 0 );
+        CHECK( t, biocore::dequantize_int8_weight_pa_fp64( static_cast<int8_t>( -128 ), 0.5f ) == -63.5 );
+        CHECK( t, biocore::dequantize_int8_weight_pa_fp64( static_cast<int8_t>( 42 ), 0.25f ) == 10.5 );
+
+        biocore::AdexTier1Topology topo{};
+        topo.n_neurons = 4u;
+        topo.csr_row_ptr = { 0u, 2u, 4u, 5u, 5u };
+        // Neuron 0 -> dst 2 (+15.0 pA), dst 3 (-7.5 pA); Neuron 1 -> dst 2 (+3.5 pA), dst 3 (+10.0 pA); Neuron 2 -> dst 3 (-1.25 pA)
+        const auto pack_edge = []( const uint32_t dst, const float w_pa ) -> uint32_t
+        {
+            const uint32_t is_inh = ( w_pa < 0.0f ) ? 1u : 0u;
+            const uint32_t w_q = static_cast<uint32_t>( std::lround( std::fabs( w_pa ) * biocore::kAdexQScale ) );
+            return ( dst & biocore::kAdexSynDstMask ) | ( ( w_q & biocore::kAdexSynWqMask ) << biocore::kAdexSynWqShift ) |
+                   ( is_inh << biocore::kAdexSynInhShift );
+        };
+        topo.csr_syn_packed = {
+            pack_edge( 2u, 15.0f ),
+            pack_edge( 3u, -7.5f ),
+            pack_edge( 2u, 3.5f ),
+            pack_edge( 3u, 10.0f ),
+            pack_edge( 3u, -1.25f ),
+        };
+
+        biocore::CompactInt8Csr csr{};
+        const float scale_pa = 0.25f;
+        CHECK( t, csr.init_from_topology( topo, scale_pa ).ok() );
+        CHECK_EQ( t, csr.n_neurons(), 4u );
+        CHECK_EQ( t, csr.n_edges(), 5u );
+        const uint64_t expect_bytes = ( 5uLL * sizeof( uint32_t ) ) + ( 5uLL * sizeof( uint16_t ) ) + ( 5uLL * sizeof( int8_t ) );
+        CHECK_EQ( t, csr.memory_bytes(), expect_bytes );
+
+        const std::vector<uint32_t> spikes = { 0u, 1u, 2u };
+        std::vector<double> out_fp64( 4u, -999.0 );
+        CHECK( t, csr.accumulate_for_spikes_fp64( spikes, out_fp64 ).ok() );
+
+        // Exact 0 ULP FP64 oracle check
+        std::vector<double> ref_fp64( 4u, 0.0 );
+        const int8_t* const w_ptr = csr.weights_i8_data();
+        const uint16_t* const d_ptr = csr.dst_local_data();
+        const uint32_t* const rp = csr.row_ptr_data();
+        for ( const uint32_t pre : spikes )
+        {
+            for ( uint32_t e = rp[ pre ]; e < rp[ pre + 1u ]; ++e )
+            {
+                ref_fp64[ d_ptr[ e ] ] += static_cast<double>( w_ptr[ e ] ) * static_cast<double>( scale_pa );
+            }
+        }
+        for ( size_t i = 0u; i < 4u; ++i )
+        {
+            CHECK( t, std::isfinite( out_fp64[ i ] ) );
+            CHECK_EQ( t, std::memcmp( &out_fp64[ i ], &ref_fp64[ i ], sizeof( double ) ), 0 );
+        }
+        CHECK( t, out_fp64[ 2u ] == 18.5 );
+        CHECK( t, out_fp64[ 3u ] == 1.25 );
+
+        // SpectralRadiusGate::evaluate_compact_csr MUST accept CompactCsrFormat::Int8U16Col.
+        biocore::SpectralRadiusGate gate{};
+        CHECK( t, gate.init( 4u ).ok() );
+        biocore::CompactCsrView view{};
+        view.format = biocore::CompactCsrFormat::Int8U16Col;
+        view.n_neurons = 4u;
+        view.scale_pa = scale_pa;
+        view.row_ptr = csr.row_ptr_data();
+        view.dst_local = csr.dst_local_data();
+        view.weights_packed = reinterpret_cast<const uint8_t*>( csr.weights_i8_data() );
+        const biocore::SpectralGateConfig gcfg{};
+        biocore::SpectralGateResult gres{};
+        CHECK( t, gate.evaluate_compact_csr( view, gcfg, gres ).ok() );
+        CHECK( t, std::isfinite( gres.rho_est ) && gres.rho_est >= 0.0 );
+    }
+
+    void check_int8_b1_plus_d_300k_budget_and_runtime( TestRun& t )
+    {
+        // Variant B1 + D (6 plastic Int8U16Col + 10 sensory Bin1bU16Col, 300K neurons, 12M EC routes) MUST fit <= 890 MiB.
+        biocore::ModularCortexConfig b1d{};
+        b1d.num_columns = 16u;
+        b1d.neurons_per_col = 18750u;
+        b1d.fanout_per_neuron = 1000u;
+        b1d.ec_modules = biocore::kEcScaleDefaultModules;
+        b1d.ec_fanout = biocore::kEcScaleDefaultFanout;
+        b1d.use_per_column_formats = true;
+        for ( uint32_t c = 0u; c < 16u; ++c )
+        {
+            b1d.col_formats[ c ] =
+                ( c < 10u ) ? biocore::SynapseStorageFormat::Bin1bU16Col : biocore::SynapseStorageFormat::Int8U16Col;
+        }
+        biocore::ModularCortexMemoryBudget b1d_budget{};
+        CHECK( t, biocore::validate_modular_cortex_config( b1d, nullptr, b1d_budget ).ok() );
+        CHECK( t, b1d_budget.total_with_ec_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
+
+        // All-16 Int8U16Col at 300K MUST still fail closed with Errc::NoMemory (> 890 MiB cap).
+        biocore::ModularCortexConfig all_int8 = b1d;
+        all_int8.use_per_column_formats = false;
+        all_int8.syn_format = biocore::SynapseStorageFormat::Int8U16Col;
+        biocore::ModularCortexMemoryBudget fail_budget{};
+        CHECK( t, biocore::validate_modular_cortex_config( all_int8, nullptr, fail_budget ).code() == Errc::NoMemory );
+
+        // Live heterogeneous runtime with Bin1bU16Col + Int4U16Col + Int8U16Col columns
+        biocore::ModularCortexConfig cfg{};
+        cfg.num_columns = 3u;
+        cfg.neurons_per_col = 8u;
+        cfg.fanout_per_neuron = 2u;
+        cfg.ec_modules = 3u;
+        cfg.ec_fanout = 0u;
+        cfg.compact_weight_scale_pa = 0.5f;
+        cfg.use_per_column_formats = true;
+        cfg.col_formats[ 0 ] = biocore::SynapseStorageFormat::Bin1bU16Col;
+        cfg.col_formats[ 1 ] = biocore::SynapseStorageFormat::Int4U16Col;
+        cfg.col_formats[ 2 ] = biocore::SynapseStorageFormat::Int8U16Col;
+
+        std::vector<biocore::AdexTier1Topology> topos( 3u );
+        for ( uint32_t c = 0u; c < 3u; ++c )
+        {
+            topos[ c ].n_neurons = 8u;
+            topos[ c ].csr_row_ptr = { 0u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u };
+            const uint32_t w_q = static_cast<uint32_t>( std::lround( 30.0f * biocore::kAdexQScale ) );
+            topos[ c ].csr_syn_packed = { 1u | ( ( w_q & biocore::kAdexSynWqMask ) << biocore::kAdexSynWqShift ) };
+        }
+        const std::vector<uint32_t> ec_rp( 25u, 0u );
+        const std::vector<uint64_t> ec_ent{};
+
+        biocore::ModularCortexEngine eng{};
+        CHECK( t, eng.init( cfg, topos, ec_rp, ec_ent, nullptr ).ok() );
+        CHECK( t, eng.column_format( 2u ) == biocore::SynapseStorageFormat::Int8U16Col );
+
+        const biocore::AdexTier1StepConfig scfg{};
+        int32_t col2_n1_peak_i = 0;
+        for ( uint32_t tick = 0u; tick < 12u; ++tick )
+        {
+            if ( tick < 4u )
+            {
+                CHECK( t, eng.inject_column_current_pa( 2u, 0u, 2500.0f ).ok() );
+            }
+            biocore::ModularCortexStepMetrics m{};
+            CHECK( t, eng.step( scfg, m ).ok() );
+            const int32_t cur_i = eng.column_core( 2u )->hot_i()[ 1u ];
+            if ( cur_i > col2_n1_peak_i )
+            {
+                col2_n1_peak_i = cur_i;
+            }
+        }
+        CHECK( t, col2_n1_peak_i > 5000 );
+    }
+
+    struct StreamingProviderState
+    {
+        uint32_t call_count = 0u;
+        int32_t fail_at_col = -1;
+        int32_t mismatch_n_at_col = -1;
+        bool saw_dirty_out_topo = false;
+        std::vector<uint32_t> seen_col_ids;
+        std::vector<uint32_t> seen_col_neurons;
+        std::vector<biocore::SynapseStorageFormat> seen_col_formats;
+    };
+
+    struct StreamingProviderCtx
+    {
+        StreamingProviderState* state = nullptr;
+    };
+
+    Status streaming_chain_provider( const uint32_t col_id, const uint32_t col_neurons,
+                                     const biocore::SynapseStorageFormat col_format,
+                                     biocore::AdexTier1Topology& out_topo,
+                                     const void* const ctx ) noexcept
+    {
+        const auto* const wrap = static_cast<const StreamingProviderCtx*>( ctx );
+        StreamingProviderState* const st = ( wrap != nullptr ) ? wrap->state : nullptr;
+        if ( st == nullptr )
+        {
+            return Status( Errc::Invalid, "null provider ctx" );
+        }
+        if ( out_topo.n_neurons != 0u || !out_topo.csr_row_ptr.empty() ||
+             !out_topo.csr_syn_packed.empty() )
+        {
+            st->saw_dirty_out_topo = true;
+        }
+        ++st->call_count;
+        try
+        {
+            st->seen_col_ids.push_back( col_id );
+            st->seen_col_neurons.push_back( col_neurons );
+            st->seen_col_formats.push_back( col_format );
+        }
+        catch ( const std::bad_alloc& )
+        {
+            return Status( Errc::NoMemory, "test provider alloc failed" );
+        }
+        if ( st->fail_at_col >= 0 && col_id == static_cast<uint32_t>( st->fail_at_col ) )
+        {
+            return Status( Errc::NoMemory, "injected streaming provider failure" );
+        }
+        const uint32_t topo_n =
+            ( st->mismatch_n_at_col >= 0 &&
+              col_id == static_cast<uint32_t>( st->mismatch_n_at_col ) )
+                ? ( col_neurons + 1u )
+                : col_neurons;
+        const float w_pa = ( col_format == biocore::SynapseStorageFormat::Bin1bU16Col ) ? 10.0f : 30.0f;
+        out_topo = make_chain_topology( topo_n, w_pa, false );
+        return Status{};
+    }
+
+    biocore::ModularCortexConfig make_streaming_test_cfg( const bool use_int8_plastic ) noexcept
+    {
+        biocore::ModularCortexConfig cfg{};
+        cfg.num_columns = 16u;
+        cfg.neurons_per_col = 16u;
+        cfg.fanout_per_neuron = 1u;
+        cfg.ec_modules = 32u;
+        cfg.ec_fanout = 2u;
+        cfg.compact_weight_scale_pa = 10.0f;
+        cfg.syn_format = biocore::SynapseStorageFormat::Bin1bU16Col;
+        cfg.use_per_column_formats = true;
+        const biocore::SynapseStorageFormat plastic_fmt =
+            use_int8_plastic ? biocore::SynapseStorageFormat::Int8U16Col
+                             : biocore::SynapseStorageFormat::Int4U16Col;
+        for ( uint32_t c = 0u; c < 16u; ++c )
+        {
+            cfg.col_neurons[ c ] = 16u + ( c % 4u ) * 4u;
+            const bool is_plastic = ( c >= 4u && c <= 9u );
+            cfg.col_formats[ c ] = is_plastic ? plastic_fmt
+                                              : biocore::SynapseStorageFormat::Bin1bU16Col;
+        }
+        return cfg;
+    }
+
+    void check_streaming_parity_for_cfg( TestRun& t, const biocore::ModularCortexConfig& cfg )
+    {
+        std::vector<biocore::AdexTier1Topology> topos;
+        uint32_t total_n = 0u;
+        for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+        {
+            const uint32_t n = biocore::resolve_column_neurons( cfg, c );
+            const auto fmt = biocore::resolve_column_format( cfg, c );
+            const float w_pa = ( fmt == biocore::SynapseStorageFormat::Bin1bU16Col ) ? 10.0f : 30.0f;
+            topos.push_back( make_chain_topology( n, w_pa, false ) );
+            total_n += n;
+        }
+
+        std::vector<uint32_t> ec_row_ptr( static_cast<size_t>( total_n ) + 1u, 0u );
+        std::vector<uint64_t> ec_entries;
+        const uint8_t flags = biocore::make_ec_tag_flags(
+            true, true, true, biocore::EcRouteDirection::Feedforward,
+            biocore::EcRouteTractClass::RichClub );
+        ec_entries.push_back( biocore::pack_ec_route64(
+            biocore::EcRouteFields( 2u, 5u, 2u, flags, 512, 7u ) ) );
+        ec_entries.push_back( biocore::pack_ec_route64(
+            biocore::EcRouteFields( 3u, 11u, 1u, flags, -256, 12u ) ) );
+        for ( size_t i = 1u; i < ec_row_ptr.size(); ++i )
+        {
+            ec_row_ptr[ i ] = static_cast<uint32_t>( ec_entries.size() );
+        }
+
+        biocore::ModularCortexEngine eng_legacy{};
+        CHECK( t, eng_legacy.init( cfg, topos, ec_row_ptr, ec_entries, nullptr ).ok() );
+
+        std::vector<uint32_t> ec_row_ptr_io = ec_row_ptr;
+        std::vector<uint64_t> ec_entries_io = ec_entries;
+        const uint32_t* const orig_row_ptr = ec_row_ptr_io.data();
+        const uint64_t* const orig_entries_ptr = ec_entries_io.data();
+
+        StreamingProviderState pstate{};
+        const StreamingProviderCtx pstate_ctx{ &pstate };
+        biocore::ModularCortexEngine eng_stream{};
+        CHECK( t, eng_stream.init_streaming( cfg, &streaming_chain_provider, &pstate_ctx,
+                                             ec_row_ptr_io, ec_entries_io, nullptr )
+                      .ok() );
+
+        CHECK_EQ( t, pstate.call_count, 16u );
+        CHECK( t, !pstate.saw_dirty_out_topo );
+        for ( uint32_t c = 0u; c < 16u; ++c )
+        {
+            CHECK_EQ( t, pstate.seen_col_ids[ c ], c );
+            CHECK_EQ( t, pstate.seen_col_neurons[ c ], cfg.col_neurons[ c ] );
+            CHECK( t, pstate.seen_col_formats[ c ] == cfg.col_formats[ c ] );
+        }
+        CHECK( t, eng_stream.ec_row_ptr_data() == orig_row_ptr );
+        CHECK( t, eng_stream.ec_entries_data() == orig_entries_ptr );
+        CHECK( t, ec_row_ptr_io.empty() );
+        CHECK( t, ec_entries_io.empty() );
+        CHECK( t, eng_stream.allocated_csr_bytes() > 0uLL );
+        CHECK( t, eng_stream.allocated_ec_bytes() > 0uLL );
+        CHECK( t, eng_stream.allocated_delay_ring_bytes() > 0uLL );
+
+        const biocore::AdexTier1StepConfig scfg{};
+        for ( uint32_t tick = 0u; tick < 20u; ++tick )
+        {
+            if ( tick < 6u )
+            {
+                CHECK( t, eng_legacy.inject_column_current_pa( 0u, 0u, 2500.0f ).ok() );
+                CHECK( t, eng_stream.inject_column_current_pa( 0u, 0u, 2500.0f ).ok() );
+                CHECK( t, eng_legacy.inject_column_current_pa( 6u, 0u, 2500.0f ).ok() );
+                CHECK( t, eng_stream.inject_column_current_pa( 6u, 0u, 2500.0f ).ok() );
+            }
+            biocore::ModularCortexStepMetrics m_leg{};
+            biocore::ModularCortexStepMetrics m_str{};
+            CHECK( t, eng_legacy.step( scfg, m_leg ).ok() );
+            CHECK( t, eng_stream.step( scfg, m_str ).ok() );
+            CHECK_EQ( t, m_str.total_spikes, m_leg.total_spikes );
+            CHECK_EQ( t, m_str.total_active_neurons, m_leg.total_active_neurons );
+            CHECK_EQ( t, m_str.ec_routes_dispatched, m_leg.ec_routes_dispatched );
+            CHECK_EQ( t, m_str.ec_routes_delivered, m_leg.ec_routes_delivered );
+            CHECK_EQ( t, m_str.dirty_modules_marked, m_leg.dirty_modules_marked );
+            CHECK_EQ( t, m_str.sat_flag_or, m_leg.sat_flag_or );
+        }
+        for ( uint32_t c = 0u; c < 16u; ++c )
+        {
+            const uint32_t n = eng_legacy.column_neurons( c );
+            for ( uint32_t i = 0u; i < n; ++i )
+            {
+                CHECK_EQ( t, eng_stream.column_core( c )->hot_vw()[ i ],
+                          eng_legacy.column_core( c )->hot_vw()[ i ] );
+                CHECK_EQ( t, eng_stream.column_core( c )->hot_i()[ i ],
+                          eng_legacy.column_core( c )->hot_i()[ i ] );
+            }
+        }
+    }
+
+    void check_streaming_init_bit_exact_parity_and_zero_copy_ec( TestRun& t )
+    {
+        check_streaming_parity_for_cfg( t, make_streaming_test_cfg( false ) );
+        check_streaming_parity_for_cfg( t, make_streaming_test_cfg( true ) );
+    }
+
+    void check_streaming_init_fail_closed_and_atomic_zero_mutation( TestRun& t )
+    {
+        const biocore::ModularCortexConfig cfg = make_streaming_test_cfg( true );
+        uint32_t total_n = 0u;
+        for ( uint32_t c = 0u; c < cfg.num_columns; ++c )
+        {
+            total_n += biocore::resolve_column_neurons( cfg, c );
+        }
+
+        std::vector<uint32_t> empty_rp;
+        std::vector<uint64_t> empty_ent;
+        StreamingProviderState ok_state{};
+        const StreamingProviderCtx ok_state_ctx{ &ok_state };
+        biocore::ModularCortexEngine eng{};
+        CHECK( t, eng.init_streaming( cfg, &streaming_chain_provider, &ok_state_ctx, empty_rp,
+                                      empty_ent, nullptr )
+                      .ok() );
+        CHECK_EQ( t, eng.init_generation(), 1uLL );
+        CHECK( t, eng.ec_row_ptr_data() != nullptr );
+        CHECK( t, eng.ec_entries_data() == nullptr );
+
+        std::vector<uint32_t> ec_rp( static_cast<size_t>( total_n ) + 1u, 0u );
+        std::vector<uint64_t> ec_ent = {
+            biocore::pack_ec_route64( biocore::EcRouteFields( 1u, 2u, 1u, 0u, 64, 0u ) ),
+        };
+        for ( size_t i = 1u; i < ec_rp.size(); ++i )
+        {
+            ec_rp[ i ] = 1u;
+        }
+        const uint32_t* const rp_ptr = ec_rp.data();
+        const uint64_t* const ent_ptr = ec_ent.data();
+
+        CHECK( t, !eng.init_streaming( cfg, nullptr, nullptr, ec_rp, ec_ent, nullptr ).ok() );
+        CHECK_EQ( t, eng.init_generation(), 1uLL );
+        CHECK( t, ec_rp.data() == rp_ptr && ec_ent.data() == ent_ptr );
+
+        std::vector<uint32_t> bad_rp = { 0u, 1u };
+        StreamingProviderState fast_fail_state{};
+        const StreamingProviderCtx fast_fail_state_ctx{ &fast_fail_state };
+        CHECK( t, !eng.init_streaming( cfg, &streaming_chain_provider, &fast_fail_state_ctx, bad_rp,
+                                       ec_ent, nullptr )
+                       .ok() );
+        CHECK_EQ( t, fast_fail_state.call_count, 0u );
+        CHECK_EQ( t, eng.init_generation(), 1uLL );
+        CHECK( t, ec_ent.data() == ent_ptr );
+
+        StreamingProviderState mid_fail_state{};
+        const StreamingProviderCtx mid_fail_state_ctx{ &mid_fail_state };
+        mid_fail_state.fail_at_col = 3;
+        CHECK( t, !eng.init_streaming( cfg, &streaming_chain_provider, &mid_fail_state_ctx, ec_rp,
+                                       ec_ent, nullptr )
+                       .ok() );
+        CHECK_EQ( t, mid_fail_state.call_count, 4u );
+        CHECK_EQ( t, eng.init_generation(), 1uLL );
+        CHECK( t, ec_rp.data() == rp_ptr && ec_ent.data() == ent_ptr );
+        CHECK_EQ( t, ec_ent.size(), 1u );
+
+        StreamingProviderState mismatch_state{};
+        const StreamingProviderCtx mismatch_state_ctx{ &mismatch_state };
+        mismatch_state.mismatch_n_at_col = 2;
+        CHECK( t, !eng.init_streaming( cfg, &streaming_chain_provider, &mismatch_state_ctx, ec_rp,
+                                       ec_ent, nullptr )
+                       .ok() );
+        CHECK_EQ( t, mismatch_state.call_count, 3u );
+        CHECK_EQ( t, eng.init_generation(), 1uLL );
+        CHECK( t, ec_rp.data() == rp_ptr && ec_ent.data() == ent_ptr );
+    }
+
 }  // namespace
 
 void test_modular_cortex_scale( TestRun& t )
@@ -763,4 +1163,8 @@ void test_modular_cortex_scale( TestRun& t )
     check_heterogeneous_columns_engine( t );
     check_sparse_ec_bitset_delivery_and_reset( t );
     check_per_column_format_override_and_fallback( t );
+    check_int8_quant_and_fp64_exact( t );
+    check_int8_b1_plus_d_300k_budget_and_runtime( t );
+    check_streaming_init_bit_exact_parity_and_zero_copy_ec( t );
+    check_streaming_init_fail_closed_and_atomic_zero_mutation( t );
 }

@@ -14,15 +14,18 @@
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <deque>
 #include <vector>
 
 #include "app/bion_checkpoint_worker.hpp"
+#include "app/modular_cortex_runtime.hpp"
 #include "app/memory_index_bridge.hpp"
 #include "app/sleep_activity_detector.hpp"
 #include "biocore/basal_ganglia.hpp"
 #include "biocore/bio_engine.hpp"
 #include "biocore/bion_ab_writer.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
+#include "biocore/retina_temporal_diff.hpp"
 #include "config/config.hpp"
 #include "core/bion_format_v16.hpp"
 #include "core/ipc_contracts.hpp"
@@ -173,6 +176,30 @@ namespace light_ai::app
                                   const float* input_currents_na,
                                   std::size_t count ) noexcept;
 
+        // PR-INT-07: Zero-alloc RetinaTemporalDiff Y8 feed and FOA corollary discharge wiring.
+        // Calling notify_foa_corollary_discharge() immediately invalidates temporal history and
+        // suppresses cross-modal binding for the 3-frame notch settle window until settled() == true.
+        void notify_foa_corollary_discharge() noexcept;
+        Status feed_retina_y8_frame( uint64_t capture_mono_ns,
+                                     const uint8_t* y8,
+                                     const biocore::RetinaGeometry& geo ) noexcept;
+        bool retina_temporal_settled() const noexcept
+        {
+            return ( foa_cd_state_.load( std::memory_order_acquire ) & 1uLL ) != 0uLL;
+        }
+        bool crossmodal_binding_allowed() const noexcept
+        {
+            return initialized_ && ( ( foa_cd_state_.load( std::memory_order_acquire ) & 1uLL ) != 0uLL );
+        }
+        uint64_t foa_corollary_discharge_events() const noexcept
+        {
+            return foa_cd_events_.load( std::memory_order_acquire );
+        }
+        uint64_t retina_y8_frames_processed() const noexcept
+        {
+            return retina_y8_frames_.load( std::memory_order_acquire );
+        }
+
         // Lock-free, zero-heap thermal governor handoff from Pipeline::poll_thermal_if_due().
         void note_thermal_action( const core::ThermalAction& action,
                                   const core::ThermalSample& sample ) noexcept;
@@ -199,6 +226,22 @@ namespace light_ai::app
         bool initialized() const noexcept { return initialized_; }
         bool running() const noexcept { return running_.load( std::memory_order_acquire ); }
         bool faulted() const noexcept { return faulted_.load( std::memory_order_acquire ); }
+        bool modular_cortex_ready() const noexcept
+        {
+            return !modular_rt_.empty() && modular_rt_[0].ready();
+        }
+        ModularCortexBudgetReport modular_cortex_budget() const noexcept
+        {
+            return modular_rt_.empty() ? ModularCortexBudgetReport {} : modular_rt_[0].budget();
+        }
+        uint64_t modular_cortex_steps_completed() const noexcept
+        {
+            return modular_steps_completed_.load( std::memory_order_acquire );
+        }
+        uint32_t modular_cortex_last_spikes() const noexcept
+        {
+            return modular_last_spikes_.load( std::memory_order_acquire );
+        }
         bool wall_clock_synced() const noexcept { return wall_clock_synced_.load( std::memory_order_acquire ); }
         bool sleep_deferred_rtc() const noexcept { return sleep_deferred_rtc_.load( std::memory_order_acquire ); }
 
@@ -350,6 +393,7 @@ namespace light_ai::app
         Status arm_fresh_backend_state();
         Status load_or_arm_backend_state( bool& out_has_horizon, bion::BionHorizonContract& out_horizon );
         Status init_backend_and_engine();
+        Status init_modular_cortex_if_enabled() noexcept;
         void reset_runtime_state( uint64_t t_init ) noexcept;
         void reset_remap_guard_and_rate_state() noexcept;
         float step_bio_once( const biocore::FastStepConfig& step_cfg,
@@ -436,6 +480,7 @@ namespace light_ai::app
         const Log& log_;
         biocore::CpuNeonFp64Backend backend_ {};
         biocore::BioEngine engine_ {};
+        std::deque<ModularCortexRuntime> modular_rt_ {};
         biocore::BionAbWriter ab_writer_;
         BionExportHookFn test_ckpt_export_fn_ = nullptr;
         void* test_ckpt_export_ctx_ = nullptr;
@@ -450,6 +495,14 @@ namespace light_ai::app
         std::array<uint32_t, 3> tier1_section_flags_ {};
         ipc::SeqlockBox<VisionTelemetryInput> vision_box_ {};
         ipc::SeqlockBox<SensorySpikePayload> spike_box_ {};
+        biocore::RetinaTemporalDiff retina_tdiff_ {};
+        std::array<float, kMaxSensorySpikes> retina_cur_scratch_ {};
+        std::array<uint16_t, kMaxSensorySpikes> retina_idx_scratch_ {};
+        std::array<float, kMaxSensorySpikes> retina_val_scratch_ {};
+        std::atomic<uint64_t> foa_cd_state_ { 0uLL };  // bit 0 = settled, bits [63:1] = cd_epoch
+        std::atomic<uint64_t> foa_cd_events_ { 0uLL };
+        uint64_t retina_last_cd_epoch_ = 0uLL;
+        std::atomic<uint64_t> retina_y8_frames_ { 0uLL };
         ipc::SeqlockBox<ThermalRuntimeInput> thermal_box_ {};
         ipc::SeqlockBox<BgArbiterRuntimeInput> bg_arbiter_box_ {};
         ipc::SeqlockBox<SbfCommandInput> sbf_cmd_box_ {};
@@ -462,6 +515,8 @@ namespace light_ai::app
         std::atomic<bool> local_stop_ { false };
         std::atomic<bool> running_ { false };
         std::atomic<bool> faulted_ { false };
+        std::atomic<uint64_t> modular_steps_completed_ { 0uLL };
+        std::atomic<uint32_t> modular_last_spikes_ { 0u };
         std::atomic<bool> wall_clock_synced_ { false };
         std::atomic<bool> sleep_deferred_rtc_ { true };
         std::atomic<uint8_t> thermal_level_ { 0u };

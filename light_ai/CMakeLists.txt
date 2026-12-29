@@ -156,6 +156,7 @@ add_executable(light_ai
     src/app/preprocessor.cpp
     src/app/analytics_stage.cpp
     src/app/bio_runtime_stage.cpp
+    src/app/modular_cortex_runtime.cpp
     src/app/bion_checkpoint_worker.cpp
     src/app/memory_index_bridge.cpp
     src/app/stream_output.cpp
@@ -304,6 +305,17 @@ add_executable(ec_calib_bench
 target_include_directories(ec_calib_bench PRIVATE include)
 target_link_libraries(ec_calib_bench PRIVATE light_ai::biocore_cpu)
 target_compile_options(ec_calib_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+add_executable(ps01_calib_bench
+    tools/ps01_calib_bench.cpp
+    src/app/ps01_dg_ca3_bench.cpp
+    src/core/audit_log.cpp
+    src/core/crc32c.cpp
+    src/core/status.cpp
+)
+target_include_directories(ps01_calib_bench PRIVATE include)
+target_link_libraries(ps01_calib_bench PRIVATE light_ai::biocore_cpu)
+target_compile_options(ps01_calib_bench PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
 
 add_executable(vision_closed_loop_bench
     tools/vision_closed_loop_bench.cpp
@@ -577,6 +589,7 @@ add_executable(light-ai-voice
     src/audio/mel_frontend.cpp
     src/audio/voice_npu_stage.cpp
     src/audio/fast_predictor_ipc.cpp
+    src/audio/fast_predictor_head.cpp
     src/audio/voice_rknn_backend.cpp
     src/audio/alsa_capture.cpp
     src/audio/alsa_playback.cpp

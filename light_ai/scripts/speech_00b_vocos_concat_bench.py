@@ -49,12 +49,14 @@ import numpy as np
 SEED_EXPERIMENT_B = 0x3333333333333333
 VOCOS_CONTEXT_FRAMES = 27
 VOCOS_CHUNK_N = 16
-MIN_WORDS = 10
+MIN_WORDS = 60
 # The F0 jump is judged only when it was measurable (voiced donor seam) in at least this share of the words.
 MIN_VOICED_WORD_FRACTION = 0.5
 
-# Pre-registered Experiment B criteria (speech_opyty_neona.md + Entry 096 + Entry 104).
-PASS_PESQ_WB_MIN = 2.80
+PASS_WHOLE_REF_PESQ_WB_MIN = 3.00
+PASS_WHOLE_REF_LSD_DB_MAX = 2.00
+
+PASS_PESQ_WB_MIN = 3.00
 PASS_R_MEL_MAX = 1.80
 PASS_DF0_SEMITONES_MAX = 1.50
 PASS_LSD_DB_MAX = 2.50
@@ -62,6 +64,13 @@ PASS_LSD_DB_MAX = 2.50
 KILL_PESQ_WB_MAX = 2.20
 KILL_R_MEL_MIN = 2.50
 KILL_DF0_SEMITONES_MIN = 3.00
+
+PASS_INTELLIGIBILITY_MIN = 0.80
+PASS_INTELLIGIBILITY_MAX_DROP_PP = 10.0
+KILL_DIRECT_SPLICE_INTELLIGIBILITY_MIN = 0.80
+MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY = 0.90
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ASR_RESPONSE_MODES = ("whole_ref", "direct_splice", "hard_concat", "xfade_2", "xfade_4")
 
 F0_MIN_HZ = 75.0
 F0_MAX_HZ = 450.0
@@ -111,6 +120,7 @@ class WordSpec:
     word_id: str
     ref_wav: Path
     units: tuple[UnitSpec, ...]
+    word_ru: str | None = None
 
 
 def read_wav_24k_mono(wav_path: Path) -> np.ndarray:
@@ -488,6 +498,32 @@ def compute_lsd_db(ref_pcm: np.ndarray, cand_pcm: np.ndarray) -> float:
     return float(np.mean(frame_rms_db))
 
 
+_MEL_HZ = 700.0 * (10.0 ** (np.linspace(0.0, 2595.0 * np.log10(1.0 + SAMPLE_RATE_HZ / 1400.0), MEL_BINS + 2)[1:-1] / 2595.0) - 1.0)
+_MEL_0_8K, _MEL_8_12K = _MEL_HZ < 8000.0, _MEL_HZ >= 8000.0
+
+
+def compute_lsd_band_diagnostics(ref_pcm: np.ndarray, cand_pcm: np.ndarray, active_rms_floor: float = 1e-3) -> dict[str, float | int]:
+    """Per-band (0-8 vs 8-12 kHz) and centered-mask active-frame LSD telemetry."""
+    if ref_pcm.ndim != 1 or cand_pcm.ndim != 1 or not ref_pcm.size or not cand_pcm.size:
+        raise BenchError("compute_lsd_band_diagnostics requires non-empty 1D signals")
+    if not (np.all(np.isfinite(ref_pcm)) and np.all(np.isfinite(cand_pcm))):
+        raise BenchError("compute_lsd_band_diagnostics requires finite signals")
+    cand = linear_time_warp_pcm(cand_pcm, ref_pcm.size) if ref_pcm.size != cand_pcm.size else cand_pcm
+    rm, cm = compute_mel100(ref_pcm), compute_mel100(cand)
+    n = min(rm.shape[0], cm.shape[0])
+    d2 = ((rm[:n] - cm[:n]) * (20.0 / math.log(10.0))) ** 2
+    full = np.sqrt(np.mean(d2, axis=1))
+    nfft = int(_VLB1.N_FFT)
+    rp = np.pad(ref_pcm, (nfft // 2, nfft // 2), mode="reflect")
+    am = np.array([
+        (s := rp[i * HOP_LENGTH : i * HOP_LENGTH + nfft]).size > 0 and float(np.sqrt(np.mean(s * s))) >= active_rms_floor
+        for i in range(n)], dtype=bool)
+    return {"lsd_full_db": float(np.mean(full)), "lsd_0_8k_db": float(np.mean(np.sqrt(np.mean(d2[:, _MEL_0_8K], axis=1)))),
+        "lsd_8_12k_db": float(np.mean(np.sqrt(np.mean(d2[:, _MEL_8_12K], axis=1)))),
+        "lsd_active_db": float(np.mean(full[am])) if np.any(am) else float(np.mean(full)),
+        "active_frames": int(np.sum(am)), "total_frames": int(n)}
+
+
 def _default_pesq_wb(ref_24k: np.ndarray, cand_24k: np.ndarray) -> float | None:
     """Optional PESQ-WB (16 kHz) via external pesq package; returns None if unavailable."""
     try:
@@ -558,38 +594,54 @@ def evaluate_pesq_wb_guarded(
     }
 
 
-def classify_experiment_b(
-    r_mel: float,
-    df0_median_st: float | None,
-    lsd_db: float,
-    pesq_wb: float | None,
-) -> str:
-    """Classify Experiment B result strictly by pre-registered criteria (fail-closed on NaN/Inf)."""
-    if not math.isfinite(r_mel) or not math.isfinite(lsd_db):
-        raise BenchError("non-finite r_mel or lsd_db in classify_experiment_b")
-    if df0_median_st is not None and not math.isfinite(df0_median_st):
-        raise BenchError("non-finite df0_median_st in classify_experiment_b")
-    if pesq_wb is not None and not math.isfinite(pesq_wb):
-        raise BenchError("non-finite pesq_wb in classify_experiment_b")
+def _chk01(name: str, v: float | None) -> None:
+    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not (0.0 <= float(v) <= 1.0)):
+        raise BenchError(f"invalid {name}={v} in classify_experiment_b")
 
-    if r_mel > KILL_R_MEL_MIN:
-        return "KILL"
-    if df0_median_st is not None and df0_median_st > KILL_DF0_SEMITONES_MIN:
-        return "KILL"
-    if pesq_wb is not None and pesq_wb < KILL_PESQ_WB_MAX:
-        return "KILL"
 
-    if pesq_wb is None or df0_median_st is None:
-        return "INCOMPLETE"
-
-    if (
-        pesq_wb >= PASS_PESQ_WB_MIN
-        and r_mel <= PASS_R_MEL_MAX
-        and df0_median_st <= PASS_DF0_SEMITONES_MAX
-        and lsd_db <= PASS_LSD_DB_MAX
+def classify_experiment_b_detail(
+    r_mel: float, df0_median_st: float | None, lsd_db: float, pesq_wb: float | None, *, is_whole_ref: bool = False,
+    whole_ref_intelligibility: float | None = None, direct_splice_intelligibility: float | None = None,
+    vocos_splice_intelligibility: float | None = None, require_intelligibility: bool = False,
+) -> dict[str, Any]:
+    """Classify Experiment B v2 with explicit kill attribution (fail-closed on NaN/Inf)."""
+    res = lambda v, a=None, r=None: {"verdict": v, "kill_attribution": a, "kill_reason": r}
+    if not (math.isfinite(r_mel) and math.isfinite(lsd_db)) or any(
+        x is not None and not math.isfinite(x) for x in (df0_median_st, pesq_wb)
     ):
-        return "PASS"
-    return "PARTIAL"
+        raise BenchError("non-finite metric in classify_experiment_b")
+    for k, v in (("whole_ref", whole_ref_intelligibility), ("direct_splice", direct_splice_intelligibility),
+                 ("vocos_splice", vocos_splice_intelligibility)):
+        _chk01(k + "_intelligibility", v)
+    if whole_ref_intelligibility is not None and float(whole_ref_intelligibility) < MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY:
+        return res("INVALID", None, "asr_measurer_whole_ref_below_90pct")
+    vk = (["r_mel_exceeded"] if r_mel > KILL_R_MEL_MIN else []) + (
+        ["df0_seam_exceeded"] if df0_median_st is not None and df0_median_st > KILL_DF0_SEMITONES_MIN else []) + (
+        ["pesq_wb_below_kill"] if pesq_wb is not None and pesq_wb < KILL_PESQ_WB_MAX else [])
+    if (not is_whole_ref and direct_splice_intelligibility is not None
+            and float(direct_splice_intelligibility) < KILL_DIRECT_SPLICE_INTELLIGIBILITY_MIN):
+        t = "direct_splice_intelligibility_below_80pct"
+        return res("KILL", "splice_method_and_vocos", t + "+" + "+".join(vk)) if vk else res("KILL", "splice_method", t)
+    if vk:
+        return res("KILL", "vocos", "+".join(vk))
+    if pesq_wb is None or df0_median_st is None:
+        return res("INCOMPLETE")
+    pmin, lmax = (PASS_WHOLE_REF_PESQ_WB_MIN, PASS_WHOLE_REF_LSD_DB_MAX) if is_whole_ref else (PASS_PESQ_WB_MIN, PASS_LSD_DB_MAX)
+    iv = (whole_ref_intelligibility, direct_splice_intelligibility, vocos_splice_intelligibility)
+    if not is_whole_ref and (require_intelligibility or any(v is not None for v in iv)) and not all(v is not None for v in iv):
+        return res("INCOMPLETE")
+    if not (pesq_wb >= pmin and lsd_db <= lmax and r_mel <= PASS_R_MEL_MAX and df0_median_st <= PASS_DF0_SEMITONES_MAX):
+        return res("PARTIAL")
+    if not is_whole_ref and all(v is not None for v in iv):
+        wr, vs = float(whole_ref_intelligibility), float(vocos_splice_intelligibility)  # type: ignore[arg-type]
+        ok = vs >= PASS_INTELLIGIBILITY_MIN and (wr - vs) * 100.0 <= PASS_INTELLIGIBILITY_MAX_DROP_PP + 1e-9
+        return res("PASS" if ok else "PARTIAL")
+    return res("PASS")
+
+
+def classify_experiment_b(*args: Any, **kwargs: Any) -> str:
+    """Classify Experiment B v2 result strictly by pre-registered criteria."""
+    return str(classify_experiment_b_detail(*args, **kwargs)["verdict"])
 
 
 def _resolve_manifest_wav(base_dir: Path, wav_rel: Any, slot_id: int) -> Path:
@@ -673,7 +725,11 @@ def parse_manifest(manifest_path: Path, min_words: int = MIN_WORDS) -> list[Word
             raise BenchError(
                 f"word '{wid}' has no cross-file donor seam (verified by resolved source_wav)"
             )
-        specs.append(WordSpec(word_id=wid, ref_wav=ref_wav, units=tuple(units)))
+        raw_ru = item.get("word_ru")
+        if raw_ru is not None and (not isinstance(raw_ru, str) or not raw_ru.strip()):
+            raise BenchError(f"invalid word_ru for word '{wid}'")
+        specs.append(WordSpec(word_id=wid, ref_wav=ref_wav, units=tuple(units),
+                              word_ru=raw_ru.strip() if isinstance(raw_ru, str) else None))
     return specs
 
 
@@ -709,6 +765,8 @@ def _require_distinct_measurements(words: list[WordSpec]) -> None:
                 raise BenchError(f"words '{seam_owner[seam]}' and '{w.word_id}' use the same donor seam")
             seam_owner[seam] = w.word_id
 
+
+require_distinct_measurements = _require_distinct_measurements
 
 def _extract_unit_mels_and_halos(
     w: WordSpec,
@@ -754,6 +812,109 @@ def _extract_unit_mels_and_halos(
     return unit_mels, unit_halos
 
 
+def build_direct_splice_oracle_pcm(word: WordSpec, get_wav_and_mel: Callable[[Path], tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+    """Raw 24 kHz PCM direct-splice oracle without vocoder."""
+    slices: list[np.ndarray] = []
+    for idx, u in enumerate(word.units):
+        pcm, mel = get_wav_and_mel(u.source_wav)
+        if u.start_frame < 0 or u.end_frame <= u.start_frame or u.end_frame > mel.shape[0]:
+            raise BenchError(f"word '{word.word_id}' unit #{idx} end_frame {u.end_frame} exceeds mel length {mel.shape[0]}")
+        s0, s1 = min(int(u.start_frame) * HOP_LENGTH, pcm.size), min(int(u.end_frame) * HOP_LENGTH, pcm.size)
+        if s1 <= s0:
+            raise BenchError(f"word '{word.word_id}' unit #{idx} empty PCM slice [{s0}, {s1})")
+        slices.append(pcm[s0:s1])
+    if not slices:
+        raise BenchError(f"word '{word.word_id}' has no units for direct_splice oracle")
+    return np.concatenate(slices).astype(np.float64, copy=False)
+
+
+def _compute_oracle_delta_for_word(ref_pcm: np.ndarray, oracle_pcm: np.ndarray, cand_pcm: np.ndarray, lsd_db: float,
+    pesq_info: dict[str, Any], oracle_lsd_db: float, oracle_pesq_info: dict[str, Any], pesq_align_mode: str,
+    pesq_fn: Callable[[np.ndarray, np.ndarray], float | None] | None) -> dict[str, Any]:
+    tol = HOP_LENGTH if abs(cand_pcm.size - oracle_pcm.size) <= HOP_LENGTH else 0
+    oe, ce, od = align_ref_to_vocos_len(oracle_pcm, cand_pcm, tol)
+    cp, op = pesq_info.get("pesq_wb"), oracle_pesq_info.get("pesq_wb")
+    return {"oracle_len_samples": int(oracle_pcm.size), "oracle_vs_cand_len_delta_samples": int(od),
+        "oracle_lsd_db": float(oracle_lsd_db), "oracle_pesq": oracle_pesq_info,
+        "delta_lsd_db_vs_oracle": float(lsd_db) - float(oracle_lsd_db),
+        "delta_pesq_wb_vs_oracle": (float(cp) - float(op)) if (cp is not None and op is not None) else None,
+        "lsd_db_to_oracle": float(compute_lsd_band_diagnostics(oe, ce)["lsd_active_db"]),
+        "pesq_to_oracle": evaluate_pesq_wb_guarded(oe, ce, align_mode=pesq_align_mode, pesq_fn=pesq_fn),
+        "ref_len_orig": int(ref_pcm.size)}
+
+
+def _summarize_oracle_deltas(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    ods, n = [r["oracle_delta"] for r in rows], len(rows)
+    op = [float(o["oracle_pesq"]["pesq_wb"]) for o in ods if o["oracle_pesq"]["pesq_wb"] is not None]
+    dp = [float(o["delta_pesq_wb_vs_oracle"]) for o in ods if o["delta_pesq_wb_vs_oracle"] is not None]
+    tp = [float(o["pesq_to_oracle"]["pesq_wb"]) for o in ods if o["pesq_to_oracle"]["pesq_wb"] is not None]
+    sk = sum(o["pesq_to_oracle"]["pesq_status"] == "skipped_duration_mismatch" for o in ods)
+    ua = sum(o["pesq_to_oracle"]["pesq_status"] == "pesq_unavailable" for o in ods)
+    m = lambda xs: float(np.mean(xs)) if xs else None
+    return {"oracle_lsd_db_median": float(np.median([o["oracle_lsd_db"] for o in ods])),
+        "oracle_pesq_wb_mean": m(op) if len(op) == n else None, "oracle_pesq_wb_mean_partial": m(op),
+        "oracle_pesq_evaluated_words": len(op), "delta_lsd_db_median": float(np.median([o["delta_lsd_db_vs_oracle"] for o in ods])),
+        "delta_pesq_wb_mean": m(dp) if len(dp) == n else None, "delta_pesq_wb_mean_partial": m(dp),
+        "delta_pesq_evaluated_words": len(dp), "lsd_db_to_oracle_median": float(np.median([o["lsd_db_to_oracle"] for o in ods])),
+        "pesq_wb_to_oracle_mean": m(tp) if (len(tp) == n and not sk and not ua) else None,
+        "pesq_wb_to_oracle_mean_partial": m(tp), "to_oracle_pesq_evaluated_words": len(tp),
+        "to_oracle_pesq_skipped_duration_mismatch": sk, "to_oracle_pesq_unavailable_words": ua}
+
+
+def _normalize_ru_word(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", "", text.strip().casefold().replace("\u0451", "\u0435")).split())
+
+
+def _validate_intelligibility_payload(
+    payload: dict[str, Any] | None, words: Sequence[WordSpec] | None = None,
+) -> tuple[str | None, str | None, float | None, float | None, dict[str, float | None]]:
+    empty: dict[str, float | None] = {m: None for m in ("hard_concat", "xfade_2", "xfade_4")}
+    if payload is None:
+        return None, None, None, None, empty
+    if not isinstance(payload, dict):
+        raise BenchError("intelligibility_scores must be a JSON object")
+    if any(k in payload for k in ("whole_ref", "direct_splice", "vocos_splice")):
+        raise BenchError("pre-computed intelligibility scores are forbidden; supply per-word 'asr_responses'")
+    model, sha, resps = payload.get("asr_measurer_model"), payload.get("asr_measurer_sha256"), payload.get("asr_responses")
+    if not isinstance(model, str) or not model.strip():
+        raise BenchError("intelligibility_scores requires non-empty 'asr_measurer_model'")
+    if not isinstance(sha, str) or SHA256_HEX_RE.fullmatch(sha) is None:
+        raise BenchError("intelligibility_scores requires 64-hex lowercase 'asr_measurer_sha256'")
+    if not isinstance(resps, dict) or not words:
+        raise BenchError("intelligibility_scores requires per-word 'asr_responses' and manifest words")
+    exp = {w.word_id: _normalize_ru_word(w.word_ru or "") for w in words}
+    if any(not v for v in exp.values()):
+        raise BenchError("every manifest word requires non-empty Cyrillic 'word_ru' for ASR intelligibility")
+    wids, sc = set(exp), {}
+    for m in ASR_RESPONSE_MODES:
+        mr = resps.get(m)
+        if not isinstance(mr, dict) or set(mr) != wids or any(not isinstance(mr[k], str) for k in wids):
+            raise BenchError(f"asr_responses['{m}'] must map exact manifest word_id set to string transcripts")
+        sc[m] = sum(_normalize_ru_word(mr[k]) == v for k, v in exp.items()) / float(len(wids))
+    return model.strip(), sha, sc["whole_ref"], sc["direct_splice"], {m: sc[m] for m in empty}
+
+
+def _validate_dnsmos_nisqa_payload(payload: dict[str, Any] | None) -> dict[str, dict[str, float | None]]:
+    keys = ("dnsmos_ovrl_mean", "dnsmos_sig_mean", "dnsmos_bak_mean", "nisqa_mos_mean")
+    out: dict[str, dict[str, float | None]] = {m: {k: None for k in keys} for m in CONCAT_MODES}
+    if payload is None:
+        return out
+    if not isinstance(payload, dict):
+        raise BenchError("dnsmos_nisqa_scores must be a JSON object")
+    for m in CONCAT_MODES:
+        e = payload.get(m)
+        if e is None:
+            continue
+        if not isinstance(e, dict):
+            raise BenchError(f"dnsmos_nisqa_scores['{m}'] must be an object")
+        for k in keys:
+            v = e.get(k)
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    raise BenchError(f"non-finite dnsmos_nisqa_scores['{m}']['{k}']")
+                out[m][k] = float(v)
+    return out
+
 def run_benchmark(
     manifest_path: Path,
     vocoder_fn: Callable[[np.ndarray], np.ndarray],
@@ -761,10 +922,15 @@ def run_benchmark(
     pesq_fn: Callable[[np.ndarray, np.ndarray], float | None] | None = None,
     wav_out_dir: Path | None = None,
     min_words: int = MIN_WORDS,
+    intelligibility_scores: dict[str, Any] | None = None,
+    dnsmos_nisqa_scores: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run all 4 modes (whole_ref, hard_concat, xfade_2, xfade_4) across manifest words."""
     words = parse_manifest(manifest_path, min_words=min_words)
     _require_distinct_measurements(words)
+    (asr_measurer_model, asr_measurer_sha256, intel_whole_ref, intel_direct_splice, intel_vocos_modes,
+        ) = _validate_intelligibility_payload(intelligibility_scores, words)
+    dnsmos_nisqa_by_mode = _validate_dnsmos_nisqa_payload(dnsmos_nisqa_scores)
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     wav_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -783,6 +949,11 @@ def run_benchmark(
             w.units[i - 1].source_wav.resolve() != w.units[i].source_wav.resolve()
             for i in range(1, len(w.units))
         ]
+        oracle_pcm = build_direct_splice_oracle_pcm(w, _get_wav_and_mel)
+        oracle_tol = HOP_LENGTH if abs(ref_pcm.size - oracle_pcm.size) <= HOP_LENGTH else 0
+        ref_o_eval, oracle_eval, _ = align_ref_to_vocos_len(ref_pcm, oracle_pcm, oracle_tol)
+        oracle_lsd_db = float(compute_lsd_band_diagnostics(ref_o_eval, oracle_eval)["lsd_active_db"])
+        oracle_pesq_info = evaluate_pesq_wb_guarded(ref_o_eval, oracle_eval, align_mode=pesq_align_mode, pesq_fn=pesq_fn)
 
         for mode in CONCAT_MODES:
             ov = mode_overlap[mode]
@@ -831,7 +1002,8 @@ def run_benchmark(
                     compute_seam_f0_jump_semitones(cand_eval, self_seams) if self_seams else None
                 )
 
-            lsd_db = compute_lsd_db(ref_eval, cand_eval)
+            lsd_band_diag = compute_lsd_band_diagnostics(ref_eval, cand_eval)
+            lsd_db = float(lsd_band_diag["lsd_active_db"])
             lsd_aligned = bool(ref_eval.size != cand_eval.size)
             pesq_info = evaluate_pesq_wb_guarded(
                 ref_eval, cand_eval, align_mode=pesq_align_mode, pesq_fn=pesq_fn
@@ -863,8 +1035,12 @@ def run_benchmark(
                     "f0_seam_donor": f0_donor,
                     "f0_seam_self": f0_self,
                     "lsd_db": lsd_db,
+                    "lsd_band_diagnostics": lsd_band_diag,
                     "lsd_aligned": lsd_aligned,
                     "pesq": pesq_info,
+                    "oracle_delta": _compute_oracle_delta_for_word(ref_pcm=ref_pcm, oracle_pcm=oracle_pcm,
+                        cand_pcm=cand_pcm, lsd_db=lsd_db, pesq_info=pesq_info, oracle_lsd_db=oracle_lsd_db,
+                        oracle_pesq_info=oracle_pesq_info, pesq_align_mode=pesq_align_mode, pesq_fn=pesq_fn,),
                     "wav_sha256": wav_sha,
                 }
             )
@@ -881,6 +1057,9 @@ def run_benchmark(
         r_mels_donor = [r["r_mel_donor"] for r in rows]
         r_mels_self = [r["r_mel_self"] for r in rows if r["r_mel_self"] is not None]
         lsds = [r["lsd_db"] for r in rows]
+        lsds_0_8k = [float(r["lsd_band_diagnostics"]["lsd_0_8k_db"]) for r in rows]
+        lsds_8_12k = [float(r["lsd_band_diagnostics"]["lsd_8_12k_db"]) for r in rows]
+        lsds_active = [float(r["lsd_band_diagnostics"]["lsd_active_db"]) for r in rows]
         f0_meds_donor = [
             r["f0_seam_donor"]["median_st"]
             for r in rows
@@ -911,12 +1090,28 @@ def run_benchmark(
         p95_f0 = float(np.max(f0_p95s_donor)) if f0_covered and f0_p95s_donor else None
         med_f0_self = float(np.median(f0_meds_self)) if f0_meds_self else None
 
-        # Entry 096 fail-closed: only full 100% word PESQ coverage can earn PASS.
         full_pesq_coverage = len(pesqs) == len(rows) and skipped_dur == 0 and pesq_unavail == 0
         mean_pesq_full = float(np.mean(pesqs)) if full_pesq_coverage else None
         mean_pesq_partial = float(np.mean(pesqs)) if pesqs else None
-        raw_verdict = classify_experiment_b(med_r_mel, med_f0, med_lsd, mean_pesq_full)
+        oracle_summary = _summarize_oracle_deltas(rows)
 
+        if mode == "whole_ref":
+            cls_detail = classify_experiment_b_detail(
+                med_r_mel, med_f0, med_lsd, mean_pesq_full, is_whole_ref=True, whole_ref_intelligibility=intel_whole_ref
+            )
+            intel_block: dict[str, Any] = {"whole_ref": intel_whole_ref, "direct_splice": intel_direct_splice,
+                "vocos_splice": None, "drop_from_whole_ref_pp": None,}
+        else:
+            vocos_intel = intel_vocos_modes[mode]
+            drop_pp = ((intel_whole_ref - vocos_intel) * 100.0 if (intel_whole_ref is not None and vocos_intel is not None) else None)
+            cls_detail = classify_experiment_b_detail(med_r_mel, med_f0, oracle_summary["lsd_db_to_oracle_median"],
+                oracle_summary["pesq_wb_to_oracle_mean"], is_whole_ref=False, whole_ref_intelligibility=intel_whole_ref,
+                direct_splice_intelligibility=intel_direct_splice, vocos_splice_intelligibility=vocos_intel,
+                require_intelligibility=True,)
+            intel_block = {"whole_ref": intel_whole_ref, "direct_splice": intel_direct_splice, "vocos_splice": vocos_intel,
+                "drop_from_whole_ref_pp": drop_pp,}
+
+        raw_verdict = str(cls_detail["verdict"])
         summary_modes[mode] = {
             "n_words": len(rows),
             "donor_seam_count": donor_seam_total,
@@ -930,28 +1125,44 @@ def run_benchmark(
             "df0_seam_p95_max_st": p95_f0,
             "df0_voiced_words": len(f0_meds_donor) if mode != "whole_ref" else None,
             "lsd_db_median": med_lsd,
+            "lsd_0_8k_db_median": float(np.median(lsds_0_8k)),
+            "lsd_8_12k_db_median": float(np.median(lsds_8_12k)),
+            "lsd_active_db_median": float(np.median(lsds_active)),
+            "vocos_mel_padding": "center",
             "pesq_wb_mean": mean_pesq_full,
             "pesq_wb_mean_partial": mean_pesq_partial,
             "pesq_evaluated_words": len(pesqs),
             "pesq_skipped_duration_mismatch": skipped_dur,
             "pesq_unavailable_words": pesq_unavail,
+            "oracle_delta_summary": oracle_summary,
+            "intelligibility": intel_block,
+            "dnsmos_nisqa": dnsmos_nisqa_by_mode[mode],
             "raw_verdict": raw_verdict,
             "verdict": raw_verdict,
+            "kill_attribution": cls_detail["kill_attribution"],
+            "kill_reason": cls_detail["kill_reason"],
             "invalid_reason": None,
             "words": rows,
         }
 
     # B3: whole_ref is a mandatory prerequisite validity control.
     whole_ref_verdict = summary_modes["whole_ref"]["verdict"]
-    whole_ref_valid = whole_ref_verdict == "PASS"
+    asr_measurer_invalid = (
+        intel_whole_ref is not None and intel_whole_ref < MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY
+    )
+    whole_ref_valid = (whole_ref_verdict == "PASS") and (not asr_measurer_invalid)
     if not whole_ref_valid:
-        reason = f"whole_ref_failed:{whole_ref_verdict}"
-        for mode in ("hard_concat", "xfade_2", "xfade_4"):
+        reason = "asr_measurer_whole_ref_below_90pct" if asr_measurer_invalid else f"whole_ref_failed:{whole_ref_verdict}"
+        for mode in (CONCAT_MODES if asr_measurer_invalid else ("hard_concat", "xfade_2", "xfade_4")):
             summary_modes[mode]["verdict"] = "INVALID"
             summary_modes[mode]["invalid_reason"] = reason
+            if asr_measurer_invalid:
+                summary_modes[mode]["kill_attribution"] = None
+                summary_modes[mode]["kill_reason"] = None
 
     return {
         "experiment": "PR-SPEECH-00b",
+        "criterion_version": "v2",
         "seed": f"0x{SEED_EXPERIMENT_B:016x}",
         "manifest_sha256": manifest_sha256,
         "sample_rate_hz": SAMPLE_RATE_HZ,
@@ -959,8 +1170,13 @@ def run_benchmark(
         "vocos_chunk_n": VOCOS_CHUNK_N,
         "pesq_align_mode": pesq_align_mode,
         "whole_ref_valid": whole_ref_valid,
+        "asr_measurer_model": asr_measurer_model,
+        "asr_measurer_sha256": asr_measurer_sha256,
         "criteria": {
+            "min_words": MIN_WORDS,
             "min_voiced_word_fraction": MIN_VOICED_WORD_FRACTION,
+            "pass_whole_ref_pesq_wb_min": PASS_WHOLE_REF_PESQ_WB_MIN,
+            "pass_whole_ref_lsd_db_max": PASS_WHOLE_REF_LSD_DB_MAX,
             "pass_pesq_wb_min": PASS_PESQ_WB_MIN,
             "pass_r_mel_max": PASS_R_MEL_MAX,
             "pass_df0_semitones_max": PASS_DF0_SEMITONES_MAX,
@@ -968,6 +1184,13 @@ def run_benchmark(
             "kill_pesq_wb_max": KILL_PESQ_WB_MAX,
             "kill_r_mel_min": KILL_R_MEL_MIN,
             "kill_df0_semitones_min": KILL_DF0_SEMITONES_MIN,
+            "pass_intelligibility_min": PASS_INTELLIGIBILITY_MIN,
+            "pass_intelligibility_max_drop_pp": PASS_INTELLIGIBILITY_MAX_DROP_PP,
+            "kill_direct_splice_intelligibility_min": KILL_DIRECT_SPLICE_INTELLIGIBILITY_MIN,
+            "min_asr_measurer_whole_ref_intelligibility": MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY,
+            "informational_only_fields": [
+                "delta_pesq_wb_mean", "delta_lsd_db_median", "dnsmos_nisqa", "lsd_0_8k_db_median", "lsd_8_12k_db_median",
+            ],
         },
         "modes": summary_modes,
     }
@@ -1018,6 +1241,7 @@ def run_self_check() -> dict[str, Any]:
                         "words": [
                             {
                                 "word_id": f"sc_w{i}",
+                                "word_ru": ("\u0411\u0430\u0437\u0430", "\u0412\u043e\u0434\u0430")[i],
                                 "ref_wav": ref_names[i],
                                 "units": [
                                     {"source_wav": ref_names[i], "start_frame": 0, "end_frame": mid},
@@ -1064,14 +1288,18 @@ def run_self_check() -> dict[str, Any]:
             lsd = compute_lsd_db(a, b)
             return max(1.0, min(4.5, 4.2 - 0.5 * lsd))
 
-        pos_rep = run_benchmark(
-            pos_mp, vocoder_fn=_good_vocoder, pesq_fn=_proxy_pesq, min_words=2
-        )
-        neg_rep = run_benchmark(
-            neg_mp, vocoder_fn=_neg_vocoder, pesq_fn=_proxy_pesq, min_words=2
-        )
-        inv_rep = run_benchmark(
-            pos_mp, vocoder_fn=_bad_vocoder, pesq_fn=_proxy_pesq, min_words=2
+        sc_ok = {"sc_w0": "\u0411\u0430\u0437\u0430", "sc_w1": "\u0412\u043e\u0434\u0430"}
+        sc_bad = {"sc_w0": "\u0448\u0443\u043c", "sc_w1": "\u0448\u0443\u043c"}
+        sc_intel_pass = {"asr_measurer_model": "self_check_synthetic_measurer", "asr_measurer_sha256": "0" * 64,
+            "asr_responses": {m: sc_ok for m in ASR_RESPONSE_MODES}}
+        sc_intel_splice_kill = {"asr_measurer_model": "self_check_synthetic_measurer", "asr_measurer_sha256": "0" * 64,
+            "asr_responses": {"whole_ref": sc_ok, "direct_splice": sc_bad,
+                "hard_concat": sc_bad, "xfade_2": sc_bad, "xfade_4": sc_bad}}
+        pos_rep = run_benchmark(pos_mp, vocoder_fn=_good_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_pass)
+        neg_rep = run_benchmark(neg_mp, vocoder_fn=_neg_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_pass)
+        inv_rep = run_benchmark(pos_mp, vocoder_fn=_bad_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_pass)
+        splice_kill_rep = run_benchmark(
+            pos_mp, vocoder_fn=_good_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_splice_kill
         )
 
     pos_ok = (
@@ -1090,9 +1318,14 @@ def run_self_check() -> dict[str, Any]:
         and inv_rep["modes"]["xfade_2"]["verdict"] == "INVALID"
         and inv_rep["modes"]["xfade_4"]["verdict"] == "INVALID"
     )
+    splice_kill_ok = (splice_kill_rep["whole_ref_valid"] and splice_kill_rep["modes"]["xfade_4"]["verdict"] == "KILL"
+        and splice_kill_rep["modes"]["xfade_4"]["kill_attribution"] == "splice_method")
     return {
         "experiment": "PR-SPEECH-00b-self-check",
-        "passed": bool(pos_ok and neg_ok and inv_ok),
+        "passed": bool(pos_ok and neg_ok and inv_ok and splice_kill_ok),
+        "splice_method_kill": {"whole_ref_verdict": splice_kill_rep["modes"]["whole_ref"]["verdict"],
+            "xfade_4_verdict": splice_kill_rep["modes"]["xfade_4"]["verdict"],
+            "kill_attribution": splice_kill_rep["modes"]["xfade_4"]["kill_attribution"], "ok": splice_kill_ok,},
         "positive": {
             "whole_ref_verdict": pos_rep["modes"]["whole_ref"]["verdict"],
             "xfade_4_verdict": pos_rep["modes"]["xfade_4"]["verdict"],
@@ -1156,6 +1389,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Entry 096 PESQ-WB equal-length guard mode",
     )
     parser.add_argument("--vocos-onnx", type=Path, default=None, help="Path to Vocos 24 kHz ONNX model")
+    parser.add_argument("--intelligibility-json", type=Path, default=None,
+        help="Optional offline ASR intelligibility JSON (measurer only, external to Aurora)",)
+    parser.add_argument("--dnsmos-nisqa-json", type=Path, default=None,
+        help="Optional informational DNSMOS/NISQA report JSON (non-gating)",)
     parser.add_argument(
         "--self-check",
         action="store_true",
@@ -1177,14 +1414,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.manifest is None or args.out_json is None or args.vocos_onnx is None:
             raise BenchError("manifest, --out-json, and --vocos-onnx are required unless --self-check")
 
-        # Validate manifest before loading ONNX so manifest errors are reported cleanly.
-        _require_distinct_measurements(parse_manifest(args.manifest))
+        manifest_words = parse_manifest(args.manifest)
+        _require_distinct_measurements(manifest_words)
+        intel_payload = _VLB1.load_strict_json(args.intelligibility_json) if args.intelligibility_json is not None else None
+        dnsmos_payload = _VLB1.load_strict_json(args.dnsmos_nisqa_json) if args.dnsmos_nisqa_json is not None else None
+        _validate_intelligibility_payload(intel_payload, manifest_words)
+        _validate_dnsmos_nisqa_payload(dnsmos_payload)
         vocoder = _make_onnx_vocoder(args.vocos_onnx)
         report = run_benchmark(
             manifest_path=args.manifest,
             vocoder_fn=vocoder,
             pesq_align_mode=args.pesq_align,
             wav_out_dir=args.wav_out_dir,
+            intelligibility_scores=intel_payload,
+            dnsmos_nisqa_scores=dnsmos_payload,
         )
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

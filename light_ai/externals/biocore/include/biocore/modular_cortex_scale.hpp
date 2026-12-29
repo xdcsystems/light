@@ -232,6 +232,9 @@ inline namespace BIOCORE_FLAVOUR_NS
     uint8_t pack_int4_nibble_pair( int8_t even_q, int8_t odd_q ) noexcept;
     int8_t unpack_int4_nibble( uint8_t packed_byte, bool is_odd ) noexcept;
     float dequantize_int4_weight_pa( int8_t q_val, float scale_pa ) noexcept;
+    int8_t quantize_int8_sym( float weight_pa, float scale_pa ) noexcept;
+    float dequantize_int8_weight_pa( int8_t q_val, float scale_pa ) noexcept;
+    double dequantize_int8_weight_pa_fp64( int8_t q_val, float scale_pa ) noexcept;
 
     uint64_t pack_ec_route64( const EcRouteFields& fields ) noexcept;
     EcRouteFields unpack_ec_route64( uint64_t raw ) noexcept;
@@ -306,6 +309,43 @@ inline namespace BIOCORE_FLAVOUR_NS
         std::vector<uint8_t> weight_nibbles_;
     };
 
+    // Compact symmetric INT8 [-127, +127] + u16 intra-column CSR (3.000 B/edge, FP64 accumulation).
+    class CompactInt8Csr
+    {
+    public:
+        Status init_from_topology( const AdexTier1Topology& topo, float scale_pa ) noexcept;
+        void clear() noexcept;
+
+        Status accumulate_for_spikes( const std::vector<uint32_t>& spikes,
+                                      std::vector<float>& out_post_currents ) const noexcept;
+        Status accumulate_for_spikes_fp64( const std::vector<uint32_t>& spikes,
+                                           std::vector<double>& out_post_currents ) const noexcept;
+
+        uint32_t n_neurons() const noexcept { return n_neurons_; }
+        uint32_t n_edges() const noexcept { return static_cast<uint32_t>( dst_local_.size() ); }
+        float scale_pa() const noexcept { return scale_pa_; }
+        uint64_t memory_bytes() const noexcept;
+        const uint32_t* row_ptr_data() const noexcept
+        {
+            return row_ptr_.empty() ? nullptr : row_ptr_.data();
+        }
+        const uint16_t* dst_local_data() const noexcept
+        {
+            return dst_local_.empty() ? nullptr : dst_local_.data();
+        }
+        const int8_t* weights_i8_data() const noexcept
+        {
+            return weights_i8_.empty() ? nullptr : weights_i8_.data();
+        }
+
+    private:
+        uint32_t n_neurons_ = 0u;
+        float scale_pa_ = 1.0f;
+        std::vector<uint32_t> row_ptr_;
+        std::vector<uint16_t> dst_local_;
+        std::vector<int8_t> weights_i8_;
+    };
+
     // Bitset tracker for incremental NVMe dirty-module paging (no full 2.4-4.8 GB nightly rewrite).
     class DirtyModuleTracker
     {
@@ -329,6 +369,13 @@ inline namespace BIOCORE_FLAVOUR_NS
         std::vector<uint64_t> dirty_words_;
     };
 
+    // Streaming per-column topology provider for O(1 column) peak initialization RAM.
+    // Invoked once per column in order col_id = 0..num_columns-1; engine releases out_topo after each column.
+    using ColumnTopologyProviderFn = Status ( * )( uint32_t col_id, uint32_t col_neurons,
+                                                   SynapseStorageFormat col_format,
+                                                   AdexTier1Topology& out_topo,
+                                                   const void* ctx ) noexcept;
+
     // Multi-column modular cortex coordinator composing AdexTier1SoaCore + AdexTier1EventState.
     class ModularCortexEngine
     {
@@ -338,6 +385,14 @@ inline namespace BIOCORE_FLAVOUR_NS
                      const std::vector<uint32_t>& ec_row_ptr,
                      const std::vector<uint64_t>& ec_entries,
                      const RuntimeMemorySnapshot* mem_snap ) noexcept;
+
+        // Streaming initialization: materializes at most one temporary AdexTier1Topology at a time
+        // and moves validated non-empty EC routing tables without copying. Atomic on error.
+        Status init_streaming( const ModularCortexConfig& cfg,
+                               ColumnTopologyProviderFn col_provider, const void* provider_ctx,
+                               std::vector<uint32_t>& ec_row_ptr_io,
+                               std::vector<uint64_t>& ec_entries_io,
+                               const RuntimeMemorySnapshot* mem_snap ) noexcept;
 
         Status inject_column_current_pa( uint32_t col_id, uint32_t local_neuron,
                                          float current_pa ) noexcept;
@@ -364,16 +419,38 @@ inline namespace BIOCORE_FLAVOUR_NS
         uint64_t tick_index() const noexcept { return tick_index_; }
         uint64_t init_generation() const noexcept { return init_generation_; }
         const AdexTier1SoaCore* column_core( uint32_t col_id ) const noexcept;
+        const uint32_t* ec_row_ptr_data() const noexcept
+        {
+            return ec_row_ptr_.empty() ? nullptr : ec_row_ptr_.data();
+        }
+        const uint64_t* ec_entries_data() const noexcept
+        {
+            return ec_entries_.empty() ? nullptr : ec_entries_.data();
+        }
+        size_t ec_row_ptr_size() const noexcept { return ec_row_ptr_.size(); }
+        size_t ec_entries_size() const noexcept { return ec_entries_.size(); }
+        uint64_t allocated_csr_bytes() const noexcept;
+        uint64_t allocated_ec_bytes() const noexcept;
+        uint64_t allocated_delay_ring_bytes() const noexcept;
 
     private:
         Status init_single_column( uint32_t col_id, const ModularCortexConfig& cfg,
                                    const AdexSoaConfig& soa_cfg, const EventTickConfig& ev_cfg,
                                    const AdexTier1Topology& topo ) noexcept;
+        uint32_t populate_column_metadata( const ModularCortexConfig& cfg ) noexcept;
+        Status prepare_column_containers( const ModularCortexConfig& cfg ) noexcept;
         Status init_columns( const ModularCortexConfig& cfg,
                              const std::vector<AdexTier1Topology>& col_topologies ) noexcept;
+        Status init_columns_streaming( const ModularCortexConfig& cfg,
+                                       ColumnTopologyProviderFn col_provider,
+                                       const void* provider_ctx ) noexcept;
+        Status validate_ec_routing_tables( const ModularCortexConfig& cfg,
+                                           const std::vector<uint32_t>& ec_row_ptr,
+                                           const std::vector<uint64_t>& ec_entries ) const noexcept;
         Status init_ec_routing( const ModularCortexConfig& cfg,
                                 const std::vector<uint32_t>& ec_row_ptr,
                                 const std::vector<uint64_t>& ec_entries ) noexcept;
+        Status finalize_staged_init( const ModularCortexConfig& cfg, uint32_t max_col_n ) noexcept;
         Status validate_step_preconditions( const AdexTier1StepConfig& step_cfg ) const noexcept;
         Status deliver_delayed_ec_word( uint32_t col_id, size_t ring_base, size_t word_idx,
                                         uint64_t word, uint32_t& delivered ) noexcept;
@@ -398,11 +475,13 @@ inline namespace BIOCORE_FLAVOUR_NS
         std::deque<AdexTier1EventState> event_states_;
         std::vector<CompactBin1bCsr> bin1b_csrs_;
         std::vector<CompactInt4Csr> int4_csrs_;
+        std::vector<CompactInt8Csr> int8_csrs_;
         std::vector<uint32_t> ec_row_ptr_;
         std::vector<uint64_t> ec_entries_;
         std::vector<std::vector<float>> delay_rings_;
         std::vector<std::vector<uint64_t>> delay_ring_nonzero_bits_;
         std::vector<float> scratch_post_currents_;
+        std::vector<double> scratch_post_currents_fp64_;
         DirtyModuleTracker dirty_tracker_;
     };
 

@@ -82,6 +82,8 @@ void enter_override_saccade( uint64_t now_us, bool is_hard, FoaStepCandidate& ca
     cand.state = FoaState::Saccade;
     cand.state_enter_us = now_us;
     ++cand.saccade_count;
+    cand.last_saccade_us = now_us;
+    cand.has_saccade = true;
     cand.last_override_us = now_us;
     cand.has_override = true;
     cand.override_triggered = true;
@@ -384,6 +386,8 @@ void FoaController::reset() noexcept
     fallback_count_ = 0u;
     last_override_us_ = 0u;
     has_override_ = false;
+    last_saccade_us_ = 0u;
+    has_saccade_ = false;
     has_stepped_ = false;
 }
 
@@ -485,12 +489,18 @@ bool FoaController::try_enter_fixate_saccade( uint64_t now_us,
                                               bool can_hard,
                                               FoaStepCandidate& cand ) const noexcept
 {
+    const bool inter_saccade_ok =
+        !cand.has_saccade || ( now_us - cand.last_saccade_us ) >= cfg_.min_inter_saccade_us;
+    if ( !inter_saccade_ok )
+        return false;
     const bool dwell_ok = !has_stepped_ || ( now_us - cand.state_enter_us ) >= cfg_.min_dwell_us;
     if ( dwell_ok && dist >= cfg_.hysteresis_enter )
     {
         cand.state = FoaState::Saccade;
         cand.state_enter_us = now_us;
         ++cand.saccade_count;
+        cand.last_saccade_us = now_us;
+        cand.has_saccade = true;
         return true;
     }
     if ( can_soft || can_hard )
@@ -507,9 +517,11 @@ bool FoaController::advance_state_to_saccade( const FoaStepInput& in,
                                               bool hard_override,
                                               FoaStepCandidate& cand ) const noexcept
 {
+    const bool inter_saccade_ok =
+        !cand.has_saccade || ( in.now_us - cand.last_saccade_us ) >= cfg_.min_inter_saccade_us;
     const bool dist_ok = dist >= cfg_.hysteresis_exit;
-    const bool can_soft = soft_override && dist_ok;
-    const bool can_hard = hard_override && dist_ok;
+    const bool can_soft = soft_override && dist_ok && inter_saccade_ok;
+    const bool can_hard = hard_override && dist_ok && inter_saccade_ok;
 
     switch ( cand.state )
     {
@@ -574,8 +586,11 @@ void FoaController::evaluate_step_candidate( const FoaStepInput& in,
                                              FoaStepCandidate& cand ) const noexcept
 {
     FoaFallbackReason fb_reason = check_fallback_triggers( in, osc_detected );
+    const bool inter_saccade_ready =
+        !has_saccade_ || ( ( in.now_us - last_saccade_us_ ) >= cfg_.min_inter_saccade_us );
     const bool override_ready =
-        !has_override_ || ( ( in.now_us - last_override_us_ ) >= cfg_.override_min_interval_us );
+        inter_saccade_ready &&
+        ( !has_override_ || ( ( in.now_us - last_override_us_ ) >= cfg_.override_min_interval_us ) );
     const bool hard_override = is_hard_override_eligible( in, override_ready );
     const bool soft_override = in.target_valid && override_ready &&
                                ( in.target_salience >= cfg_.override_soft_salience ) &&
@@ -643,7 +658,9 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
                             last_override_us_,
                             has_override_,
                             false,
-                            false };
+                            false,
+                            last_saccade_us_,
+                            has_saccade_ };
     evaluate_step_candidate( in, dt_sec, eff_gain, osc_detected, cand );
 
     FoaRgaCropPlan next_plan {};
@@ -674,10 +691,13 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
     fallback_count_ = cand.fallback_count;
     last_override_us_ = cand.last_override_us;
     has_override_ = cand.has_override;
+    last_saccade_us_ = cand.last_saccade_us;
+    has_saccade_ = cand.has_saccade;
     last_step_us_ = in.now_us;
     has_stepped_ = true;
 
-    if ( roi_changed )
+    const bool cd_fired = roi_changed || saccade_fired;
+    if ( cd_fired )
         fire_corollary_discharge();
 
     out = FoaStepOutput { state_,
@@ -688,7 +708,7 @@ Status FoaController::step( const FoaStepInput& in, FoaStepOutput& out ) noexcep
                           tau_d_p95,
                           p99_ms,
                           saccade_fired,
-                          roi_changed,
+                          cd_fired,
                           p99_ms <= cfg_.max_cycle_latency_ms,
                           cand.override_triggered };
     return Status {};

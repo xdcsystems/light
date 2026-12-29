@@ -121,6 +121,15 @@ struct BioConfig
     uint32_t expected_genome_crc32c = 0u;             // --bio-expected-genome-crc32c: pinned genome CRC32C (G12)
     std::string meminfo_path = "/proc/meminfo";       // internal/test override for /proc/meminfo
     std::string cgroup_mem_path {};                   // internal/test override for cgroup v2 memory.current
+    bool modular_cortex_enabled = false;              // PR-INT-09: opt-in 300K Profile A1 ModularCortexRuntime
+    bool modular_use_opencl = false;                  // PR-INT-09: use Mali OpenCL 3.0 when BIOCORE_ENABLE_OPENCL=1
+    uint32_t modular_scale_divisor = 1u;              // PR-INT-09: 1 = full 300K Profile A1; >1 for scaled tests
+    bool modular_enable_int16_delta = true;           // PR-INT-09: post-init int16_delta (<= 7% / 21M)
+    uint8_t modular_trace_mode = 1u;                  // PR-INT-09: 0=none, 1=Q1.14, 2=fp32, 3=Q2.13 SR
+    uint64_t modular_trace_sr_seed = 0x9E3779B97F4A7C15uLL;  // PR-INT-09: deterministic seed for Q2.13 SR
+    uint64_t modular_trainable_synapses = 0uLL;       // PR-INT-09: 0 = auto 7% cap (<= 21M)
+    std::string sidecar_dir {};                       // PR-INT-09: optional .bion v16r3 NVMe sidecar dir
+    bool modular_require_cma = true;                  // PR-INT-09: enforce CmaFree >= 150 MiB in preflight
 };
 
 struct Config

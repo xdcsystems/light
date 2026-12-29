@@ -6,7 +6,7 @@ every PR.
 - **Pre-Bio-AI CV history (`#01-#85`, M1-M6):** archived untouched at [`archive/state_master_m1_m6.md`](archive/state_master_m1_m6.md).
 - **Roadmap & active PR queue:** see [`roadmap.md`](roadmap.md).
 
-## Current Snapshot (`feat/bio-ai`, post-Gate 0 & Wave 7 `PR-W7-01a..06c`, `PR-OPS-01`, `PR-SEC-01`)
+## Current Snapshot (`feat/bio-ai`, merged `325`/`333`/`341`/`336`/`k27` + 12 Rec-124 PRs incl. `359`/`360`/`348`)
 
 ### Hardware Platform (Locked: CoolPi RK3588 4 GB LPDDR4X ONLY)
 
@@ -22,9 +22,9 @@ every PR.
   set `Slice=light-ai-rt.slice` under cgroup v2 when `isolate_rt.sh on` restricts `system.slice` to `0-3`.
 - **Memory caps enforced (Phase 1):** `PR-OPS-KERNEL` Phase 1 kernel `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, `CONFIG_MEMCG_SWAP=y`)
   enforces systemd `MemoryMax` (`1150M/1600M/64M/24M/24M`) and `MemorySwapMax=0` (`oom=0`); Phase 2 BPF (`CONFIG_BPF_SYSCALL`) is DEFERRED.
-- **Active runtime memory guards today:** `preflight_meminfo` (`include/sys/meminfo_preflight.hpp`) runs only in `light_ai`
-  (`src/main.cpp:77`); `check_lazy_load_budget()` (`src/audio/voice_npu_stage.cpp:148,281`) runs in `light-ai-voice` only for lazy
-  ASR/TTS load; `light-ai-curiosity` and `light-ai-telemetry` currently have no memory preflight checks.
+- **Active runtime memory guards today:** `preflight_meminfo` (`include/sys/meminfo_preflight.hpp`) runs in `light_ai`
+  (`src/main.cpp:77`); `check_lazy_load_budget()` (`src/audio/voice_npu_stage.cpp:148,281`) runs in `light-ai-voice` for lazy
+  ASR/TTS load; `aurora-guard` supervises Stage-3/4 runtime memory and telemetry invariants.
 - **GPU / OpenCL:** Mali-G610 MC4 r0p0 @ 1.0 GHz, OpenCL 3.0 (`libmali g13p0-01eac0` / `libmali.so.1.9.0`).
 - **Media / NPU SDK:** `rknpu v0.9.8` (3x NPU cores, 6 TOPS), `librknnrt 2.5.0`, `librga 1.10.6`, `HermanChen/mpp`,
   `ffmpeg-rockchip 8.1.3`.
@@ -34,12 +34,13 @@ every PR.
 | Target | Pinning & RAM Cap | Role & Isolation Contract |
 |---|---|---|
 | `light_ai` | A76 `4-7`, `1150M` | CV + `BioEngine` + `.bion` A/B + SHM (`Slice=light-ai-rt.slice`, `0 libsqlite3`, `--pool 2`). |
-| `light-ai-voice` | A55 `0-3`, `1600M` | Sole `NPU CORE_2` owner (KWS/ASR, textless Vocos, S2S), ALSA/VAD `< 200 ms`, SQLite WAL. |
+| `light-ai-voice` | A55 `0-3`, `1600M` | Sole `NPU CORE_2` (KWS, Vocos, S2S; `Zipformer` removal pending `346`), WAL. |
 | `light-ai-telemetry` | A55 `0-3`, `24M` | Read-only HTTP/SSE server (`modules/telemetry/`, ABI v3), zero AI/media/DB/OpenSSL. |
 | `light-ai-curiosity` | A55 `0-3`, `64M` | Web foraging (`SO_PEERCRED`, OpenSSL 3.x + `lexbor`), emits `EventCuriosityNovelty`. |
+| `aurora-guard` | A55 `0-3`, `24M` | Stage-3/4 fail-closed supervisor (`PR-GUARD-01a..d`), SHM telemetry & memory/thermal watch. |
 | `tools/*` (Core) | Offline / bench | `bion_inspect`, `gen0_seed_writer`, `ocl_precompile`, `biocore_mali_bench`, `training_harness`. |
 | `tools/*` (Tier1) | Offline / bench | `adex_tier1_bench`, `adex_bottleneck_parity`, `ec_calib_bench`, `vision_closed_loop_bench`. |
-| `tools/*` (Wave7) | Offline / gate | `sdr_gate`, `cognitive_kpi_bench` (`PR-W7-06a`), `sleep_retention_gate` (`PR-W7-06b`). |
+| `tools/*` (Gates) | Offline | `sdr_gate`, `cognitive_kpi_bench` (`06a`), `sleep_retention_gate` (`06b`), `ps01_calib_bench` (gated). |
 | Runtime ops | Systemd / util | `scripts/nvme_retention_cleanup.sh` (`PR-SEC-01`), `light-ai-fanout`, `person_jitter`. |
 
 ### Verified RK3588 Hardware Benchmarks (`PR-W0-02` / `PR-W0-03`)
@@ -56,29 +57,31 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 - **Zero physical body & zero cerebellum (locked 2026-12-19):** Aurora has no actuators and no cerebellum. The 48N basal ganglia slice
   `[208, 256)` (`5` channels; legacy symbol names `kBgMotorSliceBegin`/`kBgMotorSliceEnd`) governs cognitive, attentional, and
   communicative gating only and is masked out from retina current injection on CPU and Mali.
-- **Profile A1 4 GB budget:** `16` columns, `300,000` neurons (`E=241,434`, `I=58,566`), `F=1000`, `6 x CompactInt4Csr` +
-  `10 x CompactBin1bCsr` (`649.72 MiB`), `EC=91.55 MiB`, fixed `40.34 MiB`, True Stripped RSS `781.61 MiB`,
-  `kCoolPiConservativeCortexCapBytes <= 890 MiB`, `W_hot <= 748.5 KiB < 768 KiB`. Sum of 5 systemd `MemoryMax` caps:
-  `1150M + 1600M + 64M + 24M + 24M = 2,862 MiB <= 2,867.20 MiB`; `MemAvailable >= 600 MiB`; `CmaFree >= 150 MiB`.
+- **Profile A1 4 GB budget & `int16 Q2.13 SR` trace precision:** `16` columns, `300,000` neurons (`E=241,434`, `I=58,566`), `F=1000`,
+  `6 x CompactInt4Csr` + `10 x CompactBin1bCsr` (`649.72 MiB`), `EC=91.55 MiB`, fixed `40.34 MiB`, True Stripped RSS `781.61 MiB`,
+  `kCoolPiConservativeCortexCapBytes <= 890 MiB`, `W_hot <= 748.5 KiB < 768 KiB`. 8-seed `int16 Q2.13 SR` ablation passed (`+0.78 pp`
+  vs `fp32`, `int16 21M` headroom `+89.73 MiB`). Sum of 5 systemd `MemoryMax` caps: `2,862 MiB <= 2,867.20 MiB`;
+  `MemAvailable >= 600 MiB`; `CmaFree >= 150 MiB`.
 - **Ion conservation & DA-STDP parity:** `M_total_ref[4]` error `<= 1e-9` (measured `2.850e-14`). `da_delta` clamped to `[-0.25, +0.25]`;
   `e_ij` consumed to `0.0` only when `da_stdp_gate != 0`; `homeo_scale` in `[0.5, 1.5]` identical on CPU and Mali (`GRN68` `[0..33]`).
 - **ODR flavour isolation:** `BIOCORE_OCL_MODE` / `flavour.hpp` isolates `biocore_cpu` vs `biocore` symbols and namespaces.
-- **Direct Thought-to-Voice (Textless):** Zero text-string TTS middleman in `light-ai-voice`; Producer A (`Vocos` FP16 on `CORE_2` +
-  NEON iSTFT OLA + `16-64` Mel bank) and optional Producer B (Companion S2S over loopback/UDP with `VoiceProducerArbiter`, `SpeexDSP`
-  AEC, and `< 200 ms` barge-in).
-- **Wave 7 verification & ops gates:** `cognitive_kpi_bench` (`PR-W7-06a`, AX-12 / DMS / Monsell gates), `sleep_retention_gate`
-  (`PR-W7-06b`, `abs_recall_floor >= 0.70`, `n >= 200` held-out episodes, `0`-ULP KWS abort), and `scripts/nvme_retention_cleanup.sh`
-  (`PR-SEC-01`, runtime NVMe TTL/quota timer separate from build-time `storage_guard.sh`).
-- **Pre-Phase-7 calibration & feedback gates:** `PR-PS-01` runs a 3-arm (`A: 5120/8192/4096/3072`, `C: 8192/5120/4096/3072`,
+- **Direct Thought-to-Voice (Textless) & No Zipformer/ShadowAsr (locked 2026-12-26):** Zero text-string TTS middleman and zero
+  `Zipformer`/`ShadowAsr` (`PR-INT-08` permanently banned; `PR-CLEANUP-NO-ZIPFORMER` `346` approved). Producer A (`Vocos` FP16 on
+  `CORE_2` + NEON iSTFT OLA + `16-64` Mel bank) and optional Producer B (Companion S2S over loopback/UDP with `VoiceProducerArbiter`,
+  `SpeexDSP` AEC, and `< 200 ms` barge-in).
+- **Speech & Vision Experiment Gates (Exps A-D):** Experiment A (`PR-SPEECH-00a`, `333`) accepted and merged; Experiment B packer v4
+  (`336` + `366`/`k27` `0644+fsync` merged); Experiment C `INCOMPLETE` pending DistilHuBERT (`340`/`345`/`357`/`358` merged);
+  Experiment D capture validator (`363`) merged.
+- **Pre-Phase-7 calibration & feedback gates (`359`):** `PR-PS-01` runs a 3-arm (`A: 5120/8192/4096/3072`, `C: 8192/5120/4096/3072`,
   `B: 10240/4096/4096/2048`) DG/CA3 pattern-separation & mossy-gate calibration inside locked `20,480 N` `Col 9 CA3_CA1`
   (`CompactInt4Csr`, `0` RAM growth, paired Phase 1 static `n=1000` -> Phase 2 plastic `n=500`, `M1-M7`, `GO/C/KILL`, Dual-Key gated
   after `PR-SYN-01` and Exps A-D). Macro-connectome calibration verifies `Col 8 EC_MEM` split-stream routing (`V2_IT/ATL_SEM -> LEC`
   "what", `PAR_ATT -> MEC` "where"). Feedback loops (Wave 8 Phase 2 `FastPredictorFeedback`, speech P2 self-voice babble) require a
   mandatory `da_stdp_gate = 0` frozen-core pre-check before enabling plasticity.
 - **Extended telemetry & conditional backlog:** `training_harness` / `aurora-guard` / 72h soak track global weight norm `||W||` and BG
-  `Ch 0..4` max starvation time; `Phase 3b` checks layer linear decodability (`V2_IT`/`A1_AUD`/`STS_BIND`); `cognitive_kpi_bench` adds
-  contour ablations (`STS_BIND`/`FOA`/`FastPredictorFeedback`). EWC-like sleep protection on `CompactInt4Csr`/EC and schema-consistent
-  fast consolidation (Tse et al., 2007) stay in conditional Phase 4-7 research backlog (only if triggered by gates).
+  `Ch 0..4` max starvation time (`360` merged); `Phase 3b` checks layer linear decodability (`V2_IT`/`A1_AUD`/`STS_BIND`);
+  `cognitive_kpi_bench` adds contour ablations (`STS_BIND`/`FOA`/`FastPredictorFeedback`). EWC-like sleep protection on
+  `CompactInt4Csr`/EC and schema-consistent fast consolidation (Tse et al., 2007) stay in conditional Phase 4-7 research backlog.
 - **Zero-stub / fail-closed policy:** No placeholder stubs, no silent fallbacks, no error-path state mutation, and zero post-init heap
   allocations on RT paths.
 
@@ -113,7 +116,7 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
   `dma32` for `RGA2` and dedicated RGB888 aux buffer for crops `< 68 px`; order draw-to-RGA via `GpuBoxDrawer::sync_cpu()`.
 - **FOA (`FoaController` in `pipeline.cpp`):** Telemetry-only post-inference (`step_foa_from_frame` runs in `publish_oldest` using
   current-frame detections/tracks and real 8x8 sparse BT.601 `frame_luma` over `view.lb` with read-only `DmaSync`+`cache_drop`);
-  pre-inference RGA foveated cropping (`resize_to_y8` -> `RetinaTemporalDiff` + `crop_resize`) is deferred to `PR-INT-*`.
+  pre-inference RGA foveated cropping (`resize_to_y8` -> `RetinaTemporalDiff` + `crop_resize`) is deferred to `PR-INT-07/07b`.
 - **MPP (`MppDecoder` / `MppH264Decoder`):** Strip task metas before/after `mpi_->reset()`, release holders before `mpp_destroy()`, use
   copy-path `mpp_put_packet`, `RK_S64` for `MPP_SET_OUTPUT_TIMEOUT`, and never call blocking `reset()` on the RT frame thread.
 - **RT-Linux & cgroup v2:** `configure_rt_allocator()` before first thread, `mlockall`, `prefault_current_thread_stack(128 KiB)` per RT
@@ -125,38 +128,23 @@ Run: `biocore_mali_bench --cache-dir "${TMPDIR:-./build}/biocore_ocl_cache"`, `t
 
 ## Active Queue & Next Steps
 
-1. **`PR-INT-05..N` (Next, `01-04` done) -> `PR-W8-01..05` (Wave 8):** Wave 7 binary wiring (incl. `MppClipEncoder`, Y8 retina / FOA)
-   and Wave 8 hybrid fast predictor (`CORE_2` + C++17 online head) strictly before 72h soak.
-2. **`PR-PS-01` (Pre-Phase-7 Gate):** Dual-Key gated DG/CA3 & mossy-gate calibration in `Col 9 CA3_CA1` plus `Col 8 EC_MEM` LEC/MEC
-   split-stream check after `PR-SYN-01` and Exps A-D.
+1. **Merge Remaining Wave 8, Cleanup & Gates Queue:** Merge `374` (`W8-02` Bridge-OK), `W8-03..05`, `346` (no-Zipformer cleanup),
+   `370` (`PR-PS-01` bench Bridge-OK), `373` (`PR-INT-09` Bridge-OK), and `376`/`377` (`PR-INT-07`, `Col 8 EC_MEM` + frozen-core gate).
+2. **`344` 300K RSS Probe Split & Live Gates:** Complete remaining split `344` parts (`372` `344_0+0b` Bridge-OK; `344a`/`344b` next),
+   clean Mali 2000-step run after `ocl_precompile`, Exp B live run, and Exp C SSL/DistilHuBERT supplement pass.
 3. **`PR-W5-03` & `PR-W5-04` (Soak & Release):** 72h CoolPi soak (`AC-SOAK-300K`, `aurora-bridge.service` paused, includes `light-ai-voice`
    restart smoke check without `curiosity`), then signed Stage-2/3 300K release.
 
-## Recent PR Log (Gate 0 & Wave 7 on `feat/bio-ai`)
+## Recent PR Log (Wave 7/8 & Gate 0 on `feat/bio-ai`)
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
-| 2026-12-24 | `PR-INT-03` | Wire `VoiceLatentBank` Producer A (`--latent-bank`, `CuratorDirective` IPC, arbiter & barge-in) |
-| 2026-12-24 | `PR-INT-02` | Wire `MemoryIndexBridge` into `BioRuntimeStage` (`light_ai`, 0 `libsqlite3`, 2-phase remap IPC) |
-| 2026-12-24 | `PR-INT-01` | Wire `bg_cognitive_arbiter_step` + `SbfTimingState` into `BioRuntimeStage` (STN/ACC brake, 0 ABI) |
-| 2026-12-24 | `PR-FIX-05b` | Real sparse BT.601 `frame_luma` in `pipeline.cpp` + explicit telemetry-only FOA status |
-| 2026-12-24 | `PR-FIX-05a` | Curiosity HTML sanitizer suppressed-tag fix + RFC 3986 relative/protocol-relative redirects |
-| 2026-12-24 | `PR-OPS-03` | Isolated OpenSSL 3.5 LTS (`--only openssl3`, `--openssldir=/etc/ssl`), `audit_licenses.sh` & tests |
-| 2026-12-24 | `PR-OPS-02` | Soak drop-in `10-local-soak.conf.example`, NVMe retention deploy runbook & `MemoryMax=24M` |
-| 2026-12-24 | `PR-FIX-04b` | Real `biocore_time_scale` (`bio_dt_ms / wall_step_ms`, `0.025f` at 50 Hz) + unit test |
-| 2026-12-24 | `PR-FIX-04a` | Real `da_delta`/`run_slow_stdp` + `da_stdp_gate`, sleep `prune_streak`/scheduler & eMMC backup IPC |
-| 2026-12-23 | `PR-FIX-03b` | Full-duplex `SpeexAec` wiring (`aec_ref_ring` <- `AlsaPlaybackSink`), `compute_erle_db` & post-AEC barge-in |
-| 2026-12-23 | `PR-FIX-03a` | KWS tensor contract fail-closed guard (`dims`/`type`/`size`), FP16/FP32 decode & Mel-80 ring |
-| 2026-12-23 | `PR-FIX-02b` | Fixed-grid 20 ms S2S playout (`+= 20 ms`, resync `> 60 ms`) & fail-closed `--s2s-key-file` |
-| 2026-12-23 | `PR-OPS-KERNEL` | Phase 1 `5.10.226-preempt-memcg` (`CONFIG_MEMCG=y`, GPU 10k PASS) accepted; Phase 2 BPF DEFERRED |
-| 2026-12-23 | `PR-FIX-02a` | Voice ALSA capture drain budget & poll cadence fix in `main_voice.cpp` |
-| 2026-12-23 | `PR-FIX-01` | systemd `ProtectClock=no` (core/voice), `RuntimeDirectoryPreserve=yes` (curiosity), MEMCG/BPF kernel facts |
-| 2026-12-23 | `PR-W7-02c` | Clean Gini EC allocator (`[0.22, 0.38]`, 6 Rich-Club hubs) + `ec_calib_bench` |
-| 2026-12-23 | `PR-W7-06c` | Stage-2/3 training INIs (`phase3a..phase7`), Risk #22 cleanup, Profile A1 & Wave 7 SSOT sync |
-| 2026-12-23 | `PR-W7-06a/06b` | `cognitive_kpi_bench` (AX-12/DMS/Monsell) & `sleep_retention_gate` (`>= 0.70`, `n >= 200`) |
-| 2026-12-23 | `PR-SEC-01` | `scripts/nvme_retention_cleanup.sh` runtime NVMe TTL/quota timer (separate from `storage_guard.sh`) |
-| 2026-12-23 | `PR-OPS-01` | `Slice=light-ai-rt.slice` cgroup v2 RT isolation & Mali `mlockall`/warmup ordering |
-| 2026-12-23 | `PR-W7-03..05` | Stage-2/3 runtime wiring, `MemoryIndexBridge`, cross-modal STS/ATL, PBWM & voice/curiosity gates |
-| 2026-12-23 | `PR-W7-01a..02a` | Profile A1 (`16x300K`, `F=1000`, `<= 890 MiB`), v16r3 sidecar (`02b` quarantined -> `02c`) |
-| 2026-12-22 | `PR-STAGE1-FIX` | Stage-1 training INI caps (`rss_limit_bytes = 2736783360`), Phase 1 gates & post-sleep export guard |
-| 2026-12-22 | `PR-AUDIT-01..05` | Gate 0 control audit: BioCore numerics, systemd/SHM/storage, voice KWS/S2S, curiosity HTTPS, licenses |
+| 2026-12-29 | `370`/`372`/`373`/`374` | Bridge `OK / APPROVE`: `PR-PS-01` bench, `344_0+0b`, `PR-INT-09` fix3, `PR-W8-02` |
+| 2026-12-29 | Rec-124 Batch (12 PRs) | Merged: `340`/`345`/`353`/`357`/`358`/`359`/`360`/`363`/`367`/`368`/`369`/`348` |
+| 2026-12-29 | `325`/`333`/`341`/`336`/`366` | Merged (Rec-125): `PR-INT-05ab`, Exp A, Mali parity, Exp B v4 + `k27` `0644+fsync` |
+| 2026-12-29 | `346`/`349`/`352` (Bridge) | Bridge `OK / APPROVE`: `Zipformer` removal, microdose rollback, 72h soak prep |
+| 2026-12-28 | `PR-STAGE4-01..02` | Merged (`d080334a`): 24h soak harness & Teacher Exam (`PR-STAGE4-02` review fixes B1-B3, NB1-NB5) |
+| 2026-12-27 | `PR-GUARD-01a..d` / `08ab` | Merged: `aurora-guard` (`24M`), SHM telemetry, Stage-3 E2E supervision & `PR-FIX-08ab` |
+| 2026-12-24 | `PR-INT-01..04` | Merged: BG arbiter, `MemoryIndexBridge` (0 `libsqlite3`), `VoiceLatentBank`, `VocosRknnBackend` |
+| 2026-12-23 | `PR-W7-01a..06c` / `OPS` | Merged: Profile A1 (`16x300K`), Gini EC (`02c`), KPI/sleep gates, `PREEMPT+MEMCG` |
+| 2026-12-22 | `PR-AUDIT-01..05` | Merged: Gate 0 audit (BioCore numerics, systemd/SHM/storage, voice KWS/S2S, HTTPS, licenses) |

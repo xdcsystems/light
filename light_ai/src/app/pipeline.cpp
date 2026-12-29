@@ -27,6 +27,13 @@
 
 namespace
 {
+void pipeline_foa_corollary_discharge( void* const ctx ) noexcept
+{
+    auto* const bio = static_cast<light_ai::app::BioRuntimeStage*>( ctx );
+    if ( bio != nullptr )
+        bio->notify_foa_corollary_discharge();
+}
+
     using clk = std::chrono::steady_clock;
 
     // Validates that the loaded model has a 4-D NHWC input and a 3-head
@@ -276,7 +283,9 @@ void Pipeline::init_vision_stages( const int model_w, const int model_h ) noexce
         fcfg.dst_w = std::max( 68, std::min( model_w, 224 ) );
         fcfg.dst_h = std::max( 68, std::min( model_h, 224 ) );
         fcfg.dst_is_y8 = false;
-        const Status foa_st = foa_.init( fcfg );
+        fcfg.min_inter_saccade_us = light_ai::vision::kFoaHardInterSaccadeFloorUs;
+        fcfg.override_min_interval_us = light_ai::vision::kFoaStrictOverrideIntervalUs;
+        const Status foa_st = foa_.init( fcfg, &pipeline_foa_corollary_discharge, &bio_ );
         foa_enabled_ = foa_st.ok();
         if ( !foa_st.ok() )
         {

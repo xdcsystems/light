@@ -587,6 +587,72 @@ void test_sparse_rgb888_luma_edge_cases( TestRun& t )
               foa_luma_sample_coord( 10, 64, 0u ) < foa_luma_sample_coord( 10, 64, 7u ) );
 }
 
+void test_pr_int_07_inter_saccade_floor_and_override_cap( TestRun& t )
+{
+    FoaConfig cfg {};
+    cfg.min_dwell_us = 10000u;
+    cfg.cooldown_us = 10000u;
+    cfg.max_slew_per_sec = 50.0f;
+    cfg.max_scale_slew_per_sec = 50.0f;
+    cfg.min_inter_saccade_us = light_ai::vision::kFoaHardInterSaccadeFloorUs;
+    cfg.override_min_interval_us = light_ai::vision::kFoaStrictOverrideIntervalUs;
+
+    uint64_t cd_calls = 0uLL;
+    FoaController ctrl {};
+    CHECK( t, ctrl.init(
+                  cfg,
+                  []( void* const ctx ) noexcept {
+                      auto* const cnt = static_cast<uint64_t*>( ctx );
+                      if ( cnt != nullptr )
+                          ++( *cnt );
+                  },
+                  &cd_calls )
+                  .ok() );
+
+    uint64_t prev_saccade_us = 0uLL;
+    bool has_prev_saccade = false;
+    uint64_t prev_override_us = 0uLL;
+    bool has_prev_override = false;
+    uint64_t override_count = 0uLL;
+
+    for ( uint64_t step_idx = 0uLL; step_idx <= 200uLL; ++step_idx )
+    {
+        const uint64_t now_us = 100000uLL + step_idx * 10000uLL;  // 10 ms cadence over 2.0 s
+        FoaStepInput in {};
+        in.now_us = now_us;
+        in.target_valid = true;
+        in.target_confidence = 0.95f;
+        in.frame_luma = 0.5f;
+        in.target_salience = 0.96f;  // above hard override salience
+        const bool flip = ( ( step_idx / 2uLL ) % 2uLL ) == 0uLL;
+        in.target_pose = flip ? FoaPose { 0.25f, 0.30f, 0.50f } : FoaPose { 0.75f, 0.70f, 0.50f };
+        FoaStepOutput out {};
+        CHECK( t, ctrl.step( in, out ).ok() );
+        if ( out.saccade_triggered )
+        {
+            if ( has_prev_saccade )
+                CHECK( t, ( now_us - prev_saccade_us ) >= light_ai::vision::kFoaHardInterSaccadeFloorUs );
+            prev_saccade_us = now_us;
+            has_prev_saccade = true;
+            CHECK( t, out.corollary_discharge_fired );
+        }
+        if ( out.override_triggered )
+        {
+            if ( has_prev_override )
+                CHECK( t, ( now_us - prev_override_us ) >= light_ai::vision::kFoaStrictOverrideIntervalUs );
+            prev_override_us = now_us;
+            has_prev_override = true;
+            ++override_count;
+        }
+    }
+    // Over 2.0 s with >= 130 ms floor, saccade rate must remain strictly < 8 Hz (<= 16 saccades).
+    CHECK( t, ctrl.saccade_count() >= 5uLL );
+    CHECK( t, ctrl.saccade_count() <= 16uLL );
+    CHECK( t, override_count <= 5uLL );
+    CHECK( t, cd_calls >= ctrl.saccade_count() );
+    CHECK_EQ( t, cd_calls, ctrl.corollary_discharge_count() );
+}
+
 }  // namespace
 
 void test_vision_foa_loop( TestRun& t )
@@ -601,4 +667,5 @@ void test_vision_foa_loop( TestRun& t )
     test_ac10_n4_multiaxis_oscillation_and_recovery( t );
     test_sparse_rgb888_luma_values_and_letterbox( t );
     test_sparse_rgb888_luma_edge_cases( t );
+    test_pr_int_07_inter_saccade_floor_and_override_cap( t );
 }

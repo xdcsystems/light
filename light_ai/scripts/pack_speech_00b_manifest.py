@@ -303,6 +303,20 @@ def _infer_speaker_id(
     return cleaned
 
 
+def load_words_csv(csv_path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        r = csv.DictReader(fh)
+        if not r.fieldnames or "wav_path" not in r.fieldnames or "word_ru" not in r.fieldnames:
+            raise ValueError("words CSV must contain 'wav_path' and 'word_ru' columns")
+        for row in r:
+            wp, wru = (row.get("wav_path") or "").strip(), (row.get("word_ru") or "").strip()
+            if not wp or not wru:
+                raise ValueError(f"Empty wav_path or word_ru in words CSV: {row}")
+            out[wp] = wru
+    return out
+
+
 def load_speakers_csv(csv_path: Path) -> Dict[str, str]:
     """Load optional wav_path,speaker_id CSV mapping."""
     mapping: Dict[str, str] = {}
@@ -791,6 +805,7 @@ def build_auto_manifest(
     phoneme_map: Dict[str, List[PhonemeInterval]],
     min_words: int = DEFAULT_MIN_WORDS,
     halo_frames: int = DEFAULT_HALO_FRAMES,
+    words_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build a valid Experiment B manifest dict with strictly same-phoneme donors and phoneme_label."""
     if halo_frames < 2:
@@ -831,6 +846,11 @@ def build_auto_manifest(
                 "units": units,
             }
         )
+        if words_map is not None:
+            wru = words_map.get(ref.rel_posix) or words_map.get(Path(ref.rel_posix).name)
+            if not wru:
+                raise ValueError(f"Missing word_ru mapping for WAV '{ref.rel_posix}'")
+            words[-1]["word_ru"] = wru
     voiced_frac = voiced_words / float(len(words))
     if voiced_frac < MIN_VOICED_WORD_FRACTION:
         raise ValueError(
@@ -890,7 +910,7 @@ def validate_manifest_file(
     root_dir = manifest_path.parent.resolve(strict=True)
     raw = _check_raw_manifest_no_symlinks(manifest_path, root_dir)
     words = bench_00b.parse_manifest(manifest_path, min_words=min_words)
-    bench_00b._require_distinct_measurements(words)
+    bench_00b.require_distinct_measurements(words)
 
     raw_by_id: Dict[str, Dict[str, Any]] = {}
     raw_speakers: Dict[str, str] = {}
@@ -1209,6 +1229,7 @@ def pack_manifest(
     trim_rms_threshold: float = DEFAULT_TRIM_RMS_THRESH,
     speaker_id: Optional[str] = None,
     speakers_csv: Optional[Path] = None,
+    words_csv: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """End-to-end optional silence trim, scan, validate, same-phoneme donor pack, and atomic write."""
     if (phonemes_csv is None) == (phonemes_json is None):
@@ -1240,8 +1261,9 @@ def pack_manifest(
         speaker_map=speaker_map,
         allowed_rel_paths=allowed_rel,
     )
+    words_map = load_words_csv(words_csv) if words_csv is not None else None
     manifest_obj = build_auto_manifest(
-        wavs, phoneme_map=active_pmap, min_words=min_words, halo_frames=halo_frames
+        wavs, phoneme_map=active_pmap, min_words=min_words, halo_frames=halo_frames, words_map=words_map
     )
     return write_manifest_atomic_verified(
         manifest_obj, output_path, min_words=min_words, halo_frames=halo_frames
@@ -1274,9 +1296,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--trim-rms-threshold", type=float, default=DEFAULT_TRIM_RMS_THRESH, help="RMS threshold for trim.")
     parser.add_argument("--speaker-id", type=str, default=None, help="Explicit speaker_id for all words.")
     parser.add_argument("--speakers-csv", type=Path, default=None, help="Optional CSV (wav_path,speaker_id).")
-    parser.add_argument("--min-words", type=int, default=DEFAULT_MIN_WORDS, help="Minimum words (default 10).")
+    parser.add_argument("--words-csv", type=Path, default=None, help="Optional UTF-8 CSV (wav_path,word_ru).")
+    parser.add_argument("--min-words", type=int, default=DEFAULT_MIN_WORDS, help=f"Minimum words (default {DEFAULT_MIN_WORDS}).",)
     parser.add_argument("--halo-frames", type=int, default=DEFAULT_HALO_FRAMES, help="Minimum halo frames (>= 2).")
     args = parser.parse_args(argv)
+    if args.min_words < 1:
+        parser.error(f"--min-words must be >= 1 (got {args.min_words})")
 
     if args.whole_ref_precheck is not None:
         summary = whole_ref_precheck(args.whole_ref_precheck)
@@ -1314,6 +1339,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         trim_rms_threshold=args.trim_rms_threshold,
         speaker_id=args.speaker_id,
         speakers_csv=args.speakers_csv,
+        words_csv=args.words_csv,
     )
     print(json.dumps(summary, indent=2, allow_nan=False))
     return 0

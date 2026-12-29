@@ -387,5 +387,43 @@ class TestPackSpeech00bManifestV3(unittest.TestCase):
             for tw in trimmed_wavs:
                 self.assertEqual(stat.S_IMODE(tw.stat().st_mode), 0o644)
 
+    def test_default_60_words_and_cyrillic_word_ru_baza_vs_baza000(self) -> None:
+        self.assertEqual(packer_00b.DEFAULT_MIN_WORDS, 60)
+        ru_baza, ru_voda = "\u0411\u0430\u0437\u0430", "\u0412\u043e\u0434\u0430"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wdir, rows = Path(tmp), Path(tmp) / "w60", []
+            wdir.mkdir()
+            for i in range(60):
+                wp = wdir / f"spkA_w{i:02d}_{i:03d}.wav"
+                _write_wav(wp, _make_voiced_word(150.0 + (i % 12) * 14.0, 0.34, phase=0.17 * i))
+                rows.append((wp.name, "a", 5, 18))
+            csv_p, out_j = root / "p60.csv", root / "m60.json"
+            _write_phonemes_csv(csv_p, rows)
+            self.assertEqual(packer_00b.main(["--wav-dir", str(wdir), "--output", str(out_j), "--phonemes-csv", str(csv_p)]), 0)
+            self.assertEqual(packer_00b.validate_manifest_file(out_j)["word_count"], 60)
+            w59 = root / "w59"
+            w59.mkdir()
+            for i in range(59):
+                nm = f"spkA_w{i:02d}_{i:03d}.wav"
+                (w59 / nm).write_bytes((wdir / nm).read_bytes())
+            with self.assertRaises(ValueError):
+                packer_00b.pack_manifest(w59, root / "m59.json", phonemes_csv=csv_p)
+            with self.assertRaises(SystemExit) as cm:
+                packer_00b.main(["--wav-dir", str(wdir), "--output", str(root / "bad.json"),
+                                 "--phonemes-csv", str(csv_p), "--min-words", "0"])
+            self.assertEqual(cm.exception.code, 2)
+            wd2 = root / "w2"
+            wd2.mkdir()
+            _write_wav(wd2 / "baza.wav", _make_voiced_word(170.0, 0.34, phase=0.1))
+            _write_wav(wd2 / "voda.wav", _make_voiced_word(220.0, 0.34, phase=0.5))
+            ph2, wc2, m2 = root / "p2.csv", root / "w2.csv", root / "m2.json"
+            _write_phonemes_csv(ph2, [("baza.wav", "a", 5, 18), ("voda.wav", "a", 5, 18)])
+            wc2.write_text(f"wav_path,word_ru\nbaza.wav,{ru_baza}\nvoda.wav,{ru_voda}\n", encoding="utf-8")
+            self.assertEqual(packer_00b.main(["--wav-dir", str(wd2), "--output", str(m2),
+                "--phonemes-csv", str(ph2), "--words-csv", str(wc2), "--min-words", "2"]), 0)
+            by_id = {w["word_id"]: w["word_ru"] for w in json.loads(m2.read_text(encoding="utf-8"))["words"]}
+            self.assertEqual((by_id["baza_000"], by_id["voda_001"]), (ru_baza, ru_voda))
+
+
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

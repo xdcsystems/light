@@ -149,8 +149,11 @@ add_executable(light_ai_tests
     test_adex_tier1_event_qos.cpp
     test_modular_cortex_scale.cpp
     test_area_registry.cpp
+    test_ec_split_and_frozen_gate.cpp
     test_ec_flags_online_elig.cpp
     test_ec_gini_allocator.cpp
+    test_ewc_sleep_guard.cpp
+    test_schema_consolidation_gate.cpp
     test_voice_sdr_zipformer.cpp
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp
@@ -178,6 +181,7 @@ add_executable(light_ai_tests
     test_voice_latent_bank.cpp
     test_voice_sprt_aec_reactive.cpp
     test_fast_predictor_w8_01.cpp
+    test_fast_predictor_w8_02.cpp
     test_training_lesson.cpp
     test_teacher_exam.cpp
     test_training_trial.cpp
@@ -187,6 +191,7 @@ add_executable(light_ai_tests
     test_training_promote_card.cpp
     test_telemetry.cpp
     test_bio_runtime_stage.cpp
+    test_ps01_dg_ca3.cpp
     test_bion_checkpoint_worker.cpp
     test_thermal_sysfs.cpp
     test_meminfo_preflight.cpp
@@ -220,6 +225,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/mel_frontend.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/audio/fast_predictor_ipc.cpp
+    ${LIGHT_AI_ROOT}/src/audio/fast_predictor_head.cpp
     ${LIGHT_AI_ROOT}/src/audio/resampler_24k.cpp
     ${LIGHT_AI_ROOT}/src/audio/vocos_contract.cpp
     ${LIGHT_AI_ROOT}/src/audio/vocos_istft.cpp
@@ -239,6 +245,8 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/bio_runtime_stage.cpp
+    ${LIGHT_AI_ROOT}/src/app/ps01_dg_ca3_bench.cpp
+    ${LIGHT_AI_ROOT}/src/app/modular_cortex_runtime.cpp
     ${LIGHT_AI_ROOT}/src/app/bion_checkpoint_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/platform/audit_file_sink.cpp
@@ -357,6 +365,8 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_voice_backup_worker.cpp
     test_bio_runtime_stage.cpp
     test_bion_checkpoint_worker.cpp
+    test_ewc_sleep_guard.cpp
+    test_schema_consolidation_gate.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format_v16.cpp
@@ -377,11 +387,13 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/audio/fast_predictor_ipc.cpp
+    ${LIGHT_AI_ROOT}/src/audio/fast_predictor_head.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/bio_runtime_stage.cpp
+    ${LIGHT_AI_ROOT}/src/app/modular_cortex_runtime.cpp
     ${LIGHT_AI_ROOT}/src/app/bion_checkpoint_worker.cpp
     ${LIGHT_AI_ROOT}/src/app/memory_index_bridge.cpp
     ${LIGHT_AI_ROOT}/src/core/thermal_policy.cpp
@@ -393,6 +405,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/modules/telemetry/shm_reader.cpp
     ${LIGHT_AI_ROOT}/modules/telemetry/telemetry_json.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp
+    ${LIGHT_AI_ROOT}/src/vision/vision_foa_loop.cpp
     ${LIGHT_AI_ROOT}/src/core/rtsp_jitter_pacer.cpp
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/status.cpp
@@ -415,8 +428,11 @@ target_link_options(light_ai_tests_tsan PRIVATE -fsanitize=thread)
 target_link_libraries(light_ai_tests_tsan PRIVATE Threads::Threads rt ${CMAKE_DL_LIBS})
 # BioEngine threads suite: the biocore sources are compiled into the TSan binary itself (instrumented), with the
 # CPU flavour (BIOCORE_ENABLE_OPENCL=0) and the project FP flags; never linked against light_ai::biocore_cpu.
-foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend bion_ab_writer bio_backend
-        da_stdp_math basal_ganglia grn68 bio_engine retina_y8 retina_temporal_diff)
+foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend bion_ab_writer
+        bion_sidecar_store bio_backend da_stdp_math basal_ganglia grn68 bio_engine sleep_replay_planner
+        retina_y8 retina_temporal_diff adex_tier1_backend adex_tier1_soa adex_tier1_event_qos
+        hybrid_bridge gen0_seed modular_cortex_scale area_registry sparse_elig_table ec_gini_allocator
+        ec_split_and_frozen_gate ewc_sleep_guard schema_consolidation_gate)
     target_sources(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/src/${_bio_src}.cpp)
 endforeach()
 target_include_directories(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/include)

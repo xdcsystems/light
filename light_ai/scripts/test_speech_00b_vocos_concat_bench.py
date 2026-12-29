@@ -323,7 +323,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                     {
                         "words": [
                             {
-                                "word_id": "w_align",
+                                "word_id": "w_align", "word_ru": "\u0411\u0430\u0437\u0430",
                                 "ref_wav": "a.wav",
                                 "units": [
                                     {"source_wav": "a.wav", "start_frame": 0, "end_frame": mid},
@@ -345,7 +345,8 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                 )
 
             rep = BENCH.run_benchmark(
-                mp, vocoder_fn=voc, pesq_align_mode="equal_only", pesq_fn=lambda a, b: 3.4, min_words=1
+                mp, vocoder_fn=voc, pesq_align_mode="equal_only", pesq_fn=lambda a, b: 3.4, min_words=1,
+                intelligibility_scores=_asr_ok(["w_align"]),
             )
             for mode in ("whole_ref", "hard_concat", "xfade_2", "xfade_4"):
                 self.assertEqual(rep["modes"][mode]["pesq_skipped_duration_mismatch"], 0, msg=mode)
@@ -533,7 +534,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                     {"source_wav": "r0.wav", "start_frame": 0, "end_frame": 8},
                     {"source_wav": "r1.wav", "start_frame": 8, "end_frame": 16},
                 ]
-                words.append({"word_id": f"w{i}", "ref_wav": f"r{i}.wav", "units": units})
+                words.append({"word_id": f"w{i}", "word_ru": "\u0411\u0430\u0437\u0430", "ref_wav": f"r{i}.wav", "units": units})
             manifest = tmp / "m.json"
             manifest.write_text(json.dumps({"words": words}), encoding="utf-8")
             stderr = io.StringIO()
@@ -547,7 +548,34 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         self.assertTrue(report["whole_ref_valid"])
         hard = report["modes"]["hard_concat"]
         self.assertEqual(hard["pesq_skipped_duration_mismatch"], 4)
-        self.assertEqual(hard["verdict"], "INCOMPLETE")
+        self.assertIsNone(hard["pesq_wb_mean"])
+        self.assertEqual(hard["oracle_delta_summary"]["to_oracle_pesq_evaluated_words"], 4)
+        self.assertEqual(hard["verdict"], "PASS")
+
+    def test_v2_vocos_vs_direct_splice_duration_mismatch_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp, n = Path(td), 30 * BENCH.HOP_LENGTH
+            dur = float(n) / float(BENCH.SAMPLE_RATE_HZ)
+            pa, pb = _synth_harmonic_24k(200.0, dur), _synth_harmonic_24k(200.0, dur, take=1)
+            BENCH.write_pcm16_wav_24k(tmp / "a.wav", pa)
+            BENCH.write_pcm16_wav_24k(tmp / "b.wav", pb)
+            nf = BENCH.compute_mel100(pa).shape[0]
+            mp = tmp / "m.json"
+            mp.write_text(json.dumps({"words": [{"word_id": "w_mis", "word_ru": "\u0411\u0430\u0437\u0430", "ref_wav": "a.wav",
+                "units": [{"source_wav": "a.wav", "start_frame": 0, "end_frame": nf // 2},
+                          {"source_wav": "b.wav", "start_frame": nf // 2, "end_frame": nf}]}]}), encoding="utf-8")
+            c = {"n": 0}
+            def voc(m: np.ndarray) -> np.ndarray:
+                c["n"] += 1
+                no = (m.shape[0] if c["n"] == 1 else m.shape[0] - 3) * BENCH.HOP_LENGTH
+                return _synth_harmonic_24k(200.0, float(no) / float(BENCH.SAMPLE_RATE_HZ))
+            rep = BENCH.run_benchmark(mp, vocoder_fn=voc, pesq_align_mode="equal_only", pesq_fn=lambda a, b: 3.5,
+                                      min_words=1, intelligibility_scores=_asr_ok(["w_mis"]))
+            hc = rep["modes"]["hard_concat"]
+            self.assertTrue(rep["whole_ref_valid"])
+            self.assertEqual(hc["oracle_delta_summary"]["to_oracle_pesq_skipped_duration_mismatch"], 1)
+            self.assertIsNone(hc["oracle_delta_summary"]["pesq_wb_to_oracle_mean"])
+            self.assertEqual(hc["verdict"], "INCOMPLETE")
 
     def _run_mixed_words(
         self,
@@ -582,13 +610,14 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                     {"source_wav": f"r{i}.wav", "start_frame": 0, "end_frame": frames // 2},
                     {"source_wav": f"d{i}.wav", "start_frame": frames // 2, "end_frame": frames - dropped_frames},
                 ]
-                words.append({"word_id": f"w{i}", "ref_wav": f"r{i}.wav", "units": units})
+                words.append({"word_id": f"w{i}", "word_ru": "\u0411\u0430\u0437\u0430", "ref_wav": f"r{i}.wav", "units": units})
             if copied_units:
                 words[3]["units"] = words[0]["units"]
             manifest = tmp / "m.json"
             manifest.write_text(json.dumps({"words": words}), encoding="utf-8")
             return BENCH.run_benchmark(
-                manifest, vocoder_fn=lambda m: by_len[m.shape[0]], pesq_fn=lambda a, b: 4.0, min_words=4
+                manifest, vocoder_fn=lambda m: by_len[m.shape[0]], pesq_fn=lambda a, b: 4.0, min_words=4,
+                intelligibility_scores=_asr_ok([f"w{i}" for i in range(4)]),
             )
 
     def test_f0_verdict_needs_voiced_seams_in_half_of_the_words(self) -> None:
@@ -757,6 +786,88 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                     ),
                     2,
                 )
+
+
+def _asr_ok(wids: list[str], text: str = "\u0411\u0430\u0437\u0430") -> dict[str, object]:
+    return {"asr_measurer_model": "asr_ru", "asr_measurer_sha256": "a" * 64,
+            "asr_responses": {m: {w: text for w in wids} for m in BENCH.ASR_RESPONSE_MODES}}
+
+
+class TestExperimentBCriterionV2(unittest.TestCase):
+    def test_v2_thresholds_and_strict_gates(self) -> None:
+        exp = {"MIN_WORDS": 60, "PASS_WHOLE_REF_PESQ_WB_MIN": 3.00, "PASS_WHOLE_REF_LSD_DB_MAX": 2.00,
+               "PASS_PESQ_WB_MIN": 3.00, "PASS_LSD_DB_MAX": 2.50, "KILL_PESQ_WB_MAX": 2.20,
+               "PASS_R_MEL_MAX": 1.80, "PASS_DF0_SEMITONES_MAX": 1.50, "KILL_R_MEL_MIN": 2.50,
+               "KILL_DF0_SEMITONES_MIN": 3.00, "PASS_INTELLIGIBILITY_MIN": 0.80,
+               "PASS_INTELLIGIBILITY_MAX_DROP_PP": 10.0, "KILL_DIRECT_SPLICE_INTELLIGIBILITY_MIN": 0.80,
+               "MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY": 0.90}
+        for k, v in exp.items():
+            self.assertEqual(getattr(BENCH, k), v)
+        for args, kw, want in [((1.2, 0.5, 2.50, 3.00), {}, "PASS"), ((1.2, 0.5, 2.51, 3.80), {}, "PARTIAL"),
+            ((1.2, 0.5, 1.00, 2.99), {}, "PARTIAL"), ((1.0, 0.0, 2.00, 3.00), {"is_whole_ref": True}, "PASS"),
+            ((1.0, 0.0, 2.01, 3.50), {"is_whole_ref": True}, "PARTIAL"),
+            ((1.0, 0.0, 1.50, 2.99), {"is_whole_ref": True}, "PARTIAL"),
+            ((1.0, 0.0, 1.50, 2.19), {"is_whole_ref": True}, "KILL")]:
+            self.assertEqual(BENCH.classify_experiment_b(*args, **kw), want)
+        d = BENCH.classify_experiment_b_detail(1.2, 0.5, 1.00, 2.19)
+        self.assertEqual((d["verdict"], d["kill_attribution"]), ("KILL", "vocos"))
+
+    def test_rec126_asr_90pct_invalid_never_kill_and_splice_gates(self) -> None:
+        inv = BENCH.classify_experiment_b_detail(3.0, 4.0, 5.0, 1.5, whole_ref_intelligibility=0.89,
+            direct_splice_intelligibility=0.50, vocos_splice_intelligibility=0.40, require_intelligibility=True)
+        self.assertEqual((inv["verdict"], inv["kill_attribution"], inv["kill_reason"]),
+                         ("INVALID", None, "asr_measurer_whole_ref_below_90pct"))
+        for (lsd, pesq, wr, ds, vs), want in [
+            ((2.0, 3.2, 0.90, 0.85, 0.80), ("PASS", None, None)),
+            ((2.0, 3.2, 0.95, 0.90, 0.84), ("PARTIAL", None, None)),
+            ((1.5, 3.6, 0.95, 0.79, 0.85), ("KILL", "splice_method", "direct_splice_intelligibility_below_80pct"))]:
+            d = BENCH.classify_experiment_b_detail(1.2, 0.5, lsd, pesq, whole_ref_intelligibility=wr,
+                direct_splice_intelligibility=ds, vocos_splice_intelligibility=vs, require_intelligibility=True)
+            self.assertEqual((d["verdict"], d["kill_attribution"], d["kill_reason"]), want)
+        self.assertEqual(BENCH.classify_experiment_b_detail(1.2, 0.5, 1.5, 3.6, require_intelligibility=True)["verdict"], "INCOMPLETE")
+
+    def test_rec126_per_word_asr_baza_vs_baza000_and_no_precomputed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p, t = Path(td), np.arange(40 * BENCH.HOP_LENGTH, dtype=np.float64) / float(BENCH.SAMPLE_RATE_HZ)
+            BENCH.write_pcm16_wav_24k(p / "w1.wav", 0.25 * np.sin(2.0 * np.pi * 180.0 * t))
+            BENCH.write_pcm16_wav_24k(p / "w2.wav", 0.25 * np.sin(2.0 * np.pi * 240.0 * t))
+            mp = p / "m.json"
+            mp.write_text(json.dumps({"words": [{"word_id": "baza_000", "word_ru": "\u0411\u0430\u0437\u0430", "ref_wav": "w1.wav",
+                "units": [{"source_wav": "w1.wav", "start_frame": 0, "end_frame": 16},
+                          {"source_wav": "w2.wav", "start_frame": 16, "end_frame": 24},
+                          {"source_wav": "w1.wav", "start_frame": 24, "end_frame": 40}]}]}), encoding="utf-8")
+            w1 = BENCH.read_wav_24k_mono(p / "w1.wav")
+            voc = lambda m: w1.copy()
+            with self.assertRaisesRegex(BENCH.BenchError, "pre-computed"):
+                BENCH.run_benchmark(mp, vocoder_fn=voc, pesq_fn=lambda a, b: 3.5, min_words=1,
+                    intelligibility_scores={"asr_measurer_model": "asr_ru", "asr_measurer_sha256": "b" * 64, "whole_ref": 0.95})
+            rep = BENCH.run_benchmark(mp, vocoder_fn=voc, pesq_fn=lambda a, b: 3.5, min_words=1,
+                intelligibility_scores=_asr_ok(["baza_000"], "\u0431\u0430\u0437\u0430!"),
+                dnsmos_nisqa_scores={"xfade_4": {"nisqa_mos_mean": 1.0}})
+            self.assertTrue(rep["whole_ref_valid"])
+            self.assertEqual((rep["modes"]["xfade_4"]["intelligibility"]["whole_ref"],
+                              rep["modes"]["xfade_4"]["dnsmos_nisqa"]["nisqa_mos_mean"]), (1.0, 1.0))
+            inv = BENCH.run_benchmark(mp, vocoder_fn=voc, pesq_fn=lambda a, b: 3.5, min_words=1,
+                intelligibility_scores=_asr_ok(["baza_000"], "baza_000"))
+            self.assertFalse(inv["whole_ref_valid"])
+            self.assertEqual((inv["modes"]["whole_ref"]["verdict"], inv["modes"]["xfade_4"]["verdict"],
+                              inv["modes"]["xfade_4"]["kill_attribution"]), ("INVALID", "INVALID", None))
+
+    def test_rec126_centered_active_mask_512_and_active_lsd_gate(self) -> None:
+        hop = BENCH.HOP_LENGTH
+        t = np.arange(40 * hop, dtype=np.float64) / float(BENCH.SAMPLE_RATE_HZ)
+        ref = np.zeros(40 * hop, dtype=np.float64)
+        ref[12 * hop : 28 * hop] = sum(0.03 * np.sin(2.0 * math.pi * f * t[12 * hop : 28 * hop]) for f in range(300, 6000, 300))
+        cand = ref.copy()
+        cand[: 6 * hop] = 0.02 * np.sin(2.0 * math.pi * 9800.0 * t[: 6 * hop])
+        diag = BENCH.compute_lsd_band_diagnostics(ref, cand)
+        self.assertLess(float(diag["lsd_active_db"]), 0.20)
+        self.assertGreater(float(diag["lsd_full_db"]), float(diag["lsd_active_db"]) + 1.0)
+        # Centered 512-sample mask: narrow burst at sample 0 activates frames {0,1,2} (3), vs 1 if unpadded.
+        burst = np.zeros(20 * hop, dtype=np.float64)
+        burst[:32] = 0.5
+        self.assertEqual(int(BENCH.compute_lsd_band_diagnostics(burst, burst)["active_frames"]), 3)
+        self.assertIs(BENCH.require_distinct_measurements, BENCH._require_distinct_measurements)
 
 
 if __name__ == "__main__":

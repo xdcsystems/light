@@ -29,8 +29,13 @@ MAX_300K_RSS_MIB = 1000.0
 MAX_300K_SWAP_MIB = 0.0
 REQUIRED_RSS_MODES = ("none", "int16", "int16_q213_sr", "fp32")
 
-MAX_MALI_STATE_ERR = 1e-4
-MAX_MALI_DELTA_W_ERR = 5e-4
+# Strict Mali long-parity thresholds (Record 123-4 / 126-9; never weakened).
+MAX_MALI_DELTA_W_ABS_FLOOR = 3.0e-5
+MAX_MALI_DELTA_W_REL_TOL = 2.0e-2
+MAX_MALI_ARGMAX_REL_ERR = 2.0e-2
+MAX_MALI_VM_ERR_MV = 1.0e-3
+MAX_MALI_ION_DRIFT = 1.0e-9
+MAX_MALI_NAN_INF = 0
 
 REQUIRED_GRID_118G_CELLS = 24
 MAX_GRID_118G_SEIZURES = 0
@@ -263,22 +268,37 @@ def _check_mali_long_parity(data: Dict[str, Any]) -> List[str]:
     try:
         passed = _require_bool(data, "passed", "mali_long_parity")
         nan_inf = _require_int(data, "nan_inf_count", "mali_long_parity")
-        state_err = _require_finite_float(data, "max_state_err", "mali_long_parity")
+        vm_err_mv = _require_finite_float(data, "max_abs_vm_err_mv", "mali_long_parity")
+        ion_drift = _require_finite_float(data, "ion_drift", "mali_long_parity")
+        argmax_err = _require_finite_float(data, "argmax_rel_err", "mali_long_parity")
+        dw_ref = _require_finite_float(data, "delta_w_ref", "mali_long_parity")
         dw_err = _require_finite_float(data, "max_delta_w_err", "mali_long_parity")
     except AuditError as exc:
         return [str(exc)]
     if not passed:
         failures.append("mali_long_parity: passed is False")
-    if nan_inf != 0:
-        failures.append(f"mali_long_parity: nan_inf_count={nan_inf} != 0")
-    if state_err < 0.0 or state_err > MAX_MALI_STATE_ERR:
+    if nan_inf != MAX_MALI_NAN_INF:
+        failures.append(f"mali_long_parity: nan_inf_count={nan_inf} != {MAX_MALI_NAN_INF}")
+    if vm_err_mv < 0.0 or vm_err_mv > MAX_MALI_VM_ERR_MV:
         failures.append(
-            f"mali_long_parity: max_state_err={state_err:.3e} out of [0, {MAX_MALI_STATE_ERR:.1e}]"
+            f"mali_long_parity: max_abs_vm_err_mv={vm_err_mv:.3e} out of [0, {MAX_MALI_VM_ERR_MV:.1e}]"
         )
-    if dw_err < 0.0 or dw_err > MAX_MALI_DELTA_W_ERR:
+    if ion_drift < 0.0 or ion_drift > MAX_MALI_ION_DRIFT:
         failures.append(
-            f"mali_long_parity: max_delta_w_err={dw_err:.3e} out of [0, {MAX_MALI_DELTA_W_ERR:.1e}]"
+            f"mali_long_parity: ion_drift={ion_drift:.3e} out of [0, {MAX_MALI_ION_DRIFT:.1e}]"
         )
+    if argmax_err < 0.0 or argmax_err > MAX_MALI_ARGMAX_REL_ERR:
+        failures.append(
+            f"mali_long_parity: argmax_rel_err={argmax_err:.3e} out of [0, {MAX_MALI_ARGMAX_REL_ERR:.1e}]"
+        )
+    if dw_ref < 0.0:
+        failures.append(f"mali_long_parity: delta_w_ref={dw_ref:.3e} < 0")
+    else:
+        allowed_dw = max(MAX_MALI_DELTA_W_ABS_FLOOR, MAX_MALI_DELTA_W_REL_TOL * dw_ref)
+        if dw_err < 0.0 or dw_err > allowed_dw:
+            failures.append(
+                f"mali_long_parity: max_delta_w_err={dw_err:.3e} out of [0, {allowed_dw:.3e}]"
+            )
     return failures
 
 

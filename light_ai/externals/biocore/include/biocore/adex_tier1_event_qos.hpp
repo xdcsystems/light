@@ -192,6 +192,7 @@ inline namespace BIOCORE_FLAVOUR_NS
     {
         Bin1bU16Col = 0u,
         Int4U16Col = 1u,
+        Int8U16Col = 2u,
     };
 
     // Zero-copy view for compact intra-column CSR + optional inter-column EC routes (PR-W7-02).

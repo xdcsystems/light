@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "app/bio_runtime_stage.hpp"
+#include "vision/vision_foa_loop.hpp"
 #include "audio/curiosity_client.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "check.hpp"
@@ -4201,6 +4202,670 @@ namespace
         std::filesystem::remove_all( dir, ec );
     }
 
+    void check_pr_int_07_retina_tdiff_y8_and_corollary_discharge( TestRun& t )
+    {
+        const std::string dir = make_temp_state_dir( "pr_int07_retina" );
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = std::string( "/light_ai_pr_int07_telem_" ) + std::to_string( ::getpid() );
+        cfg.core_ipc_shm_name = std::string( "/light_ai_pr_int07_ipc_" ) + std::to_string( ::getpid() );
+        cfg.guard_required = false;
+        cfg.rt_prio = 0;
+        cfg.neurons = 16;
+        cfg.comps_per_neuron = 3;
+        cfg.synapses = 64;
+        cfg.unlink_shm_on_exit = true;
+        const StopFlag stop {};
+        std::ostringstream out_s {};
+        std::ostringstream err_s {};
+        const Log log( out_s, err_s );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+
+        light_ai::vision::FoaConfig fcfg {};
+        fcfg.min_inter_saccade_us = light_ai::vision::kFoaHardInterSaccadeFloorUs;
+        fcfg.override_min_interval_us = light_ai::vision::kFoaStrictOverrideIntervalUs;
+        light_ai::vision::FoaController foa {};
+        CHECK( t, foa.init(
+                      fcfg,
+                      []( void* const ctx ) noexcept {
+                          auto* const bio = static_cast<light_ai::app::BioRuntimeStage*>( ctx );
+                          if ( bio != nullptr )
+                              bio->notify_foa_corollary_discharge();
+                      },
+                      &stage )
+                      .ok() );
+
+        biocore::RetinaGeometry geo {};
+        CHECK( t, biocore::make_retina_geometry( 64u, 64u, 64u, light_ai::app::kMaxSensorySpikes, geo ).ok() );
+        const std::vector<uint8_t> y8_a( 64u * 64u, 96u );
+        const std::vector<uint8_t> y8_b( 64u * 64u, 180u );
+
+        // Before 3 frames: temporal diff not settled and cross-modal binding suppressed.
+        CHECK( t, !stage.retina_temporal_settled() );
+        CHECK( t, !stage.crossmodal_binding_allowed() );
+
+        CHECK( t, stage.feed_retina_y8_frame( 1000uLL, y8_a.data(), geo ).ok() );
+        CHECK( t, !stage.retina_temporal_settled() );
+        CHECK( t, !stage.crossmodal_binding_allowed() );
+
+        CHECK( t, stage.feed_retina_y8_frame( 2000uLL, y8_b.data(), geo ).ok() );
+        CHECK( t, !stage.retina_temporal_settled() );
+        CHECK( t, !stage.crossmodal_binding_allowed() );
+
+        CHECK( t, stage.feed_retina_y8_frame( 3000uLL, y8_a.data(), geo ).ok() );
+        CHECK( t, stage.retina_temporal_settled() );
+        CHECK( t, stage.crossmodal_binding_allowed() );
+        CHECK_EQ( t, stage.retina_y8_frames_processed(), 3uLL );
+
+        // Trigger FOA saccade -> corollary discharge immediately suppresses cross-modal binding.
+        light_ai::vision::FoaStepInput fin {};
+        fin.now_us = 200000uLL;
+        fin.target_valid = true;
+        fin.target_confidence = 0.95f;
+        fin.frame_luma = 0.5f;
+        fin.target_pose = light_ai::vision::FoaPose { 0.25f, 0.25f, 0.5f };
+        light_ai::vision::FoaStepOutput fout {};
+        CHECK( t, foa.step( fin, fout ).ok() );
+        CHECK( t, fout.saccade_triggered );
+        CHECK( t, fout.corollary_discharge_fired );
+        CHECK( t, stage.foa_corollary_discharge_events() >= 1uLL );
+        CHECK( t, !stage.retina_temporal_settled() );
+        CHECK( t, !stage.crossmodal_binding_allowed() );
+
+        // Post-saccade 3-frame suppression window: frames 1 and 2 remain suppressed, frame 3 settles.
+        CHECK( t, stage.feed_retina_y8_frame( 4000uLL, y8_b.data(), geo ).ok() );
+        CHECK( t, !stage.crossmodal_binding_allowed() );
+        CHECK( t, stage.feed_retina_y8_frame( 5000uLL, y8_a.data(), geo ).ok() );
+        CHECK( t, !stage.crossmodal_binding_allowed() );
+        CHECK( t, stage.feed_retina_y8_frame( 6000uLL, y8_b.data(), geo ).ok() );
+        CHECK( t, stage.retina_temporal_settled() );
+        CHECK( t, stage.crossmodal_binding_allowed() );
+
+        // Fail-closed on null Y8 pointer: returns Invalid without clearing settled state.
+        CHECK( t, stage.feed_retina_y8_frame( 7000uLL, nullptr, geo ).code() == Errc::Invalid );
+        CHECK( t, stage.retina_temporal_settled() );
+        CHECK( t, stage.shutdown().ok() );
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    bool write_int09_text_file( const std::string& path, const char* const text )
+    {
+        std::error_code ec;
+        const std::filesystem::path parent = std::filesystem::path( path ).parent_path();
+        if ( !parent.empty() )
+        {
+            std::filesystem::create_directories( parent, ec );
+            if ( ec )
+            {
+                return false;
+            }
+        }
+        std::ofstream f( path, std::ios::binary | std::ios::trunc );
+        if ( !f.is_open() )
+        {
+            return false;
+        }
+        f << text;
+        f.flush();
+        return f.good();
+    }
+
+    void check_pr_int_09_preflight_snapshot_deterministic( TestRun& t )
+    {
+        using light_ai::app::ModularCortexBudgetReport;
+        using light_ai::app::ModularCortexRuntimeConfig;
+        using light_ai::app::ModularTraceMode;
+
+        ModularCortexRuntimeConfig cfg {};
+        cfg.enabled = true;
+        cfg.scale_divisor = 1u;
+        cfg.enable_int16_delta = true;
+        cfg.trace_mode = ModularTraceMode::Int16;
+        cfg.require_cma = true;
+
+        light_ai::sys::MeminfoSnapshot ok_snap {};
+        ok_snap.mem_available_kib = 1048576uLL;
+        ok_snap.cma_free_kib = 262144uLL;
+        ok_snap.has_mem_available = true;
+        ok_snap.has_cma_free = true;
+
+        ModularCortexBudgetReport rep {};
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, ok_snap, rep ).ok() );
+        CHECK( t, rep.preflight_ok );
+        CHECK_EQ( t, rep.total_neurons, 300000u );
+        CHECK_EQ( t, rep.trainable_synapses, 21000000uLL );
+        CHECK( t, rep.cortex_with_ec_bytes <= light_ai::app::kModularCortexMaxBytes );
+        CHECK( t, rep.total_with_plastic_bytes <= light_ai::app::kModularTotalWithPlasticMaxBytes );
+
+        // Fail closed on MemAvailable < 600 MiB (no mutation of out_report).
+        light_ai::sys::MeminfoSnapshot low_mem = ok_snap;
+        low_mem.mem_available_kib = 204800uLL;
+        ModularCortexBudgetReport untouched {};
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, low_mem, untouched ).code() ==
+                      Errc::NoMemory );
+        CHECK( t, !untouched.preflight_ok );
+
+        // Fail closed on CmaFree < 150 MiB and on absent CmaFree when require_cma is true.
+        light_ai::sys::MeminfoSnapshot low_cma = ok_snap;
+        low_cma.cma_free_kib = 65536uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, low_cma, untouched ).code() ==
+                      Errc::NoMemory );
+        light_ai::sys::MeminfoSnapshot no_cma = ok_snap;
+        no_cma.has_cma_free = false;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, no_cma, untouched ).code() ==
+                      Errc::Absent );
+
+        // Fail closed on trainable > 7% / 21M cap and on tight total cap.
+        ModularCortexRuntimeConfig bad_tr = cfg;
+        bad_tr.trainable_synapses = 21000001uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( bad_tr, ok_snap, untouched ).code() ==
+                      Errc::Invalid );
+        ModularCortexRuntimeConfig tight_cap = cfg;
+        tight_cap.max_total_bytes = rep.cortex_with_ec_bytes + 1024uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( tight_cap, ok_snap, untouched ).code() ==
+                      Errc::NoMemory );
+
+        // Exact threshold boundary checks: 614399 vs 614400 KiB, 153599 vs 153600 KiB,
+        // has_mem_available = false, and max_cortex_bytes violation.
+        light_ai::sys::MeminfoSnapshot exact_ok {};
+        exact_ok.mem_available_kib = 614400uLL;
+        exact_ok.cma_free_kib = 153600uLL;
+        exact_ok.has_mem_available = true;
+        exact_ok.has_cma_free = true;
+        ModularCortexBudgetReport exact_rep {};
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, exact_ok, exact_rep ).ok() );
+        CHECK( t, exact_rep.preflight_ok );
+
+        light_ai::sys::MeminfoSnapshot mem_minus1 = exact_ok;
+        mem_minus1.mem_available_kib = 614399uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, mem_minus1, untouched ).code() ==
+                      Errc::NoMemory );
+
+        light_ai::sys::MeminfoSnapshot cma_minus1 = exact_ok;
+        cma_minus1.cma_free_kib = 153599uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, cma_minus1, untouched ).code() ==
+                      Errc::NoMemory );
+
+        light_ai::sys::MeminfoSnapshot no_mem = exact_ok;
+        no_mem.has_mem_available = false;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( cfg, no_mem, untouched ).code() ==
+                      Errc::Absent );
+
+        ModularCortexRuntimeConfig tight_cortex = cfg;
+        tight_cortex.max_cortex_bytes = rep.cortex_with_ec_bytes - 1uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget_from_snapshot( tight_cortex, ok_snap, untouched ).code() ==
+                      Errc::NoMemory );
+        CHECK( t, !untouched.preflight_ok );
+    }
+
+    void check_pr_int_09_preflight_fail_closed( TestRun& t )
+    {
+        using light_ai::app::ModularCortexBudgetReport;
+        using light_ai::app::ModularCortexRuntimeConfig;
+        using light_ai::app::ModularTraceMode;
+
+        const std::string dir = make_temp_state_dir( "pr_int09_pre" );
+        const std::string ok_mem = dir + "/meminfo_ok";
+        const std::string low_mem = dir + "/meminfo_low";
+        const std::string low_cma = dir + "/meminfo_cma";
+        CHECK( t, write_int09_text_file( ok_mem, "MemAvailable:    1048576 kB\nCmaFree:          262144 kB\n" ) );
+        CHECK( t, write_int09_text_file( low_mem, "MemAvailable:     204800 kB\nCmaFree:          262144 kB\n" ) );
+        CHECK( t, write_int09_text_file( low_cma, "MemAvailable:    1048576 kB\nCmaFree:           65536 kB\n" ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+
+        ModularCortexRuntimeConfig cfg {};
+        cfg.enabled = true;
+        cfg.scale_divisor = 1u;
+        cfg.enable_int16_delta = true;
+        cfg.trace_mode = ModularTraceMode::Int16;
+        cfg.meminfo_path = ok_mem;
+        ModularCortexBudgetReport rep {};
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( cfg, log, rep ).ok() );
+        CHECK( t, rep.preflight_ok );
+        CHECK_EQ( t, rep.total_neurons, 300000u );
+        CHECK_EQ( t, rep.trainable_synapses, 21000000uLL );
+        CHECK( t, rep.cortex_with_ec_bytes <= light_ai::app::kModularCortexMaxBytes );
+        CHECK( t, rep.total_with_plastic_bytes <= light_ai::app::kModularTotalWithPlasticMaxBytes );
+
+        // Fail closed on MemAvailable < 600 MiB (no mutation of rep).
+        ModularCortexRuntimeConfig bad_mem = cfg;
+        bad_mem.meminfo_path = low_mem;
+        ModularCortexBudgetReport untouched {};
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( bad_mem, log, untouched ).code() == Errc::NoMemory );
+        CHECK( t, !untouched.preflight_ok );
+
+        // Fail closed on CmaFree < 150 MiB.
+        ModularCortexRuntimeConfig bad_cma = cfg;
+        bad_cma.meminfo_path = low_cma;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( bad_cma, log, untouched ).code() == Errc::NoMemory );
+
+        // Fail closed when trainable synapses exceed 7% / 21M cap.
+        ModularCortexRuntimeConfig bad_tr = cfg;
+        bad_tr.trainable_synapses = 21000001uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( bad_tr, log, untouched ).code() == Errc::Invalid );
+
+        // Fail closed when total_with_plastic_bytes exceeds max_total_bytes.
+        ModularCortexRuntimeConfig tight_cap = cfg;
+        tight_cap.max_total_bytes = rep.cortex_with_ec_bytes + 1024uLL;
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( tight_cap, log, untouched ).code() == Errc::NoMemory );
+
+        // Fail closed with Errc::Failed when meminfo_path does not exist.
+        ModularCortexRuntimeConfig missing_cfg = cfg;
+        missing_cfg.meminfo_path = dir + "/meminfo_does_not_exist";
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( missing_cfg, log, untouched ).code() ==
+                      Errc::Failed );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    void check_pr_int_09_modular_runtime_determinism( TestRun& t )
+    {
+        using light_ai::app::ModularCortexRuntime;
+        using light_ai::app::ModularCortexRuntimeConfig;
+        using light_ai::app::ModularTraceMode;
+
+        const std::string dir = make_temp_state_dir( "pr_int09_det" );
+        const std::string mem_path = dir + "/meminfo_ok";
+        const std::string sidecar_dir = dir + "/nvme_sidecar";
+        const std::string emmc_dir = dir + "/emmc_backup";
+        std::filesystem::create_directories( sidecar_dir );
+        std::filesystem::create_directories( emmc_dir );
+        CHECK( t, write_int09_text_file( mem_path, "MemAvailable:    1048576 kB\nCmaFree:          262144 kB\n" ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 256u;
+        bcfg.active_compartments = 768u;
+        bcfg.active_synapses = 1024u;
+        biocore::CpuNeonFp64Backend t0_a {};
+        biocore::CpuNeonFp64Backend t0_b {};
+        CHECK( t, t0_a.init( bcfg ).ok() );
+        CHECK( t, t0_b.init( bcfg ).ok() );
+
+        ModularCortexRuntimeConfig mcfg {};
+        mcfg.enabled = true;
+        mcfg.scale_divisor = 100u;
+        mcfg.enable_int16_delta = true;
+        mcfg.trace_mode = ModularTraceMode::Int16;
+        mcfg.meminfo_path = mem_path;
+        mcfg.sidecar_dir = sidecar_dir;
+        mcfg.emmc_backup_dir = emmc_dir;
+
+        // Fail-closed when use_opencl is requested on CPU-only init path.
+        ModularCortexRuntimeConfig bad_ocl = mcfg;
+        bad_ocl.use_opencl = true;
+        ModularCortexRuntime rt_ocl_fail;
+        CHECK( t, rt_ocl_fail.init( bad_ocl, t0_a, log ).code() == Errc::Invalid );
+        CHECK( t, !rt_ocl_fail.ready() );
+
+        // Disjoint sidecar vs eMMC enforcement (fail-closed if equal).
+        ModularCortexRuntimeConfig bad_sc = mcfg;
+        bad_sc.emmc_backup_dir = sidecar_dir;
+        ModularCortexRuntime rt_bad;
+        CHECK( t, !rt_bad.init( bad_sc, t0_a, log ).ok() );
+        CHECK( t, !rt_bad.ready() );
+
+        ModularCortexRuntime rt_a;
+        ModularCortexRuntime rt_b;
+        CHECK( t, rt_a.init( mcfg, t0_a, log ).ok() );
+        CHECK( t, rt_b.init( mcfg, t0_b, log ).ok() );
+        CHECK( t, rt_a.ready() && rt_a.sidecar_ready() );
+        CHECK( t, rt_b.ready() && rt_b.sidecar_ready() );
+
+        // 0-ULP bit-exact determinism across two independent runs via ModularOclStepFn.
+        const biocore::AdexTier1StepConfig scfg {};
+        for ( uint32_t step = 0u; step < 8u; ++step )
+        {
+            biocore::AdexTier1StepMetrics ma {};
+            biocore::AdexTier1StepMetrics mb {};
+            CHECK( t, rt_a.step_noalloc( scfg, ma ).ok() );
+            CHECK( t, rt_b.step_noalloc( scfg, mb ).ok() );
+            CHECK_EQ( t, ma.spike_count, mb.spike_count );
+            CHECK_EQ( t, ma.sat_flag, mb.sat_flag );
+        }
+        CHECK_EQ( t, rt_a.step_count(), 8uLL );
+        rt_a.reset();
+        rt_b.reset();
+        CHECK( t, !rt_a.ready() );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    void check_pr_int_09_q213_sr_mode_and_clamp( TestRun& t )
+    {
+        using light_ai::app::ModularTraceMode;
+
+        CHECK( t, light_ai::app::is_valid_modular_trace_mode( 0u ) );
+        CHECK( t, light_ai::app::is_valid_modular_trace_mode( 1u ) );
+        CHECK( t, light_ai::app::is_valid_modular_trace_mode( 2u ) );
+        CHECK( t, light_ai::app::is_valid_modular_trace_mode( 3u ) );
+        CHECK( t, !light_ai::app::is_valid_modular_trace_mode( 4u ) );
+        CHECK_EQ( t, static_cast<unsigned>( light_ai::app::decode_modular_trace_mode( 0u ) ),
+                  static_cast<unsigned>( ModularTraceMode::None ) );
+        CHECK_EQ( t, static_cast<unsigned>( light_ai::app::decode_modular_trace_mode( 1u ) ),
+                  static_cast<unsigned>( ModularTraceMode::Int16 ) );
+        CHECK_EQ( t, static_cast<unsigned>( light_ai::app::decode_modular_trace_mode( 2u ) ),
+                  static_cast<unsigned>( ModularTraceMode::Fp32 ) );
+        CHECK_EQ( t, static_cast<unsigned>( light_ai::app::decode_modular_trace_mode( 3u ) ),
+                  static_cast<unsigned>( ModularTraceMode::Int16Q213Sr ) );
+
+        const uint64_t seed = 0x123456789ABCDEF0uLL;
+        const int16_t q_neg4 = light_ai::app::quantize_trace_q213_sr( -4.0, seed, 1uLL, 0uLL );
+        const int16_t q_neg_oob = light_ai::app::quantize_trace_q213_sr( -100.0, seed, 1uLL, 1uLL );
+        const int16_t q_neg_inf =
+            light_ai::app::quantize_trace_q213_sr( -std::numeric_limits<double>::infinity(), seed, 1uLL, 2uLL );
+        CHECK_EQ( t, static_cast<int>( q_neg4 ), -32768 );
+        CHECK_EQ( t, static_cast<int>( q_neg_oob ), -32768 );
+        CHECK_EQ( t, static_cast<int>( q_neg_inf ), -32768 );
+        CHECK_NEAR( t, light_ai::app::dequantize_trace_q213( q_neg4 ), -4.0, 1e-12 );
+
+        const int16_t q_pos4 = light_ai::app::quantize_trace_q213_sr( 4.0, seed, 1uLL, 3uLL );
+        const int16_t q_pos_oob = light_ai::app::quantize_trace_q213_sr( 100.0, seed, 1uLL, 4uLL );
+        const int16_t q_pos_inf =
+            light_ai::app::quantize_trace_q213_sr( std::numeric_limits<double>::infinity(), seed, 1uLL, 5uLL );
+        CHECK_EQ( t, static_cast<int>( q_pos4 ), 32767 );
+        CHECK_EQ( t, static_cast<int>( q_pos_oob ), 32767 );
+        CHECK_EQ( t, static_cast<int>( q_pos_inf ), 32767 );
+        CHECK( t, light_ai::app::dequantize_trace_q213( q_pos4 ) < 4.0 );
+        CHECK_NEAR( t, light_ai::app::dequantize_trace_q213( q_pos4 ), light_ai::app::kModularTraceQ213Max, 1e-12 );
+
+        const int16_t q_nan =
+            light_ai::app::quantize_trace_q213_sr( std::numeric_limits<double>::quiet_NaN(), seed, 1uLL, 6uLL );
+        CHECK_EQ( t, static_cast<int>( q_nan ), 0 );
+    }
+
+    void check_pr_int_09_q213_sr_determinism_and_unbiased( TestRun& t )
+    {
+        const uint64_t seed = 0x123456789ABCDEF0uLL;
+        for ( uint64_t idx = 0uLL; idx < 32uLL; ++idx )
+        {
+            const double val = -1.25 + ( static_cast<double>( idx ) * 0.0812345 );
+            const int16_t a = light_ai::app::quantize_trace_q213_sr( val, seed, 7uLL, idx );
+            const int16_t b = light_ai::app::quantize_trace_q213_sr( val, seed, 7uLL, idx );
+            CHECK_EQ( t, static_cast<int>( a ), static_cast<int>( b ) );
+            const double u = light_ai::app::modular_trace_sr_unit_u53( seed, 7uLL, idx );
+            CHECK( t, ( u >= 0.0 ) && ( u < 1.0 ) );
+        }
+
+        constexpr std::size_t slot_count = 512u;
+        constexpr uint64_t step_count = 200uLL;
+        const double sub_lsb_pos = 0.25 / light_ai::app::kModularTraceQ213Scale;
+        const double sub_lsb_neg = -0.25 / light_ai::app::kModularTraceQ213Scale;
+        double sum_pos = 0.0;
+        double sum_neg = 0.0;
+        for ( std::size_t s = 0u; s < slot_count; ++s )
+        {
+            int16_t slot_p = 0;
+            int16_t slot_n = 0;
+            for ( uint64_t step = 0uLL; step < step_count; ++step )
+            {
+                light_ai::app::update_trace_q213_sr(
+                    slot_p, sub_lsb_pos, seed, step, static_cast<uint64_t>( s ) );
+                light_ai::app::update_trace_q213_sr(
+                    slot_n, sub_lsb_neg, seed ^ 0x55AA55AAuLL, step, static_cast<uint64_t>( s ) );
+            }
+            sum_pos += light_ai::app::dequantize_trace_q213( slot_p );
+            sum_neg += light_ai::app::dequantize_trace_q213( slot_n );
+        }
+        const double expected_pos = static_cast<double>( step_count ) * sub_lsb_pos;
+        const double expected_neg = static_cast<double>( step_count ) * sub_lsb_neg;
+        CHECK_NEAR( t, sum_pos / static_cast<double>( slot_count ), expected_pos, 3.0e-4 );
+        CHECK_NEAR( t, sum_neg / static_cast<double>( slot_count ), expected_neg, 3.0e-4 );
+    }
+
+    void check_pr_int_09_q213_sr_budget_and_compat( TestRun& t, const std::string& mem_path, const Log& log )
+    {
+        using light_ai::app::ModularCortexBudgetReport;
+        using light_ai::app::ModularCortexRuntime;
+        using light_ai::app::ModularCortexRuntimeConfig;
+        using light_ai::app::ModularTraceMode;
+
+        ModularCortexRuntimeConfig b_i16 {};
+        b_i16.enabled = true;
+        b_i16.scale_divisor = 1u;
+        b_i16.trace_mode = ModularTraceMode::Int16;
+        b_i16.meminfo_path = mem_path;
+        ModularCortexRuntimeConfig b_sr = b_i16;
+        b_sr.trace_mode = ModularTraceMode::Int16Q213Sr;
+        ModularCortexBudgetReport rep_i16 {};
+        ModularCortexBudgetReport rep_sr {};
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( b_i16, log, rep_i16 ).ok() );
+        CHECK( t, light_ai::app::preflight_modular_cortex_budget( b_sr, log, rep_sr ).ok() );
+        CHECK_EQ( t, rep_sr.traces_bytes, rep_i16.traces_bytes );
+        CHECK( t, rep_sr.total_with_plastic_bytes <= light_ai::app::kModularTotalWithPlasticMaxBytes );
+
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 256u;
+        bcfg.active_compartments = 768u;
+        bcfg.active_synapses = 1024u;
+        biocore::CpuNeonFp64Backend t0 {};
+        CHECK( t, t0.init( bcfg ).ok() );
+
+        ModularCortexRuntimeConfig rcfg {};
+        rcfg.enabled = true;
+        rcfg.scale_divisor = 100u;
+        rcfg.trace_mode = ModularTraceMode::Int16;
+        rcfg.meminfo_path = mem_path;
+        ModularCortexRuntime rt;
+        CHECK( t, rt.init( rcfg, t0, log ).ok() );
+        CHECK( t, rt.delta_capacity() > 0u );
+        CHECK( t, rt.traces_i16_capacity() > 0u );
+        CHECK_EQ( t, rt.traces_f32_capacity(), 0u );
+        CHECK( t, rt.update_trace_noalloc( 0u, 0.5 ).ok() );
+        CHECK_NEAR( t, rt.read_trace_noalloc( 0u ), 0.5, 2.0e-4 );
+
+        // Mode switch to Fp32 must release Int16 trace capacity to 0.
+        rcfg.trace_mode = ModularTraceMode::Fp32;
+        CHECK( t, rt.init( rcfg, t0, log ).ok() );
+        CHECK_EQ( t, rt.traces_i16_capacity(), 0u );
+        CHECK( t, rt.traces_f32_capacity() > 0u );
+        CHECK( t, rt.update_trace_noalloc( 0u, 0.125 ).ok() );
+        CHECK_NEAR( t, rt.read_trace_noalloc( 0u ), 0.125, 1.0e-6 );
+
+        // FP32 overflow clamp: large finite deltas stay finite (+/-FLT_MAX), never +/-inf.
+        CHECK( t, rt.update_trace_noalloc( 0u, 1.0e300 ).ok() );
+        CHECK( t, std::isfinite( rt.read_trace_noalloc( 0u ) ) );
+        CHECK( t, rt.update_trace_noalloc( 0u, -1.0e300 ).ok() );
+        CHECK( t, std::isfinite( rt.read_trace_noalloc( 0u ) ) );
+
+        // reset() must release all plastic buffer capacities to 0.
+        rt.reset();
+        CHECK_EQ( t, rt.delta_capacity(), 0u );
+        CHECK_EQ( t, rt.traces_i16_capacity(), 0u );
+        CHECK_EQ( t, rt.traces_f32_capacity(), 0u );
+    }
+
+    void check_pr_int_09_q213_sr_runtime_replay( TestRun& t, const std::string& mem_path, const Log& log )
+    {
+        using light_ai::app::ModularCortexRuntime;
+        using light_ai::app::ModularCortexRuntimeConfig;
+        using light_ai::app::ModularTraceMode;
+
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 256u;
+        bcfg.active_compartments = 768u;
+        bcfg.active_synapses = 1024u;
+        biocore::CpuNeonFp64Backend t0_a {};
+        biocore::CpuNeonFp64Backend t0_b {};
+        CHECK( t, t0_a.init( bcfg ).ok() );
+        CHECK( t, t0_b.init( bcfg ).ok() );
+
+        ModularCortexRuntimeConfig rcfg {};
+        rcfg.enabled = true;
+        rcfg.scale_divisor = 100u;
+        rcfg.trace_mode = ModularTraceMode::Int16Q213Sr;
+        rcfg.trace_sr_seed = 0x123456789ABCDEF0uLL;
+        rcfg.meminfo_path = mem_path;
+        ModularCortexRuntime rt_a;
+        ModularCortexRuntime rt_b;
+        CHECK( t, rt_a.init( rcfg, t0_a, log ).ok() );
+        CHECK( t, rt_b.init( rcfg, t0_b, log ).ok() );
+        CHECK( t, rt_a.trace_count() > 0u );
+
+        const double sub_lsb_pos = 0.25 / light_ai::app::kModularTraceQ213Scale;
+        const std::size_t n_check = std::min<std::size_t>( rt_a.trace_count(), 64u );
+        for ( uint32_t step = 0u; step < 4u; ++step )
+        {
+            biocore::AdexTier1StepMetrics ma {};
+            biocore::AdexTier1StepMetrics mb {};
+            CHECK( t, rt_a.step_noalloc( biocore::AdexTier1StepConfig {}, ma ).ok() );
+            CHECK( t, rt_b.step_noalloc( biocore::AdexTier1StepConfig {}, mb ).ok() );
+            for ( std::size_t idx = 0u; idx < n_check; ++idx )
+            {
+                CHECK( t, rt_a.update_trace_noalloc( idx, sub_lsb_pos ).ok() );
+                CHECK( t, rt_b.update_trace_noalloc( idx, sub_lsb_pos ).ok() );
+                CHECK_NEAR( t, rt_a.read_trace_noalloc( idx ), rt_b.read_trace_noalloc( idx ), 0.0 );
+            }
+        }
+        const double before_nan = rt_a.read_trace_noalloc( 0u );
+        CHECK( t, rt_a.update_trace_noalloc( 0u, std::numeric_limits<double>::quiet_NaN() ).code() == Errc::Invalid );
+        CHECK_NEAR( t, rt_a.read_trace_noalloc( 0u ), before_nan, 0.0 );
+        CHECK( t, rt_a.update_trace_noalloc( rt_a.trace_count(), 0.1 ).code() == Errc::Invalid );
+        rt_a.reset();
+        rt_b.reset();
+    }
+
+    void check_pr_int_09_q213_sr_determinism_unbiased_and_clamp( TestRun& t )
+    {
+        check_pr_int_09_q213_sr_mode_and_clamp( t );
+        check_pr_int_09_q213_sr_determinism_and_unbiased( t );
+
+        const std::string dir = make_temp_state_dir( "pr_int09_q213" );
+        const std::string mem_path = dir + "/meminfo_ok";
+        CHECK( t, write_int09_text_file( mem_path, "MemAvailable:    1048576 kB\nCmaFree:          262144 kB\n" ) );
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        check_pr_int_09_q213_sr_budget_and_compat( t, mem_path, log );
+        check_pr_int_09_q213_sr_runtime_replay( t, mem_path, log );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    void check_pr_int_09_intra_step_sr_unbiased_and_stage_wiring( TestRun& t )
+    {
+        using light_ai::app::BioRuntimeStage;
+        using light_ai::app::ModularCortexRuntime;
+        using light_ai::app::ModularCortexRuntimeConfig;
+        using light_ai::app::ModularTraceMode;
+
+        const std::string dir = make_temp_state_dir( "pr_int09_stage" );
+        const std::string mem_path = dir + "/meminfo_ok";
+        const std::string slot_dir = dir + "/slots";
+        const std::string emmc_dir = dir + "/emmc";
+        std::filesystem::create_directories( slot_dir );
+        std::filesystem::create_directories( emmc_dir );
+        CHECK( t, write_int09_text_file( mem_path, "MemAvailable:    1048576 kB\nCmaFree:          262144 kB\n" ) );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+
+        // NB3: repeated update_trace_noalloc on the same idx within a single step must draw
+        // independent uniforms (via trace_update_seq_) and stay 0-ULP deterministic across runs.
+        biocore::BioBackendInitConfig bcfg {};
+        bcfg.active_neurons = 256u;
+        bcfg.active_compartments = 768u;
+        bcfg.active_synapses = 1024u;
+        biocore::CpuNeonFp64Backend t0_a {};
+        biocore::CpuNeonFp64Backend t0_b {};
+        CHECK( t, t0_a.init( bcfg ).ok() );
+        CHECK( t, t0_b.init( bcfg ).ok() );
+        ModularCortexRuntimeConfig rcfg {};
+        rcfg.enabled = true;
+        rcfg.scale_divisor = 100u;
+        rcfg.trace_mode = ModularTraceMode::Int16Q213Sr;
+        rcfg.trace_sr_seed = 0xCAFEBABE12345678uLL;
+        rcfg.meminfo_path = mem_path;
+        ModularCortexRuntime rt_a;
+        ModularCortexRuntime rt_b;
+        CHECK( t, rt_a.init( rcfg, t0_a, log ).ok() );
+        CHECK( t, rt_b.init( rcfg, t0_b, log ).ok() );
+        const double sub_lsb = 0.25 / light_ai::app::kModularTraceQ213Scale;
+        constexpr uint32_t intra_iters = 200u;
+        for ( uint32_t i = 0u; i < intra_iters; ++i )
+        {
+            CHECK( t, rt_a.update_trace_noalloc( 0u, sub_lsb ).ok() );
+            CHECK( t, rt_b.update_trace_noalloc( 0u, sub_lsb ).ok() );
+        }
+        CHECK_EQ( t, rt_a.step_count(), 0uLL );
+        CHECK_EQ( t, rt_a.trace_update_seq(), static_cast<uint64_t>( intra_iters ) );
+        CHECK_NEAR( t, rt_a.read_trace_noalloc( 0u ), rt_b.read_trace_noalloc( 0u ), 0.0 );
+        CHECK( t, rt_a.read_trace_noalloc( 0u ) > 0.0 );
+        rt_a.reset();
+        rt_b.reset();
+
+        // NB1: BioRuntimeStage-level wiring (invalid modular_trace_mode fail-closed + valid init & RT steps).
+        const StopFlag stop_flag;
+        BioConfig bad_stage_cfg {};
+        bad_stage_cfg.enabled = true;
+        bad_stage_cfg.step_ms = 5;
+        bad_stage_cfg.cpu = 5;
+        bad_stage_cfg.rt_prio = 0;
+        bad_stage_cfg.neurons = 256;
+        bad_stage_cfg.comps_per_neuron = 3;
+        bad_stage_cfg.synapses = 1024;
+        bad_stage_cfg.unlink_shm_on_exit = true;
+        bad_stage_cfg.shm_name = "/light_ai_int09_bad_" + std::to_string( ::getpid() );
+        bad_stage_cfg.core_ipc_shm_name = "/light_ai_int09_bad_ipc_" + std::to_string( ::getpid() );
+        bad_stage_cfg.state_dir = slot_dir;
+        bad_stage_cfg.emmc_backup_dir = emmc_dir;
+        bad_stage_cfg.meminfo_path = mem_path;
+        bad_stage_cfg.modular_cortex_enabled = true;
+        bad_stage_cfg.modular_scale_divisor = 100u;
+        bad_stage_cfg.modular_trace_mode = 4u;
+        {
+            BioRuntimeStage bad_stage( bad_stage_cfg, stop_flag, log );
+            CHECK( t, bad_stage.init().code() == Errc::Invalid );
+            CHECK( t, !bad_stage.initialized() );
+            CHECK( t, !bad_stage.modular_cortex_ready() );
+        }
+
+        BioConfig ok_stage_cfg = bad_stage_cfg;
+        ok_stage_cfg.shm_name = "/light_ai_int09_ok_" + std::to_string( ::getpid() );
+        ok_stage_cfg.core_ipc_shm_name = "/light_ai_int09_ok_ipc_" + std::to_string( ::getpid() );
+        ok_stage_cfg.modular_trace_mode = 3u;
+        BioRuntimeStage ok_stage( ok_stage_cfg, stop_flag, log );
+        CHECK( t, ok_stage.init().ok() );
+        CHECK( t, ok_stage.initialized() );
+        CHECK( t, ok_stage.modular_cortex_ready() );
+        CHECK( t, ok_stage.modular_cortex_budget().preflight_ok );
+        CHECK( t, ok_stage.start().ok() );
+        for ( int wait_ms = 0; ( wait_ms < 500 ) && ( ok_stage.modular_cortex_steps_completed() < 2uLL ); wait_ms += 5 )
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        }
+        CHECK( t, ok_stage.shutdown().ok() );
+        CHECK( t, !ok_stage.faulted() );
+        CHECK( t, ok_stage.modular_cortex_steps_completed() >= 2uLL );
+
+#if defined(BIOCORE_ENABLE_OPENCL) && (BIOCORE_ENABLE_OPENCL != 0)
+        // B1: OpenCL compile-guarded contract check (symmetric rejection when use_opencl == false).
+        ModularCortexRuntimeConfig ocl_bad_cfg = rcfg;
+        ocl_bad_cfg.use_opencl = false;
+        biocore::MaliOpenCl3Backend ocl_t0 {};
+        biocore::ModularOclSlabBuffers empty_slab {};
+        ModularCortexRuntime ocl_rt;
+        CHECK( t, ocl_rt.init_opencl( ocl_bad_cfg, ocl_t0, empty_slab, log ).code() == Errc::Invalid );
+        CHECK( t, !ocl_rt.ready() );
+#endif
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -4261,5 +4926,11 @@ void test_bio_runtime_stage( TestRun& t )
     check_pr_int_05a_curator_directive_and_bg_consumer( t );
     check_pr_int_05a_live_sleep_tier1_remap( t );
     check_pr_int_05a_reset_presence_and_short_reconnect( t );
+    check_pr_int_07_retina_tdiff_y8_and_corollary_discharge( t );
+    check_pr_int_09_preflight_snapshot_deterministic( t );
+    check_pr_int_09_preflight_fail_closed( t );
+    check_pr_int_09_modular_runtime_determinism( t );
+    check_pr_int_09_q213_sr_determinism_unbiased_and_clamp( t );
+    check_pr_int_09_intra_step_sr_unbiased_and_stage_wiring( t );
 }
 

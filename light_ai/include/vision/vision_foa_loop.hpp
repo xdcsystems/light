@@ -42,6 +42,8 @@ inline constexpr uint32_t kFoaOscBgHighMinHz = 16u;
 inline constexpr uint32_t kFoaOscBgHighMaxHz = 40u;
 inline constexpr uint32_t kFoaLatencyHistoryCapacity = 128u;
 inline constexpr uint64_t kFoaMinOverrideIntervalUs = 100000u;
+inline constexpr uint64_t kFoaHardInterSaccadeFloorUs = 130000u;    // >= 130 ms (<= 7.69 Hz < 8 Hz)
+inline constexpr uint64_t kFoaStrictOverrideIntervalUs = 500000u;   // max 1 override per 500 ms
 
 enum class FoaRgaCore : uint8_t
 {
@@ -136,6 +138,7 @@ struct FoaConfig
     float override_soft_salience = 0.75f;
     float override_hard_salience = 0.92f;
     uint64_t override_min_interval_us = kFoaMinOverrideIntervalUs;
+    uint64_t min_inter_saccade_us = 0u;
 };
 
 struct FoaStepInput
@@ -180,6 +183,8 @@ struct FoaStepCandidate
     bool has_override = false;
     bool override_triggered = false;
     bool reset_osc = false;
+    uint64_t last_saccade_us = 0u;
+    bool has_saccade = false;
 };
 
 // AC-10-N1: Critical gain K_c(tau_d, tau_p) where phase lag reaches pi for G(s) = K * e^{-s*tau_d} / (1 + s*tau_p).
@@ -309,6 +314,8 @@ private:
     uint64_t fallback_count_ = 0u;
     uint64_t last_override_us_ = 0u;
     bool has_override_ = false;
+    uint64_t last_saccade_us_ = 0u;
+    bool has_saccade_ = false;
     bool has_stepped_ = false;
     bool initialized_ = false;
 };
