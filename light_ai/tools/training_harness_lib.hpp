@@ -33,6 +33,7 @@
 #include "core/status.hpp"
 #include "core/thermal_policy.hpp"
 #include "ini.h"
+#include "training_session_card.hpp"
 #include "training_trial.hpp"
 
 namespace training
