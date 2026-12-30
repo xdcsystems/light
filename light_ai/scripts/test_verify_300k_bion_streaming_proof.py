@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-import importlib.util
 import dataclasses
+import errno
+import importlib.util
 import json
 import os
 import stat
@@ -194,7 +195,10 @@ class TestVerify300kFix1(unittest.TestCase):
             base_deps, cg, bd, sd = M._make_dry_run_deps()
 
             def str_bool_run(_a, _t):
-                out = json.dumps({"VmHWM": 1000, "within_1000mib_limit": "false", "fits_1000_mib_limit": True, "ping_pong_allocated_bytes": 1024})
+                out = json.dumps({
+                    "VmHWM": 1000, "within_1000mib_limit": "false",
+                    "fits_1000_mib_limit": True, "ping_pong_allocated_bytes": 1024,
+                })
                 return M.CmdResult(0, out, "", 1000, 0)
 
             rc, rep = M.execute_proof(
@@ -261,6 +265,120 @@ class TestVerify300kFix1(unittest.TestCase):
             self.assertEqual(rc_o, M.EXIT_PROOF_FAIL)
             self.assertIn("slot_B_size", rep_o["failures"])
             self.assertNotIn("slot_B.bion", read_called)
+
+
+
+class TestVerify300kCgroupFallback(unittest.TestCase):
+    def _fallback_deps(
+        self,
+        *,
+        mem_max: str | None = "1048576000\n",
+        mem_events: str | None = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+        hwm: int = 1022033920,
+        ru: int = 1022033920,
+        peak_exc: Exception | None = None,
+        read_log: list[str] | None = None,
+    ):
+        base_deps, cg, bd, sd = _deps(hwm=hwm, ru=ru)
+        texts = {cg / "memory.swap.max": "0\n"}
+        if mem_max is not None:
+            texts[cg / "memory.max"] = mem_max
+        if mem_events is not None:
+            texts[cg / "memory.events"] = mem_events
+
+        def _read_text(p: Path) -> str:
+            if read_log is not None:
+                read_log.append(p.name)
+            if p == cg / "memory.peak":
+                if peak_exc is not None:
+                    raise peak_exc
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(p))
+            if p not in texts:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(p))
+            return texts[p]
+
+        return dataclasses.replace(base_deps, read_text=_read_text), cg, bd, sd
+
+    def test_linux_510_fallback_passes_when_peak_missing(self) -> None:
+        deps, cg, bd, sd = self._fallback_deps()
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, rep = _run_case(tmp, deps, cg, bd, sd, exp_slot="B")
+            self.assertEqual(rc, M.EXIT_OK)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual(rep["memory"]["cgroup_memory_peak_bytes"], -1)
+            self.assertIsNone(rep["memory"]["cgroup_memory_peak_mib"])
+            self.assertEqual(rep["memory"]["cgroup_memory_peak_source"], "memory.max+events_fallback")
+            self.assertEqual(rep["memory"]["effective_peak_bytes"], 1022033920)
+            self.assertGreater(rep["memory"]["headroom_mib"], 0.0)
+
+    def test_linux_510_fallback_allows_nonzero_max_event_when_oom_zero(self) -> None:
+        deps, cg, bd, sd = self._fallback_deps(mem_events="low 0\nhigh 0\nmax 3\noom 0\noom_kill 0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, rep = _run_case(tmp, deps, cg, bd, sd, exp_slot="B")
+            self.assertEqual(rc, M.EXIT_OK)
+            peak_chk = next(c for c in rep["checks"] if c["name"] == "cgroup_memory_peak")
+            self.assertTrue(peak_chk["ok"])
+            self.assertIn("max=3", peak_chk["detail"])
+
+    def test_linux_510_fallback_fails_on_bad_memory_max(self) -> None:
+        bad_cases = ["max\n", f"{M.MAX_PEAK_RSS_BYTES + 1}\n", "0\n", "abc\n", None]
+        for bad_max in bad_cases:
+            with self.subTest(bad_max=bad_max):
+                deps, cg, bd, sd = self._fallback_deps(mem_max=bad_max)
+                with tempfile.TemporaryDirectory() as tmp:
+                    rc, rep = _run_case(tmp, deps, cg, bd, sd)
+                    self.assertEqual(rc, M.EXIT_PROOF_FAIL)
+                    self.assertEqual(rep["memory"]["cgroup_memory_peak_source"], "unavailable")
+                    self.assertIn("cgroup_memory_peak", rep["failures"])
+                    self.assertIn("peak_rss_lte_1000mib", rep["failures"])
+
+    def test_linux_510_fallback_fails_on_oom_or_bad_events(self) -> None:
+        bad_events = [
+            "low 0\nhigh 0\nmax 0\noom 1\noom_kill 0\n",
+            "low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\n",
+            None,
+            "low 0\noom 0\n",
+            "oom 0\noom 0\noom_kill 0\n",
+            "oom abc\noom_kill 0\n",
+        ]
+        for ev in bad_events:
+            with self.subTest(mem_events=ev):
+                deps, cg, bd, sd = self._fallback_deps(mem_events=ev)
+                with tempfile.TemporaryDirectory() as tmp:
+                    rc, rep = _run_case(tmp, deps, cg, bd, sd)
+                    self.assertEqual(rc, M.EXIT_PROOF_FAIL)
+                    self.assertIn("cgroup_memory_peak", rep["failures"])
+                    self.assertIn("peak_rss_lte_1000mib", rep["failures"])
+
+    def test_linux_510_fallback_fails_when_vm_hwm_is_zero(self) -> None:
+        deps, cg, bd, sd = self._fallback_deps(hwm=0, ru=900 * 1048576)
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, rep = _run_case(tmp, deps, cg, bd, sd)
+            self.assertEqual(rc, M.EXIT_PROOF_FAIL)
+            self.assertIn("peak_rss_lte_1000mib", rep["failures"])
+
+    def test_memory_peak_permission_error_does_not_fallback(self) -> None:
+        log: list[str] = []
+        deps, cg, bd, sd = self._fallback_deps(
+            peak_exc=PermissionError(errno.EACCES, os.strerror(errno.EACCES), "/fake/cg/memory.peak"),
+            read_log=log,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, rep = _run_case(tmp, deps, cg, bd, sd)
+            self.assertEqual(rc, M.EXIT_PROOF_FAIL)
+            self.assertEqual(rep["memory"]["cgroup_memory_peak_source"], "unavailable")
+            self.assertIn("cgroup_memory_peak", rep["failures"])
+            self.assertNotIn("memory.max", log)
+            self.assertNotIn("memory.events", log)
+
+    def test_memory_peak_unicode_digits_rejected(self) -> None:
+        base_deps, cg, bd, sd = _deps()
+        texts = {cg / "memory.swap.max": "0\n", cg / "memory.peak": "\u00b2\n"}
+        deps = dataclasses.replace(base_deps, read_text=lambda p: texts[p])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, rep = _run_case(tmp, deps, cg, bd, sd)
+            self.assertEqual(rc, M.EXIT_PROOF_FAIL)
+            self.assertIn("cgroup_memory_peak", rep["failures"])
 
 
 if __name__ == "__main__":

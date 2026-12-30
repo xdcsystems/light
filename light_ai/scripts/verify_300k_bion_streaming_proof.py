@@ -243,17 +243,62 @@ def check_cgroup_swap_zero(cg_dir: Path, deps: ProofDeps) -> Tuple[str, bool, Di
     return swap_raw, swap_ok, {"name": "cgroup_swap_max_zero", "ok": swap_ok, "detail": f"memory.swap.max={swap_raw!r}"}
 
 
-def check_cgroup_memory_peak(cg_dir: Path, deps: ProofDeps) -> Tuple[int, Dict[str, Any]]:
-    peak_bytes = -1
+def _parse_memory_events(raw: str) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) != 2:
+            raise ValueError(f"bad memory.events line: {line!r}")
+        key, val = parts
+        if key in out:
+            raise ValueError(f"duplicate memory.events key: {key!r}")
+        if not (val.isascii() and val.isdigit()):
+            raise ValueError(f"bad memory.events value for {key}: {val!r}")
+        out[key] = int(val)
+    if "oom" not in out or "oom_kill" not in out:
+        raise ValueError("memory.events missing required oom/oom_kill keys")
+    return out
+
+
+def _check_cgroup_memory_peak_with_source(
+    cg_dir: Path, deps: ProofDeps
+) -> Tuple[int, str, Dict[str, Any]]:
     try:
         raw_p = deps.read_text(cg_dir / "memory.peak").strip()
-        if not raw_p.isdigit():
+    except FileNotFoundError:
+        try:
+            raw_max = deps.read_text(cg_dir / "memory.max").strip()
+            if not (raw_max.isascii() and raw_max.isdigit()):
+                raise ValueError(f"non-finite memory.max: {raw_max!r}")
+            mem_max = int(raw_max)
+            if not (0 < mem_max <= MAX_PEAK_RSS_BYTES):
+                raise ValueError(f"memory.max out of range: {mem_max}")
+            events = _parse_memory_events(deps.read_text(cg_dir / "memory.events"))
+            if events["oom"] != 0 or events["oom_kill"] != 0:
+                raise ValueError(f"cgroup oom events nonzero: oom={events['oom']} oom_kill={events['oom_kill']}")
+            max_hits = events.get("max", "na")
+            detail = f"fallback memory.max={_mib(mem_max):.2f} MiB oom=0 oom_kill=0 max={max_hits}"
+            return -1, "memory.max+events_fallback", {"name": "cgroup_memory_peak", "ok": True, "detail": detail}
+        except (OSError, ValueError) as exc:
+            return -1, "unavailable", {"name": "cgroup_memory_peak", "ok": False, "detail": f"fallback failed: {exc}"}
+    except (OSError, ValueError) as exc:
+        return -1, "unavailable", {"name": "cgroup_memory_peak", "ok": False, "detail": f"unreadable: {exc}"}
+    try:
+        if not (raw_p.isascii() and raw_p.isdigit()):
             raise ValueError(f"bad memory.peak: {raw_p!r}")
         peak_bytes = int(raw_p)
         ok = 0 < peak_bytes <= MAX_PEAK_RSS_BYTES
-        return peak_bytes, {"name": "cgroup_memory_peak", "ok": ok, "detail": f"{_mib(peak_bytes):.2f} MiB"}
-    except (OSError, ValueError) as exc:
-        return -1, {"name": "cgroup_memory_peak", "ok": False, "detail": f"unreadable: {exc}"}
+        return peak_bytes, "memory.peak", {"name": "cgroup_memory_peak", "ok": ok, "detail": f"{_mib(peak_bytes):.2f} MiB"}
+    except ValueError as exc:
+        return -1, "unavailable", {"name": "cgroup_memory_peak", "ok": False, "detail": f"unreadable: {exc}"}
+
+
+def check_cgroup_memory_peak(cg_dir: Path, deps: ProofDeps) -> Tuple[int, Dict[str, Any]]:
+    peak_bytes, _, peak_c = _check_cgroup_memory_peak_with_source(cg_dir, deps)
+    return peak_bytes, peak_c
 
 
 def check_cgroup_limits(cg_dir: Path, deps: ProofDeps) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -378,7 +423,8 @@ def check_bion_streaming_and_ab(
                 if st.st_size > MAX_SIDECAR_SHARD_BYTES or not _verify_file_crc(p, MAX_SIDECAR_SHARD_BYTES):
                     crc_errs += 1
     buf_ok = 0 <= buf_bytes <= MAX_BION_BUFFER_BYTES
-    checks.append({"name": "bion_buffer_lte_64mib", "ok": buf_ok, "detail": f"{_mib(buf_bytes):.2f}<=64.00 MiB" if buf_bytes >= 0 else "missing"})
+    buf_detail = f"{_mib(buf_bytes):.2f}<=64.00 MiB" if buf_bytes >= 0 else "missing"
+    checks.append({"name": "bion_buffer_lte_64mib", "ok": buf_ok, "detail": buf_detail})
     if sidecar_dir is not None:
         sc_ok = (
             manifest_count >= 1
@@ -448,11 +494,21 @@ def execute_proof(
     validate_safe_path(output_json, must_exist=False)
     swap_raw, swap_ok, swap_c = check_cgroup_swap_zero(cgroup_dir, deps)
     pr_i, pr_c = run_rss_probe(harness_bin, profile, timeout_s, deps)
-    peak_bytes, peak_c = check_cgroup_memory_peak(cgroup_dir, deps)
-    cg_i = {"cgroup_swap_max_raw": swap_raw, "swap_disabled_ok": swap_ok, "cgroup_memory_peak_bytes": peak_bytes}
+    peak_bytes, peak_source, peak_c = _check_cgroup_memory_peak_with_source(cgroup_dir, deps)
+    cg_i = {
+        "cgroup_swap_max_raw": swap_raw,
+        "swap_disabled_ok": swap_ok,
+        "cgroup_memory_peak_bytes": peak_bytes,
+        "cgroup_memory_peak_source": peak_source,
+    }
     cg_c = [swap_c, peak_c]
     eff = max(pr_i["vm_hwm_bytes"], pr_i["ru_maxrss_bytes"], cg_i["cgroup_memory_peak_bytes"])
-    rss_ok = (0 < eff <= MAX_PEAK_RSS_BYTES) and (cg_i["cgroup_memory_peak_bytes"] > 0) and (pr_i["probe_rc"] == 0)
+    peak_ok = (
+        (cg_i["cgroup_memory_peak_bytes"] > 0)
+        if peak_source == "memory.peak"
+        else (peak_c["ok"] and pr_i["vm_hwm_bytes"] > 0)
+    )
+    rss_ok = (0 < eff <= MAX_PEAK_RSS_BYTES) and peak_ok and (pr_i["probe_rc"] == 0)
     buf = streaming_buffer_override if streaming_buffer_override is not None else pr_i["ping_pong_bytes"]
     bi_i, bi_c = check_bion_streaming_and_ab(
         bion_dir, sidecar_dir, bion_inspect_bin, schema_hash, expected_active_slot, strict_mode_0644, buf, timeout_s, deps
@@ -475,6 +531,7 @@ def execute_proof(
             "vm_hwm_bytes": pr_i["vm_hwm_bytes"], "vm_hwm_mib": _mib(pr_i["vm_hwm_bytes"]) if pr_i["vm_hwm_bytes"] >= 0 else None,
             "ru_maxrss_bytes": pr_i["ru_maxrss_bytes"], "cgroup_memory_peak_bytes": cg_i["cgroup_memory_peak_bytes"],
             "cgroup_memory_peak_mib": _mib(cg_i["cgroup_memory_peak_bytes"]) if cg_i["cgroup_memory_peak_bytes"] >= 0 else None,
+            "cgroup_memory_peak_source": cg_i["cgroup_memory_peak_source"],
             "effective_peak_bytes": eff, "effective_peak_mib": _mib(eff) if eff >= 0 else None,
             "headroom_mib": round(MAX_PEAK_RSS_MIB - _mib(eff), 2) if eff >= 0 else None,
             "cgroup_swap_max_raw": cg_i["cgroup_swap_max_raw"], "swap_disabled_ok": cg_i["swap_disabled_ok"],
