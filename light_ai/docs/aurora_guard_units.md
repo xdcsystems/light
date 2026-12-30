@@ -53,22 +53,25 @@ Both `light-ai-guard` and `light-ai-core` belong to group `light-ai`:
 
 ## 3. Memory Budget and `light-ai-nvme-retention.timer`
 
-On the 4 GB CoolPi RK3588, the 5-unit operational RAM cap is:
+On the 4 GB CoolPi RK3588, after trimming legacy `light-ai-voice` `MemoryMax`
+from `1600M` to `640M` (measured NPU peaks: `DistilHuBERT L2 = 120.2 MiB VmHWM`,
+`Vocos 24 kHz = 60.7 MiB VmHWM`, `kVoiceMaxRssBudgetMiB = 260u`), the full
+6-unit operational RAM budget is:
 
-- `light_ai` (`1150M`) + `light-ai-voice` (`1600M`) + `light-ai-curiosity` (`64M`)
-  + `light-ai-telemetry` (`24M`) + `light-ai-nvme-retention` (`24M`) = `2862 MiB`
-  against the `2867.20 MiB` (`2.8 GiB`) ceiling (`5.2 MiB` headroom).
+- `light_ai` (`1150M`) + `light-ai-voice` (`640M`) + `light-ai-curiosity`
+  (`64M`, `MemoryHigh=52M`) + `light-ai-telemetry` (`24M`, `MemoryHigh=20M`)
+  + `light-ai-nvme-retention` (`24M`, `MemoryHigh=20M`) + `aurora-guard`
+  (`16M`) = **`1918 MiB <= 2867.20 MiB`** (`949.20 MiB` headroom).
+  `MemoryHigh=` is intentionally omitted on RT/watchdog units (`light_ai`,
+  `light-ai-voice`, `aurora-guard`) to prevent cgroup-v2 reclaim throttling
+  stalls against `p99 <= 1.0 ms` and the `500 ms` guard heartbeat. Exp C2
+  control runs using `HuBERT-base L6` (`230.6 MiB VmHWM`) execute offline
+  without simultaneous Vocos/KWS residency.
 
-`aurora-guard.service` is capped at `MemoryMax=16M` (`MemorySwapMax=0`). Adding
-`16 MiB` directly would exceed the `2867.20 MiB` cap (`2878 MiB`).
-
-- **During a short supervised session:** stop `light-ai-nvme-retention.timer`
-  (and ensure `light-ai-nvme-retention.service` is stopped) before starting the
-  guard. That frees `24 MiB`: `2862 - 24 + 16 = 2854 MiB <= 2867.20 MiB`.
-- **During a 72-hour continuous run:** do **not** stop
-  `light-ai-nvme-retention.timer`. Periodic NVMe cleanup is required over 72 h
-  to prevent clips and caches from filling storage. Running `aurora-guard`
-  during a 72-hour run requires a separate memory budget recalculation first.
+`aurora-guard.service` keeps `MemoryMax=16M` (`MemorySwapMax=0`). Because the
+6-unit total sits well below `2867.20 MiB`, `light-ai-nvme-retention.timer` can
+remain **enabled** during both short supervised sessions and 72-hour continuous
+Gen-0 soak runs.
 
 ## 4. Session Startup Order
 
