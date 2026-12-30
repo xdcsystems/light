@@ -67,7 +67,7 @@ case "$MODE" in
             } > "$STATE_FILE"
         fi
 
-        # Reduce kernel memory background noise (swap stays as safety net for 4 GB RAM)
+        # Reduce kernel memory background noise (MemorySwapMax=0; swap is disabled on systemd units)
         [ -w /proc/sys/vm/swappiness ]    && echo 1  > /proc/sys/vm/swappiness
         [ -w /proc/sys/vm/stat_interval ] && echo 60 > /proc/sys/vm/stat_interval
         [ -w "$THP_FILE" ]                && echo never > "$THP_FILE" 2>/dev/null || true

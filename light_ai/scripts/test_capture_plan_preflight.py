@@ -69,7 +69,7 @@ class TestCapturePlanPreflight(unittest.TestCase):
             ({"controls": ["silence", "noise"]}, "exp_c2_control_pure_tone"),
             ({"encoders": [{"name": "whisper-small", "license": "MIT"}]}, "exp_c2_forbidden_encoder"),
             ({"encoders": [{"name": "WavLM-base", "license": "Apache-2.0"}]}, "exp_c2_forbidden_encoder"),
-            ({"encoders": [{"name": "mHuBERT-147", "license": "Apache-2.0"}]}, "exp_c2_forbidden_encoder"),
+            # mHuBERT-147 (CC-BY-NC-SA 4.0) is permitted for non-commercial R&D (owner directive 2026-12-30).
             ({"encoders": [{"name": "custom-enc", "license": "CC-BY-SA-3.0"}]}, "exp_c2_forbidden_license"),
         ]
         for patch, code in rejects:

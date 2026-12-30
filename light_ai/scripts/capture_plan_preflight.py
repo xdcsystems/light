@@ -25,7 +25,7 @@ EXIT_GATE_FAIL = 3
 REQUIRED_C2_STRATA = ("<0.35s", "0.35..0.55s", ">0.55s")
 REQUIRED_C2_CONTROLS = ("silence", "noise", "pure_tone")
 ALLOWED_LICENSES = frozenset({"apache-2.0", "mit"})
-FORBIDDEN_ENCODER_RE = re.compile(r"(whisper|wavlm|mhubert[-_ ]?147)", re.IGNORECASE)
+FORBIDDEN_ENCODER_RE = re.compile(r"(whisper|wavlm)", re.IGNORECASE)
 XFADE4_RE = re.compile(r"xfade[-_ ]?4", re.IGNORECASE)
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 

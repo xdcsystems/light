@@ -432,7 +432,7 @@ for unit_file in "${core_units[@]}"; do
         FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 done
-assert_eq "t6_five_unit_budget_sum_mib" "2862" "$budget_sum"
+assert_eq "t6_five_unit_budget_sum_mib" "1902" "$budget_sum"
 
 echo "test_nvme_retention_cleanup: $PASS_COUNT passed, $FAIL_COUNT failed"
 [[ "$FAIL_COUNT" -eq 0 ]]

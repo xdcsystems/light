@@ -51,6 +51,8 @@ OPT_IN_EXACT_KEYS = frozenset({
     "schema_consolidation_enabled",
     "fast_predictor_feedback",
     "fast_predictor_feedback_enabled",
+    "bio_modular_cortex",
+    "bio_modular_use_opencl",
 })
 OPT_IN_SECTIONS = frozenset({
     "ewc",
@@ -103,8 +105,8 @@ def _is_strict_int(val: Any) -> bool:
 
 
 def _is_opt_in_key(section: str, key: str) -> bool:
-    k = key.strip().lower()
-    s = section.strip().lower()
+    k = key.strip().lower().replace("-", "_")
+    s = section.strip().lower().replace("-", "_")
     if k in OPT_IN_EXACT_KEYS:
         return True
     if k.startswith("modular_"):
@@ -138,7 +140,7 @@ def check_config_opt_in_defaults(config_dir: Path) -> CheckResult:
     for ini_path in ini_files:
         parser = configparser.ConfigParser(interpolation=None)
         try:
-            text = ini_path.read_text(encoding="utf-8")
+            text = ini_path.read_text(encoding="utf-8-sig")
             parser.read_string(text)
         except (OSError, UnicodeDecodeError, configparser.Error) as exc:
             violations.append(f"{ini_path.name}: parse_error={exc}")

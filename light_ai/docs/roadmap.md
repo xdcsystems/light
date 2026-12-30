@@ -1,7 +1,7 @@
 # Roadmap (`light_ai` / Aurora Bio-AI)
 
 Canonical engineering roadmap for `feat/bio-ai` strictly targeting **CoolPi RK3588 4 GB LPDDR4X ONLY** (Waves 0-8, Gate 0, Batch 3
-Feature Freeze, Day-0 DAG). Keep this file strictly under **150 lines**.
+merged @ `84fa8b64`, Day-0 DAG). Keep this file strictly under **150 lines**.
 
 - **Pre-Bio-AI 2026 CV milestones (`M1..M6`, `PR #103..#184`):** archived untouched at
   [`archive/roadmap_master_m1_m6.md`](archive/roadmap_master_m1_m6.md).
@@ -9,20 +9,23 @@ Feature Freeze, Day-0 DAG). Keep this file strictly under **150 lines**.
 
 ## Locked Architectural Constraints (CoolPi RK3588 4 GB ONLY)
 
-- **Hardware Lock:** CoolPi RK3588 **4 GB LPDDR4X ONLY** (`usable_RAM = 3,891.00 MiB`, 5-daemon cap `2,862 MiB <= 2,867.20 MiB`,
-  `MemAvailable >= 600 MiB`, `CmaFree >= 150 MiB`, `MemorySwapMax=0`, NVMe only). Gen-2 16-32 GB / ROCK 5B+ is **not planned**.
+- **Hardware Lock:** CoolPi RK3588 **4 GB LPDDR4X ONLY** (`usable_RAM = 3,891.00 MiB`, 6-unit cap `1,918 MiB <= 2,867.20 MiB`
+  after P0 `light-ai-voice` `1600M -> 640M`, `MemAvailable >= 600 MiB`, `CmaFree >= 150 MiB`, `MemorySwapMax=0`, NVMe only).
+  Gen-2 16-32 GB / ROCK 5B+ is **not planned**.
 - **Profile A1 (LOCKED):** `16 x 300K` neurons (`E=241,434`, `I=58,566`), `F=1000`, `6 x CompactInt4Csr` + `10 x CompactBin1bCsr`
   (`649.72 MiB`), `EC=91.55 MiB`, fixed `40.34 MiB`, True Stripped RSS `781.61 MiB`, cortex cap `<= 890 MiB`, `W_hot <= 748.5 KiB`.
 - **Zero physical body & zero cerebellum:** Permanently excluded. The 48N basal ganglia slice `[208, 256)` governs cognitive,
   attentional, and communicative gating only (`CuratorVoice`, `kQuietWatch`).
 - **2-Tier Direct Thought-to-Voice (Textless) & No Zipformer/ShadowAsr (locked 2026-12-26):** Zero text-string TTS middleman and zero
-  `Zipformer`/`ShadowAsr` (`PR-INT-08` banned; `346` merged). Universal PCM/AEC/barge-in sink (`SpeexDSP` AEC, `< 200 ms` barge-in)
-  serves Producer A (`Vocos 24 kHz` FP16 on `CORE_2` + NEON iSTFT OLA) and Producer B (Companion S2S).
-- **Full RK3588 SoC split:** `light_ai` (A76 `4-7` + A55 `0-3`, `Slice=light-ai-rt.slice`, `1150M`, `0 libsqlite3`, `NPU CORE_0/1` via
-  `--pool 2`, Mali-G610 plain in-order queue); `light-ai-voice` (A55, `1600M`, sole owner of `NPU CORE_2` + ALSA/VAD + SQLite WAL);
-  `light-ai-telemetry` (A55, `24M`); `light-ai-curiosity` (A55, `64M`, `SO_PEERCRED`, OpenSSL 3.x); `aurora-guard` (A55, `24M`).
+  `Zipformer`/`ShadowAsr` (`PR-INT-08` banned; residual `voice_sdr_zipformer.*` slated for cleanup). Universal PCM/AEC/barge-in sink
+  (`SpeexDSP` AEC, `< 200 ms` barge-in) serves Producer A (`Vocos 24 kHz` FP16 on `CORE_2` + NEON iSTFT OLA) and Producer B (S2S).
+- **Full RK3588 SoC split (6-unit sum `1,918 MiB <= 2,867.20 MiB`):** `light_ai` (A76 `4-7` + A55 `0-3`, `Slice=light-ai-rt.slice`,
+  `1150M` / `MemoryHigh=1050M`, `0 libsqlite3`, `NPU CORE_0/1` via `pool = 2`, Mali-G610 plain in-order queue); `light-ai-voice`
+  (A55, `640M` / `MemoryHigh=544M`, sole owner of `NPU CORE_2` + ALSA/VAD + SQLite WAL); `light-ai-curiosity` (A55, `64M`,
+  `SO_PEERCRED`, OpenSSL 3.5); `light-ai-telemetry` (A55, `24M`); `light-ai-nvme-retention` (A55, `24M`); `aurora-guard` (A55,
+  `16M`, fail-closed supervisor). `aurora-train` (`1150M`, conflicts with `light_ai`/`light-ai-voice`).
 
-## Completed Waves (Waves 0-8, Gate 0 & Batch 2+ @ `36119bba`)
+## Completed Waves (Waves 0-8, Gate 0, Batch 2+ & Batch 3 @ `84fa8b64`)
 
 | Wave / Milestone | Status | Completed PRs & Summary |
 |---|---|---|
@@ -35,49 +38,52 @@ Feature Freeze, Day-0 DAG). Keep this file strictly under **150 lines**.
 | Debt & Wave 6 | Done | `PR-DEBT-01/02`, `PR-W6-01` (Companion S2S arbiter), `PR-W6-02` (300K modular cortex base) |
 | Gate 0 (Audit) | Done | `PR-AUDIT-01..05` (numerics, systemd/SHM/storage, voice KWS/S2S, curiosity HTTPS, licenses), `PR-STAGE1-FIX` |
 | Wave 7 (Stg2/3) | Done | `PR-W7-01a..06c`, `PR-OPS-01..03`, `PR-SEC-01`, `PR-FIX-01..08ab`, `PR-GUARD-01a..d`, `PR-STAGE4-01..04` |
-| Wave 8 & Batch 2+ | Done | `36119bba`: 14 PRs merged (`352`, `372..374`, `376..378`, `382..385`, `388..390`), `668k/154k` checks PASS |
+| Wave 8 & Batch 2+ | Done | `36119bb`: 14 PRs merged (`352`, `372..374`, `376..378`, `382..385`, `388..390`), `668k/154k` checks PASS |
+| Batch 3 Wave A | Done | `2d2e8f2`: 10 PRs (`393`, `399`, `403`, `431`, `438`, `439`, `444`, `447`, `448`, `453`) |
+| Batch 3 Wave B | Done | `1346b55`: 27 PRs (`396`, `405..450`, incl. `419`, `442`, `443`, `445`, `446`, `450`) |
+| Batch 3 Wave C | Done | `07f4643`: 2 PRs (`441` capture protocols + `exp_d_schedule_generator.py`, `451` docs sync) |
+| Post-Merge Fix | Done | `84fa8b6`: Batch 3 Python hardening follow-up (`422`, `427`, `433`, `436/437`) |
 
-## Batch 3 Feature Freeze (`K-52..K-61`, Bridge Queue `393..440`)
+## Active Queue & Priority Closure Order (Post-`84fa8b64`)
 
-Hard **Feature Freeze Batch 3** declared `2026-12-29` after `K-61`. Zero new feature PRs until 3-wave merge completes.
-
-- **Wave A (Core C++/IPC contracts, 8 PRs):** `393`, `399`, `403` (`PairManifest`/`Fpred v2`/`rpe_timescale`), `418`, `431`
-  (`speech_tag_capture`), `432` (`guard_boot_seqlock` `<=50 ms` non-RT prime), `438` (`UpgradeFreezeInterlock` +
-  `UtteranceRateLimiter`), `439` (`alsa_drift_guard`). Gate: full `./scripts/build.sh` (Release + unit + TSan + 2-pass tidy) + Tree
-  SHA-256 lock + SSH-signed push to `feat/bio-ai` (`verified=True`).
-- **Wave B (C++ consumers & Python gates/runners, 26 PRs):** `415` (`nightly_sleep_fsm`), `419` (`live_upgrade_manager` + interlock),
-  `420` (`teacher_attention_gate`), `423` (`bg_autonomy_guard`), plus all K-52..K-61 Python gates (`396`, `405`, `407`, `409`, `411`,
-  `413`, `414`, `416`, `417`, `421`, `422`, `424`, `425`, `427..430`, `433..437`). Gate: full `./scripts/build.sh` + TSan +
-  `bio_batch3_freeze_gate.py` (`telemetry_registry v1`, `flux-status`, `golden-update justification`) + Tree SHA-256 + signed push.
-- **Wave C (Docs & capture protocols, 2 PRs):** `441` (`capture_protocols_b_c2_d.md` + `exp_d_schedule_generator.py`), `440`
-  (`docs/roadmap.md` + `docs/state.md` sync, supersedes `426`). Gate: full `./scripts/build.sh` + TSan (even for docs-only wave) +
-  Tree SHA-256 + signed push (`verified=True`).
-
-- **Mandatory Post-Merge Board Hygiene (Immediately After Wave C Push):**
-  1. Delete all merged/superseded local `feat/pr-*` branches on CoolPi (retain only `master` and clean `feat/bio-ai`).
-  2. Archive processed `bridge/inbox/*` (`< 393` + Batch 3) to `bridge/inbox_archive/` and old `bridge/outbox/*` (`< 393`) to
-     `bridge/outbox_archive/`.
-  3. Archive historical `neon_k7..k51` under `artifacts/agent_state/archive/` (Drive backups preserved); verify `eMMC <= 75%` and
-     `git worktree list == 1`.
+- **Bridge Queue:** `455` (`batch3_golden_smoke.py` flat-INI fix: Opus `REQUEST_CHANGES` on `bio_modular_cortex` /
+  `bio-modular-use-opencl` check); `456` (`verify_300k_linux510_cgroup_fallback`) queued in inbox.
+- **P0 (Before Day-0 / 72h Soak):**
+  1. Recalculate 6-unit RAM budget (`light-ai-voice` `1600M -> 640M`, `MemoryHigh=` on all 7 units, `OOMPolicy=stop` on all 7,
+     `AllowedCPUs=0-7` on `aurora-train`, update `test_nvme_retention_cleanup.sh` assert `2862 -> 1902`).
+  2. Fix `config/light_ai.ini.example` (`pool = 2`), sync KWS filename (`kws_mel80_slovo_t96_fp16.rknn`), benchmark
+     `DistilHuBERT L2` / `Vocos` on `NPU CORE_2` (current verified baselines are `core0`).
+  3. Deploy current `feat/bio-ai` build to `/opt` (replacing legacy `94691ee2`).
+- **P1 (Runtime Integrity & Hygiene):**
+  1. Wire Batch 3 C++ guards (`bg_autonomy_guard.hpp`, `nightly_sleep_fsm.hpp`, `teacher_attention_gate.hpp`) into `src/`.
+  2. Remove residual `Zipformer`/`ShadowAsr` symbols (`voice_sdr_zipformer.*`, `SprtCadenceMode::ZipformerChunk160Ms`).
+  3. Keep `THIRD_PARTY_LICENSES.md` attributions (`DistilHuBERT`, `HuBERT-base`, `mHuBERT-147` R&D permitted per owner 2026-12-30).
+- **P2 (Pre-Phase 3a..7 & Optional Kernel Phase 2):**
+  1. Lift `c.phase > 2u` guard in `tools/training_harness_lib.hpp:556` (`PR-TRAIN-01`), revise `target_ticks = 60000` in
+     `phase1_retina.ini` / `phase2_curator.ini`, add CMake `install()` rules and `deploy_voice_opt.sh` / `convert_rknn_host.sh`.
+  2. Optional kernel Phase 2 rebuild (`CONFIG_BPF_SYSCALL=y`, `CONFIG_CGROUP_BPF=y`) if strict `DeviceAllow=`/`IPAddressDeny=`
+     cgroup-BPF sandboxing is required; **not needed** for Phase 1 `memcg` memory enforcement.
 
 ## Day-0 Hardware Execution Plan (`Dress Rehearsal` -> `T1..T8` -> `72h Gen-0`)
 
 1. **Pre-Day-0 Dress Rehearsal (`<= 30 min`, read-only over `feat/bio-ai`, NVMe staging only):** Static path/permission/registry audit
-   in production dir (read-only), full `room_preflight` + `session_tract_lag`, shortened DAG `T1..T8` with real ALSA mic+playback
-   (`60-120 s`) + injected corrupt JSON STOP check, mini-night `S0..S7` + `kill -9` + upgrade-in-`S6` check, one-touch audit + 72h
-   digest dry-run, SHA-256 verdict (`rehearsal_go` / `rehearsal_stop`).
-2. **8-Stage Day-0 Hardware DAG (`T1..T8`, `bio_day0_dag_orchestrator.py`, zero overlap on CoolPi):**
-   - `T1..T2`: Core C++/TSan/Mali parity & 300K RSS proof (`cgroup <= 1000 MiB`, `sys <= 2867 MiB`, `swap=0`, `majflt=0`, `Oops=0`).
-   - `T3..T4`: Burn-in, RT jitter (`p99 <= 1.0 ms`), 6h soak rehearsal, `S0..S7` sleep FSM & 3-cycle consolidation retention (`>= 0.70`).
-   - `T5` (Exp C2 live): `DistilHuBERT L2` (`5x256/24`) primary (`>= 24` speakers), `HuBERT-base L6` control (`30-50%` speakers).
-   - `T6` (Exp B live): Native 24 kHz single-speaker Vocos (`LSD <= 2.00 dB`, `session_tract_lag_samples`, HIL `self_voice == 100%`).
-   - `T7` (Exp D live, date limit lifted 2026-12-27): 20 objects x 8 clips x 15 sessions, `exposure <= 30 ms`, validator + SHA-256 +
-     Neon sign-off + 7 anti-shortcut blocks.
-   - `T8` (Day-0 LRR): 5 unconditional Gen-0 red lines (`HW/RAM`, `Biophysics/Mali`, `Sensorics/AEC`, `Consolidation/Autonomy`,
-     `4/4 operator fire-drills 2/2`).
+   in production dir, full `room_preflight` + `session_tract_lag`, shortened DAG `T1..T8` with real ALSA mic+playback (`60-120 s`) +
+   corrupt JSON STOP check, mini-night `S0..S7` + `kill -9` + upgrade-in-`S6` check, one-touch audit + 72h digest dry-run, SHA-256
+   verdict (`rehearsal_go` / `rehearsal_stop`).
+2. **8-Stage Day-0 Hardware DAG (`T1..T8`, exact match to `scripts/bio_day0_dag_orchestrator.py`):**
+   - `T1`: 300K `.bion` streaming + `cgroup <= 1000 MiB` (`397/413`; `sys <= 2867 MiB`, `swap=0`, `majflt=0`, `Oops=0`).
+   - `T2` (dep `T1`): Mali `--diag-mali-repeat-det` (`K-52`, ~2-5 min).
+   - `T3` (dep `T1, T2`): 1h burn-in (NPU + Vocos + Mali 300K + RT jitter `p99 <= 1.0 ms` + thermal, `K-53`).
+   - `T4` (dep `T3`): 6h soak rehearsal (`394/405`).
+   - `T5` (dep `T4`): 3-cycle consolidation `A->N1->B->N2->C->N3` (`K-59`, retention `>= 0.70`).
+   - `T6` (dep `T1`): 4 operator fire-drills (`K-59`, `is_test_snapshot=True`, non-RT, `2/2` each).
+   - `T7` (dep `T3`): Live captures **C2** (`DistilHuBERT L2` `5x256/24`, `>= 24` spks + `HuBERT-base L6` control), **B** (24 kHz
+     Vocos, `LSD <= 2.00 dB`, `session_tract_lag_samples`, `self_voice == 100%`), **D** (20 objects x 8 clips x 15 sessions,
+     `exposure <= 30 ms`, 7 anti-shortcut blocks; quiet window + validator + manifest SHA-256 + Neon consent).
+   - `T8` (dep `T1..T7`): Day-0 LRR (`K-56`) — 5 unconditional Gen-0 red lines (`HW/RAM`, `Biophysics/Mali`, `Sensorics/AEC`,
+     `Consolidation/Autonomy`, `4/4 operator fire-drills`).
 3. **Day-0 -> Day-3 72h Gen-0 Live Launch (`T0` evening start preferred):** 5 checkpoints (`T0+0`, `T0+6h`, `Morning 1`,
-   `T0+24h/Morning 2` with `M=3` windows & `0.025x` bio-time, `Morning 3`); one-touch append-only operator log; 2 consecutive STOP
-   events = abort & RCA.
-4. **Honest `NO-GO` Forks (`T5` / `T6`):** `T5 NO-GO` blocks speech plasticity only (`da_stdp_gate=0` for speech); `T6 NO-GO` blocks
-   live 24/7 speaker output only (`self-voice` risk = 0); double `NO-GO` permits short-term `"observer"` 24/7 mode only when all 5 red
-   lines pass + retake dates + non-speech curriculum + written owner sign-off. Partial noisy-axis failure = applicability boundary.
+   `T0+24h/Morning 2` with `M=3` windows & `0.025x` bio-time, `Morning 3`); append-only operator log; 2 consecutive STOP = abort & RCA.
+4. **Honest `NO-GO` Forks (`T7` C2/B):** C2 `NO-GO` blocks speech plasticity only (`da_stdp_gate=0` for speech); B `NO-GO` blocks live
+   24/7 speaker output only (`self-voice` risk = 0); double `NO-GO` permits short-term `"observer"` mode only when all 5 red lines
+   pass + retake dates + non-speech curriculum + written owner sign-off.

@@ -24,6 +24,7 @@ UMask=0007
 EnvironmentFile=-/etc/light_ai/aurora-guard.env
 ExecStart=/opt/light_ai/bin/aurora-guard --config /etc/light_ai/guard_limits.ini --core-comm light_ai $AURORA_GUARD_EXTRA_ARGS
 AllowedCPUs=0-3
+MemoryHigh=12M
 MemoryMax=16M
 MemorySwapMax=0
 OOMScoreAdjust=-600
