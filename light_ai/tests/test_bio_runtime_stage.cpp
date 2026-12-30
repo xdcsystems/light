@@ -4981,12 +4981,12 @@ namespace
         CHECK( t, stage.nightly_sleep_fsm().phase() == light_ai::NightlySleepPhase::kIdle );
 
         // Invalid RTC epoch (< 2026) refuses sleep without mutating FSM phase.
-        const Status bad_rtc = stage.run_nightly_sleep_consolidation( 1000000000uLL );
+        const Status bad_rtc = stage.run_nightly_sleep_consolidation_at( 1000000000LL );
         CHECK( t, !bad_rtc.ok() );
         CHECK( t, stage.night_sleep_phase() == light_ai::NightlySleepPhase::kIdle );
 
         // Valid RTC epoch (>= 2026) runs sleep consolidation and returns FSM cleanly to kIdle.
-        const Status ok_sleep = stage.run_nightly_sleep_consolidation( 1800000000uLL );
+        const Status ok_sleep = stage.run_nightly_sleep_consolidation_at( 1770000000LL );
         CHECK( t, ok_sleep.ok() );
         CHECK( t, stage.night_sleep_phase() == light_ai::NightlySleepPhase::kIdle );
         CHECK( t, stage.nightly_sleep_fsm().phase() == light_ai::NightlySleepPhase::kIdle );
