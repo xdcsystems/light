@@ -303,6 +303,43 @@ def aggregate_cgroups_mem(
     }
 
 
+def read_cgroup_pgmajfault(cg_dir: Path) -> int:
+    """Read cgroup v2 pgmajfault counter from memory.stat (fail-closed)."""
+    stat_p = cg_dir / "memory.stat"
+    try:
+        lines = stat_p.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"Failed to read cgroup memory.stat at {stat_p}: {exc}") from exc
+    for line in lines:
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "pgmajfault":
+            try:
+                val = int(parts[1])
+            except ValueError as exc:
+                raise RuntimeError(f"Malformed pgmajfault in {stat_p}: {line}") from exc
+            if val < 0:
+                raise RuntimeError(f"Negative pgmajfault in {stat_p}: {val}")
+            return val
+    raise RuntimeError(f"Missing pgmajfault counter in {stat_p}")
+
+
+def aggregate_cgroups_pgmajfault(
+    cg_dirs: tuple[Path, ...],
+    read_cg_pgmajfault_fn: Callable[[Path], int],
+) -> int:
+    """Sum cgroup v2 pgmajfault across deduplicated unit cgroups (fail-closed)."""
+    unique_dirs = tuple(dict.fromkeys(cg_dirs))
+    if not unique_dirs:
+        raise RuntimeError("No cgroup directories provided for pgmajfault aggregation")
+    total = 0
+    for cg_dir in unique_dirs:
+        val = read_cg_pgmajfault_fn(cg_dir)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise RuntimeError(f"Invalid cgroup pgmajfault={val!r} for {cg_dir}")
+        total += val
+    return total
+
+
 def verify_paths_not_on_device_major(
     paths: tuple[Path, ...],
     forbidden_major: int,
@@ -658,6 +695,7 @@ class SysSensors:
     resolve_unit_cgroup: Callable[[str], Path] = default_resolve_unit_cgroup
     read_meminfo: Callable[[], tuple[float, float]] = read_meminfo_used_and_swap_mib
     read_pgmajfault: Callable[[], int] = read_pgmajfault
+    read_cgroup_pgmajfault: Callable[[Path], int] = read_cgroup_pgmajfault
     read_sectors_written: Callable[[str], int] = lambda dev: read_block_sectors_written(Path("/sys/block"), dev)
     read_emmc_major: Callable[[str], int] = lambda dev: read_block_major(Path("/sys/block"), dev)
     scan_emmc_fds: Callable[[tuple[Path, ...], int], list[dict[str, Any]]] = scan_cgroup_writable_fds_on_major
@@ -794,6 +832,8 @@ def collect_t3_burnin(
     else:
         cg_before = sensors.read_cgroup(None)
     oom_cg_before = int(cg_before.get("oom_kill", 0))
+    host_pgmajfault_before = sensors.read_pgmajfault()
+    pgmajfault_source = "cgroup_memory_stat" if cg_dirs else "proc_vmstat"
     t_start = sensors.monotonic_fn()
 
     phases_out: dict[str, dict[str, Any]] = {}
@@ -806,7 +846,11 @@ def collect_t3_burnin(
     emmc_fd_violations: dict[tuple[int, str, str], dict[str, Any]] = {}
 
     for phase_name, dur_s in zip(burnin_eval.REQUIRED_PHASES, phase_durations_s):
-        majflt_start = sensors.read_pgmajfault()
+        majflt_start = (
+            aggregate_cgroups_pgmajfault(cg_dirs, sensors.read_cgroup_pgmajfault)
+            if cg_dirs
+            else sensors.read_pgmajfault()
+        )
         p_mem_peak = 0.0
         p_swap_max = 0.0
         p_temp_max = 0.0
@@ -875,7 +919,12 @@ def collect_t3_burnin(
             if rc != 0:
                 total_crc_errors += 1
 
-        majflt_delta = max(0, sensors.read_pgmajfault() - majflt_start)
+        majflt_end = (
+            aggregate_cgroups_pgmajfault(cg_dirs, sensors.read_cgroup_pgmajfault)
+            if cg_dirs
+            else sensors.read_pgmajfault()
+        )
+        majflt_delta = max(0, majflt_end - majflt_start)
         phases_out[phase_name] = {
             "cgroup_memory_peak_mib": round(p_mem_peak, 3),
             "swap_mib": round(p_swap_max, 3),
@@ -888,6 +937,8 @@ def collect_t3_burnin(
         }
 
     elapsed_s = max(1.0, sensors.monotonic_fn() - t_start)
+    host_pgmajfault_after = sensors.read_pgmajfault()
+    host_pgmajfault_delta_diag = max(0, host_pgmajfault_after - host_pgmajfault_before)
     nvme_sec_after = sensors.read_sectors_written(nvme_dev)
     emmc_sec_after = sensors.read_sectors_written(emmc_dev)
     nvme_bytes = max(0, nvme_sec_after - nvme_sec_before) * SECTOR_BYTES
@@ -915,6 +966,8 @@ def collect_t3_burnin(
             "cgroup_dirs": [str(d) for d in cg_dirs],
             "emmc_audit_mode": resolved_emmc_mode,
             "host_swap_mib_diag": round(host_swap_max_diag, 3),
+            "pgmajfault_source": pgmajfault_source,
+            "host_pgmajfault_delta_diag": int(host_pgmajfault_delta_diag),
             "host_emmc_writes_bytes_diag": int(host_emmc_bytes),
             "emmc_fd_violations": list(emmc_fd_violations.values())[:32],
         },
@@ -952,6 +1005,7 @@ def make_dry_run_sensors() -> SysSensors:
         resolve_unit_cgroup=lambda u: Path(f"/sys/fs/cgroup/dry_run/{u}"),
         read_meminfo=lambda: (1820.0, 3.8),
         read_pgmajfault=lambda: 100,
+        read_cgroup_pgmajfault=lambda _d: 0,
         read_sectors_written=lambda dev: 1024 if dev.startswith("nvme") else 0,
         read_emmc_major=lambda _dev: 179,
         scan_emmc_fds=lambda _cgs, _maj: [],

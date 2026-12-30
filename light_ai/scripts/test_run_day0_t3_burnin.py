@@ -450,5 +450,124 @@ class TestRunDay0T3Burnin(unittest.TestCase):
             )
 
 
+    def test_cgroup_pgmajfault_isolation_and_fail_closed(self) -> None:
+        work = self._make_non_tmp_dir()
+        cg1 = work / "cg1"
+        cg2 = work / "cg2"
+        cg1.mkdir()
+        cg2.mkdir()
+        (cg1 / "memory.stat").write_text("anon 1024\npgmajfault 3\npgfault 99\n", encoding="utf-8")
+        (cg2 / "memory.stat").write_text("pgmajfault 4\n", encoding="utf-8")
+
+        self.assertEqual(t3.read_cgroup_pgmajfault(cg1), 3)
+        self.assertEqual(
+            t3.aggregate_cgroups_pgmajfault((cg1, cg2, cg1), t3.read_cgroup_pgmajfault),
+            7,
+        )
+
+        # Fail-closed on missing file, missing key, malformed, negative, bool, empty.
+        cg_missing = work / "cg_missing"
+        cg_missing.mkdir()
+        with self.assertRaises(RuntimeError):
+            t3.read_cgroup_pgmajfault(cg_missing)
+
+        cg_nokey = work / "cg_nokey"
+        cg_nokey.mkdir()
+        (cg_nokey / "memory.stat").write_text("anon 1024\npgfault 5\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_cgroup_pgmajfault(cg_nokey)
+
+        cg_bad = work / "cg_bad"
+        cg_bad.mkdir()
+        (cg_bad / "memory.stat").write_text("pgmajfault nope\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_cgroup_pgmajfault(cg_bad)
+
+        cg_neg = work / "cg_neg"
+        cg_neg.mkdir()
+        (cg_neg / "memory.stat").write_text("pgmajfault -1\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_cgroup_pgmajfault(cg_neg)
+
+        with self.assertRaises(RuntimeError):
+            t3.aggregate_cgroups_pgmajfault((), t3.read_cgroup_pgmajfault)
+        with self.assertRaises(RuntimeError):
+            t3.aggregate_cgroups_pgmajfault((cg1,), lambda _d: True)  # type: ignore[arg-type,return-value]
+
+        # Live-systemd isolates Aurora cgroup pgmajfault from host /proc/vmstat noise.
+        host_calls = [0]
+
+        def _noisy_host_pgmajfault() -> int:
+            host_calls[0] += 1
+            return 100 if host_calls[0] == 1 else 105
+
+        s_ok = t3.make_dry_run_sensors()
+        s_ok.read_pgmajfault = _noisy_host_pgmajfault
+        s_ok.read_cgroup_pgmajfault = lambda _d: 2
+        res_ok = t3.collect_t3_burnin(
+            mode="live-systemd",
+            phase_durations_s=(1.0, 1.0, 1.0, 1.0, 1.0),
+            poll_interval_s=1.0,
+            cgroup_dir=None,
+            telemetry_url=t3.DEFAULT_TELEMETRY_URL,
+            telemetry_token="",
+            units=t3.DEFAULT_UNITS,
+            nvme_dev="nvme0n1",
+            emmc_dev="mmcblk0",
+            vocos_bin="/opt/light_ai/bin/vocos_npu_smoke",
+            vocos_model=None,
+            vocos_frames=10,
+            vocos_cycles=1,
+            bion_inspect_bin="/opt/light_ai/bin/bion_inspect",
+            bion_path=None,
+            schema_hash="",
+            distil_p95_ms=35.0,
+            vocos_p95_ms=3.0,
+            work_dir=work,
+            sensors=s_ok,
+        )
+        self.assertEqual(res_ok["provenance"]["pgmajfault_source"], "cgroup_memory_stat")
+        self.assertEqual(res_ok["provenance"]["host_pgmajfault_delta_diag"], 5)
+        self.assertTrue(all(p["major_page_fault_delta"] == 0 for p in res_ok["phases"].values()))
+        verdict_ok = burnin_eval.evaluate_burnin_1h(res_ok)
+        self.assertEqual(verdict_ok["verdict"], "GO")
+        self.assertTrue(verdict_ok["gates"]["memory"])
+
+        # Real Aurora cgroup pgmajfault increment must fail the memory gate.
+        cg_calls = [0]
+
+        def _aurora_pgmajfault(_d: Path) -> int:
+            cg_calls[0] += 1
+            return 0 if cg_calls[0] <= len(t3.DEFAULT_UNITS) else 1
+
+        s_fail = t3.make_dry_run_sensors()
+        s_fail.read_cgroup_pgmajfault = _aurora_pgmajfault
+        res_fail = t3.collect_t3_burnin(
+            mode="live-systemd",
+            phase_durations_s=(1.0, 1.0, 1.0, 1.0, 1.0),
+            poll_interval_s=1.0,
+            cgroup_dir=None,
+            telemetry_url=t3.DEFAULT_TELEMETRY_URL,
+            telemetry_token="",
+            units=t3.DEFAULT_UNITS,
+            nvme_dev="nvme0n1",
+            emmc_dev="mmcblk0",
+            vocos_bin="/opt/light_ai/bin/vocos_npu_smoke",
+            vocos_model=None,
+            vocos_frames=10,
+            vocos_cycles=1,
+            bion_inspect_bin="/opt/light_ai/bin/bion_inspect",
+            bion_path=None,
+            schema_hash="",
+            distil_p95_ms=35.0,
+            vocos_p95_ms=3.0,
+            work_dir=work,
+            sensors=s_fail,
+        )
+        verdict_fail = burnin_eval.evaluate_burnin_1h(res_fail)
+        self.assertFalse(verdict_fail["gates"]["memory"])
+        self.assertEqual(verdict_fail["verdict"], "NO_GO")
+
+
 if __name__ == "__main__":
     unittest.main()
