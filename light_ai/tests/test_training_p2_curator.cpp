@@ -162,7 +162,7 @@ namespace
 
         // Fail-closed rejections for Phase 2 invariants.
         training::TrainingConfig bad = cfg;
-        bad.phase = 3u;
+        bad.phase = 8u;
         CHECK( t, !training::validate_training_config( bad ).ok() );
 
         bad = cfg;

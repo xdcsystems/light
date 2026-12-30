@@ -518,6 +518,10 @@ namespace training
             {
                 return make_status( Errc::Invalid, "training config: Phase 2 requires da_stdp_gate == 1 and sleep >= 1" );
             }
+            if ( ( c.phase == 7u ) && ( c.da_stdp_gate != 0u ) )
+            {
+                return make_status( Errc::Invalid, "training config: Phase 7 requires da_stdp_gate == 0" );
+            }
             return {};
         }
 
@@ -553,7 +557,7 @@ namespace training
 
     inline Status validate_training_config( const TrainingConfig& c ) noexcept
     {
-        if ( ( c.phase > 2u ) || ( c.target_ticks == 0u ) || ( c.fused_k == 0u ) || ( c.fused_k > 64u ) )
+        if ( ( c.phase > 7u ) || ( c.target_ticks == 0u ) || ( c.fused_k == 0u ) || ( c.fused_k > 64u ) )
         {
             return make_status( Errc::Invalid, "training config: invalid phase/ticks/fused_k" );
         }

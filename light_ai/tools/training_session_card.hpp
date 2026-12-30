@@ -398,7 +398,7 @@ namespace training
                 {
                     return st;
                 }
-                if ( out.phase > 2u )
+                if ( out.phase > 7u )
                 {
                     return make_status( Errc::Invalid, "invalid phase in session card" );
                 }
