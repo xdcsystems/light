@@ -6,7 +6,7 @@ every PR.
 - **Pre-Bio-AI CV history (`#01-#85`, M1-M6):** archived untouched at [`archive/state_master_m1_m6.md`](archive/state_master_m1_m6.md).
 - **Roadmap, Wave A/B/C merge & Day-0 DAG:** see [`roadmap.md`](roadmap.md).
 
-## Current Snapshot (`feat/bio-ai` @ `84fa8b64`, Batch 3 Merged)
+## Current Snapshot (`feat/bio-ai` @ `e0b4ed15`, Batch 3 + P0/P1a/P2a/456 Merged)
 
 ### Hardware Platform (Locked: CoolPi RK3588 4 GB LPDDR4X ONLY)
 
@@ -19,12 +19,15 @@ every PR.
 - **OS & Kernel:** Debian 11 Bullseye `aarch64` (`systemd 247`, GCC 10.2 / glibc 2.31, C++17; LAN-only after `2026-08-31` EOL),
   kernel `5.10.226-preempt-memcg` (`CONFIG_PAGE_COUNTER=y`, `CONFIG_MEMCG=y`, `CONFIG_MEMCG_SWAP=y`, `CONFIG_MEMCG_KMEM=y`,
   `oom=0`, `isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7 irqaffinity=0-3`). RT services require `Slice=light-ai-rt.slice`.
-  **Phase 2 BPF (`CONFIG_BPF_SYSCALL=y`, `CONFIG_CGROUP_BPF=y`) is DEFERRED** — `RestrictAddressFamilies=`, `DeviceAllow=`, and
+  **Phase 2 BPF (`CONFIG_BPF_SYSCALL=y`, `CONFIG_CGROUP_BPF=y`) is DEFERRED** -- `RestrictAddressFamilies=`, `DeviceAllow=`, and
   `IPAddressDeny=` do not have cgroup-BPF enforcement until Phase 2; **all memory controls work on Phase 1**.
 - **GPU / NPU / Media SDK:** Mali-G610 MC4 r0p0 @ 1.0 GHz (`libmali g13p0-01eac0` / `libmali.so.1.9.0`, OpenCL 3.0), `rknpu v0.9.8`
   (3x NPU cores, 6 TOPS), `librknnrt 2.5.0`, `librga 1.10.6`, `HermanChen/mpp`, `ffmpeg-rockchip 8.1.3`.
-- **Verified Base (`84fa8b64`, GitHub Verified):** Batch 3 Waves A/B/C (39 PRs) + Python hardening follow-up merged cleanly.
-  `/opt` on board still runs legacy `94691ee2` until P0 deploy.
+- **Verified Base (`e0b4ed15`, CoolPi Control Build PASS):** Batch 3 Waves A/B/C + P0 (`62b78bb0`) + P1a (`b36cf3e0`) + P2a
+  (`9c5ff657`) + PR 456 (`e0b4ed15`) merged cleanly (`TSan 154,903/0`, `clang-tidy 0`, `rules-lint 596/0`, `audit_licenses PASS`).
+  `/opt` on board still runs legacy `94691ee2` until `/opt` deploy.
+- **Single 72h Soak Policy (Owner Directive 2026-12-30):** Day-0 runs the 6h rehearsal `T4` (`394/405`), then proceeds directly to
+  `Phase 0-7` training (`gen-0 -> gen-8`), followed by a single final 72h release soak (`PR-W5-03 / AC-SOAK-300K`) after `Phase 7`.
 
 ### Canonical Process Matrix & Active Targets (6-Unit Sum `1,918 MiB <= 2,867.20 MiB`)
 
@@ -48,18 +51,19 @@ every PR.
 | `HuBERT-base L6` | NPU `core0` FP16 (`rknn 2.5`)* | `46.14 ms` / 1s | `230.6 MiB VmHWM` | `0 NaN/Inf`, control (`30-50%` spks) |
 | `Vocos 24 kHz` | NPU `core0` FP16 (`rknn 2.5`)* | `5.29 ms` / clip | `60.7 MiB VmHWM` | `0 NaN/Inf`, `raw_lsd=1.8375 dB` |
 
-*Gap note:* Speech benchmarks above were captured on `core0`; `NPU CORE_2` parity/latency benchmark is required under P0 before Day-0.
+*Gap note:* Speech benchmarks above were captured on `core0`; `NPU CORE_2` parity/latency benchmark is required before Day-0.
 
-### Known Open Gaps (Tracked Post-`84fa8b64`)
+### Known Open Gaps (Tracked Post-`e0b4ed15`)
 
-- **C++ Batch 3 guards not yet wired in `src/`:** `include/core/{bg_autonomy_guard,nightly_sleep_fsm,teacher_attention_gate}.hpp`
-  have unit tests in `tests/` but `0` includes/call-sites in `src/` (tracked in P1).
-- **Residual Zipformer/ShadowAsr symbols:** `voice_sdr_zipformer.*`, `SprtCadenceMode::ZipformerChunk160Ms`, and comments in
-  `vision_latent_sdr.hpp` / `vision_microbench.cpp` remain for P1 cleanup (`phase6_voice_dialogue_curiosity.ini` addressed in PR 455).
-- **Training phase lock & `target_ticks`:** `tools/training_harness_lib.hpp:556` blocks `c.phase > 2u` (`PR-TRAIN-01`);
-  `phase1_retina.ini` / `phase2_curator.ini` still hold `target_ticks = 60000` (yields `0.0003-0.002` shift vs required `0.04`).
-- **Deploy gaps:** No `install()` rules in `CMakeLists.txt`; `scripts/deploy_voice_opt.sh` and `scripts/convert_rknn_host.sh` absent;
-  `preflight_meminfo()` missing in `light-ai-curiosity` and `light-ai-telemetry`.
+- **C++ Batch 3 guards (P1c):** `BgAutonomyGuard` + `NightlySleepFsm` are wired into `BioRuntimeStage` (`b36cf3e0`, P1a DONE);
+  only `TeacherAttentionGate` remains open pending AV-sync/SNR fields in `CuratorInput`.
+- **Residual Zipformer/ShadowAsr symbols (P1b):** `voice_sdr_zipformer.*`, `SprtCadenceMode::ZipformerChunk160Ms`, and comments in
+  `vision_latent_sdr.hpp` / `vision_microbench.cpp` remain for P1b cleanup (`phase6_voice_dialogue_curiosity.ini` fixed in P0).
+- **Training configs & `target_ticks` (P2b):** `kMaxTrainingPhase = 7u` + Phase 3..7 guards merged in P2a (`9c5ff657`);
+  `phase1_retina.ini` / `phase2_curator.ini` still hold `target_ticks = 60000` (yields `0.0003-0.002` shift vs required `0.04`) and
+  Phase 3..7 INIs remain open.
+- **Deploy & `NPU CORE_2` gaps:** No `install()` rules in `CMakeLists.txt`; `scripts/deploy_voice_opt.sh` and
+  `scripts/convert_rknn_host.sh` absent; `preflight_meminfo()` missing in `light-ai-curiosity` and `light-ai-telemetry`.
 
 ### Core Architectural & Biological Invariants
 
@@ -131,7 +135,11 @@ every PR.
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
-| 2026-12-30 | **Batch 3 Fix (`84fa8b64`)** | Python hardening (`422`, `427`, `433`, `436/437`); `455`/`456` queued |
+| 2026-12-30 | **PR 456 (`e0b4ed15`)** | Linux 5.10 cgroup v2 fallback; CoolPi control build PASS (`TSan 154,903/0`) |
+| 2026-12-30 | **P2a (`9c5ff657`)** | Unlock `training_harness` & session card phases 3..7 with fail-closed guards |
+| 2026-12-30 | **P1a (`b36cf3e0`)** | Wire `BgAutonomyGuard` & `NightlySleepFsm` into `BioRuntimeStage` |
+| 2026-12-30 | **P0 (`62b78bb0`)** | 6-unit RAM cap, RT `MemoryHigh=` fix, `pool=2`, KWS, `mHuBERT-147` R&D, PR 455 |
+| 2026-12-30 | **Batch 3 Fix (`84fa8b64`)** | Python hardening (`422`, `427`, `433`, `436/437`) |
 | 2026-12-30 | **Batch 3 Wave C (`07f4643`)** | 2 PRs (`441` capture protocols + Exp D generator, `451` docs sync) |
 | 2026-12-30 | **Batch 3 Wave B (`1346b55`)** | 27 PRs merged (`396..450` incl. `419`, `442`, `443`, `445`, `446`, `450`) |
 | 2026-12-30 | **Batch 3 Wave A (`2d2e8f2`)** | 10 PRs merged (`393`, `399`, `403`, `431`, `438`, `439`, `444`, `447`, `448`, `453`) |
