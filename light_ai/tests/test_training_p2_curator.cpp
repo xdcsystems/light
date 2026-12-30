@@ -160,10 +160,32 @@ namespace
         CHECK( t, cfg.rss_limit_bytes == training::kDefaultRssLimitBytes );
         CHECK( t, cfg.bias_current_na < 8.0 );
 
-        // Fail-closed rejections for Phase 2 invariants.
+        // Fail-closed ceiling check above kMaxTrainingPhase (7).
         training::TrainingConfig bad = cfg;
-        bad.phase = 3u;
+        bad.phase = training::kMaxTrainingPhase + 1u;
         CHECK( t, !training::validate_training_config( bad ).ok() );
+
+        // Phases 3..6 require DA-STDP enabled and sleep >= 1.
+        for ( uint32_t ph = 3u; ph <= 6u; ++ph )
+        {
+            training::TrainingConfig ok_ph = cfg;
+            ok_ph.phase = ph;
+            CHECK( t, training::validate_training_config( ok_ph ).ok() );
+            training::TrainingConfig bad_ph = ok_ph;
+            bad_ph.da_stdp_gate = 0u;
+            CHECK( t, !training::validate_training_config( bad_ph ).ok() );
+        }
+
+        // Phase 7 (locked production) requires da_stdp_gate == 0.
+        training::TrainingConfig p7_bad = cfg;
+        p7_bad.phase = training::kMaxTrainingPhase;
+        p7_bad.da_stdp_gate = 1u;
+        CHECK( t, !training::validate_training_config( p7_bad ).ok() );
+        training::TrainingConfig p7_ok = p7_bad;
+        p7_ok.da_stdp_gate = 0u;
+        CHECK( t, training::validate_training_config( p7_ok ).ok() );
+
+        // Fail-closed rejections for Phase 2 invariants.
 
         bad = cfg;
         bad.da_stdp_gate = 0u;

@@ -27,6 +27,8 @@
 
 namespace training
 {
+    inline constexpr uint32_t kMaxTrainingPhase = 7u;
+
     inline constexpr uint32_t kSessionCardFormatVersion = 1u;
     inline constexpr std::size_t kMaxSessionCardBytes = 16u * 1024u;
 
@@ -398,7 +400,7 @@ namespace training
                 {
                     return st;
                 }
-                if ( out.phase > 2u )
+                if ( out.phase > kMaxTrainingPhase )
                 {
                     return make_status( Errc::Invalid, "invalid phase in session card" );
                 }
