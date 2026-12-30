@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(light_ai C CXX)
 
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "/opt/light_ai" CACHE PATH "Default Aurora Bio-AI install prefix" FORCE)
+endif()
+
 if(NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     message(FATAL_ERROR "light_ai Bio-AI builds strictly on CoolPi RK3588 Linux aarch64.")
 endif()
@@ -687,3 +691,49 @@ add_executable(voice_scenarios_probe
 target_include_directories(voice_scenarios_probe PRIVATE include tools)
 target_link_libraries(voice_scenarios_probe PRIVATE pthread rt dl)
 target_compile_options(voice_scenarios_probe PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_FLAGS} ${LIGHT_AI_WARN_FLAGS})
+
+# ------------------------------------------------------------------------------
+# Install rules for /opt/light_ai staging deploy (preserves DT_RPATH=/opt/light_ai/deps/lib)
+# ------------------------------------------------------------------------------
+set(_light_ai_install_targets
+    light_ai
+    light-ai-voice
+    light-ai-curiosity
+    light-ai-telemetry
+    aurora-guard
+    training_harness
+    gen0_seed_writer
+    bion_inspect
+    sdr_gate
+    ocl_precompile
+    vocos_npu_smoke
+)
+foreach(_t IN LISTS _light_ai_install_targets)
+    if(TARGET "${_t}")
+        set_target_properties("${_t}" PROPERTIES
+            INSTALL_RPATH "${LIGHT_AI_DEPS_DIR}/lib"
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH_USE_LINK_PATH FALSE
+        )
+        install(TARGETS "${_t}" RUNTIME DESTINATION bin)
+    endif()
+endforeach()
+
+install(PROGRAMS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/nvme_retention_cleanup.sh"
+    DESTINATION scripts
+)
+
+file(GLOB _light_ai_systemd_examples
+    CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/systemd/*.service.example"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/systemd/*.timer.example"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/systemd/*.slice.example"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/systemd/*.conf.example"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/systemd/*.env.example"
+)
+if(_light_ai_systemd_examples)
+    install(FILES ${_light_ai_systemd_examples}
+        DESTINATION share/light_ai/systemd
+    )
+endif()
