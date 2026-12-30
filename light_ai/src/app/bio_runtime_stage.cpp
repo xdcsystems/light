@@ -1502,7 +1502,22 @@ namespace light_ai::app
         cin.sht_level = std::isfinite( mods.sht ) ? mods.sht : 0.5;
         cin.gen_id = static_cast<uint32_t>( std::min<uint64_t>( ckpt_worker_.active_generation_id(), 0xFFFFFFFFuLL ) );
 
-        const ipc::CuratorDirectivePayload dir = backend_.curator().evaluate( cin, dt_sec );
+        if ( night_budget_reset_pending_.exchange( false, std::memory_order_acq_rel ) )
+        {
+            bg_autonomy_guard_.reset_night_budget();
+        }
+        ipc::CuratorDirectivePayload dir = backend_.curator().evaluate( cin, dt_sec );
+        const uint8_t sleep_phase_code = night_sleep_phase_.load( std::memory_order_acquire );
+        if ( ( dir.proactive_allowed != 0u ) &&
+             ( sleep_phase_code != static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle ) ) )
+        {
+            const bool wake_probe_passed = false;
+            if ( !bg_autonomy_guard_.allow_night_vocalization( sleep_phase_code, cin.human_addressed,
+                                                               wake_probe_passed ) )
+            {
+                dir.proactive_allowed = 0u;
+            }
+        }
         last_curator_directive_ = dir;
         maybe_push_curator_directive( mono_ns, dir );
     }
@@ -2169,12 +2184,24 @@ namespace light_ai::app
         }
         wall_clock_synced_.store( true, std::memory_order_release );
         sleep_deferred_rtc_.store( false, std::memory_order_release );
+        if ( !nightly_sleep_fsm_.start_cycle() )
+        {
+            return make_status( Errc::Busy, "bio_runtime: nightly sleep fsm cycle rejected" );
+        }
+        night_sleep_phase_.store( static_cast<uint8_t>( nightly_sleep_fsm_.phase() ), std::memory_order_release );
         const Status st = engine_.run_sleep_consolidation( &allow_sleep_after_phase_capture, this );
         if ( !st.ok() )
         {
+            nightly_sleep_fsm_.reset_to_idle();
+            night_sleep_phase_.store( static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle ),
+                                      std::memory_order_release );
             discard_memory_tier1_remap();
             return st;
         }
+        night_budget_reset_pending_.store( true, std::memory_order_release );
+        nightly_sleep_fsm_.reset_to_idle();
+        night_sleep_phase_.store( static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle ),
+                                  std::memory_order_release );
         stage_live_sleep_tier1_remap();
         return st;
     }

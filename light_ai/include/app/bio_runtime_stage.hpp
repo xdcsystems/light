@@ -27,9 +27,11 @@
 #include "biocore/cpu_neon_fp64_backend.hpp"
 #include "biocore/retina_temporal_diff.hpp"
 #include "config/config.hpp"
+#include "core/bg_autonomy_guard.hpp"
 #include "core/bion_format_v16.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/log.hpp"
+#include "core/nightly_sleep_fsm.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
@@ -319,6 +321,12 @@ namespace light_ai::app
         uint64_t ticks_completed() const noexcept { return ticks_completed_.load( std::memory_order_acquire ); }
         uint64_t snapshots_published() const noexcept { return snapshots_published_.load( std::memory_order_acquire ); }
         uint64_t bg_arbiter_steps() const noexcept { return bg_arbiter_steps_.load( std::memory_order_acquire ); }
+        const core::BgAutonomyGuard& bg_autonomy_guard() const noexcept { return bg_autonomy_guard_; }
+        const light_ai::NightlySleepFsm& nightly_sleep_fsm() const noexcept { return nightly_sleep_fsm_; }
+        light_ai::NightlySleepPhase night_sleep_phase() const noexcept
+        {
+            return static_cast<light_ai::NightlySleepPhase>( night_sleep_phase_.load( std::memory_order_acquire ) );
+        }
         core::BgActionDirective last_bg_directive() const noexcept
         {
             return static_cast<core::BgActionDirective>( last_bg_directive_.load( std::memory_order_acquire ) );
@@ -538,6 +546,11 @@ namespace light_ai::app
         ThermalRuntimeInput last_thermal_input_ {};
         BgArbiterRuntimeInput last_arbiter_input_ {};
         biocore::BgArbiterConfig bg_arbiter_cfg_ {};
+        core::BgAutonomyGuard bg_autonomy_guard_ {};
+        light_ai::NightlySleepFsm nightly_sleep_fsm_ {};
+        std::atomic<uint8_t> night_sleep_phase_ {
+            static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle ) };
+        std::atomic<bool> night_budget_reset_pending_ { false };
         biocore::SbfTimingState sbf_timing_ {};
         biocore::BgArbiterStepResult last_arbiter_result_ {};
         bool last_arbiter_ok_ = false;
