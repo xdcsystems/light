@@ -2385,6 +2385,234 @@ namespace
         return failures == 0 ? kExitOk : kExitFail;
     }
 
+    struct MaliRepeatPassResult
+    {
+        std::vector<double> vm {};
+        biocore::BiocoreParityState state {};
+        std::vector<uint32_t> spikes_per_step {};
+        uint64_t total_spikes = 0U;
+        int metric_failures = 0;
+        bool ok = false;
+    };
+
+    bool all_doubles_finite( const std::vector<double>& v ) noexcept
+    {
+        for ( const double x : v )
+        {
+            if ( !std::isfinite( x ) )
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void log_double_vec_mismatch( const char* label,
+                                  const std::vector<double>& a,
+                                  const std::vector<double>& b,
+                                  const bool finite )
+    {
+        std::size_t mismatch_count = 0U;
+        std::size_t first_idx = a.size();
+        double max_abs_diff = 0.0;
+        if ( finite )
+        {
+            for ( std::size_t i = 0U; i < a.size(); ++i )
+            {
+                if ( std::memcmp( &a[i], &b[i], sizeof( double ) ) != 0 )
+                {
+                    if ( mismatch_count == 0U )
+                    {
+                        first_idx = i;
+                    }
+                    ++mismatch_count;
+                    const double diff = std::fabs( a[i] - b[i] );
+                    if ( diff > max_abs_diff )
+                    {
+                        max_abs_diff = diff;
+                    }
+                }
+            }
+        }
+        std::cout << "  [FAIL] repeat_det field=" << label
+                  << " size_a=" << a.size() << " size_b=" << b.size()
+                  << " finite=" << ( finite ? 1 : 0 )
+                  << " mismatches=" << mismatch_count
+                  << " first_idx=" << first_idx
+                  << " max_abs_diff=" << max_abs_diff << '\n';
+    }
+
+    // Bit-exact comparison via std::memcmp intentionally distinguishes -0.0 from +0.0.
+    bool compare_double_vec_bitexact( const char* label,
+                                      const std::vector<double>& a,
+                                      const std::vector<double>& b )
+    {
+        const bool same_size = !a.empty() && ( a.size() == b.size() );
+        const bool finite = same_size && all_doubles_finite( a ) && all_doubles_finite( b );
+        const bool bit_eq = finite && ( std::memcmp( a.data(), b.data(), a.size() * sizeof( double ) ) == 0 );
+        if ( !bit_eq )
+        {
+            log_double_vec_mismatch( label, a, b, finite );
+        }
+        return bit_eq;
+    }
+
+    bool compare_double_scalar_bitexact( const char* label, const double a, const double b )
+    {
+        const bool finite = std::isfinite( a ) && std::isfinite( b );
+        const bool bit_eq = finite && ( std::memcmp( &a, &b, sizeof( double ) ) == 0 );
+        if ( !bit_eq )
+        {
+            std::cout << "  [FAIL] repeat_det scalar=" << label
+                      << " finite=" << ( finite ? 1 : 0 )
+                      << " abs_diff=" << ( finite ? std::fabs( a - b ) : -1.0 ) << '\n';
+        }
+        return bit_eq;
+    }
+
+    bool compare_u64_vec_bitexact( const char* label,
+                                   const std::vector<uint64_t>& a,
+                                   const std::vector<uint64_t>& b )
+    {
+        const bool same_size = !a.empty() && ( a.size() == b.size() );
+        const bool bit_eq = same_size && ( std::memcmp( a.data(), b.data(), a.size() * sizeof( uint64_t ) ) == 0 );
+        if ( !bit_eq )
+        {
+            std::cout << "  [FAIL] repeat_det u64=" << label
+                      << " size_a=" << a.size() << " size_b=" << b.size() << '\n';
+        }
+        return bit_eq;
+    }
+
+    int compare_parity_state_bitexact( const biocore::BiocoreParityState& a,
+                                       const biocore::BiocoreParityState& b )
+    {
+        int failures = 0;
+        failures += static_cast<int>( !compare_double_vec_bitexact( "gate_m", a.gate_m, b.gate_m ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "gate_h", a.gate_h, b.gate_h ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "gate_n", a.gate_n, b.gate_n ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "ion_intra", a.ion_intra, b.ion_intra ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "ion_extra", a.ion_extra, b.ion_extra ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "w_curr", a.w_curr, b.w_curr ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "w_late", a.w_late, b.w_late ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "w_init", a.w_init, b.w_init ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "e_ij", a.e_ij, b.e_ij ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "pre_trace", a.pre_trace, b.pre_trace ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "post_trace", a.post_trace, b.post_trace ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "firing_rate_ema", a.firing_rate_ema, b.firing_rate_ema ) );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "comp_i_syn", a.comp_i_syn, b.comp_i_syn ) );
+        failures += static_cast<int>( !compare_u64_vec_bitexact( "d_ring", a.d_ring, b.d_ring ) );
+        failures += static_cast<int>( !compare_double_scalar_bitexact( "mods.da", a.mods.da, b.mods.da ) );
+        failures += static_cast<int>( !compare_double_scalar_bitexact( "mods.sht", a.mods.sht, b.mods.sht ) );
+        failures += static_cast<int>( !compare_double_scalar_bitexact( "mods.ne", a.mods.ne, b.mods.ne ) );
+        failures += static_cast<int>( !compare_double_scalar_bitexact( "mods.ach", a.mods.ach, b.mods.ach ) );
+        failures += static_cast<int>( !compare_double_scalar_bitexact( "mods.adenosine", a.mods.adenosine, b.mods.adenosine ) );
+        failures += static_cast<int>( !compare_double_scalar_bitexact( "mods.melatonin", a.mods.melatonin, b.mods.melatonin ) );
+        expect( a.delay_ring_cursor == b.delay_ring_cursor, "repeat_det delay_ring_cursor exact", failures );
+        expect( a.comps_per_neuron == b.comps_per_neuron, "repeat_det comps_per_neuron exact", failures );
+        return failures;
+    }
+
+    int find_first_spike_mismatch( const std::vector<uint32_t>& a, const std::vector<uint32_t>& b ) noexcept
+    {
+        if ( a.size() != b.size() )
+        {
+            return 0;
+        }
+        for ( std::size_t i = 0U; i < a.size(); ++i )
+        {
+            if ( a[i] != b[i] )
+            {
+                return static_cast<int>( i );
+            }
+        }
+        return -1;
+    }
+
+    // Sequential pass: MaliOpenCl3Backend is destroyed on return so pass A frees all
+    // OpenCL buffers/context before pass B starts (halves peak VRAM/CMA on 4 GB CoolPi).
+    MaliRepeatPassResult run_mali_repeat_pass( const std::string& cache_dir, const int steps, const char* tag )
+    {
+        MaliRepeatPassResult out {};
+        biocore::MaliOpenCl3Backend gpu {};
+        const biocore::BioBackendInitConfig icfg = make_init_config( cache_dir );
+        const Status s_init = gpu.init( icfg );
+        report_step_error( tag, s_init );
+        if ( !s_init.ok() )
+        {
+            return out;
+        }
+        const Status s_prof = gpu.apply_variant_c_synapse_profile();
+        report_step_error( tag, s_prof );
+        if ( !s_prof.ok() )
+        {
+            return out;
+        }
+        out.spikes_per_step.reserve( static_cast<std::size_t>( steps ) );
+        const biocore::FastStepConfig cfg = make_step_config( 1U );
+        Stimulus s {};
+        for ( int step = 0; step < steps; ++step )
+        {
+            fill_stimulus( s, static_cast<uint32_t>( step ) );
+            biocore::FastStepMetrics m {};
+            const Status st = gpu.step_fused( cfg, s.batch, -1, -1, m );
+            if ( !st.ok() )
+            {
+                report_step_error( tag, st );
+                return out;
+            }
+            out.spikes_per_step.push_back( m.spike_count );
+            out.total_spikes += m.spike_count;
+            const bool bad = ( m.nan_inf_detected != 0U ) || !( m.ion_drift_max <= kIonDriftLimit );
+            out.metric_failures += bad ? 1 : 0;
+        }
+        out.vm.assign( kCompartments, 0.0 );
+        const Status s_vm = gpu.pull_dirty_for_sleep( out.vm.data(), out.vm.size() );
+        report_step_error( tag, s_vm );
+        const Status s_exp = s_vm.ok() ? gpu.export_parity_state( out.state ) : s_vm;
+        if ( s_vm.ok() )
+        {
+            report_step_error( tag, s_exp );
+        }
+        out.ok = s_vm.ok() && s_exp.ok();
+        return out;
+    }
+
+    int run_mali_repeat_det_mode( const std::string& cache_dir, const int steps )
+    {
+        print_environment();
+        std::cout << "[diag mali repeat-determinism] steps=" << steps << '\n';
+        int failures = 0;
+        const MaliRepeatPassResult pass_a = run_mali_repeat_pass( cache_dir, steps, "repeat_det pass_a" );
+        if ( !expect( pass_a.ok, "repeat_det pass_a init/step/export ok", failures ) )
+        {
+            std::cout << "RESULT: FAIL diag_mali_repeat_det steps=" << steps << " failures=" << failures << '\n';
+            return kExitFail;
+        }
+        const MaliRepeatPassResult pass_b = run_mali_repeat_pass( cache_dir, steps, "repeat_det pass_b" );
+        if ( !expect( pass_b.ok, "repeat_det pass_b init/step/export ok", failures ) )
+        {
+            std::cout << "RESULT: FAIL diag_mali_repeat_det steps=" << steps << " failures=" << failures << '\n';
+            return kExitFail;
+        }
+        const int first_mismatch = find_first_spike_mismatch( pass_a.spikes_per_step, pass_b.spikes_per_step );
+        expect( first_mismatch == -1, "repeat_det per-step spike_count exact", failures );
+        expect( pass_a.total_spikes > 0U && pass_a.total_spikes == pass_b.total_spikes,
+                "repeat_det total spikes > 0 and exact",
+                failures );
+        expect( pass_a.metric_failures == 0 && pass_b.metric_failures == 0,
+                "repeat_det nan_inf == 0 and ion_drift_max <= 1e-9",
+                failures );
+        failures += static_cast<int>( !compare_double_vec_bitexact( "v_m", pass_a.vm, pass_b.vm ) );
+        failures += compare_parity_state_bitexact( pass_a.state, pass_b.state );
+        std::cout << "  diag_mali_repeat_det spikes_a=" << pass_a.total_spikes
+                  << " spikes_b=" << pass_b.total_spikes
+                  << " first_spike_mismatch=" << first_mismatch << '\n';
+        std::cout << "RESULT: " << ( failures == 0 ? "PASS" : "FAIL" )
+                  << " diag_mali_repeat_det steps=" << steps << " failures=" << failures << '\n';
+        return failures == 0 ? kExitOk : kExitFail;
+    }
+
     int run_bench( const std::string& cache_dir )
     {
         print_environment();
@@ -2433,7 +2661,8 @@ namespace
         BlowupCanary,
         Hybrid,
         VariantC,
-        VariantCLong
+        VariantCLong,
+        DiagMaliRepeatDet
     };
 
     struct BenchCliOptions
@@ -2465,13 +2694,17 @@ namespace
         {
             return BenchCliMode::VariantCLong;
         }
+        if ( flag == "--diag-mali-repeat-det" )
+        {
+            return BenchCliMode::DiagMaliRepeatDet;
+        }
         return BenchCliMode::Invalid;
     }
 
     BenchCliOptions parse_bench_cli( const std::vector<std::string>& args )
     {
         // Exactly: --cache-dir <dir> [--verify-dd-oracle | --verify-blowup-canary | --hybrid |
-        // --verify-variant-c | --verify-variant-c-long [--steps N]]; else fails closed.
+        // --verify-variant-c | --verify-variant-c-long [--steps N] | --diag-mali-repeat-det [--steps N]]; else fails closed.
         BenchCliOptions opts {};
         if ( ( args.size() < 3U ) || ( args[1] != "--cache-dir" ) || args[2].empty() )
         {
@@ -2488,15 +2721,16 @@ namespace
             opts.mode = parse_four_arg_mode( args[3] );
             return opts;
         }
-        const bool valid_long_steps = ( args.size() == 6U ) &&
-                                      ( args[3] == "--verify-variant-c-long" ) &&
-                                      ( args[4] == "--steps" ) &&
-                                      parse_positive_int_strict( args[5], opts.long_steps ) &&
-                                      ( opts.long_steps >= kVariantCLongMinSteps ) &&
-                                      ( opts.long_steps <= kVariantCLongMaxSteps );
-        if ( valid_long_steps )
+        const BenchCliMode stepped_mode = ( args.size() == 6U ) ? parse_four_arg_mode( args[3] ) : BenchCliMode::Invalid;
+        const bool accepts_steps = ( stepped_mode == BenchCliMode::VariantCLong ) ||
+                                   ( stepped_mode == BenchCliMode::DiagMaliRepeatDet );
+        const bool valid_steps = accepts_steps && ( args[4] == "--steps" ) &&
+                                 parse_positive_int_strict( args[5], opts.long_steps ) &&
+                                 ( opts.long_steps >= kVariantCLongMinSteps ) &&
+                                 ( opts.long_steps <= kVariantCLongMaxSteps );
+        if ( valid_steps )
         {
-            opts.mode = BenchCliMode::VariantCLong;
+            opts.mode = stepped_mode;
         }
         return opts;
     }
@@ -2517,12 +2751,14 @@ namespace
                 return run_variant_c_mode( opts.cache_dir );
             case BenchCliMode::VariantCLong:
                 return run_variant_c_long_mode( opts.cache_dir, opts.long_steps );
+            case BenchCliMode::DiagMaliRepeatDet:
+                return run_mali_repeat_det_mode( opts.cache_dir, opts.long_steps );
             case BenchCliMode::Invalid:
                 break;
         }
         std::cerr << "Usage: biocore_mali_bench --cache-dir <ocl_cache_dir> "
                      "[--verify-dd-oracle|--verify-blowup-canary|--hybrid|--verify-variant-c|"
-                     "--verify-variant-c-long [--steps N]]\n";
+                     "--verify-variant-c-long [--steps N]|--diag-mali-repeat-det [--steps N]]\n";
         return kExitBadCli;
     }
 }  // namespace
