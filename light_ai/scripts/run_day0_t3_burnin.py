@@ -41,9 +41,11 @@ BYTES_PER_MIB = 1024.0 * 1024.0
 BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0
 DEFAULT_TELEMETRY_URL = "http://127.0.0.1:8088/api/v1/snapshot"
 DEFAULT_UNITS = ("light_ai.service", "light-ai-voice.service", "light-ai-telemetry.service")
+# Live NVMe state paths only; /var/backups/light_ai/bion is intentionally on eMMC
+# for cold-reinit paired backups (config/tmpfiles.d/light-ai-bion.conf, emmc_backup.cpp)
+# and is still guarded at runtime by scan_cgroup_writable_fds_on_major().
 DEFAULT_PERSISTENT_PATHS = (
     Path("/var/lib/light_ai"),
-    Path("/var/backups/light_ai/bion"),
     Path("/var/lib/light_ai/clips"),
     Path("/var/lib/light_ai/incidents"),
 )

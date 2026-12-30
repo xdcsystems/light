@@ -249,6 +249,7 @@ class TestRunDay0T3Burnin(unittest.TestCase):
         hits = t3.scan_cgroup_writable_fds_on_major((cg,), work_major, proc_root=proc)
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["fd"], "3")
+        self.assertNotIn(Path("/var/backups/light_ai/bion"), t3.DEFAULT_PERSISTENT_PATHS)
 
         # Fail closed on malformed flags: line in fdinfo.
         (proc / "9999" / "fdinfo" / "3").write_text("pos:\t0\nflags:\tNOTOCTAL\n", encoding="utf-8")
