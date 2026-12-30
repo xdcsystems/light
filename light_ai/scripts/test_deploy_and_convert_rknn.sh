@@ -290,10 +290,24 @@ printf 'MOCK_RKNN_FOR_%s' "$(basename "$2")" > "$3"
 EOF
 chmod 0755 "${SANDBOX}/mockbin/python3"
 
-AURORA_ARCH_OVERRIDE=x86_64 run_expect_rc "t25a_convert_first_model" 0 \
+# On real aarch64/arm64 (CoolPi), verify live guard cannot be bypassed by AURORA_ARCH_OVERRIDE,
+# then inject a test-only uname=x86_64 shim for mocked python3 end-to-end SHA256SUMS merge tests.
+MOCK_X86_PATH="${PATH}"
+REAL_HOST_ARCH="$(uname -m)"
+if [[ "$REAL_HOST_ARCH" == "aarch64" || "$REAL_HOST_ARCH" == "arm64" ]]; then
+    AURORA_ARCH_OVERRIDE=x86_64 run_expect_rc "t25_0_live_aarch64_guard_unbypassable" 3 \
+        "$CONVERT_SH" --onnx "${SANDBOX}/models/distilhubert_l2.onnx" \
+        --role distilhubert_l2 --out-dir "${SANDBOX}/out"
+    mkdir -p "${SANDBOX}/mockx86"
+    printf '#!/usr/bin/env bash\necho x86_64\n' > "${SANDBOX}/mockx86/uname"
+    chmod 0755 "${SANDBOX}/mockx86/uname"
+    MOCK_X86_PATH="${SANDBOX}/mockx86:${PATH}"
+fi
+
+PATH="${MOCK_X86_PATH}" AURORA_ARCH_OVERRIDE=x86_64 run_expect_rc "t25a_convert_first_model" 0 \
     "$CONVERT_SH" --onnx "${SANDBOX}/models/distilhubert_l2.onnx" \
     --role distilhubert_l2 --out-dir "${SANDBOX}/out"
-AURORA_ARCH_OVERRIDE=x86_64 run_expect_rc "t25b_convert_second_model" 0 \
+PATH="${MOCK_X86_PATH}" AURORA_ARCH_OVERRIDE=x86_64 run_expect_rc "t25b_convert_second_model" 0 \
     "$CONVERT_SH" --onnx "${SANDBOX}/models/vocos_decoder.onnx" \
     --role vocos --out-dir "${SANDBOX}/out"
 
