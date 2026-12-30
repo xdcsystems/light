@@ -41,7 +41,7 @@ class StageSpec:
 STAGE_SPECS: Tuple[StageSpec, ...] = (
     StageSpec("T1", "300K .bion streaming + cgroup <= 1000 MiB (397/413)", (), ("T2", "T3", "T4", "T5", "T6", "T7", "T8")),
     StageSpec("T2", "Mali --diag-mali-repeat-det (K-52, ~2-5 min)", ("T1",), ("PLASTICITY_ON", "T3", "T4", "T5", "T7", "T8")),
-    StageSpec("T3", "1h burn-in (NPU core0 + Vocos + Mali 300K + RT + thermal, K-53)", ("T1", "T2"), ("T4", "T5", "T7", "T8")),
+    StageSpec("T3", "1h burn-in (NPU CORE_2 + Vocos + Mali 300K + RT + thermal, K-53)", ("T1", "T2"), ("T4", "T5", "T7", "T8")),
     StageSpec("T4", "6h rehearsal (394/405)", ("T3",), ("T5", "T8")),
     StageSpec("T5", "3-cycle consolidation A->N1->B->N2->C->N3 (K-59)", ("T4",), ("T8",)),
     StageSpec("T6", "4 operator fire-drills (K-59, is_test_snapshot=True, non-RT)", ("T1",), ("T8",)),

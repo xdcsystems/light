@@ -91,8 +91,9 @@ class Batch3GoldenSmokeTests(unittest.TestCase):
         self.assertFalse(smoke.check_rt_budget({"rt_p99_ms": 0.5, "hot_path_allocs": 0, "page_faults": 1}).passed)
 
     def test_check4_npu_smoke_rejects_core012_and_limits(self) -> None:
-        base = {"distilhubert_ms": 45.0, "vocos_ms": 10.0, "nan_inf": 0, "npu_core_mask": "core0"}
+        base = {"distilhubert_ms": 45.0, "vocos_ms": 10.0, "nan_inf": 0, "npu_core_mask": "CORE_2"}
         self.assertTrue(smoke.check_npu_smoke(base).passed)
+        self.assertFalse(smoke.check_npu_smoke({**base, "npu_core_mask": "core0"}).passed)
         self.assertFalse(smoke.check_npu_smoke({**base, "npu_core_mask": "core012"}).passed)
         self.assertFalse(smoke.check_npu_smoke({**base, "distilhubert_ms": 45.1}).passed)
         self.assertFalse(smoke.check_npu_smoke({**base, "vocos_ms": 10.1}).passed)

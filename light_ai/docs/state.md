@@ -6,7 +6,7 @@ every PR.
 - **Pre-Bio-AI CV history (`#01-#85`, M1-M6):** archived untouched at [`archive/state_master_m1_m6.md`](archive/state_master_m1_m6.md).
 - **Roadmap, Wave A/B/C merge & Day-0 DAG:** see [`roadmap.md`](roadmap.md).
 
-## Current Snapshot (`feat/bio-ai` @ `e0b4ed15`, Batch 3 + P0/P1a/P2a/456 Merged)
+## Current Snapshot (`feat/bio-ai` @ `241f9719`, `/opt` Live + P2b + `NPU CORE_2` Verified)
 
 ### Hardware Platform (Locked: CoolPi RK3588 4 GB LPDDR4X ONLY)
 
@@ -23,9 +23,9 @@ every PR.
   `IPAddressDeny=` do not have cgroup-BPF enforcement until Phase 2; **all memory controls work on Phase 1**.
 - **GPU / NPU / Media SDK:** Mali-G610 MC4 r0p0 @ 1.0 GHz (`libmali g13p0-01eac0` / `libmali.so.1.9.0`, OpenCL 3.0), `rknpu v0.9.8`
   (3x NPU cores, 6 TOPS), `librknnrt 2.5.0`, `librga 1.10.6`, `HermanChen/mpp`, `ffmpeg-rockchip 8.1.3`.
-- **Verified Base (`e0b4ed15`, CoolPi Control Build PASS):** Batch 3 Waves A/B/C + P0 (`62b78bb0`) + P1a (`b36cf3e0`) + P2a
-  (`9c5ff657`) + PR 456 (`e0b4ed15`) merged cleanly (`TSan 154,903/0`, `clang-tidy 0`, `rules-lint 596/0`, `audit_licenses PASS`).
-  `/opt` on board still runs legacy `94691ee2` until `/opt` deploy.
+- **Verified Base (`241f9719`, CoolPi `/opt` Deployed):** Batch 3 + P0..P2a + PR 456 (`e0b4ed15`) + `/opt` deploy (`8584e00d`,
+  `e6a64584`, `52/52` tests) + P2b (`241f9719`, `25/25` tests) merged cleanly (`rules-lint 596/0`). `/opt/light_ai/bin` runs 11
+  Release binaries (`e6a64584`, `DT_RPATH=/opt/light_ai/deps/lib`, `0 RUNPATH`) + `/opt/light_ai/models/kws_mel80_slovo_t96_fp16.rknn`.
 - **Single 72h Soak Policy (Owner Directive 2026-12-30):** Day-0 runs the 6h rehearsal `T4` (`394/405`), then proceeds directly to
   `Phase 0-7` training (`gen-0 -> gen-8`), followed by a single final 72h release soak (`PR-W5-03 / AC-SOAK-300K`) after `Phase 7`.
 
@@ -47,23 +47,21 @@ every PR.
 |---|---|---|---|---|
 | BioCore Stage 1 | Mali 1.0G + A76 `c4`, `256N/10kS` | `0.675/0.687 ms` | `0/0` faults | `ion_drift=2.85e-14`, `vm=1.89e-5 mV` |
 | BioCore Stage 2 | Mali + `640x480` Y8, 10k soak | `0.726/0.749 ms` | `71.6 MiB` (`0` grow) | `ion_drift=2.85e-14`, Mali `0/2496` |
-| `DistilHuBERT L2` | NPU `core0` FP16 (`rknn 2.5`)* | `35.06 ms` / 1s | `120.2 MiB VmHWM` | `0 NaN/Inf`, 1-thread, `core1+2` free |
-| `HuBERT-base L6` | NPU `core0` FP16 (`rknn 2.5`)* | `46.14 ms` / 1s | `230.6 MiB VmHWM` | `0 NaN/Inf`, control (`30-50%` spks) |
-| `Vocos 24 kHz` | NPU `core0` FP16 (`rknn 2.5`)* | `5.29 ms` / clip | `60.7 MiB VmHWM` | `0 NaN/Inf`, `raw_lsd=1.8375 dB` |
+| `DistilHuBERT L2` | NPU `CORE_2` FP16 (`rknn 2.5`, A55) | `37.33/37.73 ms` | `156.4 MiB` (`+129.9`) | `0 NaN/Inf`, `dmesg=0`, `40.7 C` |
+| `Vocos 24 kHz t43` | NPU `CORE_2` FP16 (`rknn 2.5`, A55) | `6.21/6.60 ms` | `97.1 MiB` (`+70.6`) | `0 NaN/Inf`, `dmesg=0`, `<= 10 ms` |
+| `Vocos t1` C++ | `vocos_npu_smoke` `CORE_2` (`e6a64584`) | `2.86/3.01 ms` | `34.7 MiB`, `CMA 450M` | `PASS`, `0` err/NaN, `<= 10.67 ms` |
+| `KWS slovo_t96` | NPU `CORE_2` FP16 (`tk 2.5.0`, A55) | `1.29/1.63 ms` | `43.7 MiB` (`+17.0`) | `0 NaN/Inf`, live in `/opt/models` |
+| `HuBERT-base L6` | NPU `core0` FP16 (`rknn 2.5`) | `46.14 ms` / 1s | `230.6 MiB VmHWM` | `0 NaN/Inf`, control (`30-50%` spks) |
 
-*Gap note:* Speech benchmarks above were captured on `core0`; `NPU CORE_2` parity/latency benchmark is required before Day-0.
+*Note:* `CORE_2` Python runs include `26.5 MiB` Python/NumPy base RSS; `p50/p99` shown (`vocos_npu_smoke` shows `npu/npu+istft p99`).
 
-### Known Open Gaps (Tracked Post-`e0b4ed15`)
+### Known Open Gaps (Tracked Post-`241f9719`)
 
 - **C++ Batch 3 guards (P1c):** `BgAutonomyGuard` + `NightlySleepFsm` are wired into `BioRuntimeStage` (`b36cf3e0`, P1a DONE);
   only `TeacherAttentionGate` remains open pending AV-sync/SNR fields in `CuratorInput`.
 - **Residual Zipformer/ShadowAsr symbols (P1b):** `voice_sdr_zipformer.*`, `SprtCadenceMode::ZipformerChunk160Ms`, and comments in
   `vision_latent_sdr.hpp` / `vision_microbench.cpp` remain for P1b cleanup (`phase6_voice_dialogue_curiosity.ini` fixed in P0).
-- **Training configs & `target_ticks` (P2b):** `kMaxTrainingPhase = 7u` + Phase 3..7 guards merged in P2a (`9c5ff657`);
-  `phase1_retina.ini` / `phase2_curator.ini` still hold `target_ticks = 60000` (yields `0.0003-0.002` shift vs required `0.04`) and
-  Phase 3..7 INIs remain open.
-- **Deploy & `NPU CORE_2` gaps:** No `install()` rules in `CMakeLists.txt`; `scripts/deploy_voice_opt.sh` and
-  `scripts/convert_rknn_host.sh` absent; `preflight_meminfo()` missing in `light-ai-curiosity` and `light-ai-telemetry`.
+- **Auxiliary memory preflight:** `preflight_meminfo()` remains open in `light-ai-curiosity` and `light-ai-telemetry`.
 
 ### Core Architectural & Biological Invariants
 
@@ -135,6 +133,9 @@ every PR.
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
+| 2026-12-30 | **CORE_2 Sync** | Migrate Day-0 smoke/burn-in scripts to `CORE_2` + sync `state.md`/`roadmap.md` |
+| 2026-12-30 | **P2b (`241f9719`)** | Calibrate Phase 1-2 `target_ticks` (`4M`) + add Phase 3a-7 INIs (`25/25` tests) |
+| 2026-12-30 | **/opt Deploy (`e6a64584`)** | CMake `install()`, `deploy_voice_opt.sh`, `convert_rknn_host.sh` (`52/52`); live `/opt` |
 | 2026-12-30 | **PR 456 (`e0b4ed15`)** | Linux 5.10 cgroup v2 fallback; CoolPi control build PASS (`TSan 154,903/0`) |
 | 2026-12-30 | **P2a (`9c5ff657`)** | Unlock `training_harness` & session card phases 3..7 with fail-closed guards |
 | 2026-12-30 | **P1a (`b36cf3e0`)** | Wire `BgAutonomyGuard` & `NightlySleepFsm` into `BioRuntimeStage` |

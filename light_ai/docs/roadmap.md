@@ -1,7 +1,7 @@
 # Roadmap (`light_ai` / Aurora Bio-AI)
 
 Canonical engineering roadmap for `feat/bio-ai` strictly targeting **CoolPi RK3588 4 GB LPDDR4X ONLY** (Waves 0-8, Gate 0, Batch 3
-+ P0/P1a/P2a/456 merged @ `e0b4ed15`, Day-0 DAG). Keep this file strictly under **150 lines**.
++ P0..P2b + `/opt` deploy + `CORE_2` bench merged @ `241f9719`, Day-0 DAG). Keep under **150 lines**.
 
 - **Pre-Bio-AI 2026 CV milestones (`M1..M6`, `PR #103..#184`):** archived untouched at
   [`archive/roadmap_master_m1_m6.md`](archive/roadmap_master_m1_m6.md).
@@ -25,7 +25,7 @@ Canonical engineering roadmap for `feat/bio-ai` strictly targeting **CoolPi RK35
   (A55, `24M`); `light-ai-nvme-retention` (A55, `24M`); `aurora-guard` (A55, `16M`, fail-closed supervisor). `aurora-train` (`1150M`,
   conflicts with `light_ai`/`light-ai-voice`).
 
-## Completed Waves (Waves 0-8, Gate 0, Batch 2+, Batch 3 & P0/P1a/P2a/456 @ `e0b4ed15`)
+## Completed Waves (Waves 0-8, Gate 0, Batch 2+, Batch 3 & P0..P2b + `/opt` @ `241f9719`)
 
 | Wave / Milestone | Status | Completed PRs & Summary |
 |---|---|---|
@@ -44,21 +44,18 @@ Canonical engineering roadmap for `feat/bio-ai` strictly targeting **CoolPi RK35
 | P1a (`b36cf3e0`) | Done | Wire `BgAutonomyGuard` + `NightlySleepFsm` into `BioRuntimeStage` |
 | P2a (`9c5ff657`) | Done | `PR-TRAIN-01`: lift `kMaxTrainingPhase = 7u` + fail-closed Phase 3..7 guards |
 | PR 456 (`e0b4ed15`) | Done | Linux 5.10 cgroup v2 fallback (`verify_300k_bion_streaming_proof.py`); CoolPi build PASS (`154,903/0` TSan) |
+| `/opt` Deploy (`e6a64584`) | Done | CMake `install()`, `deploy_voice_opt.sh`, `convert_rknn_host.sh` (`52/52`); 11 bins + KWS live |
+| P2b (`241f9719`) | Done | Phase 1-2 `target_ticks = 4M`, Phase 3a-7 INIs (`25/25` tests) + live `NPU CORE_2` bench PASS |
 
-## Active Queue & Priority Closure Order (Post-`e0b4ed15`)
+## Active Queue & Priority Closure Order (Post-`241f9719`)
 
-- **Pre-Deploy & HW Verification (Before Day-0):**
-  1. Deploy verified `e0b4ed15` build to `/opt` (replacing legacy `94691ee2`; add CMake `install()` + `deploy_voice_opt.sh` /
-     `convert_rknn_host.sh`).
-  2. Benchmark `DistilHuBERT L2` / `Vocos` on `NPU CORE_2` (current verified baselines are `core0`).
+- **Pre-Day-0 Gate (Active Now):** Verify live systemd units + `/etc/light_ai/`, run Pre-Day-0 Dress Rehearsal, then `T1..T8`.
 - **P1 Open Tails (Runtime Integrity & Hygiene):**
   1. **P1b:** Remove residual `Zipformer`/`ShadowAsr` symbols (`voice_sdr_zipformer.*`, `SprtCadenceMode::ZipformerChunk160Ms`).
   2. **P1c:** Wire `TeacherAttentionGate` once AV-sync/SNR inputs are added to `CuratorInput`.
   3. Keep `THIRD_PARTY_LICENSES.md` attributions (`DistilHuBERT`, `HuBERT-base`, `mHuBERT-147` R&D permitted per owner 2026-12-30).
-- **P2 Open Tails (Pre-Phase 3..7 & Optional Kernel Phase 2):**
-  1. **P2b:** Revise `target_ticks = 60000` in `phase1_retina.ini` / `phase2_curator.ini` and add Phase 3..7 INIs.
-  2. Optional kernel Phase 2 rebuild (`CONFIG_BPF_SYSCALL=y`, `CONFIG_CGROUP_BPF=y`) if strict `DeviceAllow=`/`IPAddressDeny=`
-     cgroup-BPF sandboxing is required; **not needed** for Phase 1 `memcg` memory enforcement.
+- **Optional Kernel Phase 2:** Rebuild (`CONFIG_BPF_SYSCALL=y`, `CONFIG_CGROUP_BPF=y`) only if strict `DeviceAllow=`/`IPAddressDeny=`
+  cgroup-BPF sandboxing is required; **not needed** for Phase 1 `memcg` memory enforcement.
 
 ## Day-0 Hardware Execution Plan (`Dress Rehearsal` -> `T1..T8` -> `Phase 0-7` -> `72h AC-SOAK-300K`)
 

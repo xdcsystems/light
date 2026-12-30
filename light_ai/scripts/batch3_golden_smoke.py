@@ -6,7 +6,7 @@ Seven fail-closed checks after Batch 3 closure before 6h Soak rehearsal:
   2. voice_sdr_identity_and_hygiene: voice_sdr_encoder SHA-256 identity (pre/post 346)
      + zero active zipformer/shadow_asr tails + rules_lint PASS
   3. rt_budget: rt_p99_ms <= 1.0, hot_path_allocs == 0, page_faults == 0
-  4. npu_smoke: distilhubert_ms <= 45.0, vocos_ms <= 10.0, nan_inf == 0, npu_core_mask == "core0"
+  4. npu_smoke: distilhubert_ms <= 45.0, vocos_ms <= 10.0, nan_inf == 0, npu_core_mask == "CORE_2"
   5. mini_sleep: SLEEP_CONSOLIDATION atomic .bion commit, bion_crc32c_errors == 0, emmc_writes == 0
   6. bg_arbiter: Ch 0..4 present, max_starvation_ticks <= 4, nan_fail_safe == True
   7. aurora_guard_e2e: 14/14 PASS, duration_ms < 200.0
@@ -264,14 +264,14 @@ def check_rt_budget(probe: Mapping[str, Any]) -> CheckResult:
 
 
 def check_npu_smoke(probe: Mapping[str, Any]) -> CheckResult:
-    """Check 4: NPU smoke (DistilHuBERT <= 45ms, Vocos <= 10ms, nan_inf == 0, core0 only)."""
+    """Check 4: NPU smoke (DistilHuBERT <= 45ms, Vocos <= 10ms, nan_inf == 0, CORE_2 only)."""
     hubert = probe.get("distilhubert_ms")
     vocos = probe.get("vocos_ms")
     nan_inf = probe.get("nan_inf")
     mask = str(probe.get("npu_core_mask", "")).strip().lower()
 
     valid = _is_finite_number(hubert) and _is_finite_number(vocos) and _is_strict_int(nan_inf)
-    mask_ok = mask == "core0"
+    mask_ok = mask == "core_2"
     passed = (
         valid
         and (0.0 <= float(hubert) <= DISTILHUBERT_MAX_MS)
@@ -497,7 +497,7 @@ def build_dry_run_dependencies(repo_root: Path, config_dir: Path | None = None) 
             "distilhubert_ms": 41.8,
             "vocos_ms": 6.4,
             "nan_inf": 0,
-            "npu_core_mask": "core0",
+            "npu_core_mask": "CORE_2",
         },
         probe_mini_sleep=lambda: {
             "phase": "SLEEP_CONSOLIDATION",

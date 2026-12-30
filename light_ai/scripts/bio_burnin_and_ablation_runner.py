@@ -348,10 +348,10 @@ def evaluate_burnin_1h(payload: Dict[str, Any]) -> Dict[str, Any]:
         plan.append("Enable thermal duty-cycle cap on vision NPU and lower curiosity cadence above 70C.")
     if NPU_DISTIL_BASE_P95_MS * NPU_DRIFT_SOFT < distil <= d_hard:
         soft.append(f"npu_distil_p95_drift_5_10pct:{distil:.2f}ms")
-        plan.append("Throttle non-essential core0 batching and audit NPU thermal frequency floor.")
+        plan.append("Throttle non-essential CORE_2 batching and audit NPU thermal frequency floor.")
     if NPU_VOCOS_BASE_P95_MS * NPU_DRIFT_SOFT < vocos <= v_hard:
         soft.append(f"npu_vocos_p95_drift_5_10pct:{vocos:.2f}ms")
-        plan.append("Prioritize Vocos lane in speech NPU 2-lane queue and monitor core0 contention.")
+        plan.append("Prioritize Vocos lane in speech NPU 2-lane queue and monitor CORE_2 contention.")
 
     verdict = "NO_GO" if not all(gates.values()) else ("CONDITIONAL_GO" if soft else "GO")
     res: Dict[str, Any] = {
