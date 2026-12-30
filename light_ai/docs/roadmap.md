@@ -46,10 +46,10 @@ merged @ `84fa8b64`, Day-0 DAG). Keep this file strictly under **150 lines**.
 
 ## Active Queue & Priority Closure Order (Post-`84fa8b64`)
 
-- **Bridge Queue:** `455` (`batch3_golden_smoke.py` flat-INI fix: Opus `REQUEST_CHANGES` on `bio_modular_cortex` /
-  `bio-modular-use-opencl` check); `456` (`verify_300k_linux510_cgroup_fallback`) queued in inbox.
+- **Bridge Queue:** `455` (`batch3_golden_smoke.py` flat-INI fix) folded into P0; `456`
+  (`verify_300k_linux510_cgroup_fallback`) tracked separately.
 - **P0 (Before Day-0 / 72h Soak):**
-  1. Recalculate 6-unit RAM budget (`light-ai-voice` `1600M -> 640M`, `MemoryHigh=` on all 7 units, `OOMPolicy=stop` on all 7,
+  1. Recalculate 6-unit RAM budget (`light-ai-voice` `1600M -> 640M`, `MemoryHigh=` on batch units, `OOMPolicy=stop` on all 7,
      `AllowedCPUs=0-7` on `aurora-train`, update `test_nvme_retention_cleanup.sh` assert `2862 -> 1902`).
   2. Fix `config/light_ai.ini.example` (`pool = 2`), sync KWS filename (`kws_mel80_slovo_t96_fp16.rknn`), benchmark
      `DistilHuBERT L2` / `Vocos` on `NPU CORE_2` (current verified baselines are `core0`).

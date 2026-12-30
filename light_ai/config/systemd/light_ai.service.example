@@ -27,7 +27,6 @@ LimitRTPRIO=95
 Slice=light-ai-rt.slice
 AllowedCPUs=0-7
 # CoolPi 4 GB 6-unit cap: 1150M + 640M (voice) + 64M (curiosity) + 24M (telemetry) + 24M (nvme-retention) + 16M (aurora-guard) = 1918M <= 2867.20 MiB.
-MemoryHigh=1050M
 MemoryMax=1150M
 MemorySwapMax=0
 OOMScoreAdjust=-500

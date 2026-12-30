@@ -69,7 +69,8 @@ class TestCapturePlanPreflight(unittest.TestCase):
             ({"controls": ["silence", "noise"]}, "exp_c2_control_pure_tone"),
             ({"encoders": [{"name": "whisper-small", "license": "MIT"}]}, "exp_c2_forbidden_encoder"),
             ({"encoders": [{"name": "WavLM-base", "license": "Apache-2.0"}]}, "exp_c2_forbidden_encoder"),
-            # mHuBERT-147 (CC-BY-NC-SA 4.0) is permitted for non-commercial R&D (owner directive 2026-12-30).
+            # mHuBERT-147 (CC-BY-NC-SA 4.0) requires explicit reference_only=True for R&D.
+            ({"encoders": [{"name": "mHuBERT-147", "license": "CC-BY-NC-SA-4.0"}]}, "exp_c2_forbidden_license"),
             ({"encoders": [{"name": "custom-enc", "license": "CC-BY-SA-3.0"}]}, "exp_c2_forbidden_license"),
         ]
         for patch, code in rejects:
@@ -78,6 +79,10 @@ class TestCapturePlanPreflight(unittest.TestCase):
                 m.update(patch)
                 e, _ = preflight.validate_exp_c2(m)
                 self.assertIn(code, [x["code"] for x in e])
+        m_ok = preflight.make_dry_run_fixture("exp_c2")
+        m_ok["encoders"] = [{"name": "mHuBERT-147", "license": "CC-BY-NC-SA-4.0", "reference_only": True}]
+        e_ok, _ = preflight.validate_exp_c2(m_ok)
+        self.assertEqual(e_ok, [])
 
     def test_exp_d_rejects_exposure_sha_and_neon_signoff(self) -> None:
         # Pending signoff allowed without --check-final-accept, rejected WITH --check-final-accept

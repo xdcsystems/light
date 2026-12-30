@@ -58,11 +58,15 @@ from `1600M` to `640M` (measured NPU peaks: `DistilHuBERT L2 = 120.2 MiB VmHWM`,
 `Vocos 24 kHz = 60.7 MiB VmHWM`, `kVoiceMaxRssBudgetMiB = 260u`), the full
 6-unit operational RAM budget is:
 
-- `light_ai` (`1150M`, `MemoryHigh=1050M`) + `light-ai-voice` (`640M`,
-  `MemoryHigh=544M`) + `light-ai-curiosity` (`64M`, `MemoryHigh=52M`)
-  + `light-ai-telemetry` (`24M`, `MemoryHigh=20M`) + `light-ai-nvme-retention`
-  (`24M`, `MemoryHigh=20M`) + `aurora-guard` (`16M`, `MemoryHigh=12M`)
-  = **`1918 MiB <= 2867.20 MiB`** (`949.20 MiB` headroom).
+- `light_ai` (`1150M`) + `light-ai-voice` (`640M`) + `light-ai-curiosity`
+  (`64M`, `MemoryHigh=52M`) + `light-ai-telemetry` (`24M`, `MemoryHigh=20M`)
+  + `light-ai-nvme-retention` (`24M`, `MemoryHigh=20M`) + `aurora-guard`
+  (`16M`) = **`1918 MiB <= 2867.20 MiB`** (`949.20 MiB` headroom).
+  `MemoryHigh=` is intentionally omitted on RT/watchdog units (`light_ai`,
+  `light-ai-voice`, `aurora-guard`) to prevent cgroup-v2 reclaim throttling
+  stalls against `p99 <= 1.0 ms` and the `500 ms` guard heartbeat. Exp C2
+  control runs using `HuBERT-base L6` (`230.6 MiB VmHWM`) execute offline
+  without simultaneous Vocos/KWS residency.
 
 `aurora-guard.service` keeps `MemoryMax=16M` (`MemorySwapMax=0`). Because the
 6-unit total sits well below `2867.20 MiB`, `light-ai-nvme-retention.timer` can

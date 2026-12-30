@@ -25,6 +25,7 @@ EXIT_GATE_FAIL = 3
 REQUIRED_C2_STRATA = ("<0.35s", "0.35..0.55s", ">0.55s")
 REQUIRED_C2_CONTROLS = ("silence", "noise", "pure_tone")
 ALLOWED_LICENSES = frozenset({"apache-2.0", "mit"})
+RND_PERMITTED_ENCODERS = {"mhubert-147": "cc-by-nc-sa-4.0"}
 FORBIDDEN_ENCODER_RE = re.compile(r"(whisper|wavlm)", re.IGNORECASE)
 XFADE4_RE = re.compile(r"xfade[-_ ]?4", re.IGNORECASE)
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -225,8 +226,14 @@ def validate_exp_c2(m: Dict[str, Any]) -> Tuple[List[Dict[str, str]], List[str]]
                 if _non_empty_str(fval) and FORBIDDEN_ENCODER_RE.search(str(fval)):
                     _err(errs, "exp_c2_forbidden_encoder", f"forbidden encoder rejected in {fld}: {fval}")
                     break
-            if lic not in ALLOWED_LICENSES:
-                _err(errs, "exp_c2_forbidden_license", f"license must be Apache-2.0 or MIT, got: {lic}")
+            rnd_lic = RND_PERMITTED_ENCODERS.get(name.lower())
+            is_rnd_ok = (rnd_lic is not None) and (lic == rnd_lic) and (enc.get("reference_only") is True)
+            if (lic not in ALLOWED_LICENSES) and (not is_rnd_ok):
+                _err(
+                    errs,
+                    "exp_c2_forbidden_license",
+                    f"license must be Apache-2.0 or MIT (or reference_only R&D mHuBERT-147 CC-BY-NC-SA-4.0), got: {lic}",
+                )
     if "manifest_sha256" in m:
         pinned = m.get("manifest_sha256")
         computed = compute_canonical_manifest_sha256(m)

@@ -18,7 +18,6 @@ UMask=0007
 ExecStart=/opt/light_ai/bin/light-ai-voice --kws-model /opt/light_ai/models/kws_mel80_slovo_t96_fp16.rknn --bio-state-dir /var/lib/light_ai/bion --bio-backup-dir /var/backups/light_ai/bion --episodic-db /var/lib/light_ai/episodic.db
 AllowedCPUs=0-3
 CPUAffinity=0 1 2 3
-MemoryHigh=544M
 MemoryMax=640M
 MemorySwapMax=0
 LimitMEMLOCK=infinity
