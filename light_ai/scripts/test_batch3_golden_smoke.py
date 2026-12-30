@@ -193,6 +193,32 @@ class TestBatch3GoldenSmokeFix1(unittest.TestCase):
             parsed = json.loads(out_p.read_text(encoding="utf-8"))
             self.assertIsNone(parsed["rt_p99_ms"])
 
+    def test_write_json_atomic_single_open_flags_no_toctou(self) -> None:
+        import batch3_golden_smoke as bgs
+        from unittest.mock import patch
+
+        calls = []
+        real_open = os.open
+
+        def spy_open(path, flags, *args, **kwargs):
+            calls.append((str(path), flags))
+            return real_open(path, flags, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "atomic.json"
+            with patch("os.open", side_effect=spy_open):
+                bgs.write_json_atomic(out_p, {"ok": True})
+            self.assertEqual(len(calls), 2)
+            tmp_flags = calls[0][1]
+            dir_flags = calls[1][1]
+            self.assertTrue(tmp_flags & os.O_CREAT)
+            self.assertTrue(tmp_flags & os.O_EXCL)
+            self.assertTrue(tmp_flags & getattr(os, "O_NOFOLLOW", 0))
+            self.assertTrue(tmp_flags & getattr(os, "O_CLOEXEC", 0))
+            self.assertTrue(dir_flags & getattr(os, "O_DIRECTORY", 0))
+            self.assertTrue(dir_flags & getattr(os, "O_NOFOLLOW", 0))
+            self.assertTrue(dir_flags & getattr(os, "O_CLOEXEC", 0))
+            self.assertEqual(os.stat(out_p).st_mode & 0o777, 0o644)
 
 if __name__ == "__main__":
     unittest.main()

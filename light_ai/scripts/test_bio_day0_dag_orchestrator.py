@@ -172,6 +172,19 @@ class TestBioDay0DagOrchestrator(unittest.TestCase):
         self.assertEqual(res2["verdict"], "NO_GO")
         self.assertIn("INVALID_INTERVAL_END_LE_START", res2["stages"]["T2"]["errors"])
 
+    def test_blocked_status_in_effective_statuses_not_input_statuses(self) -> None:
+        self.assertIn("BLOCKED", orch.VALID_EFFECTIVE_STATUSES)
+        self.assertIn("BLOCKED", orch.VALID_STATUSES)
+        self.assertNotIn("BLOCKED", orch.VALID_INPUT_STATUSES)
+        dag = _clean_dag()
+        dag["stages"]["T1"]["status"] = "FAIL"
+        res = orch.evaluate_day0_dag(dag)
+        for sid in orch.STAGE_IDS:
+            self.assertIn(res["stages"][sid]["effective_status"], orch.VALID_EFFECTIVE_STATUSES)
+        bad = _clean_dag()
+        bad["stages"]["T2"]["status"] = "BLOCKED"
+        with self.assertRaises(orch.DagValidationError):
+            orch.evaluate_day0_dag(bad)
 
 if __name__ == "__main__":
     unittest.main()

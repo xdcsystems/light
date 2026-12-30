@@ -21,7 +21,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 EXIT_OK, EXIT_INTERNAL_ERROR, EXIT_USAGE_ERROR, EXIT_GATE_FAIL = 0, 1, 2, 3
 SCHEMA_VERSION = "day0_dag_orchestrator_v1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-VALID_STATUSES = frozenset({"PASS", "FAIL", "PENDING"})
+VALID_INPUT_STATUSES = frozenset({"PASS", "FAIL", "PENDING"})
+VALID_EFFECTIVE_STATUSES = VALID_INPUT_STATUSES | frozenset({"BLOCKED"})
+VALID_STATUSES = VALID_EFFECTIVE_STATUSES
 
 
 class DagValidationError(ValueError):
@@ -194,7 +196,10 @@ def atomic_write_text_0644(dest: Path, text: str) -> None:
         except OSError:
             pass
         raise
-    dfd = os.open(str(parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    dfd = os.open(
+        str(parent),
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+    )
     try:
         os.fsync(dfd)
     finally:
@@ -215,7 +220,7 @@ def _eval_subcriteria(sid: str, raw_sub: Any, errors: List[str]) -> Optional[str
         name, st = item.get("name"), item.get("status")
         if not isinstance(name, str) or not name.strip():
             raise DagValidationError(f"stages.{sid}.subcriteria[{i}].name invalid")
-        if not isinstance(st, str) or st not in VALID_STATUSES:
+        if not isinstance(st, str) or st not in VALID_INPUT_STATUSES:
             raise DagValidationError(f"stages.{sid}.subcriteria[{i}].status invalid: {st}")
         for nf in ("value", "limit"):
             if nf in item and item[nf] is not None:
@@ -257,7 +262,7 @@ def evaluate_day0_dag(payload: Dict[str, Any], *, clock_fn: Optional[Callable[[]
         if not isinstance(rec, dict):
             raise DagValidationError(f"stages.{sid} must be object")
         raw_st = rec.get("status")
-        if not isinstance(raw_st, str) or raw_st not in VALID_STATUSES:
+        if not isinstance(raw_st, str) or raw_st not in VALID_INPUT_STATUSES:
             raise DagValidationError(f"stages.{sid}.status invalid: {raw_st}")
         host = rec.get("host", default_host)
         if not isinstance(host, str) or not host.strip():

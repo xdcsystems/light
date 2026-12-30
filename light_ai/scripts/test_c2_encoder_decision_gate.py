@@ -197,6 +197,23 @@ class TestC2EncoderDecisionGate(unittest.TestCase):
         self.assertEqual(rc_di, 0)
         self.assertEqual(captured["verdict"], "distilhubert_l2")
 
+    def test_three_way_tie_break_compares_against_runner_up(self) -> None:
+        p = _base_payload()
+        c_a = copy.deepcopy(p["candidates"][0])
+        c_b = copy.deepcopy(p["candidates"][0])
+        c_c = copy.deepcopy(p["candidates"][0])
+        c_a["name"], c_a["actor_p95_ms"], c_a["vm_hwm_mib"] = "cand_a", 10.0, 18.0
+        c_b["name"], c_b["actor_p95_ms"], c_b["vm_hwm_mib"] = "cand_b", 10.0, 22.0
+        c_c["name"], c_c["actor_p95_ms"], c_c["vm_hwm_mib"] = "cand_c", 15.0, 12.0
+        p["candidates"] = [c_c, c_b, c_a]
+        res = gate.evaluate_decision_gate(p)
+        self.assertEqual(res["winner"], "cand_a")
+        self.assertEqual(res["selection_reason"], "tie_break_vm_hwm")
+
+        c_a["actor_p95_ms"] = 9.0
+        res2 = gate.evaluate_decision_gate(p)
+        self.assertEqual(res2["winner"], "cand_a")
+        self.assertEqual(res2["selection_reason"], "tie_break_latency")
 
 if __name__ == "__main__":
     unittest.main()

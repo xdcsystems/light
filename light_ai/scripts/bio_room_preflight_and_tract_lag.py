@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import math
@@ -136,7 +137,9 @@ def _reject_symlink_ancestors(path: Path) -> None:
 
 def read_regular_file_bytes(path: Path, max_bytes: int = 4_194_304) -> bytes:
     _reject_symlink_ancestors(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
@@ -164,10 +167,23 @@ def atomic_write_0644(target: Path, data: bytes) -> None:
         st = os.lstat(target)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise ValueError(f"unsafe output target: {target}")
-    tmp_name = f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    tmp_path = parent / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp_path), flags, 0o600)
+    flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    tmp_path: Optional[Path] = None
+    last_exc: Optional[FileExistsError] = None
+    for _ in range(16):
+        cand = parent / f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        try:
+            fd = os.open(str(cand), flags, 0o600)
+            tmp_path = cand
+            break
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+    if fd < 0 or tmp_path is None:
+        raise OSError(errno.EEXIST, f"failed to create temp file in {parent}") from last_exc
     try:
         view = memoryview(data)
         written = 0
@@ -193,7 +209,10 @@ def atomic_write_0644(target: Path, data: bytes) -> None:
             pass
         raise ValueError(f"symlink appeared at output target: {target}")
     os.replace(tmp_path, target)
-    dir_fd = os.open(str(parent), os.O_RDONLY)
+    dir_fd = os.open(
+        str(parent),
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+    )
     try:
         os.fsync(dir_fd)
     finally:

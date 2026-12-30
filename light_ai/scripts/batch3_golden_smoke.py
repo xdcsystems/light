@@ -17,13 +17,14 @@ from __future__ import annotations
 import argparse
 import configparser
 import dataclasses
+import errno
 import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -392,25 +393,48 @@ def write_json_atomic(target: Path, payload: Mapping[str, Any]) -> None:
 
     data = (json.dumps(_sanitize_json(payload), indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.close(fd)
-        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        wfd = os.open(str(tmp_path), flags, 0o644)
+    open_flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    tmp_path: Path | None = None
+    last_exc: FileExistsError | None = None
+    for _ in range(16):
+        cand = parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         try:
-            os.fchmod(wfd, 0o644)
+            fd = os.open(str(cand), open_flags, 0o600)
+            tmp_path = cand
+            break
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+    if fd < 0 or tmp_path is None:
+        raise OSError(errno.EEXIST, f"failed to create temp file in {parent}") from last_exc
+    try:
+        try:
             view = memoryview(data)
             written = 0
             while written < len(data):
-                written += os.write(wfd, view[written:])
-            os.fsync(wfd)
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write during write_json_atomic")
+                written += n
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
         finally:
-            os.close(wfd)
+            os.close(fd)
         if target.is_symlink():
             raise ValueError(f"refusing to replace symlink: {target}")
         os.replace(str(tmp_path), str(target))
-        dir_fd = os.open(str(parent), os.O_RDONLY)
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        dir_fd = os.open(str(parent), dir_flags)
         try:
             os.fsync(dir_fd)
         finally:

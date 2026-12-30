@@ -260,6 +260,30 @@ class TestBioBatch3FreezeGate(unittest.TestCase):
                 rc4 = mod.main(["--input", str(inp), "--output", str(sym_out)])
             self.assertEqual(rc4, 2)
 
+    def test_io_open_flags_include_cloexec_nonblock_and_directory_fsync(self) -> None:
+        calls = []
+        real_open = os.open
+
+        def spy_open(path, flags, *args, **kwargs):
+            calls.append((str(path), flags))
+            return real_open(path, flags, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "out.json"
+            with patch("os.open", side_effect=spy_open):
+                mod.atomic_write_0644(p, b'{"ok":true}\n')
+                raw = mod.read_regular_file_bytes(p)
+            self.assertEqual(raw, b'{"ok":true}\n')
+            self.assertEqual(len(calls), 3)
+            tmp_f, dir_f, rd_f = calls[0][1], calls[1][1], calls[2][1]
+            self.assertTrue(tmp_f & getattr(os, "O_CLOEXEC", 0))
+            self.assertTrue(tmp_f & getattr(os, "O_NOFOLLOW", 0))
+            self.assertTrue(dir_f & getattr(os, "O_DIRECTORY", 0))
+            self.assertTrue(dir_f & getattr(os, "O_NOFOLLOW", 0))
+            self.assertTrue(dir_f & getattr(os, "O_CLOEXEC", 0))
+            self.assertTrue(rd_f & getattr(os, "O_CLOEXEC", 0))
+            self.assertTrue(rd_f & getattr(os, "O_NONBLOCK", 0))
+            self.assertTrue(rd_f & getattr(os, "O_NOFOLLOW", 0))
 
 if __name__ == "__main__":
     unittest.main()

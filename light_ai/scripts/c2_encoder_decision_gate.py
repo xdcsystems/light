@@ -316,12 +316,12 @@ def evaluate_decision_gate(payload: Mapping[str, Any]) -> Dict[str, Any]:
         if len(tied) == 1:
             selected, sel_reason = tied[0], "score_margin"
         else:
-            selected = min(tied, key=lambda c: (c["actor_p95_ms"], c["vm_hwm_mib"], c["name"]))
-            other_p95 = [c["actor_p95_ms"] for c in tied if c["name"] != selected["name"]]
-            other_hwm = [c["vm_hwm_mib"] for c in tied if c["name"] != selected["name"]]
-            if all(selected["actor_p95_ms"] < p for p in other_p95):
+            sorted_tied = sorted(tied, key=lambda c: (c["actor_p95_ms"], c["vm_hwm_mib"], c["name"]))
+            selected = sorted_tied[0]
+            runner_up = sorted_tied[1]
+            if selected["actor_p95_ms"] < runner_up["actor_p95_ms"]:
                 sel_reason = "tie_break_latency"
-            elif all(selected["vm_hwm_mib"] < h for h in other_hwm):
+            elif selected["vm_hwm_mib"] < runner_up["vm_hwm_mib"]:
                 sel_reason = "tie_break_vm_hwm"
             else:
                 sel_reason = "tie_break_name"
