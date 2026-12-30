@@ -58,6 +58,32 @@ class Batch3GoldenSmokeTests(unittest.TestCase):
         self.assertFalse(bad.passed)
         self.assertTrue(any("modular_cortex" in v for v in bad.metrics["violations"]))
 
+    def test_check1_supports_flat_ini_and_enforces_opt_in_fail_closed(self) -> None:
+        (self.cfg_dir / "flat_ok.ini").write_text(
+            "# flat runtime config without section headers\n"
+            "device = /dev/video20\n"
+            "ewc_enabled = false\n"
+            "modular_router_enabled = false\n",
+            encoding="utf-8",
+        )
+        ok = smoke.check_config_opt_in_defaults(self.cfg_dir)
+        self.assertTrue(ok.passed)
+        self.assertEqual(ok.metrics["opt_in_keys_checked"], 6)
+
+        (self.cfg_dir / "flat_bad.ini").write_text(
+            "device = /dev/video20\newc_enabled = true\n",
+            encoding="utf-8",
+        )
+        bad = smoke.check_config_opt_in_defaults(self.cfg_dir)
+        self.assertFalse(bad.passed)
+        self.assertTrue(any("[__root__].ewc_enabled" in v for v in bad.metrics["violations"]))
+
+        (self.cfg_dir / "flat_bad.ini").unlink()
+        (self.cfg_dir / "flat_malformed.ini").write_text("not_a_kv_line\n", encoding="utf-8")
+        mal = smoke.check_config_opt_in_defaults(self.cfg_dir)
+        self.assertFalse(mal.passed)
+        self.assertTrue(any("parse_error=" in v for v in mal.metrics["violations"]))
+
     def test_check2_voice_sdr_hash_and_forbidden_tails(self) -> None:
         good_hash = "b" * 64
         r_ok = smoke.check_voice_sdr_identity_and_hygiene(

@@ -46,7 +46,7 @@ Do not run `systemctl enable aurora-guard.service`: the unit intentionally omits
 Both `light-ai-guard` and `light-ai-core` belong to group `light-ai`:
 - `/dev/shm/light_ai_telemetry_v1`: created `0640` by `light-ai-core:light-ai`; `light-ai-guard` opens `O_RDONLY`.
 - `/dev/shm/light_ai_guard_v1`: created `0640` by `light-ai-guard:light-ai`; `light-ai-core` opens `O_RDONLY`.
-- `/var/lib/light_ai/bion/slot_{a,b}.bion`: written `0640` by `light-ai-core:light-ai`; `light-ai-guard` reads under `ReadOnlyPaths=-/var/lib/light_ai/bion` (ensure `/var/lib/light_ai` and `/var/lib/light_ai/bion` are `0750` or `0755` with group `light-ai`).
+- `/var/lib/light_ai/bion/slot_{A,B}.bion`: written `0640` by `light-ai-core:light-ai`; `light-ai-guard` reads under `ReadOnlyPaths=-/var/lib/light_ai/bion` (ensure `/var/lib/light_ai` and `/var/lib/light_ai/bion` are `0750` or `0755` with group `light-ai`).
 - `/var/lib/light_ai/incidents`: owned by `light-ai-guard:light-ai` (`0750`), mounted writable via `ReadWritePaths=/dev/shm /var/lib/light_ai/incidents`.
 - `/sys/fs/cgroup/light.slice/light-ai.slice/light-ai-rt.slice/light_ai.service/{cgroup.procs,memory.current,memory.events}` and `/proc/<pid>/stat`: world-readable (`0444`/`0644`) under `ProtectControlGroups=yes` (read-only mount, default `/proc` without `hidepid`).
 - `/run/light_ai_guard/link.sock`: `0750` dir / `0660` socket (`light-ai-guard:light-ai`); `SO_PEERCRED` admits strictly the UID passed via `--allowed-uid`.

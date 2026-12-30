@@ -141,7 +141,11 @@ def check_config_opt_in_defaults(config_dir: Path) -> CheckResult:
         parser = configparser.ConfigParser(interpolation=None)
         try:
             text = ini_path.read_text(encoding="utf-8-sig")
-            parser.read_string(text)
+            try:
+                parser.read_string(text)
+            except configparser.MissingSectionHeaderError:
+                parser = configparser.ConfigParser(interpolation=None)
+                parser.read_string("[__root__]\n" + text)
         except (OSError, UnicodeDecodeError, configparser.Error) as exc:
             violations.append(f"{ini_path.name}: parse_error={exc}")
             continue
