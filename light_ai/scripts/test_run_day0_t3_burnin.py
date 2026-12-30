@@ -65,7 +65,10 @@ class TestRunDay0T3Burnin(unittest.TestCase):
         blk = work / "block"
         (blk / "nvme0n1").mkdir(parents=True)
         (blk / "nvme0n1" / "stat").write_text("1 2 3 4 5 6 8192 8 9 10 11\n", encoding="utf-8")
+        (blk / "mmcblk0").mkdir(parents=True)
+        (blk / "mmcblk0" / "dev").write_text("179:0\n", encoding="utf-8")
         self.assertEqual(t3.read_block_sectors_written(blk, "nvme0n1"), 8192)
+        self.assertEqual(t3.read_block_major(blk, "mmcblk0"), 179)
         with self.assertRaises(RuntimeError):
             t3.read_block_sectors_written(blk, "mmcblk0")
 
@@ -92,6 +95,8 @@ class TestRunDay0T3Burnin(unittest.TestCase):
             t3.read_pgmajfault(empty_dir)
         with self.assertRaises(RuntimeError):
             t3.read_thermal_and_throttle(work / "no_thermal")
+        with self.assertRaises(RuntimeError):
+            t3.read_block_major(empty_dir, "mmcblk0")
 
         zero_therm = work / "zero_therm"
         (zero_therm / "thermal_zone0").mkdir(parents=True)
@@ -110,17 +115,184 @@ class TestRunDay0T3Burnin(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 t3.default_read_dmesg()
 
-    def test_cgroup_linux510_fallback(self) -> None:
+    def test_cgroup_linux510_fallback_and_multi_unit_aggregation(self) -> None:
         work = self._make_non_tmp_dir()
-        cg = work / "cg"
-        cg.mkdir()
-        (cg / "memory.current").write_text(str(512 * 1024 * 1024), encoding="utf-8")
-        (cg / "memory.swap.current").write_text("0\n", encoding="utf-8")
-        (cg / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
-        res = t3.read_cgroup_mem(cg)
+        cg1 = work / "cg1"
+        cg2 = work / "cg2"
+        cg1.mkdir()
+        cg2.mkdir()
+        (cg1 / "memory.current").write_text(str(512 * 1024 * 1024), encoding="utf-8")
+        (cg1 / "memory.swap.current").write_text("0\n", encoding="utf-8")
+        (cg1 / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
+        (cg2 / "memory.current").write_text(str(256 * 1024 * 1024), encoding="utf-8")
+        (cg2 / "memory.swap.current").write_text("0\n", encoding="utf-8")
+        (cg2 / "memory.events").write_text("oom 0\noom_kill 1\n", encoding="utf-8")
+
+        res = t3.read_cgroup_mem(cg1, require_swap=True)
         self.assertEqual(res["source"], "memory.current_fallback")
         self.assertAlmostEqual(res["peak_mib"], 512.0)
-        self.assertEqual(res["oom_kill"], 0)
+        self.assertEqual(res["swap_mib"], 0.0)
+
+        agg = t3.aggregate_cgroups_mem((cg1, cg2, cg1), t3.read_cgroup_mem, require_swap=True)
+        self.assertAlmostEqual(agg["peak_mib"], 768.0)
+        self.assertEqual(agg["swap_mib"], 0.0)
+        self.assertEqual(agg["oom_kill"], 1)
+
+        # Missing memory.swap.current must fail closed when require_swap=True.
+        cg_noswap = work / "cg_noswap"
+        cg_noswap.mkdir()
+        (cg_noswap / "memory.current").write_text("1048576\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_cgroup_mem(cg_noswap, require_swap=True)
+        with self.assertRaises(RuntimeError):
+            t3.aggregate_cgroups_mem((cg_noswap,), t3.read_cgroup_mem, require_swap=True)
+
+    def test_live_systemd_ignores_host_zram_and_flags_emmc_writable_fd(self) -> None:
+        work = self._make_non_tmp_dir()
+        # Verify host zram (3.8 MiB) + host eMMC writes (64 KiB) do NOT fail live-systemd when cgroup swap=0 and FDs=clean.
+        sensors = t3.make_dry_run_sensors()
+        sensors.read_meminfo = lambda: (1820.0, 3.8)
+        sec_calls = [0]
+
+        def _sec(dev: str) -> int:
+            sec_calls[0] += 1
+            if dev == "mmcblk0":
+                return 100 if sec_calls[0] <= 2 else 228
+            return 1000
+
+        sensors.read_sectors_written = _sec
+        payload = t3.collect_t3_burnin(
+            mode="live-systemd",
+            phase_durations_s=(1.0, 1.0, 1.0, 1.0, 1.0),
+            poll_interval_s=1.0,
+            cgroup_dir=None,
+            telemetry_url=t3.DEFAULT_TELEMETRY_URL,
+            telemetry_token="",
+            units=t3.DEFAULT_UNITS,
+            nvme_dev="nvme0n1",
+            emmc_dev="mmcblk0",
+            emmc_audit_mode="auto",
+            vocos_bin="/opt/light_ai/bin/vocos_npu_smoke",
+            vocos_model=None,
+            vocos_frames=10,
+            vocos_cycles=1,
+            bion_inspect_bin="/opt/light_ai/bin/bion_inspect",
+            bion_path=None,
+            schema_hash="",
+            distil_p95_ms=35.1,
+            vocos_p95_ms=3.01,
+            work_dir=work,
+            sensors=sensors,
+        )
+        verdict = burnin_eval.evaluate_burnin_1h(payload)
+        self.assertTrue(verdict["gate_pass"])
+        self.assertEqual(payload["provenance"]["emmc_audit_mode"], "cgroup-fd")
+        self.assertAlmostEqual(payload["provenance"]["host_swap_mib_diag"], 3.8)
+        self.assertEqual(payload["provenance"]["host_emmc_writes_bytes_diag"], 128 * 512)
+        self.assertEqual(payload["totals"]["emmc_writes_bytes"], 0)
+
+        # Writable FD on eMMC major must fail gates.nvme.
+        sensors_bad = t3.make_dry_run_sensors()
+        sensors_bad.scan_emmc_fds = lambda _cgs, _maj: [
+            {"pid": 42, "fd": "7", "target": "/var/backups/light_ai/bion/x.bion", "dev_major": 179, "dev_minor": 6}
+        ]
+        payload_bad = t3.collect_t3_burnin(
+            mode="live-systemd",
+            phase_durations_s=(1.0, 1.0, 1.0, 1.0, 1.0),
+            poll_interval_s=1.0,
+            cgroup_dir=None,
+            telemetry_url=t3.DEFAULT_TELEMETRY_URL,
+            telemetry_token="",
+            units=t3.DEFAULT_UNITS,
+            nvme_dev="nvme0n1",
+            emmc_dev="mmcblk0",
+            emmc_audit_mode="cgroup-fd",
+            vocos_bin="/opt/light_ai/bin/vocos_npu_smoke",
+            vocos_model=None,
+            vocos_frames=10,
+            vocos_cycles=1,
+            bion_inspect_bin="/opt/light_ai/bin/bion_inspect",
+            bion_path=None,
+            schema_hash="",
+            distil_p95_ms=35.1,
+            vocos_p95_ms=3.01,
+            work_dir=work,
+            sensors=sensors_bad,
+        )
+        verdict_bad = burnin_eval.evaluate_burnin_1h(payload_bad)
+        self.assertFalse(verdict_bad["gate_pass"])
+        self.assertFalse(verdict_bad["gates"]["nvme"])
+        self.assertEqual(payload_bad["totals"]["emmc_writes_bytes"], 1)
+
+    def test_emmc_path_and_fd_scanner_fail_closed(self) -> None:
+        work = self._make_non_tmp_dir()
+        st = os.stat(work)
+        work_major = os.major(st.st_dev)
+        with self.assertRaises(RuntimeError):
+            t3.verify_paths_not_on_device_major((work,), work_major, required_paths=(work,))
+        with self.assertRaises(RuntimeError):
+            t3.verify_paths_not_on_device_major((work / "missing",), work_major, required_paths=(work / "missing",))
+
+        # Synthetic /proc/<pid>/fd + fdinfo test.
+        cg = work / "cg_proc"
+        cg.mkdir()
+        (cg / "cgroup.procs").write_text("9999\n", encoding="utf-8")
+        proc = work / "proc"
+        (proc / "9999" / "fd").mkdir(parents=True)
+        (proc / "9999" / "fdinfo").mkdir(parents=True)
+        target_f = work / "emmc_file.bin"
+        target_f.write_text("x", encoding="utf-8")
+        (proc / "9999" / "fd" / "3").symlink_to(target_f)
+        (proc / "9999" / "fdinfo" / "3").write_text("pos:\t0\nflags:\t0100001\n", encoding="utf-8")
+        (proc / "9999" / "fd" / "4").symlink_to(target_f)
+        (proc / "9999" / "fdinfo" / "4").write_text("pos:\t0\nflags:\t0100000\n", encoding="utf-8")
+        hits = t3.scan_cgroup_writable_fds_on_major((cg,), work_major, proc_root=proc)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["fd"], "3")
+
+        # Fail closed on malformed flags: line in fdinfo.
+        (proc / "9999" / "fdinfo" / "3").write_text("pos:\t0\nflags:\tNOTOCTAL\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.scan_cgroup_writable_fds_on_major((cg,), work_major, proc_root=proc)
+
+        # Fail closed on missing fdinfo directory while PID exists.
+        proc_no_info = work / "proc_no_info"
+        (proc_no_info / "9999" / "fd").mkdir(parents=True)
+        (proc_no_info / "9999" / "fd" / "3").symlink_to(target_f)
+        with self.assertRaises(RuntimeError):
+            t3.scan_cgroup_writable_fds_on_major((cg,), work_major, proc_root=proc_no_info)
+
+        # Dangling symlink and symlink to forbidden major both fail closed.
+        dangling = work / "dangling_link"
+        dangling.symlink_to(work / "nonexistent_target")
+        with self.assertRaises(RuntimeError):
+            t3.verify_paths_not_on_device_major((dangling,), work_major, required_paths=())
+        good_link = work / "good_link"
+        good_link.symlink_to(target_f)
+        with self.assertRaises(RuntimeError):
+            t3.verify_paths_not_on_device_major((good_link,), work_major, required_paths=())
+
+        # read_block_major rejects traversal and 0:0.
+        with self.assertRaises(ValueError):
+            t3.read_block_major(work, "../etc")
+        zero_blk = work / "zero_blk"
+        (zero_blk / "baddev").mkdir(parents=True)
+        (zero_blk / "baddev" / "dev").write_text("0:0\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_block_major(zero_blk, "baddev")
+
+        # default_resolve_unit_cgroup rejects root "/" and non-zero rc.
+        root_res = subprocess.CompletedProcess(args=["systemctl"], returncode=0, stdout="/\n", stderr="")
+        with mock.patch.object(t3.subprocess, "run", return_value=root_res):
+            with self.assertRaises(RuntimeError):
+                t3.default_resolve_unit_cgroup("light_ai.service")
+
+        # aggregate_cgroups_mem with require_swap=False preserves swap_mib=None (never silently 0.0).
+        cg_ns = work / "cg_ns_opt"
+        cg_ns.mkdir()
+        (cg_ns / "memory.current").write_text("1048576\n", encoding="utf-8")
+        agg_opt = t3.aggregate_cgroups_mem((cg_ns,), t3.read_cgroup_mem, require_swap=False)
+        self.assertIsNone(agg_opt["swap_mib"])
 
     def test_vocos_report_parser_and_dry_run_end_to_end(self) -> None:
         work = self._make_non_tmp_dir()
@@ -140,7 +312,6 @@ class TestRunDay0T3Burnin(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertAlmostEqual(parsed["p95_ms"], 2.88)
 
-        # Bool for p95_ms must be rejected.
         rep_bool = work / "vocos_bool.json"
         rep_bool.write_text(
             json.dumps({"verdict": "PASS", "latency_ms": {"npu_istft": {"p95_ms": True}}}),
@@ -149,7 +320,6 @@ class TestRunDay0T3Burnin(unittest.TestCase):
         with self.assertRaises(ValueError):
             t3.parse_vocos_smoke_report(rep_bool)
 
-        # Stale report must be unlinked and non-zero rc must fail closed.
         stale_rep = work / "stale_vocos.json"
         stale_rep.write_text(rep.read_text(encoding="utf-8"), encoding="utf-8")
         fail_run = subprocess.CompletedProcess(args=["vocos"], returncode=2, stdout="", stderr="boom")
@@ -195,7 +365,6 @@ class TestRunDay0T3Burnin(unittest.TestCase):
             rc = t3.main(bad_args)
             self.assertEqual(rc, t3.EXIT_INTERNAL_ERROR)
 
-        # HTTP 503 and non-finite JSON must fail closed.
         http_503 = urllib.error.HTTPError(t3.DEFAULT_TELEMETRY_URL, 503, "Service Unavailable", {}, None)
         with mock.patch.object(t3.urllib.request, "urlopen", side_effect=http_503):
             with self.assertRaises(RuntimeError):
@@ -204,7 +373,6 @@ class TestRunDay0T3Burnin(unittest.TestCase):
         with self.assertRaises(ValueError):
             t3.loads_strict_json('{"perf": {"rt_p99_jitter_ms": NaN}}')
 
-        # Missing snapshot sections or bool metrics must fail closed.
         with self.assertRaises(ValueError):
             t3._extract_snapshot_metrics({})
         with self.assertRaises(ValueError):

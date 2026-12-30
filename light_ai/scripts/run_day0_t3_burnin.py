@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Day-0 T3 1-hour burn-in telemetry collector and evaluator wrapper (K-53).
 
-Collects real Linux cgroup v2 (including Linux 5.10 memory.current fallback),
-thermal, block I/O (NVMe vs eMMC), dmesg, telemetry HTTP snapshot, and/or
-standalone probe metrics across the 5 required K-53 burn-in phases, writes
-strict atomic JSON (0644, O_NOFOLLOW, zero /tmp), and evaluates directly via
+Collects real Linux cgroup v2 (including Linux 5.10 memory.current fallback and
+multi-unit cgroup aggregation), thermal, block I/O (NVMe vs eMMC), Aurora-only
+eMMC writable-FD/path audit, dmesg, telemetry HTTP snapshot, and/or standalone
+probe metrics across the 5 required K-53 burn-in phases, writes strict atomic
+JSON (0644, O_NOFOLLOW, zero /tmp), and evaluates directly via
 bio_burnin_and_ablation_runner.evaluate_burnin_1h().
 """
 
@@ -40,6 +41,12 @@ BYTES_PER_MIB = 1024.0 * 1024.0
 BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0
 DEFAULT_TELEMETRY_URL = "http://127.0.0.1:8088/api/v1/snapshot"
 DEFAULT_UNITS = ("light_ai.service", "light-ai-voice.service", "light-ai-telemetry.service")
+DEFAULT_PERSISTENT_PATHS = (
+    Path("/var/lib/light_ai"),
+    Path("/var/backups/light_ai/bion"),
+    Path("/var/lib/light_ai/clips"),
+    Path("/var/lib/light_ai/incidents"),
+)
 BRIDGE_UNIT = "aurora-bridge.service"
 VOICE_UNIT = "light-ai-voice.service"
 _BUSY_UNIT_STATES = ("active", "activating", "reloading")
@@ -128,19 +135,90 @@ def read_int_file(path: Path) -> int | None:
         return None
 
 
-def read_cgroup_mem(cg_dir: Path | None) -> dict[str, Any]:
+def read_required_int_file(path: Path) -> int:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"Failed to read required integer file {path}: {exc}") from exc
+    if not text or text == "max":
+        raise RuntimeError(f"Invalid integer value '{text}' in {path}")
+    try:
+        val = int(text)
+    except ValueError as exc:
+        raise RuntimeError(f"Malformed integer in {path}: {text}") from exc
+    if val < 0:
+        raise RuntimeError(f"Negative integer in {path}: {val}")
+    return val
+
+
+def _validate_block_dev_name(dev_name: str) -> str:
+    if not dev_name or dev_name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", dev_name):
+        raise ValueError(f"Invalid block device name: {dev_name!r}")
+    return dev_name
+
+
+def read_block_major(sys_block_root: Path, dev_name: str) -> int:
+    dev_name = _validate_block_dev_name(dev_name)
+    dev_p = sys_block_root / dev_name / "dev"
+    try:
+        raw = dev_p.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"Failed to read block device major:minor from {dev_p}: {exc}") from exc
+    parts = raw.split(":")
+    if len(parts) != 2:
+        raise RuntimeError(f"Malformed major:minor in {dev_p}: {raw}")
+    try:
+        major = int(parts[0])
+        _minor = int(parts[1])
+    except ValueError as exc:
+        raise RuntimeError(f"Non-integer major:minor in {dev_p}: {raw}") from exc
+    if major <= 0 or _minor < 0:
+        raise RuntimeError(f"Invalid major:minor in {dev_p}: {raw}")
+    return major
+
+
+def default_resolve_unit_cgroup(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> Path:
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", "-p", "ControlGroup", "--value", "--", unit],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Failed to resolve ControlGroup for {unit}: {exc}") from exc
+    if res.returncode != 0:
+        raise RuntimeError(f"systemctl ControlGroup query failed for {unit} (rc={res.returncode})")
+    rel = res.stdout.strip()
+    if not rel or rel == "/" or not rel.startswith("/") or ".." in Path(rel).parts:
+        raise RuntimeError(f"Invalid ControlGroup '{rel}' for {unit}")
+    cg_path = cgroup_root / rel.lstrip("/")
+    if cg_path == cgroup_root:
+        raise RuntimeError(f"Resolved ControlGroup cannot be cgroup root for {unit}")
+    validate_no_tmp_and_no_symlink(cg_path, f"cgroup({unit})")
+    if not cg_path.is_dir():
+        raise RuntimeError(f"Resolved cgroup directory does not exist for {unit}: {cg_path}")
+    return cg_path
+
+
+def read_cgroup_mem(cg_dir: Path | None, *, require_swap: bool = False) -> dict[str, Any]:
     """Read cgroup v2 memory stats with Linux 5.10 memory.peak fallback."""
     if cg_dir is None or not cg_dir.is_dir():
+        if require_swap:
+            raise RuntimeError(f"Required cgroup directory missing: {cg_dir}")
         return {
             "peak_mib": None,
             "current_mib": None,
-            "swap_mib": 0.0,
+            "swap_mib": None,
             "oom_kill": 0,
             "source": "unavailable",
         }
     peak_b = read_int_file(cg_dir / "memory.peak")
     curr_b = read_int_file(cg_dir / "memory.current")
-    swap_b = read_int_file(cg_dir / "memory.swap.current") or 0
+    if require_swap:
+        swap_b: int | None = read_required_int_file(cg_dir / "memory.swap.current")
+    else:
+        swap_b = read_int_file(cg_dir / "memory.swap.current")
     oom_kill = 0
     events_p = cg_dir / "memory.events"
     if events_p.is_file():
@@ -151,11 +229,12 @@ def read_cgroup_mem(cg_dir: Path | None) -> dict[str, Any]:
                     oom_kill = int(parts[1])
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"Failed to read cgroup memory.events at {events_p}: {exc}") from exc
+    swap_mib = (swap_b / BYTES_PER_MIB) if swap_b is not None else None
     if peak_b is not None:
         return {
             "peak_mib": peak_b / BYTES_PER_MIB,
             "current_mib": (curr_b / BYTES_PER_MIB) if curr_b is not None else (peak_b / BYTES_PER_MIB),
-            "swap_mib": swap_b / BYTES_PER_MIB,
+            "swap_mib": swap_mib,
             "oom_kill": oom_kill,
             "source": "memory.peak",
         }
@@ -163,17 +242,180 @@ def read_cgroup_mem(cg_dir: Path | None) -> dict[str, Any]:
         return {
             "peak_mib": curr_b / BYTES_PER_MIB,
             "current_mib": curr_b / BYTES_PER_MIB,
-            "swap_mib": swap_b / BYTES_PER_MIB,
+            "swap_mib": swap_mib,
             "oom_kill": oom_kill,
             "source": "memory.current_fallback",
         }
+    if require_swap:
+        raise RuntimeError(f"Cgroup missing memory.peak and memory.current: {cg_dir}")
     return {
         "peak_mib": None,
         "current_mib": None,
-        "swap_mib": swap_b / BYTES_PER_MIB,
+        "swap_mib": swap_mib,
         "oom_kill": oom_kill,
         "source": "unavailable",
     }
+
+
+def aggregate_cgroups_mem(
+    cg_dirs: tuple[Path, ...],
+    read_cg_fn: Callable[[Path | None], dict[str, Any]],
+    *,
+    require_swap: bool = True,
+) -> dict[str, Any]:
+    """Sum cgroup v2 memory, swap, and oom_kill across deduplicated unit cgroups."""
+    unique_dirs = tuple(dict.fromkeys(cg_dirs))
+    if not unique_dirs:
+        raise RuntimeError("No cgroup directories provided for aggregation")
+    total_peak = 0.0
+    total_curr = 0.0
+    total_swap = 0.0
+    any_swap_missing = False
+    total_oom = 0
+    all_peak = True
+    for cg_dir in unique_dirs:
+        st = read_cg_fn(cg_dir)
+        if st.get("peak_mib") is None:
+            raise RuntimeError(f"Cgroup memory unreadable for {cg_dir} (source={st.get('source')})")
+        raw_swap = st.get("swap_mib")
+        if raw_swap is None:
+            if require_swap:
+                raise RuntimeError(f"Cgroup memory.swap.current unreadable for {cg_dir}")
+            any_swap_missing = True
+        else:
+            f_swap = float(raw_swap)
+            if not math.isfinite(f_swap) or f_swap < 0.0:
+                raise RuntimeError(f"Invalid cgroup swap_mib={raw_swap} for {cg_dir}")
+            total_swap += f_swap
+        total_peak += float(st["peak_mib"])
+        total_curr += float(st["current_mib"] if st.get("current_mib") is not None else st["peak_mib"])
+        total_oom += int(st.get("oom_kill", 0))
+        if st.get("source") != "memory.peak":
+            all_peak = False
+    return {
+        "peak_mib": total_peak,
+        "current_mib": total_curr,
+        "swap_mib": None if any_swap_missing else total_swap,
+        "oom_kill": total_oom,
+        "source": "memory.peak" if all_peak else "memory.current_fallback",
+    }
+
+
+def verify_paths_not_on_device_major(
+    paths: tuple[Path, ...],
+    forbidden_major: int,
+    *,
+    required_paths: tuple[Path, ...] = (Path("/var/lib/light_ai"),),
+) -> list[dict[str, Any]]:
+    """Fail-closed if any required path is missing or any existing path is on forbidden_major."""
+    req_set = set(required_paths)
+    violations: list[dict[str, Any]] = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except FileNotFoundError as exc:
+            if p.is_symlink():
+                raise RuntimeError(f"Dangling symlink for persistent path: {p}") from exc
+            if p in req_set:
+                raise RuntimeError(f"Required persistent path missing: {p}") from exc
+            continue
+        except OSError as exc:
+            raise RuntimeError(f"Failed to stat persistent path {p}: {exc}") from exc
+        maj = os.major(st.st_dev)
+        minor = os.minor(st.st_dev)
+        if maj == forbidden_major:
+            violations.append({"path": str(p), "dev_major": maj, "dev_minor": minor})
+    if violations:
+        raise RuntimeError(f"Persistent Aurora path(s) reside on forbidden eMMC major {forbidden_major}: {violations}")
+    return violations
+
+
+def scan_cgroup_writable_fds_on_major(
+    cg_dirs: tuple[Path, ...],
+    forbidden_major: int,
+    proc_root: Path = Path("/proc"),
+) -> list[dict[str, Any]]:
+    """Inspect open writable FDs of all PIDs in cg_dirs; fail closed on EACCES."""
+    violations: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    for cg_dir in tuple(dict.fromkeys(cg_dirs)):
+        procs_files = sorted(cg_dir.rglob("cgroup.procs"))
+        if not procs_files:
+            procs_files = [cg_dir / "cgroup.procs"]
+        for procs_p in procs_files:
+            try:
+                raw_pids = procs_p.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                raise RuntimeError(f"Failed to read {procs_p}: {exc}") from exc
+            for line in raw_pids:
+                tok = line.strip()
+                if not tok:
+                    continue
+                try:
+                    pid = int(tok)
+                except ValueError as exc:
+                    raise RuntimeError(f"Malformed PID '{tok}' in {procs_p}") from exc
+                if pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                pid_dir = proc_root / str(pid)
+                fd_dir = pid_dir / "fd"
+                fdinfo_dir = pid_dir / "fdinfo"
+                try:
+                    entries = list(fd_dir.iterdir())
+                except PermissionError as exc:
+                    raise RuntimeError(
+                        f"Permission denied inspecting {fd_dir} (run with sudo or CAP_SYS_PTRACE for cgroup-fd audit)"
+                    ) from exc
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if not fdinfo_dir.is_dir():
+                    if not pid_dir.exists():
+                        continue
+                    raise RuntimeError(f"Missing fdinfo directory for PID {pid}: {fdinfo_dir}")
+                for fd_entry in entries:
+                    fd_name = fd_entry.name
+                    fdinfo_p = fdinfo_dir / fd_name
+                    try:
+                        info_text = fdinfo_p.read_text(encoding="utf-8")
+                    except PermissionError as exc:
+                        raise RuntimeError(f"Permission denied reading {fdinfo_p}") from exc
+                    except (FileNotFoundError, ProcessLookupError):
+                        if fd_entry.exists():
+                            raise RuntimeError(f"Missing fdinfo file for open FD {fd_entry}: {fdinfo_p}")
+                        continue
+                    flags_val: int | None = None
+                    for info_line in info_text.splitlines():
+                        if info_line.startswith("flags:"):
+                            try:
+                                flags_val = int(info_line.split(":", 1)[1].strip(), 8)
+                            except ValueError:
+                                flags_val = None
+                            break
+                    if flags_val is None:
+                        raise RuntimeError(f"Missing or malformed flags in {fdinfo_p}")
+                    if (flags_val & os.O_ACCMODE) not in (os.O_WRONLY, os.O_RDWR):
+                        continue
+                    try:
+                        st = os.stat(fd_entry)
+                        target = os.readlink(fd_entry)
+                    except PermissionError as exc:
+                        raise RuntimeError(f"Permission denied statting {fd_entry}") from exc
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    maj = os.major(st.st_dev)
+                    if maj == forbidden_major:
+                        violations.append(
+                            {
+                                "pid": pid,
+                                "fd": fd_name,
+                                "target": target,
+                                "dev_major": maj,
+                                "dev_minor": os.minor(st.st_dev),
+                                "flags_octal": oct(flags_val),
+                            }
+                        )
+    return violations
 
 
 def read_meminfo_used_and_swap_mib(proc_root: Path = Path("/proc")) -> tuple[float, float]:
@@ -229,6 +471,7 @@ def read_pgmajfault(proc_root: Path = Path("/proc")) -> int:
 
 
 def read_block_sectors_written(sys_block_root: Path, dev_name: str) -> int:
+    dev_name = _validate_block_dev_name(dev_name)
     stat_p = sys_block_root / dev_name / "stat"
     try:
         fields = stat_p.read_text(encoding="utf-8").split()
@@ -410,9 +653,13 @@ class SysSensors:
     """Dependency-injectable hardware sensor interface for offline testability."""
 
     read_cgroup: Callable[[Path | None], dict[str, Any]] = read_cgroup_mem
+    resolve_unit_cgroup: Callable[[str], Path] = default_resolve_unit_cgroup
     read_meminfo: Callable[[], tuple[float, float]] = read_meminfo_used_and_swap_mib
     read_pgmajfault: Callable[[], int] = read_pgmajfault
     read_sectors_written: Callable[[str], int] = lambda dev: read_block_sectors_written(Path("/sys/block"), dev)
+    read_emmc_major: Callable[[str], int] = lambda dev: read_block_major(Path("/sys/block"), dev)
+    scan_emmc_fds: Callable[[tuple[Path, ...], int], list[dict[str, Any]]] = scan_cgroup_writable_fds_on_major
+    verify_nvme_paths: Callable[[tuple[Path, ...], int], list[dict[str, Any]]] = verify_paths_not_on_device_major
     read_thermal: Callable[[], tuple[float, int]] = read_thermal_and_throttle
     read_dmesg: Callable[[], str] = default_read_dmesg
     unit_state: Callable[[str], str] = default_unit_active_state
@@ -466,6 +713,8 @@ def collect_t3_burnin(
     units: tuple[str, ...],
     nvme_dev: str,
     emmc_dev: str,
+    emmc_audit_mode: str = "auto",
+    persistent_paths: tuple[Path, ...] = DEFAULT_PERSISTENT_PATHS,
     vocos_bin: str,
     vocos_model: Path | None,
     vocos_frames: int,
@@ -485,12 +734,23 @@ def collect_t3_burnin(
         _require_finite_number(distil_p95_ms, "distil_p95_ms")
     if vocos_p95_ms is not None:
         _require_finite_number(vocos_p95_ms, "vocos_p95_ms")
+    if emmc_audit_mode not in ("auto", "cgroup-fd", "whole-disk"):
+        raise ValueError(f"Unsupported --emmc-audit-mode: {emmc_audit_mode}")
 
     bridge_state = sensors.unit_state(BRIDGE_UNIT)
     if bridge_state in _BUSY_UNIT_STATES:
         raise RuntimeError(f"Refusing T3 burn-in while {BRIDGE_UNIT} is {bridge_state}")
 
+    resolved_emmc_mode = (
+        ("cgroup-fd" if mode == "live-systemd" else "whole-disk")
+        if emmc_audit_mode == "auto"
+        else emmc_audit_mode
+    )
+
+    cg_dirs: tuple[Path, ...] = ()
     if mode == "live-systemd":
+        if not units and cgroup_dir is None:
+            raise ValueError("live-systemd requires at least one unit or --cgroup-dir")
         for unit in units:
             st = sensors.unit_state(unit)
             if st != "active":
@@ -500,6 +760,7 @@ def collect_t3_burnin(
                 "live-systemd requires --distil-p95-ms and --vocos-p95-ms (or --core2-bench-json) "
                 "because /api/v1/snapshot does not expose NPU per-model p95"
             )
+        cg_dirs = (cgroup_dir,) if cgroup_dir is not None else tuple(sensors.resolve_unit_cgroup(u) for u in units)
     elif mode == "standalone-probes":
         voice_state = sensors.unit_state(VOICE_UNIT)
         if voice_state in _BUSY_UNIT_STATES:
@@ -510,13 +771,26 @@ def collect_t3_burnin(
             raise ValueError("standalone-probes requires --vocos-model or --vocos-p95-ms")
         if distil_p95_ms is None:
             raise ValueError("standalone-probes requires --distil-p95-ms or --core2-bench-json")
+        if cgroup_dir is not None:
+            cg_dirs = (cgroup_dir,)
+        if resolved_emmc_mode == "cgroup-fd" and not cg_dirs:
+            raise ValueError("--emmc-audit-mode cgroup-fd in standalone-probes requires --cgroup-dir")
     else:
         raise ValueError(f"Unsupported mode: {mode}")
+
+    emmc_major: int | None = None
+    if resolved_emmc_mode == "cgroup-fd":
+        emmc_major = sensors.read_emmc_major(emmc_dev)
+        sensors.verify_nvme_paths(persistent_paths, emmc_major)
 
     dmesg_oops_before, dmesg_oom_before = scan_dmesg_counts(sensors.read_dmesg())
     nvme_sec_before = sensors.read_sectors_written(nvme_dev)
     emmc_sec_before = sensors.read_sectors_written(emmc_dev)
-    cg_before = sensors.read_cgroup(cgroup_dir)
+
+    if cg_dirs:
+        cg_before = aggregate_cgroups_mem(cg_dirs, sensors.read_cgroup, require_swap=(mode == "live-systemd"))
+    else:
+        cg_before = sensors.read_cgroup(None)
     oom_cg_before = int(cg_before.get("oom_kill", 0))
     t_start = sensors.monotonic_fn()
 
@@ -525,7 +799,9 @@ def collect_t3_burnin(
     total_ion_drift = 0.0
     total_crc_errors = 0
     total_wal_rt_violations = 0
+    host_swap_max_diag = 0.0
     cg_mem_source = str(cg_before.get("source", "unavailable"))
+    emmc_fd_violations: dict[tuple[int, str, str], dict[str, Any]] = {}
 
     for phase_name, dur_s in zip(burnin_eval.REQUIRED_PHASES, phase_durations_s):
         majflt_start = sensors.read_pgmajfault()
@@ -540,25 +816,35 @@ def collect_t3_burnin(
         deadline = sensors.monotonic_fn() + dur_s
         polls = 0
         while True:
-            cg = sensors.read_cgroup(cgroup_dir)
-            cg_mem_source = str(cg.get("source", cg_mem_source))
             used_mib, sys_swap_mib = sensors.read_meminfo()
-            mem_sample = float(cg["peak_mib"]) if cg["peak_mib"] is not None else used_mib
-            swap_sample = max(float(cg.get("swap_mib", 0.0)), sys_swap_mib)
-            temp_c, throt = sensors.read_thermal()
+            host_swap_max_diag = max(host_swap_max_diag, sys_swap_mib)
+            if cg_dirs:
+                cg = aggregate_cgroups_mem(cg_dirs, sensors.read_cgroup, require_swap=(mode == "live-systemd"))
+                cg_mem_source = str(cg.get("source", cg_mem_source))
+                mem_sample = float(cg["peak_mib"])
+                swap_sample = float(cg["swap_mib"]) if cg.get("swap_mib") is not None else sys_swap_mib
+            else:
+                cg = sensors.read_cgroup(None)
+                cg_mem_source = str(cg.get("source", cg_mem_source))
+                mem_sample = float(cg["peak_mib"]) if cg.get("peak_mib") is not None else used_mib
+                swap_sample = float(cg["swap_mib"]) if cg.get("swap_mib") is not None else sys_swap_mib
 
+            temp_c, throt = sensors.read_thermal()
             p_mem_peak = max(p_mem_peak, mem_sample)
             p_swap_max = max(p_swap_max, swap_sample)
             p_temp_max = max(p_temp_max, temp_c)
             p_throttle += throt
+
+            if resolved_emmc_mode == "cgroup-fd" and emmc_major is not None:
+                for v in sensors.scan_emmc_fds(cg_dirs, emmc_major):
+                    key = (int(v["pid"]), str(v["fd"]), str(v["target"]))
+                    emmc_fd_violations[key] = v
 
             if mode == "live-systemd":
                 snap = sensors.fetch_snapshot(telemetry_url, telemetry_token, 2.0)
                 sm = _extract_snapshot_metrics(snap)
                 p_rt_p99 = max(p_rt_p99, sm["rt_p99_ms"])
                 p_temp_max = max(p_temp_max, sm["soc_temp_c"])
-                if sm["mem_mib"] > 0.0 and cg["peak_mib"] is None:
-                    p_mem_peak = max(p_mem_peak, sm["mem_mib"])
                 total_ion_drift = max(total_ion_drift, sm["ion_drift_max"])
                 if sm["nonfinite_mask"] != 0:
                     total_nan_inf += 1
@@ -603,12 +889,16 @@ def collect_t3_burnin(
     nvme_sec_after = sensors.read_sectors_written(nvme_dev)
     emmc_sec_after = sensors.read_sectors_written(emmc_dev)
     nvme_bytes = max(0, nvme_sec_after - nvme_sec_before) * SECTOR_BYTES
-    emmc_bytes = max(0, emmc_sec_after - emmc_sec_before) * SECTOR_BYTES
-    # Scale NVMe writes to a 1-hour rate if run was shorter than 3600s; use raw 1h total when >= 3600s.
+    host_emmc_bytes = max(0, emmc_sec_after - emmc_sec_before) * SECTOR_BYTES
     nvme_1h_gib = (nvme_bytes / BYTES_PER_GIB) * (3600.0 / elapsed_s if elapsed_s < 3600.0 else 1.0)
 
+    emmc_gate_value = len(emmc_fd_violations) if resolved_emmc_mode == "cgroup-fd" else host_emmc_bytes
+
     dmesg_oops_after, dmesg_oom_after = scan_dmesg_counts(sensors.read_dmesg())
-    cg_after = sensors.read_cgroup(cgroup_dir)
+    if cg_dirs:
+        cg_after = aggregate_cgroups_mem(cg_dirs, sensors.read_cgroup, require_swap=(mode == "live-systemd"))
+    else:
+        cg_after = sensors.read_cgroup(None)
     oom_cg_delta = max(0, int(cg_after.get("oom_kill", 0)) - oom_cg_before)
     oom_total = max(0, dmesg_oom_after - dmesg_oom_before) + oom_cg_delta
 
@@ -620,11 +910,16 @@ def collect_t3_burnin(
             "elapsed_s": round(elapsed_s, 3),
             "phase_durations_s": list(phase_durations_s),
             "cgroup_memory_source": cg_mem_source,
+            "cgroup_dirs": [str(d) for d in cg_dirs],
+            "emmc_audit_mode": resolved_emmc_mode,
+            "host_swap_mib_diag": round(host_swap_max_diag, 3),
+            "host_emmc_writes_bytes_diag": int(host_emmc_bytes),
+            "emmc_fd_violations": list(emmc_fd_violations.values())[:32],
         },
         "phases": phases_out,
         "totals": {
             "nvme_1h_gib": round(nvme_1h_gib, 6),
-            "emmc_writes_bytes": int(emmc_bytes),
+            "emmc_writes_bytes": int(emmc_gate_value),
             "wal_burst_rt_violations": int(total_wal_rt_violations),
             "dmesg_oops_count": int(max(0, dmesg_oops_after - dmesg_oops_before)),
             "nan_inf_count": int(total_nan_inf),
@@ -646,15 +941,19 @@ def make_dry_run_sensors() -> SysSensors:
 
     return SysSensors(
         read_cgroup=lambda _d: {
-            "peak_mib": 1918.0,
-            "current_mib": 1820.0,
+            "peak_mib": 639.0,
+            "current_mib": 600.0,
             "swap_mib": 0.0,
             "oom_kill": 0,
             "source": "dry_run_synthetic",
         },
-        read_meminfo=lambda: (1820.0, 0.0),
+        resolve_unit_cgroup=lambda u: Path(f"/sys/fs/cgroup/dry_run/{u}"),
+        read_meminfo=lambda: (1820.0, 3.8),
         read_pgmajfault=lambda: 100,
         read_sectors_written=lambda dev: 1024 if dev.startswith("nvme") else 0,
+        read_emmc_major=lambda _dev: 179,
+        scan_emmc_fds=lambda _cgs, _maj: [],
+        verify_nvme_paths=lambda _paths, _maj: [],
         read_thermal=lambda: (44.5, 0),
         read_dmesg=lambda: "",
         unit_state=lambda u: "inactive" if u == BRIDGE_UNIT else "active",
@@ -690,6 +989,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--units", nargs="+", default=list(DEFAULT_UNITS))
     p.add_argument("--nvme-dev", default="nvme0n1")
     p.add_argument("--emmc-dev", default="mmcblk0")
+    p.add_argument("--emmc-audit-mode", choices=("auto", "cgroup-fd", "whole-disk"), default="auto")
     p.add_argument("--vocos-bin", default="/opt/light_ai/bin/vocos_npu_smoke")
     p.add_argument("--vocos-model", type=Path, default=None)
     p.add_argument("--vocos-frames", type=int, default=200)
@@ -774,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
             units=tuple(args.units),
             nvme_dev=args.nvme_dev,
             emmc_dev=args.emmc_dev,
+            emmc_audit_mode=args.emmc_audit_mode,
             vocos_bin=args.vocos_bin,
             vocos_model=args.vocos_model,
             vocos_frames=args.vocos_frames,
