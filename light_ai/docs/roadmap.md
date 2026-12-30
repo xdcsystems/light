@@ -20,8 +20,8 @@ merged @ `84fa8b64`, Day-0 DAG). Keep this file strictly under **150 lines**.
   `Zipformer`/`ShadowAsr` (`PR-INT-08` banned; residual `voice_sdr_zipformer.*` slated for cleanup). Universal PCM/AEC/barge-in sink
   (`SpeexDSP` AEC, `< 200 ms` barge-in) serves Producer A (`Vocos 24 kHz` FP16 on `CORE_2` + NEON iSTFT OLA) and Producer B (S2S).
 - **Full RK3588 SoC split (6-unit sum `1,918 MiB <= 2,867.20 MiB`):** `light_ai` (A76 `4-7` + A55 `0-3`, `Slice=light-ai-rt.slice`,
-  `1150M` / `MemoryHigh=1050M`, `0 libsqlite3`, `NPU CORE_0/1` via `pool = 2`, Mali-G610 plain in-order queue); `light-ai-voice`
-  (A55, `640M` / `MemoryHigh=544M`, sole owner of `NPU CORE_2` + ALSA/VAD + SQLite WAL); `light-ai-curiosity` (A55, `64M`,
+  `1150M`, `0 libsqlite3`, `NPU CORE_0/1` via `pool = 2`, Mali-G610 plain in-order queue); `light-ai-voice`
+  (A55, `640M`, sole owner of `NPU CORE_2` + ALSA/VAD + SQLite WAL); `light-ai-curiosity` (A55, `64M`,
   `SO_PEERCRED`, OpenSSL 3.5); `light-ai-telemetry` (A55, `24M`); `light-ai-nvme-retention` (A55, `24M`); `aurora-guard` (A55,
   `16M`, fail-closed supervisor). `aurora-train` (`1150M`, conflicts with `light_ai`/`light-ai-voice`).
 

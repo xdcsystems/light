@@ -30,12 +30,12 @@ every PR.
 
 | Target | Pinning & RAM Cap | Role & Isolation Contract |
 |---|---|---|
-| `light_ai` | A76 `4-7`, `1150M` (`H=1050M`) | CV + `BioEngine` + `.bion` A/B (`light-ai-rt.slice`, `0 sqlite`, `pool=2`). |
-| `light-ai-voice` | A55 `0-3`, `640M` (`H=544M`) | Sole `NPU CORE_2` (KWS `slovo_t96`, DistilHuBERT/Vocos, S2S), WAL. |
+| `light_ai` | A76 `4-7`, `1150M` | CV + `BioEngine` + `.bion` A/B (`light-ai-rt.slice`, `0 sqlite`, `pool=2`). |
+| `light-ai-voice` | A55 `0-3`, `640M` | Sole `NPU CORE_2` (KWS `slovo_t96`, DistilHuBERT/Vocos, S2S), WAL. |
 | `light-ai-curiosity` | A55 `0-3`, `64M` (`H=52M`) | Web foraging (`SO_PEERCRED`, OpenSSL 3.5 + `lexbor`). |
 | `light-ai-telemetry` | A55 `0-3`, `24M` (`H=20M`) | Read-only HTTP/SSE (`modules/telemetry/`, ABI v3), no AI/DB/SSL. |
 | `light-ai-nvme-retention` | A55 `0-3`, `24M` (`H=20M`) | NVMe cleanup timer (replaces `light-ai-collector`), `OOMPolicy=stop`. |
-| `aurora-guard` | A55 `0-3`, `16M` (`H=12M`) | Fail-closed supervisor (`PR-GUARD-01a..d`), SHM/memory/thermal watch. |
+| `aurora-guard` | A55 `0-3`, `16M` | Fail-closed supervisor (`PR-GUARD-01a..d`), SHM/memory/thermal watch. |
 | `aurora-train` | `0-7`, `1150M` (`H=1050M`) | Offline training (conflicts w/ core+voice; guard cap `1000 MiB`). |
 
 ### Verified RK3588 Hardware Benchmarks (BioCore Mali + Speech RKNN NPU FP16)
