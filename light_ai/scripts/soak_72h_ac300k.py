@@ -15,6 +15,7 @@ import argparse
 import json
 import math
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -39,6 +40,8 @@ SECONDS_PER_DAY = 86400.0
 BYTES_PER_GIB = float(1024 ** 3)
 DEFAULT_PROC_ROOT = "/proc"
 DEFAULT_SYS_ROOT = "/sys"
+DEFAULT_NVME_BLOCK_DEV = "nvme0n1"
+SECTOR_BYTES = 512
 
 
 @dataclass
@@ -338,6 +341,48 @@ def read_pid_write_bytes(pid: int, proc_root: str = DEFAULT_PROC_ROOT) -> int:
     raise ValueError(f"write_bytes key missing in {io_path}")
 
 
+_BLOCK_DEV_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_UINT_RE = re.compile(r"^[0-9]+$")
+
+
+def validate_block_dev_name(block_dev: str) -> str:
+    """Validate a single /sys/block/<dev> component name (fail-closed)."""
+    if (
+        not isinstance(block_dev, str)
+        or not block_dev
+        or block_dev in (".", "..")
+        or _BLOCK_DEV_RE.fullmatch(block_dev) is None
+    ):
+        raise ValueError(f"invalid block device name: {block_dev!r}")
+    return block_dev
+
+
+def read_block_write_bytes(
+    block_dev: str = DEFAULT_NVME_BLOCK_DEV,
+    sys_root: str = DEFAULT_SYS_ROOT,
+) -> int:
+    """Read cumulative write bytes from /sys/block/<dev>/stat (field 6 * 512, fail-closed)."""
+    dev = validate_block_dev_name(block_dev)
+    stat_path = os.path.join(sys_root, "block", dev, "stat")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(stat_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"block stat is not a regular file: {stat_path}")
+        raw = os.read(fd, 4096)
+    finally:
+        os.close(fd)
+    parts = raw.decode("ascii").split()
+    if len(parts) < 7:
+        raise ValueError(
+            f"malformed block stat in {stat_path}: expected >= 7 fields, got {len(parts)}"
+        )
+    if _UINT_RE.fullmatch(parts[6]) is None:
+        raise ValueError(f"invalid sectors_written in {stat_path}: {parts[6]!r}")
+    sectors_written = int(parts[6])
+    return sectors_written * SECTOR_BYTES
+
 def read_telemetry_file(telemetry_path: str) -> Tuple[int, float]:
     """Read (bion_crc32c_errors, rt_p99_ms) from a regular non-symlink JSON file."""
     if not telemetry_path:
@@ -401,11 +446,14 @@ class LinuxTelemetrySampler:
         *,
         proc_root: str = DEFAULT_PROC_ROOT,
         sys_root: str = DEFAULT_SYS_ROOT,
+        nvme_block_dev: str = DEFAULT_NVME_BLOCK_DEV,
         incident_dir: Optional[str] = None,
         telemetry_path: Optional[str] = None,
         meminfo_fn: Optional[Callable[[], Tuple[float, float]]] = None,
         temp_fn: Optional[Callable[[], float]] = None,
         io_bytes_fn: Optional[Callable[[int], int]] = None,
+        block_write_bytes_fn: Optional[Callable[[], int]] = None,
+        proc_io_available_fn: Optional[Callable[[], bool]] = None,
         crc_fn: Optional[Callable[[], int]] = None,
         rt_p99_fn: Optional[Callable[[], float]] = None,
         pid_alive_fn: Optional[Callable[[int], bool]] = None,
@@ -419,6 +467,17 @@ class LinuxTelemetrySampler:
         self._meminfo_fn = meminfo_fn or (lambda: read_meminfo_mib(self._proc_root))
         self._temp_fn = temp_fn or (lambda: read_max_thermal_temp_c(self._sys_root))
         self._io_bytes_fn = io_bytes_fn or (lambda p: read_pid_write_bytes(p, self._proc_root))
+        self._block_write_bytes_fn = block_write_bytes_fn or (
+            lambda: read_block_write_bytes(self._nvme_block_dev, self._sys_root)
+        )
+        if proc_io_available_fn is not None:
+            self._proc_io_available_fn = proc_io_available_fn
+        elif io_bytes_fn is not None:
+            self._proc_io_available_fn = lambda: True
+        else:
+            self._proc_io_available_fn = lambda: os.path.isfile(
+                os.path.join(self._proc_root, "self", "io")
+            )
         self._crc_fn = crc_fn
         self._rt_p99_fn = rt_p99_fn
         self._pid_alive_fn = pid_alive_fn or default_pid_alive
@@ -426,6 +485,9 @@ class LinuxTelemetrySampler:
         self._mono_fn = mono_fn
         self._prev_ts_mono: Optional[float] = None
         self._prev_write_bytes: Dict[int, int] = {}
+        self._nvme_block_dev = validate_block_dev_name(nvme_block_dev)
+        self._prev_block_write_bytes: Optional[int] = None
+        self._latched_use_proc_io: Optional[bool] = None
 
     def _read_crc_and_rt(self) -> Tuple[int, float]:
         if self._crc_fn is not None and self._rt_p99_fn is not None:
@@ -451,14 +513,23 @@ class LinuxTelemetrySampler:
         temp_c = self._temp_fn()
 
         curr_bytes: Dict[int, int] = {}
-        still_alive: List[int] = []
-        for p in alive_pids:
-            try:
-                curr_bytes[p] = self._io_bytes_fn(p)
-                still_alive.append(p)
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-        alive_pids = still_alive
+        curr_block_bytes: Optional[int] = None
+        if self._latched_use_proc_io is None:
+            self._latched_use_proc_io = bool(self._proc_io_available_fn())
+        use_proc_io = self._latched_use_proc_io
+        if use_proc_io:
+            still_alive: List[int] = []
+            for p in alive_pids:
+                try:
+                    curr_bytes[p] = self._io_bytes_fn(p)
+                    still_alive.append(p)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            alive_pids = still_alive
+        else:
+            curr_block_bytes = self._block_write_bytes_fn()
+            if not is_strict_int(curr_block_bytes) or curr_block_bytes < 0:
+                raise ValueError(f"invalid block write_bytes: {curr_block_bytes!r}")
 
         if self._prev_ts_mono is None:
             nvme_gib_day = 0.0
@@ -466,7 +537,7 @@ class LinuxTelemetrySampler:
             dt = now_mono - self._prev_ts_mono
             if not is_finite_number(dt) or dt <= 0.0:
                 nvme_gib_day = math.nan
-            else:
+            elif use_proc_io:
                 total_delta = 0
                 for p, cur_val in curr_bytes.items():
                     prev_val = self._prev_write_bytes.get(p)
@@ -477,11 +548,25 @@ class LinuxTelemetrySampler:
                             )
                         total_delta += cur_val - prev_val
                 nvme_gib_day = (float(total_delta) / BYTES_PER_GIB) * (SECONDS_PER_DAY / dt)
+            else:
+                assert curr_block_bytes is not None
+                if self._prev_block_write_bytes is None:
+                    nvme_gib_day = 0.0
+                else:
+                    if curr_block_bytes < self._prev_block_write_bytes:
+                        raise ValueError(
+                            f"block write_bytes regressed for {self._nvme_block_dev}: "
+                            f"{curr_block_bytes} < {self._prev_block_write_bytes}"
+                        )
+                    block_delta = curr_block_bytes - self._prev_block_write_bytes
+                    nvme_gib_day = (float(block_delta) / BYTES_PER_GIB) * (SECONDS_PER_DAY / dt)
 
         crc_errs, rt_p99_ms = self._read_crc_and_rt()
         inc_count, inc_err = self._read_incidents()
         self._prev_ts_mono = now_mono
         self._prev_write_bytes = curr_bytes
+        if curr_block_bytes is not None and is_finite_number(nvme_gib_day):
+            self._prev_block_write_bytes = curr_block_bytes
         return SoakSample(
             ts_mono_sec=now_mono,
             observed_pids=list(pids),
@@ -1089,6 +1174,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default=DEFAULT_PROC_ROOT, help="Linux /proc root path")
     parser.add_argument("--sys-root", default=DEFAULT_SYS_ROOT, help="Linux /sys root path")
     parser.add_argument(
+        "--nvme-block-dev",
+        default=DEFAULT_NVME_BLOCK_DEV,
+        help="NVMe block device under /sys/block used when /proc/self/io is unavailable",
+    )
+    parser.add_argument(
         "--telemetry-json",
         default=None,
         help="Regular JSON file with bion_crc32c_errors and rt_p99_ms (required for live/rehearsal)",
@@ -1157,6 +1247,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 2
 
+    try:
+        validate_block_dev_name(args.nvme_block_dev)
+    except ValueError as exc:
+        print(f"soak_72h_ac300k: invalid --nvme-block-dev: {exc}", file=sys.stderr)
+        return 2
+
     if not args.dry_run and (not args.telemetry_json or not args.incident_dir):
         print(
             "soak_72h_ac300k: --telemetry-json and --incident-dir are required for --rehearsal-hours/--live",
@@ -1175,6 +1271,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sampler = LinuxTelemetrySampler(
         proc_root=args.proc_root,
         sys_root=args.sys_root,
+        nvme_block_dev=args.nvme_block_dev,
         incident_dir=args.incident_dir,
         telemetry_path=args.telemetry_json,
     )

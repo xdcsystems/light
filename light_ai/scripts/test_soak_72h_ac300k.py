@@ -803,5 +803,111 @@ class TestSoakRehearsalFix1(unittest.TestCase):
                 soak.read_telemetry_file(big_f)
 
 
+
+    def test_block_stat_fallback_when_proc_io_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = os.path.join(td, "proc")
+            sys_root = os.path.join(td, "sys")
+            os.makedirs(os.path.join(proc_root, "self"), exist_ok=True)
+            # Omit proc/self/io to simulate Linux 5.10 kernel without CONFIG_TASK_IO_ACCOUNTING
+            block_dir = os.path.join(sys_root, "block", "nvme0n1")
+            os.makedirs(block_dir, exist_ok=True)
+            stat_path = os.path.join(block_dir, "stat")
+            with open(stat_path, "w", encoding="ascii") as fh:
+                fh.write("10 0 100 1 20 0 1000 2 0 3 4\n")
+
+            clock = [100.0]
+            sampler = soak.LinuxTelemetrySampler(
+                proc_root=proc_root,
+                sys_root=sys_root,
+                nvme_block_dev="nvme0n1",
+                meminfo_fn=lambda: (500.0, 3300.0),
+                temp_fn=lambda: 48.0,
+                crc_fn=lambda: 0,
+                rt_p99_fn=lambda: 0.05,
+                pid_alive_fn=lambda pid: pid in (101, 102),
+                incident_fn=lambda: (0, None),
+                mono_fn=lambda: clock[0],
+            )
+            s1 = sampler([101, 102])
+            self.assertEqual(s1.alive_pids, [101, 102])
+            self.assertEqual(s1.nvme_written_gib_day, 0.0)
+
+            # Advance 86400s and add 2 GiB (4194304 sectors of 512B)
+            clock[0] = 100.0 + 86400.0
+            with open(stat_path, "w", encoding="ascii") as fh:
+                fh.write("10 0 100 1 20 0 4195304 2 0 3 4\n")
+            s2 = sampler([101, 102])
+            self.assertEqual(s2.alive_pids, [101, 102])
+            self.assertAlmostEqual(s2.nvme_written_gib_day, 2.0, places=6)
+
+            # Regression in block stat must fail closed
+            clock[0] = 100.0 + 2.0 * 86400.0
+            with open(stat_path, "w", encoding="ascii") as fh:
+                fh.write("10 0 100 1 20 0 100 2 0 3 4\n")
+            with self.assertRaises(ValueError):
+                sampler([101, 102])
+
+    def test_proc_self_io_present_preserves_toctou_dead_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = os.path.join(td, "proc")
+            os.makedirs(os.path.join(proc_root, "self"), exist_ok=True)
+            with open(os.path.join(proc_root, "self", "io"), "w", encoding="ascii") as fh:
+                fh.write("write_bytes: 0\n")
+            # PID 101 has /proc/101/io; PID 102 vanished (TOCTOU) -> must be dropped from alive_pids
+            os.makedirs(os.path.join(proc_root, "101"), exist_ok=True)
+            with open(os.path.join(proc_root, "101", "io"), "w", encoding="ascii") as fh:
+                fh.write("write_bytes: 4096\n")
+
+            sampler = soak.LinuxTelemetrySampler(
+                proc_root=proc_root,
+                meminfo_fn=lambda: (500.0, 3300.0),
+                temp_fn=lambda: 48.0,
+                crc_fn=lambda: 0,
+                rt_p99_fn=lambda: 0.05,
+                pid_alive_fn=lambda pid: pid in (101, 102),
+                incident_fn=lambda: (0, None),
+                mono_fn=lambda: 100.0,
+            )
+            s1 = sampler([101, 102])
+            self.assertEqual(s1.alive_pids, [101])
+
+    def test_read_block_write_bytes_and_cli_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for bad_dev in ("", ".", "..", "../sda", "/dev/nvme0n1", "nvme0n1\n", "nvme0n1\x00", "nvme 0"):
+                with self.assertRaises(ValueError):
+                    soak.read_block_write_bytes(bad_dev, sys_root=td)
+            # CLI --nvme-block-dev validation must exit 2
+            rc = soak.main([
+                "--pids", "99999",
+                "--dry-run",
+                "--nvme-block-dev", "../sda",
+                "--report", os.path.join(td, "rep.json"),
+            ])
+            self.assertEqual(rc, 2)
+
+            # Missing stat file fails closed
+            with self.assertRaises(FileNotFoundError):
+                soak.read_block_write_bytes("nvme0n1", sys_root=td)
+
+            block_dir = os.path.join(td, "block", "nvme0n1")
+            os.makedirs(block_dir, exist_ok=True)
+            stat_path = os.path.join(block_dir, "stat")
+            for bad_line in ("1 2 3\n", "0 0 0 0 0 0 -5 0\n", "0 0 0 0 0 0 abc 0\n", "0 0 0 0 0 0 +10 0\n"):
+                with open(stat_path, "w", encoding="ascii") as fh:
+                    fh.write(bad_line)
+                with self.assertRaises(ValueError):
+                    soak.read_block_write_bytes("nvme0n1", sys_root=td)
+
+            # Symlink leaf stat must fail closed via O_NOFOLLOW
+            real_stat = os.path.join(td, "real_stat")
+            with open(real_stat, "w", encoding="ascii") as fh:
+                fh.write("10 0 100 1 20 0 1000 2 0 3 4\n")
+            os.unlink(stat_path)
+            os.symlink(real_stat, stat_path)
+            with self.assertRaises(OSError):
+                soak.read_block_write_bytes("nvme0n1", sys_root=td)
+
+
 if __name__ == "__main__":
     unittest.main()
