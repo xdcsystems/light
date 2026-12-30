@@ -3115,6 +3115,103 @@ namespace
         r_mid.close();
     }
 
+    void check_guard_k60_init_survives_transient_odd_seq( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "k60_transient" );
+        const std::string t_name = "/light_ai_telem_k60t_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_k60t_" + std::to_string( pid );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, dir, t_name );
+
+        const GuardTestShm gshm( g_name );
+        gshm.set_raw_seq( 1u );
+
+        std::atomic<bool> stop_writer { false };
+        std::thread writer( [&gshm, &stop_writer]() noexcept
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 8 ) );
+            while ( !stop_writer.load( std::memory_order_acquire ) )
+            {
+                gshm.write( make_guard_snap(
+                    static_cast<uint32_t>( ipc::GuardState::Run ), 0u, 0u, 601uLL, test_now_mono_ns() ) );
+                std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+            }
+        } );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 1;
+        cfg.guard_required = true;
+        cfg.guard_shm_name = g_name;
+        cfg.expected_genome_crc32c = expected_crc;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            CHECK( t, stage.init().ok() );
+            CHECK( t, !stage.safe_hold_latched() );
+            CHECK_EQ( t, stage.safe_hold_reason(), 0u );
+            CHECK_EQ( t, stage.guard_session_id(), 601uLL );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        stop_writer.store( true, std::memory_order_release );
+        writer.join();
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
+    void check_guard_k60_init_latches_stuck_odd_seq( TestRun& t )
+    {
+        const uint64_t pid = static_cast<uint64_t>( ::getpid() );
+        const std::string dir = make_temp_state_dir( "k60_stuck" );
+        const std::string t_name = "/light_ai_telem_k60s_" + std::to_string( pid );
+        const std::string g_name = "/light_ai_guard_k60s_" + std::to_string( pid );
+        const uint32_t expected_crc = seed_temp_slots_and_crc( t, dir, t_name );
+
+        const GuardTestShm gshm( g_name );
+        gshm.set_raw_seq( 1u );
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const Log log( out, err );
+        const StopFlag stop;
+        BioConfig cfg {};
+        cfg.enabled = true;
+        cfg.state_dir = dir;
+        cfg.shm_name = t_name;
+        cfg.core_ipc_shm_name.clear();
+        cfg.unlink_shm_on_exit = false;
+        cfg.step_ms = 1;
+        cfg.guard_required = true;
+        cfg.guard_shm_name = g_name;
+        cfg.expected_genome_crc32c = expected_crc;
+
+        {
+            light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+            const uint64_t t_before = test_now_mono_ns();
+            const Status init_st = stage.init();
+            const uint64_t t_after = test_now_mono_ns();
+            CHECK( t, init_st.ok() );
+            CHECK( t, stage.safe_hold_latched() );
+            CHECK_EQ( t, stage.safe_hold_reason(),
+                      static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost ) );
+            CHECK( t, ( t_after >= t_before ) && ( ( t_after - t_before ) >= 40000000uLL ) );
+            CHECK( t, ( t_after - t_before ) < 450000000uLL );
+            CHECK( t, stage.shutdown().ok() );
+        }
+
+        std::filesystem::remove_all( dir );
+        static_cast<void>( ::shm_unlink( t_name.c_str() ) );
+    }
+
     void check_guard_fix3_n1_reward_discarded_in_arming( TestRun& t )
     {
         const uint64_t pid = static_cast<uint64_t>( ::getpid() );
@@ -4912,6 +5009,8 @@ void test_bio_runtime_stage( TestRun& t )
     check_guard_g4_slots_immutable( t );
     check_guard_fix3_b1_concurrent_writer_no_false_hold( t );
     check_guard_fix3_b2_odd_seq_grace_and_timeout( t );
+    check_guard_k60_init_survives_transient_odd_seq( t );
+    check_guard_k60_init_latches_stuck_odd_seq( t );
     check_guard_fix3_n1_reward_discarded_in_arming( t );
     check_guard_fix3_n2_sleep_refused_in_arming( t );
     check_guard_g5_rate_monitor_windows( t );

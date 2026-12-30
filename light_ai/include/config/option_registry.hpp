@@ -55,7 +55,7 @@ public:
 
     enum
     {
-        kOptionCount = 47
+        kOptionCount = 56
     };
 
     explicit OptionRegistry( const Log& log );

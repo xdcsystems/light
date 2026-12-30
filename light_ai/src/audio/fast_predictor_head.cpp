@@ -28,10 +28,17 @@ namespace
 
 constexpr std::string_view kSlotAName = "fast_pred_a.fpred";
 constexpr std::string_view kSlotBName = "fast_pred_b.fpred";
+constexpr std::string_view kPairManifestAName = "pair_manifest_a.bin";
+constexpr std::string_view kPairManifestBName = "pair_manifest_b.bin";
 
 uint32_t compute_fpred_crc( const FpredFileImage& img ) noexcept
 {
     return core::crc32c( &img, offsetof( FpredFileImage, crc32c ) );
+}
+
+uint32_t compute_pair_manifest_crc( const PairManifest& img ) noexcept
+{
+    return core::crc32c( &img, offsetof( PairManifest, crc32c ) );
 }
 
 bool is_playback_state( const ArbiterState st ) noexcept
@@ -46,6 +53,12 @@ std::string join_path( const std::string_view dir, const std::string_view name )
         out.push_back( '/' );
     out.append( name );
     return out;
+}
+
+bool path_is_symlink( const std::string& path ) noexcept
+{
+    struct stat st {};
+    return ::lstat( path.c_str(), &st ) == 0 && S_ISLNK( st.st_mode );
 }
 
 Status write_all_fd( const int fd, const uint8_t* const data, const std::size_t bytes ) noexcept
@@ -67,34 +80,41 @@ Status write_all_fd( const int fd, const uint8_t* const data, const std::size_t 
     return {};
 }
 
-Status read_exact_file( const std::string& path, FpredFileImage& out_img ) noexcept
+Status read_exact_bytes( const std::string& path, uint8_t* const dst, const std::size_t expected ) noexcept
 {
     const light_ai::platform::UniqueFd fd( ::open( path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW ) );
     if ( !fd.valid() )
-        return make_status( Errc::Absent, "cannot open .fpred slot" );
+        return make_status( Errc::Absent, "cannot open persistence slot" );
 
     struct stat st {};
     if ( ::fstat( fd.get(), &st ) != 0 || !S_ISREG( st.st_mode ) )
-        return make_status( Errc::Invalid, ".fpred slot is not a regular file" );
-    if ( st.st_size != static_cast<off_t>( sizeof( FpredFileImage ) ) )
-        return make_status( Errc::Invalid, ".fpred slot file size mismatch" );
+        return make_status( Errc::Invalid, "persistence slot is not a regular file" );
+    if ( st.st_size != static_cast<off_t>( expected ) )
+        return make_status( Errc::Invalid, "persistence slot file size mismatch" );
 
-    FpredFileImage img {};
-    auto* const dst = reinterpret_cast<uint8_t*>( &img );
     std::size_t total = 0u;
-    while ( total < sizeof( FpredFileImage ) )
+    while ( total < expected )
     {
-        const ssize_t n = ::read( fd.get(), dst + total, sizeof( FpredFileImage ) - total );
+        const ssize_t n = ::read( fd.get(), dst + total, expected - total );
         if ( n < 0 )
         {
             if ( errno == EINTR )
                 continue;
-            return make_status( Errc::Failed, "read failed for .fpred slot" );
+            return make_status( Errc::Failed, "read failed for persistence slot" );
         }
         if ( n == 0 )
-            return make_status( Errc::Invalid, "unexpected EOF reading .fpred slot" );
+            return make_status( Errc::Invalid, "unexpected EOF reading persistence slot" );
         total += static_cast<std::size_t>( n );
     }
+    return {};
+}
+
+Status read_exact_file( const std::string& path, FpredFileImage& out_img ) noexcept
+{
+    FpredFileImage img {};
+    const Status rd = read_exact_bytes( path, reinterpret_cast<uint8_t*>( &img ), sizeof( FpredFileImage ) );
+    if ( !rd.ok() )
+        return rd;
 
     if ( img.magic != kFpredMagic || img.version != kFpredFormatVersion )
         return make_status( Errc::Invalid, ".fpred header magic or version mismatch" );
@@ -109,10 +129,24 @@ Status read_exact_file( const std::string& path, FpredFileImage& out_img ) noexc
     return {};
 }
 
+Status read_exact_pair_manifest( const std::string& path, PairManifest& out_img ) noexcept
+{
+    PairManifest img {};
+    const Status rd = read_exact_bytes( path, reinterpret_cast<uint8_t*>( &img ), sizeof( PairManifest ) );
+    if ( !rd.ok() )
+        return rd;
+    if ( img.magic != kPairManifestMagic || img.version != kPairManifestVersion )
+        return make_status( Errc::Invalid, "PairManifest magic or version mismatch" );
+    if ( img.crc32c != compute_pair_manifest_crc( img ) )
+        return make_status( Errc::Invalid, "PairManifest CRC32C mismatch" );
+    out_img = img;
+    return {};
+}
+
 Status fsync_directory( const std::string_view dir_path ) noexcept
 {
     const std::string dir_str( dir_path );
-    const light_ai::platform::UniqueFd dfd( ::open( dir_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC ) );
+    const light_ai::platform::UniqueFd dfd( ::open( dir_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW ) );
     if ( !dfd.valid() )
         return make_status( Errc::Failed, "cannot open directory for .fpred fsync" );
     if ( ::fsync( dfd.get() ) != 0 )
@@ -131,9 +165,15 @@ Status open_unique_temp_fpred( const std::string_view dir_path,
         const std::string name = ".fast_pred.tmp." + std::to_string( pid ) + "." +
                                  std::to_string( generation ) + "." + std::to_string( attempt );
         const std::string candidate = join_path( dir_path, name );
-        const int raw_fd = ::open( candidate.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_WRONLY, 0600 );
+        const int raw_fd = ::open( candidate.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_WRONLY, 0644 );
         if ( raw_fd >= 0 )
         {
+            if ( ::fchmod( raw_fd, 0644 ) != 0 )
+            {
+                ::close( raw_fd );
+                ::unlink( candidate.c_str() );
+                return make_status( Errc::Failed, "fchmod failed for temp file" );
+            }
             out_fd.reset( raw_fd );
             out_tmp_path = candidate;
             return {};
@@ -142,6 +182,54 @@ Status open_unique_temp_fpred( const std::string_view dir_path,
             return make_status( Errc::Failed, "cannot create temp .fpred file" );
     }
     return make_status( Errc::Busy, "exhausted unique temp filenames for .fpred" );
+}
+
+Status atomic_write_slot( const std::string_view dir_path,
+                          const std::string_view slot_name,
+                          const uint64_t seq,
+                          const uint8_t* const data,
+                          const std::size_t bytes,
+                          std::string* const out_written_path ) noexcept
+{
+    if ( path_is_symlink( std::string( dir_path ) ) )
+        return make_status( Errc::Invalid, "refusing symlink directory" );
+    const std::string target_path = join_path( dir_path, slot_name );
+    if ( path_is_symlink( target_path ) )
+        return make_status( Errc::Invalid, "refusing symlink target slot" );
+
+    light_ai::platform::UniqueFd fd;
+    std::string tmp_path;
+    const Status open_st = open_unique_temp_fpred( dir_path, seq, fd, tmp_path );
+    if ( !open_st.ok() )
+        return open_st;
+
+    const Status wr_st = write_all_fd( fd.get(), data, bytes );
+    if ( !wr_st.ok() )
+    {
+        fd.reset();
+        ::unlink( tmp_path.c_str() );
+        return wr_st;
+    }
+    if ( ::fsync( fd.get() ) != 0 )
+    {
+        fd.reset();
+        ::unlink( tmp_path.c_str() );
+        return make_status( Errc::Failed, "fsync failed for temp file" );
+    }
+    fd.reset();
+
+    if ( ::rename( tmp_path.c_str(), target_path.c_str() ) != 0 )
+    {
+        ::unlink( tmp_path.c_str() );
+        return make_status( Errc::Failed, "atomic rename failed for slot" );
+    }
+    const Status dir_st = fsync_directory( dir_path );
+    if ( !dir_st.ok() )
+        return dir_st;
+
+    if ( out_written_path != nullptr )
+        *out_written_path = target_path;
+    return {};
 }
 
 bool features_are_finite( const std::array<float, kFastPredFeatureDim>& features ) noexcept
@@ -221,6 +309,19 @@ Status validate_fast_predictor_params( const FastPredictorHeadParams& params ) n
     return {};
 }
 
+uint32_t compute_fpred_image_crc32c( const FastPredictorHeadParams& params,
+                                     const uint64_t generation,
+                                     const uint64_t paired_bion_gen_id ) noexcept
+{
+    FpredFileImage img {};
+    img.magic = kFpredMagic;
+    img.version = kFpredFormatVersion;
+    img.generation = generation;
+    img.paired_bion_gen_id = paired_bion_gen_id;
+    img.params = params;
+    return compute_fpred_crc( img );
+}
+
 Status infer_fast_predictor_head( const FastPredictorHeadParams& params,
                                   const std::array<float, kFastPredFeatureDim>& features,
                                   FastPredictorPrediction& out_pred ) noexcept
@@ -280,6 +381,12 @@ void FastPredictorOnlineHead::reset_runtime_state() noexcept
     has_inferred_ = false;
     last_vad_infer_ns_ = 0uLL;
     ++reset_count_;
+}
+
+void FastPredictorOnlineHead::disable_trust_fail_closed() noexcept
+{
+    params_.trust_q16 = 0u;
+    reset_runtime_state();
 }
 
 void FastPredictorOnlineHead::on_arbiter_state( const ArbiterState arbiter_state ) noexcept
@@ -373,7 +480,8 @@ void FastPredictorOnlineHead::observe_slow_path_agreement( const float agreement
 Status save_fpred_ab( const std::string_view dir_path,
                       const FastPredictorHeadParams& params,
                       const uint64_t generation,
-                      std::string* const out_written_path ) noexcept
+                      std::string* const out_written_path,
+                      const uint64_t paired_bion_gen_id ) noexcept
 {
     if ( dir_path.empty() )
         return make_status( Errc::Invalid, ".fpred directory path is empty" );
@@ -385,47 +493,18 @@ Status save_fpred_ab( const std::string_view dir_path,
     img.magic = kFpredMagic;
     img.version = kFpredFormatVersion;
     img.generation = generation;
+    img.paired_bion_gen_id = paired_bion_gen_id;
     img.params = params;
     img.crc32c = compute_fpred_crc( img );
     img.pad0 = 0u;
 
-    light_ai::platform::UniqueFd fd;
-    std::string tmp_path;
-    const Status open_st = open_unique_temp_fpred( dir_path, generation, fd, tmp_path );
-    if ( !open_st.ok() )
-        return open_st;
-
-    const auto* const raw = reinterpret_cast<const uint8_t*>( &img );
-    const Status wr_st = write_all_fd( fd.get(), raw, sizeof( FpredFileImage ) );
-    if ( !wr_st.ok() )
-    {
-        fd.reset();
-        ::unlink( tmp_path.c_str() );
-        return wr_st;
-    }
-    if ( ::fsync( fd.get() ) != 0 )
-    {
-        fd.reset();
-        ::unlink( tmp_path.c_str() );
-        return make_status( Errc::Failed, "fsync failed for .fpred temp file" );
-    }
-    fd.reset();
-
     const std::string_view slot_name = ( ( generation & 1uLL ) == 0uLL ) ? kSlotAName : kSlotBName;
-    const std::string target_path = join_path( dir_path, slot_name );
-    if ( ::rename( tmp_path.c_str(), target_path.c_str() ) != 0 )
-    {
-        ::unlink( tmp_path.c_str() );
-        return make_status( Errc::Failed, "atomic rename failed for .fpred slot" );
-    }
-
-    const Status dir_st = fsync_directory( dir_path );
-    if ( !dir_st.ok() )
-        return dir_st;
-
-    if ( out_written_path != nullptr )
-        *out_written_path = target_path;
-    return {};
+    return atomic_write_slot( dir_path,
+                              slot_name,
+                              generation,
+                              reinterpret_cast<const uint8_t*>( &img ),
+                              sizeof( FpredFileImage ),
+                              out_written_path );
 }
 
 Status load_fpred_ab( const std::string_view dir_path,
@@ -458,6 +537,81 @@ Status load_fpred_ab( const std::string_view dir_path,
     out_generation = img_b.generation;
     if ( out_slot_tag != nullptr )
         *out_slot_tag = 'B';
+    return {};
+}
+
+FpredPairMatch load_fpred_ab_for_bion( const std::string_view dir_path,
+                                       const uint64_t expected_bion_gen_id,
+                                       FastPredictorHeadParams& out_params,
+                                       uint64_t& out_generation,
+                                       char* const out_slot_tag ) noexcept
+{
+    if ( dir_path.empty() )
+        return FpredPairMatch::kIoError;
+
+    FpredFileImage img_a {};
+    FpredFileImage img_b {};
+    const bool ok_a = read_exact_file( join_path( dir_path, kSlotAName ), img_a ).ok();
+    const bool ok_b = read_exact_file( join_path( dir_path, kSlotBName ), img_b ).ok();
+    if ( !ok_a && !ok_b )
+        return FpredPairMatch::kIoError;
+
+    const bool match_a = ok_a && ( img_a.paired_bion_gen_id == expected_bion_gen_id );
+    const bool match_b = ok_b && ( img_b.paired_bion_gen_id == expected_bion_gen_id );
+    if ( !match_a && !match_b )
+        return FpredPairMatch::kMismatchFailClosed;
+
+    const bool primary_is_a = ok_a && ( !ok_b || img_a.generation >= img_b.generation );
+    const bool pick_a = match_a && ( !match_b || img_a.generation >= img_b.generation );
+    const FpredFileImage& chosen = pick_a ? img_a : img_b;
+
+    out_params = chosen.params;
+    out_generation = chosen.generation;
+    if ( out_slot_tag != nullptr )
+        *out_slot_tag = pick_a ? 'A' : 'B';
+
+    return ( pick_a == primary_is_a ) ? FpredPairMatch::kMatchedPrimary : FpredPairMatch::kMatchedFallbackSlot;
+}
+
+Status save_pair_manifest_ab( const std::string_view dir_path,
+                              const PairManifest& manifest,
+                              std::string* const out_written_path ) noexcept
+{
+    if ( dir_path.empty() )
+        return make_status( Errc::Invalid, "PairManifest directory path is empty" );
+
+    PairManifest img = manifest;
+    img.magic = kPairManifestMagic;
+    img.version = kPairManifestVersion;
+    img.crc32c = compute_pair_manifest_crc( img );
+
+    const std::string_view slot_name = ( ( img.pair_seq & 1uLL ) == 0uLL ) ? kPairManifestAName : kPairManifestBName;
+    return atomic_write_slot( dir_path,
+                              slot_name,
+                              img.pair_seq,
+                              reinterpret_cast<const uint8_t*>( &img ),
+                              sizeof( PairManifest ),
+                              out_written_path );
+}
+
+Status load_pair_manifest_ab( const std::string_view dir_path,
+                              PairManifest& out_manifest,
+                              char* const out_slot_tag ) noexcept
+{
+    if ( dir_path.empty() )
+        return make_status( Errc::Invalid, "PairManifest directory path is empty" );
+
+    PairManifest img_a {};
+    PairManifest img_b {};
+    const bool ok_a = read_exact_pair_manifest( join_path( dir_path, kPairManifestAName ), img_a ).ok();
+    const bool ok_b = read_exact_pair_manifest( join_path( dir_path, kPairManifestBName ), img_b ).ok();
+    if ( !ok_a && !ok_b )
+        return make_status( Errc::Absent, "no valid PairManifest A/B slot available" );
+
+    const bool pick_a = ok_a && ( !ok_b || img_a.pair_seq >= img_b.pair_seq );
+    out_manifest = pick_a ? img_a : img_b;
+    if ( out_slot_tag != nullptr )
+        *out_slot_tag = pick_a ? 'A' : 'B';
     return {};
 }
 

@@ -157,7 +157,7 @@ namespace
         return apply_shm_name_to( v, c.bio.shm_name );
     }
 
-    bool apply_bio_guard_required( Config& c, const char* const v )
+    bool apply_bio_bool( const char* const v, bool& dst )
     {
         if ( v == nullptr )
             return false;
@@ -167,7 +167,85 @@ namespace
             { "false", false },
             { "true", true },
         } };
-        return parse_enum( vals, std::string_view( v ), c.bio.guard_required );
+        return parse_enum( vals, std::string_view( v ), dst );
+    }
+
+    bool parse_uint64( const char* s, uint64_t* out )
+    {
+        if ( !s || !*s )
+            return false;
+        const char* ptr = s;
+        while ( std::isspace( static_cast<unsigned char>( *ptr ) ) )
+            ++ptr;
+        int base = 10;
+        if ( *ptr == '+' )
+        {
+            ++ptr;
+            if ( !std::isdigit( static_cast<unsigned char>( *ptr ) ) )
+                return false;
+        }
+        if ( ptr[0] == '0' && ( ptr[1] == 'x' || ptr[1] == 'X' ) )
+        {
+            base = 16;
+            ptr += 2;
+            if ( *ptr == '\0' )
+                return false;
+        }
+        const char* const last = ptr + std::strlen( ptr );
+        uint64_t v = 0uLL;
+        const auto res = std::from_chars( ptr, last, v, base );
+        if ( res.ec != std::errc {} || res.ptr != last )
+            return false;
+        *out = v;
+        return true;
+    }
+
+    bool set_uint64( const char* v, uint64_t lo, uint64_t hi, uint64_t& dst )
+    {
+        uint64_t n = 0uLL;
+        if ( !parse_uint64( v, &n ) || n < lo || n > hi )
+            return false;
+        dst = n;
+        return true;
+    }
+
+    bool has_parent_traversal( std::string_view path )
+    {
+        std::size_t pos = 0u;
+        while ( pos < path.size() )
+        {
+            const std::size_t sep = path.find_first_of( "/\\", pos );
+            const std::size_t end = ( sep == std::string_view::npos ) ? path.size() : sep;
+            if ( path.substr( pos, end - pos ) == ".." )
+                return true;
+            pos = ( sep == std::string_view::npos ) ? path.size() : ( sep + 1u );
+        }
+        return false;
+    }
+
+    bool apply_bio_guard_required( Config& c, const char* const v )
+    {
+        return apply_bio_bool( v, c.bio.guard_required );
+    }
+
+    bool apply_bio_modular_trace_mode( Config& c, const char* const v )
+    {
+        uint32_t m = 0u;
+        if ( !set_uint32( v, 0u, 3u, m ) )
+            return false;
+        c.bio.modular_trace_mode = static_cast<uint8_t>( m );
+        return true;
+    }
+
+    bool apply_bio_sidecar_dir( Config& c, const char* const v )
+    {
+        if ( !v || !*v )
+            return false;
+        const std::size_t len = std::strlen( v );
+        if ( len > 1007u || has_parent_traversal( std::string_view( v, len ) ) )
+            return false;
+        c.bio.sidecar_dir = v;
+        return true;
     }
 
     bool apply_bio_guard_shm_name( Config& c, const char* const v )
@@ -337,6 +415,37 @@ namespace
         { "--bio-guard-shm-name",
           { true, "POSIX SHM name for GuardControlShm (default /light_ai_guard_v1)", "/name",
             &apply_bio_guard_shm_name } },
+        { "--bio-modular-cortex",
+          { true, "enable 300K modular cortex runtime in BioRuntimeStage (default 0)", "0|1|false|true",
+            +[]( Config& c, const char* v ) { return apply_bio_bool( v, c.bio.modular_cortex_enabled ); } } },
+        { "--bio-modular-enable-int16-delta",
+          { true, "enable int16 modular delta weights buffer (default 1)", "0|1|false|true",
+            +[]( Config& c, const char* v ) { return apply_bio_bool( v, c.bio.modular_enable_int16_delta ); } } },
+        { "--bio-modular-require-cma",
+          { true, "require CMA / coherent backing for modular cortex buffers (default 1)", "0|1|false|true",
+            +[]( Config& c, const char* v ) { return apply_bio_bool( v, c.bio.modular_require_cma ); } } },
+        { "--bio-modular-scale-divisor",
+          { true, "modular cortex scale divisor (1 = 300K full, >1 = scaled; default 1)", "1..4294967295",
+            +[]( Config& c, const char* v ) {
+                return set_uint32( v, 1u, std::numeric_limits<uint32_t>::max(), c.bio.modular_scale_divisor );
+            } } },
+        { "--bio-modular-trace-mode",
+          { true, "eligibility trace mode: 0=off, 1=Q1.14 RTN, 2=fp32, 3=Q2.13 SR (default 1)", "0..3",
+            &apply_bio_modular_trace_mode } },
+        { "--bio-modular-trace-sr-seed",
+          { true, "PRNG seed for Q2.13 stochastic rounding traces (dec or 0x hex; default 0x9E3779B97F4A7C15)",
+            "0..18446744073709551615 or 0x...",
+            +[]( Config& c, const char* v ) {
+                return set_uint64( v, 0uLL, std::numeric_limits<uint64_t>::max(), c.bio.modular_trace_sr_seed );
+            } } },
+        { "--bio-modular-trainable-synapses",
+          { true, "explicit trainable synapse count override (0 = auto from divisor; max 21000000)", "0..21000000",
+            +[]( Config& c, const char* v ) {
+                return set_uint64( v, 0uLL, 21000000uLL, c.bio.modular_trainable_synapses );
+            } } },
+        { "--bio-modular-use-opencl",
+          { true, "use OpenCL Mali GPU path for modular cortex step (default 0)", "0|1|false|true",
+            +[]( Config& c, const char* v ) { return apply_bio_bool( v, c.bio.modular_use_opencl ); } } },
         { "--bio-neurons",  { true, "fresh BioEngine neuron count 1..384 (default 16)", "1..384",
                               +[]( Config& c, const char* v ) { return set_int( v, 1, 384, c.bio.neurons ); } } },
         { "--bio-rt-prio",  { true, "SCHED_FIFO priority for BioEngine RT thread (0..99, 0 = SCHED_OTHER; default 75)", "0..99",
@@ -346,6 +455,9 @@ namespace
                               +[]( Config& c, const char* v ) { return apply_nonempty_str( v, c.bio.seed_genome_path ); } } },
         { "--bio-shm-name", { true, "POSIX SHM name for TelemetrySnapshotShm (default /light_ai_telemetry_v1)", "/name",
                               &apply_bio_shm_name } },
+        { "--bio-sidecar-dir",
+          { true, "directory for modular .bion sidecar files (empty = disabled, <= 1007 B, no ..)",
+            "non-empty path <= 1007 B without '..'", &apply_bio_sidecar_dir } },
         { "--bio-sleep-min-inactivity-sec",
                             { true, "min idle seconds before nocturnal sleep (default 1800)", "0..4294967295",
                               +[]( Config& c, const char* v ) {

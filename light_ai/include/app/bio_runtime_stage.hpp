@@ -48,6 +48,7 @@ namespace light_ai::app
     inline constexpr int64_t kMinValidEpochSec = ipc::kMinValidEpochSec;
     inline constexpr uint64_t kVoiceHeartbeatStaleNs = 3000000000uLL;  // 3 s OOM/stale voice cutoff
     inline constexpr uint32_t kMaxConsecutiveStepFailures = 3u;  // Risk #26 bounded step retry
+    inline constexpr uint64_t kGuardInitPrimeBudgetMs = 50uLL;   // K-60 cold-start seqlock prime budget
 
     // Fail-closed cold-boot RTC/NTP validation helpers (year < 2026 defers nightly SWS/REM).
     bool is_wall_clock_synced( int64_t epoch_sec ) noexcept;
@@ -431,6 +432,7 @@ namespace light_ai::app
         bool publish_committed_memory_remap_locked( uint64_t mono_ns ) noexcept;
         void enter_safe_hold( uint32_t reason ) noexcept;
         void poll_guard_control() noexcept;
+        void prime_guard_control_on_init() noexcept;
         void discard_voice_social_rewards( uint64_t mono_ns ) noexcept;
         void sync_voice_ipc_state( uint64_t mono_ns ) noexcept;
         void push_thermal_policy_if_needed( uint64_t mono_ns, uint8_t tlevel, uint32_t v_epoch ) noexcept;

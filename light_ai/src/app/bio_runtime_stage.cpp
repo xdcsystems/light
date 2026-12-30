@@ -828,7 +828,7 @@ namespace light_ai::app
         static_cast<void>( refresh_wall_clock_gate() );
         const uint64_t t_init = now_mono_ns();
         reset_runtime_state( t_init );
-        poll_guard_control();
+        prime_guard_control_on_init();
         update_weight_stats_if_due( t_init );
         sample_guard_memory_once();
         publish_snapshot( t_init, 0uLL, 0.0f, 0u, biocore::FastStepConfig {} );
@@ -1134,6 +1134,39 @@ namespace light_ai::app
         if ( !cfg_.guard_required )
             return;
         const ::sys::GuardPollOutcome out = guard_shm_.poll();
+        if ( out.session_id != 0uLL && !safe_hold_latched() )
+            guard_session_id_.store( out.session_id, std::memory_order_release );
+        guard_arming_.store( out.arming, std::memory_order_seq_cst );
+        if ( out.latch_safe_hold )
+            enter_safe_hold( out.reason );
+        if ( ( safe_hold_latched() || out.arming ) && engine_.phase() != biocore::SleepPhase::kIdle )
+            engine_.request_abort();
+    }
+
+    void BioRuntimeStage::prime_guard_control_on_init() noexcept
+    {
+        if ( !cfg_.guard_required )
+            return;
+        const uint64_t start_ns = now_mono_ns();
+        const uint64_t budget_ns = kGuardInitPrimeBudgetMs * kNsPerMs;
+        const uint32_t hb_lost = static_cast<uint32_t>( ipc::GuardStopReason::GuardHeartbeatLost );
+        const uint64_t max_attempts = kGuardInitPrimeBudgetMs + 16uLL;
+        ::sys::GuardPollOutcome out {};
+        uint64_t attempt = 0uLL;
+        while ( attempt < max_attempts && !stop_requested() )
+        {
+            out = guard_shm_.poll();
+            if ( !out.latch_safe_hold )
+                break;
+            if ( out.reason != hb_lost || !guard_shm_.is_open() )
+                break;
+            const uint64_t now_ns = now_mono_ns();
+            if ( now_ns < start_ns || ( now_ns - start_ns ) >= budget_ns )
+                break;
+            const uint64_t remaining_ns = budget_ns - ( now_ns - start_ns );
+            sleep_until_monotonic_ns( now_ns + std::min( kNsPerMs, remaining_ns ) );
+            ++attempt;
+        }
         if ( out.session_id != 0uLL && !safe_hold_latched() )
             guard_session_id_.store( out.session_id, std::memory_order_release );
         guard_arming_.store( out.arming, std::memory_order_seq_cst );

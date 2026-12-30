@@ -34,6 +34,11 @@ namespace training
         bool has_base_crc32c = false;
         uint32_t base_crc32c = 0u;
         uint32_t target_ticks_override = 0u;
+        bool measure_rss_a1 = false;
+        bool measure_rss_b1d = false;
+        std::string rss_profile_str;
+        std::string trace_format_str;
+        uint64_t trainable_synapses = 0uLL;
     };
 
     namespace cli_detail
@@ -122,26 +127,30 @@ namespace training
             return false;
         }
 
-        inline bool consume_cli_option( const int argc,
-                                        const char* const* const argv,
-                                        int& idx,
-                                        TrainingCliArgs& out )
+        inline bool consume_flag_option( const std::string_view arg, TrainingCliArgs& out ) noexcept
         {
-            const std::string_view arg( argv[idx] );
             if ( arg == "--allow-fresh-slots" )
             {
                 out.allow_fresh_slots = true;
                 return true;
             }
-            if ( ( idx + 1 ) >= argc )
+            if ( arg == "--measure-rss-a1" )
             {
-                return false;
-            }
-            const char* const val = argv[++idx];
-            if ( consume_promote_path_option( arg, val, out ) || consume_session_path_option( arg, val, out ) )
-            {
+                out.measure_rss_a1 = true;
                 return true;
             }
+            if ( arg == "--measure-rss-b1d" )
+            {
+                out.measure_rss_b1d = true;
+                return true;
+            }
+            return false;
+        }
+
+        inline bool consume_misc_value_option( const std::string_view arg,
+                                               const char* const val,
+                                               TrainingCliArgs& out )
+        {
             if ( arg == "--expected-sha256" )
             {
                 out.expected_sha256 = val;
@@ -169,13 +178,67 @@ namespace training
             return false;
         }
 
-        inline bool has_only_promote_flags( const TrainingCliArgs& out ) noexcept
+        inline constexpr uint64_t kMaxRssProbeTrainableSynapses = 21000000uLL;
+
+        inline bool consume_rss_value_option( const std::string_view arg,
+                                              const char* const val,
+                                              TrainingCliArgs& out )
         {
-            return out.check_lesson_path.empty() && out.config_path.empty() && out.input_bion.empty() &&
-                   out.base_card_path.empty() && out.candidate_dir.empty() && out.lesson_path.empty() &&
-                   out.mode_str.empty() && out.base_sha256.empty() && out.guard_shm.empty() &&
-                   out.telemetry_shm.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u ) &&
-                   !out.expected_sha256.empty() && !out.slot_dir.empty();
+            if ( arg == "--rss-profile" )
+            {
+                const std::string_view pval( val );
+                if ( ( pval != "a1" ) && ( pval != "b1d" ) )
+                {
+                    return false;
+                }
+                if ( !out.rss_profile_str.empty() && ( std::string_view( out.rss_profile_str ) != pval ) )
+                {
+                    return false;
+                }
+                out.rss_profile_str = val;
+                return true;
+            }
+            if ( arg == "--trace-format" )
+            {
+                const std::string_view tval( val );
+                if ( ( tval != "none" ) && ( tval != "int16" ) && ( tval != "fp32" ) )
+                {
+                    return false;
+                }
+                out.trace_format_str = val;
+                return true;
+            }
+            if ( arg == "--trainable-synapses" )
+            {
+                uint64_t parsed = 0uLL;
+                if ( !parse_u64_strict( val, parsed ) || ( parsed == 0uLL ) ||
+                     ( parsed > kMaxRssProbeTrainableSynapses ) )
+                {
+                    return false;
+                }
+                out.trainable_synapses = parsed;
+                return true;
+            }
+            return false;
+        }
+
+        inline bool consume_cli_option( const int argc,
+                                        const char* const* const argv,
+                                        int& idx,
+                                        TrainingCliArgs& out )
+        {
+            const std::string_view arg( argv[idx] );
+            if ( consume_flag_option( arg, out ) )
+            {
+                return true;
+            }
+            if ( ( idx + 1 ) >= argc )
+            {
+                return false;
+            }
+            const char* const val = argv[++idx];
+            return consume_promote_path_option( arg, val, out ) || consume_session_path_option( arg, val, out ) ||
+                   consume_misc_value_option( arg, val, out ) || consume_rss_value_option( arg, val, out );
         }
 
         inline bool has_no_promote_flags( const TrainingCliArgs& out ) noexcept
@@ -183,6 +246,50 @@ namespace training
             return out.promote_candidate_path.empty() && out.expected_sha256.empty() && out.slot_dir.empty() &&
                    out.quarantine_slots_dir.empty() && out.session_card_path.empty() && out.emmc_backup_dir.empty() &&
                    !out.allow_fresh_slots;
+        }
+
+        inline bool has_no_session_flags( const TrainingCliArgs& out ) noexcept
+        {
+            return out.config_path.empty() && out.input_bion.empty() && out.base_card_path.empty() &&
+                   out.candidate_dir.empty() && out.lesson_path.empty() && out.mode_str.empty() &&
+                   out.base_sha256.empty() && out.audit_path.empty() && out.guard_shm.empty() &&
+                   out.telemetry_shm.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u );
+        }
+
+        inline bool has_only_promote_flags( const TrainingCliArgs& out ) noexcept
+        {
+            return out.check_lesson_path.empty() && out.config_path.empty() && out.input_bion.empty() &&
+                   out.base_card_path.empty() && out.candidate_dir.empty() && out.lesson_path.empty() &&
+                   out.mode_str.empty() && out.base_sha256.empty() && out.guard_shm.empty() &&
+                   out.telemetry_shm.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u ) &&
+                   !out.measure_rss_a1 && !out.measure_rss_b1d && out.rss_profile_str.empty() &&
+                   out.trace_format_str.empty() && ( out.trainable_synapses == 0uLL ) &&
+                   !out.expected_sha256.empty() && !out.slot_dir.empty();
+        }
+
+        inline bool validate_rss_cli_mode( TrainingCliArgs& out ) noexcept
+        {
+            if ( out.measure_rss_a1 && out.measure_rss_b1d )
+            {
+                return false;
+            }
+            if ( out.measure_rss_a1 && ( std::string_view( out.rss_profile_str ) == "b1d" ) )
+            {
+                return false;
+            }
+            if ( out.measure_rss_b1d && ( std::string_view( out.rss_profile_str ) == "a1" ) )
+            {
+                return false;
+            }
+            if ( std::string_view( out.rss_profile_str ) == "b1d" )
+            {
+                out.measure_rss_b1d = true;
+            }
+            if ( std::string_view( out.rss_profile_str ) == "a1" )
+            {
+                out.measure_rss_a1 = true;
+            }
+            return has_no_promote_flags( out ) && out.check_lesson_path.empty() && has_no_session_flags( out );
         }
     }  // namespace cli_detail
 
@@ -195,13 +302,17 @@ namespace training
                 return false;
             }
         }
+        if ( out.measure_rss_a1 || out.measure_rss_b1d || !out.rss_profile_str.empty() )
+        {
+            return cli_detail::validate_rss_cli_mode( out );
+        }
+        if ( !out.trace_format_str.empty() || ( out.trainable_synapses != 0uLL ) )
+        {
+            return false;
+        }
         if ( !out.check_lesson_path.empty() )
         {
-            return cli_detail::has_no_promote_flags( out ) && out.config_path.empty() && out.input_bion.empty() &&
-                   out.base_card_path.empty() && out.candidate_dir.empty() && out.lesson_path.empty() &&
-                   out.mode_str.empty() && out.base_sha256.empty() && out.audit_path.empty() &&
-                   out.guard_shm.empty() && out.telemetry_shm.empty() && !out.has_base_crc32c &&
-                   ( out.target_ticks_override == 0u );
+            return cli_detail::has_no_promote_flags( out ) && cli_detail::has_no_session_flags( out );
         }
         if ( !out.promote_candidate_path.empty() )
         {

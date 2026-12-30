@@ -133,11 +133,11 @@ private:
 
 private:
     // Producer half of the parking protocol: no mutex, no allocation, and a system call only for the first push after
-    // the drainer parked. parked_ is only ever changed by acq_rel exchanges (never a plain store: it would break the
-    // chain), so either the drainer's exchange comes later and sees the slot or the drop count published before this
-    // one, or this one reads true and signals. No wakeup is lost and no fence is needed.
+    // the drainer parked. A seq_cst fence orders prior slot/drop/stop writes before parked_.exchange(false) against
+    // the drainer's matching fence between parked_.exchange(true) and has_work() (Dekker protocol).
     void wake_if_parked() noexcept
     {
+        std::atomic_thread_fence( std::memory_order_seq_cst );
         if ( parked_.exchange( false, std::memory_order_acq_rel ) )
             wake_.signal();
     }
@@ -155,6 +155,7 @@ private:
         if ( wake_.valid() )
         {
             static_cast<void>( parked_.exchange( true, std::memory_order_acq_rel ) );
+            std::atomic_thread_fence( std::memory_order_seq_cst );
             waited = has_work();
             if ( !waited )
             {

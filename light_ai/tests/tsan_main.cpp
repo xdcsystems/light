@@ -38,6 +38,7 @@ int main( int argc, char** argv )
         { "fast_predictor_w8_01", &test_fast_predictor_w8_01 },
         { "ewc_sleep_guard", &test_ewc_sleep_guard },
         { "schema_consolidation_gate", &test_schema_consolidation_gate },
+        { "bio_freeze_guards", &test_bio_freeze_guards },
     };
     return run_suites( "light_ai_tests_tsan", suites, argc, argv, std::cout, std::cerr );
 }

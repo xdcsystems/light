@@ -171,6 +171,9 @@ int main( int argc, char** argv )
         { "fast_predictor_w8_02", &test_fast_predictor_w8_02 },
         { "ewc_sleep_guard", &test_ewc_sleep_guard },
         { "schema_consolidation_gate", &test_schema_consolidation_gate },
+        { "speech_tag_capture", &test_speech_tag_capture },
+        { "bio_freeze_guards", &test_bio_freeze_guards },
+        { "alsa_drift_guard", &test_alsa_drift_guard },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

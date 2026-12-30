@@ -712,6 +712,8 @@ Status rknn_attr_to_view( const rknn_tensor_attr& attr, const int8_t* const data
 {
     if ( data == nullptr || attr.n_dims != 4u )
         return make_status( Errc::Invalid, "RKNN feature tensor must be 4D" );
+    if ( attr.dims[0] != 1u )
+        return make_status( Errc::Invalid, "RKNN feature tensor batch dimension must be 1" );
     FeatureMapView v {};
     v.data = data;
     v.data_bytes = static_cast<std::size_t>( attr.size );

@@ -29,6 +29,7 @@
 #include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
 #include "training_promote.hpp"
+#include "training_rss_probe.hpp"
 #include "training_session_card.hpp"
 #include "training_trial.hpp"
 
@@ -56,6 +57,8 @@ namespace
     void print_usage()
     {
         std::cerr << "Usage:\n"
+                  << "  training_harness --measure-rss-a1 | --measure-rss-b1d | --rss-profile a1|b1d"
+                  << " [--trace-format none|int16|fp32] [--trainable-synapses N]\n"
                   << "  training_harness --check-lesson <lesson_file>\n"
                   << "  training_harness --promote <candidate.bion> --expected-sha256 <64hex> --slot-dir <dir> "
                   << "[--quarantine-slots <dir>] [--session-card <card>] [--emmc-backup-dir <dir>] "
@@ -505,6 +508,79 @@ namespace
         emit_lesson_summary_line( cfg, mode, lesson.header.lesson_seq, res, guard_ctx, backend );
         return kExitOk;
     }
+
+    int run_rss_probe_cli( const CliArgs& cli )
+    {
+        training::A1RssProbeOptions opts {};
+        opts.profile = cli.measure_rss_b1d ? training::RssProbeProfile::ProfileB1d
+                                           : training::RssProbeProfile::ProfileA1;
+        if ( !cli.trace_format_str.empty() &&
+             !training::parse_rss_probe_trace_format( cli.trace_format_str, opts.trace_format ) )
+        {
+            print_usage();
+            return kExitUsage;
+        }
+        if ( cli.trainable_synapses > 0uLL )
+        {
+            opts.trainable_synapses = cli.trainable_synapses;
+        }
+        training::A1RssProbeReport rep {};
+        const Status pst = training::run_profile_a1_rss_probe( opts, rep );
+        if ( !pst.ok() )
+        {
+            std::cerr << "training_harness: rss probe error: " << pst.what() << "\n";
+            return kExitError;
+        }
+        std::cout << training::format_a1_rss_probe_json( rep ) << "\n";
+        return kExitOk;
+    }
+
+    int run_check_lesson_cli( const std::string& lesson_path )
+    {
+        std::string line;
+        const Status cst = training::check_lesson_file( lesson_path, line );
+        if ( !cst.ok() )
+        {
+            std::cerr << cst.what() << "\n";
+            return kExitError;
+        }
+        std::cout << line << "\n";
+        return kExitOk;
+    }
+
+    int run_training_session_cli( const CliArgs& cli )
+    {
+        training::SignalStopGuard sig_guard;
+        const Status sgt = sig_guard.arm();
+        if ( !sgt.ok() )
+        {
+            std::cerr << "training_harness: signal setup error: " << sgt.what() << "\n";
+            return kExitError;
+        }
+        training::TrainingConfig cfg {};
+        std::vector<uint8_t> input_bytes;
+        uint64_t base_gen = 0uLL;
+        biocore::CpuNeonFp64Backend backend;
+        const Status lst = load_config_and_genome( cli, cfg, input_bytes, base_gen, backend );
+        if ( !lst.ok() )
+        {
+            std::cerr << "training_harness: setup error: " << lst.what() << "\n";
+            return kExitError;
+        }
+        core::AuditLog audit_log;
+        light_ai::platform::AuditFileSink audit_sink;
+        const Status ast = open_audit_sink_if_needed( cli.audit_path, audit_log, audit_sink );
+        if ( !ast.ok() )
+        {
+            std::cerr << "training_harness: audit open error: " << ast.what() << "\n";
+            return kExitError;
+        }
+        if ( cfg.phase == 0u )
+        {
+            return run_phase0_cli( cli, cfg, input_bytes, base_gen, backend, sig_guard, audit_log, audit_sink );
+        }
+        return run_lesson_cli( cli, cfg, input_bytes, base_gen, backend, sig_guard, audit_log, audit_sink );
+    }
 }  // namespace
 
 int main( const int argc, char* const* const argv )
@@ -516,52 +592,17 @@ int main( const int argc, char* const* const argv )
         print_usage();
         return kExitUsage;
     }
+    if ( cli.measure_rss_a1 || cli.measure_rss_b1d )
+    {
+        return run_rss_probe_cli( cli );
+    }
     if ( !cli.check_lesson_path.empty() )
     {
-        std::string line;
-        const Status cst = training::check_lesson_file( cli.check_lesson_path, line );
-        if ( !cst.ok() )
-        {
-            std::cerr << cst.what() << "\n";
-            return kExitError;
-        }
-        std::cout << line << "\n";
-        return kExitOk;
+        return run_check_lesson_cli( cli.check_lesson_path );
     }
     if ( !cli.promote_candidate_path.empty() )
     {
         return run_promote_cli( cli );
     }
-
-    training::SignalStopGuard sig_guard;
-    const Status sgt = sig_guard.arm();
-    if ( !sgt.ok() )
-    {
-        std::cerr << "training_harness: signal setup error: " << sgt.what() << "\n";
-        return kExitError;
-    }
-    training::TrainingConfig cfg {};
-    std::vector<uint8_t> input_bytes;
-    uint64_t base_gen = 0uLL;
-    biocore::CpuNeonFp64Backend backend;
-    const Status lst = load_config_and_genome( cli, cfg, input_bytes, base_gen, backend );
-    if ( !lst.ok() )
-    {
-        std::cerr << "training_harness: setup error: " << lst.what() << "\n";
-        return kExitError;
-    }
-
-    core::AuditLog audit_log;
-    light_ai::platform::AuditFileSink audit_sink;
-    const Status ast = open_audit_sink_if_needed( cli.audit_path, audit_log, audit_sink );
-    if ( !ast.ok() )
-    {
-        std::cerr << "training_harness: audit open error: " << ast.what() << "\n";
-        return kExitError;
-    }
-    if ( cfg.phase == 0u )
-    {
-        return run_phase0_cli( cli, cfg, input_bytes, base_gen, backend, sig_guard, audit_log, audit_sink );
-    }
-    return run_lesson_cli( cli, cfg, input_bytes, base_gen, backend, sig_guard, audit_log, audit_sink );
+    return run_training_session_cli( cli );
 }

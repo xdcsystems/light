@@ -671,6 +671,100 @@ namespace
         }
         CHECK( t, rejected( { "--config", "light_ai_tests_missing.ini" } ) );
     }
+
+    void check_bio_modular_options( TestRun& t )
+    {
+        using Status = CliOptions::ParseStatus;
+        // Defaults match BioConfig (373).
+        {
+            Cli cli;
+            CHECK( t, parse( cli, {} ) == Status::Run );
+            const BioConfig& b = cli.config().bio;
+            CHECK( t, !b.modular_cortex_enabled && !b.modular_use_opencl );
+            CHECK_EQ( t, b.modular_scale_divisor, 1u );
+            CHECK( t, b.modular_enable_int16_delta && b.modular_require_cma );
+            CHECK_EQ( t, static_cast<unsigned>( b.modular_trace_mode ), 1u );
+            CHECK_EQ( t, b.modular_trace_sr_seed, 0x9E3779B97F4A7C15uLL );
+            CHECK_EQ( t, b.modular_trainable_synapses, 0uLL );
+            CHECK( t, b.sidecar_dir.empty() );
+        }
+        // CLI wiring for all 9 fields including Q2.13 SR mode=3u and hex seed.
+        {
+            Cli cli;
+            CHECK( t, parse( cli,
+                             { "--bio-modular-cortex", "1", "--bio-modular-use-opencl", "true",
+                               "--bio-modular-scale-divisor", "10", "--bio-modular-enable-int16-delta", "0",
+                               "--bio-modular-trace-mode", "3", "--bio-modular-trace-sr-seed", "0x123456789ABCDEF0",
+                               "--bio-modular-trainable-synapses", "21000000", "--bio-sidecar-dir",
+                               "/var/lib/light_ai/sidecar", "--bio-backup-dir", "/var/lib/light_ai/backup",
+                               "--bio-modular-require-cma", "false" } ) == Status::Run );
+            const BioConfig& b = cli.config().bio;
+            CHECK( t, b.modular_cortex_enabled && b.modular_use_opencl );
+            CHECK_EQ( t, b.modular_scale_divisor, 10u );
+            CHECK( t, !b.modular_enable_int16_delta && !b.modular_require_cma );
+            CHECK_EQ( t, static_cast<unsigned>( b.modular_trace_mode ), 3u );
+            CHECK_EQ( t, b.modular_trace_sr_seed, 0x123456789ABCDEF0uLL );
+            CHECK_EQ( t, b.modular_trainable_synapses, 21000000uLL );
+            CHECK_EQ( t, b.sidecar_dir, std::string( "/var/lib/light_ai/sidecar" ) );
+        }
+        // INI wiring (underscore keys) + decimal seed + CLI override precedence.
+        {
+            const TempIni ini(
+                "bio_modular_cortex = true\n"
+                "bio_modular_use_opencl = 1\n"
+                "bio_modular_scale_divisor = 4\n"
+                "bio_modular_enable_int16_delta = false\n"
+                "bio_modular_trace_mode = 3\n"
+                "bio_modular_trace_sr_seed = 424242\n"
+                "bio_modular_trainable_synapses = 500000\n"
+                "bio_sidecar_dir = /tmp/aurora_sidecar\n"
+                "bio_modular_require_cma = 0\n" );
+            Cli cli;
+            CHECK( t, parse( cli, { "--config", ini.path() } ) == Status::Run );
+            const BioConfig& b = cli.config().bio;
+            CHECK( t, b.modular_cortex_enabled && b.modular_use_opencl );
+            CHECK_EQ( t, b.modular_scale_divisor, 4u );
+            CHECK( t, !b.modular_enable_int16_delta && !b.modular_require_cma );
+            CHECK_EQ( t, static_cast<unsigned>( b.modular_trace_mode ), 3u );
+            CHECK_EQ( t, b.modular_trace_sr_seed, 424242uLL );
+            CHECK_EQ( t, b.modular_trainable_synapses, 500000uLL );
+            CHECK_EQ( t, b.sidecar_dir, std::string( "/tmp/aurora_sidecar" ) );
+
+            Cli over;
+            CHECK( t, parse( over, { "--config", ini.path(), "--bio-modular-trace-mode", "2" } ) == Status::Run );
+            CHECK_EQ( t, static_cast<unsigned>( over.config().bio.modular_trace_mode ), 2u );
+        }
+        // Negative validation tests (range, type, traversal, length, cross-field overlap).
+        CHECK( t, rejected( { "--bio-modular-cortex", "2" } ) );
+        CHECK( t, rejected( { "--bio-modular-use-opencl", "yes" } ) );
+        CHECK( t, rejected( { "--bio-modular-enable-int16-delta", "maybe" } ) );
+        CHECK( t, rejected( { "--bio-modular-require-cma", "2" } ) );
+        CHECK( t, rejected( { "--bio-modular-scale-divisor", "0" } ) );
+        CHECK( t, rejected( { "--bio-modular-scale-divisor", "-1" } ) );
+        CHECK( t, rejected( { "--bio-modular-trace-mode", "4" } ) );
+        CHECK( t, rejected( { "--bio-modular-trace-mode", "-1" } ) );
+        CHECK( t, rejected( { "--bio-modular-trace-sr-seed", "0x" } ) );
+        CHECK( t, rejected( { "--bio-modular-trace-sr-seed", "-5" } ) );
+        CHECK( t, rejected( { "--bio-modular-trace-sr-seed", "0x10000000000000000" } ) );
+        CHECK( t, rejected( { "--bio-modular-trainable-synapses", "21000001" } ) );
+        CHECK( t, rejected( { "--bio-modular-trainable-synapses", "abc" } ) );
+        CHECK( t, rejected( { "--bio-sidecar-dir", "" } ) );
+        CHECK( t, rejected( { "--bio-sidecar-dir", "/var/lib/../etc" } ) );
+        CHECK( t, rejected( { "--bio-sidecar-dir", ".." } ) );
+        const std::string long_path( 1008u, 'a' );
+        CHECK( t, rejected( { "--bio-sidecar-dir", long_path.c_str() } ) );
+        // Cross-field overlap/nesting with --bio-backup-dir must fail.
+        CHECK( t, rejected( { "--bio-sidecar-dir", "/var/lib/light_ai/bion",
+                              "--bio-backup-dir", "/var/lib/light_ai/bion/" } ) );
+        CHECK( t, rejected( { "--bio-sidecar-dir", "/var/lib/light_ai/bion/sub",
+                              "--bio-backup-dir", "/var/lib/light_ai/bion" } ) );
+        CHECK( t, rejected( { "--bio-sidecar-dir", "/var/lib/light_ai/bion",
+                              "--bio-backup-dir", "/var/lib/light_ai/bion/bak" } ) );
+        // INI negative test.
+        const TempIni bad_mode( "bio_modular_trace_mode = 4\n" );
+        CHECK( t, rejected( { "--config", bad_mode.path() } ) );
+    }
+
 }  // namespace
 
 void test_config( TestRun& t )
@@ -812,6 +906,7 @@ void test_config( TestRun& t )
     CHECK( t, rejected( { "--bio-expected-genome-crc32c", "not_hex" } ) );
     CHECK( t, rejected( { "--bio-expected-genome-crc32c", "0x" } ) );
 
+    check_bio_modular_options( t );
     check_option_registry( t );
     check_config_file( t );
 }

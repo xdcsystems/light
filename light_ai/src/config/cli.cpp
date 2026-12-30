@@ -43,6 +43,35 @@ namespace
         return true;
     }
 
+    std::filesystem::path normalize_dir_path( const std::string& raw )
+    {
+        std::filesystem::path p = std::filesystem::path( raw ).lexically_normal();
+        while ( p.has_relative_path() && p.filename().empty() )
+            p = p.parent_path();
+        return p;
+    }
+
+    bool is_same_or_prefix( const std::filesystem::path& a, const std::filesystem::path& b )
+    {
+        auto ia = a.begin();
+        auto ib = b.begin();
+        while ( ia != a.end() && ib != b.end() )
+        {
+            if ( *ia != *ib )
+                return false;
+            ++ia;
+            ++ib;
+        }
+        return ia == a.end();
+    }
+
+    bool dirs_overlap( const std::string& a, const std::string& b )
+    {
+        const std::filesystem::path pa = normalize_dir_path( a );
+        const std::filesystem::path pb = normalize_dir_path( b );
+        return is_same_or_prefix( pa, pb ) || is_same_or_prefix( pb, pa );
+    }
+
 }  // namespace
 
 // ---- CliOptions implementation ----
@@ -94,6 +123,13 @@ int CliOptions::validate() const
     {
         log_.error() << "too many video sources (" << cfg_.sources.size()
                      << "): at most 4 sources are supported (2x2 grid max)\n";
+        return 2;
+    }
+    if ( !cfg_.bio.sidecar_dir.empty() && !cfg_.bio.emmc_backup_dir.empty() &&
+         dirs_overlap( cfg_.bio.sidecar_dir, cfg_.bio.emmc_backup_dir ) )
+    {
+        log_.error() << "--bio-sidecar-dir ('" << cfg_.bio.sidecar_dir
+                     << "') must not overlap or nest with --bio-backup-dir ('" << cfg_.bio.emmc_backup_dir << "')\n";
         return 2;
     }
 

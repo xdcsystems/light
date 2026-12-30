@@ -33,8 +33,10 @@
 #include "sys/guard_shm_reader.hpp"
 #include "training/lesson_format.hpp"
 #include "training_guard_telem.hpp"
+#include "training_harness_cli.hpp"
 #include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
+#include "training_rss_probe.hpp"
 #include "training_trial.hpp"
 
 namespace
@@ -1497,6 +1499,200 @@ namespace
             std::filesystem::remove_all( tmp_dir, ec );
         }
     }
+
+    void check_k6_rss_probe_cli_and_parsers( TestRun& t )
+    {
+        const std::array<const char*, 2> ok_a1 = { "training_harness", "--measure-rss-a1" };
+        training::TrainingCliArgs cli_a1 {};
+        CHECK( t, training::parse_training_cli( static_cast<int>( ok_a1.size() ), ok_a1.data(), cli_a1 ) );
+        CHECK( t, cli_a1.measure_rss_a1 && !cli_a1.measure_rss_b1d );
+
+        const std::array<const char*, 2> ok_b1d = { "training_harness", "--measure-rss-b1d" };
+        training::TrainingCliArgs cli_b1d {};
+        CHECK( t, training::parse_training_cli( static_cast<int>( ok_b1d.size() ), ok_b1d.data(), cli_b1d ) );
+        CHECK( t, cli_b1d.measure_rss_b1d && !cli_b1d.measure_rss_a1 );
+
+        const std::array<const char*, 3> ok_prof = { "training_harness", "--rss-profile", "b1d" };
+        training::TrainingCliArgs cli_prof {};
+        CHECK( t, training::parse_training_cli( static_cast<int>( ok_prof.size() ), ok_prof.data(), cli_prof ) );
+        CHECK( t, cli_prof.measure_rss_b1d && !cli_prof.measure_rss_a1 );
+
+        const std::array<const char*, 3> bad_conflict = { "training_harness", "--measure-rss-a1", "--measure-rss-b1d" };
+        training::TrainingCliArgs cli_bad1 {};
+        CHECK( t, !training::parse_training_cli( static_cast<int>( bad_conflict.size() ), bad_conflict.data(), cli_bad1 ) );
+
+        const std::array<const char*, 4> bad_mix = {
+            "training_harness", "--measure-rss-a1", "--rss-profile", "b1d"
+        };
+        training::TrainingCliArgs cli_bad2 {};
+        CHECK( t, !training::parse_training_cli( static_cast<int>( bad_mix.size() ), bad_mix.data(), cli_bad2 ) );
+
+        const std::array<const char*, 3> bad_prof = { "training_harness", "--rss-profile", "fp32" };
+        training::TrainingCliArgs cli_bad3 {};
+        CHECK( t, !training::parse_training_cli( static_cast<int>( bad_prof.size() ), bad_prof.data(), cli_bad3 ) );
+
+        const std::array<const char*, 4> bad_combo = {
+            "training_harness", "--measure-rss-a1", "--check-lesson", "x.lesson"
+        };
+        training::TrainingCliArgs cli_bad4 {};
+        CHECK( t, !training::parse_training_cli( static_cast<int>( bad_combo.size() ), bad_combo.data(), cli_bad4 ) );
+
+        uint64_t val = 0uLL;
+        const std::string_view sample =
+            "Name:\ttraining_harness\nVmPeak:\t   200000 kB\nVmHWM:\t   123456 kB\nVmRSS:\t   100000 kB\n";
+        CHECK( t, training::rss_probe_detail::parse_proc_kib_field( sample, "VmPeak:", val ) );
+        CHECK_EQ( t, val, 200000uLL * 1024uLL );
+        CHECK( t, training::rss_probe_detail::parse_proc_kib_field( sample, "VmRSS:", val ) );
+        CHECK_EQ( t, val, 100000uLL * 1024uLL );
+        CHECK( t, training::rss_probe_detail::parse_proc_kib_field( sample, "VmHWM:", val ) );
+        CHECK_EQ( t, val, 123456uLL * 1024uLL );
+        CHECK( t, !training::rss_probe_detail::parse_proc_kib_field( sample, "Pss:", val ) );
+    }
+
+    void check_k1_measure_rss_a1_probe( TestRun& t )
+    {
+        check_k6_rss_probe_cli_and_parsers( t );
+
+        constexpr uint64_t limit_1000_mib = 1000uLL * 1024uLL * 1024uLL;
+        CHECK_EQ( t, training::kDefaultRssLimitBytes, limit_1000_mib );
+
+        biocore::AreaRegistry reg_a1;
+        CHECK( t, reg_a1.init_profile_a1().ok() );
+        CHECK_EQ( t, reg_a1.budgets().total_neurons, 300000u );
+        CHECK_EQ( t, reg_a1.budgets().cold_budget.total_edges, 300000000uLL );
+
+        biocore::AreaRegistry reg_b1d;
+        const auto b1d_specs = training::rss_probe_detail::make_profile_specs( training::RssProbeProfile::ProfileB1d );
+        CHECK( t, reg_b1d.init_custom( b1d_specs, biocore::kModularDefaultFanout, biocore::kEcScaleDefaultModules,
+                                       biocore::kEcScaleDefaultFanout )
+                      .ok() );
+        CHECK_EQ( t, reg_b1d.budgets().total_neurons, 300000u );
+        CHECK( t, reg_b1d.budgets().cold_budget.total_with_ec_bytes <= biocore::kCoolPiConservativeCortexCapBytes );
+
+        training::A1RssProbeOptions bad_opts {};
+        bad_opts.scale_divisor = 0u;
+        training::A1RssProbeReport bad_rep {};
+        CHECK( t, !training::run_profile_a1_rss_probe( bad_opts, bad_rep ).ok() );
+
+        const std::array<training::RssProbeProfile, 2> profiles = {
+            training::RssProbeProfile::ProfileA1,
+            training::RssProbeProfile::ProfileB1d,
+        };
+        for ( const training::RssProbeProfile prof : profiles )
+        {
+            training::A1RssProbeOptions opts {};
+            opts.profile = prof;
+            opts.scale_divisor = 100u;
+            training::A1RssProbeReport rep {};
+            CHECK( t, training::run_profile_a1_rss_probe( opts, rep ).ok() );
+            CHECK_EQ( t, rep.scale_divisor, 100u );
+            const bool is_b1d = ( prof == training::RssProbeProfile::ProfileB1d );
+            CHECK_EQ( t, rep.int4_columns, is_b1d ? 0u : 6u );
+            CHECK_EQ( t, rep.int8_columns, is_b1d ? 6u : 0u );
+            CHECK_EQ( t, rep.bin1b_columns, 10u );
+            CHECK_EQ( t, rep.rss_limit_bytes, training::kDefaultRssLimitBytes );
+            CHECK( t, rep.cortex_memory_bytes > 0uLL );
+            CHECK( t, rep.csr_allocated_bytes > 0uLL );
+            CHECK( t, rep.ec_allocated_bytes > 0uLL );
+            CHECK( t, rep.delay_ring_allocated_bytes > 0uLL );
+            CHECK( t, rep.ping_pong_allocated_bytes >= 4096uLL );
+            CHECK( t, rep.after_a1_touch.vm_peak_bytes >= rep.after_a1_touch.vm_hwm_bytes );
+            CHECK( t, rep.after_a1_touch.vm_rss_bytes > 0uLL );
+            CHECK( t, rep.within_1000mib_limit == rep.fits_1000_mib_limit );
+            const std::string json = training::format_a1_rss_probe_json( rep );
+            CHECK( t, json.find( is_b1d ? "\"profile\":\"b1d\"" : "\"profile\":\"a1\"" ) != std::string::npos );
+            CHECK( t, json.find( "\"VmPeak\":" ) != std::string::npos );
+            CHECK( t, json.find( "\"VmHWM\":" ) != std::string::npos );
+            CHECK( t, json.find( "\"VmRSS\":" ) != std::string::npos );
+            CHECK( t, json.find( "\"cortex_memory_bytes\":" ) != std::string::npos );
+            CHECK( t, json.find( "\"within_1000mib_limit\":" ) != std::string::npos );
+            CHECK( t, json.find( "\"after_a1_touch\":" ) != std::string::npos );
+            CHECK( t, json.find( "\"after_deltas_traces_touch\":" ) != std::string::npos );
+        }
+    }
+
+    void check_k11_rss_probe_deltas_and_traces( TestRun& t )
+    {
+        const std::array<const char*, 6> ok_dt = {
+            "training_harness", "--measure-rss-a1", "--trace-format", "int16", "--trainable-synapses", "21000000"
+        };
+        training::TrainingCliArgs cli_dt {};
+        CHECK( t, training::parse_training_cli( static_cast<int>( ok_dt.size() ), ok_dt.data(), cli_dt ) );
+        CHECK( t, cli_dt.measure_rss_a1 && ( cli_dt.trace_format_str == "int16" ) );
+        CHECK_EQ( t, cli_dt.trainable_synapses, 21000000uLL );
+
+        const std::array<const char*, 4> bad_tf = {
+            "training_harness", "--measure-rss-a1", "--trace-format", "fp64"
+        };
+        training::TrainingCliArgs cli_bad_tf {};
+        CHECK( t, !training::parse_training_cli( static_cast<int>( bad_tf.size() ), bad_tf.data(), cli_bad_tf ) );
+
+        const std::array<const char*, 4> bad_ts = {
+            "training_harness", "--measure-rss-a1", "--trainable-synapses", "21000001"
+        };
+        training::TrainingCliArgs cli_bad_ts {};
+        CHECK( t, !training::parse_training_cli( static_cast<int>( bad_ts.size() ), bad_ts.data(), cli_bad_ts ) );
+
+        const std::array<const char*, 3> bad_orphan = { "training_harness", "--trace-format", "int16" };
+        training::TrainingCliArgs cli_bad_orphan {};
+        CHECK( t,
+               !training::parse_training_cli( static_cast<int>( bad_orphan.size() ), bad_orphan.data(), cli_bad_orphan ) );
+
+        const std::array<const char*, 5> bad_dup_prof = {
+            "training_harness", "--rss-profile", "a1", "--rss-profile", "b1d"
+        };
+        training::TrainingCliArgs cli_bad_dup {};
+        CHECK( t,
+               !training::parse_training_cli( static_cast<int>( bad_dup_prof.size() ), bad_dup_prof.data(), cli_bad_dup ) );
+
+        const std::array<const char*, 4> bad_ts_zero = {
+            "training_harness", "--measure-rss-a1", "--trainable-synapses", "0"
+        };
+        training::TrainingCliArgs cli_bad_zero {};
+        CHECK( t,
+               !training::parse_training_cli( static_cast<int>( bad_ts_zero.size() ), bad_ts_zero.data(), cli_bad_zero ) );
+
+        const std::array<const char*, 3> bad_orphan_ts = { "training_harness", "--trainable-synapses", "1000" };
+        training::TrainingCliArgs cli_bad_ots {};
+        CHECK( t,
+               !training::parse_training_cli( static_cast<int>( bad_orphan_ts.size() ), bad_orphan_ts.data(), cli_bad_ots ) );
+
+        const std::array<const char*, 4> bad_b1d_a1 = {
+            "training_harness", "--measure-rss-b1d", "--rss-profile", "a1"
+        };
+        training::TrainingCliArgs cli_bad_b1d {};
+        CHECK( t,
+               !training::parse_training_cli( static_cast<int>( bad_b1d_a1.size() ), bad_b1d_a1.data(), cli_bad_b1d ) );
+
+        const std::array<const char*, 4> bad_mix_cfg = {
+            "training_harness", "--measure-rss-a1", "--config", "dummy.ini"
+        };
+        training::TrainingCliArgs cli_bad_mix {};
+        CHECK( t,
+               !training::parse_training_cli( static_cast<int>( bad_mix_cfg.size() ), bad_mix_cfg.data(), cli_bad_mix ) );
+
+        const std::array<training::RssProbeTraceFormat, 2> trace_fmts = {
+            training::RssProbeTraceFormat::Int16,
+            training::RssProbeTraceFormat::Fp32,
+        };
+        for ( const training::RssProbeTraceFormat tf : trace_fmts )
+        {
+            training::A1RssProbeOptions opts {};
+            opts.profile = training::RssProbeProfile::ProfileA1;
+            opts.scale_divisor = 100u;
+            opts.trace_format = tf;
+            training::A1RssProbeReport rep {};
+            CHECK( t, training::run_profile_a1_rss_probe( opts, rep ).ok() );
+            CHECK_EQ( t, rep.trainable_synapses, 210000uLL );
+            CHECK_EQ( t, rep.delta_int16_allocated_bytes, 210000uLL * 2uLL );
+            const uint64_t expected_trace_bytes =
+                ( tf == training::RssProbeTraceFormat::Fp32 ) ? ( 210000uLL * 8uLL ) : ( 210000uLL * 4uLL );
+            CHECK_EQ( t, rep.traces_allocated_bytes, expected_trace_bytes );
+            const std::string json = training::format_a1_rss_probe_json( rep );
+            CHECK( t, json.find( "\"delta_int16_allocated_bytes\":420000" ) != std::string::npos );
+            CHECK( t, json.find( "\"after_deltas_traces_touch\":" ) != std::string::npos );
+        }
+    }
 }  // namespace
 
 void test_training_guard_telem( TestRun& t )
@@ -1522,4 +1718,6 @@ void test_training_guard_telem( TestRun& t )
     check_b1_phase0_stop_during_sleep( t );
     check_b1_phase0_stop_and_stale_before_export( t );
     check_b1_lesson_stop_during_sleep_and_export( t );
+    check_k1_measure_rss_a1_probe( t );
+    check_k11_rss_probe_deltas_and_traces( t );
 }

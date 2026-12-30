@@ -896,7 +896,8 @@ inline bool is_valid_sha256_hex( const std::string_view hex ) noexcept
     {
         const bool is_num = ( ch >= '0' && ch <= '9' );
         const bool is_lo = ( ch >= 'a' && ch <= 'f' );
-        if ( !is_num && !is_lo )
+        const bool is_up = ( ch >= 'A' && ch <= 'F' );
+        if ( !is_num && !is_lo && !is_up )
             return false;
     }
     return true;
