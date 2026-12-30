@@ -71,6 +71,11 @@ KILL_DIRECT_SPLICE_INTELLIGIBILITY_MIN = 0.80
 MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY = 0.90
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 ASR_RESPONSE_MODES = ("whole_ref", "direct_splice", "hard_concat", "xfade_2", "xfade_4")
+CTC_SCORE_MODES = ("raw", "length_norm")
+CTC_DEFAULT_MODELS = (
+    "bond005/wav2vec2-large-ru-golos",
+    "jonatasgrosman/wav2vec2-large-xlsr-53-russian",
+)
 
 F0_MIN_HZ = 75.0
 F0_MAX_HZ = 450.0
@@ -915,6 +920,357 @@ def _validate_dnsmos_nisqa_payload(payload: dict[str, Any] | None) -> dict[str, 
                 out[m][k] = float(v)
     return out
 
+
+def _coerce_ctc_logits_2d(raw: Any) -> np.ndarray:
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+            raise BenchError(f"CTC logits ndarray must be numeric (non-bool), got dtype={raw.dtype}")
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (ValueError, TypeError) as exc:
+            raise BenchError(f"CTC logits conversion failed: {exc}") from exc
+    elif isinstance(raw, (list, tuple)):
+        if not raw:
+            raise BenchError("CTC logits must be non-empty 2D sequence")
+        row_len: int | None = None
+        rows: list[list[float]] = []
+        for row in raw:
+            if not isinstance(row, (list, tuple)) or not row:
+                raise BenchError("CTC logits rows must be non-empty numeric lists")
+            if row_len is None:
+                row_len = len(row)
+            elif len(row) != row_len:
+                raise BenchError("CTC logits matrix is ragged")
+            parsed_row: list[float] = []
+            for v in row:
+                if isinstance(v, bool) or not isinstance(v, (int, float, np.number)):
+                    raise BenchError("CTC logits entries must be finite non-bool numbers")
+                parsed_row.append(float(v))
+            rows.append(parsed_row)
+        arr = np.asarray(rows, dtype=np.float64)
+    else:
+        raise BenchError(f"CTC logits must be 2D array/list, got {type(raw).__name__}")
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 2:
+        raise BenchError(f"CTC logits must be 2D with T>=1, V>=2, got shape={arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise BenchError("CTC logits contain non-finite values")
+    return arr
+
+
+def ctc_log_softmax(logits: np.ndarray) -> np.ndarray:
+    arr = _coerce_ctc_logits_2d(logits)
+    row_max = np.max(arr, axis=1, keepdims=True)
+    shifted = arr - row_max
+    lse = row_max + np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
+    lp = arr - lse
+    if not np.all(np.isfinite(lp)):
+        raise BenchError("CTC log-softmax produced non-finite values")
+    return lp
+
+
+def _build_ctc_vocab_map(vocab: Sequence[str], blank_id: int, num_classes: int) -> dict[str, int]:
+    if not isinstance(vocab, (list, tuple)) or len(vocab) == 0:
+        raise BenchError("CTC vocab must be a non-empty list of strings")
+    if len(vocab) != num_classes:
+        raise BenchError(f"CTC vocab size {len(vocab)} != logits V={num_classes}")
+    if isinstance(blank_id, bool) or not isinstance(blank_id, int) or not (0 <= blank_id < num_classes):
+        raise BenchError(f"invalid CTC blank_id={blank_id!r} for V={num_classes}")
+    token_to_id: dict[str, int] = {}
+    for idx, tok in enumerate(vocab):
+        if not isinstance(tok, str):
+            raise BenchError(f"CTC vocab[{idx}] must be a string")
+        if idx == blank_id:
+            continue
+        key = tok.strip().lower()
+        if not key:
+            continue
+        if key in token_to_id:
+            raise BenchError(f"duplicate normalized CTC vocab token: {key!r}")
+        token_to_id[key] = idx
+    if not token_to_id:
+        raise BenchError("CTC vocab has no non-blank tokens")
+    return token_to_id
+
+
+def _tokenize_ctc_word(word: str, token_to_id: dict[str, int]) -> tuple[int, ...]:
+    norm = _normalize_ru_word(word)
+    if not norm:
+        raise BenchError(f"empty normalized CTC word from {word!r}")
+    ids: list[int] = []
+    for ch in norm:
+        if ch not in token_to_id:
+            raise BenchError(f"CTC OOV character U+{ord(ch):04X} in word")
+        ids.append(token_to_id[ch])
+    return tuple(ids)
+
+
+def ctc_forward_log_likelihood(log_probs: np.ndarray, target_ids: Sequence[int], blank_id: int) -> float:
+    """Exact CTC forward algorithm in log-space with blank and repeated-symbol handling."""
+    lp = _coerce_ctc_logits_2d(log_probs)
+    n_frames, n_classes = lp.shape
+    if isinstance(blank_id, bool) or not isinstance(blank_id, int) or not (0 <= blank_id < n_classes):
+        raise BenchError(f"invalid CTC blank_id={blank_id!r}")
+    if len(target_ids) == 0:
+        raise BenchError("CTC target_ids must be non-empty")
+    if any(isinstance(x, bool) or not isinstance(x, (int, np.integer)) for x in target_ids):
+        raise BenchError("CTC target_ids must contain integers")
+    t_ids = tuple(int(x) for x in target_ids)
+    for tid in t_ids:
+        if tid == blank_id or not (0 <= tid < n_classes):
+            raise BenchError(f"invalid CTC target token id={tid}")
+    repeats = sum(1 for i in range(1, len(t_ids)) if t_ids[i] == t_ids[i - 1])
+    if n_frames < len(t_ids) + repeats:
+        return -math.inf
+    ext = np.full(2 * len(t_ids) + 1, blank_id, dtype=np.int64)
+    ext[1::2] = t_ids
+    s_len = int(ext.size)
+    skip_mask = np.zeros(s_len, dtype=bool)
+    skip_mask[2:] = (ext[2:] != blank_id) & (ext[2:] != ext[:-2])
+    alpha = np.full(s_len, -np.inf, dtype=np.float64)
+    alpha[0] = lp[0, ext[0]]
+    alpha[1] = lp[0, ext[1]]
+    for t in range(1, n_frames):
+        stay = alpha
+        step1 = np.full(s_len, -np.inf, dtype=np.float64)
+        step1[1:] = alpha[:-1]
+        step2 = np.full(s_len, -np.inf, dtype=np.float64)
+        step2[skip_mask] = alpha[:-2][skip_mask[2:]]
+        alpha = np.logaddexp(np.logaddexp(stay, step1), step2) + lp[t, ext]
+    return float(np.logaddexp(alpha[s_len - 1], alpha[s_len - 2]))
+
+
+def ctc_forced_choice_utterance(
+    logits: np.ndarray,
+    candidates: Sequence[str],
+    token_to_id: dict[str, int],
+    blank_id: int,
+    score_mode: str = "raw",
+    expected_num_classes: int | None = None,
+) -> dict[str, Any]:
+    if score_mode not in CTC_SCORE_MODES:
+        raise BenchError(f"unsupported CTC score_mode={score_mode!r}")
+    if not isinstance(candidates, (list, tuple)) or len(candidates) < 2:
+        raise BenchError("CTC candidate dictionary must contain >=2 entries")
+    norm_cands: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        if not isinstance(raw, str):
+            raise BenchError("CTC candidate dictionary entries must be strings")
+        nw = _normalize_ru_word(raw)
+        if not nw or nw in seen:
+            raise BenchError("CTC candidate dictionary has empty or duplicate normalized word")
+        seen.add(nw)
+        norm_cands.append(nw)
+    lp = ctc_log_softmax(logits)
+    if expected_num_classes is not None and lp.shape[1] != expected_num_classes:
+        raise BenchError(f"CTC logits V={lp.shape[1]} != vocab size {expected_num_classes}")
+    if "\u0435" in token_to_id and "\u0451" in token_to_id:
+        id_e = token_to_id["\u0435"]
+        id_yo = token_to_id["\u0451"]
+        if 0 <= id_e < lp.shape[1] and 0 <= id_yo < lp.shape[1]:
+            lp = lp.copy()
+            lp[:, id_e] = np.logaddexp(lp[:, id_e], lp[:, id_yo])
+    scores_raw: dict[str, float] = {}
+    scores_norm: dict[str, float] = {}
+    for w in norm_cands:
+        t_ids = _tokenize_ctc_word(w, token_to_id)
+        raw_ll = ctc_forward_log_likelihood(lp, t_ids, blank_id)
+        scores_raw[w] = raw_ll
+        scores_norm[w] = raw_ll / float(len(t_ids)) if math.isfinite(raw_ll) else -math.inf
+    active = scores_raw if score_mode == "raw" else scores_norm
+    ranked = sorted(active.items(), key=lambda kv: (-kv[1], kv[0]))
+    if not math.isfinite(ranked[0][1]):
+        raise BenchError("all CTC candidate scores are -inf")
+    best_w, best_s = ranked[0]
+    sec_s = ranked[1][1]
+    second_infeasible = not math.isfinite(sec_s)
+    margin: float | None = None if second_infeasible else float(best_s - sec_s)
+    return {
+        "predicted": best_w,
+        "score_mode": score_mode,
+        "scores_raw": scores_raw,
+        "scores_norm": scores_norm,
+        "margin": margin,
+        "second_best_infeasible": second_infeasible,
+    }
+
+
+def compute_ctc_confusion_and_pairs(
+    expected: Sequence[str],
+    predicted: Sequence[str],
+    minimal_pairs: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    if not expected or len(expected) != len(predicted):
+        raise BenchError("expected and predicted must be non-empty and equal length")
+    if minimal_pairs is not None and not isinstance(minimal_pairs, (list, tuple)):
+        raise BenchError("minimal_pairs must be a list or tuple of 2-string pairs")
+    conf: dict[str, dict[str, int]] = {}
+    n_ok = 0
+    norm_exp = [_normalize_ru_word(x) for x in expected]
+    norm_pred = [_normalize_ru_word(x) for x in predicted]
+    for e_w, p_w in zip(norm_exp, norm_pred):
+        if e_w == p_w:
+            n_ok += 1
+        row = conf.setdefault(e_w, {})
+        row[p_w] = row.get(p_w, 0) + 1
+    pair_rows: list[dict[str, Any]] = []
+    for pair in (minimal_pairs or ()):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise BenchError("minimal_pairs entries must be 2-word pairs")
+        if not isinstance(pair[0], str) or not isinstance(pair[1], str):
+            raise BenchError("minimal_pairs items must be strings")
+        a_w, b_w = _normalize_ru_word(pair[0]), _normalize_ru_word(pair[1])
+        if not a_w or not b_w or a_w == b_w:
+            raise BenchError("minimal pair must contain two distinct non-empty words")
+        a_tot = sum(1 for e in norm_exp if e == a_w)
+        b_tot = sum(1 for e in norm_exp if e == b_w)
+        a_ok = sum(1 for e, p in zip(norm_exp, norm_pred) if e == a_w and p == a_w)
+        a_as_b = sum(1 for e, p in zip(norm_exp, norm_pred) if e == a_w and p == b_w)
+        b_ok = sum(1 for e, p in zip(norm_exp, norm_pred) if e == b_w and p == b_w)
+        b_as_a = sum(1 for e, p in zip(norm_exp, norm_pred) if e == b_w and p == a_w)
+        tot = a_tot + b_tot
+        pair_rows.append({
+            "pair": [a_w, b_w],
+            "a_total": a_tot, "a_as_a": a_ok, "a_as_b": a_as_b,
+            "b_total": b_tot, "b_as_b": b_ok, "b_as_a": b_as_a,
+            "confusions": a_as_b + b_as_a,
+            "pair_accuracy": float((a_ok + b_ok) / tot) if tot > 0 else None,
+        })
+    return {
+        "n_correct": n_ok, "n_total": len(norm_exp), "accuracy": float(n_ok / len(norm_exp)),
+        "confusion_matrix": conf, "minimal_pairs": pair_rows,
+    }
+
+
+def evaluate_ctc_forced_choice_model(
+    model_spec: dict[str, Any],
+    words: Sequence[WordSpec],
+    min_whole_ref_acc: float = MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY,
+    default_score_mode: str = "raw",
+    default_minimal_pairs: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(model_spec, dict):
+        raise BenchError("CTC model spec must be a JSON object")
+    model_id = model_spec.get("model_id")
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise BenchError("CTC model_id must be a non-empty string")
+    if "whisper" in model_id.lower():
+        raise BenchError(f"forbidden whisper model_id in CTC forced-choice: {model_id!r}")
+    lic = model_spec.get("license")
+    if not isinstance(lic, str) or lic.strip().lower() != "apache-2.0":
+        raise BenchError(f"CTC model license must be 'apache-2.0', got {lic!r} for {model_id}")
+    sha = model_spec.get("model_sha256")
+    if sha is not None and (not isinstance(sha, str) or not SHA256_HEX_RE.match(sha)):
+        raise BenchError(f"CTC model_sha256 must be 64 lowercase hex chars for {model_id}")
+    rev = model_spec.get("revision_sha")
+    if rev is not None and (not isinstance(rev, str) or not rev.strip()):
+        raise BenchError(f"CTC revision_sha must be a non-empty string for {model_id}")
+    rev_clean = rev.strip() if isinstance(rev, str) else None
+    score_mode = model_spec.get("score_mode", default_score_mode)
+    if score_mode not in CTC_SCORE_MODES:
+        raise BenchError(f"unsupported CTC score_mode={score_mode!r}")
+    vocab = model_spec.get("vocab")
+    blank_id = model_spec.get("blank_id")
+    dictionary = model_spec.get("dictionary")
+    logits_by_mode = model_spec.get("logits")
+    if not isinstance(logits_by_mode, dict):
+        raise BenchError(f"CTC logits must be an object for {model_id}")
+    if not isinstance(vocab, (list, tuple)) or len(vocab) < 2:
+        raise BenchError(f"CTC vocab must have >=2 entries for {model_id}")
+    token_to_id = _build_ctc_vocab_map(vocab, blank_id, len(vocab))
+    if not isinstance(dictionary, (list, tuple)) or len(dictionary) < 2:
+        raise BenchError(f"CTC dictionary must have >=2 entries for {model_id}")
+    dict_norm = set()
+    for d in dictionary:
+        if not isinstance(d, str):
+            raise BenchError("CTC dictionary entries must be strings")
+        nw = _normalize_ru_word(d)
+        if not nw or nw in dict_norm:
+            raise BenchError("CTC dictionary has empty or duplicate normalized word")
+        _tokenize_ctc_word(nw, token_to_id)
+        dict_norm.add(nw)
+    exp_ids = {w.word_id for w in words}
+    for w in words:
+        if not w.word_ru:
+            raise BenchError(f"manifest word_id={w.word_id} missing word_ru for CTC forced-choice")
+        nw = _normalize_ru_word(w.word_ru)
+        if nw not in dict_norm:
+            raise BenchError(f"manifest word_id={w.word_id} missing from CTC dictionary")
+    pairs = model_spec.get("minimal_pairs", default_minimal_pairs)
+    modes_out: dict[str, Any] = {}
+    for mode in ASR_RESPONSE_MODES:
+        if mode not in logits_by_mode or not isinstance(logits_by_mode[mode], dict):
+            raise BenchError(f"CTC logits missing mode '{mode}' for {model_id}")
+        m_logits = logits_by_mode[mode]
+        if set(m_logits.keys()) != exp_ids:
+            raise BenchError(f"CTC logits['{mode}'] word_id mismatch for {model_id}")
+        exp_words: list[str] = []
+        pred_words: list[str] = []
+        per_word: list[dict[str, Any]] = []
+        for w in words:
+            arr = _coerce_ctc_logits_2d(m_logits[w.word_id])
+            res = ctc_forced_choice_utterance(
+                arr,
+                dictionary,
+                token_to_id,
+                blank_id,
+                score_mode=score_mode,
+                expected_num_classes=len(vocab),
+            )
+            ew = _normalize_ru_word(w.word_ru)
+            exp_words.append(ew)
+            pred_words.append(res["predicted"])
+            per_word.append({
+                "word_id": w.word_id, "expected": ew, "predicted": res["predicted"],
+                "correct": res["predicted"] == ew, "margin": res["margin"],
+                "second_best_infeasible": res["second_best_infeasible"],
+            })
+        stats = compute_ctc_confusion_and_pairs(exp_words, pred_words, pairs)
+        stats["words"] = per_word
+        modes_out[mode] = stats
+    whole_ref_acc = modes_out["whole_ref"]["accuracy"]
+    whole_ref_valid = whole_ref_acc >= min_whole_ref_acc
+    return {
+        "model_id": model_id.strip(), "license": "apache-2.0", "revision_sha": rev_clean,
+        "model_sha256": sha, "score_mode": score_mode, "whole_ref_accuracy": whole_ref_acc,
+        "whole_ref_valid": whole_ref_valid, "verdict": "VALID" if whole_ref_valid else "INVALID",
+        "invalid_reason": None if whole_ref_valid else "ctc_measurer_whole_ref_below_90pct", "modes": modes_out,
+    }
+
+
+def _evaluate_ctc_forced_choice_payload(
+    payload: dict[str, Any] | None,
+    words: Sequence[WordSpec],
+) -> dict[str, Any] | None:
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise BenchError("ctc_forced_choice payload must be a JSON object")
+    models_raw = payload.get("models")
+    if not isinstance(models_raw, list) or not models_raw:
+        raise BenchError("ctc_forced_choice['models'] must be a non-empty list")
+    default_mode = payload.get("score_mode", "raw")
+    if default_mode not in CTC_SCORE_MODES:
+        raise BenchError(f"unsupported top-level CTC score_mode={default_mode!r}")
+    default_pairs = payload.get("minimal_pairs")
+    evals = [
+        evaluate_ctc_forced_choice_model(
+            spec, words, default_score_mode=default_mode, default_minimal_pairs=default_pairs
+        )
+        for spec in models_raw
+    ]
+    seen_ids: set[str] = set()
+    for m in evals:
+        mid = m["model_id"]
+        if mid in seen_ids:
+            raise BenchError(f"duplicate CTC model_id: {mid!r}")
+        seen_ids.add(mid)
+    all_valid = all(m["whole_ref_valid"] for m in evals)
+    return {
+        "score_mode": default_mode, "min_whole_ref_accuracy": MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY,
+        "measurer_valid": all_valid, "any_model_invalid": not all_valid, "models": evals,
+    }
+
 def run_benchmark(
     manifest_path: Path,
     vocoder_fn: Callable[[np.ndarray], np.ndarray],
@@ -924,6 +1280,8 @@ def run_benchmark(
     min_words: int = MIN_WORDS,
     intelligibility_scores: dict[str, Any] | None = None,
     dnsmos_nisqa_scores: dict[str, Any] | None = None,
+    ctc_forced_choice: dict[str, Any] | None = None,
+    ctc_evaluator_fn: Callable[[dict[str, Any], Sequence[WordSpec]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run all 4 modes (whole_ref, hard_concat, xfade_2, xfade_4) across manifest words."""
     words = parse_manifest(manifest_path, min_words=min_words)
@@ -931,6 +1289,8 @@ def run_benchmark(
     (asr_measurer_model, asr_measurer_sha256, intel_whole_ref, intel_direct_splice, intel_vocos_modes,
         ) = _validate_intelligibility_payload(intelligibility_scores, words)
     dnsmos_nisqa_by_mode = _validate_dnsmos_nisqa_payload(dnsmos_nisqa_scores)
+    ctc_eval = ctc_evaluator_fn if ctc_evaluator_fn is not None else _evaluate_ctc_forced_choice_payload
+    ctc_report = ctc_eval(ctc_forced_choice, words) if ctc_forced_choice is not None else None
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     wav_cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -1150,13 +1510,20 @@ def run_benchmark(
     asr_measurer_invalid = (
         intel_whole_ref is not None and intel_whole_ref < MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY
     )
-    whole_ref_valid = (whole_ref_verdict == "PASS") and (not asr_measurer_invalid)
+    ctc_measurer_invalid = ctc_report is not None and (not bool(ctc_report.get("measurer_valid", False)))
+    measurer_invalid = asr_measurer_invalid or ctc_measurer_invalid
+    whole_ref_valid = (whole_ref_verdict == "PASS") and (not measurer_invalid)
     if not whole_ref_valid:
-        reason = "asr_measurer_whole_ref_below_90pct" if asr_measurer_invalid else f"whole_ref_failed:{whole_ref_verdict}"
-        for mode in (CONCAT_MODES if asr_measurer_invalid else ("hard_concat", "xfade_2", "xfade_4")):
+        if ctc_measurer_invalid:
+            reason = "ctc_measurer_whole_ref_below_90pct"
+        elif asr_measurer_invalid:
+            reason = "asr_measurer_whole_ref_below_90pct"
+        else:
+            reason = f"whole_ref_failed:{whole_ref_verdict}"
+        for mode in (CONCAT_MODES if measurer_invalid else ("hard_concat", "xfade_2", "xfade_4")):
             summary_modes[mode]["verdict"] = "INVALID"
             summary_modes[mode]["invalid_reason"] = reason
-            if asr_measurer_invalid:
+            if measurer_invalid:
                 summary_modes[mode]["kill_attribution"] = None
                 summary_modes[mode]["kill_reason"] = None
 
@@ -1192,6 +1559,7 @@ def run_benchmark(
                 "delta_pesq_wb_mean", "delta_lsd_db_median", "dnsmos_nisqa", "lsd_0_8k_db_median", "lsd_8_12k_db_median",
             ],
         },
+        "ctc_forced_choice": ctc_report,
         "modes": summary_modes,
     }
 
@@ -1393,6 +1761,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional offline ASR intelligibility JSON (measurer only, external to Aurora)",)
     parser.add_argument("--dnsmos-nisqa-json", type=Path, default=None,
         help="Optional informational DNSMOS/NISQA report JSON (non-gating)",)
+    parser.add_argument("--ctc-forced-choice-json", type=Path, default=None,
+        help="Optional CTC logits JSON for exact forward forced-choice evaluation",)
     parser.add_argument(
         "--self-check",
         action="store_true",
@@ -1403,7 +1773,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.self_check:
             sc = run_self_check()
-            payload = json.dumps(sc, indent=2, sort_keys=True) + "\n"
+            payload = json.dumps(sc, indent=2, sort_keys=True, allow_nan=False) + "\n"
             if args.out_json is not None:
                 args.out_json.parent.mkdir(parents=True, exist_ok=True)
                 args.out_json.write_text(payload, encoding="utf-8")
@@ -1418,8 +1788,14 @@ def main(argv: list[str] | None = None) -> int:
         _require_distinct_measurements(manifest_words)
         intel_payload = _VLB1.load_strict_json(args.intelligibility_json) if args.intelligibility_json is not None else None
         dnsmos_payload = _VLB1.load_strict_json(args.dnsmos_nisqa_json) if args.dnsmos_nisqa_json is not None else None
+        ctc_payload = (
+            _VLB1.load_strict_json(args.ctc_forced_choice_json)
+            if args.ctc_forced_choice_json is not None
+            else None
+        )
         _validate_intelligibility_payload(intel_payload, manifest_words)
         _validate_dnsmos_nisqa_payload(dnsmos_payload)
+        _evaluate_ctc_forced_choice_payload(ctc_payload, manifest_words)
         vocoder = _make_onnx_vocoder(args.vocos_onnx)
         report = run_benchmark(
             manifest_path=args.manifest,
@@ -1428,9 +1804,10 @@ def main(argv: list[str] | None = None) -> int:
             wav_out_dir=args.wav_out_dir,
             intelligibility_scores=intel_payload,
             dnsmos_nisqa_scores=dnsmos_payload,
+            ctc_forced_choice=ctc_payload,
         )
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     except (BenchError, OSError, ValueError) as exc:
         sys.stderr.write(f"PR-SPEECH-00b error: {exc}\n")
         return 2

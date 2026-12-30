@@ -155,6 +155,8 @@ add_executable(light_ai_tests
     test_ewc_sleep_guard.cpp
     test_schema_consolidation_gate.cpp
     test_bio_freeze_guards.cpp
+    test_teacher_attention_gate.cpp
+    test_bg_autonomy_guard.cpp
     test_voice_sdr_zipformer.cpp
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp
@@ -204,6 +206,7 @@ add_executable(light_ai_tests
     test_memory_bridge_reindex_waf.cpp
     test_speech_tag_capture.cpp
     test_alsa_drift_guard.cpp
+    test_nightly_sleep_fsm.cpp
     # modules under test
     ${LIGHT_AI_ROOT}/src/core/geometry.cpp
     ${LIGHT_AI_ROOT}/src/core/encoder_config.cpp

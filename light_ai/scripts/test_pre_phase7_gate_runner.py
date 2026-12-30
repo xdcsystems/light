@@ -50,7 +50,10 @@ class PrePhase7GateRunnerTests(unittest.TestCase):
         out_dir = runner.validate_out_dir_jail("pre_p7_live_ok", build_root=self.build_root)
 
         def _ok_run(gate_id: str, _cmd: Sequence[str]) -> runner.GateExecResult:
-            metrics = {"da_stdp_gate": 0} if gate_id == "frozen_core_gate" else {"score": 0.95}
+            metrics = (
+                {"da_stdp_gate": 0} if gate_id == "frozen_core_gate"
+                else ({"verdict": "GO", "score": 0.95} if gate_id == "pr_ps_01" else {"score": 0.95})
+            )
             return runner.GateExecResult(returncode=0, stdout="PASS", stderr="", duration_s=0.01, metrics=metrics)
 
         code, report = runner.run_all_gates(out_dir=out_dir, dry_run=False, run_fn=_ok_run)
@@ -64,7 +67,10 @@ class PrePhase7GateRunnerTests(unittest.TestCase):
 
                 def _run_fail(gate_id: str, _cmd: Sequence[str], target: str = failing_gate) -> runner.GateExecResult:
                     rc = 1 if gate_id == target else 0
-                    metrics = {"da_stdp_gate": 0} if gate_id == "frozen_core_gate" else {"score": 0.9}
+                    metrics = (
+                        {"da_stdp_gate": 0} if gate_id == "frozen_core_gate"
+                        else ({"verdict": "GO", "score": 0.9} if gate_id == "pr_ps_01" else {"score": 0.9})
+                    )
                     return runner.GateExecResult(returncode=rc, stdout="", stderr="err", duration_s=0.01, metrics=metrics)
 
                 code, report = runner.run_all_gates(out_dir=out_dir, dry_run=False, run_fn=_run_fail)
@@ -167,6 +173,63 @@ class PrePhase7GateRunnerTests(unittest.TestCase):
         finally:
             shutil.rmtree(sub_out, ignore_errors=True)
 
+
+    def test_pr_ps_01_fail_closed_on_missing_verdict_and_real_cli_parsing(self) -> None:
+        ps01_spec = dict((gid, cmd) for gid, _, cmd in runner.GATE_SPECS)["pr_ps_01"]
+        self.assertNotIn("--json", ps01_spec)
+        self.assertIn("--pairs", ps01_spec)
+        self.assertIn("--scale-divisor", ps01_spec)
+
+        for bad_metrics in ({}, {"score": 0.95}, {"verdict": None}, {"verdict": "NO_GO"}, {"verdict": ""}):
+            res = runner.GateExecResult(returncode=0, stdout="", stderr="", duration_s=0.01, metrics=bad_metrics)
+            errs = runner.validate_gate_specific("pr_ps_01", res)
+            self.assertTrue(any("verdict" in e for e in errs), f"expected fail-closed for {bad_metrics}")
+
+        ok_stdout = (
+            "ArmA: pairs=64 r_in=0.7900 r_out=0.1200 delta=0.6700 sep_rate=1.0000 min_ca3=10 max_ca3_frac=0.1000 nan_inf=0 pass=1\n"
+            "ArmC: pairs=64 r_in=0.7900 r_out=0.1500 delta=0.6400 sep_rate=1.0000 min_ca3=9 max_ca3_frac=0.1100 nan_inf=0 pass=1\n"
+            "ArmB: pairs=64 r_in=0.7900 r_out=0.1800 delta=0.6100 sep_rate=1.0000 min_ca3=8 max_ca3_frac=0.1200 nan_inf=0 pass=1\n"
+        )
+        parsed, err = runner._parse_gate_metrics("pr_ps_01", ok_stdout)
+        self.assertIsNone(err)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["verdict"], "GO")
+        res_ok = runner.GateExecResult(returncode=0, stdout=ok_stdout, stderr="", duration_s=0.01, metrics=parsed)
+        self.assertEqual(runner.validate_gate_specific("pr_ps_01", res_ok), [])
+
+        fail_stdout = ok_stdout.replace(
+            "ArmB: pairs=64 r_in=0.7900 r_out=0.1800 delta=0.6100 sep_rate=1.0000 min_ca3=8 max_ca3_frac=0.1200 nan_inf=0 pass=1",
+            "ArmB: pairs=64 r_in=0.7900 r_out=0.1800 delta=0.6100 sep_rate=1.0000 min_ca3=8 max_ca3_frac=0.1200 nan_inf=0 pass=0",
+            1,
+        )
+        parsed_fail, err_fail = runner._parse_gate_metrics("pr_ps_01", fail_stdout)
+        self.assertIsNone(err_fail)
+        self.assertEqual(parsed_fail["verdict"], "NO_GO")
+
+        partial_stdout = "\n".join(ok_stdout.splitlines()[:2]) + "\n"
+        parsed_part, err_part = runner._parse_gate_metrics("pr_ps_01", partial_stdout)
+        self.assertIsNone(parsed_part)
+        self.assertIsNotNone(err_part)
+
+        nan_stdout = ok_stdout.replace("r_in=0.7900", "r_in=NaN", 1)
+        parsed_nan, err_nan = runner._parse_gate_metrics("pr_ps_01", nan_stdout)
+        self.assertIsNone(parsed_nan)
+        self.assertIsNotNone(err_nan)
+
+        nan_inf_stdout = ok_stdout.replace("nan_inf=0 pass=1", "nan_inf=1 pass=1", 1)
+        parsed_ni, err_ni = runner._parse_gate_metrics("pr_ps_01", nan_inf_stdout)
+        self.assertIsNone(err_ni)
+        self.assertEqual(parsed_ni["verdict"], "NO_GO")
+
+        zero_pairs_stdout = ok_stdout.replace("pairs=64", "pairs=0", 1)
+        parsed_zp, err_zp = runner._parse_gate_metrics("pr_ps_01", zero_pairs_stdout)
+        self.assertIsNone(err_zp)
+        self.assertEqual(parsed_zp["verdict"], "NO_GO")
+
+        dup_stdout = ok_stdout + ok_stdout.splitlines()[0] + "\n"
+        parsed_dup, err_dup = runner._parse_gate_metrics("pr_ps_01", dup_stdout)
+        self.assertIsNone(parsed_dup)
+        self.assertIsNotNone(err_dup)
 
 if __name__ == "__main__":
     unittest.main()

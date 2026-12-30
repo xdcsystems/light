@@ -53,17 +53,99 @@ FORBIDDEN_ROOTS = (
 
 LIGHT_AI_ROOT = Path(__file__).resolve().parent.parent
 
-PIPELINE_STAGES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("preflight", (sys.executable, str(LIGHT_AI_ROOT / "scripts" / "stage4_e2e_preflight.py"))),
-    ("phase3a", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--phase", "phase3a")),
-    ("phase3b", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--phase", "phase3b")),
-    ("phase4", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--phase", "phase4")),
-    ("phase5", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--phase", "phase5")),
-    ("phase6", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--phase", "phase6")),
-    ("phase7", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--phase", "phase7")),
-    ("microdose_gate", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--microdose-gate")),
-    ("teacher_exam", (str(LIGHT_AI_ROOT / "build" / "training_harness"), "--teacher-exam")),
-    ("sleep_retention_gate", (str(LIGHT_AI_ROOT / "build" / "sleep_retention_gate"), "--check")),
+DEFAULT_EXAM_PACK_SHA256 = "0" * 64
+PHASE_INI_FILES: Tuple[Tuple[str, str], ...] = (
+    ("phase3a", "phase3a_ei_settle.ini"),
+    ("phase3b", "phase3b_unimodal_sdr.ini"),
+    ("phase4", "phase4_crossmodal_sts_atl.ini"),
+    ("phase5", "phase5_pbwm_attention.ini"),
+    ("phase6", "phase6_voice_dialogue_curiosity.ini"),
+    ("phase7", "phase7_sleep_retention.ini"),
+)
+
+
+def build_pipeline_stages(
+    out_dir: Path,
+    input_bion: Optional[Path] = None,
+    exam_pack: Optional[Path] = None,
+    exam_pack_sha256: str = DEFAULT_EXAM_PACK_SHA256,
+) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """Build real CLI commands aligned with stage4_e2e_preflight, training_harness, teacher_exam, and sleep_retention_gate."""
+    cfg_dir = LIGHT_AI_ROOT / "config" / "training"
+    bin_dir = LIGHT_AI_ROOT / "build"
+    bion_path = str(input_bion if input_bion is not None else (out_dir / "base_genome.bion"))
+    pack_path = str(exam_pack if exam_pack is not None else (out_dir / "exam200.lesson"))
+    stages: List[Tuple[str, Tuple[str, ...]]] = [
+        (
+            "preflight",
+            (
+                sys.executable,
+                str(LIGHT_AI_ROOT / "scripts" / "stage4_e2e_preflight.py"),
+                "--out-dir",
+                str(out_dir / "preflight"),
+            ),
+        ),
+    ]
+    for stage_name, ini_name in PHASE_INI_FILES:
+        stages.append(
+            (
+                stage_name,
+                (
+                    str(bin_dir / "training_harness"),
+                    "--config",
+                    str(cfg_dir / ini_name),
+                    "--input",
+                    bion_path,
+                ),
+            )
+        )
+    stages.extend(
+        [
+            (
+                "microdose_gate",
+                (
+                    str(bin_dir / "training_harness"),
+                    "--config",
+                    str(cfg_dir / "phase7_sleep_retention.ini"),
+                    "--input",
+                    bion_path,
+                    "--mode",
+                    "gate0",
+                ),
+            ),
+            (
+                "teacher_exam",
+                (
+                    str(bin_dir / "teacher_exam"),
+                    "--candidate",
+                    bion_path,
+                    "--pack",
+                    pack_path,
+                    "--pack-sha256",
+                    exam_pack_sha256,
+                    "--cert-out",
+                    str(out_dir / "teacher_exam_cert.json"),
+                ),
+            ),
+            (
+                "sleep_retention_gate",
+                (
+                    str(bin_dir / "sleep_retention_gate"),
+                    "--seed",
+                    "42",
+                    "--episodes",
+                    "200",
+                    "--abs-recall-floor",
+                    "0.70",
+                ),
+            ),
+        ]
+    )
+    return tuple(stages)
+
+
+PIPELINE_STAGES: Tuple[Tuple[str, Tuple[str, ...]], ...] = build_pipeline_stages(
+    LIGHT_AI_ROOT / "build" / "stage4_default"
 )
 
 
@@ -263,6 +345,126 @@ def _dry_run_probe(_stage_name: str) -> TelemetrySample:
     )
 
 
+def _read_proc_meminfo_kib(proc_root: Path) -> Tuple[int, int, int]:
+    """Read (mem_available_kib, cma_free_kib, swap_used_kib) from /proc/meminfo."""
+    vals: Dict[str, int] = {}
+    with open(proc_root / "meminfo", "r", encoding="ascii") as fh:
+        for line in fh:
+            for key in ("MemAvailable:", "CmaFree:", "SwapTotal:", "SwapFree:"):
+                if line.startswith(key):
+                    parts = line.split()
+                    if len(parts) < 2:
+                        raise ValueError(f"malformed meminfo line for {key}")
+                    v = int(parts[1])
+                    if v < 0:
+                        raise ValueError(f"negative meminfo value for {key}")
+                    vals[key[:-1]] = v
+    for req in ("MemAvailable", "CmaFree", "SwapTotal", "SwapFree"):
+        if req not in vals:
+            raise ValueError(f"missing {req} in /proc/meminfo")
+    swap_used = vals["SwapTotal"] - vals["SwapFree"]
+    if swap_used < 0:
+        raise ValueError("SwapFree > SwapTotal in /proc/meminfo")
+    return vals["MemAvailable"], vals["CmaFree"], swap_used
+
+
+def _read_proc_self_rss_kib(proc_root: Path) -> int:
+    with open(proc_root / "self" / "status", "r", encoding="ascii") as fh:
+        for line in fh:
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) < 2:
+                    raise ValueError("malformed VmRSS line")
+                v = int(parts[1])
+                if v <= 0:
+                    raise ValueError("non-positive VmRSS")
+                return v
+    raise ValueError("missing VmRSS in /proc/self/status")
+
+
+def _read_sys_max_thermal_c(sys_root: Path) -> float:
+    tdir = sys_root / "class" / "thermal"
+    if not tdir.is_dir():
+        raise ValueError(f"thermal dir missing: {tdir}")
+    temps: List[float] = []
+    for name in sorted(os.listdir(str(tdir))):
+        if not name.startswith("thermal_zone"):
+            continue
+        tpath = tdir / name / "temp"
+        if not tpath.exists():
+            continue
+        try:
+            raw = tpath.read_text(encoding="ascii").strip()
+        except OSError:
+            continue
+        if not raw:
+            raise ValueError(f"empty thermal reading in {tpath}")
+        v = float(raw)
+        if not math.isfinite(v):
+            raise ValueError(f"non-finite thermal reading in {tpath}")
+        temps.append(v / 1000.0)
+    if not temps:
+        raise ValueError(f"no readable thermal zones under {tdir}")
+    return max(temps)
+
+
+def _default_live_probe(
+    stage_name: str,
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+    runtime_telemetry_path: Optional[Path] = None,
+) -> TelemetrySample:
+    """Read-only live host telemetry probe; fails closed via sentinel/NaN if workload telemetry is missing."""
+    try:
+        mem_avail, cma_free, swap_used = _read_proc_meminfo_kib(proc_root)
+        thermal_c = _read_sys_max_thermal_c(sys_root)
+    except (OSError, ValueError):
+        return TelemetrySample(
+            vm_rss_kib=-1,
+            mem_available_kib=-1,
+            cma_free_kib=-1,
+            swap_used_kib=-1,
+            thermal_c=math.nan,
+            bg_starvation_ms=math.nan,
+            weight_norm=math.nan,
+        )
+
+    vm_rss = -1
+    bg_starv = math.nan
+    w_norm = math.nan
+    if runtime_telemetry_path is not None:
+        try:
+            data = _strict_json_load(runtime_telemetry_path)
+            if not isinstance(data, dict):
+                raise ValueError("runtime telemetry root must be a JSON object")
+            stage_tag = data.get("stage")
+            if stage_tag is not None and stage_tag != stage_name:
+                raise ValueError(f"stale runtime telemetry stage mismatch: {stage_tag!r} != {stage_name!r}")
+            raw_rss = data.get("vm_rss_kib")
+            if isinstance(raw_rss, int) and not isinstance(raw_rss, bool) and raw_rss > 0:
+                vm_rss = raw_rss
+            raw_bg = data.get("bg_starvation_ms")
+            raw_wn = data.get("weight_norm")
+            if _is_finite_number(raw_bg):
+                bg_starv = float(raw_bg)
+            if _is_finite_number(raw_wn):
+                w_norm = float(raw_wn)
+        except (OSError, ValueError):
+            vm_rss = -1
+            bg_starv = math.nan
+            w_norm = math.nan
+
+    return TelemetrySample(
+        vm_rss_kib=vm_rss,
+        mem_available_kib=mem_avail,
+        cma_free_kib=cma_free,
+        swap_used_kib=swap_used,
+        thermal_c=thermal_c,
+        bg_starvation_ms=bg_starv,
+        weight_norm=w_norm,
+    )
+
+
 def _read_regular_text(path: Path) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(path), flags)
@@ -328,7 +530,12 @@ def _validate_resumed_pass_entry(stage_name: str, expected_cmd: Tuple[str, ...],
         raise ValueError(f"resumed PASS stage {stage_name} violates invariants: {inv_err}")
 
 
-def _load_resumed_completed(state_path: Path, campaign_id: str, dry_run: bool) -> Dict[str, Dict[str, Any]]:
+def _load_resumed_completed(
+    state_path: Path,
+    campaign_id: str,
+    dry_run: bool,
+    expected_stages: Sequence[Tuple[str, Tuple[str, ...]]] = PIPELINE_STAGES,
+) -> Dict[str, Dict[str, Any]]:
     try:
         data = _strict_json_load(state_path)
     except FileNotFoundError:
@@ -345,7 +552,7 @@ def _load_resumed_completed(state_path: Path, campaign_id: str, dry_run: bool) -
     if not isinstance(stages, dict):
         raise ValueError("campaign_state.json stages must be an object")
 
-    known_names = {name for name, _ in PIPELINE_STAGES}
+    known_names = {name for name, _ in expected_stages}
     for name, entry in stages.items():
         if name not in known_names:
             raise ValueError(f"campaign_state.json contains unknown stage: {name}")
@@ -354,7 +561,7 @@ def _load_resumed_completed(state_path: Path, campaign_id: str, dry_run: bool) -
 
     completed: Dict[str, Dict[str, Any]] = {}
     saw_non_pass = False
-    for stage_name, expected_cmd in PIPELINE_STAGES:
+    for stage_name, expected_cmd in expected_stages:
         entry = stages.get(stage_name)
         if entry is None:
             saw_non_pass = True
@@ -398,11 +605,24 @@ def run_campaign(
     resume: bool,
     run_fn: Optional[RunFn] = None,
     probe_fn: Optional[ProbeFn] = None,
+    input_bion: Optional[Path] = None,
+    exam_pack: Optional[Path] = None,
+    exam_pack_sha256: str = DEFAULT_EXAM_PACK_SHA256,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run or resume the Stage 4 campaign fail-closed, persisting state after every stage."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    pipeline_stages = build_pipeline_stages(
+        out_dir=out_dir,
+        input_bion=input_bion,
+        exam_pack=exam_pack,
+        exam_pack_sha256=exam_pack_sha256,
+    )
     state_path = out_dir / "campaign_state.json"
-    completed = _load_resumed_completed(state_path, campaign_id, dry_run=dry_run) if resume else {}
+    completed = (
+        _load_resumed_completed(state_path, campaign_id, dry_run=dry_run, expected_stages=pipeline_stages)
+        if resume
+        else {}
+    )
 
     eff_run = run_fn if run_fn is not None else _default_run_fn
     if probe_fn is not None:
@@ -415,7 +635,7 @@ def run_campaign(
     stages_state: Dict[str, Dict[str, Any]] = {}
     overall_pass = True
 
-    for stage_name, cmd in PIPELINE_STAGES:
+    for stage_name, cmd in pipeline_stages:
         if stage_name in completed:
             prev = dict(completed[stage_name])
             prev["resumed"] = True
@@ -488,12 +708,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PR-STAGE4-05 fail-closed Stage 4 campaign orchestrator")
     parser.add_argument("--out-dir", required=True, help="Output directory strictly inside light_ai/build/")
     parser.add_argument("--campaign-id", default="stage4_default", help="Unique campaign identifier")
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Plan and verify gates without running training (live CLI requires injected probe_fn via Python API)",
-    )
+    parser.add_argument("--dry-run", action="store_true", help="Plan and verify gates without running training")
     parser.add_argument("--resume", action="store_true", help="Resume from existing campaign_state.json")
+    parser.add_argument("--input", dest="input_bion", default=None, help="Base .bion genome path for training_harness")
+    parser.add_argument("--exam-pack", default=None, help="Exam lesson pack path for teacher_exam")
+    parser.add_argument("--exam-pack-sha256", default=DEFAULT_EXAM_PACK_SHA256, help="Expected SHA-256 of exam pack")
+    parser.add_argument(
+        "--runtime-telemetry",
+        default=None,
+        help="Optional regular JSON file providing bg_starvation_ms and weight_norm for live probe",
+    )
     return parser.parse_args(argv)
 
 
@@ -505,11 +729,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stderr.write(f"stage4_campaign_runner: usage/jail error: {exc}\n")
         return EXIT_USAGE_ERROR
     try:
+        rt_path = Path(args.runtime_telemetry) if args.runtime_telemetry else None
+        live_probe: Optional[ProbeFn] = None
+        if not args.dry_run:
+            live_probe = lambda st: _default_live_probe(st, runtime_telemetry_path=rt_path)
         code, _ = run_campaign(
             out_dir=out_dir,
             campaign_id=args.campaign_id,
             dry_run=args.dry_run,
             resume=args.resume,
+            probe_fn=live_probe,
+            input_bion=Path(args.input_bion) if args.input_bion else None,
+            exam_pack=Path(args.exam_pack) if args.exam_pack else None,
+            exam_pack_sha256=args.exam_pack_sha256,
         )
         return code
     except (ValueError, OSError) as exc:

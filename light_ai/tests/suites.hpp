@@ -172,3 +172,6 @@ void test_schema_consolidation_gate( TestRun& t );
 void test_speech_tag_capture( TestRun& t );
 void test_bio_freeze_guards( TestRun& t );
 void test_alsa_drift_guard( TestRun& t );
+void test_nightly_sleep_fsm( TestRun& t );
+void test_teacher_attention_gate( TestRun& t );
+void test_bg_autonomy_guard( TestRun& t );

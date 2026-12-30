@@ -46,11 +46,19 @@ FORBIDDEN_ROOTS = (
 
 LIGHT_AI_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TIMEOUT_S = 600.0
-_DA_GATE_RE = re.compile(r"\bda_stdp_gate\s*[=:]\s*([+-]?\d+(?:\.\d+)?)")
+_DA_GATE_RE = re.compile(r"\bda_stdp_gate\s*[=:]\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
 _NON_FINITE_RE = re.compile(r"[:,\[=]\s*([+-]?(?:NaN|Infinity|Inf))(?=\s*[,}\]\n]|$)", re.IGNORECASE)
+_PS01_ARM_RE = re.compile(
+    r"^(Arm[ABC]):\s+pairs=(\d+)\s+r_in=([+-]?\d+(?:\.\d+)?)\s+r_out=([+-]?\d+(?:\.\d+)?)"
+    r"\s+delta=([+-]?\d+(?:\.\d+)?)\s+sep_rate=([+-]?\d+(?:\.\d+)?)"
+    r"\s+min_ca3=(\d+)\s+max_ca3_frac=([+-]?\d+(?:\.\d+)?)"
+    r"\s+nan_inf=(\d+)\s+pass=([01])$"
+)
+_PS01_REQUIRED_ARMS = frozenset(("ArmA", "ArmC", "ArmB"))
 
 GATE_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
-    ("pr_ps_01", "PR-PS-01 DG/CA3 & E/I Calibration", (str(LIGHT_AI_ROOT / "build" / "ps01_calib_bench"), "--json")),
+    ("pr_ps_01", "PR-PS-01 DG/CA3 & E/I Calibration",
+     (str(LIGHT_AI_ROOT / "build" / "ps01_calib_bench"), "--pairs", "64", "--scale-divisor", "16")),
     ("col8_ec_mem", "Col 8 EC_MEM Split-Stream Check", (str(LIGHT_AI_ROOT / "build" / "light_ai_tests"), "ec_split_and_frozen_core")),
     (
         "frozen_core_gate",
@@ -222,7 +230,32 @@ def _parse_gate_metrics(gate_id: str, stdout: str) -> Tuple[Optional[Dict[str, A
         return None, "frozen_core_gate: missing da_stdp_gate metric in stdout"
 
     if gate_id == "pr_ps_01":
-        return None, "pr_ps_01: missing JSON payload in stdout"
+        arms: Dict[str, Dict[str, Any]] = {}
+        for line in stdout.splitlines():
+            m = _PS01_ARM_RE.match(line.strip())
+            if not m:
+                continue
+            arm_name = m.group(1)
+            if arm_name in arms:
+                return None, f"pr_ps_01: duplicate arm line {arm_name} in stdout"
+            arm_data = {
+                "pairs": int(m.group(2)),
+                "r_in": float(m.group(3)),
+                "r_out": float(m.group(4)),
+                "delta": float(m.group(5)),
+                "sep_rate": float(m.group(6)),
+                "min_ca3": int(m.group(7)),
+                "max_ca3_frac": float(m.group(8)),
+                "nan_inf": int(m.group(9)),
+                "pass": int(m.group(10)),
+            }
+            if validate_finite_metrics(arm_data, f"pr_ps_01.{arm_name}"):
+                return None, f"pr_ps_01: non-finite metric in {arm_name}"
+            arms[arm_name] = arm_data
+        if set(arms.keys()) == _PS01_REQUIRED_ARMS:
+            all_ok = all(a["pairs"] > 0 and a["pass"] == 1 and a["nan_inf"] == 0 for a in arms.values())
+            return {"arms": arms, "verdict": "GO" if all_ok else "NO_GO"}, None
+        return None, "pr_ps_01: missing JSON or complete ArmA/ArmC/ArmB lines in stdout"
 
     return {}, None
 
@@ -252,7 +285,7 @@ def validate_gate_specific(gate_id: str, res: GateExecResult) -> List[str]:
                     errors.append(f"frozen_core_gate violated: da_stdp_gate={da_gate} != 0")
         elif gate_id == "pr_ps_01":
             verdict = res.metrics.get("verdict")
-            if verdict is not None and verdict != "GO":
+            if verdict != "GO":
                 errors.append(f"pr_ps_01 violated: verdict={verdict!r} != 'GO'")
     return errors
 

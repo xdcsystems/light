@@ -33,6 +33,12 @@ DEFAULT_MIN_NVME_FREE_GIB = 20.0
 DEFAULT_DURATION_SEC = 72 * 3600
 DEFAULT_POLL_INTERVAL_SEC = 10.0
 REPORT_FILE_MODE = 0o644
+MAX_REHEARSAL_HOURS = 6.0
+SECONDS_PER_HOUR = 3600.0
+SECONDS_PER_DAY = 86400.0
+BYTES_PER_GIB = float(1024 ** 3)
+DEFAULT_PROC_ROOT = "/proc"
+DEFAULT_SYS_ROOT = "/sys"
 
 
 @dataclass
@@ -75,6 +81,7 @@ class SoakSample:
     incident_count: int
     extra_floats: Dict[str, float] = field(default_factory=dict)
     incident_scan_error: Optional[str] = None
+    mem_available_mib: Optional[float] = None
 
 
 @dataclass
@@ -109,6 +116,11 @@ class SoakReport:
     peak_rt_p99_ms: float
     total_bion_crc32c_errors: int
     max_incident_count: int
+    mode: str = "dry_run"
+    rehearsal_only: bool = False
+    rehearsal_hours: Optional[float] = None
+    official_72h_pass_eligible: bool = False
+    min_mem_available_mib: Optional[float] = None
 
 
 def is_finite_number(val: object) -> bool:
@@ -241,6 +253,250 @@ def default_nvme_free_gib(path: str) -> float:
         return -1.0
 
 
+def validate_rehearsal_hours(raw_hours: object) -> float:
+    """Validate bounded rehearsal window: strictly 0 < H <= 6.0 hours."""
+    if not is_finite_number(raw_hours):
+        raise ValueError(f"rehearsal_hours must be finite, got {raw_hours!r}")
+    hours = float(raw_hours)  # type: ignore[arg-type]
+    if hours <= 0.0 or hours > MAX_REHEARSAL_HOURS:
+        raise ValueError(
+            f"rehearsal_hours must satisfy 0 < H <= {MAX_REHEARSAL_HOURS:.1f}, got {hours!r}"
+        )
+    return hours
+
+
+def read_meminfo_mib(proc_root: str = DEFAULT_PROC_ROOT) -> Tuple[float, float]:
+    """Read (ram_used_mib, mem_available_mib) from /proc/meminfo (fail-closed)."""
+    meminfo_path = os.path.join(proc_root, "meminfo")
+    with open(meminfo_path, "r", encoding="ascii") as fh:
+        lines = fh.readlines()
+    total_kib: Optional[int] = None
+    avail_kib: Optional[int] = None
+    for line in lines:
+        if line.startswith("MemTotal:") or line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) < 2 or (len(parts) >= 3 and parts[2] != "kB"):
+                raise ValueError(f"malformed meminfo line: {line.strip()!r}")
+            val = int(parts[1])
+            if val < 0:
+                raise ValueError(f"negative meminfo value: {line.strip()!r}")
+            if line.startswith("MemTotal:"):
+                total_kib = val
+            else:
+                avail_kib = val
+    if total_kib is None or avail_kib is None or total_kib <= 0:
+        raise ValueError("meminfo missing valid MemTotal/MemAvailable")
+    if avail_kib > total_kib:
+        raise ValueError(f"meminfo MemAvailable ({avail_kib}) > MemTotal ({total_kib})")
+    return float(total_kib - avail_kib) / 1024.0, float(avail_kib) / 1024.0
+
+
+def read_max_thermal_temp_c(sys_root: str = DEFAULT_SYS_ROOT) -> float:
+    """Read max SoC temperature in Celsius across /sys/class/thermal/thermal_zone*/temp."""
+    thermal_dir = os.path.join(sys_root, "class", "thermal")
+    if not os.path.isdir(thermal_dir):
+        raise ValueError(f"thermal directory missing: {thermal_dir}")
+    entries = sorted(os.listdir(thermal_dir))
+    temps_c: List[float] = []
+    for name in entries:
+        if not name.startswith("thermal_zone"):
+            continue
+        temp_path = os.path.join(thermal_dir, name, "temp")
+        if not os.path.exists(temp_path):
+            continue
+        try:
+            with open(temp_path, "r", encoding="ascii") as fh:
+                raw = fh.read().strip()
+        except OSError:
+            continue
+        if not raw:
+            raise ValueError(f"empty thermal reading in {temp_path}")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite thermal reading in {temp_path}: {raw!r}")
+        temps_c.append(val / 1000.0)
+    if not temps_c:
+        raise ValueError(f"no readable thermal_zone*/temp under {thermal_dir}")
+    return max(temps_c)
+
+
+def read_pid_write_bytes(pid: int, proc_root: str = DEFAULT_PROC_ROOT) -> int:
+    """Read cumulative write_bytes from /proc/<pid>/io (fail-closed)."""
+    if not is_strict_int(pid) or pid <= 0:
+        raise ValueError(f"invalid PID for io read: {pid!r}")
+    io_path = os.path.join(proc_root, str(pid), "io")
+    with open(io_path, "r", encoding="ascii") as fh:
+        for line in fh:
+            if line.startswith("write_bytes:"):
+                parts = line.split()
+                if len(parts) != 2:
+                    raise ValueError(f"malformed write_bytes line in {io_path}")
+                val = int(parts[1])
+                if val < 0:
+                    raise ValueError(f"negative write_bytes in {io_path}: {val}")
+                return val
+    raise ValueError(f"write_bytes key missing in {io_path}")
+
+
+def read_telemetry_file(telemetry_path: str) -> Tuple[int, float]:
+    """Read (bion_crc32c_errors, rt_p99_ms) from a regular non-symlink JSON file."""
+    if not telemetry_path:
+        raise ValueError("telemetry_path must be non-empty")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(telemetry_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"telemetry_path is not a regular file: {telemetry_path}")
+        chunks: List[bytes] = []
+        total_read = 0
+        max_telemetry_bytes = 1048576
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_telemetry_bytes:
+                raise ValueError(f"telemetry file exceeds {max_telemetry_bytes} byte limit")
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+    def _reject_const(tok: str) -> object:
+        raise ValueError(f"non-finite JSON constant in telemetry: {tok}")
+
+    data = json.loads(raw, parse_constant=_reject_const)
+    if not isinstance(data, dict):
+        raise ValueError("telemetry JSON root must be an object")
+    if "bion_crc32c_errors" not in data or "rt_p99_ms" not in data:
+        raise ValueError("telemetry JSON missing bion_crc32c_errors or rt_p99_ms")
+    crc_errs = data["bion_crc32c_errors"]
+    rt_p99 = data["rt_p99_ms"]
+    if not is_strict_int(crc_errs) or crc_errs < 0:
+        raise ValueError(f"invalid bion_crc32c_errors: {crc_errs!r}")
+    if not is_finite_number(rt_p99) or float(rt_p99) < 0.0:
+        raise ValueError(f"invalid rt_p99_ms: {rt_p99!r}")
+    return crc_errs, float(rt_p99)
+
+
+def default_pid_alive(pid: int) -> bool:
+    """Return True iff pid exists according to os.kill(pid, 0)."""
+    if not is_strict_int(pid) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class LinuxTelemetrySampler:
+    """Read-only Linux/CoolPi telemetry sampler with full DI for deterministic tests."""
+
+    def __init__(
+        self,
+        *,
+        proc_root: str = DEFAULT_PROC_ROOT,
+        sys_root: str = DEFAULT_SYS_ROOT,
+        incident_dir: Optional[str] = None,
+        telemetry_path: Optional[str] = None,
+        meminfo_fn: Optional[Callable[[], Tuple[float, float]]] = None,
+        temp_fn: Optional[Callable[[], float]] = None,
+        io_bytes_fn: Optional[Callable[[int], int]] = None,
+        crc_fn: Optional[Callable[[], int]] = None,
+        rt_p99_fn: Optional[Callable[[], float]] = None,
+        pid_alive_fn: Optional[Callable[[int], bool]] = None,
+        incident_fn: Optional[Callable[[], Tuple[int, Optional[str]]]] = None,
+        mono_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._proc_root = proc_root
+        self._sys_root = sys_root
+        self._incident_dir = incident_dir
+        self._telemetry_path = telemetry_path
+        self._meminfo_fn = meminfo_fn or (lambda: read_meminfo_mib(self._proc_root))
+        self._temp_fn = temp_fn or (lambda: read_max_thermal_temp_c(self._sys_root))
+        self._io_bytes_fn = io_bytes_fn or (lambda p: read_pid_write_bytes(p, self._proc_root))
+        self._crc_fn = crc_fn
+        self._rt_p99_fn = rt_p99_fn
+        self._pid_alive_fn = pid_alive_fn or default_pid_alive
+        self._incident_fn = incident_fn
+        self._mono_fn = mono_fn
+        self._prev_ts_mono: Optional[float] = None
+        self._prev_write_bytes: Dict[int, int] = {}
+
+    def _read_crc_and_rt(self) -> Tuple[int, float]:
+        if self._crc_fn is not None and self._rt_p99_fn is not None:
+            return self._crc_fn(), self._rt_p99_fn()
+        if not self._telemetry_path:
+            raise ValueError("telemetry_path is required when crc_fn/rt_p99_fn are not injected")
+        file_crc, file_rt = read_telemetry_file(self._telemetry_path)
+        crc = self._crc_fn() if self._crc_fn is not None else file_crc
+        rt_p99 = self._rt_p99_fn() if self._rt_p99_fn is not None else file_rt
+        return crc, rt_p99
+
+    def _read_incidents(self) -> Tuple[int, Optional[str]]:
+        if self._incident_fn is not None:
+            return self._incident_fn()
+        if not self._incident_dir:
+            return 0, "incident_dir is not configured"
+        return count_incidents_recursive(self._incident_dir)
+
+    def __call__(self, pids: List[int]) -> SoakSample:
+        now_mono = self._mono_fn()
+        alive_pids = [p for p in pids if self._pid_alive_fn(p)]
+        ram_used_mib, mem_avail_mib = self._meminfo_fn()
+        temp_c = self._temp_fn()
+
+        curr_bytes: Dict[int, int] = {}
+        still_alive: List[int] = []
+        for p in alive_pids:
+            try:
+                curr_bytes[p] = self._io_bytes_fn(p)
+                still_alive.append(p)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        alive_pids = still_alive
+
+        if self._prev_ts_mono is None:
+            nvme_gib_day = 0.0
+        else:
+            dt = now_mono - self._prev_ts_mono
+            if not is_finite_number(dt) or dt <= 0.0:
+                nvme_gib_day = math.nan
+            else:
+                total_delta = 0
+                for p, cur_val in curr_bytes.items():
+                    prev_val = self._prev_write_bytes.get(p)
+                    if prev_val is not None:
+                        if cur_val < prev_val:
+                            raise ValueError(
+                                f"write_bytes regressed for PID {p}: {cur_val} < {prev_val}"
+                            )
+                        total_delta += cur_val - prev_val
+                nvme_gib_day = (float(total_delta) / BYTES_PER_GIB) * (SECONDS_PER_DAY / dt)
+
+        crc_errs, rt_p99_ms = self._read_crc_and_rt()
+        inc_count, inc_err = self._read_incidents()
+        self._prev_ts_mono = now_mono
+        self._prev_write_bytes = curr_bytes
+        return SoakSample(
+            ts_mono_sec=now_mono,
+            observed_pids=list(pids),
+            alive_pids=alive_pids,
+            ram_used_mib=ram_used_mib,
+            temp_c=temp_c,
+            nvme_written_gib_day=nvme_gib_day,
+            bion_crc32c_errors=crc_errs,
+            rt_p99_ms=rt_p99_ms,
+            incident_count=inc_count,
+            incident_scan_error=inc_err,
+            mem_available_mib=mem_avail_mib,
+        )
+
+
 def run_preflight(
     cfg: PreflightConfig,
     unit_state_fn: Callable[[str], str] = default_systemd_unit_state,
@@ -326,6 +582,10 @@ def evaluate_sample(sample: SoakSample, inv: SoakInvariants) -> List[str]:
         ("nvme_written_gib_day", sample.nvme_written_gib_day),
         ("rt_p99_ms", sample.rt_p99_ms),
     ]
+    if sample.mem_available_mib is not None:
+        numeric_checks.append(("mem_available_mib", sample.mem_available_mib))
+        if is_finite_number(sample.mem_available_mib) and sample.mem_available_mib < 0.0:
+            breaches.append(f"negative sentinel in mem_available_mib: {sample.mem_available_mib:.2f}")
     for key, val in sample.extra_floats.items():
         numeric_checks.append((f"extra.{key}", val))
     for name, val in numeric_checks:
@@ -566,10 +826,24 @@ def run_soak_loop(
     dry_run: bool = False,
     mono_fn: Callable[[], float] = time.monotonic,
     epoch_fn: Callable[[], float] = time.time,
+    rehearsal_hours: Optional[float] = None,
 ) -> SoakReport:
     """Execute the event-driven soak monitoring loop (zero time.sleep calls)."""
     started_epoch = epoch_fn()
     validated_pids = validate_observed_pids(observed_pids)
+    rehearsal_val: Optional[float] = None
+    if rehearsal_hours is not None:
+        if dry_run:
+            raise ValueError("rehearsal_hours cannot be combined with dry_run")
+        rehearsal_val = validate_rehearsal_hours(rehearsal_hours)
+    mode = "dry_run" if dry_run else ("rehearsal" if rehearsal_val is not None else "live_72h")
+    rehearsal_only = rehearsal_val is not None
+    official_72h_eligible = (
+        (not dry_run)
+        and (not rehearsal_only)
+        and is_finite_number(duration_sec)
+        and (float(duration_sec) >= float(DEFAULT_DURATION_SEC))
+    )
     if not preflight.ok:
         return SoakReport(
             schema_version="ac_soak_300k_72h_v1",
@@ -588,6 +862,11 @@ def run_soak_loop(
             peak_rt_p99_ms=0.0,
             total_bion_crc32c_errors=0,
             max_incident_count=0,
+            mode=mode,
+            rehearsal_only=rehearsal_only,
+            rehearsal_hours=rehearsal_val,
+            official_72h_pass_eligible=False,
+            min_mem_available_mib=None,
         )
 
     if dry_run:
@@ -608,9 +887,15 @@ def run_soak_loop(
             peak_rt_p99_ms=0.0,
             total_bion_crc32c_errors=0,
             max_incident_count=0,
+            mode="dry_run",
+            rehearsal_only=False,
+            rehearsal_hours=None,
+            official_72h_pass_eligible=False,
+            min_mem_available_mib=None,
         )
 
     start_mono = mono_fn()
+    last_mono = start_mono
     deadline_mono = start_mono + max(0.0, duration_sec)
     samples_collected = 0
     all_breaches: List[str] = []
@@ -620,6 +905,7 @@ def run_soak_loop(
     peak_rt = 0.0
     total_crc = 0
     max_incidents = 0
+    min_mem_avail: Optional[float] = None
     stop_reason = "completed"
 
     while True:
@@ -627,10 +913,22 @@ def run_soak_loop(
             stop_reason = "signal_interrupted"
             break
 
-        sample = sample_fn(list(validated_pids))
+        try:
+            sample = sample_fn(list(validated_pids))
+        except (OSError, ValueError, RuntimeError) as exc:
+            all_breaches.append(f"telemetry_read_failed: {exc}")
+            stop_reason = "telemetry_error"
+            break
         samples_collected += 1
         if is_finite_number(sample.ram_used_mib) and sample.ram_used_mib >= 0.0:
             peak_ram = max(peak_ram, float(sample.ram_used_mib))
+        if (
+            sample.mem_available_mib is not None
+            and is_finite_number(sample.mem_available_mib)
+            and float(sample.mem_available_mib) >= 0.0
+        ):
+            avail_f = float(sample.mem_available_mib)
+            min_mem_avail = avail_f if min_mem_avail is None else min(min_mem_avail, avail_f)
         if is_finite_number(sample.temp_c):
             peak_temp = max(peak_temp, float(sample.temp_c))
         if is_finite_number(sample.nvme_written_gib_day) and sample.nvme_written_gib_day >= 0.0:
@@ -657,6 +955,7 @@ def run_soak_loop(
             break
 
         now_mono = mono_fn()
+        last_mono = now_mono
         remaining = deadline_mono - now_mono
         if remaining <= 0.0:
             stop_reason = "completed"
@@ -672,6 +971,16 @@ def run_soak_loop(
         verdict = "FAIL"
     elif stop_reason == "signal_interrupted":
         verdict = "INTERRUPTED"
+
+    elapsed_mono_sec = last_mono - start_mono
+    official_72h_pass_eligible_final = (
+        official_72h_eligible
+        and verdict == "PASS"
+        and stop_reason == "completed"
+        and samples_collected >= 1
+        and is_finite_number(elapsed_mono_sec)
+        and elapsed_mono_sec >= float(DEFAULT_DURATION_SEC)
+    )
 
     return SoakReport(
         schema_version="ac_soak_300k_72h_v1",
@@ -690,6 +999,11 @@ def run_soak_loop(
         peak_rt_p99_ms=peak_rt,
         total_bion_crc32c_errors=total_crc,
         max_incident_count=max_incidents,
+        mode=mode,
+        rehearsal_only=rehearsal_only,
+        rehearsal_hours=rehearsal_val,
+        official_72h_pass_eligible=official_72h_pass_eligible_final,
+        min_mem_available_mib=min_mem_avail,
     )
 
 
@@ -737,6 +1051,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Required comma-separated or repeated target PIDs to monitor",
     )
     parser.add_argument("--dry-run", action="store_true", help="Run preflight only")
+    parser.add_argument("--live", action="store_true", help="Run live 72h board soak")
+    parser.add_argument(
+        "--rehearsal-hours",
+        type=float,
+        default=None,
+        help="Bounded live rehearsal mode (0 < H <= 6.0; rehearsal_only=true, not 72h eligible)",
+    )
     parser.add_argument(
         "--report",
         required=True,
@@ -756,14 +1077,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--duration-sec",
         type=float,
-        default=float(DEFAULT_DURATION_SEC),
-        help="Target soak duration in seconds (default: 72h)",
+        default=None,
+        help="Target soak duration in seconds (default: 72h; forbidden with --rehearsal-hours)",
     )
     parser.add_argument(
         "--poll-sec",
         type=float,
         default=DEFAULT_POLL_INTERVAL_SEC,
         help="Polling interval in seconds",
+    )
+    parser.add_argument("--proc-root", default=DEFAULT_PROC_ROOT, help="Linux /proc root path")
+    parser.add_argument("--sys-root", default=DEFAULT_SYS_ROOT, help="Linux /sys root path")
+    parser.add_argument(
+        "--telemetry-json",
+        default=None,
+        help="Regular JSON file with bion_crc32c_errors and rt_p99_ms (required for live/rehearsal)",
+    )
+    parser.add_argument(
+        "--incident-dir",
+        default=None,
+        help="Incident directory scanned recursively with lstat (required for live/rehearsal)",
     )
     return parser
 
@@ -777,9 +1110,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"soak_72h_ac300k: invalid --pids: {exc}", file=sys.stderr)
         return 2
 
-    if not is_finite_number(args.duration_sec) or args.duration_sec <= 0.0:
+    modes_selected = int(bool(args.dry_run)) + int(bool(args.live)) + int(args.rehearsal_hours is not None)
+    if modes_selected != 1:
         print(
-            f"soak_72h_ac300k: --duration-sec must be finite and > 0, got {args.duration_sec!r}",
+            "soak_72h_ac300k: specify exactly one mode: --dry-run, --rehearsal-hours H, or --live",
+            file=sys.stderr,
+        )
+        return 2
+
+    rehearsal_hours: Optional[float] = None
+    if args.rehearsal_hours is not None:
+        if args.duration_sec is not None:
+            print(
+                "soak_72h_ac300k: --duration-sec cannot be combined with --rehearsal-hours",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            rehearsal_hours = validate_rehearsal_hours(args.rehearsal_hours)
+        except ValueError as exc:
+            print(f"soak_72h_ac300k: invalid --rehearsal-hours: {exc}", file=sys.stderr)
+            return 2
+        effective_duration_sec = rehearsal_hours * SECONDS_PER_HOUR
+    else:
+        effective_duration_sec = (
+            float(DEFAULT_DURATION_SEC) if args.duration_sec is None else args.duration_sec
+        )
+
+    if not is_finite_number(effective_duration_sec) or effective_duration_sec <= 0.0:
+        print(
+            f"soak_72h_ac300k: --duration-sec must be finite and > 0, got {effective_duration_sec!r}",
             file=sys.stderr,
         )
         return 2
@@ -797,10 +1157,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 2
 
-    if not args.dry_run:
+    if not args.dry_run and (not args.telemetry_json or not args.incident_dir):
         print(
-            "soak_72h_ac300k: live 72h soak execution requires explicit board runner wiring; "
-            "use --dry-run for preflight verification.",
+            "soak_72h_ac300k: --telemetry-json and --incident-dir are required for --rehearsal-hours/--live",
             file=sys.stderr,
         )
         return 2
@@ -809,22 +1168,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_nvme_free_gib=args.min_nvme_free_gib,
         nvme_path=args.nvme_path,
     )
-    preflight = run_preflight(cfg)
+    preflight = run_preflight(
+        cfg,
+        voice_curiosity_fn=lambda tok: default_voice_has_curiosity(tok, proc_root=args.proc_root),
+    )
+    sampler = LinuxTelemetrySampler(
+        proc_root=args.proc_root,
+        sys_root=args.sys_root,
+        incident_dir=args.incident_dir,
+        telemetry_path=args.telemetry_json,
+    )
     stop_event = threading.Event()
     prev = install_signal_handlers(stop_event)
     try:
         report = run_soak_loop(
             observed_pids=pids,
-            sample_fn=lambda p: SoakSample(0.0, list(p), list(p), 0.0, 0.0, 0.0, 0, 0.0, 0),
+            sample_fn=sampler,
             invariants=SoakInvariants(),
             preflight=preflight,
             stop_event=stop_event,
-            duration_sec=args.duration_sec,
+            duration_sec=effective_duration_sec,
             poll_interval_sec=args.poll_sec,
-            dry_run=True,
+            dry_run=args.dry_run,
+            rehearsal_hours=rehearsal_hours,
         )
         write_report_atomic(args.report, asdict(report))
-        return 0 if report.verdict == "DRY_RUN_PASS" else 1
+        return 0 if report.verdict in ("DRY_RUN_PASS", "PASS") else 1
     finally:
         restore_signal_handlers(prev)
 

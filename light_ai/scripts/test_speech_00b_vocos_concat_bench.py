@@ -870,5 +870,240 @@ class TestExperimentBCriterionV2(unittest.TestCase):
         self.assertIs(BENCH.require_distinct_measurements, BENCH._require_distinct_measurements)
 
 
+
+class TestCtcForcedChoice(unittest.TestCase):
+    VOCAB = ["<pad>", "\u0430", "\u0431", "\u0432", "\u0434", "\u0437", "\u043c", "\u043e", "\u0442", "\u043d", "\u0441"]
+    BAZA, VAZA = "\u0431\u0430\u0437\u0430", "\u0432\u0430\u0437\u0430"
+    DOM, TOM, ANNA = "\u0434\u043e\u043c", "\u0442\u043e\u043c", "\u0430\u043d\u043d\u0430"
+
+    def _sharp_logits(self, seq_tokens: list[str], high: float = 8.0) -> np.ndarray:
+        idx = {tok: i for i, tok in enumerate(self.VOCAB)}
+        arr = np.full((len(seq_tokens), len(self.VOCAB)), -2.0, dtype=np.float64)
+        for t, tok in enumerate(seq_tokens):
+            arr[t, idx[tok]] = high
+        return arr
+
+    def test_minimal_pairs_baza_vaza_and_dom_tom(self) -> None:
+        tm = BENCH._build_ctc_vocab_map(self.VOCAB, 0, len(self.VOCAB))
+        cands = [self.BAZA, self.VAZA, self.DOM, self.TOM]
+        samples = [
+            (self.BAZA, ["<pad>", "\u0431", "\u0430", "\u0437", "\u0430", "<pad>"]),
+            (self.VAZA, ["\u0432", "<pad>", "\u0430", "\u0437", "\u0430"]),
+            (self.DOM, ["\u0434", "\u0434", "\u043e", "<pad>", "\u043c"]),
+            (self.TOM, ["\u0442", "\u043e", "\u043c", "<pad>"]),
+        ]
+        preds = []
+        for exp_w, seq in samples:
+            r_raw = BENCH.ctc_forced_choice_utterance(self._sharp_logits(seq), cands, tm, 0, "raw")
+            r_norm = BENCH.ctc_forced_choice_utterance(self._sharp_logits(seq), cands, tm, 0, "length_norm")
+            self.assertEqual((r_raw["predicted"], r_norm["predicted"]), (exp_w, exp_w))
+            self.assertGreater(r_raw["margin"], 5.0)
+            preds.append(r_raw["predicted"])
+        st = BENCH.compute_ctc_confusion_and_pairs([s[0] for s in samples], preds, [(self.BAZA, self.VAZA), (self.DOM, self.TOM)])
+        self.assertEqual((st["accuracy"], len(st["minimal_pairs"]), st["minimal_pairs"][0]["confusions"]), (1.0, 2, 0))
+
+    def test_repeated_chars_ctc_exact_probability(self) -> None:
+        import itertools
+        lp = BENCH.ctc_log_softmax(np.random.default_rng(12604).normal(size=(4, 3)))
+        target = (1, 1)
+        exact_ll = BENCH.ctc_forward_log_likelihood(lp, target, blank_id=0)
+        tot = 0.0
+        for path in itertools.product(range(3), repeat=4):
+            out, prev = [], None
+            for p in path:
+                if p != prev:
+                    if p != 0:
+                        out.append(p)
+                    prev = p
+            if tuple(out) == target:
+                tot += math.exp(sum(lp[t, path[t]] for t in range(4)))
+        self.assertAlmostEqual(exact_ll, math.log(tot), places=10)
+        self.assertEqual(BENCH.ctc_forward_log_likelihood(lp[:2], target, blank_id=0), -math.inf)
+        tm = BENCH._build_ctc_vocab_map(self.VOCAB, 0, len(self.VOCAB))
+        t_anna = BENCH._tokenize_ctc_word(self.ANNA, tm)
+        lp_no = BENCH.ctc_log_softmax(self._sharp_logits(["\u0430", "\u043d", "\u043d", "\u0430"]))
+        lp_yes = BENCH.ctc_log_softmax(self._sharp_logits(["\u0430", "\u043d", "<pad>", "\u043d", "\u0430"]))
+        ll_no = BENCH.ctc_forward_log_likelihood(lp_no, t_anna, 0)
+        ll_yes = BENCH.ctc_forward_log_likelihood(lp_yes, t_anna, 0)
+        self.assertGreater(ll_yes, ll_no + 5.0)
+
+    def test_fail_closed_invalid_inputs(self) -> None:
+        tm = BENCH._build_ctc_vocab_map(self.VOCAB, 0, len(self.VOCAB))
+        good = self._sharp_logits(["\u0434", "\u043e", "\u043c"])
+        bad_nan = good.copy()
+        bad_nan[0, 0] = float("nan")
+        for fn in (
+            lambda: BENCH._build_ctc_vocab_map([], 0, 0),
+            lambda: BENCH._build_ctc_vocab_map(["<pad>", "\u0430", "\u0430"], 0, 3),
+            lambda: BENCH._build_ctc_vocab_map(self.VOCAB, 99, len(self.VOCAB)),
+            lambda: BENCH._build_ctc_vocab_map(self.VOCAB, True, len(self.VOCAB)),
+            lambda: BENCH.ctc_forced_choice_utterance(good, [], tm, 0),
+            lambda: BENCH.ctc_forced_choice_utterance(good, [self.DOM, self.DOM], tm, 0),
+            lambda: BENCH.ctc_forced_choice_utterance(bad_nan, [self.DOM, self.TOM], tm, 0),
+            lambda: BENCH._tokenize_ctc_word("\u044f", tm),
+            lambda: BENCH.ctc_forced_choice_utterance(self._sharp_logits(["\u0430"]), [self.BAZA, self.VAZA], tm, 0),
+        ):
+            with self.assertRaises(BENCH.BenchError):
+                fn()
+
+    def test_dual_model_and_whole_ref_90pct_invalid_gate(self) -> None:
+        pool = [self.BAZA, self.VAZA, self.DOM, self.TOM]
+        seq_m = {
+            self.BAZA: ["\u0431", "\u0430", "\u0437", "\u0430"], self.VAZA: ["\u0432", "\u0430", "\u0437", "\u0430"],
+            self.DOM: ["\u0434", "\u043e", "\u043c"], self.TOM: ["\u0442", "\u043e", "\u043c"],
+        }
+        du = BENCH.UnitSpec(Path("a.wav"), 0, 12, False)
+        specs = [BENCH.WordSpec(f"w{i:02d}", Path(f"r{i}.wav"), (du,), word_ru=pool[i % 4]) for i in range(10)]
+
+        def _mk(mid: str, wrong_wr: int) -> dict:
+            lm = {
+                m: {w.word_id: self._sharp_logits(seq_m[pool[(i + 1) % 4] if (m == "whole_ref" and i < wrong_wr) else w.word_ru]).tolist()
+                    for i, w in enumerate(specs)}
+                for m in BENCH.ASR_RESPONSE_MODES
+            }
+            return {
+                "model_id": mid, "license": "apache-2.0", "model_sha256": "a" * 64,
+                "blank_id": 0, "vocab": self.VOCAB, "dictionary": pool, "logits": lm,
+            }
+
+        r_bad = BENCH._evaluate_ctc_forced_choice_payload({
+            "score_mode": "raw", "minimal_pairs": [[self.BAZA, self.VAZA], [self.DOM, self.TOM]],
+            "models": [_mk("bond005/wav2vec2-large-ru-golos", 2), _mk("jonatasgrosman/wav2vec2-large-xlsr-53-russian", 0)],
+        }, specs)
+        self.assertFalse(r_bad["measurer_valid"])
+        self.assertEqual((r_bad["models"][0]["verdict"], r_bad["models"][1]["verdict"]), ("INVALID", "VALID"))
+        r_ok = BENCH._evaluate_ctc_forced_choice_payload({
+            "score_mode": "raw",
+            "models": [_mk("bond005/wav2vec2-large-ru-golos", 1), _mk("jonatasgrosman/wav2vec2-large-xlsr-53-russian", 0)],
+        }, specs)
+        self.assertTrue(r_ok["measurer_valid"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pcm = BENCH._synth_voiced_24k(150.0, 24 * BENCH.HOP_LENGTH, take=0)
+            BENCH.write_pcm16_wav_24k(root / "ref0.wav", pcm)
+            BENCH.write_pcm16_wav_24k(root / "donor0.wav", BENCH._synth_voiced_24k(150.0, 24 * BENCH.HOP_LENGTH, take=1))
+            mf = root / "m.json"
+            units = [
+                {"source_wav": "ref0.wav", "start_frame": 0, "end_frame": 12},
+                {"source_wav": "donor0.wav", "start_frame": 12, "end_frame": 24},
+            ]
+            mf.write_text(json.dumps({"words": [
+                {"word_id": "w00", "word_ru": self.BAZA, "ref_wav": "ref0.wav", "units": units}
+            ]}), encoding="utf-8")
+            rep = BENCH.run_benchmark(
+                mf, vocoder_fn=lambda mel: pcm[:mel.shape[1] * BENCH.HOP_LENGTH],
+                pesq_fn=lambda _r, _d: 3.5, min_words=1, ctc_forced_choice={"models": [{}]},
+                ctc_evaluator_fn=lambda _p, _w: {"measurer_valid": False, "models": []},
+            )
+            self.assertFalse(rep["whole_ref_valid"])
+            for mode in BENCH.CONCAT_MODES:
+                m = rep["modes"][mode]
+                self.assertEqual((m["verdict"], m["invalid_reason"], m["kill_attribution"]),
+                                 ("INVALID", "ctc_measurer_whole_ref_below_90pct", None))
+
+    def test_cli_ctc_forced_choice_json_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pcm = BENCH._synth_voiced_24k(150.0, 24 * BENCH.HOP_LENGTH, take=0)
+            BENCH.write_pcm16_wav_24k(root / "r.wav", pcm)
+            BENCH.write_pcm16_wav_24k(root / "d.wav", BENCH._synth_voiced_24k(150.0, 24 * BENCH.HOP_LENGTH, take=1))
+            mf = root / "ok.json"
+            units = [
+                {"source_wav": "r.wav", "start_frame": 0, "end_frame": 12},
+                {"source_wav": "d.wav", "start_frame": 12, "end_frame": 24},
+            ]
+            mf.write_text(json.dumps({"words": [
+                {"word_id": "w0", "word_ru": self.BAZA, "ref_wav": "r.wav", "units": units}
+            ]}), encoding="utf-8")
+            bad_ctc = root / "bad_ctc.json"
+            bad_ctc.write_text(json.dumps({"models": []}), encoding="utf-8")
+            buf = io.StringIO()
+            parsed = BENCH.parse_manifest(mf, min_words=1)
+            with mock.patch.object(BENCH, "parse_manifest", return_value=parsed), mock.patch.object(sys, "stderr", buf):
+                rc = BENCH.main([
+                    str(mf), "--out-json", str(root / "out.json"),
+                    "--vocos-onnx", str(root / "missing.onnx"), "--ctc-forced-choice-json", str(bad_ctc),
+                ])
+            self.assertEqual(rc, 2)
+            self.assertIn("ctc_forced_choice", buf.getvalue())
+
+
+class TestCtcForcedChoiceFix1(unittest.TestCase):
+    def test_vocab_with_both_e_and_yo_and_v_mismatch_and_strict_json_margin(self) -> None:
+        import speech_00b_vocos_concat_bench as bench
+        vocab = ["<pad>", "\u0435", "\u0451", "\u0434", "\u043e", "\u043c", "\u043b", "\u0441"]
+        tmap = bench._build_ctc_vocab_map(vocab, 0, len(vocab))
+        self.assertIn("\u0435", tmap)
+        self.assertIn("\u0451", tmap)
+
+        # Short T=3 frames: word "dom" (len 3) fits, word "domdom" (len 6) is -inf -> margin must be JSON-safe None
+        logits = np.full((3, len(vocab)), -5.0, dtype=np.float64)
+        logits[0, tmap["\u0434"]] = 5.0
+        logits[1, tmap["\u043e"]] = 5.0
+        logits[2, tmap["\u043c"]] = 5.0
+        res = bench.ctc_forced_choice_utterance(
+            logits, ["\u0434\u043e\u043c", "\u0434\u043e\u043c\u0434\u043e\u043c"], tmap, 0, expected_num_classes=len(vocab)
+        )
+        self.assertIsNone(res["margin"])
+        self.assertTrue(res["second_best_infeasible"])
+        dumped = json.dumps({"margin": res["margin"], "second_best_infeasible": res["second_best_infeasible"]}, allow_nan=False)
+        self.assertIn('"margin": null', dumped)
+
+        # V != len(vocab) must fail closed
+        bad_v = np.zeros((4, len(vocab) + 1), dtype=np.float64)
+        with self.assertRaises(bench.BenchError):
+            bench.ctc_forced_choice_utterance(
+                bad_v, ["\u0434\u043e\u043c", "\u043b\u0435\u0441"], tmap, 0, expected_num_classes=len(vocab)
+            )
+
+    def test_license_whisper_malformed_logits_and_minimal_pairs_fail_closed(self) -> None:
+        import types
+        import speech_00b_vocos_concat_bench as bench
+        vocab = ["<pad>", "\u0434", "\u043e", "\u043c", "\u0442"]
+        words = [
+            types.SimpleNamespace(word_id="w0", word_ru="\u0434\u043e\u043c"),
+            types.SimpleNamespace(word_id="w1", word_ru="\u0442\u043e\u043c"),
+        ]
+        good_mat = np.zeros((5, len(vocab)), dtype=np.float64).tolist()
+        good_logits = {m: {"w0": good_mat, "w1": good_mat} for m in bench.ASR_RESPONSE_MODES}
+        base_spec = {
+            "model_id": "bond005/wav2vec2-large-ru-golos",
+            "license": "apache-2.0",
+            "vocab": vocab,
+            "blank_id": 0,
+            "dictionary": ["\u0434\u043e\u043c", "\u0442\u043e\u043c"],
+            "logits": good_logits,
+        }
+        # Strict JSON serialization on model output must succeed with allow_nan=False
+        short_mat = np.zeros((3, len(vocab)), dtype=np.float64).tolist()
+        short_logits = {m: {"w0": short_mat, "w1": short_mat} for m in bench.ASR_RESPONSE_MODES}
+        rep_short = bench.evaluate_ctc_forced_choice_model(
+            dict(base_spec, dictionary=["\u0434\u043e\u043c", "\u0442\u043e\u043c", "\u0434\u043e\u043c\u0434\u043e\u043c"], logits=short_logits),
+            words,
+        )
+        json.dumps(rep_short, allow_nan=False)
+        # Whisper forbidden
+        sp_w = dict(base_spec, model_id="openai/whisper-small")
+        with self.assertRaises(bench.BenchError):
+            bench.evaluate_ctc_forced_choice_model(sp_w, words)
+        # Non-apache license forbidden
+        sp_l = dict(base_spec, license="cc-by-sa-3.0")
+        with self.assertRaises(bench.BenchError):
+            bench.evaluate_ctc_forced_choice_model(sp_l, words)
+        # Ragged/bool logits raise BenchError (not ValueError/TypeError)
+        bad_logits = {m: {"w0": [[1.0, 2.0], [1.0]], "w1": good_mat} for m in bench.ASR_RESPONSE_MODES}
+        with self.assertRaises(bench.BenchError):
+            bench.evaluate_ctc_forced_choice_model(dict(base_spec, logits=bad_logits), words)
+        bool_logits = {m: {"w0": [[True, False, True, False, True]] * 4, "w1": good_mat} for m in bench.ASR_RESPONSE_MODES}
+        with self.assertRaises(bench.BenchError):
+            bench.evaluate_ctc_forced_choice_model(dict(base_spec, logits=bool_logits), words)
+        # Invalid minimal_pairs raises BenchError
+        with self.assertRaises(bench.BenchError):
+            bench.compute_ctc_confusion_and_pairs(["\u0434\u043e\u043c"], ["\u0434\u043e\u043c"], minimal_pairs=123)  # type: ignore[arg-type]
+        with self.assertRaises(bench.BenchError):
+            bench.compute_ctc_confusion_and_pairs(["\u0434\u043e\u043c"], ["\u0434\u043e\u043c"], minimal_pairs=[(1, 2)])  # type: ignore[list-item]
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

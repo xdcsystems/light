@@ -174,6 +174,9 @@ int main( int argc, char** argv )
         { "speech_tag_capture", &test_speech_tag_capture },
         { "bio_freeze_guards", &test_bio_freeze_guards },
         { "alsa_drift_guard", &test_alsa_drift_guard },
+        { "nightly_sleep_fsm", &test_nightly_sleep_fsm },
+        { "teacher_attention_gate", &test_teacher_attention_gate },
+        { "bg_autonomy_guard", &test_bg_autonomy_guard },
     };
     return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
 }

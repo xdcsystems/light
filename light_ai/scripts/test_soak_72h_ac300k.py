@@ -534,5 +534,274 @@ class TestSoak72hAc300k(unittest.TestCase):
         self.assertEqual(asdict(rep)["observed_pids"], [5001])
 
 
+    def test_linux_readers_valid_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = os.path.join(tmp, "proc")
+            sys_root = os.path.join(tmp, "sys")
+            os.makedirs(os.path.join(proc_root, "4242"), exist_ok=True)
+            tdir = os.path.join(sys_root, "class", "thermal")
+            os.makedirs(os.path.join(tdir, "thermal_zone0"), exist_ok=True)
+            os.makedirs(os.path.join(tdir, "thermal_zone1"), exist_ok=True)
+            with open(os.path.join(proc_root, "meminfo"), "w", encoding="ascii") as fh:
+                fh.write("MemTotal:        4096000 kB\nMemAvailable:    1024000 kB\n")
+            used, avail = soak.read_meminfo_mib(proc_root)
+            self.assertAlmostEqual(used, 3000.0, places=4)
+            self.assertAlmostEqual(avail, 1000.0, places=4)
+
+            with open(os.path.join(proc_root, "meminfo"), "w", encoding="ascii") as fh:
+                fh.write("MemTotal:        1024 kB\nMemAvailable:    2048 kB\n")
+            with self.assertRaises(ValueError):
+                soak.read_meminfo_mib(proc_root)
+
+            with open(os.path.join(tdir, "thermal_zone0", "temp"), "w", encoding="ascii") as fh:
+                fh.write("42500\n")
+            with open(os.path.join(tdir, "thermal_zone1", "temp"), "w", encoding="ascii") as fh:
+                fh.write("68200\n")
+            self.assertAlmostEqual(soak.read_max_thermal_temp_c(sys_root), 68.2, places=3)
+
+            with open(os.path.join(tdir, "thermal_zone1", "temp"), "w", encoding="ascii") as fh:
+                fh.write("nan\n")
+            with self.assertRaises(ValueError):
+                soak.read_max_thermal_temp_c(sys_root)
+
+            with open(os.path.join(proc_root, "4242", "io"), "w", encoding="ascii") as fh:
+                fh.write("read_bytes: 100\nwrite_bytes: 1048576\n")
+            self.assertEqual(soak.read_pid_write_bytes(4242, proc_root), 1048576)
+            with self.assertRaises(ValueError):
+                soak.read_pid_write_bytes(0, proc_root)
+
+            tjson = os.path.join(tmp, "telemetry.json")
+            with open(tjson, "w", encoding="ascii") as fh:
+                json.dump({"bion_crc32c_errors": 0, "rt_p99_ms": 0.45}, fh)
+            self.assertEqual(soak.read_telemetry_file(tjson), (0, 0.45))
+            with open(tjson, "w", encoding="ascii") as fh:
+                fh.write('{"bion_crc32c_errors": false, "rt_p99_ms": 0.5}')
+            with self.assertRaises(ValueError):
+                soak.read_telemetry_file(tjson)
+            with open(tjson, "w", encoding="ascii") as fh:
+                fh.write('{"bion_crc32c_errors": 0, "rt_p99_ms": NaN}')
+            with self.assertRaises(ValueError):
+                soak.read_telemetry_file(tjson)
+
+    def test_linux_telemetry_sampler_nvme_projection_and_regression(self) -> None:
+        now = [100.0]
+        written = [1024]
+        sampler = soak.LinuxTelemetrySampler(
+            meminfo_fn=lambda: (1500.0, 2000.0),
+            temp_fn=lambda: 55.0,
+            io_bytes_fn=lambda _p: written[0],
+            crc_fn=lambda: 0,
+            rt_p99_fn=lambda: 0.4,
+            pid_alive_fn=lambda _p: True,
+            incident_fn=lambda: (0, None),
+            mono_fn=lambda: now[0],
+        )
+        s1 = sampler([999991])
+        self.assertEqual(s1.nvme_written_gib_day, 0.0)
+        self.assertEqual(s1.mem_available_mib, 2000.0)
+
+        # +1 GiB over 1 day (86400s) -> 1.0 GiB/day
+        now[0] += 86400.0
+        written[0] += 1024 ** 3
+        s2 = sampler([999991])
+        self.assertAlmostEqual(s2.nvme_written_gib_day, 1.0, places=6)
+
+        # Non-increasing clock -> NaN (fail-closed)
+        s3 = sampler([999991])
+        self.assertTrue(math.isnan(s3.nvme_written_gib_day))
+        self.assertTrue(soak.evaluate_sample(s3, soak.SoakInvariants()))
+
+        # Counter regression -> ValueError
+        now[0] += 10.0
+        written[0] -= 1
+        with self.assertRaises(ValueError):
+            sampler([999991])
+
+    def test_rehearsal_hours_validation_conflicts_and_eligibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = os.path.join(tmp, "rep.json")
+            for bad_h in ("0", "-1", "6.01", "nan", "inf"):
+                rc = soak.main([
+                    "--pids", "999991", "--rehearsal-hours", bad_h,
+                    "--telemetry-json", os.path.join(tmp, "t.json"),
+                    "--incident-dir", tmp, "--report", rep,
+                ])
+                self.assertEqual(rc, 2)
+            # Conflicting flags -> rc=2
+            self.assertEqual(
+                soak.main(["--pids", "999991", "--dry-run", "--rehearsal-hours", "1", "--report", rep]),
+                2,
+            )
+            self.assertEqual(
+                soak.main(["--pids", "999991", "--live", "--rehearsal-hours", "1", "--report", rep]),
+                2,
+            )
+            self.assertEqual(
+                soak.main([
+                    "--pids", "999991", "--rehearsal-hours", "1", "--duration-sec", "60",
+                    "--telemetry-json", os.path.join(tmp, "t.json"), "--incident-dir", tmp, "--report", rep,
+                ]),
+                2,
+            )
+            # Missing telemetry/incident in rehearsal -> rc=2
+            self.assertEqual(
+                soak.main(["--pids", "999991", "--rehearsal-hours", "2", "--report", rep]),
+                2,
+            )
+
+        pf_ok = soak.PreflightResult(ok=True)
+        stop = threading.Event()
+        sample_ok = soak.SoakSample(1.0, [999991], [999991], 1200.0, 50.0, 1.0, 0, 0.3, 0, mem_available_mib=2100.0)
+        # Rehearsal mode: rehearsal_only=True, official_72h_pass_eligible=False, thresholds unchanged
+        rep_reh = soak.run_soak_loop(
+            [999991], lambda _p: sample_ok, soak.SoakInvariants(), pf_ok, stop,
+            duration_sec=0.0, poll_interval_sec=0.01, dry_run=False, rehearsal_hours=6.0,
+        )
+        self.assertEqual(rep_reh.verdict, "PASS")
+        self.assertEqual(rep_reh.mode, "rehearsal")
+        self.assertTrue(rep_reh.rehearsal_only)
+        self.assertEqual(rep_reh.rehearsal_hours, 6.0)
+        self.assertFalse(rep_reh.official_72h_pass_eligible)
+        self.assertEqual(rep_reh.min_mem_available_mib, 2100.0)
+
+        # Rehearsal mode must NOT relax thresholds (Temp >= 75.0 C fails)
+        sample_hot = soak.SoakSample(1.0, [999991], [999991], 1200.0, 75.0, 1.0, 0, 0.3, 0)
+        rep_hot = soak.run_soak_loop(
+            [999991], lambda _p: sample_hot, soak.SoakInvariants(), pf_ok, stop,
+            duration_sec=0.0, poll_interval_sec=0.01, dry_run=False, rehearsal_hours=1.0,
+        )
+        self.assertEqual(rep_hot.verdict, "FAIL")
+        self.assertTrue(rep_hot.rehearsal_only)
+        self.assertFalse(rep_hot.official_72h_pass_eligible)
+
+        # Live 72h mode: official_72h_pass_eligible=True only when duration_sec >= 72h
+        now = [0.0]
+
+        def adv_mono() -> float:
+            now[0] += 300000.0
+            return now[0]
+
+        rep_72 = soak.run_soak_loop(
+            [999991], lambda _p: sample_ok, soak.SoakInvariants(), pf_ok, stop,
+            duration_sec=float(soak.DEFAULT_DURATION_SEC), poll_interval_sec=0.01,
+            dry_run=False, mono_fn=adv_mono,
+        )
+        self.assertEqual(rep_72.verdict, "PASS")
+        self.assertEqual(rep_72.mode, "live_72h")
+        self.assertFalse(rep_72.rehearsal_only)
+        self.assertTrue(rep_72.official_72h_pass_eligible)
+
+        # Telemetry read exception fails closed
+        def boom(_p: list) -> soak.SoakSample:
+            raise OSError("proc unreadable")
+
+        rep_err = soak.run_soak_loop(
+            [999991], boom, soak.SoakInvariants(), pf_ok, stop,
+            duration_sec=10.0, poll_interval_sec=0.01, dry_run=False, rehearsal_hours=1.0,
+        )
+        self.assertEqual(rep_err.verdict, "FAIL")
+        self.assertEqual(rep_err.stop_reason, "telemetry_error")
+        self.assertTrue(any("telemetry_read_failed" in b for b in rep_err.breaches))
+
+
+
+class TestSoakRehearsalFix1(unittest.TestCase):
+    def test_live_72h_interrupted_or_failed_not_official_eligible(self) -> None:
+        ev = threading.Event()
+        ev.set()
+        preflight = soak.PreflightResult(ok=True, reasons=[], nvme_free_gib=100.0)
+        rep_int = soak.run_soak_loop(
+            observed_pids=[1234],
+            invariants=soak.SoakInvariants(),
+            preflight=preflight,
+            sample_fn=lambda pids: soak.SoakSample(
+                ts_mono_sec=1.0,
+                observed_pids=pids,
+                alive_pids=pids,
+                ram_used_mib=900.0,
+                temp_c=50.0,
+                nvme_written_gib_day=1.0,
+                bion_crc32c_errors=0,
+                rt_p99_ms=0.3,
+                incident_count=0,
+                incident_scan_error=None,
+                mem_available_mib=2500.0,
+            ),
+            dry_run=False,
+            duration_sec=float(soak.DEFAULT_DURATION_SEC),
+            poll_interval_sec=1.0,
+            stop_event=ev,
+            mono_fn=lambda: 100.0,
+            epoch_fn=lambda: 1000.0,
+        )
+        self.assertEqual(rep_int.verdict, "INTERRUPTED")
+        self.assertFalse(rep_int.official_72h_pass_eligible)
+
+        ev2 = threading.Event()
+        rep_fail = soak.run_soak_loop(
+            observed_pids=[1234],
+            invariants=soak.SoakInvariants(),
+            preflight=preflight,
+            sample_fn=lambda _pids: (_ for _ in ()).throw(OSError("io gone")),
+            dry_run=False,
+            duration_sec=float(soak.DEFAULT_DURATION_SEC),
+            poll_interval_sec=1.0,
+            stop_event=ev2,
+            mono_fn=lambda: 100.0,
+            epoch_fn=lambda: 1000.0,
+        )
+        self.assertEqual(rep_fail.verdict, "FAIL")
+        self.assertFalse(rep_fail.official_72h_pass_eligible)
+
+    def test_dead_pid_triggers_invariant_breach_not_telemetry_error(self) -> None:
+        calls = {"n": 0}
+
+        def alive_fn(pid: int) -> bool:
+            return calls["n"] == 0
+
+        def io_fn(pid: int) -> int:
+            if not alive_fn(pid):
+                raise FileNotFoundError(f"/proc/{pid}/io missing")
+            return 4096
+
+        t_vals = iter([10.0, 20.0])
+        sampler = soak.LinuxTelemetrySampler(
+            telemetry_path="",
+            incident_dir="",
+            meminfo_fn=lambda: (950.0, 2400.0),
+            temp_fn=lambda: 52.0,
+            io_bytes_fn=io_fn,
+            pid_alive_fn=alive_fn,
+            crc_fn=lambda: 0,
+            rt_p99_fn=lambda: 0.4,
+            incident_fn=lambda: (0, None),
+            mono_fn=lambda: next(t_vals),
+        )
+        s0 = sampler([777])
+        self.assertEqual(s0.alive_pids, [777])
+        calls["n"] = 1
+        s1 = sampler([777])
+        self.assertEqual(s1.alive_pids, [])
+        self.assertEqual(s1.ram_used_mib, 950.0)
+        self.assertEqual(s1.temp_c, 52.0)
+
+    def test_telemetry_file_rejects_symlink_dir_and_oversize(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises((OSError, ValueError)):
+                soak.read_telemetry_file(td)
+            real_f = os.path.join(td, "t.json")
+            with open(real_f, "w", encoding="utf-8") as fh:
+                fh.write('{"bion_crc32c_errors": 0, "rt_p99_ms": 0.2}')
+            sym = os.path.join(td, "sym.json")
+            os.symlink(real_f, sym)
+            with self.assertRaises((OSError, ValueError)):
+                soak.read_telemetry_file(sym)
+            big_f = os.path.join(td, "big.json")
+            with open(big_f, "w", encoding="utf-8") as fh:
+                fh.write(" " * (1048576 + 16))
+            with self.assertRaises(ValueError):
+                soak.read_telemetry_file(big_f)
+
+
 if __name__ == "__main__":
     unittest.main()

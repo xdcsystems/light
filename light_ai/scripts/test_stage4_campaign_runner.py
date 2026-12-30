@@ -12,6 +12,7 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import List, Sequence
 
@@ -75,7 +76,7 @@ class Stage4CampaignRunnerTests(unittest.TestCase):
 
         def _fail_on_phase4(cmd: Sequence[str]) -> runner.CommandResult:
             calls_run1.append(" ".join(cmd))
-            if "phase4" in cmd:
+            if any("phase4_crossmodal_sts_atl.ini" in tok for tok in cmd):
                 return runner.CommandResult(returncode=4, stdout="", stderr="boom", duration_s=0.02)
             return _ok_run(cmd)
 
@@ -266,9 +267,87 @@ class Stage4CampaignRunnerTests(unittest.TestCase):
         sub_out = str(runner._default_build_root() / ".test_stage4_cli_dry")
         try:
             self.assertEqual(runner.main(["--out-dir", sub_out, "--dry-run"]), runner.EXIT_OK)
-            self.assertEqual(runner.main(["--out-dir", sub_out]), runner.EXIT_INTERNAL_ERROR)
+            fake_ok = runner.CommandResult(returncode=0, stdout="ok", stderr="", duration_s=0.01)
+            with mock.patch.object(runner, "_default_run_fn", return_value=fake_ok):
+                self.assertEqual(runner.main(["--out-dir", sub_out]), runner.EXIT_GATE_FAIL)
         finally:
             shutil.rmtree(sub_out, ignore_errors=True)
+
+
+    def test_build_pipeline_stages_real_cli_flags_and_live_probe(self) -> None:
+        out_dir = runner.validate_out_dir_jail("stage4_cli_sync", build_root=self.build_root)
+        stages = dict(runner.build_pipeline_stages(out_dir))
+        self.assertIn("--out-dir", stages["preflight"])
+        self.assertEqual(stages["preflight"][stages["preflight"].index("--out-dir") + 1], str(out_dir / "preflight"))
+        for name, cmd in stages.items():
+            for banned in ("--phase", "--microdose-gate", "--teacher-exam", "--check"):
+                self.assertNotIn(banned, cmd, f"stale flag {banned} found in {name}")
+        for phase_name, ini_name in runner.PHASE_INI_FILES:
+            cmd = stages[phase_name]
+            self.assertIn("--config", cmd)
+            self.assertIn("--input", cmd)
+            self.assertTrue(any(tok.endswith(ini_name) for tok in cmd))
+        self.assertIn("--mode", stages["microdose_gate"])
+        self.assertIn("gate0", stages["microdose_gate"])
+        self.assertTrue(stages["teacher_exam"][0].endswith("teacher_exam"))
+        self.assertIn("--pack-sha256", stages["teacher_exam"])
+        self.assertIn("--abs-recall-floor", stages["sleep_retention_gate"])
+
+        # Live probe with injected proc/sys/runtime telemetry
+        fake_root = out_dir / "fake_sys"
+        proc_dir = fake_root / "proc"
+        sys_dir = fake_root / "sys"
+        (proc_dir / "self").mkdir(parents=True, exist_ok=True)
+        (sys_dir / "class" / "thermal" / "thermal_zone0").mkdir(parents=True, exist_ok=True)
+        (proc_dir / "meminfo").write_text(
+            "MemAvailable: 1200000 kB\nCmaFree: 256000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+            encoding="ascii",
+        )
+        (proc_dir / "self" / "status").write_text("VmRSS: 512000 kB\n", encoding="ascii")
+        (sys_dir / "class" / "thermal" / "thermal_zone0" / "temp").write_text("54500\n", encoding="ascii")
+        rt_json = fake_root / "rt_telem.json"
+        rt_json.write_text('{"vm_rss_kib": 123456, "bg_starvation_ms": 10.0, "weight_norm": 120.0}', encoding="ascii")
+
+        ok_sample = runner._default_live_probe("phase3a", proc_root=proc_dir, sys_root=sys_dir, runtime_telemetry_path=rt_json)
+        self.assertEqual(runner.evaluate_telemetry_invariants(ok_sample), [])
+
+        # Without runtime telemetry, bg_starvation_ms/weight_norm must be NaN -> fail-closed
+        no_rt = runner._default_live_probe("phase3a", proc_root=proc_dir, sys_root=sys_dir, runtime_telemetry_path=None)
+        errs = runner.evaluate_telemetry_invariants(no_rt)
+        self.assertTrue(any("bg_starvation_ms" in e for e in errs))
+        self.assertTrue(any("weight_norm" in e for e in errs))
+
+        # Missing proc/sys -> fail-closed sentinel
+        bad_sample = runner._default_live_probe("phase3a", proc_root=fake_root / "missing", sys_root=sys_dir)
+        self.assertTrue(len(runner.evaluate_telemetry_invariants(bad_sample)) >= 5)
+
+    def test_live_probe_fails_closed_on_missing_or_mismatched_workload_rss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc = root / "proc"
+            sysr = root / "sys" / "class" / "thermal" / "thermal_zone0"
+            proc.mkdir(parents=True)
+            sysr.mkdir(parents=True)
+            (proc / "meminfo").write_text(
+                "MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\nCmaFree: 500000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+                encoding="ascii",
+            )
+            (sysr / "temp").write_text("45000\n", encoding="ascii")
+            s_none = runner._default_live_probe("phase3a", proc_root=proc, sys_root=root / "sys", runtime_telemetry_path=None)
+            self.assertEqual(s_none.vm_rss_kib, -1)
+            self.assertTrue(math.isnan(s_none.bg_starvation_ms))
+
+            tjson = root / "telem.json"
+            tjson.write_text('{"stage": "phase3a", "vm_rss_kib": 512000, "bg_starvation_ms": 1.0, "weight_norm": 1.2}', encoding="utf-8")
+            s_ok = runner._default_live_probe("phase3a", proc_root=proc, sys_root=root / "sys", runtime_telemetry_path=tjson)
+            self.assertEqual(s_ok.vm_rss_kib, 512000)
+            s_mismatch = runner._default_live_probe("phase4", proc_root=proc, sys_root=root / "sys", runtime_telemetry_path=tjson)
+            self.assertEqual(s_mismatch.vm_rss_kib, -1)
+            self.assertTrue(math.isnan(s_mismatch.bg_starvation_ms))
+
+            tjson.write_text('[1, 2, 3]', encoding="utf-8")
+            s_list = runner._default_live_probe("phase3a", proc_root=proc, sys_root=root / "sys", runtime_telemetry_path=tjson)
+            self.assertEqual(s_list.vm_rss_kib, -1)
 
 
 if __name__ == "__main__":
