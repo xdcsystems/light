@@ -4963,6 +4963,43 @@ namespace
         std::filesystem::remove_all( dir, ec );
     }
 
+    void check_p1a_nightly_sleep_guard_wiring( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "p1a_nightly_sleep_guard" );
+        const std::string shm_name = "/light_ai_p1a_guard_telem_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_p1a_guard_ipc_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, core_ipc_name );
+
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.bg_autonomy_guard().config_valid() );
+        CHECK( t, stage.night_sleep_phase() == light_ai::NightlySleepPhase::kIdle );
+        CHECK( t, stage.nightly_sleep_fsm().phase() == light_ai::NightlySleepPhase::kIdle );
+
+        // Invalid RTC epoch (< 2026) refuses sleep without mutating FSM phase.
+        const Status bad_rtc = stage.run_nightly_sleep_consolidation( 1000000000uLL );
+        CHECK( t, !bad_rtc.ok() );
+        CHECK( t, stage.night_sleep_phase() == light_ai::NightlySleepPhase::kIdle );
+
+        // Valid RTC epoch (>= 2026) runs sleep consolidation and returns FSM cleanly to kIdle.
+        const Status ok_sleep = stage.run_nightly_sleep_consolidation( 1800000000uLL );
+        CHECK( t, ok_sleep.ok() );
+        CHECK( t, stage.night_sleep_phase() == light_ai::NightlySleepPhase::kIdle );
+        CHECK( t, stage.nightly_sleep_fsm().phase() == light_ai::NightlySleepPhase::kIdle );
+
+        // Verify BgAutonomyGuard blocks unaddressed night vocalization during S0..S7.
+        core::BgAutonomyGuard guard = stage.bg_autonomy_guard();
+        const uint8_t s0_phase = static_cast<uint8_t>( light_ai::NightlySleepPhase::kS0Snapshot );
+        CHECK( t, !guard.allow_night_vocalization( s0_phase, false, false ) );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -5031,5 +5068,6 @@ void test_bio_runtime_stage( TestRun& t )
     check_pr_int_09_modular_runtime_determinism( t );
     check_pr_int_09_q213_sr_determinism_unbiased_and_clamp( t );
     check_pr_int_09_intra_step_sr_unbiased_and_stage_wiring( t );
+    check_p1a_nightly_sleep_guard_wiring( t );
 }
 
