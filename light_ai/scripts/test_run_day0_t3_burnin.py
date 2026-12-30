@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Unit tests for scripts/run_day0_t3_burnin.py."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bio_burnin_and_ablation_runner as burnin_eval  # noqa: E402
+import run_day0_t3_burnin as t3  # noqa: E402
+
+
+class TestRunDay0T3Burnin(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls) -> None:
+        base = Path.cwd() / "artifacts" / "test_t3_tmp"
+        if base.exists():
+            try:
+                base.rmdir()
+            except OSError:
+                pass
+
+    def _make_non_tmp_dir(self) -> Path:
+        base = Path.cwd() / "artifacts" / "test_t3_tmp"
+        base.mkdir(parents=True, exist_ok=True)
+        d = Path(tempfile.mkdtemp(dir=str(base)))
+        self.addCleanup(lambda: self._rm_tree(d))
+        return d
+
+    @staticmethod
+    def _rm_tree(path: Path) -> None:
+        if not path.exists():
+            return
+        for root, dirs, files in os.walk(path, topdown=False):
+            for f in files:
+                (Path(root) / f).unlink(missing_ok=True)
+            for d in dirs:
+                (Path(root) / d).rmdir()
+        path.rmdir()
+
+    def test_pure_sysfs_and_dmesg_parsers(self) -> None:
+        work = self._make_non_tmp_dir()
+        proc_dir = work / "proc"
+        proc_dir.mkdir()
+        (proc_dir / "vmstat").write_text("pgfault 100\npgmajfault 42\n", encoding="utf-8")
+        (proc_dir / "meminfo").write_text(
+            "MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(t3.read_pgmajfault(proc_dir), 42)
+        used_mib, swap_mib = t3.read_meminfo_used_and_swap_mib(proc_dir)
+        self.assertAlmostEqual(used_mib, 2000000 / 1024.0, places=3)
+        self.assertEqual(swap_mib, 0.0)
+
+        blk = work / "block"
+        (blk / "nvme0n1").mkdir(parents=True)
+        (blk / "nvme0n1" / "stat").write_text("1 2 3 4 5 6 8192 8 9 10 11\n", encoding="utf-8")
+        self.assertEqual(t3.read_block_sectors_written(blk, "nvme0n1"), 8192)
+        with self.assertRaises(RuntimeError):
+            t3.read_block_sectors_written(blk, "mmcblk0")
+
+        therm = work / "thermal"
+        (therm / "thermal_zone0").mkdir(parents=True)
+        (therm / "thermal_zone0" / "temp").write_text("48500\n", encoding="utf-8")
+        (therm / "cooling_device0").mkdir(parents=True)
+        (therm / "cooling_device0" / "cur_state").write_text("1\n", encoding="utf-8")
+        temp_c, throt = t3.read_thermal_and_throttle(therm)
+        self.assertAlmostEqual(temp_c, 48.5)
+        self.assertEqual(throt, 1)
+
+        oops, oom = t3.scan_dmesg_counts("ok\nInternal error: Oops\nOut of memory: Killed process 123\n")
+        self.assertEqual(oops, 1)
+        self.assertEqual(oom, 1)
+
+    def test_sysfs_and_dmesg_fail_closed(self) -> None:
+        work = self._make_non_tmp_dir()
+        empty_dir = work / "empty"
+        empty_dir.mkdir()
+        with self.assertRaises(RuntimeError):
+            t3.read_meminfo_used_and_swap_mib(empty_dir)
+        with self.assertRaises(RuntimeError):
+            t3.read_pgmajfault(empty_dir)
+        with self.assertRaises(RuntimeError):
+            t3.read_thermal_and_throttle(work / "no_thermal")
+
+        zero_therm = work / "zero_therm"
+        (zero_therm / "thermal_zone0").mkdir(parents=True)
+        (zero_therm / "thermal_zone0" / "temp").write_text("0\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_thermal_and_throttle(zero_therm)
+
+        bad_proc = work / "bad_proc"
+        bad_proc.mkdir()
+        (bad_proc / "meminfo").write_text("MemTotal: 0 kB\nMemAvailable: 0 kB\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            t3.read_meminfo_used_and_swap_mib(bad_proc)
+
+        fail_proc = subprocess.CompletedProcess(args=["dmesg"], returncode=1, stdout="", stderr="EPERM")
+        with mock.patch.object(t3.subprocess, "run", return_value=fail_proc):
+            with self.assertRaises(RuntimeError):
+                t3.default_read_dmesg()
+
+    def test_cgroup_linux510_fallback(self) -> None:
+        work = self._make_non_tmp_dir()
+        cg = work / "cg"
+        cg.mkdir()
+        (cg / "memory.current").write_text(str(512 * 1024 * 1024), encoding="utf-8")
+        (cg / "memory.swap.current").write_text("0\n", encoding="utf-8")
+        (cg / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
+        res = t3.read_cgroup_mem(cg)
+        self.assertEqual(res["source"], "memory.current_fallback")
+        self.assertAlmostEqual(res["peak_mib"], 512.0)
+        self.assertEqual(res["oom_kill"], 0)
+
+    def test_vocos_report_parser_and_dry_run_end_to_end(self) -> None:
+        work = self._make_non_tmp_dir()
+        rep = work / "vocos.json"
+        rep.write_text(
+            json.dumps(
+                {
+                    "verdict": "PASS",
+                    "latency_ms": {"npu_istft": {"p95_ms": 2.88, "p99_ms": 3.01}},
+                    "error_count": 0,
+                    "non_finite_samples": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        parsed = t3.parse_vocos_smoke_report(rep)
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertAlmostEqual(parsed["p95_ms"], 2.88)
+
+        # Bool for p95_ms must be rejected.
+        rep_bool = work / "vocos_bool.json"
+        rep_bool.write_text(
+            json.dumps({"verdict": "PASS", "latency_ms": {"npu_istft": {"p95_ms": True}}}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            t3.parse_vocos_smoke_report(rep_bool)
+
+        # Stale report must be unlinked and non-zero rc must fail closed.
+        stale_rep = work / "stale_vocos.json"
+        stale_rep.write_text(rep.read_text(encoding="utf-8"), encoding="utf-8")
+        fail_run = subprocess.CompletedProcess(args=["vocos"], returncode=2, stdout="", stderr="boom")
+        with mock.patch.object(t3.subprocess, "run", return_value=fail_run):
+            with self.assertRaises(RuntimeError):
+                t3.default_run_vocos_smoke("/opt/light_ai/bin/vocos_npu_smoke", work / "m.rknn", stale_rep, 10, 1)
+        self.assertFalse(stale_rep.exists())
+
+        out_in = work / "burnin_in.json"
+        out_v = work / "burnin_verdict.json"
+        rc = t3.main(
+            [
+                "--mode",
+                "live-systemd",
+                "--output",
+                str(out_in),
+                "--verdict-output",
+                str(out_v),
+                "--phase-durations",
+                "1,1,1,1,1",
+                "--poll-interval-sec",
+                "1",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc, t3.EXIT_OK)
+        self.assertEqual(stat.S_IMODE(out_in.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(out_v.stat().st_mode), 0o644)
+        verdict = json.loads(out_v.read_text(encoding="utf-8"))
+        self.assertEqual(verdict["verdict"], "GO")
+        self.assertTrue(verdict["gate_pass"])
+        direct = burnin_eval.evaluate_burnin_1h(json.loads(out_in.read_text(encoding="utf-8")))
+        self.assertEqual(direct["verdict"], "GO")
+
+    def test_adversarial_cli_and_telemetry_validation(self) -> None:
+        work = self._make_non_tmp_dir()
+        for bad_args in (
+            ["--mode", "standalone-probes", "--output", str(work / "a.json"), "--vocos-frames", "0", "--dry-run"],
+            ["--mode", "standalone-probes", "--output", str(work / "b.json"), "--vocos-cycles", "-1", "--dry-run"],
+            ["--mode", "live-systemd", "--output", str(work / "c.json"), "--distil-p95-ms", "NaN", "--dry-run"],
+            ["--mode", "live-systemd", "--output", str(work / "d.json"), "--vocos-p95-ms", "-0.1", "--dry-run"],
+        ):
+            rc = t3.main(bad_args)
+            self.assertEqual(rc, t3.EXIT_INTERNAL_ERROR)
+
+        # HTTP 503 and non-finite JSON must fail closed.
+        http_503 = urllib.error.HTTPError(t3.DEFAULT_TELEMETRY_URL, 503, "Service Unavailable", {}, None)
+        with mock.patch.object(t3.urllib.request, "urlopen", side_effect=http_503):
+            with self.assertRaises(RuntimeError):
+                t3.fetch_telemetry_snapshot(t3.DEFAULT_TELEMETRY_URL)
+
+        with self.assertRaises(ValueError):
+            t3.loads_strict_json('{"perf": {"rt_p99_jitter_ms": NaN}}')
+
+        # Missing snapshot sections or bool metrics must fail closed.
+        with self.assertRaises(ValueError):
+            t3._extract_snapshot_metrics({})
+        with self.assertRaises(ValueError):
+            t3._extract_snapshot_metrics(
+                {
+                    "perf": {"rt_p99_jitter_ms": True},
+                    "training": {"ion_drift_max": 0.0, "nonfinite_mask": 0},
+                    "temps_c": {"soc": 45.0},
+                }
+            )
+
+    def test_refuses_tmp_and_symlink_and_core2_conflict(self) -> None:
+        with self.assertRaises(ValueError):
+            t3.validate_no_tmp_and_no_symlink(Path("/tmp/bad.json"), "--output")
+
+        work = self._make_non_tmp_dir()
+        real_f = work / "real.json"
+        real_f.write_text("{}", encoding="utf-8")
+        link_f = work / "link.json"
+        link_f.symlink_to(real_f)
+        with self.assertRaises(ValueError):
+            t3.validate_no_tmp_and_no_symlink(link_f, "--output")
+
+        s_bridge = t3.make_dry_run_sensors()
+        s_bridge.unit_state = lambda u: "activating"
+        with self.assertRaises(RuntimeError):
+            t3.collect_t3_burnin(
+                mode="live-systemd",
+                phase_durations_s=(1.0, 1.0, 1.0, 1.0, 1.0),
+                poll_interval_s=1.0,
+                cgroup_dir=None,
+                telemetry_url=t3.DEFAULT_TELEMETRY_URL,
+                telemetry_token="",
+                units=t3.DEFAULT_UNITS,
+                nvme_dev="nvme0n1",
+                emmc_dev="mmcblk0",
+                vocos_bin="/opt/light_ai/bin/vocos_npu_smoke",
+                vocos_model=None,
+                vocos_frames=10,
+                vocos_cycles=1,
+                bion_inspect_bin="/opt/light_ai/bin/bion_inspect",
+                bion_path=None,
+                schema_hash="",
+                distil_p95_ms=35.0,
+                vocos_p95_ms=3.0,
+                work_dir=work,
+                sensors=s_bridge,
+            )
+
+        s_voice = t3.make_dry_run_sensors()
+        s_voice.unit_state = lambda u: "active" if u == t3.VOICE_UNIT else "inactive"
+        with self.assertRaises(RuntimeError):
+            t3.collect_t3_burnin(
+                mode="standalone-probes",
+                phase_durations_s=(1.0, 1.0, 1.0, 1.0, 1.0),
+                poll_interval_s=1.0,
+                cgroup_dir=None,
+                telemetry_url=t3.DEFAULT_TELEMETRY_URL,
+                telemetry_token="",
+                units=t3.DEFAULT_UNITS,
+                nvme_dev="nvme0n1",
+                emmc_dev="mmcblk0",
+                vocos_bin="/opt/light_ai/bin/vocos_npu_smoke",
+                vocos_model=work / "dummy.rknn",
+                vocos_frames=10,
+                vocos_cycles=1,
+                bion_inspect_bin="/opt/light_ai/bin/bion_inspect",
+                bion_path=None,
+                schema_hash="",
+                distil_p95_ms=35.0,
+                vocos_p95_ms=None,
+                work_dir=work,
+                sensors=s_voice,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
