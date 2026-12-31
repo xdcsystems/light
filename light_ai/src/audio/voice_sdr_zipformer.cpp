@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // src/audio/voice_sdr_zipformer.cpp
-// PR-W4-07 (PR-VOICE-SDR-ZIPFORMER) implementation: zero-heap SdrEncoder, Zipformer streaming adapter,
-// CORE_2 PiMutex budget verifier, A55 shadow ASR thermal-aware scheduler, and SDR gate math.
+// PR-W4-07 implementation: zero-heap SdrEncoder and SDR gate math.
 
 #include <algorithm>
 #include <cmath>
@@ -83,33 +82,6 @@ Status validate_sdr_config( const SdrEncoderConfig& cfg ) noexcept
     if ( !std::isfinite( cfg.stdp_decay ) || ( cfg.stdp_decay < 0.0f ) || ( cfg.stdp_decay > 1.0f ) )
     {
         return make_status( Errc::Invalid, "sdr stdp_decay out of range" );
-    }
-    return Status {};
-}
-
-Status validate_zipformer_config( const ZipformerStreamConfig& cfg ) noexcept
-{
-    if ( cfg.chunk_frames != kZipformerChunkFrames )
-    {
-        return make_status( Errc::Invalid, "zipformer chunk_frames must be 16 (160 ms)" );
-    }
-    if ( cfg.npu_core_mask != kVoiceNpuCoreMask )
-    {
-        return make_status( Errc::Invalid, "zipformer must run exclusively on NPU CORE_2" );
-    }
-    if ( cfg.selected_layer >= kZipformerMaxLayers )
-    {
-        return make_status( Errc::Invalid, "zipformer selected_layer out of range" );
-    }
-    if ( ( cfg.kws_budget_ms == 0u ) || ( cfg.kws_budget_ms > kCore2KwsBudgetMs ) ||
-         ( cfg.zipformer_budget_ms == 0u ) || ( cfg.zipformer_budget_ms > kCore2ZipformerBudgetMs ) ||
-         ( cfg.vocos_budget_ms == 0u ) || ( cfg.vocos_budget_ms > kCore2VocosFp16BudgetMs ) )
-    {
-        return make_status( Errc::Invalid, "CORE_2 PiMutex budget exceeds contract" );
-    }
-    if ( ( cfg.wake_to_intent_max_ms == 0u ) || ( cfg.wake_to_intent_max_ms > kWakeToIntentHardGateMs ) )
-    {
-        return make_status( Errc::Invalid, "wake_to_intent_max_ms exceeds 300 ms gate" );
     }
     return Status {};
 }
@@ -223,32 +195,6 @@ Status evaluate_two_level_jaccard( const SdrCode* const codes, const uint32_t* c
     rep.inter_mean = inter_sum / static_cast<double>( inter_n );
     rep.passed = ( rep.intra_mean > min_intra ) && ( rep.inter_mean < max_inter );
     out = rep;
-    return Status {};
-}
-
-Status select_zipformer_probe_layer( const float* const layer_accuracies, const std::size_t num_layers,
-                                     uint32_t& out_layer ) noexcept
-{
-    if ( ( layer_accuracies == nullptr ) || ( num_layers == 0u ) || ( num_layers > kZipformerMaxLayers ) )
-    {
-        return make_status( Errc::Invalid, "invalid linear probe layer list" );
-    }
-    uint32_t best_idx = 0u;
-    float best_val = -1.0f;
-    for ( std::size_t i = 0u; i < num_layers; ++i )
-    {
-        const float acc = layer_accuracies[i];
-        if ( !std::isfinite( acc ) || ( acc < 0.0f ) || ( acc > 1.0f ) )
-        {
-            return make_status( Errc::Invalid, "non-finite or out-of-range layer probe score" );
-        }
-        if ( acc > best_val )
-        {
-            best_val = acc;
-            best_idx = static_cast<uint32_t>( i );
-        }
-    }
-    out_layer = best_idx;
     return Status {};
 }
 
@@ -531,149 +477,6 @@ SdrHealthStats SdrEncoder::health_stats() const noexcept
         }
     }
     st.dead_units = dead;
-    return st;
-}
-
-Status ZipformerStreamAdapter::configure( const ZipformerStreamConfig& cfg ) noexcept
-{
-    const Status st = validate_zipformer_config( cfg );
-    if ( !st.ok() )
-    {
-        return st;
-    }
-    cfg_ = cfg;
-    configured_ = true;
-    reset();
-    return Status {};
-}
-
-void ZipformerStreamAdapter::reset() noexcept
-{
-    buffered_frames_ = 0u;
-    chunks_emitted_ = 0u;
-    chunk_accum_.fill( 0.0f );
-}
-
-Status ZipformerStreamAdapter::push_mel_frame( const MelFrame& frame, bool& out_chunk_ready,
-                                               ZipformerChunkSummary& out_chunk ) noexcept
-{
-    if ( !configured_ )
-    {
-        return make_status( Errc::Invalid, "zipformer stream adapter not configured" );
-    }
-    if ( !all_finite_mel( frame.bins ) )
-    {
-        return make_status( Errc::Invalid, "non-finite mel frame in zipformer adapter" );
-    }
-    for ( std::size_t i = 0u; i < kMelBins; ++i )
-    {
-        chunk_accum_[i] += frame.bins[i];
-    }
-    ++buffered_frames_;
-    if ( buffered_frames_ < cfg_.chunk_frames )
-    {
-        out_chunk_ready = false;
-        return Status {};
-    }
-    ZipformerChunkSummary summary {};
-    summary.chunk_index = chunks_emitted_;
-    summary.selected_layer = cfg_.selected_layer;
-    summary.frames_in_chunk = buffered_frames_;
-    const float inv_n = 1.0f / static_cast<float>( buffered_frames_ );
-    for ( std::size_t i = 0u; i < kMelBins; ++i )
-    {
-        summary.mean_mel[i] = chunk_accum_[i] * inv_n;
-    }
-    chunk_accum_.fill( 0.0f );
-    buffered_frames_ = 0u;
-    ++chunks_emitted_;
-    out_chunk = summary;
-    out_chunk_ready = true;
-    return Status {};
-}
-
-Status ZipformerStreamAdapter::evaluate_core2_budget( const uint32_t kws_ms, const uint32_t zipformer_ms,
-                                                      const uint32_t vocos_ms, const uint32_t wake_to_intent_ms,
-                                                      Core2ScheduleReport& out ) const noexcept
-{
-    if ( !configured_ )
-    {
-        return make_status( Errc::Invalid, "zipformer stream adapter not configured" );
-    }
-    const bool ok = ( kws_ms <= cfg_.kws_budget_ms ) && ( zipformer_ms <= cfg_.zipformer_budget_ms ) &&
-                    ( vocos_ms <= cfg_.vocos_budget_ms ) && ( wake_to_intent_ms <= cfg_.wake_to_intent_max_ms );
-    Core2ScheduleReport rep {};
-    rep.kws_ms = kws_ms;
-    rep.zipformer_ms = zipformer_ms;
-    rep.vocos_ms = vocos_ms;
-    const uint64_t total_u64 = static_cast<uint64_t>( kws_ms ) +
-                               static_cast<uint64_t>( zipformer_ms ) +
-                               static_cast<uint64_t>( vocos_ms );
-    rep.total_ms = ( total_u64 > std::numeric_limits<uint32_t>::max() )
-                       ? std::numeric_limits<uint32_t>::max()
-                       : static_cast<uint32_t>( total_u64 );
-    rep.within_budgets = ok;
-    out = rep;
-    if ( !ok )
-    {
-        return make_status( Errc::Timeout, "CORE_2 or wake->intent latency budget exceeded" );
-    }
-    return Status {};
-}
-
-void ShadowAsrScheduler::reset() noexcept
-{
-    paused_thermal_ = false;
-    head_ = 0u;
-    count_ = 0u;
-    completed_jobs_ = 0u;
-    schedule_overflows_ = 0u;
-    queue_.fill( ShadowAsrJob {} );
-}
-
-void ShadowAsrScheduler::set_thermal_level( const core::ThermalLevel level ) noexcept
-{
-    paused_thermal_ = ( static_cast<uint8_t>( level ) >= static_cast<uint8_t>( core::ThermalLevel::Throttle2 ) );
-}
-
-Status ShadowAsrScheduler::enqueue( const ShadowAsrJob& job ) noexcept
-{
-    if ( job.frame_count == 0u )
-    {
-        return make_status( Errc::Invalid, "shadow asr job frame_count must be > 0" );
-    }
-    if ( count_ >= kShadowAsrMaxQueue )
-    {
-        ++schedule_overflows_;
-        return make_status( Errc::NoMemory, "shadow asr queue overflow" );
-    }
-    const uint32_t tail = ( head_ + count_ ) % static_cast<uint32_t>( kShadowAsrMaxQueue );
-    queue_[tail] = job;
-    ++count_;
-    return Status {};
-}
-
-bool ShadowAsrScheduler::pop_next_if_allowed( ShadowAsrJob& out_job ) noexcept
-{
-    if ( paused_thermal_ || ( count_ == 0u ) )
-    {
-        return false;
-    }
-    out_job = queue_[head_];
-    head_ = ( head_ + 1u ) % static_cast<uint32_t>( kShadowAsrMaxQueue );
-    --count_;
-    ++completed_jobs_;
-    return true;
-}
-
-ShadowAsrStatus ShadowAsrScheduler::status() const noexcept
-{
-    ShadowAsrStatus st {};
-    st.paused_thermal = paused_thermal_;
-    st.nice_level = kShadowAsrNiceLevel;
-    st.queued_jobs = count_;
-    st.completed_jobs = completed_jobs_;
-    st.schedule_overflows = schedule_overflows_;
     return st;
 }
 

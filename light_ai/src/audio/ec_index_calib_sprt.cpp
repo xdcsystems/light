@@ -1221,8 +1221,6 @@ uint32_t sprt_cadence_window_ms( const SprtCadenceMode mode ) noexcept
     {
         case SprtCadenceMode::CorticalSdr10Ms:
             return kSprtWindowMs;
-        case SprtCadenceMode::ZipformerChunk160Ms:
-            return kSprtZipformerChunkMs;
         default:
             return 0u;
     }
@@ -1235,10 +1233,6 @@ Status configure_sprt_cadence( const SprtCadenceMode mode, SprtConfig& out_cfg )
         case SprtCadenceMode::CorticalSdr10Ms:
             out_cfg.window_ms = kSprtWindowMs;
             out_cfg.max_windows_p95 = kSprtP95MaxWindows;
-            return Status {};
-        case SprtCadenceMode::ZipformerChunk160Ms:
-            out_cfg.window_ms = kSprtZipformerChunkMs;
-            out_cfg.max_windows_p95 = kSprtZipformerP95MaxWindows;
             return Status {};
         default:
             return Status( Errc::Invalid, "unknown SPRT cadence mode" );

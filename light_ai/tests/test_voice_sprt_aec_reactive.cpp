@@ -70,8 +70,6 @@ using light_ai::audio::kSpeexEchoSetSamplingRate;
 using light_ai::audio::kSprtAlpha;
 using light_ai::audio::kSprtP95MaxWindows;
 using light_ai::audio::kSprtWindowMs;
-using light_ai::audio::kSprtZipformerChunkMs;
-using light_ai::audio::kSprtZipformerP95MaxWindows;
 using light_ai::audio::kVoiceLazyLoadMinMemAvailableKiB;
 using light_ai::audio::sprt_cadence_window_ms;
 using light_ai::audio::synthesize_intent_sdr;
@@ -341,9 +339,8 @@ void check_sprt_ci_and_cadence_and_dt( TestRun& t )
     CHECK( t, rep.fa_ci.upper <= scfg.alpha );
     CHECK( t, rep.pass );
 
-    // Risk #30b/c: dual 10 ms cortical SDR vs 160 ms Zipformer chunk cadence
+    // Risk #30b/c: 10 ms cortical SDR cadence
     CHECK_EQ( t, sprt_cadence_window_ms( SprtCadenceMode::CorticalSdr10Ms ), kSprtWindowMs );
-    CHECK_EQ( t, sprt_cadence_window_ms( SprtCadenceMode::ZipformerChunk160Ms ), kSprtZipformerChunkMs );
     CHECK_EQ( t, sprt_cadence_window_ms( static_cast<SprtCadenceMode>( 99u ) ), 0u );
 
     SprtConfig c10 {};
@@ -351,14 +348,10 @@ void check_sprt_ci_and_cadence_and_dt( TestRun& t )
     CHECK_EQ( t, c10.window_ms, kSprtWindowMs );
     CHECK_EQ( t, c10.max_windows_p95, kSprtP95MaxWindows );
 
-    SprtConfig c160 {};
-    CHECK( t, configure_sprt_cadence( SprtCadenceMode::ZipformerChunk160Ms, c160 ).ok() );
-    CHECK_EQ( t, c160.window_ms, kSprtZipformerChunkMs );
-    CHECK_EQ( t, c160.max_windows_p95, kSprtZipformerP95MaxWindows );
-
     // Fail-closed on invalid mode with zero mutation of out_cfg
-    CHECK_EQ( t, configure_sprt_cadence( static_cast<SprtCadenceMode>( 42u ), c160 ).code(), Errc::Invalid );
-    CHECK_EQ( t, c160.window_ms, kSprtZipformerChunkMs );
+    CHECK_EQ( t, configure_sprt_cadence( static_cast<SprtCadenceMode>( 42u ), c10 ).code(), Errc::Invalid );
+    CHECK_EQ( t, c10.window_ms, kSprtWindowMs );
+    CHECK_EQ( t, c10.max_windows_p95, kSprtP95MaxWindows );
 
     // Strict dt = 0.5 ms guard (forbids Plan B dt = 1.0 ms violating AC-05-N1)
     CHECK( t, validate_biocore_dt_ms_strict( kBiocoreRequiredDtMs ).ok() );
