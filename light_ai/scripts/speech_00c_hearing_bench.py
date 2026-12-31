@@ -128,7 +128,7 @@ ENCODER_REGISTRY: Dict[str, EncoderSpec] = {
         ssl_source_key="",
         license_note=(
             "Pure-Python Mel-80 -> fixed 256-bit k=24 binary SDR baseline "
-            "(NOT the C++ voice_sdr_zipformer.cpp SdrEncoder)."
+            "(NOT the C++ voice_sdr_encoder.cpp SdrEncoder)."
         ),
     ),
     "sdr_improved": EncoderSpec(

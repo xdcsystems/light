@@ -157,7 +157,7 @@ add_executable(light_ai_tests
     test_bio_freeze_guards.cpp
     test_teacher_attention_gate.cpp
     test_bg_autonomy_guard.cpp
-    test_voice_sdr_zipformer.cpp
+    test_voice_sdr_encoder.cpp
     test_ec_index_calib_sprt.cpp
     test_vision_latent_sdr.cpp
     test_vision_foa_loop.cpp
@@ -242,7 +242,7 @@ add_executable(light_ai_tests
     ${LIGHT_AI_ROOT}/src/audio/companion_s2s_arbiter.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_daemon_helpers.cpp
     ${LIGHT_AI_ROOT}/src/audio/voice_latent_bank.cpp
-    ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
+    ${LIGHT_AI_ROOT}/src/audio/voice_sdr_encoder.cpp
     ${LIGHT_AI_ROOT}/src/audio/ec_index_calib_sprt.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_latent_sdr.cpp
     ${LIGHT_AI_ROOT}/src/vision/vision_foa_loop.cpp
@@ -395,7 +395,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     ${LIGHT_AI_ROOT}/src/audio/voice_npu_stage.cpp
     ${LIGHT_AI_ROOT}/src/audio/fast_predictor_ipc.cpp
     ${LIGHT_AI_ROOT}/src/audio/fast_predictor_head.cpp
-    ${LIGHT_AI_ROOT}/src/audio/voice_sdr_zipformer.cpp
+    ${LIGHT_AI_ROOT}/src/audio/voice_sdr_encoder.cpp
     ${LIGHT_AI_ROOT}/src/speech/sqlite_wal_store.cpp
     ${LIGHT_AI_ROOT}/src/speech/emmc_backup.cpp
     ${LIGHT_AI_ROOT}/src/speech/voice_backup_worker.cpp

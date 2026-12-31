@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "app/memory_index_bridge.hpp"
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 #include "biocore/basal_ganglia.hpp"
 #include "check.hpp"
 #include "core/perf_clock.hpp"

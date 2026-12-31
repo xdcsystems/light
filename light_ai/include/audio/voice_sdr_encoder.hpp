@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// include/audio/voice_sdr_zipformer.hpp
+// include/audio/voice_sdr_encoder.hpp
 // PR-W4-07 (PR-VOICE-SDR-ZIPFORMER): SdrEncoder (256 x k=24, R/D/T modes, 300 ms look-back,
 // onset+offset delta branch, bit-packed 8 KiB W, 256 B STDP trace, 3-condition EMA c_sil),
 // and SDR gate diagnostics (Jaccard, MP+JL).

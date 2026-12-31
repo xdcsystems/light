@@ -10,7 +10,7 @@
 #include <iostream>
 #include <vector>
 
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 
 namespace
 {

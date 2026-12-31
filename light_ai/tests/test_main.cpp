@@ -116,7 +116,7 @@ int main( int argc, char** argv )
         { "ec_split_and_frozen_gate", &test_ec_split_and_frozen_gate },
         { "ec_flags_online_elig", &test_ec_flags_online_elig },
         { "ec_gini_allocator", &test_ec_gini_allocator },
-        { "voice_sdr_zipformer", &test_voice_sdr_zipformer },
+        { "voice_sdr_encoder", &test_voice_sdr_encoder },
         { "ec_calib_sprt", &test_ec_index_calib_sprt },
         { "vision_latent_sdr", &test_vision_latent_sdr },
         { "vision_foa_loop", &test_vision_foa_loop },
