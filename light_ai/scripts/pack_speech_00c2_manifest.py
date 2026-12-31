@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Standalone Experiment C2 manifest packer (PR-SPEECH-00c2, K-51).
+"""Standalone Experiment C2 manifest packer (PR-SPEECH-00c2, K-51 / W1-2b).
 
 Leak-free, license-audited, speaker/session/SHA-256 disjoint CSV manifest
 compatible with speech_00c2_hearing_bench.py + deterministic negative controls
-and atomic 0644/fsync/O_NOFOLLOW writes. Does NOT touch pack_speech_00c_manifest.py.
+(silence, white_noise, pure_tone), offline NVMe WAV scanner, fail-closed
+no-/tmp/no-symlink/no-eMMC output guards, and atomic 0644/fsync/O_NOFOLLOW
+writes. Does NOT touch pack_speech_00c_manifest.py.
 """
 from __future__ import annotations
 
@@ -23,9 +25,21 @@ import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from run_day0_t3_burnin import (  # noqa: E402
+    read_block_major,
+    read_text_nofollow,
+    validate_no_tmp_and_no_symlink,
+    verify_paths_not_on_device_major,
+)
 
 EXHAUSTED_EXP_C_MANIFEST_SHA256 = "c37008e48cc30b16aa5f73c813aac01ffa65aa433f0fe078012cff97402dac53"
+CANDIDATE_COLUMNS = ("utt_id", "word_id", "speaker_id", "session_id", "gender_timbre", "wav_path", "license_spdx")
 MANIFEST_COLUMNS = ("utt_id", "word_id", "speaker_id", "split", "wav_path", "pcm_sha256", "license_spdx", "duration_sec")
 NEG_CONTROL_COLUMNS = ("control_id", "control_type", "wav_path", "pcm_sha256", "duration_sec", "seed")
 VALID_SPLITS = ("train_fit", "train_cal", "heldout")
@@ -34,6 +48,8 @@ DURATION_BINS = ("lt_0.35s", "0.35_0.55s", "gt_0.55s")
 SAMPLE_RATE_HZ = 16000
 MIN_DURATION_SEC, MAX_DURATION_SEC = 0.15, 2.50
 DEFAULT_MIN_HELDOUT_SPEAKERS = 24
+DEFAULT_MIN_HELDOUT_UTTS = 768
+DEFAULT_MIN_WORDS = 20
 DEFAULT_MAX_GENDER_SKEW = 0.15
 DEFAULT_MIN_SNR_DB = 10.0
 DEFAULT_MAX_CLIP_RATIO = 0.01
@@ -41,7 +57,11 @@ DEFAULT_TRAIN_CAL_FRACTION = 0.25
 DEFAULT_HELDOUT_SPEAKER_FRACTION = 0.30
 DEFAULT_NEG_SILENCE_COUNT = 8
 DEFAULT_NEG_NOISE_COUNT = 8
+DEFAULT_NEG_PURE_TONE_COUNT = 8
 DEFAULT_SEED = 20261229
+DEFAULT_EMMC_DEV = "mmcblk0"
+PURE_TONE_FREQS_HZ = (440.0, 660.0, 880.0, 1000.0, 1320.0, 1760.0, 2200.0, 3000.0)
+PURE_TONE_AMPLITUDE = 8192.0
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
@@ -83,6 +103,45 @@ class ValidatedClip:
     duration_bin: str
     snr_db: float
     clip_ratio: float
+
+
+def _deepest_existing_ancestor(path: Path) -> Path:
+    cur = path if path.is_absolute() else (Path.cwd() / path)
+    while not cur.exists() and not cur.is_symlink():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _validate_output_path(
+    path: Path,
+    label: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    emmc_dev: str = DEFAULT_EMMC_DEV,
+    allow_missing_emmc_dev: bool = False,
+) -> Path:
+    """Fail-closed guard: reject /tmp, symlinks, and eMMC (mmcblk0) write targets."""
+    if not emmc_dev or "/" in emmc_dev or "\\" in emmc_dev or emmc_dev in (".", ".."):
+        raise PackerError(f"invalid --emmc-dev device name: {emmc_dev!r}")
+    try:
+        checked = validate_no_tmp_and_no_symlink(path, label)
+    except ValueError as exc:
+        raise PackerError(str(exc)) from exc
+    dev_file = sys_block_root / emmc_dev / "dev"
+    if not dev_file.exists():
+        if allow_missing_emmc_dev:
+            return checked
+        raise PackerError(f"eMMC device descriptor missing under {sys_block_root}: {emmc_dev}")
+    try:
+        emmc_major = read_block_major(sys_block_root, emmc_dev)
+        probe = _deepest_existing_ancestor(checked)
+        verify_paths_not_on_device_major((probe,), emmc_major, required_paths=())
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise PackerError(f"eMMC write guard rejected {label} ({path}): {exc}") from exc
+    return checked
 
 
 def validate_license_spdx(raw_license: str) -> str:
@@ -147,7 +206,9 @@ def inspect_wav_pcm16_16k(
                 raise PackerError(f"WAV {wav_path} must be uncompressed PCM, got {wf.getcomptype()}")
             n_ch, sw, sr, n_frames = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
             if n_ch != 1 or sw != 2 or sr != SAMPLE_RATE_HZ or n_frames <= 0:
-                raise PackerError(f"WAV {wav_path} must be 16 kHz mono 16-bit PCM, got ch={n_ch} sw={sw} sr={sr} n={n_frames}")
+                raise PackerError(
+                    f"WAV {wav_path} must be 16 kHz mono 16-bit PCM, got ch={n_ch} sw={sw} sr={sr} n={n_frames}"
+                )
             raw = wf.readframes(n_frames)
     except (wave.Error, EOFError, OSError) as exc:
         raise PackerError(f"invalid WAV {wav_path}: {exc}") from exc
@@ -165,14 +226,18 @@ def inspect_wav_pcm16_16k(
 
 
 def load_exclusions(
-    exclusions_json: Path | None = None, exp_c_manifest_csv: Path | None = None,
+    exclusions_json: Optional[Path] = None, exp_c_manifest_csv: Optional[Path] = None,
 ) -> tuple[set[str], set[str], set[str]]:
     """Load excluded speakers, sessions, and pcm_sha256 from Exp C manifest and/or JSON."""
     ex_spk, ex_ses, ex_sha = set(), set(), set()
     if exclusions_json is not None:
         if not exclusions_json.is_file():
             raise PackerError(f"exclusions JSON not found: {exclusions_json}")
-        data = json.loads(exclusions_json.read_text(encoding="utf-8"))
+        try:
+            raw_json = read_text_nofollow(exclusions_json)
+        except OSError as exc:
+            raise PackerError(f"failed to read exclusions JSON {exclusions_json}: {exc}") from exc
+        data = json.loads(raw_json)
         if not isinstance(data, dict):
             raise PackerError("exclusions JSON must be an object")
         ex_spk.update(str(s).strip() for s in data.get("speakers", []))
@@ -185,64 +250,239 @@ def load_exclusions(
     if exp_c_manifest_csv is not None:
         if not exp_c_manifest_csv.is_file():
             raise PackerError(f"Exp C manifest CSV not found: {exp_c_manifest_csv}")
-        with exp_c_manifest_csv.open("r", encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                if row.get("speaker_id"):
-                    ex_spk.add(row["speaker_id"].strip())
-                if row.get("session_id"):
-                    ex_ses.add(row["session_id"].strip())
-                if row.get("pcm_sha256"):
-                    ex_sha.add(row["pcm_sha256"].strip().lower())
+        try:
+            raw_csv = read_text_nofollow(exp_c_manifest_csv)
+        except OSError as exc:
+            raise PackerError(f"failed to read Exp C manifest {exp_c_manifest_csv}: {exc}") from exc
+        for row in csv.DictReader(io.StringIO(raw_csv)):
+            if row.get("speaker_id"):
+                ex_spk.add(row["speaker_id"].strip())
+            if row.get("session_id"):
+                ex_ses.add(row["session_id"].strip())
+            if row.get("pcm_sha256"):
+                ex_sha.add(row["pcm_sha256"].strip().lower())
     return ex_spk, ex_ses, ex_sha
 
 
-def load_candidates_csv(candidates_csv: Path, wav_root: Path | None = None) -> list[CandidateClip]:
-    req = ("utt_id", "word_id", "speaker_id", "session_id", "gender_timbre", "wav_path", "license_spdx")
+def _load_speaker_map(speaker_map_json: Optional[Path]) -> dict[str, str]:
+    if speaker_map_json is None:
+        return {}
+    if not speaker_map_json.is_file():
+        raise PackerError(f"speaker map JSON not found: {speaker_map_json}")
+    try:
+        raw = read_text_nofollow(speaker_map_json)
+    except OSError as exc:
+        raise PackerError(f"failed to read speaker map JSON {speaker_map_json}: {exc}") from exc
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise PackerError("speaker map JSON must be an object mapping speaker_id -> gender_timbre")
+    out: dict[str, str] = {}
+    for spk, val in data.items():
+        spk_s = str(spk).strip()
+        if not spk_s or not SAFE_ID_RE.fullmatch(spk_s):
+            raise PackerError(f"invalid speaker_id in speaker map: {spk!r}")
+        g_raw = val.get("gender_timbre") if isinstance(val, dict) else val
+        if not isinstance(g_raw, str) or not g_raw.strip() or not SAFE_ID_RE.fullmatch(g_raw.strip()):
+            raise PackerError(f"invalid gender_timbre for speaker '{spk_s}' in speaker map")
+        out[spk_s] = g_raw.strip().lower()
+    return out
+
+
+def _parse_scanned_wav_metadata(rel_p: Path, speaker_map: dict[str, str]) -> tuple[str, str, str, str, str]:
+    """Extract (utt_id, word_id, speaker_id, session_id, gender_timbre) from relative WAV path.
+
+    Supported deterministic layouts under wav_dir:
+      - 5-part: <gender_timbre>/<speaker_id>/<session_id>/<word_id>/<utt_id>.wav
+      - 4-part: <speaker_id>/<session_id>/<word_id>/<utt_id>.wav (requires speaker_map entry)
+    """
+    parts = rel_p.parts
+    if len(parts) == 5:
+        gender, spk, ses, word, fname = parts
+        utt = Path(fname).stem
+    elif len(parts) == 4:
+        spk, ses, word, fname = parts
+        utt = Path(fname).stem
+        if spk not in speaker_map:
+            raise PackerError(f"missing gender_timbre in speaker_map for 4-level path: {rel_p.as_posix()}")
+        gender = speaker_map[spk]
+    else:
+        raise PackerError(
+            f"unsupported WAV path layout '{rel_p.as_posix()}': expected "
+            "<gender>/<speaker>/<session>/<word>/<utt>.wav or <speaker>/<session>/<word>/<utt>.wav"
+        )
+    if spk in speaker_map and speaker_map[spk] != gender.lower():
+        raise PackerError(f"gender_timbre mismatch for speaker '{spk}' at {rel_p.as_posix()}")
+    for label, val in (
+        ("utt_id", utt), ("word_id", word), ("speaker_id", spk), ("session_id", ses), ("gender_timbre", gender),
+    ):
+        if not val or not SAFE_ID_RE.fullmatch(val):
+            raise PackerError(f"invalid {label}={val!r} in {rel_p.as_posix()}")
+    return utt, word, spk, ses, gender.lower()
+
+
+def scan_wav_dir_to_candidates(
+    wav_dir: Path,
+    out_candidates_csv: Path,
+    *,
+    default_license_spdx: str,
+    speaker_map_json: Optional[Path] = None,
+    exclusions_json: Optional[Path] = None,
+    exp_c_manifest_csv: Optional[Path] = None,
+    min_snr_db: float = DEFAULT_MIN_SNR_DB,
+    max_clip_ratio: float = DEFAULT_MAX_CLIP_RATIO,
+    min_dur_sec: float = MIN_DURATION_SEC,
+    max_dur_sec: float = MAX_DURATION_SEC,
+    sys_block_root: Path = Path("/sys/block"),
+    emmc_dev: str = DEFAULT_EMMC_DEV,
+    allow_missing_emmc_dev: bool = False,
+) -> dict[str, Any]:
+    """Offline local NVMe WAV scanner/filter producing a validated candidates CSV + .sha256."""
+    try:
+        validate_no_tmp_and_no_symlink(wav_dir, "wav_dir")
+    except ValueError as exc:
+        raise PackerError(str(exc)) from exc
+    if not wav_dir.is_dir():
+        raise PackerError(f"wav_dir not found or not a directory: {wav_dir}")
+    _validate_output_path(out_candidates_csv, "out_candidates_csv", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
+    lic = validate_license_spdx(default_license_spdx)
+    ex_spk, ex_ses, ex_sha = load_exclusions(exclusions_json, exp_c_manifest_csv)
+    speaker_map = _load_speaker_map(speaker_map_json)
+
+    wav_root = wav_dir.resolve()
+    wav_files: list[Path] = []
+    for root_str, dirnames, filenames in os.walk(str(wav_root), followlinks=False):
+        root_p = Path(root_str)
+        dirnames.sort()
+        for d in dirnames:
+            dp = root_p / d
+            if dp.is_symlink():
+                raise PackerError(f"symlink directory rejected under wav_dir: {dp}")
+        for fn in sorted(filenames):
+            if fn.lower().endswith(".wav"):
+                fp = root_p / fn
+                if fp.is_symlink():
+                    raise PackerError(f"symlink WAV rejected under wav_dir: {fp}")
+                wav_files.append(fp)
+
+    rows: list[dict[str, str]] = []
+    seen_utts: set[str] = set()
+    seen_shas: set[str] = set()
+    rejected: dict[str, int] = {
+        "excluded_exp_c": 0, "wav_qc": 0, "duplicate_utt": 0, "duplicate_sha256": 0,
+    }
+    for wp in wav_files:
+        rel_p = wp.relative_to(wav_root)
+        utt, word, spk, ses, gender = _parse_scanned_wav_metadata(rel_p, speaker_map)
+        if spk in ex_spk or ses in ex_ses:
+            rejected["excluded_exp_c"] += 1
+            continue
+        if utt in seen_utts:
+            rejected["duplicate_utt"] += 1
+            continue
+        try:
+            pcm_sha, _dur, _snr, _clip = inspect_wav_pcm16_16k(
+                wp, min_snr_db=min_snr_db, max_clip_ratio=max_clip_ratio,
+                min_dur_sec=min_dur_sec, max_dur_sec=max_dur_sec,
+            )
+        except PackerError:
+            rejected["wav_qc"] += 1
+            continue
+        if pcm_sha in ex_sha:
+            rejected["excluded_exp_c"] += 1
+            continue
+        if pcm_sha in seen_shas:
+            rejected["duplicate_sha256"] += 1
+            continue
+        seen_utts.add(utt)
+        seen_shas.add(pcm_sha)
+        rows.append({
+            "utt_id": utt, "word_id": word, "speaker_id": spk, "session_id": ses,
+            "gender_timbre": gender, "wav_path": rel_p.as_posix(), "license_spdx": lic,
+        })
+    if not rows:
+        raise PackerError(f"no valid WAV clips accepted from {wav_dir} (rejected={rejected})")
+
+    sbuf = io.StringIO()
+    w = csv.DictWriter(sbuf, fieldnames=list(CANDIDATE_COLUMNS), lineterminator="\n")
+    w.writeheader()
+    w.writerows(rows)
+    cand_sha = atomic_write_bytes(
+        out_candidates_csv, sbuf.getvalue().encode("utf-8"),
+        sys_block_root=sys_block_root, emmc_dev=emmc_dev,
+        allow_missing_emmc_dev=allow_missing_emmc_dev,
+    )
+    sidecar = write_sha256_sidecar(
+        out_candidates_csv, cand_sha, sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev,
+    )
+    return {
+        "candidates_csv": str(out_candidates_csv),
+        "candidates_sha256": cand_sha,
+        "candidates_sha256_file": str(sidecar),
+        "wav_root": str(wav_root),
+        "n_scanned": len(wav_files),
+        "n_accepted": len(rows),
+        "rejected_counts": rejected,
+    }
+
+
+def load_candidates_csv(candidates_csv: Path, wav_root: Optional[Path] = None) -> list[CandidateClip]:
+    req = CANDIDATE_COLUMNS
     if not candidates_csv.is_file():
         raise PackerError(f"candidates CSV not found: {candidates_csv}")
+    try:
+        raw_csv = read_text_nofollow(candidates_csv)
+    except OSError as exc:
+        raise PackerError(f"failed to read candidates CSV {candidates_csv}: {exc}") from exc
     base_dir = wav_root.resolve() if wav_root is not None else candidates_csv.resolve().parent
     out: list[CandidateClip] = []
-    with candidates_csv.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if not reader.fieldnames or any(c not in reader.fieldnames for c in req):
-            raise PackerError(f"candidates CSV must contain columns: {req}")
-        for idx, row in enumerate(reader, start=2):
-            v = {c: (row.get(c) or "").strip() for c in req}
-            for k in ("utt_id", "word_id", "speaker_id", "session_id", "gender_timbre"):
-                if not v[k] or not SAFE_ID_RE.fullmatch(v[k]):
-                    raise PackerError(f"row {idx}: invalid {k}={v[k]!r}")
-            lic = validate_license_spdx(v["license_spdx"])
-            raw_wp = v["wav_path"]
-            if not raw_wp or "\x00" in raw_wp:
-                raise PackerError(f"row {idx}: invalid wav_path={raw_wp!r}")
-            wp = Path(raw_wp)
-            if wp.is_absolute():
-                try:
-                    rel_p = wp.relative_to(base_dir)
-                except ValueError as exc:
-                    raise PackerError(
-                        f"row {idx}: absolute wav_path {wp} is outside wav_root {base_dir}"
-                    ) from exc
-                abs_p = wp
-            else:
-                if ".." in wp.parts:
-                    raise PackerError(f"row {idx}: parent traversal '..' forbidden in wav_path={raw_wp!r}")
-                rel_p = wp
-                abs_p = base_dir / wp
-            rel_str = rel_p.as_posix()
-            if not rel_str or rel_str.startswith("/") or ".." in Path(rel_str).parts:
-                raise PackerError(f"row {idx}: invalid relative wav_path={rel_str!r}")
-            out.append(CandidateClip(
-                v["utt_id"], v["word_id"], v["speaker_id"], v["session_id"],
-                v["gender_timbre"].lower(), abs_p, rel_str, lic,
-            ))
+    reader = csv.DictReader(io.StringIO(raw_csv))
+    if not reader.fieldnames or any(c not in reader.fieldnames for c in req):
+        raise PackerError(f"candidates CSV must contain columns: {req}")
+    for idx, row in enumerate(reader, start=2):
+        v = {c: (row.get(c) or "").strip() for c in req}
+        for k in ("utt_id", "word_id", "speaker_id", "session_id", "gender_timbre"):
+            if not v[k] or not SAFE_ID_RE.fullmatch(v[k]):
+                raise PackerError(f"row {idx}: invalid {k}={v[k]!r}")
+        lic = validate_license_spdx(v["license_spdx"])
+        raw_wp = v["wav_path"]
+        if not raw_wp or "\x00" in raw_wp:
+            raise PackerError(f"row {idx}: invalid wav_path={raw_wp!r}")
+        wp = Path(raw_wp)
+        if wp.is_absolute():
+            try:
+                rel_p = wp.relative_to(base_dir)
+            except ValueError as exc:
+                raise PackerError(
+                    f"row {idx}: absolute wav_path {wp} is outside wav_root {base_dir}"
+                ) from exc
+            abs_p = wp
+        else:
+            if ".." in wp.parts:
+                raise PackerError(f"row {idx}: parent traversal '..' forbidden in wav_path={raw_wp!r}")
+            rel_p = wp
+            abs_p = base_dir / wp
+        rel_str = rel_p.as_posix()
+        if not rel_str or rel_str.startswith("/") or ".." in Path(rel_str).parts:
+            raise PackerError(f"row {idx}: invalid relative wav_path={rel_str!r}")
+        out.append(CandidateClip(
+            v["utt_id"], v["word_id"], v["speaker_id"], v["session_id"],
+            v["gender_timbre"].lower(), abs_p, rel_str, lic,
+        ))
     if not out:
         raise PackerError("candidates CSV is empty")
     return out
 
 
-def atomic_write_bytes(target_path: Path, data: bytes) -> str:
-    """Atomically write bytes with 0644, O_NOFOLLOW, fsync, and parent dir fsync."""
+def atomic_write_bytes(
+    target_path: Path,
+    data: bytes,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    emmc_dev: str = DEFAULT_EMMC_DEV,
+    allow_missing_emmc_dev: bool = False,
+) -> str:
+    """Atomically write bytes with 0644, O_NOFOLLOW, fsync, parent fsync, and NVMe/no-tmp guard."""
+    _validate_output_path(target_path, "output_file", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     if target_path.is_symlink():
         raise PackerError(f"refusing to overwrite symlink: {target_path}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,9 +512,20 @@ def atomic_write_bytes(target_path: Path, data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def write_sha256_sidecar(target_path: Path, digest_hex: str) -> Path:
+def write_sha256_sidecar(
+    target_path: Path,
+    digest_hex: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    emmc_dev: str = DEFAULT_EMMC_DEV,
+    allow_missing_emmc_dev: bool = False,
+) -> Path:
     sidecar = Path(f"{target_path}.sha256")
-    atomic_write_bytes(sidecar, f"{digest_hex}  {target_path.name}\n".encode("utf-8"))
+    atomic_write_bytes(
+        sidecar, f"{digest_hex}  {target_path.name}\n".encode("utf-8"),
+        sys_block_root=sys_block_root, emmc_dev=emmc_dev,
+        allow_missing_emmc_dev=allow_missing_emmc_dev,
+    )
     return sidecar
 
 
@@ -356,13 +607,22 @@ def _assign_speaker_splits(
 
 
 def generate_negative_controls(
-    out_dir: Path, *, silence_count: int = DEFAULT_NEG_SILENCE_COUNT,
-    noise_count: int = DEFAULT_NEG_NOISE_COUNT, seed: int = DEFAULT_SEED,
+    out_dir: Path,
+    *,
+    silence_count: int = DEFAULT_NEG_SILENCE_COUNT,
+    noise_count: int = DEFAULT_NEG_NOISE_COUNT,
+    pure_tone_count: int = DEFAULT_NEG_PURE_TONE_COUNT,
+    seed: int = DEFAULT_SEED,
+    sys_block_root: Path = Path("/sys/block"),
+    emmc_dev: str = DEFAULT_EMMC_DEV,
+    allow_missing_emmc_dev: bool = False,
 ) -> tuple[list[dict[str, Any]], Path, str]:
-    """Generate deterministic silence + white-noise 16 kHz PCM16 WAVs and manifest."""
-    if silence_count < 1 or noise_count < 1:
-        raise PackerError("silence_count and noise_count must be >= 1")
+    """Generate deterministic silence + white-noise + pure-tone 16 kHz PCM16 WAVs and manifest."""
+    if silence_count < 1 or noise_count < 1 or pure_tone_count < 1:
+        raise PackerError("silence_count, noise_count, and pure_tone_count must be >= 1")
+    _validate_output_path(out_dir, "negative_controls_root", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     neg_dir = out_dir / "negative_controls"
+    _validate_output_path(neg_dir, "negative_controls_dir", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     neg_dir.mkdir(parents=True, exist_ok=True)
     durations = (0.28, 0.45, 0.65)
     rows: list[dict[str, Any]] = []
@@ -376,7 +636,7 @@ def generate_negative_controls(
             wf.setframerate(SAMPLE_RATE_HZ)
             wf.writeframes(raw)
         wpath = neg_dir / f"{cid}.wav"
-        atomic_write_bytes(wpath, buf.getvalue())
+        atomic_write_bytes(wpath, buf.getvalue(), sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
         rows.append({
             "control_id": cid, "control_type": ctype, "wav_path": str(wpath),
             "pcm_sha256": hashlib.sha256(raw).hexdigest(), "duration_sec": f"{dur:.4f}", "seed": str(s_val),
@@ -388,30 +648,54 @@ def generate_negative_controls(
     for i in range(noise_count):
         dur = durations[i % len(durations)]
         rng = random.Random(seed + 10000 + i)
-        samps = [int(max(-12000, min(12000, round(rng.gauss(0.0, 2800.0))))) for _ in range(int(round(dur * SAMPLE_RATE_HZ)))]
+        samps = [
+            int(max(-12000, min(12000, round(rng.gauss(0.0, 2800.0)))))
+            for _ in range(int(round(dur * SAMPLE_RATE_HZ)))
+        ]
         _emit(f"neg_white_noise_{i:03d}", "white_noise", samps, dur, seed + 10000 + i)
+    for i in range(pure_tone_count):
+        dur = durations[i % len(durations)]
+        freq_hz = PURE_TONE_FREQS_HZ[i % len(PURE_TONE_FREQS_HZ)]
+        n_samps = int(round(dur * SAMPLE_RATE_HZ))
+        samps = [
+            int(round(PURE_TONE_AMPLITUDE * math.sin(2.0 * math.pi * freq_hz * (j / float(SAMPLE_RATE_HZ)))))
+            for j in range(n_samps)
+        ]
+        _emit(f"neg_pure_tone_{i:03d}", "pure_tone", samps, dur, seed + 20000 + i)
 
     sbuf = io.StringIO()
     w = csv.DictWriter(sbuf, fieldnames=list(NEG_CONTROL_COLUMNS), lineterminator="\n")
     w.writeheader()
     w.writerows(rows)
     neg_csv = out_dir / "speech_00c2_negative_controls.csv"
-    neg_sha = atomic_write_bytes(neg_csv, sbuf.getvalue().encode("utf-8"))
-    write_sha256_sidecar(neg_csv, neg_sha)
+    neg_sha = atomic_write_bytes(
+        neg_csv, sbuf.getvalue().encode("utf-8"), sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev,
+    )
+    write_sha256_sidecar(neg_csv, neg_sha, sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     return rows, neg_csv, neg_sha
 
 
 def pack_c2_manifest(
-    candidates_csv: Path, out_manifest_csv: Path, *, wav_root: Path | None = None,
-    exclusions_json: Path | None = None, exp_c_manifest_csv: Path | None = None,
-    min_heldout_speakers: int = DEFAULT_MIN_HELDOUT_SPEAKERS, max_gender_skew: float = DEFAULT_MAX_GENDER_SKEW,
+    candidates_csv: Path, out_manifest_csv: Path, *, wav_root: Optional[Path] = None,
+    exclusions_json: Optional[Path] = None, exp_c_manifest_csv: Optional[Path] = None,
+    min_heldout_speakers: int = DEFAULT_MIN_HELDOUT_SPEAKERS,
+    min_heldout_utts: int = DEFAULT_MIN_HELDOUT_UTTS,
+    min_words: int = DEFAULT_MIN_WORDS,
+    max_gender_skew: float = DEFAULT_MAX_GENDER_SKEW,
     min_snr_db: float = DEFAULT_MIN_SNR_DB, max_clip_ratio: float = DEFAULT_MAX_CLIP_RATIO,
     heldout_speaker_fraction: float = DEFAULT_HELDOUT_SPEAKER_FRACTION,
     train_cal_fraction: float = DEFAULT_TRAIN_CAL_FRACTION,
     neg_silence_count: int = DEFAULT_NEG_SILENCE_COUNT, neg_noise_count: int = DEFAULT_NEG_NOISE_COUNT,
+    neg_pure_tone_count: int = DEFAULT_NEG_PURE_TONE_COUNT,
     require_all_duration_bins: bool = True, seed: int = DEFAULT_SEED,
+    sys_block_root: Path = Path("/sys/block"), emmc_dev: str = DEFAULT_EMMC_DEV,
+    allow_missing_emmc_dev: bool = False,
 ) -> dict[str, Any]:
     """Validate, stratify, audit disjointness, and atomically write Experiment C2 manifest."""
+    if min_heldout_speakers < 1 or min_heldout_utts < 1 or min_words < 1:
+        raise PackerError("min_heldout_speakers, min_heldout_utts, and min_words must be >= 1")
+    _validate_output_path(out_manifest_csv, "out_manifest_csv", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
+    _validate_output_path(out_manifest_csv.parent, "out_manifest_dir", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     ex_spk, ex_ses, ex_sha = load_exclusions(exclusions_json, exp_c_manifest_csv)
     cands = load_candidates_csv(candidates_csv, wav_root=wav_root)
     seen_utts, seen_shas, validated = set(), set(), []
@@ -422,7 +706,9 @@ def pack_c2_manifest(
             raise PackerError(f"speaker_id '{c.speaker_id}' overlaps exhausted Experiment C")
         if c.session_id in ex_ses:
             raise PackerError(f"session_id '{c.session_id}' overlaps exhausted Experiment C")
-        pcm_sha, dur, snr_db, clip_r = inspect_wav_pcm16_16k(c.wav_path, min_snr_db=min_snr_db, max_clip_ratio=max_clip_ratio)
+        pcm_sha, dur, snr_db, clip_r = inspect_wav_pcm16_16k(
+            c.wav_path, min_snr_db=min_snr_db, max_clip_ratio=max_clip_ratio,
+        )
         if pcm_sha in ex_sha:
             raise PackerError(f"pcm_sha256 {pcm_sha} ({c.utt_id}) overlaps exhausted Experiment C")
         if pcm_sha in seen_shas:
@@ -452,6 +738,11 @@ def pack_c2_manifest(
     if missing_words:
         raise PackerError(f"heldout words missing in train_fit: {missing_words}")
     train_clips, heldout_clips = by_split["train_fit"] + by_split["train_cal"], by_split["heldout"]
+    if len(heldout_clips) < min_heldout_utts:
+        raise PackerError(f"heldout utterances {len(heldout_clips)} < required {min_heldout_utts}")
+    heldout_words = {c.word_id for c in heldout_clips}
+    if len(heldout_words) < min_words:
+        raise PackerError(f"heldout distinct words {len(heldout_words)} < required {min_words}")
     train_gender = _check_gender_balance(train_clips, "train", max_gender_skew)
     heldout_gender = _check_gender_balance(heldout_clips, "heldout", max_gender_skew)
     dur_strat: dict[str, dict[str, int]] = {}
@@ -475,47 +766,100 @@ def pack_c2_manifest(
     manifest_sha = hashlib.sha256(csv_bytes).hexdigest()
     if manifest_sha == EXHAUSTED_EXP_C_MANIFEST_SHA256:
         raise PackerError("output manifest SHA-256 equals exhausted Experiment C manifest SHA-256")
-    written_sha = atomic_write_bytes(out_manifest_csv, csv_bytes)
-    sidecar = write_sha256_sidecar(out_manifest_csv, written_sha)
     neg_rows, neg_csv, neg_sha = generate_negative_controls(
-        out_manifest_csv.parent, silence_count=neg_silence_count, noise_count=neg_noise_count, seed=seed,
+        out_manifest_csv.parent, silence_count=neg_silence_count, noise_count=neg_noise_count,
+        pure_tone_count=neg_pure_tone_count, seed=seed, sys_block_root=sys_block_root, emmc_dev=emmc_dev,
+        allow_missing_emmc_dev=allow_missing_emmc_dev,
     )
+    written_sha = atomic_write_bytes(
+        out_manifest_csv, csv_bytes, sys_block_root=sys_block_root, emmc_dev=emmc_dev,
+        allow_missing_emmc_dev=allow_missing_emmc_dev,
+    )
+    sidecar = write_sha256_sidecar(
+        out_manifest_csv, written_sha, sys_block_root=sys_block_root, emmc_dev=emmc_dev,
+        allow_missing_emmc_dev=allow_missing_emmc_dev,
+    )
+    neg_by_type: dict[str, int] = {}
+    for nr in neg_rows:
+        ct = str(nr["control_type"])
+        neg_by_type[ct] = neg_by_type.get(ct, 0) + 1
     return {
         "experiment": "PR-SPEECH-00c2-manifest-packer",
         "exhausted_exp_c_manifest_sha256": EXHAUSTED_EXP_C_MANIFEST_SHA256,
         "manifest_csv": str(out_manifest_csv), "manifest_sha256": written_sha, "manifest_sha256_file": str(sidecar),
-        "negative_controls_csv": str(neg_csv), "negative_controls_sha256": neg_sha, "negative_controls_count": len(neg_rows),
+        "negative_controls_csv": str(neg_csv), "negative_controls_sha256": neg_sha,
+        "negative_controls_count": len(neg_rows), "negative_controls_by_type": neg_by_type,
         "n_clips_total": len(validated), "n_clips_by_split": {s: len(by_split[s]) for s in VALID_SPLITS},
         "n_speakers_by_split": {s: len({c.speaker_id for c in by_split[s]}) for s in VALID_SPLITS},
+        "n_heldout_words": len(heldout_words),
         "gender_balance": {"train": train_gender, "heldout": heldout_gender}, "duration_stratification": dur_strat,
-        "min_heldout_speakers": min_heldout_speakers, "max_gender_skew": max_gender_skew, "seed": seed,
+        "min_heldout_speakers": min_heldout_speakers, "min_heldout_utts": min_heldout_utts,
+        "min_words": min_words, "max_gender_skew": max_gender_skew, "seed": seed,
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="PR-SPEECH-00c2 standalone manifest packer.")
-    p.add_argument("candidates_csv", type=Path, help="Input candidates CSV")
-    p.add_argument("--out-manifest", required=True, type=Path, help="Output C2 manifest CSV")
+def main(argv: Optional[list[str]] = None) -> int:
+    p = argparse.ArgumentParser(description="PR-SPEECH-00c2 standalone manifest packer and offline WAV scanner.")
+    p.add_argument("candidates_csv", nargs="?", type=Path, default=None, help="Input candidates CSV")
+    p.add_argument("--scan-wav-dir", type=Path, default=None, help="Offline local NVMe WAV dir to scan")
+    p.add_argument("--out-candidates", type=Path, default=None, help="Output candidates CSV for --scan-wav-dir")
+    p.add_argument("--default-license-spdx", type=str, default=None, help="SPDX license for --scan-wav-dir")
+    p.add_argument("--speaker-map-json", type=Path, default=None, help="Optional speaker->gender map JSON")
+    p.add_argument("--out-manifest", type=Path, default=None, help="Output C2 manifest CSV")
     p.add_argument("--out-report", type=Path, default=None, help="Optional JSON report path")
     p.add_argument("--wav-root", type=Path, default=None, help="Root dir for relative wav_path")
     p.add_argument("--exclusions-json", type=Path, default=None, help="Excluded speakers/sessions/SHA-256 JSON")
     p.add_argument("--exp-c-manifest", type=Path, default=None, help="Exhausted Exp C manifest CSV to exclude")
     p.add_argument("--min-heldout-speakers", type=int, default=DEFAULT_MIN_HELDOUT_SPEAKERS)
+    p.add_argument("--min-heldout-utts", type=int, default=DEFAULT_MIN_HELDOUT_UTTS)
+    p.add_argument("--min-words", type=int, default=DEFAULT_MIN_WORDS)
     p.add_argument("--max-gender-skew", type=float, default=DEFAULT_MAX_GENDER_SKEW)
     p.add_argument("--min-snr-db", type=float, default=DEFAULT_MIN_SNR_DB)
     p.add_argument("--max-clip-ratio", type=float, default=DEFAULT_MAX_CLIP_RATIO)
+    p.add_argument("--emmc-dev", type=str, default=DEFAULT_EMMC_DEV, help="Forbidden eMMC block device name")
+    p.add_argument("--sys-block-root", type=Path, default=Path("/sys/block"), help="sysfs block root")
+    p.add_argument("--allow-missing-emmc-dev", action="store_true", help="Off-target opt-out if eMMC sysfs missing")
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = p.parse_args(argv)
     try:
-        rep = pack_c2_manifest(
-            args.candidates_csv, args.out_manifest, wav_root=args.wav_root, exclusions_json=args.exclusions_json,
-            exp_c_manifest_csv=args.exp_c_manifest, min_heldout_speakers=args.min_heldout_speakers,
-            max_gender_skew=args.max_gender_skew, min_snr_db=args.min_snr_db,
-            max_clip_ratio=args.max_clip_ratio, seed=args.seed,
-        )
+        scan_rep: Optional[dict[str, Any]] = None
+        cand_csv = args.candidates_csv
+        wav_root = args.wav_root
+        if args.scan_wav_dir is not None:
+            if args.out_candidates is None:
+                raise PackerError("--scan-wav-dir requires --out-candidates")
+            if not args.default_license_spdx:
+                raise PackerError("--scan-wav-dir requires --default-license-spdx")
+            scan_rep = scan_wav_dir_to_candidates(
+                args.scan_wav_dir, args.out_candidates, default_license_spdx=args.default_license_spdx,
+                speaker_map_json=args.speaker_map_json, exclusions_json=args.exclusions_json,
+                exp_c_manifest_csv=args.exp_c_manifest, min_snr_db=args.min_snr_db,
+                max_clip_ratio=args.max_clip_ratio, sys_block_root=args.sys_block_root,
+                emmc_dev=args.emmc_dev, allow_missing_emmc_dev=args.allow_missing_emmc_dev,
+            )
+            cand_csv = args.out_candidates
+            if wav_root is None:
+                wav_root = args.scan_wav_dir
+        if args.out_manifest is not None:
+            if cand_csv is None:
+                raise PackerError("candidates_csv or --scan-wav-dir is required when --out-manifest is set")
+            rep = pack_c2_manifest(
+                cand_csv, args.out_manifest, wav_root=wav_root, exclusions_json=args.exclusions_json,
+                exp_c_manifest_csv=args.exp_c_manifest, min_heldout_speakers=args.min_heldout_speakers,
+                min_heldout_utts=args.min_heldout_utts, min_words=args.min_words,
+                max_gender_skew=args.max_gender_skew, min_snr_db=args.min_snr_db,
+                max_clip_ratio=args.max_clip_ratio, seed=args.seed, sys_block_root=args.sys_block_root,
+                emmc_dev=args.emmc_dev, allow_missing_emmc_dev=args.allow_missing_emmc_dev,
+            )
+            if scan_rep is not None:
+                rep["scan_summary"] = scan_rep
+        elif scan_rep is not None:
+            rep = scan_rep
+        else:
+            raise PackerError("specify --out-manifest and/or --scan-wav-dir")
         payload = (json.dumps(rep, indent=2, sort_keys=True) + "\n").encode("utf-8")
         if args.out_report is not None:
-            atomic_write_bytes(args.out_report, payload)
+            atomic_write_bytes(args.out_report, payload, sys_block_root=args.sys_block_root, emmc_dev=args.emmc_dev, allow_missing_emmc_dev=args.allow_missing_emmc_dev)
         else:
             sys.stdout.write(payload.decode("utf-8"))
     except (PackerError, OSError, ValueError) as exc:
