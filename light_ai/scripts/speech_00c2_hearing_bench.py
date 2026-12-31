@@ -1,6 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Experiment C2 standalone hearing benchmark harness (Record 126-3)."""
+"""Experiment C2 standalone hearing benchmark harness (Record 126-3).
+
+Pooling contract of the 5x256/24 geometry ("5x_onset_vad"):
+  1. Active region. With --wav-root (parity path) the energy VAD runs on the manifest WAV (PCM SHA-256 verified):
+     10 ms frame RMS, active when RMS >= 0.08 * max RMS, region = first..last active frame padded by 10 ms, mapped
+     proportionally onto the SSL feature frames (floor start, ceil end). Without --wav-root the same threshold is
+     applied to the per-frame RMS of the feature vectors (proxy, not validated against audio).
+  2. The region is split uniformly into 5 segments starting at the onset.
+  3. Each segment is mean-pooled, L2-normalized, projected to a 256-bit k=24 SDR.
+  4. The float codes are scaled by [0.35, 0.25, 0.15, 0.15, 0.10], concatenated and L2-normalized.
+     Binary active sets (Jaccard, SDR gap) are not weighted.
+  Fallback: flat (zero) energy, fewer than 5 frames, or an active region shorter than 5 frames gives the uniform
+  5-split of all frames (weights unchanged).
+The features must be extracted from the untrimmed WAV: the crop is applied to frames, after the encoder.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +27,7 @@ import math
 import os
 import random
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -26,6 +41,11 @@ DECISIVE_SDR_GEOMETRIES: Tuple[str, ...] = ("256/24", "3x256/24", "5x256/24", "7
 OPTIONAL_FLOAT_GEOMETRY = "float"
 ALL_VALID_GEOMETRIES: FrozenSet[str] = frozenset(DECISIVE_SDR_GEOMETRIES + (OPTIONAL_FLOAT_GEOMETRY,))
 VALID_SPLITS: Tuple[str, ...] = ("train_fit", "train_cal", "heldout")
+DEFAULT_PRIMARY_GEOMETRY = "5x256/24"
+ONSET_VAD_WEIGHTS: Tuple[float, ...] = (0.35, 0.25, 0.15, 0.15, 0.10)
+ONSET_VAD_REL_THRESHOLD = 0.08
+ONSET_VAD_PAD_SEC = 0.010
+ONSET_VAD_FRAME_SAMPLES = 160
 
 DEFAULT_MIN_HELDOUT_SPEAKERS = 24
 DEFAULT_MIN_HELDOUT_UTTS = 768
@@ -108,10 +128,7 @@ def is_disallowed_license(spdx: str, *, allow_rnd_reference: bool = False) -> bo
     cleaned = spdx.strip()
     if allow_rnd_reference:
         return cleaned not in RND_REFERENCE_ALLOWED_LICENSES
-    if cleaned not in DECISIVE_ALLOWED_LICENSES:
-        return True
-    u = cleaned.upper()
-    return ("NC" in u) or ("-SA" in u) or ("SHAREALIKE" in u)
+    return cleaned not in DECISIVE_ALLOWED_LICENSES
 
 
 def validate_encoder_spec(spec: C2EncoderSpec, require_decisive: bool = True) -> None:
@@ -326,6 +343,59 @@ def _split_temporal_thirds(frames: Sequence[Sequence[float]]) -> List[List[Seque
     return _split_temporal_segments(frames, 3)
 
 
+def onset_vad_span(samples: Sequence[float], sample_rate_hz: int) -> Optional[Tuple[float, float]]:
+    """Energy VAD on PCM: (start, end) of the active region as fractions of the clip, None when silent."""
+    n = len(samples)
+    step = ONSET_VAD_FRAME_SAMPLES
+    rms = [math.sqrt(sum(x * x for x in samples[i:i + step]) / len(samples[i:i + step])) for i in range(0, n, step)]
+    peak = max(rms, default=0.0)
+    if peak <= 0.0:
+        return None
+    active = [i for i, v in enumerate(rms) if v >= ONSET_VAD_REL_THRESHOLD * peak]
+    pad = int(round(ONSET_VAD_PAD_SEC * sample_rate_hz))
+    return max(0, active[0] * step - pad) / n, min(n, (active[-1] + 1) * step + pad) / n
+
+
+def _onset_vad_region(frames: Sequence[Sequence[float]], span: Optional[Tuple[float, float]]) -> Sequence[Sequence[float]]:
+    n, segs = len(frames), len(ONSET_VAD_WEIGHTS)
+    if span is None:
+        rms = [math.sqrt(sum(v * v for v in fr) / len(fr)) for fr in frames]
+        peak = max(rms, default=0.0)
+        if peak <= 0.0:
+            return frames
+        active = [i for i, v in enumerate(rms) if v >= ONSET_VAD_REL_THRESHOLD * peak]
+        lo, hi = active[0], active[-1] + 1
+    else:
+        lo, hi = max(0, math.floor(span[0] * n + 1e-9)), min(n, math.ceil(span[1] * n - 1e-9))
+    return frames[lo:hi] if hi - lo >= segs else frames
+
+
+def load_vad_spans(items: Sequence[C2UtteranceItem], wav_root: Path) -> Dict[str, Optional[Tuple[float, float]]]:
+    """Per-utterance onset VAD spans from the manifest WAVs; fail-closed on a PCM SHA-256 mismatch."""
+    base = _load_base_module()
+    spans: Dict[str, Optional[Tuple[float, float]]] = {}
+    for it in items:
+        samples, rate = base.read_wav_pcm16_mono(base._resolve_safe_wav_path(wav_root, it.wav_path))
+        pcm = struct.pack(f"<{len(samples)}h", *(int(x * 32768.0) for x in samples))
+        if hashlib.sha256(pcm).hexdigest() != it.pcm_sha256:
+            raise ValueError(f"pcm_sha256 mismatch for {it.utt_id}")
+        spans[it.utt_id] = onset_vad_span(samples, rate)
+    return spans
+
+
+def load_c2_features(features_json: Path, spec: C2EncoderSpec) -> Dict[str, Sequence[Sequence[float]]]:
+    """Frames by utterance from one SSL feature JSON; fail-closed unless its _meta matches the encoder spec."""
+    bundle = _load_base_module().load_precomputed_ssl_features(features_json)
+    if not bundle.has_valid_meta:
+        raise ValueError(f"incomplete _meta {list(bundle.meta_missing_fields)} in {features_json}")
+    if bundle.layer_idx != spec.layer_idx or bundle.model_rev != spec.model_rev:
+        raise ValueError(
+            f"feature provenance mismatch for {spec.name}: layer_idx={bundle.layer_idx} model_rev={bundle.model_rev!r}, "
+            f"expected layer_idx={spec.layer_idx} model_rev={spec.model_rev!r}"
+        )
+    return bundle.frames_by_utt
+
+
 def _project_vec(vec: Sequence[float], mat: Sequence[Sequence[float]]) -> List[float]:
     return [sum(row[j] * vec[j] for j in range(len(vec))) for row in mat]
 
@@ -335,6 +405,7 @@ def encode_utterance_geometry(
     geometry: str,
     proj_cache: Dict[Tuple[int, int, int], List[List[float]]],
     seed: int,
+    vad_span: Optional[Tuple[float, float]] = None,
 ) -> Tuple[List[float], Optional[FrozenSet[int]]]:
     base = _load_base_module()
     if geometry not in ALL_VALID_GEOMETRIES:
@@ -353,7 +424,10 @@ def encode_utterance_geometry(
         out_dim, k_act = (256, 24) if geometry == "256/24" else (768, 72)
         dense = base._topk_binary_sdr(_project_vec(base.l2_normalize(_mean_pool(frames)), _mat(out_dim, seed)), k_act)
         return base.l2_normalize(dense), frozenset(i for i, v in enumerate(dense) if v > 0.0)
-    num_segs = 3 if geometry == "3x256/24" else 5
+    num_segs, weights = 3, (1.0, 1.0, 1.0)
+    if geometry == "5x256/24":
+        num_segs, weights = len(ONSET_VAD_WEIGHTS), ONSET_VAD_WEIGHTS
+        frames = _onset_vad_region(frames, vad_span)
     active: Set[int] = set()
     dense_multi: List[float] = []
     for idx, seg_frames in enumerate(_split_temporal_segments(frames, num_segs)):
@@ -361,7 +435,7 @@ def encode_utterance_geometry(
         seg_dense = base._topk_binary_sdr(_project_vec(base.l2_normalize(_mean_pool(seg_frames)), _mat(256, seg_seed)), 24)
         off = idx * 256
         active.update(off + i for i, v in enumerate(seg_dense) if v > 0.0)
-        dense_multi.extend(seg_dense)
+        dense_multi.extend(weights[idx] * v for v in seg_dense)
     return base.l2_normalize(dense_multi), frozenset(active)
 
 
@@ -389,6 +463,7 @@ def _evaluate_cell(
     held_items: Sequence[C2UtteranceItem],
     feats: Dict[str, List[List[float]]],
     proj_cache: Dict[Tuple[int, int, int], List[List[float]]],
+    spans: Dict[str, Optional[Tuple[float, float]]],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     base = _load_base_module()
     s_train = sorted(train_items, key=lambda x: x.utt_id)
@@ -399,7 +474,7 @@ def _evaluate_cell(
     vecs_w: Dict[str, List[List[float]]] = {}
     sdrs_w: Dict[str, List[FrozenSet[int]]] = {}
     for item, lbl in zip(s_train, labels):
-        v, act = encode_utterance_geometry(feats[item.utt_id], geometry, proj_cache, seed)
+        v, act = encode_utterance_geometry(feats[item.utt_id], geometry, proj_cache, seed, spans.get(item.utt_id))
         vecs_w.setdefault(lbl, []).append(v)
         if act is not None:
             sdrs_w.setdefault(lbl, []).append(act)
@@ -414,7 +489,7 @@ def _evaluate_cell(
     jd_l: List[float] = []
     gap_l: List[float] = []
     for item in s_held:
-        v, act = encode_utterance_geometry(feats[item.utt_id], geometry, proj_cache, seed)
+        v, act = encode_utterance_geometry(feats[item.utt_id], geometry, proj_cache, seed, spans.get(item.utt_id))
         sc = sorted(((base.dot_product(v, centroids[w]), w) for w in c_words), key=lambda x: (-x[0], x[1]))
         top1, pred = sc[0]
         sec = sc[1][0] if len(sc) > 1 else top1
@@ -486,17 +561,18 @@ def verify_predictions_completeness(
 
 
 def compute_c2_verdict(
-    cells: Sequence[Dict[str, Any]], cfg: C2GateConfig, integrity_errors: Sequence[str], completeness_ok: bool
+    cells: Sequence[Dict[str, Any]], cfg: C2GateConfig, integrity_errors: Sequence[str], completeness_ok: bool,
+    primary_geometry: str = DEFAULT_PRIMARY_GEOMETRY,
 ) -> Tuple[str, List[str]]:
     reasons = list(integrity_errors) + ([] if completeness_ok else ["predictions_jsonl_incomplete_or_corrupt"])
     if reasons:
         return "INVALID", reasons
     for c in cells:
-        if c["shuffled_labels"] and c["overall_top1"] > cfg.max_shuffled_top1:
+        if c["decisive_allowed"] and c["shuffled_labels"] and c["overall_top1"] > cfg.max_shuffled_top1:
             reasons.append(f"shuffled_leakage {c['encoder']}/{c['sdr_geometry']}:{c['overall_top1']:.4f}")
     if reasons:
         return "INVALID", reasons
-    decisive = [c for c in cells if (not c["shuffled_labels"]) and c["decisive_allowed"] and c["sdr_geometry"] in DECISIVE_SDR_GEOMETRIES]
+    decisive = [c for c in cells if (not c["shuffled_labels"]) and c["decisive_allowed"] and c["sdr_geometry"] == primary_geometry]
     if not decisive:
         return "INVALID", ["no_decisive_cells_evaluated"]
     grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -516,7 +592,7 @@ def compute_c2_verdict(
         return "PASS", []
     if any_acc:
         return "PARTIAL", ["accuracy_passed_but_sdr_jaccard_or_gap_below_threshold"]
-    return "KILL", ["no_apache2_decisive_encoder_reached_accuracy_gate"]
+    return "KILL", ["no_permissive_decisive_encoder_reached_accuracy_gate"]
 
 
 def run_c2_benchmark(
@@ -528,7 +604,11 @@ def run_c2_benchmark(
     feature_loader: Callable[[C2EncoderSpec, Sequence[C2UtteranceItem]], Dict[str, List[List[float]]]],
     output_dir: Path,
     cfg: C2GateConfig = C2GateConfig(),
+    primary_geometry: str = DEFAULT_PRIMARY_GEOMETRY,
+    vad_spans: Optional[Dict[str, Optional[Tuple[float, float]]]] = None,
 ) -> Dict[str, Any]:
+    if primary_geometry not in DECISIVE_SDR_GEOMETRIES:
+        raise ValueError(f"unsupported primary geometry: {primary_geometry!r}")
     if not seeds:
         raise ValueError("at least one seed is required")
     for g in geometries:
@@ -542,16 +622,43 @@ def run_c2_benchmark(
     all_rows: List[Dict[str, Any]] = []
     summaries: List[Dict[str, Any]] = []
     exp_keys: Set[Tuple[str, str, int, bool, str]] = set()
+    spans = vad_spans or {}
+    reference_status: Dict[str, Dict[str, str]] = {}
     for enc in encoders:
-        feats = feature_loader(enc, items)
-        pcache: Dict[Tuple[int, int, int], List[List[float]]] = {}
-        for geom in geometries:
-            for seed in seeds:
-                for shuf in (False, True):
-                    rows, summ = _evaluate_cell(enc, geom, seed, shuf, train_items, held_items, feats, pcache)
-                    all_rows.extend(rows)
-                    summaries.append(summ)
-                    exp_keys.update((enc.name, geom, seed, shuf, it.utt_id) for it in held_items)
+        enc_rows: List[Dict[str, Any]] = []
+        enc_summaries: List[Dict[str, Any]] = []
+        enc_keys: Set[Tuple[str, str, int, bool, str]] = set()
+        try:
+            feats = feature_loader(enc, items)
+            missing = sorted(it.utt_id for it in items if it.split != "train_cal" and it.utt_id not in feats)
+            if missing:
+                raise ValueError(f"features of {enc.name} lack {len(missing)} utterances: {missing[:5]}")
+            pcache: Dict[Tuple[int, int, int], List[List[float]]] = {}
+            for geom in geometries:
+                for seed in seeds:
+                    for shuf in (False, True):
+                        rows, summ = _evaluate_cell(enc, geom, seed, shuf, train_items, held_items, feats, pcache, spans)
+                        enc_rows.extend(rows)
+                        enc_summaries.append(summ)
+                        enc_keys.update((enc.name, geom, seed, shuf, it.utt_id) for it in held_items)
+        except FileNotFoundError:
+            if not enc.reference_only:
+                raise
+            reference_status[enc.name] = {"status": "SKIPPED", "reason": "features_file_missing"}
+            continue
+        except (ValueError, OSError) as exc:
+            if not enc.reference_only:
+                raise
+            reference_status[enc.name] = {"status": "INVALID", "reason": "features_rejected"}
+            sys.stderr.write(f"speech_00c2_hearing_bench: reference encoder {enc.name} rejected: {exc}\n")
+            continue
+        if enc.reference_only:
+            leak = any(c["shuffled_labels"] and c["overall_top1"] > cfg.max_shuffled_top1 for c in enc_summaries)
+            status = ("INVALID", "shuffled_leakage") if leak else ("OK", "")
+            reference_status[enc.name] = {"status": status[0], "reason": status[1]}
+        all_rows.extend(enc_rows)
+        summaries.extend(enc_summaries)
+        exp_keys.update(enc_keys)
     jsonl_p = output_dir / "exp_c2_predictions.jsonl"
     sha_p = output_dir / "exp_c2_predictions.sha256"
     sum_p = output_dir / "exp_c2_summary.json"
@@ -561,10 +668,12 @@ def run_c2_benchmark(
     _atomic_write_no_symlink(sha_p, f"{j_sha}  {jsonl_p.name}\n".encode("ascii"))
     comp_ok, comp_err = verify_predictions_completeness(jsonl_p, sha_p, exp_keys)
     integ = list(m_stats["contract_incomplete_reasons"]) + ([comp_err] if comp_err else [])
-    verdict, reasons = compute_c2_verdict(summaries, cfg, integ, comp_ok)
+    verdict, reasons = compute_c2_verdict(summaries, cfg, integ, comp_ok, primary_geometry)
     report: Dict[str, Any] = {
         "schema_version": "exp_c2_hearing_bench_v1", "verdict": verdict, "verdict_reasons": reasons,
         "manifest": m_stats, "encoders": [e.name for e in encoders], "geometries": list(geometries),
+        "primary_geometry": primary_geometry, "reference_status": reference_status,
+        "vad_source": "wav_energy" if vad_spans is not None else "feature_rms_proxy",
         "seeds": list(seeds), "predictions_jsonl": str(jsonl_p), "predictions_sha256": j_sha,
         "predictions_row_count": len(all_rows), "completeness_ok": comp_ok, "cells": summaries,
     }
@@ -612,6 +721,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--self-check", action="store_true")
     p.add_argument("--manifest", default=None)
     p.add_argument("--ssl-features-dir", default=None)
+    p.add_argument("--wav-root", default=None, help="Manifest WAV root for the 5x256/24 energy VAD")
+    p.add_argument("--primary-geometry", default=DEFAULT_PRIMARY_GEOMETRY, choices=DECISIVE_SDR_GEOMETRIES)
     p.add_argument("--encoders", default="distilhubert,hubert_base")
     p.add_argument("--allow-reference", action="store_true")
     p.add_argument("--include-float", action="store_true")
@@ -627,17 +738,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.manifest or not args.ssl_features_dir or not args.output_dir:
         sys.stderr.write("speech_00c2_hearing_bench: --manifest, --ssl-features-dir, and --output-dir required\n")
         return 2
-    base = _load_base_module()
     try:
         encs = resolve_encoders([x.strip() for x in args.encoders.split(",") if x.strip()], allow_reference=args.allow_reference)
         seeds = [int(x.strip(), 0) for x in args.seeds.split(",") if x.strip()]
         geoms = list(DECISIVE_SDR_GEOMETRIES) + ([OPTIONAL_FLOAT_GEOMETRY] if args.include_float else [])
         items, m_sha = load_c2_manifest_csv(Path(args.manifest))
         froot = Path(args.ssl_features_dir)
+        spans: Optional[Dict[str, Optional[Tuple[float, float]]]] = None
+        if args.wav_root is not None:
+            spans = load_vad_spans(items, Path(args.wav_root))
+        else:
+            sys.stderr.write("speech_00c2_hearing_bench: warning: no --wav-root, 5x256/24 VAD uses the feature RMS proxy\n")
+
+        def _loader(spec: C2EncoderSpec, _items: Sequence[C2UtteranceItem]) -> Dict[str, Sequence[Sequence[float]]]:
+            path = froot / f"{spec.name}.json"
+            if not path.exists():
+                raise FileNotFoundError(f"features file not found: {path}")
+            return load_c2_features(path, spec)
+
         rep = run_c2_benchmark(
-            items, m_sha, encs, geoms, seeds,
-            lambda e, _i: base.load_precomputed_ssl_features(froot / f"{e.name}.json"),
-            Path(args.output_dir),
+            items, m_sha, encs, geoms, seeds, _loader, Path(args.output_dir),
+            primary_geometry=args.primary_geometry, vad_spans=spans,
         )
         print(json.dumps({"verdict": rep["verdict"], "rows": rep["predictions_row_count"]}, allow_nan=False))
         return 0 if rep["verdict"] == "PASS" else 1

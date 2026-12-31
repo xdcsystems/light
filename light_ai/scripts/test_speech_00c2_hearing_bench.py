@@ -4,9 +4,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
+import json
+import math
 import os
+import random
 import stat
 import sys
 import tempfile
@@ -129,7 +134,7 @@ class TestSpeech00C2HearingBench(unittest.TestCase):
     def test_verdict_matrix_pass_partial_kill_invalid(self) -> None:
         cfg = C2.C2GateConfig()
         base = {
-            "encoder": "distilhubert", "decisive_allowed": True, "sdr_geometry": "3x256/24", "seed": 1,
+            "encoder": "distilhubert", "decisive_allowed": True, "sdr_geometry": "5x256/24", "seed": 1,
             "shuffled_labels": False, "overall_top1": 0.88, "worst_speaker_acc": 0.65, "jaccard_same_mean": 0.60, "sdr_gap": 0.45,
         }
         shuf = dict(base, shuffled_labels=True, overall_top1=0.05)
@@ -138,6 +143,113 @@ class TestSpeech00C2HearingBench(unittest.TestCase):
         self.assertEqual(C2.compute_c2_verdict([dict(base, overall_top1=0.60, worst_speaker_acc=0.30), shuf], cfg, [], True)[0], "KILL")
         self.assertEqual(C2.compute_c2_verdict([base, dict(base, shuffled_labels=True, overall_top1=0.15)], cfg, [], True)[0], "INVALID")
         self.assertEqual(C2.compute_c2_verdict([base, shuf], cfg, [], False)[0], "INVALID")
+
+    @staticmethod
+    def _write_cli_fixture(root: Path, meta: dict, name: str = "distilhubert") -> None:
+        """Manifest of 6 train + 24 heldout speakers x 32 takes, plus one genuine SSL feature JSON."""
+        rng = random.Random(0xC21)
+        protos = [[[rng.gauss(0.0, 1.0) for _ in range(16)] for _ in range(5)] for _ in range(32)]
+        rows, doc = [], {"_meta": meta}
+        for split, n_spk in (("train_fit", 6), ("heldout", 24)):
+            for s in range(n_spk):
+                for w in range(32):
+                    uid = f"{split}_s{s:02d}_w{w:02d}"
+                    sha = hashlib.sha256(uid.encode("ascii")).hexdigest()
+                    rows.append(f"{uid},w{w:02d},{split}_s{s:02d},{split},{uid}.wav,{sha}")
+                    doc[uid] = [[v + rng.gauss(0.0, 0.02) for v in protos[w][t]] for t in range(5)]
+        (root / "manifest.csv").write_text(
+            "utt_id,word_id,speaker_id,split,wav_path,pcm_sha256\n" + "\n".join(rows) + "\n", encoding="ascii")
+        (root / f"{name}.json").write_text(json.dumps(doc), encoding="ascii")
+
+    def _cli(self, root: Path, *extra: str) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return C2.main([
+                "--manifest", str(root / "manifest.csv"), "--ssl-features-dir", str(root), "--output-dir", str(root / "out"),
+                "--seeds", "1", *extra,
+            ])
+
+    def test_cli_manifest_loads_bundles_and_isolates_reference(self) -> None:
+        meta = {"model_rev": "pinned", "layer_idx": 2, "sample_rate_hz": 16000}
+        args = ("--encoders", "distilhubert,mhubert_147", "--allow-reference")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_cli_fixture(root, meta)
+            for payload, status in ((None, "SKIPPED"), ("{broken", "INVALID"), (json.dumps({"_meta": meta}), "INVALID")):
+                if payload is not None:
+                    (root / "mhubert_147.json").write_text(payload, encoding="ascii")
+                self.assertEqual(self._cli(root, *args), 0)
+                rep = json.loads((root / "out" / "exp_c2_summary.json").read_text(encoding="ascii"))
+                self.assertEqual((rep["verdict"], rep["completeness_ok"]), ("PASS", True))
+                self.assertEqual(rep["reference_status"]["mhubert_147"]["status"], status)
+                self.assertEqual({c["encoder"] for c in rep["cells"]}, {"distilhubert"})
+
+    def test_reference_shuffled_leakage_does_not_flip_the_verdict(self) -> None:
+        cell = {
+            "encoder": "distilhubert", "decisive_allowed": True, "sdr_geometry": "5x256/24", "shuffled_labels": False,
+            "overall_top1": 0.9, "worst_speaker_acc": 0.8, "jaccard_same_mean": 0.7, "sdr_gap": 0.6,
+        }
+        leak = dict(cell, encoder="mhubert_147", decisive_allowed=False, shuffled_labels=True, overall_top1=0.9)
+        self.assertEqual(C2.compute_c2_verdict([cell, leak], C2.C2GateConfig(), [], True)[0], "PASS")
+
+    def test_cli_rejects_wrong_feature_provenance(self) -> None:
+        good = {"model_rev": "pinned", "layer_idx": 2, "sample_rate_hz": 16000}
+        for bad in (dict(good, layer_idx=6), dict(good, model_rev="other"), {"sample_rate_hz": 16000}):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._write_cli_fixture(Path(tmp), bad)
+                self.assertEqual(self._cli(Path(tmp), "--encoders", "distilhubert"), 2)
+                self.assertFalse((Path(tmp) / "out").exists())
+
+    def test_primary_geometry_gates_the_verdict(self) -> None:
+        cell = {
+            "encoder": "distilhubert", "decisive_allowed": True, "sdr_geometry": "3x256/24", "shuffled_labels": False,
+            "overall_top1": 0.9, "worst_speaker_acc": 0.8, "jaccard_same_mean": 0.7, "sdr_gap": 0.6,
+        }
+        weak = dict(cell, sdr_geometry="5x256/24", overall_top1=0.5)
+        cfg = C2.C2GateConfig()
+        self.assertEqual(C2.compute_c2_verdict([cell, weak], cfg, [], True), (
+            "KILL", ["no_permissive_decisive_encoder_reached_accuracy_gate"]))
+        self.assertEqual(C2.compute_c2_verdict([cell, weak], cfg, [], True, "3x256/24")[0], "PASS")
+        self.assertEqual(C2.compute_c2_verdict([cell], cfg, [], True)[0], "INVALID")
+
+    def test_23_heldout_speakers_is_invalid_under_default_floor(self) -> None:
+        def _items(n_held: int) -> list:
+            return [
+                C2.C2UtteranceItem(f"{sp}{s}_{w}", f"w{w}", f"{sp}{s}", sp, "a.wav",
+                                   hashlib.sha256(f"{sp}{s}_{w}".encode("ascii")).hexdigest())
+                for sp, n in (("train_fit", 1), ("heldout", n_held)) for s in range(n) for w in range(34)
+            ]
+
+        self.assertEqual(C2.validate_c2_manifest(_items(24), "e" * 64, C2.C2GateConfig())["contract_incomplete_reasons"], [])
+        items = _items(23)
+        feats = {it.utt_id: [[float(int(it.word_id[1:]) + 1), 1.0]] for it in items}
+        encs = C2.resolve_encoders(["distilhubert"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = C2.run_c2_benchmark(items, "e" * 64, encs, ("5x256/24",), (1,), lambda _e, _i: feats, Path(tmp))
+        self.assertEqual(rep["verdict"], "INVALID")
+        self.assertEqual(rep["verdict_reasons"], ["heldout_speakers=23<24"])
+
+    def test_onset_vad_trims_weights_and_falls_back(self) -> None:
+        rng = random.Random(7)
+        speech = [[rng.gauss(0.0, 1.0) for _ in range(8)] for _ in range(10)]
+        quiet = [[0.001] * 8 for _ in range(5)]
+        self.assertEqual(C2._onset_vad_region(quiet + speech + quiet, None), speech)
+        self.assertEqual(C2._onset_vad_region(quiet + speech + quiet, (0.25, 0.75)), speech)
+        for frames, span in ((speech, None), (speech[:4], None), ([[0.0] * 8] * 9, None), (speech, (0.0, 0.3))):
+            self.assertEqual(C2._onset_vad_region(frames, span), frames)
+
+        cache: dict = {}
+        vec, active = C2.encode_utterance_geometry(quiet + speech + quiet, "5x256/24", cache, 1)
+        peaks = [max(vec[i * 256:(i + 1) * 256]) for i in range(5)]
+        for got, weight in zip(peaks, (0.35, 0.25, 0.15, 0.15, 0.10)):
+            self.assertAlmostEqual(got / peaks[0], weight / 0.35)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in vec)), 1.0)
+        # The trimmed utterance codes like the bare speech; a uniform split over the silence would not.
+        self.assertEqual(active, C2.encode_utterance_geometry(speech, "5x256/24", cache, 1)[1])
+        self.assertNotEqual(active, C2.encode_utterance_geometry(quiet + speech + quiet, "5x256/24", cache, 1, (0.0, 1.0))[1])
+
+        samples = [0.0] * 1600 + [0.5] * 3200 + [0.01] * 1600
+        self.assertEqual(C2.onset_vad_span(samples, 16000), ((1600 - 160) / 6400, (4800 + 160) / 6400))
+        self.assertIsNone(C2.onset_vad_span([0.0] * 800, 16000))
 
     def test_determinism_and_cli_self_check(self) -> None:
         self.assertEqual(C2.main(["--self-check"]), 0)

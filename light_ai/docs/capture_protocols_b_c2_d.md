@@ -46,6 +46,28 @@ and Exp D (multi-frame Latin-square video capture), incorporating verified anti-
 - [ ] Confirm zero duplicate utterance IDs, zero post-filtering on raw WAVs, order-effect regression negative, all 3 strata &
   controls present; run `capture_plan_preflight.py --experiment exp_c2` -> `PASS` and lock `manifest_sha256`.
 
+### C2 Bench Contract (`speech_00c2_hearing_bench.py`)
+- PASS / PARTIAL / KILL is decided only on the pre-registered `--primary-geometry` (default `5x256/24`); the other geometries are
+  diagnostic rows. A shuffled-label leak in any decisive row still makes the run `INVALID`.
+- `5x256/24` = `5x_onset_vad`: 10 ms energy VAD on the WAV (`--wav-root`; active when `RMS >= 0.08 * max`, `+-10 ms` pad) mapped
+  onto the feature frames, uniform 5-split of that region from the onset, codes weighted `[0.35, 0.25, 0.15, 0.15, 0.10]`.
+  Flat energy or fewer than 5 active frames: uniform 5-split of all frames. Without `--wav-root` the VAD uses the feature RMS
+  (`vad_source: feature_rms_proxy`, not validated; do not use for T7). This is a reimplementation: frames are cropped after the
+  encoder, and bit parity with the Colab Stage 21 run has not been checked.
+- Feature JSON `_meta` must match the encoder registry: `layer_idx`, `model_rev` (currently the literal `pinned`) and
+  `sample_rate_hz: 16000`. A missing or rejected `mhubert_147` reference file only marks its row `SKIPPED` / `INVALID`.
+
+### MSWC-ru 30-Word Pilot (offline)
+- Input: 16 kHz mono PCM16 WAV tree `<gender>/<speaker>/<session>/<word>/<utt>.wav` (or `--candidates-csv`), exactly 30 words,
+  `>= 24` heldout speakers, `>= 768` heldout utterances, all 3 duration strata, unique `utt_id` = feature JSON key.
+- MSWC ships fixed 1 s Opus clips: convert and trim them to the spoken word first, or the duration strata gate fails. Extract
+  features from those same trimmed WAVs.
+- Silence, white-noise and pure-tone controls are generated next to the manifest; the bench does not score them yet.
+
+```bash
+python3 -I scripts/run_mswc_ru_30w_pilot.py --wav-dir <nvme>/wav --ssl-features-dir <nvme>/feats --output-dir <nvme>/pilot
+```
+
 ## 3. Experiment D -- Multi-Frame Video Latin-Square Capture
 
 ### Pre-Session
