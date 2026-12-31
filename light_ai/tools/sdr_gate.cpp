@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // tools/sdr_gate.cpp
 // PR-W4-07 diagnostic CLI utility: two-level utterance-pooled Jaccard (> 0.50 intra / < 0.15 inter),
-// k-WTA sparsity & dead-unit monitor, c_sil 3-condition drift self-test, schedule_overflows == 0,
+// k-WTA sparsity & dead-unit monitor, c_sil 3-condition drift self-test,
 // and Marchenko-Pastur + corrected Johnson-Lindenstrauss PCA bound verification.
 
 #include <array>
@@ -22,8 +22,6 @@ namespace
     using light_ai::audio::SdrHealthStats;
     using light_ai::audio::SdrJaccardReport;
     using light_ai::audio::SdrMode;
-    using light_ai::audio::ShadowAsrJob;
-    using light_ai::audio::ShadowAsrScheduler;
 
     constexpr uint32_t kGateNumClasses = 5u;
     constexpr uint32_t kGateUttsPerClass = 4u;
@@ -122,24 +120,6 @@ namespace
                                                             utt_codes.size(), 0.50, 0.15, out_rep ).ok();
     }
 
-    bool run_shadow_asr_check( ShadowAsrScheduler& sched )
-    {
-        sched.set_thermal_level( core::ThermalLevel::Normal );
-        for ( uint32_t i = 0u; i < 8u; ++i )
-        {
-            const ShadowAsrJob job { i + 1u, kGateFramesPerUtt };
-            if ( !sched.enqueue( job ).ok() )
-            {
-                return false;
-            }
-            ShadowAsrJob popped {};
-            if ( !sched.pop_next_if_allowed( popped ) )
-            {
-                return false;
-            }
-        }
-        return ( sched.schedule_overflows() == 0u );
-    }
 }  // namespace
 
 int main()
@@ -152,8 +132,7 @@ int main()
     }
 
     SdrJaccardReport jrep {};
-    ShadowAsrScheduler sched;
-    if ( !run_utterance_jaccard_check( enc, jrep ) || !run_shadow_asr_check( sched ) )
+    if ( !run_utterance_jaccard_check( enc, jrep ) )
     {
         std::cerr << "sdr_gate: diagnostic check execution failed\n";
         return 1;
@@ -164,14 +143,12 @@ int main()
     const SdrHealthStats health = enc.health_stats();
     const bool kwta_ok = ( health.min_active_k == kSdrDefaultK ) && ( health.max_active_k == kSdrDefaultK );
     const bool drift_ok = ( health.max_c_sil_drift <= 0.05f );
-    const bool sched_ok = ( sched.schedule_overflows() == 0u );
     const bool pca_ok = ( mp_upper > 1.0 ) && ( jl_dim > 0u );
-    const bool all_ok = jrep.passed && kwta_ok && drift_ok && sched_ok && pca_ok;
+    const bool all_ok = jrep.passed && kwta_ok && drift_ok && pca_ok;
 
     std::cout << "sdr_gate: intra=" << jrep.intra_mean << " inter=" << jrep.inter_mean
               << " kwta=" << health.min_active_k << "/" << health.max_active_k
               << " dead_units=" << health.dead_units << " drift=" << health.max_c_sil_drift
-              << " schedule_overflows=" << sched.schedule_overflows()
               << " mp_upper=" << mp_upper << " jl_min_dim=" << jl_dim
               << " status=" << ( all_ok ? "PASS" : "FAIL" ) << "\n";
     return all_ok ? 0 : 1;

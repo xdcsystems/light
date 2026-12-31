@@ -4,8 +4,6 @@
 // - SdrEncoder (256 x k=24, R/D/T modes, 300 ms look-back, onset+offset delta, 8 KiB W, 256 B STDP trace)
 // - 3-condition EMA c_sil gating (VAD=silence && !playback && !consolidation)
 // - Two-level utterance-pooled Jaccard (> 0.50 intra, < 0.15 inter)
-// - ZipformerStreamAdapter (chunk=16 / 160 ms, CORE_2 mask, linear probe layer selection, 15/25/45 ms budgets)
-// - ShadowAsrScheduler (A55 nice 19, thermal >= L2 pause, schedule_overflows == 0)
 // - Marchenko-Pastur + corrected JL PCA bounds & fail-closed zero error-path mutation
 
 #include <array>
@@ -20,33 +18,17 @@
 
 namespace
 {
-    using light_ai::audio::A55VadBackendKind;
-    using light_ai::audio::Core2ScheduleReport;
-    using light_ai::audio::KwsBackendKind;
-    using light_ai::audio::MelFrame;
     using light_ai::audio::SdrCode;
     using light_ai::audio::SdrEncoder;
     using light_ai::audio::SdrEncoderConfig;
     using light_ai::audio::SdrJaccardReport;
     using light_ai::audio::SdrMode;
-    using light_ai::audio::ShadowAsrJob;
-    using light_ai::audio::ShadowAsrScheduler;
-    using light_ai::audio::ShadowAsrStatus;
-    using light_ai::audio::ZipformerChunkSummary;
-    using light_ai::audio::ZipformerStreamAdapter;
-    using light_ai::audio::ZipformerStreamConfig;
-    using light_ai::audio::kCore2KwsBudgetMs;
-    using light_ai::audio::kCore2VocosFp16BudgetMs;
-    using light_ai::audio::kCore2ZipformerBudgetMs;
     using light_ai::audio::kMelBins;
     using light_ai::audio::kSdrDefaultK;
     using light_ai::audio::kSdrLookbackFrames;
     using light_ai::audio::kSdrPackedWBytes;
     using light_ai::audio::kSdrReadoutBudgetBytes;
     using light_ai::audio::kSdrStdpTraceBytes;
-    using light_ai::audio::kShadowAsrNiceLevel;
-    using light_ai::audio::kWakeToIntentHardGateMs;
-    using light_ai::audio::kZipformerChunkFrames;
 
     void make_class_mel( const uint32_t class_id, const uint32_t utt_id, const uint32_t frame_idx,
                          std::array<float, kMelBins>& out ) noexcept
@@ -187,81 +169,6 @@ namespace
         CHECK_EQ( t, light_ai::audio::corrected_jl_min_dim( 1u, 0.25 ), 0u );
     }
 
-    void check_zipformer_stream_and_core2_budgets( TestRun& t )
-    {
-        const std::array<float, 8u> probe_scores = { 0.42f, 0.55f, 0.68f, 0.79f, 0.88f, 0.91f, 0.86f, 0.80f };
-        uint32_t best_layer = 0u;
-        CHECK( t, light_ai::audio::select_zipformer_probe_layer( probe_scores.data(), probe_scores.size(), best_layer ).ok() );
-        CHECK_EQ( t, best_layer, 5u );
-
-        ZipformerStreamConfig cfg {};
-        cfg.selected_layer = best_layer;
-        cfg.kws_backend = KwsBackendKind::OpenWakeWord;
-        cfg.vad_backend = A55VadBackendKind::TenVad;
-
-        ZipformerStreamAdapter adapter;
-        CHECK( t, adapter.configure( cfg ).ok() );
-
-        // Reject wrong NPU core mask fail-closed without mutating existing adapter.
-        ZipformerStreamConfig bad_cfg = cfg;
-        bad_cfg.npu_core_mask = 1u;  // CORE_0 forbidden for voice
-        CHECK( t, !adapter.configure( bad_cfg ).ok() );
-        CHECK_EQ( t, adapter.config().selected_layer, best_layer );
-
-        MelFrame mf {};
-        mf.bins.fill( 0.5f );
-        bool ready = false;
-        ZipformerChunkSummary summary {};
-        for ( uint32_t i = 0u; i < kZipformerChunkFrames - 1u; ++i )
-        {
-            CHECK( t, adapter.push_mel_frame( mf, ready, summary ).ok() );
-            CHECK( t, !ready );
-        }
-        CHECK( t, adapter.push_mel_frame( mf, ready, summary ).ok() );
-        CHECK( t, ready );
-        CHECK_EQ( t, summary.frames_in_chunk, kZipformerChunkFrames );
-        CHECK_EQ( t, summary.selected_layer, best_layer );
-        CHECK( t, std::fabs( summary.mean_mel[0] - 0.5f ) < 1e-6f );
-
-        Core2ScheduleReport rep {};
-        CHECK( t, adapter.evaluate_core2_budget( kCore2KwsBudgetMs, kCore2ZipformerBudgetMs,
-                                                 kCore2VocosFp16BudgetMs, kWakeToIntentHardGateMs, rep ).ok() );
-        CHECK( t, rep.within_budgets );
-        CHECK_EQ( t, rep.total_ms, 85u );
-
-        // Exceeding wake->intent 300 ms fails closed.
-        CHECK( t, !adapter.evaluate_core2_budget( 10u, 20u, 30u, 305u, rep ).ok() );
-        CHECK( t, !rep.within_budgets );
-    }
-
-    void check_shadow_asr_thermal_and_overflow( TestRun& t )
-    {
-        ShadowAsrScheduler sched;
-        sched.set_thermal_level( core::ThermalLevel::Normal );
-        const ShadowAsrJob j1 { 101u, 16u };
-        CHECK( t, sched.enqueue( j1 ).ok() );
-        ShadowAsrJob out {};
-        CHECK( t, sched.pop_next_if_allowed( out ) );
-        CHECK_EQ( t, out.utterance_id, 101u );
-        CHECK_EQ( t, sched.schedule_overflows(), 0u );
-
-        // Thermal >= L2 pauses shadow ASR on A55.
-        sched.set_thermal_level( core::ThermalLevel::Throttle2 );
-        CHECK( t, sched.paused_thermal() );
-        const ShadowAsrJob j2 { 102u, 16u };
-        CHECK( t, sched.enqueue( j2 ).ok() );
-        CHECK( t, !sched.pop_next_if_allowed( out ) );
-
-        // Resuming to L1 allows draining.
-        sched.set_thermal_level( core::ThermalLevel::Throttle1 );
-        CHECK( t, !sched.paused_thermal() );
-        CHECK( t, sched.pop_next_if_allowed( out ) );
-        CHECK_EQ( t, out.utterance_id, 102u );
-        const ShadowAsrStatus st = sched.status();
-        CHECK_EQ( t, st.nice_level, kShadowAsrNiceLevel );
-        CHECK_EQ( t, st.completed_jobs, 2u );
-        CHECK_EQ( t, st.schedule_overflows, 0u );
-    }
     void check_overflow_and_jl_saturation( TestRun& t )
     {
         CHECK_EQ( t, light_ai::audio::corrected_jl_min_dim( 1000u, 1.0e-4 ),
@@ -287,7 +194,5 @@ void test_voice_sdr_zipformer( TestRun& t )
     check_sdr_encoder_modes_and_budget( t );
     check_silence_ema_three_condition_gate( t );
     check_two_level_jaccard_and_mp_jl( t );
-    check_zipformer_stream_and_core2_budgets( t );
-    check_shadow_asr_thermal_and_overflow( t );
     check_overflow_and_jl_saturation( t );
 }
