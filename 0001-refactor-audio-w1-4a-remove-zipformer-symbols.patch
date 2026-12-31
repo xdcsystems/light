@@ -1,0 +1,733 @@
+From aee9751370fc0a6e0d0fc5a694ca8b87a03682b3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 14:53:07 +0000
+Subject: [PATCH] refactor(audio): remove legacy Zipformer/ShadowASR symbols
+ (W1-4a, preserve SdrEncoder)
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PggBrZX55uDFzXUJj3iFse
+---
+ .../include/audio/ec_index_calib_sprt.hpp     |   5 +-
+ .../include/audio/voice_sdr_zipformer.hpp     | 125 +----------
+ light_ai/src/audio/ec_index_calib_sprt.cpp    |   6 -
+ light_ai/src/audio/voice_sdr_zipformer.cpp    | 199 +-----------------
+ light_ai/tests/test_voice_sdr_zipformer.cpp   |  95 ---------
+ .../tests/test_voice_sprt_aec_reactive.cpp    |  15 +-
+ light_ai/tools/sdr_gate.cpp                   |  29 +--
+ 7 files changed, 10 insertions(+), 464 deletions(-)
+
+diff --git a/light_ai/include/audio/ec_index_calib_sprt.hpp b/light_ai/include/audio/ec_index_calib_sprt.hpp
+index 3462735..2eb1e2c 100644
+--- a/light_ai/include/audio/ec_index_calib_sprt.hpp
++++ b/light_ai/include/audio/ec_index_calib_sprt.hpp
+@@ -50,17 +50,14 @@ constexpr double kSprtLnA = 4.584967478670572;          // ln((1 - beta) / alpha
+ constexpr double kSprtLnB = -3.901972669574645;         // ln(beta / (1 - alpha)) = ln(2/99) ~ -3.9020
+ constexpr double kSprtExpectedSnH1 = 4.415228675705668; // (1 - beta)*lnA + beta*lnB ~ 4.4152
+ constexpr uint32_t kSprtWindowMs = 10u;
+-constexpr uint32_t kSprtZipformerChunkMs = 160u;        // Zipformer streaming chunk cadence
+ constexpr uint32_t kSprtP50FastMaxWindows = 15u;        // 150 ms
+ constexpr uint32_t kSprtP95MaxWindows = 30u;            // 300 ms fail-closed gate
+-constexpr uint32_t kSprtZipformerP95MaxWindows = 2u;    // 320 ms (2 x 160 ms Zipformer chunks)
+ constexpr double kBiocoreRequiredDtMs = 0.5;
+ constexpr double kBiocoreDtToleranceMs = 1e-9;
+ 
+ enum class SprtCadenceMode : uint8_t
+ {
+-    CorticalSdr10Ms = 0u,
+-    ZipformerChunk160Ms = 1u
++    CorticalSdr10Ms = 0u
+ };
+ constexpr double kSprtMinMuP50Fast = 0.294348578380378; // 4.415229 / 15 >= 0.2943 / window
+ constexpr double kSprtMinMuP50Max = 0.147174289190189;  // 4.415229 / 30 >= 0.1472 / window
+diff --git a/light_ai/include/audio/voice_sdr_zipformer.hpp b/light_ai/include/audio/voice_sdr_zipformer.hpp
+index 7c1a19b..5bf62fc 100644
+--- a/light_ai/include/audio/voice_sdr_zipformer.hpp
++++ b/light_ai/include/audio/voice_sdr_zipformer.hpp
+@@ -2,8 +2,7 @@
+ // include/audio/voice_sdr_zipformer.hpp
+ // PR-W4-07 (PR-VOICE-SDR-ZIPFORMER): SdrEncoder (256 x k=24, R/D/T modes, 300 ms look-back,
+ // onset+offset delta branch, bit-packed 8 KiB W, 256 B STDP trace, 3-condition EMA c_sil),
+-// streaming Zipformer adapter (vosk-ru chunk=16 / 160 ms, CORE_2 PiMutex budgets, linear probe),
+-// A55 shadow ASR scheduler (nice 19, thermal >= L2 pause), and SDR gate diagnostics (Jaccard, MP+JL).
++// and SDR gate diagnostics (Jaccard, MP+JL).
+ 
+ #pragma once
+ 
+@@ -12,10 +11,8 @@
+ #include <cstdint>
+ 
+ #include "audio/mel_frontend.hpp"
+-#include "audio/voice_npu_stage.hpp"
+ #include "core/non_copyable.hpp"
+ #include "core/status.hpp"
+-#include "core/thermal_policy.hpp"
+ 
+ namespace light_ai::audio
+ {
+@@ -32,15 +29,6 @@ constexpr std::size_t kSdrReadoutBudgetBytes = 88u * 1024u;
+ static_assert( ( kSdrDim % 64u ) == 0u, "kSdrDim must be a multiple of 64" );
+ static_assert( ( 3u * kMelBins ) <= kSdrDim, "3*kMelBins feature vector must fit inside kSdrDim" );
+ 
+-constexpr uint32_t kZipformerChunkFrames = 16u;  // 16 x 10 ms = 160 ms
+-constexpr uint32_t kZipformerMaxLayers = 12u;
+-constexpr uint32_t kCore2KwsBudgetMs = 15u;
+-constexpr uint32_t kCore2ZipformerBudgetMs = 25u;
+-constexpr uint32_t kCore2VocosFp16BudgetMs = 45u;
+-constexpr uint32_t kWakeToIntentHardGateMs = 300u;
+-constexpr int kShadowAsrNiceLevel = 19;
+-constexpr std::size_t kShadowAsrMaxQueue = 16u;
+-
+ enum class SdrMode : uint8_t
+ {
+     Recall = 0,
+@@ -48,19 +36,6 @@ enum class SdrMode : uint8_t
+     Training = 2,
+ };
+ 
+-enum class KwsBackendKind : uint8_t
+-{
+-    SherpaOnnx = 0,
+-    OpenWakeWord = 1,
+-};
+-
+-enum class A55VadBackendKind : uint8_t
+-{
+-    IntegerVad = 0,
+-    SileroVadV5 = 1,
+-    TenVad = 2,
+-};
+-
+ struct SdrCode
+ {
+     std::array<uint64_t, kSdrWords> bits {};
+@@ -90,51 +65,6 @@ struct SdrHealthStats
+     float max_c_sil_drift = 0.0f;
+ };
+ 
+-struct ZipformerStreamConfig
+-{
+-    uint32_t chunk_frames = kZipformerChunkFrames;
+-    unsigned npu_core_mask = kVoiceNpuCoreMask;
+-    uint32_t selected_layer = 6u;
+-    uint32_t kws_budget_ms = kCore2KwsBudgetMs;
+-    uint32_t zipformer_budget_ms = kCore2ZipformerBudgetMs;
+-    uint32_t vocos_budget_ms = kCore2VocosFp16BudgetMs;
+-    uint32_t wake_to_intent_max_ms = kWakeToIntentHardGateMs;
+-    KwsBackendKind kws_backend = KwsBackendKind::SherpaOnnx;
+-    A55VadBackendKind vad_backend = A55VadBackendKind::SileroVadV5;
+-};
+-
+-struct ZipformerChunkSummary
+-{
+-    uint64_t chunk_index = 0u;
+-    uint32_t selected_layer = 0u;
+-    uint32_t frames_in_chunk = 0u;
+-    std::array<float, kMelBins> mean_mel {};
+-};
+-
+-struct Core2ScheduleReport
+-{
+-    uint32_t kws_ms = 0u;
+-    uint32_t zipformer_ms = 0u;
+-    uint32_t vocos_ms = 0u;
+-    uint32_t total_ms = 0u;
+-    bool within_budgets = false;
+-};
+-
+-struct ShadowAsrJob
+-{
+-    uint64_t utterance_id = 0u;
+-    uint32_t frame_count = 0u;
+-};
+-
+-struct ShadowAsrStatus
+-{
+-    bool paused_thermal = false;
+-    int nice_level = kShadowAsrNiceLevel;
+-    uint32_t queued_jobs = 0u;
+-    uint64_t completed_jobs = 0u;
+-    uint64_t schedule_overflows = 0u;
+-};
+-
+ struct SdrJaccardReport
+ {
+     double intra_mean = 0.0;
+@@ -143,7 +73,6 @@ struct SdrJaccardReport
+ };
+ 
+ Status validate_sdr_config( const SdrEncoderConfig& cfg ) noexcept;
+-Status validate_zipformer_config( const ZipformerStreamConfig& cfg ) noexcept;
+ 
+ uint32_t sdr_popcount( const SdrCode& code ) noexcept;
+ double sdr_jaccard( const SdrCode& a, const SdrCode& b ) noexcept;
+@@ -151,8 +80,6 @@ Status pool_utterance_sdr( const SdrCode* frames, std::size_t count, uint32_t k_
+ Status evaluate_two_level_jaccard( const SdrCode* codes, const uint32_t* class_ids, std::size_t count,
+                                    double min_intra, double max_inter, SdrJaccardReport& out ) noexcept;
+ 
+-Status select_zipformer_probe_layer( const float* layer_accuracies, std::size_t num_layers,
+-                                     uint32_t& out_layer ) noexcept;
+ double marchenko_pastur_upper_edge( uint32_t n_samples, uint32_t dim, double sigma2 ) noexcept;
+ uint32_t corrected_jl_min_dim( uint32_t n_points, double eps ) noexcept;
+ 
+@@ -209,54 +136,4 @@ private:
+ static_assert( kSdrPackedWBytes == 8192u, "Bit-packed W must be exactly 8 KiB" );
+ static_assert( sizeof( SdrEncoder ) <= kSdrReadoutBudgetBytes, "SdrEncoder must stay within 88 KiB budget" );
+ 
+-class ZipformerStreamAdapter : private NonCopyable<ZipformerStreamAdapter>
+-{
+-public:
+-    ZipformerStreamAdapter() noexcept = default;
+-    ~ZipformerStreamAdapter() = default;
+-
+-    Status configure( const ZipformerStreamConfig& cfg ) noexcept;
+-    void reset() noexcept;
+-
+-    Status push_mel_frame( const MelFrame& frame, bool& out_chunk_ready, ZipformerChunkSummary& out_chunk ) noexcept;
+-    Status evaluate_core2_budget( uint32_t kws_ms, uint32_t zipformer_ms, uint32_t vocos_ms,
+-                                  uint32_t wake_to_intent_ms, Core2ScheduleReport& out ) const noexcept;
+-
+-    const ZipformerStreamConfig& config() const noexcept { return cfg_; }
+-    uint32_t buffered_frames() const noexcept { return buffered_frames_; }
+-    uint64_t chunks_emitted() const noexcept { return chunks_emitted_; }
+-    bool configured() const noexcept { return configured_; }
+-
+-private:
+-    bool configured_ = false;
+-    ZipformerStreamConfig cfg_ {};
+-    uint32_t buffered_frames_ = 0u;
+-    uint64_t chunks_emitted_ = 0u;
+-    std::array<float, kMelBins> chunk_accum_ {};
+-};
+-
+-class ShadowAsrScheduler : private NonCopyable<ShadowAsrScheduler>
+-{
+-public:
+-    ShadowAsrScheduler() noexcept = default;
+-    ~ShadowAsrScheduler() = default;
+-
+-    void reset() noexcept;
+-    void set_thermal_level( core::ThermalLevel level ) noexcept;
+-    Status enqueue( const ShadowAsrJob& job ) noexcept;
+-    bool pop_next_if_allowed( ShadowAsrJob& out_job ) noexcept;
+-
+-    ShadowAsrStatus status() const noexcept;
+-    uint64_t schedule_overflows() const noexcept { return schedule_overflows_; }
+-    bool paused_thermal() const noexcept { return paused_thermal_; }
+-
+-private:
+-    bool paused_thermal_ = false;
+-    uint32_t head_ = 0u;
+-    uint32_t count_ = 0u;
+-    uint64_t completed_jobs_ = 0u;
+-    uint64_t schedule_overflows_ = 0u;
+-    std::array<ShadowAsrJob, kShadowAsrMaxQueue> queue_ {};
+-};
+-
+ }  // namespace light_ai::audio
+diff --git a/light_ai/src/audio/ec_index_calib_sprt.cpp b/light_ai/src/audio/ec_index_calib_sprt.cpp
+index 9518d25..b0184af 100644
+--- a/light_ai/src/audio/ec_index_calib_sprt.cpp
++++ b/light_ai/src/audio/ec_index_calib_sprt.cpp
+@@ -1221,8 +1221,6 @@ uint32_t sprt_cadence_window_ms( const SprtCadenceMode mode ) noexcept
+     {
+         case SprtCadenceMode::CorticalSdr10Ms:
+             return kSprtWindowMs;
+-        case SprtCadenceMode::ZipformerChunk160Ms:
+-            return kSprtZipformerChunkMs;
+         default:
+             return 0u;
+     }
+@@ -1236,10 +1234,6 @@ Status configure_sprt_cadence( const SprtCadenceMode mode, SprtConfig& out_cfg )
+             out_cfg.window_ms = kSprtWindowMs;
+             out_cfg.max_windows_p95 = kSprtP95MaxWindows;
+             return Status {};
+-        case SprtCadenceMode::ZipformerChunk160Ms:
+-            out_cfg.window_ms = kSprtZipformerChunkMs;
+-            out_cfg.max_windows_p95 = kSprtZipformerP95MaxWindows;
+-            return Status {};
+         default:
+             return Status( Errc::Invalid, "unknown SPRT cadence mode" );
+     }
+diff --git a/light_ai/src/audio/voice_sdr_zipformer.cpp b/light_ai/src/audio/voice_sdr_zipformer.cpp
+index 44eb760..2664af5 100644
+--- a/light_ai/src/audio/voice_sdr_zipformer.cpp
++++ b/light_ai/src/audio/voice_sdr_zipformer.cpp
+@@ -1,7 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // src/audio/voice_sdr_zipformer.cpp
+-// PR-W4-07 (PR-VOICE-SDR-ZIPFORMER) implementation: zero-heap SdrEncoder, Zipformer streaming adapter,
+-// CORE_2 PiMutex budget verifier, A55 shadow ASR thermal-aware scheduler, and SDR gate math.
++// PR-W4-07 implementation: zero-heap SdrEncoder and SDR gate math.
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -87,33 +86,6 @@ Status validate_sdr_config( const SdrEncoderConfig& cfg ) noexcept
+     return Status {};
+ }
+ 
+-Status validate_zipformer_config( const ZipformerStreamConfig& cfg ) noexcept
+-{
+-    if ( cfg.chunk_frames != kZipformerChunkFrames )
+-    {
+-        return make_status( Errc::Invalid, "zipformer chunk_frames must be 16 (160 ms)" );
+-    }
+-    if ( cfg.npu_core_mask != kVoiceNpuCoreMask )
+-    {
+-        return make_status( Errc::Invalid, "zipformer must run exclusively on NPU CORE_2" );
+-    }
+-    if ( cfg.selected_layer >= kZipformerMaxLayers )
+-    {
+-        return make_status( Errc::Invalid, "zipformer selected_layer out of range" );
+-    }
+-    if ( ( cfg.kws_budget_ms == 0u ) || ( cfg.kws_budget_ms > kCore2KwsBudgetMs ) ||
+-         ( cfg.zipformer_budget_ms == 0u ) || ( cfg.zipformer_budget_ms > kCore2ZipformerBudgetMs ) ||
+-         ( cfg.vocos_budget_ms == 0u ) || ( cfg.vocos_budget_ms > kCore2VocosFp16BudgetMs ) )
+-    {
+-        return make_status( Errc::Invalid, "CORE_2 PiMutex budget exceeds contract" );
+-    }
+-    if ( ( cfg.wake_to_intent_max_ms == 0u ) || ( cfg.wake_to_intent_max_ms > kWakeToIntentHardGateMs ) )
+-    {
+-        return make_status( Errc::Invalid, "wake_to_intent_max_ms exceeds 300 ms gate" );
+-    }
+-    return Status {};
+-}
+-
+ uint32_t sdr_popcount( const SdrCode& code ) noexcept
+ {
+     uint32_t total = 0u;
+@@ -226,32 +198,6 @@ Status evaluate_two_level_jaccard( const SdrCode* const codes, const uint32_t* c
+     return Status {};
+ }
+ 
+-Status select_zipformer_probe_layer( const float* const layer_accuracies, const std::size_t num_layers,
+-                                     uint32_t& out_layer ) noexcept
+-{
+-    if ( ( layer_accuracies == nullptr ) || ( num_layers == 0u ) || ( num_layers > kZipformerMaxLayers ) )
+-    {
+-        return make_status( Errc::Invalid, "invalid linear probe layer list" );
+-    }
+-    uint32_t best_idx = 0u;
+-    float best_val = -1.0f;
+-    for ( std::size_t i = 0u; i < num_layers; ++i )
+-    {
+-        const float acc = layer_accuracies[i];
+-        if ( !std::isfinite( acc ) || ( acc < 0.0f ) || ( acc > 1.0f ) )
+-        {
+-            return make_status( Errc::Invalid, "non-finite or out-of-range layer probe score" );
+-        }
+-        if ( acc > best_val )
+-        {
+-            best_val = acc;
+-            best_idx = static_cast<uint32_t>( i );
+-        }
+-    }
+-    out_layer = best_idx;
+-    return Status {};
+-}
+-
+ double marchenko_pastur_upper_edge( const uint32_t n_samples, const uint32_t dim, const double sigma2 ) noexcept
+ {
+     if ( ( n_samples == 0u ) || ( dim == 0u ) || !std::isfinite( sigma2 ) || ( sigma2 <= 0.0 ) )
+@@ -534,147 +480,4 @@ SdrHealthStats SdrEncoder::health_stats() const noexcept
+     return st;
+ }
+ 
+-Status ZipformerStreamAdapter::configure( const ZipformerStreamConfig& cfg ) noexcept
+-{
+-    const Status st = validate_zipformer_config( cfg );
+-    if ( !st.ok() )
+-    {
+-        return st;
+-    }
+-    cfg_ = cfg;
+-    configured_ = true;
+-    reset();
+-    return Status {};
+-}
+-
+-void ZipformerStreamAdapter::reset() noexcept
+-{
+-    buffered_frames_ = 0u;
+-    chunks_emitted_ = 0u;
+-    chunk_accum_.fill( 0.0f );
+-}
+-
+-Status ZipformerStreamAdapter::push_mel_frame( const MelFrame& frame, bool& out_chunk_ready,
+-                                               ZipformerChunkSummary& out_chunk ) noexcept
+-{
+-    if ( !configured_ )
+-    {
+-        return make_status( Errc::Invalid, "zipformer stream adapter not configured" );
+-    }
+-    if ( !all_finite_mel( frame.bins ) )
+-    {
+-        return make_status( Errc::Invalid, "non-finite mel frame in zipformer adapter" );
+-    }
+-    for ( std::size_t i = 0u; i < kMelBins; ++i )
+-    {
+-        chunk_accum_[i] += frame.bins[i];
+-    }
+-    ++buffered_frames_;
+-    if ( buffered_frames_ < cfg_.chunk_frames )
+-    {
+-        out_chunk_ready = false;
+-        return Status {};
+-    }
+-    ZipformerChunkSummary summary {};
+-    summary.chunk_index = chunks_emitted_;
+-    summary.selected_layer = cfg_.selected_layer;
+-    summary.frames_in_chunk = buffered_frames_;
+-    const float inv_n = 1.0f / static_cast<float>( buffered_frames_ );
+-    for ( std::size_t i = 0u; i < kMelBins; ++i )
+-    {
+-        summary.mean_mel[i] = chunk_accum_[i] * inv_n;
+-    }
+-    chunk_accum_.fill( 0.0f );
+-    buffered_frames_ = 0u;
+-    ++chunks_emitted_;
+-    out_chunk = summary;
+-    out_chunk_ready = true;
+-    return Status {};
+-}
+-
+-Status ZipformerStreamAdapter::evaluate_core2_budget( const uint32_t kws_ms, const uint32_t zipformer_ms,
+-                                                      const uint32_t vocos_ms, const uint32_t wake_to_intent_ms,
+-                                                      Core2ScheduleReport& out ) const noexcept
+-{
+-    if ( !configured_ )
+-    {
+-        return make_status( Errc::Invalid, "zipformer stream adapter not configured" );
+-    }
+-    const bool ok = ( kws_ms <= cfg_.kws_budget_ms ) && ( zipformer_ms <= cfg_.zipformer_budget_ms ) &&
+-                    ( vocos_ms <= cfg_.vocos_budget_ms ) && ( wake_to_intent_ms <= cfg_.wake_to_intent_max_ms );
+-    Core2ScheduleReport rep {};
+-    rep.kws_ms = kws_ms;
+-    rep.zipformer_ms = zipformer_ms;
+-    rep.vocos_ms = vocos_ms;
+-    const uint64_t total_u64 = static_cast<uint64_t>( kws_ms ) +
+-                               static_cast<uint64_t>( zipformer_ms ) +
+-                               static_cast<uint64_t>( vocos_ms );
+-    rep.total_ms = ( total_u64 > std::numeric_limits<uint32_t>::max() )
+-                       ? std::numeric_limits<uint32_t>::max()
+-                       : static_cast<uint32_t>( total_u64 );
+-    rep.within_budgets = ok;
+-    out = rep;
+-    if ( !ok )
+-    {
+-        return make_status( Errc::Timeout, "CORE_2 or wake->intent latency budget exceeded" );
+-    }
+-    return Status {};
+-}
+-
+-void ShadowAsrScheduler::reset() noexcept
+-{
+-    paused_thermal_ = false;
+-    head_ = 0u;
+-    count_ = 0u;
+-    completed_jobs_ = 0u;
+-    schedule_overflows_ = 0u;
+-    queue_.fill( ShadowAsrJob {} );
+-}
+-
+-void ShadowAsrScheduler::set_thermal_level( const core::ThermalLevel level ) noexcept
+-{
+-    paused_thermal_ = ( static_cast<uint8_t>( level ) >= static_cast<uint8_t>( core::ThermalLevel::Throttle2 ) );
+-}
+-
+-Status ShadowAsrScheduler::enqueue( const ShadowAsrJob& job ) noexcept
+-{
+-    if ( job.frame_count == 0u )
+-    {
+-        return make_status( Errc::Invalid, "shadow asr job frame_count must be > 0" );
+-    }
+-    if ( count_ >= kShadowAsrMaxQueue )
+-    {
+-        ++schedule_overflows_;
+-        return make_status( Errc::NoMemory, "shadow asr queue overflow" );
+-    }
+-    const uint32_t tail = ( head_ + count_ ) % static_cast<uint32_t>( kShadowAsrMaxQueue );
+-    queue_[tail] = job;
+-    ++count_;
+-    return Status {};
+-}
+-
+-bool ShadowAsrScheduler::pop_next_if_allowed( ShadowAsrJob& out_job ) noexcept
+-{
+-    if ( paused_thermal_ || ( count_ == 0u ) )
+-    {
+-        return false;
+-    }
+-    out_job = queue_[head_];
+-    head_ = ( head_ + 1u ) % static_cast<uint32_t>( kShadowAsrMaxQueue );
+-    --count_;
+-    ++completed_jobs_;
+-    return true;
+-}
+-
+-ShadowAsrStatus ShadowAsrScheduler::status() const noexcept
+-{
+-    ShadowAsrStatus st {};
+-    st.paused_thermal = paused_thermal_;
+-    st.nice_level = kShadowAsrNiceLevel;
+-    st.queued_jobs = count_;
+-    st.completed_jobs = completed_jobs_;
+-    st.schedule_overflows = schedule_overflows_;
+-    return st;
+-}
+-
+ }  // namespace light_ai::audio
+diff --git a/light_ai/tests/test_voice_sdr_zipformer.cpp b/light_ai/tests/test_voice_sdr_zipformer.cpp
+index 6b1d4a8..31959b8 100644
+--- a/light_ai/tests/test_voice_sdr_zipformer.cpp
++++ b/light_ai/tests/test_voice_sdr_zipformer.cpp
+@@ -4,8 +4,6 @@
+ // - SdrEncoder (256 x k=24, R/D/T modes, 300 ms look-back, onset+offset delta, 8 KiB W, 256 B STDP trace)
+ // - 3-condition EMA c_sil gating (VAD=silence && !playback && !consolidation)
+ // - Two-level utterance-pooled Jaccard (> 0.50 intra, < 0.15 inter)
+-// - ZipformerStreamAdapter (chunk=16 / 160 ms, CORE_2 mask, linear probe layer selection, 15/25/45 ms budgets)
+-// - ShadowAsrScheduler (A55 nice 19, thermal >= L2 pause, schedule_overflows == 0)
+ // - Marchenko-Pastur + corrected JL PCA bounds & fail-closed zero error-path mutation
+ 
+ #include <array>
+@@ -20,33 +18,17 @@
+ 
+ namespace
+ {
+-    using light_ai::audio::A55VadBackendKind;
+-    using light_ai::audio::Core2ScheduleReport;
+-    using light_ai::audio::KwsBackendKind;
+-    using light_ai::audio::MelFrame;
+     using light_ai::audio::SdrCode;
+     using light_ai::audio::SdrEncoder;
+     using light_ai::audio::SdrEncoderConfig;
+     using light_ai::audio::SdrJaccardReport;
+     using light_ai::audio::SdrMode;
+-    using light_ai::audio::ShadowAsrJob;
+-    using light_ai::audio::ShadowAsrScheduler;
+-    using light_ai::audio::ShadowAsrStatus;
+-    using light_ai::audio::ZipformerChunkSummary;
+-    using light_ai::audio::ZipformerStreamAdapter;
+-    using light_ai::audio::ZipformerStreamConfig;
+-    using light_ai::audio::kCore2KwsBudgetMs;
+-    using light_ai::audio::kCore2VocosFp16BudgetMs;
+-    using light_ai::audio::kCore2ZipformerBudgetMs;
+     using light_ai::audio::kMelBins;
+     using light_ai::audio::kSdrDefaultK;
+     using light_ai::audio::kSdrLookbackFrames;
+     using light_ai::audio::kSdrPackedWBytes;
+     using light_ai::audio::kSdrReadoutBudgetBytes;
+     using light_ai::audio::kSdrStdpTraceBytes;
+-    using light_ai::audio::kShadowAsrNiceLevel;
+-    using light_ai::audio::kWakeToIntentHardGateMs;
+-    using light_ai::audio::kZipformerChunkFrames;
+ 
+     void make_class_mel( const uint32_t class_id, const uint32_t utt_id, const uint32_t frame_idx,
+                          std::array<float, kMelBins>& out ) noexcept
+@@ -187,81 +169,6 @@ namespace
+         CHECK_EQ( t, light_ai::audio::corrected_jl_min_dim( 1u, 0.25 ), 0u );
+     }
+ 
+-    void check_zipformer_stream_and_core2_budgets( TestRun& t )
+-    {
+-        const std::array<float, 8u> probe_scores = { 0.42f, 0.55f, 0.68f, 0.79f, 0.88f, 0.91f, 0.86f, 0.80f };
+-        uint32_t best_layer = 0u;
+-        CHECK( t, light_ai::audio::select_zipformer_probe_layer( probe_scores.data(), probe_scores.size(), best_layer ).ok() );
+-        CHECK_EQ( t, best_layer, 5u );
+-
+-        ZipformerStreamConfig cfg {};
+-        cfg.selected_layer = best_layer;
+-        cfg.kws_backend = KwsBackendKind::OpenWakeWord;
+-        cfg.vad_backend = A55VadBackendKind::TenVad;
+-
+-        ZipformerStreamAdapter adapter;
+-        CHECK( t, adapter.configure( cfg ).ok() );
+-
+-        // Reject wrong NPU core mask fail-closed without mutating existing adapter.
+-        ZipformerStreamConfig bad_cfg = cfg;
+-        bad_cfg.npu_core_mask = 1u;  // CORE_0 forbidden for voice
+-        CHECK( t, !adapter.configure( bad_cfg ).ok() );
+-        CHECK_EQ( t, adapter.config().selected_layer, best_layer );
+-
+-        MelFrame mf {};
+-        mf.bins.fill( 0.5f );
+-        bool ready = false;
+-        ZipformerChunkSummary summary {};
+-        for ( uint32_t i = 0u; i < kZipformerChunkFrames - 1u; ++i )
+-        {
+-            CHECK( t, adapter.push_mel_frame( mf, ready, summary ).ok() );
+-            CHECK( t, !ready );
+-        }
+-        CHECK( t, adapter.push_mel_frame( mf, ready, summary ).ok() );
+-        CHECK( t, ready );
+-        CHECK_EQ( t, summary.frames_in_chunk, kZipformerChunkFrames );
+-        CHECK_EQ( t, summary.selected_layer, best_layer );
+-        CHECK( t, std::fabs( summary.mean_mel[0] - 0.5f ) < 1e-6f );
+-
+-        Core2ScheduleReport rep {};
+-        CHECK( t, adapter.evaluate_core2_budget( kCore2KwsBudgetMs, kCore2ZipformerBudgetMs,
+-                                                 kCore2VocosFp16BudgetMs, kWakeToIntentHardGateMs, rep ).ok() );
+-        CHECK( t, rep.within_budgets );
+-        CHECK_EQ( t, rep.total_ms, 85u );
+-
+-        // Exceeding wake->intent 300 ms fails closed.
+-        CHECK( t, !adapter.evaluate_core2_budget( 10u, 20u, 30u, 305u, rep ).ok() );
+-        CHECK( t, !rep.within_budgets );
+-    }
+-
+-    void check_shadow_asr_thermal_and_overflow( TestRun& t )
+-    {
+-        ShadowAsrScheduler sched;
+-        sched.set_thermal_level( core::ThermalLevel::Normal );
+-        const ShadowAsrJob j1 { 101u, 16u };
+-        CHECK( t, sched.enqueue( j1 ).ok() );
+-        ShadowAsrJob out {};
+-        CHECK( t, sched.pop_next_if_allowed( out ) );
+-        CHECK_EQ( t, out.utterance_id, 101u );
+-        CHECK_EQ( t, sched.schedule_overflows(), 0u );
+-
+-        // Thermal >= L2 pauses shadow ASR on A55.
+-        sched.set_thermal_level( core::ThermalLevel::Throttle2 );
+-        CHECK( t, sched.paused_thermal() );
+-        const ShadowAsrJob j2 { 102u, 16u };
+-        CHECK( t, sched.enqueue( j2 ).ok() );
+-        CHECK( t, !sched.pop_next_if_allowed( out ) );
+-
+-        // Resuming to L1 allows draining.
+-        sched.set_thermal_level( core::ThermalLevel::Throttle1 );
+-        CHECK( t, !sched.paused_thermal() );
+-        CHECK( t, sched.pop_next_if_allowed( out ) );
+-        CHECK_EQ( t, out.utterance_id, 102u );
+-        const ShadowAsrStatus st = sched.status();
+-        CHECK_EQ( t, st.nice_level, kShadowAsrNiceLevel );
+-        CHECK_EQ( t, st.completed_jobs, 2u );
+-        CHECK_EQ( t, st.schedule_overflows, 0u );
+-    }
+     void check_overflow_and_jl_saturation( TestRun& t )
+     {
+         CHECK_EQ( t, light_ai::audio::corrected_jl_min_dim( 1000u, 1.0e-4 ),
+@@ -287,7 +194,5 @@ void test_voice_sdr_zipformer( TestRun& t )
+     check_sdr_encoder_modes_and_budget( t );
+     check_silence_ema_three_condition_gate( t );
+     check_two_level_jaccard_and_mp_jl( t );
+-    check_zipformer_stream_and_core2_budgets( t );
+-    check_shadow_asr_thermal_and_overflow( t );
+     check_overflow_and_jl_saturation( t );
+ }
+diff --git a/light_ai/tests/test_voice_sprt_aec_reactive.cpp b/light_ai/tests/test_voice_sprt_aec_reactive.cpp
+index 196aae0..e754f60 100644
+--- a/light_ai/tests/test_voice_sprt_aec_reactive.cpp
++++ b/light_ai/tests/test_voice_sprt_aec_reactive.cpp
+@@ -70,8 +70,6 @@ using light_ai::audio::kSpeexEchoSetSamplingRate;
+ using light_ai::audio::kSprtAlpha;
+ using light_ai::audio::kSprtP95MaxWindows;
+ using light_ai::audio::kSprtWindowMs;
+-using light_ai::audio::kSprtZipformerChunkMs;
+-using light_ai::audio::kSprtZipformerP95MaxWindows;
+ using light_ai::audio::kVoiceLazyLoadMinMemAvailableKiB;
+ using light_ai::audio::sprt_cadence_window_ms;
+ using light_ai::audio::synthesize_intent_sdr;
+@@ -341,9 +339,8 @@ void check_sprt_ci_and_cadence_and_dt( TestRun& t )
+     CHECK( t, rep.fa_ci.upper <= scfg.alpha );
+     CHECK( t, rep.pass );
+ 
+-    // Risk #30b/c: dual 10 ms cortical SDR vs 160 ms Zipformer chunk cadence
++    // Risk #30b/c: 10 ms cortical SDR cadence
+     CHECK_EQ( t, sprt_cadence_window_ms( SprtCadenceMode::CorticalSdr10Ms ), kSprtWindowMs );
+-    CHECK_EQ( t, sprt_cadence_window_ms( SprtCadenceMode::ZipformerChunk160Ms ), kSprtZipformerChunkMs );
+     CHECK_EQ( t, sprt_cadence_window_ms( static_cast<SprtCadenceMode>( 99u ) ), 0u );
+ 
+     SprtConfig c10 {};
+@@ -351,14 +348,10 @@ void check_sprt_ci_and_cadence_and_dt( TestRun& t )
+     CHECK_EQ( t, c10.window_ms, kSprtWindowMs );
+     CHECK_EQ( t, c10.max_windows_p95, kSprtP95MaxWindows );
+ 
+-    SprtConfig c160 {};
+-    CHECK( t, configure_sprt_cadence( SprtCadenceMode::ZipformerChunk160Ms, c160 ).ok() );
+-    CHECK_EQ( t, c160.window_ms, kSprtZipformerChunkMs );
+-    CHECK_EQ( t, c160.max_windows_p95, kSprtZipformerP95MaxWindows );
+-
+     // Fail-closed on invalid mode with zero mutation of out_cfg
+-    CHECK_EQ( t, configure_sprt_cadence( static_cast<SprtCadenceMode>( 42u ), c160 ).code(), Errc::Invalid );
+-    CHECK_EQ( t, c160.window_ms, kSprtZipformerChunkMs );
++    CHECK_EQ( t, configure_sprt_cadence( static_cast<SprtCadenceMode>( 42u ), c10 ).code(), Errc::Invalid );
++    CHECK_EQ( t, c10.window_ms, kSprtWindowMs );
++    CHECK_EQ( t, c10.max_windows_p95, kSprtP95MaxWindows );
+ 
+     // Strict dt = 0.5 ms guard (forbids Plan B dt = 1.0 ms violating AC-05-N1)
+     CHECK( t, validate_biocore_dt_ms_strict( kBiocoreRequiredDtMs ).ok() );
+diff --git a/light_ai/tools/sdr_gate.cpp b/light_ai/tools/sdr_gate.cpp
+index 354653e..926be21 100644
+--- a/light_ai/tools/sdr_gate.cpp
++++ b/light_ai/tools/sdr_gate.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // tools/sdr_gate.cpp
+ // PR-W4-07 diagnostic CLI utility: two-level utterance-pooled Jaccard (> 0.50 intra / < 0.15 inter),
+-// k-WTA sparsity & dead-unit monitor, c_sil 3-condition drift self-test, schedule_overflows == 0,
++// k-WTA sparsity & dead-unit monitor, c_sil 3-condition drift self-test,
+ // and Marchenko-Pastur + corrected Johnson-Lindenstrauss PCA bound verification.
+ 
+ #include <array>
+@@ -22,8 +22,6 @@ namespace
+     using light_ai::audio::SdrHealthStats;
+     using light_ai::audio::SdrJaccardReport;
+     using light_ai::audio::SdrMode;
+-    using light_ai::audio::ShadowAsrJob;
+-    using light_ai::audio::ShadowAsrScheduler;
+ 
+     constexpr uint32_t kGateNumClasses = 5u;
+     constexpr uint32_t kGateUttsPerClass = 4u;
+@@ -122,24 +120,6 @@ namespace
+                                                             utt_codes.size(), 0.50, 0.15, out_rep ).ok();
+     }
+ 
+-    bool run_shadow_asr_check( ShadowAsrScheduler& sched )
+-    {
+-        sched.set_thermal_level( core::ThermalLevel::Normal );
+-        for ( uint32_t i = 0u; i < 8u; ++i )
+-        {
+-            const ShadowAsrJob job { i + 1u, kGateFramesPerUtt };
+-            if ( !sched.enqueue( job ).ok() )
+-            {
+-                return false;
+-            }
+-            ShadowAsrJob popped {};
+-            if ( !sched.pop_next_if_allowed( popped ) )
+-            {
+-                return false;
+-            }
+-        }
+-        return ( sched.schedule_overflows() == 0u );
+-    }
+ }  // namespace
+ 
+ int main()
+@@ -152,8 +132,7 @@ int main()
+     }
+ 
+     SdrJaccardReport jrep {};
+-    ShadowAsrScheduler sched;
+-    if ( !run_utterance_jaccard_check( enc, jrep ) || !run_shadow_asr_check( sched ) )
++    if ( !run_utterance_jaccard_check( enc, jrep ) )
+     {
+         std::cerr << "sdr_gate: diagnostic check execution failed\n";
+         return 1;
+@@ -164,14 +143,12 @@ int main()
+     const SdrHealthStats health = enc.health_stats();
+     const bool kwta_ok = ( health.min_active_k == kSdrDefaultK ) && ( health.max_active_k == kSdrDefaultK );
+     const bool drift_ok = ( health.max_c_sil_drift <= 0.05f );
+-    const bool sched_ok = ( sched.schedule_overflows() == 0u );
+     const bool pca_ok = ( mp_upper > 1.0 ) && ( jl_dim > 0u );
+-    const bool all_ok = jrep.passed && kwta_ok && drift_ok && sched_ok && pca_ok;
++    const bool all_ok = jrep.passed && kwta_ok && drift_ok && pca_ok;
+ 
+     std::cout << "sdr_gate: intra=" << jrep.intra_mean << " inter=" << jrep.inter_mean
+               << " kwta=" << health.min_active_k << "/" << health.max_active_k
+               << " dead_units=" << health.dead_units << " drift=" << health.max_c_sil_drift
+-              << " schedule_overflows=" << sched.schedule_overflows()
+               << " mp_upper=" << mp_upper << " jl_min_dim=" << jl_dim
+               << " status=" << ( all_ok ? "PASS" : "FAIL" ) << "\n";
+     return all_ok ? 0 : 1;
+-- 
+2.43.0
+
