@@ -8,7 +8,7 @@
 // Per run: one "ok    <suite> (N checks)" / "FAIL  <suite> ..." line per suite and the summary
 // "<prog>: N checks, F failed"; with N > 1 a final "<prog>: total over R runs: ..." sums the runs.
 // Exit: 0 no failure, 1 a failure in any run, 2 a bad argument (nothing runs).
-// Each main keeps its table as a local array (no statics); plan_runs is pure, the harness self-test covers it.
+// Each main file keeps its table as a constant array (no statics); plan_runs is pure, the harness self-test covers it.
 
 #pragma once
 
