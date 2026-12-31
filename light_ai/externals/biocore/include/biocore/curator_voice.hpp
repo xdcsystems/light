@@ -66,6 +66,12 @@ namespace biocore
         double sht_level = 0.5;
         uint32_t gen_id = 0u;
         uint64_t topic_hash_hint = 0uLL;
+        // Signal quality of a teacher episode, routed by core::TeacherAttentionGate; CuratorVoice does not read it.
+        // The defaults score 0 (background, no online plasticity); the gate fails closed on NaN/Inf.
+        float av_sync_score = 0.0f;           // lip/voice synchrony, [0, 1]
+        float dr_ratio_db = 0.0f;             // direct-to-reverberant ratio
+        float snr_db = 0.0f;
+        bool explicit_lesson_marker = false;
     };
 
     class CuratorVoice

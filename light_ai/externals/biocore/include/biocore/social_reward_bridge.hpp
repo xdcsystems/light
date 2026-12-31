@@ -29,6 +29,7 @@ namespace biocore
             kEngineFaulted = 5u,
             kEngineUninit = 6u,
             kGuardHeldOrArming = 7u,
+            kTeacherBackground = 8u,
         };
 
         struct SocialRewardDecodeResult

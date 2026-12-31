@@ -181,6 +181,32 @@ namespace
         CHECK_EQ( t, cv.evaluate( in, 0.0 ).directive, static_cast<uint8_t>( ipc::ActionDirective::SpeakRespond ) );
     }
 
+    // The signal-quality fields only feed the teacher gate: safe defaults, and no effect on the directive at NaN/Inf.
+    void check_curator_signal_quality_fields( TestRun& t )
+    {
+        biocore::CuratorInputs in{};
+        CHECK_EQ( t, in.av_sync_score, 0.0f );
+        CHECK_EQ( t, in.dr_ratio_db, 0.0f );
+        CHECK_EQ( t, in.snr_db, 0.0f );
+        CHECK( t, !in.explicit_lesson_marker );
+
+        in.now_ns = 100uLL * biocore::kNsPerMin;
+        in.person_present = true;
+        in.wants_proactive_speak = true;
+        in.person_absence_before_return_ns = 15uLL * biocore::kNsPerMin;
+        in.vad_silence_ns = 5uLL * biocore::kNsPerSec;
+        biocore::CuratorVoice clean{};
+        const ipc::CuratorDirectivePayload d_clean = clean.evaluate( in, 0.0 );
+        in.av_sync_score = std::numeric_limits<float>::quiet_NaN();
+        in.dr_ratio_db = std::numeric_limits<float>::infinity();
+        in.snr_db = -std::numeric_limits<float>::infinity();
+        biocore::CuratorVoice noisy{};
+        const ipc::CuratorDirectivePayload d_noisy = noisy.evaluate( in, 0.0 );
+        CHECK_EQ( t, d_noisy.directive, d_clean.directive );
+        CHECK_EQ( t, d_noisy.proactive_allowed, d_clean.proactive_allowed );
+        CHECK_EQ( t, noisy.state().voice_energy, clean.state().voice_energy );
+    }
+
     constexpr uint64_t kFreshBootNs = 20uLL * biocore::kNsPerSec;  // the monotonic clock soon after a reboot
 
     biocore::CuratorInputs proactive_inputs( const uint64_t now_ns )
@@ -633,6 +659,7 @@ void test_biocore( TestRun& t )
     check_aosoa16_and_continuity( t );
     check_hines_sg_and_ions( t );
     check_curator_voice_anti_spam( t );
+    check_curator_signal_quality_fields( t );
     check_curator_voice_reboot( t );
     check_curator_caps_survive_reboot( t );
     check_layout_and_hines_guards( t );

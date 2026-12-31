@@ -63,7 +63,8 @@ Canonical engineering roadmap for `feat/bio-ai` strictly targeting **CoolPi RK35
   3. Keep `THIRD_PARTY_LICENSES.md` attributions (`DistilHuBERT`, `HuBERT-base`, `mHuBERT-147` R&D permitted per owner 2026-12-30).
 - **Wave 2 (In Progress & Post-`T7`):**
   1. **`W2-1` (IN PROGRESS, Cloud Sonnet):** MSWC-ru 30-word pilot + C2 pre-T7 `N1-N9` fixes before `T7` Exp C2.
-  2. **P1c (Post-`T7`):** Wire `TeacherAttentionGate` once AV-sync/SNR inputs are added to `CuratorInput`; Lesson v2 / AV-clip ->
+  2. **P1c:** `TeacherAttentionGate` wired to `CuratorInputs` in `BioRuntimeStage` (weights and the `32/256` quota stay frozen until
+     `T7` data / Phase 1). **Post-`T7`:** signal producer for `note_teacher_episode()`; Lesson v2 / AV-clip ->
      SDR-replay, H24/Col 14 `VLPFC_E`, `STS_BIND`/`ATL_SEM`, Mali OpenCL training.
 - **Pre-Phase-7 Calibration Gate (`PR-PS-01`, Triggered Only):** Code/tests/orchestrator (`ps01_calib_bench`, `test_ps01_dg_ca3`,
   `scripts/pre_phase7_gate_runner.py`: `pr_ps_01`, `col8_ec_mem`, `frozen_core_gate`, `layer_decode_and_ablation`) are merged;

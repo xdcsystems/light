@@ -647,6 +647,7 @@ namespace light_ai::app
         has_pushed_curator_dir_ = false;
         ipc::seqlock_write( bg_arbiter_box_, BgArbiterRuntimeInput {} );
         ipc::seqlock_write( sbf_cmd_box_, SbfCommandInput {} );
+        reset_teacher_attention_state();
         periodic_ckpt_req_seq_.store( 0uLL, std::memory_order_release );
         periodic_ckpt_backup_req_.store( false, std::memory_order_release );
         periodic_retry_needed_.store( false, std::memory_order_release );
@@ -660,6 +661,15 @@ namespace light_ai::app
         retina_y8_frames_.store( 0uLL, std::memory_order_release );
         reset_remap_guard_and_rate_state();
         initialized_ = true;
+    }
+
+    void BioRuntimeStage::reset_teacher_attention_state() noexcept
+    {
+        ipc::seqlock_write( teacher_episode_box_, TeacherEpisodeInput {} );
+        teacher_attention_gate_.reset_nightly_quota();
+        last_teacher_decision_ = {};
+        has_teacher_decision_ = false;
+        last_teacher_episode_seq_ = 0u;
     }
 
     void BioRuntimeStage::reset_remap_guard_and_rate_state() noexcept
@@ -1047,6 +1057,20 @@ namespace light_ai::app
         return true;
     }
 
+    bool BioRuntimeStage::note_teacher_episode( const core::TeacherAttentionInput& episode ) noexcept
+    {
+        if ( !cfg_.enabled || !initialized_ )
+            return false;
+        TeacherEpisodeInput in {};
+        in.av_sync_score = episode.av_sync_score;
+        in.dr_ratio_db = episode.dr_ratio_db;
+        in.snr_db = episode.snr_db;
+        in.present = 1u;
+        in.explicit_lesson_marker = episode.explicit_lesson_marker ? 1u : 0u;
+        ipc::seqlock_write( teacher_episode_box_, in );
+        return true;
+    }
+
     bool BioRuntimeStage::request_sbf_arm( const double target_ms, const double coincidence_threshold ) noexcept
     {
         if ( !cfg_.enabled || !initialized_ )
@@ -1176,7 +1200,8 @@ namespace light_ai::app
             engine_.request_abort();
     }
 
-    void BioRuntimeStage::discard_voice_social_rewards( const uint64_t mono_ns ) noexcept
+    void BioRuntimeStage::discard_voice_social_rewards( const uint64_t mono_ns,
+                                                        const biocore::SocialRewardReject reason ) noexcept
     {
         if ( !core_ipc_.is_open() || core_ipc_.shm() == nullptr )
         {
@@ -1185,7 +1210,7 @@ namespace light_ai::app
         }
         biocore::SocialRewardDrainStats stats {};
         const uint32_t popped =
-            engine_.discard_voice_social_rewards( core_ipc_.shm()->voice_to_core, 64u, mono_ns, stats );
+            engine_.discard_voice_social_rewards( core_ipc_.shm()->voice_to_core, 64u, mono_ns, reason, stats );
         sr_popped_ += popped;
         sr_rejected_ += stats.rejected;
     }
@@ -1464,6 +1489,45 @@ namespace light_ai::app
         }
     }
 
+    bool BioRuntimeStage::poll_teacher_episode( biocore::CuratorInputs& cin ) noexcept
+    {
+        TeacherEpisodeInput ep {};
+        if ( !ipc::seqlock_read( teacher_episode_box_, ep, 2u ) || ( ep.present == 0u ) ||
+             ( ep.seq == last_teacher_episode_seq_ ) )
+        {
+            return false;
+        }
+        last_teacher_episode_seq_ = ep.seq;
+        cin.av_sync_score = ep.av_sync_score;
+        cin.dr_ratio_db = ep.dr_ratio_db;
+        cin.snr_db = ep.snr_db;
+        cin.explicit_lesson_marker = ( ep.explicit_lesson_marker != 0u );
+        return true;
+    }
+
+    void BioRuntimeStage::route_teacher_episode( const biocore::CuratorInputs& cin, const bool night_active ) noexcept
+    {
+        core::TeacherAttentionInput in {};
+        in.av_sync_score = cin.av_sync_score;
+        in.dr_ratio_db = cin.dr_ratio_db;
+        in.snr_db = cin.snr_db;
+        in.explicit_lesson_marker = cin.explicit_lesson_marker;
+        last_teacher_decision_ = teacher_attention_gate_.evaluate( in );
+        has_teacher_decision_ = true;
+        // An invalid episode never takes a night slot. Nor does one that ends during the night: the slots belong to
+        // the running night, and its reset would drop the count.
+        if ( last_teacher_decision_.fail_closed || night_active )
+            return;
+        static_cast<void>( teacher_attention_gate_.try_admit_episode( last_teacher_decision_.mode ) );
+    }
+
+    // From a background (or invalid) episode until the next lesson one: no online plasticity, no RPE channel. Before
+    // the first episode there is no teacher signal at all, and the awake path keeps its own gates only.
+    bool BioRuntimeStage::teacher_background_active() const noexcept
+    {
+        return has_teacher_decision_ && ( last_teacher_decision_.mode == core::AttentionRoutingMode::kBackgroundMode );
+    }
+
     void BioRuntimeStage::step_curator_voice_tick( const uint64_t mono_ns ) noexcept
     {
         bool wants_proactive = false;
@@ -1502,14 +1566,18 @@ namespace light_ai::app
         cin.sht_level = std::isfinite( mods.sht ) ? mods.sht : 0.5;
         cin.gen_id = static_cast<uint32_t>( std::min<uint64_t>( ckpt_worker_.active_generation_id(), 0xFFFFFFFFuLL ) );
 
+        // The phase first: a kIdle that ends a night then comes with the reset that this night has requested.
+        const uint8_t sleep_phase_code = night_sleep_phase_.load( std::memory_order_acquire );
+        const bool night_active = sleep_phase_code != static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle );
         if ( night_budget_reset_pending_.exchange( false, std::memory_order_acq_rel ) )
         {
             bg_autonomy_guard_.reset_night_budget();
+            teacher_attention_gate_.reset_nightly_quota();
         }
+        if ( poll_teacher_episode( cin ) )
+            route_teacher_episode( cin, night_active );
         ipc::CuratorDirectivePayload dir = backend_.curator().evaluate( cin, dt_sec );
-        const uint8_t sleep_phase_code = night_sleep_phase_.load( std::memory_order_acquire );
-        if ( ( dir.proactive_allowed != 0u ) &&
-             ( sleep_phase_code != static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle ) ) )
+        if ( ( dir.proactive_allowed != 0u ) && night_active )
         {
             const bool wake_probe_passed = false;
             if ( !bg_autonomy_guard_.allow_night_vocalization( sleep_phase_code, cin.human_addressed,
@@ -1596,7 +1664,7 @@ namespace light_ai::app
         // Also hold gate closed if the arbiter paused earlier on this tick (sleep/thermal exit race).
         const bool gate_open = !frozen && !faulted() && !engine_.faulted() && !safe_hold_latched() &&
                                !rate_stop_active() && !guard_arming() && !engine_busy && !self_voice &&
-                               !conflict_brake && !last_arbiter_paused_;
+                               !conflict_brake && !last_arbiter_paused_ && !teacher_background_active();
         if ( !gate_open )
         {
             cfg.da_delta = 0.0f;
@@ -1621,9 +1689,13 @@ namespace light_ai::app
 
     void BioRuntimeStage::sync_voice_ipc_state( const uint64_t mono_ns ) noexcept
     {
-        const bool discard_rewards = safe_hold_latched() || guard_arming();
+        const bool guard_closed = safe_hold_latched() || guard_arming();
+        const bool discard_rewards = guard_closed || teacher_background_active();
         if ( discard_rewards )
-            discard_voice_social_rewards( mono_ns );
+        {
+            discard_voice_social_rewards( mono_ns, guard_closed ? biocore::SocialRewardReject::kGuardHeldOrArming
+                                                                : biocore::SocialRewardReject::kTeacherBackground );
+        }
         if ( !core_ipc_.is_voice_alive( mono_ns, kVoiceHeartbeatStaleNs ) )
             return;
 

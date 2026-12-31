@@ -22,6 +22,7 @@ void test_live_human_and_tv_rejection( TestRun& t ) {
     CHECK( t, live_dec.tag_capture_enabled );
     CHECK( t, live_dec.rpe_channel_enabled );
     CHECK( t, live_dec.nrem_priority == core::NremReplayPriority::kHigh );
+    CHECK( t, !live_dec.passive_nrem_replay );
 
     // TV with large face on screen but desynchronized lips and reverberant far-field D/R -> kBackgroundMode
     const core::TeacherAttentionInput tv_in { 0.15f, 1.0f, 8.0f, false };
@@ -33,6 +34,40 @@ void test_live_human_and_tv_rejection( TestRun& t ) {
     CHECK( t, !tv_dec.tag_capture_enabled );
     CHECK( t, !tv_dec.rpe_channel_enabled );
     CHECK( t, tv_dec.nrem_priority == core::NremReplayPriority::kLowCapped );
+    CHECK( t, tv_dec.passive_nrem_replay );
+}
+
+// The frozen profile: weights 0.45 / 0.35 / 0.20 and 32 background slots of 256.
+void test_frozen_profile_and_default_input( TestRun& t ) {
+    const core::TeacherAttentionConfig cfg {};
+    CHECK_EQ( t, cfg.w_av_sync, 0.45f );
+    CHECK_EQ( t, cfg.w_dr_ratio, 0.35f );
+    CHECK_EQ( t, cfg.w_snr, 0.20f );
+    CHECK_EQ( t, cfg.max_bg_nrem_episodes, 32u );
+    CHECK_EQ( t, cfg.max_total_nrem_episodes, 256u );
+
+    // No signal at all is a valid background input: zero online plasticity, passive night replay.
+    const core::TeacherAttentionGate gate {};
+    const core::TeacherAttentionDecision dec = gate.evaluate( core::TeacherAttentionInput {} );
+    CHECK( t, !dec.fail_closed );
+    CHECK( t, dec.mode == core::AttentionRoutingMode::kBackgroundMode );
+    CHECK_EQ( t, dec.attention_weight, 0.0f );
+    CHECK_EQ( t, dec.plasticity_scale, 0.0f );
+    CHECK( t, dec.passive_nrem_replay );
+}
+
+// kBackgroundMode over the whole range below the threshold: the online path is off at every weight, the night one on.
+void test_background_contract_below_threshold( TestRun& t ) {
+    const core::TeacherAttentionGate gate {};
+    for ( int step = 0; step < 100; ++step ) {
+        const core::TeacherAttentionInput in { static_cast<float>( step ) / 100.0f, 0.0f, 0.0f, false };
+        const core::TeacherAttentionDecision dec = gate.evaluate( in );
+        CHECK( t, dec.mode == core::AttentionRoutingMode::kBackgroundMode );
+        CHECK_EQ( t, dec.plasticity_scale, 0.0f );
+        CHECK( t, !dec.tag_capture_enabled && !dec.rpe_channel_enabled );
+        CHECK( t, dec.passive_nrem_replay );
+        CHECK( t, dec.nrem_priority == core::NremReplayPriority::kLowCapped );
+    }
 }
 
 void test_owner_half_turned_and_explicit_marker( TestRun& t ) {
@@ -79,6 +114,17 @@ void test_nrem_quota_non_displacement( TestRun& t ) {
 
     gate.reset_nightly_quota();
     CHECK( t, gate.total_admitted() == 0u && gate.lesson_admitted() == 0u && gate.bg_admitted() == 0u );
+
+    // The next night grants the same 32 background slots, and full lesson nights leave none.
+    for ( uint32_t i = 0u; i < 40u; ++i ) {
+        CHECK_EQ( t, gate.try_admit_episode( core::AttentionRoutingMode::kBackgroundMode ), i < 32u );
+    }
+    gate.reset_nightly_quota();
+    for ( uint32_t i = 0u; i < 256u; ++i ) {
+        CHECK( t, gate.try_admit_episode( core::AttentionRoutingMode::kLessonMode ) );
+    }
+    CHECK( t, !gate.try_admit_episode( core::AttentionRoutingMode::kBackgroundMode ) );
+    CHECK_EQ( t, gate.bg_admitted(), 0u );
 }
 
 void test_fail_closed_nan_inf_inputs_and_config( TestRun& t ) {
@@ -99,6 +145,7 @@ void test_fail_closed_nan_inf_inputs_and_config( TestRun& t ) {
         CHECK( t, dec.mode == core::AttentionRoutingMode::kBackgroundMode );
         CHECK( t, dec.plasticity_scale == 0.0f && dec.attention_weight == 0.0f );
         CHECK( t, !dec.tag_capture_enabled && !dec.rpe_channel_enabled );
+        CHECK( t, !dec.passive_nrem_replay );
     }
 
     // Invalid config (NaN threshold or bg cap > total cap) must fail-closed on both evaluate and try_admit_episode
@@ -121,6 +168,8 @@ void test_fail_closed_nan_inf_inputs_and_config( TestRun& t ) {
 
 void test_teacher_attention_gate( TestRun& t ) {
     test_live_human_and_tv_rejection( t );
+    test_frozen_profile_and_default_input( t );
+    test_background_contract_below_threshold( t );
     test_owner_half_turned_and_explicit_marker( t );
     test_nrem_quota_non_displacement( t );
     test_fail_closed_nan_inf_inputs_and_config( t );

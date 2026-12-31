@@ -78,7 +78,10 @@ every PR.
   Bridge as `499` + stacked `500`.
 - **`W2-1` (Cloud Sonnet, IN PROGRESS):** MSWC-ru 30-word pilot + C2 pre-T7 `N1-N9` fixes.
 - **C++ Batch 3 guards (P1c / Wave 2):** `BgAutonomyGuard` + `NightlySleepFsm` are wired into `BioRuntimeStage` (`b36cf3e0`, P1a
-  DONE); only `TeacherAttentionGate` remains open pending AV-sync/SNR fields in `CuratorInput`.
+  DONE). P1c wires `TeacherAttentionGate`: `note_teacher_episode()` -> `CuratorInputs` (AV-sync, direct-to-reverberant ratio, SNR)
+  -> `evaluate()` / `try_admit_episode()` on the RT tick. `kBackgroundMode`: zero online plasticity, `32/256` slots, passive NREM
+  replay (contract in `teacher_attention_gate.hpp`). Open: no live producer calls `note_teacher_episode()` yet, and no NREM replay
+  consumes the admitted slots (Lesson v2 / SDR-replay).
 - **Auxiliary memory preflight & non-P1b observation:** `preflight_meminfo()` remains open in `light-ai-curiosity` and
   `light-ai-telemetry`. Observed outside P1b: `fast_predictor_w8_01` reports variable check counts (`219, 221, 141`) with `0` fails.
 

@@ -3,6 +3,7 @@
 // Unit tests for BioRuntimeStage, .bion v16 non-downgrade recovery/export, live ABI v3 telemetry,
 // sensory spike BG-mask isolation, thermal L3 freeze, CoreIpcShm host/client, and CuriosityClient.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -89,6 +90,13 @@ namespace light_ai::app
         {
             return stage.person_return_absence_ns_.load( std::memory_order_acquire );
         }
+        void step_curator( const uint64_t mono_ns ) noexcept { stage.step_curator_voice_tick( mono_ns ); }
+        void sync_voice( const uint64_t mono_ns ) noexcept { stage.sync_voice_ipc_state( mono_ns ); }
+        void set_night_phase( const light_ai::NightlySleepPhase phase ) noexcept
+        {
+            stage.night_sleep_phase_.store( static_cast<uint8_t>( phase ), std::memory_order_release );
+        }
+        uint32_t rewards_rejected() const noexcept { return stage.sr_rejected_; }
         void clear_weight_stats_timestamp() noexcept { stage.last_weight_stats_ns_ = 0uLL; }
         void update_weight_stats_now( const uint64_t mono_ns ) noexcept { stage.update_weight_stats_if_due( mono_ns ); }
 
@@ -5000,6 +5008,230 @@ namespace
         std::filesystem::remove_all( dir, ec );
     }
 
+    // Hands over one teacher episode and runs the RT curator tick that routes it. Ticks are 20 ms apart.
+    void route_episode( TestRun& t,
+                        light_ai::app::BioRuntimeStage& stage,
+                        const core::TeacherAttentionInput& episode,
+                        uint64_t& mono_ns )
+    {
+        light_ai::app::BioRuntimeStageTestPeer peer { stage };
+        CHECK( t, stage.note_teacher_episode( episode ) );
+        mono_ns += 20'000'000uLL;
+        peer.step_curator( mono_ns );
+    }
+
+    bool plasticity_gate_open( light_ai::app::BioRuntimeStage& stage, const uint64_t mono_ns )
+    {
+        const light_ai::app::BioRuntimeStageTestPeer peer { stage };
+        bool slow_due = false;
+        const biocore::FastStepConfig step = peer.make_step_cfg( mono_ns, slow_due );
+        return ( step.da_stdp_gate != 0u ) && slow_due;
+    }
+
+    constexpr core::TeacherAttentionInput kLiveEpisode { 0.90f, 10.0f, 18.0f, false };
+    constexpr core::TeacherAttentionInput kTvEpisode { 0.15f, 1.0f, 8.0f, false };
+
+    // P1c: evaluate() + try_admit_episode() on the RT tick; online plasticity follows the last teacher decision.
+    void check_p1c_teacher_routing_and_online_plasticity( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "p1c_teacher_routing" );
+        const std::string shm_name = "/light_ai_p1c_route_telem_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, "" );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, !stage.note_teacher_episode( kLiveEpisode ) );
+        CHECK( t, stage.init().ok() );
+        light_ai::app::BioRuntimeStageTestPeer peer { stage };
+        uint64_t mono_ns = 1'000'000'000uLL;
+
+        // No teacher signal: nothing is routed or admitted, the awake plasticity gate keeps its own rules.
+        peer.step_curator( mono_ns );
+        CHECK_EQ( t, stage.teacher_attention_gate().total_admitted(), 0u );
+        CHECK( t, plasticity_gate_open( stage, mono_ns ) );
+
+        // One episode is admitted once, however many ticks follow it.
+        route_episode( t, stage, kTvEpisode, mono_ns );
+        for ( int tick = 0; tick < 5; ++tick )
+            peer.step_curator( mono_ns += 20'000'000uLL );
+        CHECK_EQ( t, stage.teacher_attention_gate().bg_admitted(), 1u );
+        CHECK_EQ( t, stage.teacher_attention_gate().lesson_admitted(), 0u );
+        CHECK( t, stage.last_teacher_decision().mode == core::AttentionRoutingMode::kBackgroundMode );
+        CHECK_EQ( t, stage.last_teacher_decision().plasticity_scale, 0.0f );
+        CHECK( t, stage.last_teacher_decision().passive_nrem_replay );
+        CHECK( t, !plasticity_gate_open( stage, mono_ns ) );
+
+        route_episode( t, stage, kLiveEpisode, mono_ns );
+        CHECK_EQ( t, stage.teacher_attention_gate().lesson_admitted(), 1u );
+        CHECK( t, stage.last_teacher_decision().rpe_channel_enabled );
+        CHECK( t, plasticity_gate_open( stage, mono_ns ) );
+
+        // NaN/Inf ends the lesson, even with the explicit marker, and takes no night slot.
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        const float inf_val = std::numeric_limits<float>::infinity();
+        const core::TeacherAttentionInput bad_episodes[3] = {
+            { nan_val, 10.0f, 18.0f, true },
+            { 0.90f, inf_val, 18.0f, true },
+            { 0.90f, 10.0f, -inf_val, true },
+        };
+        for ( const core::TeacherAttentionInput& bad : bad_episodes )
+        {
+            route_episode( t, stage, kLiveEpisode, mono_ns );
+            CHECK( t, plasticity_gate_open( stage, mono_ns ) );
+            const uint32_t admitted_before = stage.teacher_attention_gate().total_admitted();
+            route_episode( t, stage, bad, mono_ns );
+            CHECK( t, stage.last_teacher_decision().fail_closed );
+            CHECK( t, !stage.last_teacher_decision().passive_nrem_replay );
+            CHECK( t, !plasticity_gate_open( stage, mono_ns ) );
+            CHECK_EQ( t, stage.teacher_attention_gate().total_admitted(), admitted_before );
+        }
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    // P1c: 32 of 256 background slots per night; only a finished night resets them.
+    void check_p1c_night_quota_and_reset( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "p1c_night_quota" );
+        const std::string shm_name = "/light_ai_p1c_quota_telem_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, "" );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        light_ai::app::BioRuntimeStageTestPeer peer { stage };
+        uint64_t mono_ns = 1'000'000'000uLL;
+
+        for ( uint32_t i = 0u; i < 40u; ++i )
+        {
+            route_episode( t, stage, kTvEpisode, mono_ns );
+            CHECK_EQ( t, stage.teacher_attention_gate().bg_admitted(), std::min( i + 1u, 32u ) );
+            CHECK( t, !plasticity_gate_open( stage, mono_ns ) );
+        }
+        for ( uint32_t i = 0u; i < 230u; ++i )
+            route_episode( t, stage, kLiveEpisode, mono_ns );
+        CHECK_EQ( t, stage.teacher_attention_gate().lesson_admitted(), 224u );
+        CHECK_EQ( t, stage.teacher_attention_gate().total_admitted(), 256u );
+
+        // A refused night (RTC before 2026) keeps the quota: its episodes were not replayed.
+        CHECK( t, !stage.run_nightly_sleep_consolidation_at( 1000000000LL ).ok() );
+        peer.step_curator( mono_ns += 20'000'000uLL );
+        CHECK_EQ( t, stage.teacher_attention_gate().total_admitted(), 256u );
+
+        // A finished night resets it, and the reset comes before the next episode is admitted.
+        CHECK( t, stage.run_nightly_sleep_consolidation_at( 1770000000LL ).ok() );
+        route_episode( t, stage, kTvEpisode, mono_ns );
+        CHECK_EQ( t, stage.teacher_attention_gate().total_admitted(), 1u );
+        CHECK_EQ( t, stage.teacher_attention_gate().bg_admitted(), 1u );
+
+        // An episode that ends during the night is routed, but takes no slot.
+        peer.set_night_phase( light_ai::NightlySleepPhase::kS1NremRem );
+        route_episode( t, stage, kLiveEpisode, mono_ns );
+        CHECK( t, stage.last_teacher_decision().mode == core::AttentionRoutingMode::kLessonMode );
+        CHECK_EQ( t, stage.teacher_attention_gate().total_admitted(), 1u );
+        peer.set_night_phase( light_ai::NightlySleepPhase::kIdle );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    // P1c: rpe_channel_enabled == false on the live path: a reward that arrives in background is audited and dropped.
+    void check_p1c_background_closes_rpe_channel( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "p1c_rpe_channel" );
+        const std::string shm_name = "/light_ai_p1c_rpe_telem_" + std::to_string( ::getpid() );
+        const std::string core_ipc_name = "/light_ai_p1c_rpe_ipc_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, core_ipc_name );
+        core::AuditLog audit {};
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        light_ai::app::BioRuntimeStageTestPeer peer { stage };
+        peer.engine().set_audit_log( &audit );
+        light_ai::sys::CoreIpcShmClient client {};
+        CHECK( t, client.try_attach( core_ipc_name ) );
+        const auto push_reward = [&]( const uint64_t episode_id ) {
+            const ipc::EventSocialReward rew = make_social_reward_event( episode_id, 6554 );
+            return ipc::ring_try_push( client.shm()->voice_to_core,
+                                       static_cast<uint16_t>( ipc::VoiceToCoreType::EventSocialReward ), rew );
+        };
+        uint64_t mono_ns = test_now_mono_ns();
+        client.publish_voice_state( mono_ns, static_cast<uint32_t>( ipc::DialogFsmState::IdleObserve ), false, false );
+
+        route_episode( t, stage, kTvEpisode, mono_ns );
+        CHECK( t, push_reward( 1uLL ) );
+        peer.sync_voice( mono_ns );
+        CHECK( t, !peer.engine().has_pending_social_reward() );
+        CHECK_EQ( t, peer.rewards_rejected(), 1u );
+
+        route_episode( t, stage, kLiveEpisode, mono_ns );
+        CHECK( t, push_reward( 2uLL ) );
+        peer.sync_voice( mono_ns );
+        CHECK( t, peer.engine().has_pending_social_reward() );
+        CHECK_EQ( t, peer.rewards_rejected(), 1u );
+
+        AuditCollectCtx actx {};
+        CHECK( t, audit.flush( &collect_audit_record, &actx ).ok() );
+        const auto is_background_reject = []( const core::AuditRecord& r ) noexcept {
+            return ( r.kind == static_cast<uint16_t>( core::AuditEventKind::SocialRewardRejected ) ) &&
+                   ( r.payload_c == static_cast<uint32_t>( biocore::SocialRewardReject::kTeacherBackground ) );
+        };
+        CHECK_EQ( t, std::count_if( actx.out.begin(), actx.out.end(), is_background_reject ), 1 );
+        client.detach();
+        peer.engine().set_audit_log( nullptr );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
+    // P1c on the live RT thread (also a TSan suite): episodes and the night come from the control thread, the published
+    // da_stdp_gate_active follows the routed mode.
+    void check_p1c_live_thread_handoff( TestRun& t )
+    {
+        std::ostringstream out_s;
+        std::ostringstream err_s;
+        const Log log( out_s, err_s );
+        const StopFlag stop;
+        const std::string dir = make_temp_state_dir( "p1c_live_thread" );
+        const std::string shm_name = "/light_ai_p1c_live_telem_" + std::to_string( ::getpid() );
+        const BioConfig cfg = make_small_mem_bridge_cfg( dir, shm_name, "" );
+        light_ai::app::BioRuntimeStage stage( cfg, stop, log );
+        CHECK( t, stage.init().ok() );
+        CHECK( t, stage.start().ok() );
+        telemetry::TelemetryShmReader reader( shm_name );
+        const auto published_gate = [&]() {
+            CHECK( t, wait_for_snapshots( stage, stage.snapshots_published() + 3uLL, 2000 ) );
+            ipc::TelemetrySnapshotShm snap {};
+            bool attached = false;
+            CHECK( t, read_snapshot_retry( reader, test_now_mono_ns(), snap, attached ).ok() );
+            return snap.da_stdp_gate_active;
+        };
+
+        CHECK_EQ( t, published_gate(), 1u );
+        CHECK( t, stage.note_teacher_episode( kTvEpisode ) );
+        CHECK_EQ( t, published_gate(), 0u );
+        CHECK( t, stage.run_nightly_sleep_consolidation_at( 1770000000LL ).ok() );
+        CHECK_EQ( t, published_gate(), 0u );
+        CHECK( t, stage.note_teacher_episode( kLiveEpisode ) );
+        CHECK_EQ( t, published_gate(), 1u );
+        CHECK( t, stage.shutdown().ok() );
+
+        // The night dropped the TV episode from the quota; the lesson belongs to the next one.
+        CHECK_EQ( t, stage.teacher_attention_gate().bg_admitted(), 0u );
+        CHECK_EQ( t, stage.teacher_attention_gate().lesson_admitted(), 1u );
+
+        std::error_code ec;
+        std::filesystem::remove_all( dir, ec );
+    }
+
 }  // namespace
 
 void test_bio_runtime_stage( TestRun& t )
@@ -5069,5 +5301,9 @@ void test_bio_runtime_stage( TestRun& t )
     check_pr_int_09_q213_sr_determinism_unbiased_and_clamp( t );
     check_pr_int_09_intra_step_sr_unbiased_and_stage_wiring( t );
     check_p1a_nightly_sleep_guard_wiring( t );
+    check_p1c_teacher_routing_and_online_plasticity( t );
+    check_p1c_night_quota_and_reset( t );
+    check_p1c_background_closes_rpe_channel( t );
+    check_p1c_live_thread_handoff( t );
 }
 

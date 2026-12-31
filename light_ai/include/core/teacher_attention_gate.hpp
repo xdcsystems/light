@@ -55,6 +55,15 @@ struct TeacherAttentionInput {
     bool explicit_lesson_marker = false;
 };
 
+// kBackgroundMode contract (zero online plasticity, passive night replay):
+//   online:    plasticity_scale == 0, no tag capture, no RPE channel. These three fields rule the awake path only.
+//   admission: try_admit_episode( kBackgroundMode ) grants at most max_bg_nrem_episodes (32) of the
+//              max_total_nrem_episodes (256) slots per night, in arrival order.
+//   night:     passive_nrem_replay == true. The offline NREM replay of an admitted episode does not read
+//              plasticity_scale: it may consolidate the episode passively, at kLowCapped priority, without tags or RPE.
+//   invalid:   fail_closed also reports kBackgroundMode, but with passive_nrem_replay == false: the caller drops
+//              the episode and never passes its mode to try_admit_episode().
+// kLessonMode episodes learn online and replay at kHigh priority, so passive_nrem_replay stays false for them.
 struct TeacherAttentionDecision {
     AttentionRoutingMode mode = AttentionRoutingMode::kBackgroundMode;
     float attention_weight = 0.0f;
@@ -63,6 +72,7 @@ struct TeacherAttentionDecision {
     bool rpe_channel_enabled = false;
     NremReplayPriority nrem_priority = NremReplayPriority::kLowCapped;
     bool fail_closed = false;
+    bool passive_nrem_replay = false;
 };
 
 class TeacherAttentionGate {
@@ -95,6 +105,7 @@ public:
         decision.attention_weight = weight;
         const bool is_lesson = input.explicit_lesson_marker || ( weight >= config_.lesson_threshold );
         if ( !is_lesson ) {
+            decision.passive_nrem_replay = true;
             return decision;
         }
 

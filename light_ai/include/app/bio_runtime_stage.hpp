@@ -35,6 +35,7 @@
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"
 #include "core/stop_flag.hpp"
+#include "core/teacher_attention_gate.hpp"
 #include "core/thermal_policy.hpp"
 #include "platform/joining_thread.hpp"
 #include "platform/pi_mutex.hpp"
@@ -143,6 +144,21 @@ namespace light_ai::app
     static_assert( offsetof( SbfCommandInput, seq ) == 0u );
     static_assert( std::is_trivially_copyable_v<SbfCommandInput> );
 
+    // Lock-free seqlock payload for one finished teacher episode (24 B, 0 PII).
+    struct alignas( 8 ) TeacherEpisodeInput
+    {
+        uint32_t seq;
+        float av_sync_score;
+        float dr_ratio_db;
+        float snr_db;
+        uint8_t present;  // 0 = no episode yet (reset state)
+        uint8_t explicit_lesson_marker;
+        uint8_t pad[6];
+    };
+    static_assert( sizeof( TeacherEpisodeInput ) == 24u );
+    static_assert( offsetof( TeacherEpisodeInput, seq ) == 0u );
+    static_assert( std::is_trivially_copyable_v<TeacherEpisodeInput> );
+
     struct BioRuntimeStageTestPeer;
 
     class BioRuntimeStage : private NonMovable<BioRuntimeStage>
@@ -220,6 +236,10 @@ namespace light_ai::app
                               double coincidence_threshold = biocore::kSbfDefaultCoincidenceThreshold ) noexcept;
         bool request_sbf_reset() noexcept;
         void note_visual_presence( bool person_present, uint64_t mono_ns ) noexcept;
+        // Lock-free, zero-heap, single-producer handoff of one finished teacher episode (post-init): one call per
+        // episode, the RT tick routes the newest one. Non-finite signals are handed over on purpose: the gate then
+        // fails closed, so a broken sensor ends a running lesson instead of leaving its decision in force.
+        bool note_teacher_episode( const core::TeacherAttentionInput& episode ) noexcept;
 
         // Lock-free RSS handoff sampled off the RT thread (e.g. Pipeline::poll_thermal_if_due).
         void set_rss_kib( uint32_t kib ) noexcept { rss_kib_.store( kib, std::memory_order_release ); }
@@ -323,6 +343,9 @@ namespace light_ai::app
         uint64_t bg_arbiter_steps() const noexcept { return bg_arbiter_steps_.load( std::memory_order_acquire ); }
         const core::BgAutonomyGuard& bg_autonomy_guard() const noexcept { return bg_autonomy_guard_; }
         const light_ai::NightlySleepFsm& nightly_sleep_fsm() const noexcept { return nightly_sleep_fsm_; }
+        // Both are owned by the RT tick: read them only when !running().
+        const core::TeacherAttentionGate& teacher_attention_gate() const noexcept { return teacher_attention_gate_; }
+        const core::TeacherAttentionDecision& last_teacher_decision() const noexcept { return last_teacher_decision_; }
         light_ai::NightlySleepPhase night_sleep_phase() const noexcept
         {
             return static_cast<light_ai::NightlySleepPhase>( night_sleep_phase_.load( std::memory_order_acquire ) );
@@ -404,6 +427,7 @@ namespace light_ai::app
         Status init_backend_and_engine();
         Status init_modular_cortex_if_enabled() noexcept;
         void reset_runtime_state( uint64_t t_init ) noexcept;
+        void reset_teacher_attention_state() noexcept;
         void reset_remap_guard_and_rate_state() noexcept;
         float step_bio_once( const biocore::FastStepConfig& step_cfg,
                              std::array<uint16_t, kMaxSensorySpikes>& idx_buf,
@@ -441,7 +465,7 @@ namespace light_ai::app
         void enter_safe_hold( uint32_t reason ) noexcept;
         void poll_guard_control() noexcept;
         void prime_guard_control_on_init() noexcept;
-        void discard_voice_social_rewards( uint64_t mono_ns ) noexcept;
+        void discard_voice_social_rewards( uint64_t mono_ns, biocore::SocialRewardReject reason ) noexcept;
         void sync_voice_ipc_state( uint64_t mono_ns ) noexcept;
         void push_thermal_policy_if_needed( uint64_t mono_ns, uint8_t tlevel, uint32_t v_epoch ) noexcept;
         void init_weight_stats_buffers();
@@ -464,6 +488,9 @@ namespace light_ai::app
         void maybe_push_curator_directive( uint64_t mono_ns,
                                            const ipc::CuratorDirectivePayload& dir ) noexcept;
         void step_curator_voice_tick( uint64_t mono_ns ) noexcept;
+        bool poll_teacher_episode( biocore::CuratorInputs& cin ) noexcept;
+        void route_teacher_episode( const biocore::CuratorInputs& cin, bool night_active ) noexcept;
+        bool teacher_background_active() const noexcept;
         Status stage_memory_tier1_remap_locked( const Tier1RemapPair* pairs,
                                                 std::size_t count,
                                                 uint64_t target_bion_gen_id,
@@ -516,6 +543,7 @@ namespace light_ai::app
         ipc::SeqlockBox<ThermalRuntimeInput> thermal_box_ {};
         ipc::SeqlockBox<BgArbiterRuntimeInput> bg_arbiter_box_ {};
         ipc::SeqlockBox<SbfCommandInput> sbf_cmd_box_ {};
+        ipc::SeqlockBox<TeacherEpisodeInput> teacher_episode_box_ {};
         sys::CoreIpcShmHost core_ipc_ {};
         void* shm_map_ = nullptr;
         std::size_t shm_bytes_ = 0u;
@@ -551,6 +579,10 @@ namespace light_ai::app
         std::atomic<uint8_t> night_sleep_phase_ {
             static_cast<uint8_t>( light_ai::NightlySleepPhase::kIdle ) };
         std::atomic<bool> night_budget_reset_pending_ { false };
+        core::TeacherAttentionGate teacher_attention_gate_ {};
+        core::TeacherAttentionDecision last_teacher_decision_ {};
+        bool has_teacher_decision_ = false;
+        uint32_t last_teacher_episode_seq_ = 0u;
         biocore::SbfTimingState sbf_timing_ {};
         biocore::BgArbiterStepResult last_arbiter_result_ {};
         bool last_arbiter_ok_ = false;

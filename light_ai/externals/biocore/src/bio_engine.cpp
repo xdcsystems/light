@@ -1139,6 +1139,7 @@ namespace biocore
 
         uint32_t BioEngine::discard_voice_social_rewards( ipc::MpmcRing256<64>& ring, const uint32_t max_msgs,
                                                           const uint64_t ts_mono_ns,
+                                                          const SocialRewardReject discard_reason,
                                                           SocialRewardDrainStats& out_stats ) noexcept
         {
             out_stats = SocialRewardDrainStats {};
@@ -1174,7 +1175,7 @@ namespace biocore
                 const uint64_t ev_ts = ( batch[i].ts_mono_ns != 0uLL ) ? batch[i].ts_mono_ns : ts_mono_ns;
                 const uint64_t payload_a = batch[i].ok ? batch[i].knowledge_id : hdr_packed[i];
                 const SocialRewardReject reason =
-                    batch[i].ok ? SocialRewardReject::kGuardHeldOrArming : batch[i].reject_reason;
+                    batch[i].ok ? discard_reason : batch[i].reject_reason;
                 record_audit_locked( core::AuditEventKind::SocialRewardRejected, ev_ts, batch[i].episode_id,
                                      payload_a, batch[i].raw_q16, static_cast<uint32_t>( reason ), 0u );
                 ++out_stats.rejected;

@@ -134,7 +134,7 @@ namespace biocore
             uint32_t drain_voice_social_rewards( ipc::MpmcRing256<64>& ring, uint32_t max_msgs,
                                                  SocialRewardDrainStats& out_stats ) noexcept;
             uint32_t discard_voice_social_rewards( ipc::MpmcRing256<64>& ring, uint32_t max_msgs,
-                                                   uint64_t ts_mono_ns,
+                                                   uint64_t ts_mono_ns, SocialRewardReject discard_reason,
                                                    SocialRewardDrainStats& out_stats ) noexcept;
             bool has_pending_social_reward() const noexcept;
             float pending_social_reward_da() const noexcept;
