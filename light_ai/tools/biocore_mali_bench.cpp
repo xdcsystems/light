@@ -2412,32 +2412,34 @@ namespace
                                   const std::vector<double>& b,
                                   const bool finite )
     {
+        if ( !finite || ( a.size() != b.size() ) )
+        {
+            std::cout << "  [FAIL] repeat_det field=" << label
+                      << " size_a=" << a.size() << " size_b=" << b.size()
+                      << " finite=" << ( finite ? 1 : 0 )
+                      << " mismatches=0 first_idx=" << a.size()
+                      << " max_abs_diff=" << 0.0 << '\n';
+            return;
+        }
         std::size_t mismatch_count = 0U;
         std::size_t first_idx = a.size();
         double max_abs_diff = 0.0;
-        if ( finite )
+        for ( std::size_t i = 0U; i < a.size(); ++i )
         {
-            for ( std::size_t i = 0U; i < a.size(); ++i )
+            if ( std::memcmp( &a[i], &b[i], sizeof( double ) ) == 0 )
             {
-                if ( std::memcmp( &a[i], &b[i], sizeof( double ) ) != 0 )
-                {
-                    if ( mismatch_count == 0U )
-                    {
-                        first_idx = i;
-                    }
-                    ++mismatch_count;
-                    const double diff = std::fabs( a[i] - b[i] );
-                    if ( diff > max_abs_diff )
-                    {
-                        max_abs_diff = diff;
-                    }
-                }
+                continue;
             }
+            if ( mismatch_count == 0U )
+            {
+                first_idx = i;
+            }
+            ++mismatch_count;
+            max_abs_diff = std::max( max_abs_diff, std::fabs( a[i] - b[i] ) );
         }
         std::cout << "  [FAIL] repeat_det field=" << label
                   << " size_a=" << a.size() << " size_b=" << b.size()
-                  << " finite=" << ( finite ? 1 : 0 )
-                  << " mismatches=" << mismatch_count
+                  << " finite=1 mismatches=" << mismatch_count
                   << " first_idx=" << first_idx
                   << " max_abs_diff=" << max_abs_diff << '\n';
     }
