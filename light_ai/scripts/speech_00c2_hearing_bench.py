@@ -22,12 +22,12 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set
 
 EXHAUSTED_EXP_C_MANIFEST_SHA256 = "c37008e48cc30b16aa5f73c813aac01ffa65aa433f0fe078012cff97402dac53"
 DEFAULT_SEEDS: Tuple[int, ...] = (0x43325331, 0x43325332, 0x43325333)
-DECISIVE_SDR_GEOMETRIES: Tuple[str, ...] = ("256/24", "3x256/24", "768/72")
+DECISIVE_SDR_GEOMETRIES: Tuple[str, ...] = ("256/24", "3x256/24", "5x256/24", "768/72")
 OPTIONAL_FLOAT_GEOMETRY = "float"
 ALL_VALID_GEOMETRIES: FrozenSet[str] = frozenset(DECISIVE_SDR_GEOMETRIES + (OPTIONAL_FLOAT_GEOMETRY,))
 VALID_SPLITS: Tuple[str, ...] = ("train_fit", "train_cal", "heldout")
 
-DEFAULT_MIN_HELDOUT_SPEAKERS = 16
+DEFAULT_MIN_HELDOUT_SPEAKERS = 24
 DEFAULT_MIN_HELDOUT_UTTS = 768
 DEFAULT_MIN_WORDS = 20
 DEFAULT_PASS_TOP1 = 0.75
@@ -73,6 +73,7 @@ C2_ENCODER_REGISTRY: Dict[str, C2EncoderSpec] = {
     "distilhubert": C2EncoderSpec("distilhubert", "ntu-spml/distilhubert", 2, "Apache-2.0", True, False, True),
     "hubert_base": C2EncoderSpec("hubert_base", "facebook/hubert-base-ls960", 6, "Apache-2.0", True, False, True),
     "xls_r_300m": C2EncoderSpec("xls_r_300m", "facebook/wav2vec2-xls-r-300m", 12, "Apache-2.0", True, False, False, True),
+    "mhubert_147": C2EncoderSpec("mhubert_147", "utter-project/mHuBERT-147", 6, "CC-BY-NC-SA-4.0", False, False, False, True),
 }
 
 
@@ -99,9 +100,15 @@ class C2GateConfig:
     min_sdr_gap: float = DEFAULT_MIN_SDR_GAP
 
 
-def is_disallowed_license(spdx: str) -> bool:
+DECISIVE_ALLOWED_LICENSES: FrozenSet[str] = frozenset({"Apache-2.0", "MIT"})
+RND_REFERENCE_ALLOWED_LICENSES: FrozenSet[str] = frozenset({"Apache-2.0", "MIT", "CC-BY-NC-SA-4.0"})
+
+
+def is_disallowed_license(spdx: str, *, allow_rnd_reference: bool = False) -> bool:
     cleaned = spdx.strip()
-    if cleaned != "Apache-2.0":
+    if allow_rnd_reference:
+        return cleaned not in RND_REFERENCE_ALLOWED_LICENSES
+    if cleaned not in DECISIVE_ALLOWED_LICENSES:
         return True
     u = cleaned.upper()
     return ("NC" in u) or ("-SA" in u) or ("SHAREALIKE" in u)
@@ -110,9 +117,10 @@ def is_disallowed_license(spdx: str) -> bool:
 def validate_encoder_spec(spec: C2EncoderSpec, require_decisive: bool = True) -> None:
     if not spec.name or not spec.hf_model_id:
         raise ValueError("encoder requires name and hf_model_id")
-    if is_disallowed_license(spec.license_spdx):
+    allow_rnd_ref = (not require_decisive) and spec.reference_only and (not spec.decisive_allowed)
+    if is_disallowed_license(spec.license_spdx, allow_rnd_reference=allow_rnd_ref):
         raise ValueError(f"disallowed license {spec.license_spdx!r} for {spec.name}")
-    if not spec.commercial_ok:
+    if not spec.commercial_ok and not allow_rnd_ref:
         raise ValueError(f"non-commercial encoder forbidden: {spec.name}")
     if spec.uses_text_labels:
         raise ValueError(f"text-trained encoder forbidden: {spec.name}")
@@ -136,7 +144,7 @@ def resolve_encoders(names: Sequence[str], allow_reference: bool = False) -> Lis
         seen.add(name)
         specs.append(spec)
     if not any(s.decisive_allowed and not s.reference_only for s in specs):
-        raise ValueError("at least one decisive Apache-2.0 encoder is required")
+        raise ValueError("at least one decisive Apache-2.0/MIT encoder is required")
     return specs
 
 
@@ -292,15 +300,30 @@ def _mean_pool(frames: Sequence[Sequence[float]]) -> List[float]:
     return [x * inv for x in acc]
 
 
-def _split_temporal_thirds(frames: Sequence[Sequence[float]]) -> List[List[Sequence[float]]]:
+def _split_temporal_segments(frames: Sequence[Sequence[float]], num_segments: int) -> List[List[Sequence[float]]]:
     n = len(frames)
     if n == 0:
         raise ValueError("empty frames")
-    if n == 1:
-        return [[frames[0]], [frames[0]], [frames[0]]]
-    if n == 2:
-        return [[frames[0]], [frames[0], frames[1]], [frames[1]]]
-    return [list(frames[(seg * n) // 3:max(((seg + 1) * n) // 3, min(n, (seg * n) // 3 + 1))]) for seg in range(3)]
+    if num_segments < 1:
+        raise ValueError(f"num_segments must be >= 1, got {num_segments}")
+    if num_segments == 3:
+        if n == 1:
+            return [[frames[0]], [frames[0]], [frames[0]]]
+        if n == 2:
+            return [[frames[0]], [frames[0], frames[1]], [frames[1]]]
+    out: List[List[Sequence[float]]] = []
+    for seg in range(num_segments):
+        start = (seg * n) // num_segments
+        end = ((seg + 1) * n) // num_segments
+        if end <= start:
+            out.append([frames[min(start, n - 1)]])
+        else:
+            out.append(list(frames[start:end]))
+    return out
+
+
+def _split_temporal_thirds(frames: Sequence[Sequence[float]]) -> List[List[Sequence[float]]]:
+    return _split_temporal_segments(frames, 3)
 
 
 def _project_vec(vec: Sequence[float], mat: Sequence[Sequence[float]]) -> List[float]:
@@ -330,15 +353,16 @@ def encode_utterance_geometry(
         out_dim, k_act = (256, 24) if geometry == "256/24" else (768, 72)
         dense = base._topk_binary_sdr(_project_vec(base.l2_normalize(_mean_pool(frames)), _mat(out_dim, seed)), k_act)
         return base.l2_normalize(dense), frozenset(i for i, v in enumerate(dense) if v > 0.0)
+    num_segs = 3 if geometry == "3x256/24" else 5
     active: Set[int] = set()
-    dense_768: List[float] = []
-    for idx, seg_frames in enumerate(_split_temporal_thirds(frames)):
+    dense_multi: List[float] = []
+    for idx, seg_frames in enumerate(_split_temporal_segments(frames, num_segs)):
         seg_seed = (seed ^ (0x9E3779B9 * (idx + 1))) & 0xFFFFFFFF
         seg_dense = base._topk_binary_sdr(_project_vec(base.l2_normalize(_mean_pool(seg_frames)), _mat(256, seg_seed)), 24)
         off = idx * 256
         active.update(off + i for i, v in enumerate(seg_dense) if v > 0.0)
-        dense_768.extend(seg_dense)
-    return base.l2_normalize(dense_768), frozenset(active)
+        dense_multi.extend(seg_dense)
+    return base.l2_normalize(dense_multi), frozenset(active)
 
 
 def jaccard_index(a: FrozenSet[int], b: FrozenSet[int]) -> float:
@@ -551,10 +575,10 @@ def run_c2_benchmark(
 def _build_synthetic_self_check_data() -> Tuple[List[C2UtteranceItem], Dict[str, List[List[float]]]]:
     words, dim = [f"w{i:02d}" for i in range(20)], 48
     rp = random.Random(0xC2002026)
-    protos = [[[rp.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(3)] for _ in words]
+    protos = [[[rp.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(5)] for _ in words]
     items: List[C2UtteranceItem] = []
     feats: Dict[str, List[List[float]]] = {}
-    for sp, n_spk in (("train_fit", 6), ("train_cal", 2), ("heldout", 16)):
+    for sp, n_spk in (("train_fit", 6), ("train_cal", 2), ("heldout", 24)):
         for si in range(n_spk):
             spk = f"{sp}_spk{si:02d}"
             for wi, w in enumerate(words):
@@ -562,7 +586,7 @@ def _build_synthetic_self_check_data() -> Tuple[List[C2UtteranceItem], Dict[str,
                 sha = hashlib.sha256(uid.encode("ascii")).hexdigest()
                 items.append(C2UtteranceItem(uid, w, spk, sp, f"audio/{uid}.wav", sha, "Apache-2.0"))
                 r = random.Random(int(sha[:8], 16))
-                feats[uid] = [[protos[wi][t][d] + r.gauss(0.0, 0.05) for d in range(dim)] for t in range(3)]
+                feats[uid] = [[protos[wi][t][d] + r.gauss(0.0, 0.05) for d in range(dim)] for t in range(5)]
     return items, feats
 
 
@@ -570,7 +594,7 @@ def run_self_check() -> int:
     items, synth = _build_synthetic_self_check_data()
     sha = hashlib.sha256(b"exp_c2_self_check_manifest_v1").hexdigest()
     encs = resolve_encoders(["distilhubert", "hubert_base"])
-    cfg = C2GateConfig(min_heldout_speakers=16, min_heldout_utts=320, min_words=20)
+    cfg = C2GateConfig(min_heldout_speakers=24, min_heldout_utts=480, min_words=20)
     with tempfile.TemporaryDirectory() as tmp:
         rep = run_c2_benchmark(items, sha, encs, DECISIVE_SDR_GEOMETRIES, DEFAULT_SEEDS, lambda _e, _i: synth, Path(tmp) / "c2", cfg)
         if rep["verdict"] != "PASS" or not rep["completeness_ok"]:
@@ -589,6 +613,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--manifest", default=None)
     p.add_argument("--ssl-features-dir", default=None)
     p.add_argument("--encoders", default="distilhubert,hubert_base")
+    p.add_argument("--allow-reference", action="store_true")
     p.add_argument("--include-float", action="store_true")
     p.add_argument("--seeds", default=",".join(str(s) for s in DEFAULT_SEEDS))
     p.add_argument("--output-dir", default=None)
@@ -604,7 +629,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     base = _load_base_module()
     try:
-        encs = resolve_encoders([x.strip() for x in args.encoders.split(",") if x.strip()])
+        encs = resolve_encoders([x.strip() for x in args.encoders.split(",") if x.strip()], allow_reference=args.allow_reference)
         seeds = [int(x.strip(), 0) for x in args.seeds.split(",") if x.strip()]
         geoms = list(DECISIVE_SDR_GEOMETRIES) + ([OPTIONAL_FLOAT_GEOMETRY] if args.include_float else [])
         items, m_sha = load_c2_manifest_csv(Path(args.manifest))

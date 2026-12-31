@@ -37,14 +37,22 @@ class TestSpeech00C2HearingBench(unittest.TestCase):
             C2.C2EncoderSpec("nc", "org/nc", 2, "CC-BY-NC-SA-4.0", False, False, True),
             C2.C2EncoderSpec("sa", "org/sa", 2, "CC-BY-SA-3.0", True, False, True),
             C2.C2EncoderSpec("txt", "org/txt", 2, "Apache-2.0", True, True, True),
-            C2.C2EncoderSpec("mit", "org/mit", 2, "MIT", True, False, True),
+            C2.C2EncoderSpec("gpl", "org/gpl", 2, "GPL-3.0", True, False, True),
         ):
             with self.assertRaises(ValueError):
                 C2.validate_encoder_spec(spec, require_decisive=True)
+        C2.validate_encoder_spec(C2.C2EncoderSpec("mit", "org/mit", 2, "MIT", True, False, True), require_decisive=True)
+        ref_specs = C2.resolve_encoders(["distilhubert", "mhubert_147"], allow_reference=True)
+        self.assertEqual([s.name for s in ref_specs], ["distilhubert", "mhubert_147"])
+        self.assertTrue(ref_specs[1].reference_only and not ref_specs[1].decisive_allowed)
+        with self.assertRaises(ValueError):
+            C2.resolve_encoders(["distilhubert", "mhubert_147"], allow_reference=False)
+        with self.assertRaises(ValueError):
+            C2.resolve_encoders(["mhubert_147"], allow_reference=True)
 
     def test_exhausted_manifest_sha256_and_overlap_rejected(self) -> None:
         items, _ = C2._build_synthetic_self_check_data()
-        cfg = C2.C2GateConfig(min_heldout_speakers=16, min_heldout_utts=320, min_words=20)
+        cfg = C2.C2GateConfig(min_heldout_speakers=24, min_heldout_utts=480, min_words=20)
         with self.assertRaises(ValueError):
             C2.validate_c2_manifest(items, C2.EXHAUSTED_EXP_C_MANIFEST_SHA256, cfg)
         hi = next(i for i, x in enumerate(items) if x.split == "heldout")
@@ -77,6 +85,15 @@ class TestSpeech00C2HearingBench(unittest.TestCase):
         self.assertNotEqual(a3x, C2.encode_utterance_geometry(rev, "3x256/24", cache, seed)[1])
         self.assertEqual(len(C2.encode_utterance_geometry(frames[:1], "3x256/24", cache, seed)[1]), 72)
         self.assertEqual(len(C2.encode_utterance_geometry(frames[:2], "3x256/24", cache, seed)[1]), 72)
+        frames5 = frames + [
+            [0.2, 0.4, -0.1, 0.8, 0.1, -0.5, 0.2, 0.3],
+            [-0.3, 0.1, 0.6, -0.2, 0.7, 0.2, -0.1, 0.5],
+        ]
+        v5x, a5x = C2.encode_utterance_geometry(frames5, "5x256/24", cache, seed)
+        self.assertEqual((len(v5x), len(a5x)), (1280, 120))
+        self.assertNotEqual(a5x, C2.encode_utterance_geometry(list(reversed(frames5)), "5x256/24", cache, seed)[1])
+        self.assertEqual(len(C2.encode_utterance_geometry(frames5[:1], "5x256/24", cache, seed)[1]), 120)
+        self.assertEqual(len(C2.encode_utterance_geometry(frames5[:3], "5x256/24", cache, seed)[1]), 120)
 
     def test_jaccard_math(self) -> None:
         self.assertEqual(C2.jaccard_index(frozenset({1, 2}), frozenset({1, 2})), 1.0)
@@ -86,11 +103,11 @@ class TestSpeech00C2HearingBench(unittest.TestCase):
     def test_atomic_jsonl_dump_permissions_no_symlink_and_completeness(self) -> None:
         items, synth = C2._build_synthetic_self_check_data()
         encs = C2.resolve_encoders(["distilhubert"])
-        cfg = C2.C2GateConfig(min_heldout_speakers=16, min_heldout_utts=320, min_words=20)
+        cfg = C2.C2GateConfig(min_heldout_speakers=24, min_heldout_utts=480, min_words=20)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             rep = C2.run_c2_benchmark(items, "c" * 64, encs, C2.DECISIVE_SDR_GEOMETRIES, C2.DEFAULT_SEEDS, lambda _e, _i: synth, out, cfg)
-            self.assertEqual((rep["verdict"], rep["completeness_ok"], rep["predictions_row_count"]), ("PASS", True, 5760))
+            self.assertEqual((rep["verdict"], rep["completeness_ok"], rep["predictions_row_count"]), ("PASS", True, 11520))
             jp, sp = out / "exp_c2_predictions.jsonl", out / "exp_c2_predictions.sha256"
             self.assertEqual(stat.S_IMODE(os.stat(jp).st_mode), 0o644)
             lines = jp.read_text(encoding="utf-8").splitlines()
@@ -126,7 +143,7 @@ class TestSpeech00C2HearingBench(unittest.TestCase):
         self.assertEqual(C2.main(["--self-check"]), 0)
         items, synth = C2._build_synthetic_self_check_data()
         encs = C2.resolve_encoders(["distilhubert"])
-        cfg = C2.C2GateConfig(min_heldout_speakers=16, min_heldout_utts=320, min_words=20)
+        cfg = C2.C2GateConfig(min_heldout_speakers=24, min_heldout_utts=480, min_words=20)
         with tempfile.TemporaryDirectory() as tmp:
             loader = lambda _e, _i: synth
             r1 = C2.run_c2_benchmark(items, "d" * 64, encs, ("256/24",), (C2.DEFAULT_SEEDS[0],), loader, Path(tmp) / "r1", cfg)

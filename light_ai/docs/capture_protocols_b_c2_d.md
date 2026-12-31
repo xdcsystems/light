@@ -33,8 +33,8 @@ and Exp D (multi-frame Latin-square video capture), incorporating verified anti-
 - [ ] Run `room_preflight` before EVERY session; lock gain, sample rate, fixed `session_noise_floor_rms`, and unique utterance IDs.
 - [ ] Confirm `>= 24` distinct new speakers, all 3 duration strata (`<0.35s`, `0.35..0.55s`, `>0.55s` with quota `> 0`), and all 3
   mandatory controls (`silence`, `noise`, `pure_tone`).
-- [ ] Restrict encoders to Apache-2.0 / MIT weights ONLY (`DistilHuBERT L2` primary, `HuBERT-base L6` `30-50%` control); strictly
-  ban `whisper`, `wavlm`, and `mhubert-147`.
+- [ ] Restrict decisive encoders to Apache-2.0 / MIT weights (`DistilHuBERT L2` primary, `HuBERT-base L6` `30-50%` control); strictly
+  ban `whisper` and `wavlm`; allow `mHuBERT-147` (`CC-BY-NC-SA-4.0`) ONLY as `reference_only: true` (non-decisive R&D row).
 
 ### During Session
 - [ ] Counterbalance randomized minimal-pair order across sessions (`50% A->B` / `50% B->A`, seed recorded, members never adjacent)
