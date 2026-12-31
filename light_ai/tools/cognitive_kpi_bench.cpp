@@ -21,7 +21,7 @@
 #include <system_error>
 #include <vector>
 
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 #include "biocore/adex_tier1_event_qos.hpp"
 #include "biocore/aosoa16_layout.hpp"
 #include "biocore/area_registry.hpp"

@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 #include "biocore/retina_temporal_diff.hpp"
 #include "biocore/retina_y8.hpp"
 #include "vision/vision_latent_sdr.hpp"

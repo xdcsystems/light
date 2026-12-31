@@ -291,7 +291,7 @@ target_compile_options(adex_bottleneck_parity PRIVATE ${TARGET_CPU_FLAGS_LIST} $
 
 add_executable(sdr_gate
     tools/sdr_gate.cpp
-    src/audio/voice_sdr_zipformer.cpp
+    src/audio/voice_sdr_encoder.cpp
     src/core/status.cpp
 )
 target_include_directories(sdr_gate PRIVATE include)
@@ -300,7 +300,7 @@ target_compile_options(sdr_gate PRIVATE ${TARGET_CPU_FLAGS_LIST} ${LIGHT_AI_FP_F
 add_executable(ec_calib_bench
     tools/ec_calib_bench.cpp
     src/audio/ec_index_calib_sprt.cpp
-    src/audio/voice_sdr_zipformer.cpp
+    src/audio/voice_sdr_encoder.cpp
     src/app/memory_index_bridge.cpp
     src/core/audit_log.cpp
     src/core/crc32c.cpp
@@ -326,7 +326,7 @@ add_executable(vision_closed_loop_bench
     src/vision/vision_microbench.cpp
     src/vision/vision_latent_sdr.cpp
     src/vision/vision_foa_loop.cpp
-    src/audio/voice_sdr_zipformer.cpp
+    src/audio/voice_sdr_encoder.cpp
     src/core/crc32c.cpp
     src/core/status.cpp
 )
@@ -365,7 +365,7 @@ add_executable(cognitive_kpi_bench
     src/vision/vision_microbench.cpp
     src/vision/vision_latent_sdr.cpp
     src/vision/vision_foa_loop.cpp
-    src/audio/voice_sdr_zipformer.cpp
+    src/audio/voice_sdr_encoder.cpp
     src/core/audit_log.cpp
     src/core/crc32c.cpp
     src/core/status.cpp
@@ -603,7 +603,7 @@ add_executable(light-ai-voice
     src/audio/vocos_istft.cpp
     src/audio/vocos_rknn_backend.cpp
     src/audio/voice_latent_bank.cpp
-    src/audio/voice_sdr_zipformer.cpp
+    src/audio/voice_sdr_encoder.cpp
     src/audio/ec_index_calib_sprt.cpp
     src/speech/sqlite_wal_store.cpp
     src/speech/emmc_backup.cpp

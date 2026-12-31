@@ -18,7 +18,7 @@
 #include <type_traits>
 
 #include "app/memory_index_bridge.hpp"
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 #include "core/ipc_contracts.hpp"
 #include "core/non_copyable.hpp"
 #include "core/status.hpp"

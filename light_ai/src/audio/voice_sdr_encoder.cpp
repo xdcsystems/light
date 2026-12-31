@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-// src/audio/voice_sdr_zipformer.cpp
+// src/audio/voice_sdr_encoder.cpp
 // PR-W4-07 implementation: zero-heap SdrEncoder and SDR gate math.
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 
 namespace light_ai::audio
 {

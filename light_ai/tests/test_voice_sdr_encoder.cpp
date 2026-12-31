@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// tests/test_voice_sdr_zipformer.cpp
+// tests/test_voice_sdr_encoder.cpp
 // Unit tests for PR-W4-07 (PR-VOICE-SDR-ZIPFORMER):
 // - SdrEncoder (256 x k=24, R/D/T modes, 300 ms look-back, onset+offset delta, 8 KiB W, 256 B STDP trace)
 // - 3-condition EMA c_sil gating (VAD=silence && !playback && !consolidation)
@@ -12,7 +12,7 @@
 #include <limits>
 #include <vector>
 
-#include "audio/voice_sdr_zipformer.hpp"
+#include "audio/voice_sdr_encoder.hpp"
 #include "check.hpp"
 #include "suites.hpp"
 
@@ -189,7 +189,7 @@ namespace
     }
 }  // namespace
 
-void test_voice_sdr_zipformer( TestRun& t )
+void test_voice_sdr_encoder( TestRun& t )
 {
     check_sdr_encoder_modes_and_budget( t );
     check_silence_ema_three_condition_gate( t );
