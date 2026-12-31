@@ -341,17 +341,25 @@ void check_sprt_ci_and_cadence_and_dt( TestRun& t )
 
     // Risk #30b/c: 10 ms cortical SDR cadence
     CHECK_EQ( t, sprt_cadence_window_ms( SprtCadenceMode::CorticalSdr10Ms ), kSprtWindowMs );
+    CHECK_EQ( t, sprt_cadence_window_ms( static_cast<SprtCadenceMode>( 1u ) ), 0u );
     CHECK_EQ( t, sprt_cadence_window_ms( static_cast<SprtCadenceMode>( 99u ) ), 0u );
 
     SprtConfig c10 {};
+    c10.window_ms = 777u;
+    c10.max_windows_p95 = 888u;
     CHECK( t, configure_sprt_cadence( SprtCadenceMode::CorticalSdr10Ms, c10 ).ok() );
     CHECK_EQ( t, c10.window_ms, kSprtWindowMs );
     CHECK_EQ( t, c10.max_windows_p95, kSprtP95MaxWindows );
 
-    // Fail-closed on invalid mode with zero mutation of out_cfg
+    // Fail-closed on invalid mode with zero mutation of out_cfg (1u: retired enumerator value)
+    c10.window_ms = 123u;
+    c10.max_windows_p95 = 456u;
+    CHECK_EQ( t, configure_sprt_cadence( static_cast<SprtCadenceMode>( 1u ), c10 ).code(), Errc::Invalid );
+    CHECK_EQ( t, c10.window_ms, 123u );
+    CHECK_EQ( t, c10.max_windows_p95, 456u );
     CHECK_EQ( t, configure_sprt_cadence( static_cast<SprtCadenceMode>( 42u ), c10 ).code(), Errc::Invalid );
-    CHECK_EQ( t, c10.window_ms, kSprtWindowMs );
-    CHECK_EQ( t, c10.max_windows_p95, kSprtP95MaxWindows );
+    CHECK_EQ( t, c10.window_ms, 123u );
+    CHECK_EQ( t, c10.max_windows_p95, 456u );
 
     // Strict dt = 0.5 ms guard (forbids Plan B dt = 1.0 ms violating AC-05-N1)
     CHECK( t, validate_biocore_dt_ms_strict( kBiocoreRequiredDtMs ).ok() );
