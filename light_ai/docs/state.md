@@ -6,13 +6,13 @@ every PR.
 - **Pre-Bio-AI CV history (`#01-#85`, M1-M6):** archived untouched at [`archive/state_master_m1_m6.md`](archive/state_master_m1_m6.md).
 - **Roadmap, Wave A/B/C merge & Day-0 DAG:** see [`roadmap.md`](roadmap.md).
 
-## Current Snapshot (`feat/bio-ai` @ `241f9719`, `/opt` Live + P2b + `NPU CORE_2` Verified)
+## Current Snapshot (`feat/bio-ai` @ `f7abc441`, `PR #1..#8` Merged, Day-0 `T1/T2/T3/T4/T6 PASS`, `2026-12-31 17:05 CET`)
 
 ### Hardware Platform (Locked: CoolPi RK3588 4 GB LPDDR4X ONLY)
 
 - **Board:** CoolPi Model Plus RK3588 **4 GB LPDDR4X ONLY** (`usable_RAM = 3,891.00 MiB`, 6-unit cap `1,918 MiB <= 2,867.20 MiB`
   after P0 `light-ai-voice` `1600M -> 640M`, `MemAvailable >= 600 MiB`, `CmaTotal = 512 MiB`, `CmaFree >= 150 MiB`,
-  `MemorySwapMax=0`, 4x Cortex-A76 + 4x Cortex-A55). Gen-2 16-32 GB / ROCK 5B+ is **not planned**.
+  `MemorySwapMax=0`, `OOMPolicy=stop`, 4x Cortex-A76 + 4x Cortex-A55). Gen-2 16-32 GB / ROCK 5B+ is **not planned**.
 - **Profile A1 (LOCKED):** `16` columns, `300,000` neurons (`E=241,434`, `I=58,566`), `F=1000`, `6 x CompactInt4Csr` +
   `10 x CompactBin1bCsr` (`649.72 MiB`), `EC=91.55 MiB`, fixed `40.34 MiB`, True Stripped RSS `781.61 MiB`,
   `kCoolPiConservativeCortexCapBytes <= 890 MiB`, `W_hot <= 748.5 KiB < 768 KiB`.
@@ -23,11 +23,23 @@ every PR.
   `IPAddressDeny=` do not have cgroup-BPF enforcement until Phase 2; **all memory controls work on Phase 1**.
 - **GPU / NPU / Media SDK:** Mali-G610 MC4 r0p0 @ 1.0 GHz (`libmali g13p0-01eac0` / `libmali.so.1.9.0`, OpenCL 3.0), `rknpu v0.9.8`
   (3x NPU cores, 6 TOPS), `librknnrt 2.5.0`, `librga 1.10.6`, `HermanChen/mpp`, `ffmpeg-rockchip 8.1.3`.
-- **Verified Base (`241f9719`, CoolPi `/opt` Deployed):** Batch 3 + P0..P2a + PR 456 (`e0b4ed15`) + `/opt` deploy (`8584e00d`,
-  `e6a64584`, `52/52` tests) + P2b (`241f9719`, `25/25` tests) merged cleanly (`rules-lint 596/0`). `/opt/light_ai/bin` runs 11
-  Release binaries (`e6a64584`, `DT_RPATH=/opt/light_ai/deps/lib`, `0 RUNPATH`) + `/opt/light_ai/models/kws_mel80_slovo_t96_fp16.rknn`.
-- **Single 72h Soak Policy (Owner Directive 2026-12-30):** Day-0 runs the 6h rehearsal `T4` (`394/405`), then proceeds directly to
+- **Verified Base (`f7abc441`, CoolPi `/opt` Frozen @ `e6a64584`):** Batch 3 + P0..P2b + `PR #1..#8` merged cleanly
+  (`rules-lint 596/0`). `/opt/light_ai/bin` runs 11 Release binaries (`DT_RPATH=/opt/light_ai/deps/lib`, `0 RUNPATH`) +
+  `/opt/light_ai/models/kws_mel80_slovo_t96_fp16.rknn` (`--kws-threshold 0.90`). Live `aurora-guard` active (`704 KiB <= 16 MiB`).
+  `/opt` stays frozen at `e6a64584` through `T5` and `T7` (no `/opt` rebuild before post-`T8`).
+- **Day-0 Live Status (`2026-12-31 17:05 CET`):** `T1` **PASS 8/8** (`929.66 MiB <= 1000 MiB`, streaming `4.58 MiB`), `T2` **PASS**
+  (`2000` steps, `memcmp == 0`, `dmesg_delta=0`), `T3 (1h)` **PASS / `CONDITIONAL_GO`** (`cgroup_peak=160.355 MiB`,
+  `rt_p99=0.0538 ms`, `max_soc_temp=48.08 C`, `nvme_1h=0.0017 GiB`, `emmc_writes=0 B`, soft flag `npu_distil_p95_drift_5_10pct` from
+  comparing `CORE_2` `37.729 ms` to `core0` `35.08 ms`), `T4 (6h)` **PASS** (`day0_t4_rehearsal_6h_20261230T235921Z`,
+  `2026-12-30T23:59:23Z -> 2026-12-31T05:59:23Z`, `361` samples, `0` breaches, `peak_ram_used_mib=503.42 <= 2867.0 MiB`,
+  `min_mem_available_mib=3403.38 MiB`, `peak_temp_c=47.153 C < 75.0 C`, `peak_nvme_gib_day=0.297 <= 5.0 GiB/day`,
+  `peak_rt_p99_ms=0.0538 <= 1.0 ms`, `crc32c=0`, `incidents=0`), `T6` **PASS 4/4** (`D1/D2: 2/2`, `D3: 3/3`, `D4: 3/3`,
+  `gen0_operator_ready=true`). Next gate: **`T5 -> T7 -> T8`**.
+- **Single 72h Soak Policy (Owner Directive 2026-12-30):** Day-0 uses the 6h rehearsal `T4` (`394/405`), then proceeds directly to
   `Phase 0-7` training (`gen-0 -> gen-8`), followed by a single final 72h release soak (`PR-W5-03 / AC-SOAK-300K`) after `Phase 7`.
+- **Review, Quota & Core-Pinning Governance:** `AGY` is frozen (`tidy_autofix.enabled = false`); mandatory on-board PR review runs
+  strictly on **Claude Opus (`backend: "claude"`)** from the weekly Claude pool (post-reset `2026-12-31 17:05 CET`). Pin CoolPi
+  builds/tests/benchmarks to big cores (`taskset -c 4-7`) when `light_ai`/`light-ai-voice` are stopped (`0-3` when live).
 
 ### Canonical Process Matrix & Active Targets (6-Unit Sum `1,918 MiB <= 2,867.20 MiB`)
 
@@ -38,7 +50,7 @@ every PR.
 | `light-ai-curiosity` | A55 `0-3`, `64M` (`H=52M`) | Web foraging (`SO_PEERCRED`, OpenSSL 3.5 + `lexbor`). |
 | `light-ai-telemetry` | A55 `0-3`, `24M` (`H=20M`) | Read-only HTTP/SSE (`modules/telemetry/`, ABI v3), no AI/DB/SSL. |
 | `light-ai-nvme-retention` | A55 `0-3`, `24M` (`H=20M`) | NVMe cleanup timer (replaces `light-ai-collector`), `OOMPolicy=stop`. |
-| `aurora-guard` | A55 `0-3`, `16M` | Fail-closed supervisor (`PR-GUARD-01a..d`), SHM/memory/thermal watch. |
+| `aurora-guard` | A55 `0-3`, `16M` | Fail-closed supervisor (`PR-GUARD-01a..d`, live `704 KiB`), SHM/thermal. |
 | `aurora-train` | `0-7`, `1150M` (`H=1050M`) | Offline training (conflicts w/ core+voice; guard cap `1000 MiB`). |
 
 ### Verified RK3588 Hardware Benchmarks (BioCore Mali + Speech RKNN NPU FP16)
@@ -55,13 +67,20 @@ every PR.
 
 *Note:* `CORE_2` Python runs include `26.5 MiB` Python/NumPy base RSS; `p50/p99` shown (`vocos_npu_smoke` shows `npu/npu+istft p99`).
 
-### Known Open Gaps (Tracked Post-`241f9719`)
+### Active Wave-1 / Wave-2 Queue & Known Open Gaps (`2026-12-31 17:05 CET`)
 
-- **C++ Batch 3 guards (P1c):** `BgAutonomyGuard` + `NightlySleepFsm` are wired into `BioRuntimeStage` (`b36cf3e0`, P1a DONE);
-  only `TeacherAttentionGate` remains open pending AV-sync/SNR fields in `CuratorInput`.
-- **Residual Zipformer/ShadowAsr symbols (P1b):** `voice_sdr_zipformer.*`, `SprtCadenceMode::ZipformerChunk160Ms`, and comments in
-  `vision_latent_sdr.hpp` / `vision_microbench.cpp` remain for P1b cleanup (`phase6_voice_dialogue_curiosity.ini` fixed in P0).
-- **Auxiliary memory preflight:** `preflight_meminfo()` remains open in `light-ai-curiosity` and `light-ai-telemetry`.
+- **Wave-1 Script PRs (5/5 `OK / VERDICT: APPROVE` on Bridge):** `490` (W1-1 Day-0 DAG wrapper), `492` (W1-2b C2 packer, Opus),
+  `493` (W1-3a `.bion` pre-batch rollback, Opus), `496` (W1-2 C2 bench/docs, Opus; pre-T7 `N1-N9` delegated to `W2-1`), `498`
+  (W1-3b fix2 Q7 grader, Opus `ef763dc0`; run `python3 -B light_ai/scripts/test_bio_q7_mechanical_grader.py -v` on board before merge).
+- **Residual Zipformer/ShadowAsr symbols (P1b / Bridge `499` + `500`):** `zipformer_chunk_ms` was dropped in `PR #4` (`8a322de`);
+  `W1-4a/b/c` (removing `voice_sdr_zipformer.*` & `ZipformerChunk160Ms`) + 1-file `clang-tidy` nesting fix in
+  `tools/biocore_mali_bench.cpp:2410` (root cause of `495`/`497` `build_sh` rc=1) passed `4/4` Critic `APPROVE` and are queued on
+  Bridge as `499` + stacked `500`.
+- **`W2-1` (Cloud Sonnet, IN PROGRESS):** MSWC-ru 30-word pilot + C2 pre-T7 `N1-N9` fixes.
+- **C++ Batch 3 guards (P1c / Wave 2):** `BgAutonomyGuard` + `NightlySleepFsm` are wired into `BioRuntimeStage` (`b36cf3e0`, P1a
+  DONE); only `TeacherAttentionGate` remains open pending AV-sync/SNR fields in `CuratorInput`.
+- **Auxiliary memory preflight & non-P1b observation:** `preflight_meminfo()` remains open in `light-ai-curiosity` and
+  `light-ai-telemetry`. Observed outside P1b: `fast_predictor_w8_01` reports variable check counts (`219, 221, 141`) with `0` fails.
 
 ### Core Architectural & Biological Invariants
 
@@ -70,10 +89,13 @@ every PR.
 - **Ion conservation & DA-STDP parity:** `M_total_ref[4]` error `<= 1e-9` (`2.850e-14` measured), `#pragma OPENCL FP_CONTRACT OFF`
   (`float2` DD on Mali), `int16 Q2.13 SR` trace ablation passed (`+0.78 pp` vs `fp32`), Mali plasticity kernel verified bug-free
   (`0/2496` open-loop, CPU FP32-twin `5/5`).
+- **Pre-Phase-7 Calibration (`PR-PS-01`, Triggered Only):** `ps01_calib_bench` + `test_ps01_dg_ca3` + `pre_phase7_gate_runner.py`
+  (`pr_ps_01`, `col8_ec_mem`, `frozen_core_gate`, `layer_decode_and_ablation`) merged; **Arm A (85/15)** (`5120/8192/4096/3072`) is
+  active in `Col 9 CA3_CA1` (`154K` mossy edges = `375.98 KiB <= 376 KiB`, `0 B` RAM growth), recalibration runs only by trigger.
 - **5 Unconditional Gen-0 Red Lines (Day-0 LRR `T8`):** (1) HW/RAM (`cgroup <= 1000 MiB`, `sys <= 2867 MiB`, `swap=0`, `majflt=0`,
   `Oops=0`), (2) Biophysics/Mali (`0 NaN/Inf`, `ion_drift <= 1e-9`, bitwise `repeat-det`, 5-seed `twin-band`), (3) Sensorics
   (`kAudioFlagSelfVoice == 100%`, AEC floor PASS), (4) Consolidation/Autonomy (no 2-night retention drop with `Acquisition PASS`,
-  `Seizure Guard == 0`, `GronwallStatus` intact), (5) Operator Readiness (`4/4` fire-drills `2/2` passed on `T6`).
+  `Seizure Guard == 0`, `GronwallStatus` intact), (5) Operator Readiness (`4/4` fire-drills PASS on `T6`: D1/D2 `2/2`, D3 `3/3`, D4 `3/3`).
 - **4 Long-Horizon 24/7 Degradation Counters (immutable Day-0 baseline, `telemetry_registry schema_version = 1`):**
   (1) `speech_tag_occupancy_ratio` (relative to `kMaxSpeechTags = 4096`), (2) `vad_novelty_ks_vs_day0`,
   (3) `net_prune` / EWC saturation / SQLite FTS health (`VACUUM` strictly in sleep window), and
@@ -86,7 +108,7 @@ every PR.
 
 1. **Experiment C (legacy MFCC/spectral path):** `FAIL` -- superseded by Experiment C2 (`DistilHuBERT L2` primary).
 2. **Banned speech encoders:** `Whisper`, `WavLM`. Note: `mHuBERT-147` (`CC-BY-NC-SA 4.0`) is **explicitly PERMITTED for non-commercial
-   R&D** by owner directive (2026-12-30; out-of-tree weights, attributed in `THIRD_PARTY_LICENSES.md`).
+   R&D** by owner directive (2026-12-30; `reference_only=True`, out-of-tree weights, attributed in `THIRD_PARTY_LICENSES.md`).
 3. **Exp B dead-ends:** cross-speaker splicing, `xfade_4` (only `xfade_frames in {0, 1, 2}`), `16 -> 24 kHz` upsampling, `boxcar`
    resampling, and raw waveform `np.dot` cross-correlation.
 4. **Per-word `log-RMS` alignment inside acceptance gates (`Stage 23/24b/25`):** shifts `lag0` by `56-68` samples (`+0.66 dB`,
@@ -107,7 +129,9 @@ every PR.
 - **Exp B Alignment (`Stages 23/24b/25`):** File-level gates use strictly `zero-shift` ground truth (`raw = 1.8375 dB <= 2.00 dB`).
   Live Exp B uses calibration-impulse `session_tract_lag_samples` + piecewise-linear `lag(mono_ns)` + `alsa_drift_guard`.
 - **Live Capture Rules (`T7` C2/B/D):** `room_preflight.json` (`<= 10 min`, `SNR >= 30 dB`, AGC/denoise `OFF`), counterbalanced pair
-  order, 3-4 anchor words, zero post-filtering; Exp D `/dev/video20`, `exposure <= 30 ms`, 7 anti-shortcut blocks.
+  order, 3-4 anchor words, zero post-filtering; `pack_speech_00c2_manifest.py` requires `>= 24` held-out speakers (`>= 26` total,
+  `SNR >= 10.0 dB`, `clip_ratio <= 0.01`; MSWC-ru 30-word pilot active in `W2-1`); Exp D `/dev/video20`, `exposure <= 30 ms`, 7
+  anti-shortcut blocks (unbanned `2026-12-30`); 2-line guest rule: raw private AV stays strictly on CoolPi NVMe (never uploaded).
 - **Operator `"One-Touch"` Audit Log (`telemetry_registry v1`):** Append-only 7-field JSONL/WAL with periodic SHA-256.
 
 ## Verified Hardware & SDK Traps (RK3588)
@@ -133,17 +157,23 @@ every PR.
 
 | Date | PR / Milestone | Summary |
 |---|---|---|
-| 2026-12-30 | **CORE_2 Sync** | Migrate Day-0 smoke/burn-in scripts to `CORE_2` + sync `state.md`/`roadmap.md` |
-| 2026-12-30 | **P2b (`241f9719`)** | Calibrate Phase 1-2 `target_ticks` (`4M`) + add Phase 3a-7 INIs (`25/25` tests) |
-| 2026-12-30 | **/opt Deploy (`e6a64584`)** | CMake `install()`, `deploy_voice_opt.sh`, `convert_rknn_host.sh` (`52/52`); live `/opt` |
+| 2026-12-31 | **W2-1 (in progress)** | Cloud Sonnet: MSWC-ru 30-word pilot + C2 pre-T7 `N1-N9` fixes |
+| 2026-12-31 | **Bridge `499` + `500`** | `W1-4a/b/c` (P1b) + `biocore_mali_bench.cpp:2410` tidy fix (`495`/`497` rc=1); `4/4` `APPROVE` |
+| 2026-12-31 | **Wave-1 APPROVE** | `490` (W1-1), `492` (W1-2b), `493` (W1-3a), `496` (W1-2), `498` (W1-3b fix2; board test) |
+| 2026-12-31 | **Day-0 `T4` (6h) PASS** | `day0_t4_rehearsal_6h_20261230T235921Z`: `361` samples, `0` breaches, `503.42 MiB`, `47.153 C` |
+| 2026-12-30 | **PR #8 (`f7abc441`)** | Fallback to `/sys/block/<dev>/stat` when `/proc/self/io` is unavailable (`T4`) |
+| 2026-12-30 | **PR #7 (`1f6de620`)** | `K-51` standalone C2 manifest packer (`pack_speech_00c2_manifest.py`, `>= 24` held-out) |
+| 2026-12-30 | **PR #6..#6d (`56165111`)** | `T3` 1h burn-in collector, Linux 5.10 cgroup swap/pgmajfault & eMMC FD/path audit |
+| 2026-12-30 | **PR #5 (`853ef519`)** | `biocore_mali_bench --diag-mali-repeat-det` bit-exact check (Day-0 `T2` PASS) |
+| 2026-12-30 | **PR #4 (`477`)** | `P1b` hygiene (`zipformer_chunk_ms` dropped), flat INIs in smoke, `slot_{A,B}` doc |
+| 2026-12-30 | **PR #3 (`9a1959f7`)** | Migrate Day-0 smoke/burn-in scripts to `CORE_2` + sync `state.md`/`roadmap.md` |
+| 2026-12-30 | **PR #2 / P2b (`241f9719`)** | Calibrate Phase 1-2 `target_ticks` (`4M`) + add Phase 3a-7 INIs (`25/25` tests) |
+| 2026-12-30 | **PR #1 / `/opt` (`e6a64584`)** | CMake `install()`, `deploy_voice_opt.sh`, `convert_rknn_host.sh` (`52/52`); live `/opt` |
 | 2026-12-30 | **PR 456 (`e0b4ed15`)** | Linux 5.10 cgroup v2 fallback; CoolPi control build PASS (`TSan 154,903/0`) |
-| 2026-12-30 | **P2a (`9c5ff657`)** | Unlock `training_harness` & session card phases 3..7 with fail-closed guards |
+| 2026-12-30 | **P2a (`9c5ff657`)** | Unlock `training_harness` & session card phases 3..7 (`kMaxTrainingPhase=7u`) |
 | 2026-12-30 | **P1a (`b36cf3e0`)** | Wire `BgAutonomyGuard` & `NightlySleepFsm` into `BioRuntimeStage` |
 | 2026-12-30 | **P0 (`62b78bb0`)** | 6-unit RAM cap, RT `MemoryHigh=` fix, `pool=2`, KWS, `mHuBERT-147` R&D, PR 455 |
-| 2026-12-30 | **Batch 3 Fix (`84fa8b64`)** | Python hardening (`422`, `427`, `433`, `436/437`) |
-| 2026-12-30 | **Batch 3 Wave C (`07f4643`)** | 2 PRs (`441` capture protocols + Exp D generator, `451` docs sync) |
-| 2026-12-30 | **Batch 3 Wave B (`1346b55`)** | 27 PRs merged (`396..450` incl. `419`, `442`, `443`, `445`, `446`, `450`) |
-| 2026-12-30 | **Batch 3 Wave A (`2d2e8f2`)** | 10 PRs merged (`393`, `399`, `403`, `431`, `438`, `439`, `444`, `447`, `448`, `453`) |
-| 2026-12-29 | **Batch 2+ (`36119bb`)** | 14 PRs (`352`, `372..374`, `376..378`, `382..385`, `388..390`); `build.sh` PASS |
-| 2026-12-27 | `PR-GUARD-01a..d` / `08ab` | Merged: `aurora-guard` (`16M`), SHM telemetry, Stage-3 E2E supervision & `08ab` |
+| 2026-12-30 | **Batch 3 (`84fa8b64`)** | Waves A-C (39 PRs) + Python hardening (`422`, `427`, `433`, `436/437`) |
+| 2026-12-29 | **Batch 2+ (`36119bb`)** | 14 PRs (`352`, `372..374`, `376..378`, `382..385`, `388..390`, incl. `PR-PS-01`) |
+| 2026-12-27 | `PR-GUARD-01a..d` / `08ab` | Merged: `aurora-guard` (`16M`), SHM telemetry, Stage-3 E2E & `08ab` (`abb70cf`/`3b5fa9b`) |
 | 2026-12-22..24 | Gate 0, W7, `PR-INT-01..04` | Profile A1 (`16x300K`), Gini EC, `PREEMPT+MEMCG` Ph.1, BG arbiter, `VocosRknnBackend` |
