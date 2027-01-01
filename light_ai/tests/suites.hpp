@@ -147,6 +147,7 @@ void test_training_lesson( TestRun& t );
 void test_training_lesson_v2_map( TestRun& t );
 void test_training_av_sdr_bridge( TestRun& t );
 void test_training_readout_fc( TestRun& t );
+void test_training_cross_route_eval( TestRun& t );
 void test_teacher_exam( TestRun& t );
 void test_training_trial( TestRun& t );
 void test_training_p0_p1( TestRun& t );
