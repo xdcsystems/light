@@ -103,11 +103,13 @@ def run_pilot(args: argparse.Namespace) -> int:
         candidates = out_dir / "candidates.csv"
         PACKER.scan_wav_dir_to_candidates(
             args.wav_dir, candidates, default_license_spdx=args.license_spdx,
-            speaker_map_json=args.speaker_map_json, exp_c_manifest_csv=args.exp_c_manifest, **guard,
+            speaker_map_json=args.speaker_map_json, exp_c_manifest_csv=args.exp_c_manifest,
+            derive_session_ids=args.derive_session_ids, **guard,
         )
     manifest = out_dir / "speech_00c2_manifest.csv"
     packed = PACKER.pack_c2_manifest(
-        candidates, manifest, wav_root=args.wav_dir, exp_c_manifest_csv=args.exp_c_manifest, **guard,
+        candidates, manifest, wav_root=args.wav_dir, exp_c_manifest_csv=args.exp_c_manifest,
+        derive_session_ids=args.derive_session_ids, **guard,
     )
     _check_words(manifest)
     missing = [t for t in CONTROL_TYPES if packed["negative_controls_by_type"].get(t, 0) < 1]
@@ -143,6 +145,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--speaker-map-json", type=Path, default=None, help="speaker_id -> gender_timbre map for the scan")
     p.add_argument("--license-spdx", default="CC-BY-4.0", help="License of scanned clips (MSWC is CC-BY-4.0)")
     p.add_argument("--exp-c-manifest", type=Path, default=None, help="Exhausted Exp C manifest to exclude")
+    p.add_argument("--derive-session-ids", action="store_true", help="Per-speaker ids instead of the corpus session labels")
     p.add_argument("--encoders", default=",".join(DECISIVE_ENCODERS), help="mhubert_147 may be added as reference")
     p.add_argument("--seeds", default=",".join(str(s) for s in BENCH.DEFAULT_SEEDS))
     p.add_argument("--emmc-dev", default=PACKER.DEFAULT_EMMC_DEV)

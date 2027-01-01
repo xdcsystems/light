@@ -25,7 +25,7 @@ import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -39,6 +39,9 @@ from run_day0_t3_burnin import (  # noqa: E402
 )
 
 EXHAUSTED_EXP_C_MANIFEST_SHA256 = "c37008e48cc30b16aa5f73c813aac01ffa65aa433f0fe078012cff97402dac53"
+SESSION_ID_HASH_HEX = 8
+# Split directories of a packed corpus: in <split>/<speaker>/<word>/<utt>.wav the first level is not a speaker.
+CORPUS_SPLIT_DIRS = frozenset({"train", "train_fit", "train_cal", "heldout", "val", "valid", "test", "dev"})
 CANDIDATE_COLUMNS = ("utt_id", "word_id", "speaker_id", "session_id", "gender_timbre", "wav_path", "license_spdx")
 MANIFEST_COLUMNS = ("utt_id", "word_id", "speaker_id", "split", "wav_path", "pcm_sha256", "license_spdx", "duration_sec")
 NEG_CONTROL_COLUMNS = ("control_id", "control_type", "wav_path", "pcm_sha256", "duration_sec", "seed")
@@ -86,6 +89,7 @@ class CandidateClip:
     wav_path: Path
     rel_wav_path: str
     license_spdx: str
+    session_label: str = ""  # session_id as written in the CSV; empty when the CSV has none
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,29 @@ class ValidatedClip:
     duration_bin: str
     snr_db: float
     clip_ratio: float
+
+
+def derive_speaker_session_id(speaker_id: str) -> str:
+    """Deterministic session_id of a speaker whose corpus metadata carries no session label."""
+    if not isinstance(speaker_id, str) or not SAFE_ID_RE.fullmatch(speaker_id):
+        raise PackerError(f"cannot derive session_id from speaker_id={speaker_id!r}")
+    return f"s_{hashlib.sha256(speaker_id.encode('utf-8')).hexdigest()[:SESSION_ID_HASH_HEX]}"
+
+
+def check_session_speaker_map(pairs: Iterable[Tuple[str, str]]) -> Dict[str, str]:
+    """Map session_id -> speaker_id over (speaker_id, session_id) pairs; two speakers on one session fail closed.
+
+    One speaker may own several sessions: those are real recordings of the same person.
+    """
+    owner: Dict[str, str] = {}
+    for spk, ses in pairs:
+        first = owner.setdefault(ses, spk)
+        if first != spk:
+            raise PackerError(
+                f"session_id collision: session {ses!r} shared by multiple speakers {sorted((first, spk))}; "
+                "a constant placeholder label can be replaced with --derive-session-ids"
+            )
+    return owner
 
 
 def _deepest_existing_ancestor(path: Path) -> Path:
@@ -289,32 +316,46 @@ def _load_speaker_map(speaker_map_json: Optional[Path]) -> dict[str, str]:
 
 
 def _parse_scanned_wav_metadata(rel_p: Path, speaker_map: dict[str, str]) -> tuple[str, str, str, str, str]:
-    """Extract (utt_id, word_id, speaker_id, session_id, gender_timbre) from relative WAV path.
+    """Extract (utt_id, word_id, speaker_id, session_label, gender_timbre) from relative WAV path.
+
+    session_label is empty for the layouts without a session level.
 
     Supported deterministic layouts under wav_dir:
       - 5-part: <gender_timbre>/<speaker_id>/<session_id>/<word_id>/<utt_id>.wav
       - 4-part: <speaker_id>/<session_id>/<word_id>/<utt_id>.wav (requires speaker_map entry)
+      - 4-part: <split>/<speaker_id>/<word_id>/<utt_id>.wav (requires speaker_map entry)
+      - 3-part: <speaker_id>/<word_id>/<utt_id>.wav (requires speaker_map entry)
     """
     parts = rel_p.parts
     if len(parts) == 5:
         gender, spk, ses, word, fname = parts
         utt = Path(fname).stem
-    elif len(parts) == 4:
-        spk, ses, word, fname = parts
+    elif len(parts) in (3, 4):
+        if len(parts) == 3:
+            spk, word, fname = parts
+            ses = ""
+        elif parts[0] in CORPUS_SPLIT_DIRS and parts[0] not in speaker_map:
+            _split, spk, word, fname = parts
+            ses = ""
+        else:
+            spk, ses, word, fname = parts
         utt = Path(fname).stem
         if spk not in speaker_map:
-            raise PackerError(f"missing gender_timbre in speaker_map for 4-level path: {rel_p.as_posix()}")
+            raise PackerError(f"missing gender_timbre in speaker_map for {len(parts)}-level path: {rel_p.as_posix()}")
         gender = speaker_map[spk]
     else:
         raise PackerError(
             f"unsupported WAV path layout '{rel_p.as_posix()}': expected "
-            "<gender>/<speaker>/<session>/<word>/<utt>.wav or <speaker>/<session>/<word>/<utt>.wav"
+            "<gender>/<speaker>/<session>/<word>/<utt>.wav, <speaker>/<session>/<word>/<utt>.wav, "
+            "<split>/<speaker>/<word>/<utt>.wav or <speaker>/<word>/<utt>.wav"
         )
     if spk in speaker_map and speaker_map[spk] != gender.lower():
         raise PackerError(f"gender_timbre mismatch for speaker '{spk}' at {rel_p.as_posix()}")
     for label, val in (
         ("utt_id", utt), ("word_id", word), ("speaker_id", spk), ("session_id", ses), ("gender_timbre", gender),
     ):
+        if label == "session_id" and not val and len(parts) != 5:
+            continue
         if not val or not SAFE_ID_RE.fullmatch(val):
             raise PackerError(f"invalid {label}={val!r} in {rel_p.as_posix()}")
     return utt, word, spk, ses, gender.lower()
@@ -332,6 +373,7 @@ def scan_wav_dir_to_candidates(
     max_clip_ratio: float = DEFAULT_MAX_CLIP_RATIO,
     min_dur_sec: float = MIN_DURATION_SEC,
     max_dur_sec: float = MAX_DURATION_SEC,
+    derive_session_ids: bool = False,
     sys_block_root: Path = Path("/sys/block"),
     emmc_dev: str = DEFAULT_EMMC_DEV,
     allow_missing_emmc_dev: bool = False,
@@ -372,8 +414,9 @@ def scan_wav_dir_to_candidates(
     }
     for wp in wav_files:
         rel_p = wp.relative_to(wav_root)
-        utt, word, spk, ses, gender = _parse_scanned_wav_metadata(rel_p, speaker_map)
-        if spk in ex_spk or ses in ex_ses:
+        utt, word, spk, label, gender = _parse_scanned_wav_metadata(rel_p, speaker_map)
+        ses = label if label and not derive_session_ids else derive_speaker_session_id(spk)
+        if spk in ex_spk or ses in ex_ses or label in ex_ses:
             rejected["excluded_exp_c"] += 1
             continue
         if utt in seen_utts:
@@ -401,6 +444,7 @@ def scan_wav_dir_to_candidates(
         })
     if not rows:
         raise PackerError(f"no valid WAV clips accepted from {wav_dir} (rejected={rejected})")
+    check_session_speaker_map((r["speaker_id"], r["session_id"]) for r in rows)
 
     sbuf = io.StringIO()
     w = csv.DictWriter(sbuf, fieldnames=list(CANDIDATE_COLUMNS), lineterminator="\n")
@@ -425,8 +469,11 @@ def scan_wav_dir_to_candidates(
     }
 
 
-def load_candidates_csv(candidates_csv: Path, wav_root: Optional[Path] = None) -> list[CandidateClip]:
-    req = CANDIDATE_COLUMNS
+def load_candidates_csv(
+    candidates_csv: Path, wav_root: Optional[Path] = None, *, derive_session_ids: bool = False,
+) -> list[CandidateClip]:
+    """Load candidates; an absent or empty session_id is derived from speaker_id, never filled with a constant."""
+    req = tuple(c for c in CANDIDATE_COLUMNS if c != "session_id")
     if not candidates_csv.is_file():
         raise PackerError(f"candidates CSV not found: {candidates_csv}")
     try:
@@ -439,7 +486,10 @@ def load_candidates_csv(candidates_csv: Path, wav_root: Optional[Path] = None) -
     if not reader.fieldnames or any(c not in reader.fieldnames for c in req):
         raise PackerError(f"candidates CSV must contain columns: {req}")
     for idx, row in enumerate(reader, start=2):
-        v = {c: (row.get(c) or "").strip() for c in req}
+        v = {c: (row.get(c) or "").strip() for c in CANDIDATE_COLUMNS}
+        session_label = v["session_id"]
+        if SAFE_ID_RE.fullmatch(v["speaker_id"]) and (derive_session_ids or not session_label):
+            v["session_id"] = derive_speaker_session_id(v["speaker_id"])
         for k in ("utt_id", "word_id", "speaker_id", "session_id", "gender_timbre"):
             if not v[k] or not SAFE_ID_RE.fullmatch(v[k]):
                 raise PackerError(f"row {idx}: invalid {k}={v[k]!r}")
@@ -466,10 +516,11 @@ def load_candidates_csv(candidates_csv: Path, wav_root: Optional[Path] = None) -
             raise PackerError(f"row {idx}: invalid relative wav_path={rel_str!r}")
         out.append(CandidateClip(
             v["utt_id"], v["word_id"], v["speaker_id"], v["session_id"],
-            v["gender_timbre"].lower(), abs_p, rel_str, lic,
+            v["gender_timbre"].lower(), abs_p, rel_str, lic, session_label,
         ))
     if not out:
         raise PackerError("candidates CSV is empty")
+    check_session_speaker_map((c.speaker_id, c.session_id) for c in out)
     return out
 
 
@@ -549,15 +600,11 @@ def _assign_speaker_splits(
     if not (0.0 < heldout_speaker_fraction < 1.0) or not (0.0 < train_cal_fraction < 1.0):
         raise PackerError("split fractions must be in (0, 1)")
     spk_gender: dict[str, str] = {}
-    ses_spks: dict[str, set[str]] = {}
     for c in clips:
         if c.speaker_id in spk_gender and spk_gender[c.speaker_id] != c.gender_timbre:
             raise PackerError(f"speaker {c.speaker_id} has conflicting gender_timbre labels")
         spk_gender[c.speaker_id] = c.gender_timbre
-        ses_spks.setdefault(c.session_id, set()).add(c.speaker_id)
-    for ses, spks in ses_spks.items():
-        if len(spks) > 1:
-            raise PackerError(f"session {ses} shared by multiple speakers {sorted(spks)}")
+    check_session_speaker_map((c.speaker_id, c.session_id) for c in clips)
     by_g: dict[str, list[str]] = {}
     for spk, g in sorted(spk_gender.items()):
         by_g.setdefault(g, []).append(spk)
@@ -687,7 +734,7 @@ def pack_c2_manifest(
     train_cal_fraction: float = DEFAULT_TRAIN_CAL_FRACTION,
     neg_silence_count: int = DEFAULT_NEG_SILENCE_COUNT, neg_noise_count: int = DEFAULT_NEG_NOISE_COUNT,
     neg_pure_tone_count: int = DEFAULT_NEG_PURE_TONE_COUNT,
-    require_all_duration_bins: bool = True, seed: int = DEFAULT_SEED,
+    require_all_duration_bins: bool = True, seed: int = DEFAULT_SEED, derive_session_ids: bool = False,
     sys_block_root: Path = Path("/sys/block"), emmc_dev: str = DEFAULT_EMMC_DEV,
     allow_missing_emmc_dev: bool = False,
 ) -> dict[str, Any]:
@@ -697,15 +744,17 @@ def pack_c2_manifest(
     _validate_output_path(out_manifest_csv, "out_manifest_csv", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     _validate_output_path(out_manifest_csv.parent, "out_manifest_dir", sys_block_root=sys_block_root, emmc_dev=emmc_dev, allow_missing_emmc_dev=allow_missing_emmc_dev)
     ex_spk, ex_ses, ex_sha = load_exclusions(exclusions_json, exp_c_manifest_csv)
-    cands = load_candidates_csv(candidates_csv, wav_root=wav_root)
+    cands = load_candidates_csv(candidates_csv, wav_root=wav_root, derive_session_ids=derive_session_ids)
     seen_utts, seen_shas, validated = set(), set(), []
     for c in cands:
         if c.utt_id in seen_utts:
             raise PackerError(f"duplicate utt_id: {c.utt_id}")
         if c.speaker_id in ex_spk:
             raise PackerError(f"speaker_id '{c.speaker_id}' overlaps exhausted Experiment C")
-        if c.session_id in ex_ses:
-            raise PackerError(f"session_id '{c.session_id}' overlaps exhausted Experiment C")
+        # The label of the CSV is checked too, so deriving session ids cannot lift an exclusion.
+        for ses in (c.session_id, c.session_label):
+            if ses in ex_ses:
+                raise PackerError(f"session_id '{ses}' overlaps exhausted Experiment C")
         pcm_sha, dur, snr_db, clip_r = inspect_wav_pcm16_16k(
             c.wav_path, min_snr_db=min_snr_db, max_clip_ratio=max_clip_ratio,
         )
@@ -791,6 +840,8 @@ def pack_c2_manifest(
         "negative_controls_count": len(neg_rows), "negative_controls_by_type": neg_by_type,
         "n_clips_total": len(validated), "n_clips_by_split": {s: len(by_split[s]) for s in VALID_SPLITS},
         "n_speakers_by_split": {s: len({c.speaker_id for c in by_split[s]}) for s in VALID_SPLITS},
+        "n_sessions_total": len({c.session_id for c in cands}),
+        "n_clips_with_derived_session_id": sum(c.session_id == derive_speaker_session_id(c.speaker_id) for c in cands),
         "n_heldout_words": len(heldout_words),
         "gender_balance": {"train": train_gender, "heldout": heldout_gender}, "duration_stratification": dur_strat,
         "min_heldout_speakers": min_heldout_speakers, "min_heldout_utts": min_heldout_utts,
@@ -816,6 +867,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--max-gender-skew", type=float, default=DEFAULT_MAX_GENDER_SKEW)
     p.add_argument("--min-snr-db", type=float, default=DEFAULT_MIN_SNR_DB)
     p.add_argument("--max-clip-ratio", type=float, default=DEFAULT_MAX_CLIP_RATIO)
+    p.add_argument("--derive-session-ids", action="store_true",
+                   help="Replace every session label with a per-speaker id (for a corpus with a constant placeholder label)")
     p.add_argument("--emmc-dev", type=str, default=DEFAULT_EMMC_DEV, help="Forbidden eMMC block device name")
     p.add_argument("--sys-block-root", type=Path, default=Path("/sys/block"), help="sysfs block root")
     p.add_argument("--allow-missing-emmc-dev", action="store_true", help="Off-target opt-out if eMMC sysfs missing")
@@ -834,8 +887,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.scan_wav_dir, args.out_candidates, default_license_spdx=args.default_license_spdx,
                 speaker_map_json=args.speaker_map_json, exclusions_json=args.exclusions_json,
                 exp_c_manifest_csv=args.exp_c_manifest, min_snr_db=args.min_snr_db,
-                max_clip_ratio=args.max_clip_ratio, sys_block_root=args.sys_block_root,
-                emmc_dev=args.emmc_dev, allow_missing_emmc_dev=args.allow_missing_emmc_dev,
+                max_clip_ratio=args.max_clip_ratio, derive_session_ids=args.derive_session_ids,
+                sys_block_root=args.sys_block_root, emmc_dev=args.emmc_dev, allow_missing_emmc_dev=args.allow_missing_emmc_dev,
             )
             cand_csv = args.out_candidates
             if wav_root is None:
@@ -848,7 +901,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 exp_c_manifest_csv=args.exp_c_manifest, min_heldout_speakers=args.min_heldout_speakers,
                 min_heldout_utts=args.min_heldout_utts, min_words=args.min_words,
                 max_gender_skew=args.max_gender_skew, min_snr_db=args.min_snr_db,
-                max_clip_ratio=args.max_clip_ratio, seed=args.seed, sys_block_root=args.sys_block_root,
+                max_clip_ratio=args.max_clip_ratio, seed=args.seed,
+                derive_session_ids=args.derive_session_ids, sys_block_root=args.sys_block_root,
                 emmc_dev=args.emmc_dev, allow_missing_emmc_dev=args.allow_missing_emmc_dev,
             )
             if scan_rep is not None:

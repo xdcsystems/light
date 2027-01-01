@@ -18,6 +18,8 @@ Key invariants (Entry 096 + Entry 104 B1-B4):
   - B3 (`whole_ref` validity control): `whole_ref` is evaluated first. If Vocos fails
     thresholds on unmodified `whole_ref` (`verdict != "PASS"`), all concatenation modes
     emit `INVALID` (never `KILL`).
+  - `xfade_4` is never a mode: it appears only in `diagnostics.xfade_4` (`informational_only`),
+    after every verdict is fixed, and is skipped for words whose units lack 2 halo frames.
   - B4 (Manifest spec & real-path self-check): See `docs/speech_00b_manifest_spec.md`
     for manifest schema, audio source, and unit-slicing rules. `--self-check` executes
     real-path positive (`PASS`), negative (`KILL`), and invalid (`INVALID`) controls.
@@ -83,6 +85,9 @@ F0_VOICED_CORR_MIN = 0.35
 F0_MIN_RMS = 1e-3
 
 CONCAT_MODES = ("whole_ref", "hard_concat", "xfade_2")
+# Informational cross-fade outside CONCAT_MODES: it never reaches a verdict, a manifest, or the ASR payloads.
+XFADE4_OVERLAP_FRAMES = 4
+XFADE4_MIN_HALO_FRAMES = XFADE4_OVERLAP_FRAMES // 2
 PESQ_ALIGN_MODES = ("equal_only", "linear_time_warp")
 WORD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -817,6 +822,66 @@ def _extract_unit_mels_and_halos(
     return unit_mels, unit_halos
 
 
+def _word_supports_xfade4(word: WordSpec, get_wav_and_mel: Callable[[Path], tuple[np.ndarray, np.ndarray]]) -> bool:
+    """True when every seam of the word has 2 halo frames and every unit is long enough for a 4-frame cross-fade."""
+    half, last = XFADE4_MIN_HALO_FRAMES, len(word.units) - 1
+    for idx, u in enumerate(word.units):
+        sides = (1 if idx > 0 else 0) + (1 if idx < last else 0)
+        if u.end_frame - u.start_frame < half * sides:
+            return False
+        if idx > 0 and u.start_frame < half:
+            return False
+        if idx < last and u.end_frame + half > get_wav_and_mel(u.source_wav)[1].shape[0]:
+            return False
+    return True
+
+
+def evaluate_xfade4_diagnostic(
+    words: Sequence[WordSpec],
+    vocoder_fn: Callable[[np.ndarray], np.ndarray],
+    get_wav_and_mel: Callable[[Path], tuple[np.ndarray, np.ndarray]],
+) -> dict[str, Any]:
+    """Informational xfade_4 numbers; no verdict reads them and no failure here stops the benchmark."""
+    lsds: list[float] = []
+    r_mels: list[float] = []
+    skipped: list[str] = []
+    failed: dict[str, str] = {}
+    for w in words:
+        if not _word_supports_xfade4(w, get_wav_and_mel):
+            skipped.append(w.word_id)
+            continue
+        ref_pcm, ref_mel = get_wav_and_mel(w.ref_wav)
+        try:
+            unit_mels, halos = _extract_unit_mels_and_halos(w, XFADE4_OVERLAP_FRAMES, get_wav_and_mel)
+            mel_in, seams = concatenate_mel_units(unit_mels, overlap_frames=XFADE4_OVERLAP_FRAMES, halos=halos)
+            donor_seams = [
+                s for s, a, b in zip(seams, w.units, w.units[1:]) if a.source_wav.resolve() != b.source_wav.resolve()
+            ]
+            r_mel = compute_r_mel(mel_in, donor_seams, all_seam_indices=seams)
+            cand_pcm = np.asarray(vocoder_fn(mel_in), dtype=np.float64)
+            tolerance = HOP_LENGTH if mel_in.shape[0] == ref_mel.shape[0] else 0
+            ref_eval, cand_eval, _ = align_ref_to_vocos_len(ref_pcm, cand_pcm, tolerance)
+            lsd = float(compute_lsd_band_diagnostics(ref_eval, cand_eval)["lsd_active_db"])
+        except (ValueError, RuntimeError) as exc:
+            failed[w.word_id] = str(exc)
+            continue
+        lsds.append(lsd)
+        r_mels.append(r_mel)
+    if lsds:
+        status = "OK" if len(lsds) == len(words) else "PARTIAL"
+    else:
+        status = "FAILED" if failed else "SKIPPED_INSUFFICIENT_HALO"
+    return {
+        "informational_only": True,
+        "status": status,
+        "lsd_db": float(np.median(lsds)) if lsds else None,
+        "r_mel_donor_median": float(np.median(r_mels)) if r_mels else None,
+        "evaluated_words": len(lsds),
+        "skipped_insufficient_halo_words": skipped,
+        "failed_words": failed,
+    }
+
+
 def build_direct_splice_oracle_pcm(word: WordSpec, get_wav_and_mel: Callable[[Path], tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
     """Raw 24 kHz PCM direct-splice oracle without vocoder."""
     slices: list[np.ndarray] = []
@@ -1527,6 +1592,9 @@ def run_benchmark(
                 summary_modes[mode]["kill_attribution"] = None
                 summary_modes[mode]["kill_reason"] = None
 
+    # Runs after every verdict is fixed, so it cannot change one.
+    diagnostics = {"xfade_4": evaluate_xfade4_diagnostic(words, vocoder_fn, _get_wav_and_mel)}
+
     return {
         "experiment": "PR-SPEECH-00b",
         "criterion_version": "v2",
@@ -1557,10 +1625,12 @@ def run_benchmark(
             "min_asr_measurer_whole_ref_intelligibility": MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY,
             "informational_only_fields": [
                 "delta_pesq_wb_mean", "delta_lsd_db_median", "dnsmos_nisqa", "lsd_0_8k_db_median", "lsd_8_12k_db_median",
+                "diagnostics.xfade_4",
             ],
         },
         "ctc_forced_choice": ctc_report,
         "modes": summary_modes,
+        "diagnostics": diagnostics,
     }
 
 

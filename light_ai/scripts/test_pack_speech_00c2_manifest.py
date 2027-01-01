@@ -16,6 +16,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -439,6 +440,92 @@ class TestPackSpeech00c2Manifest(unittest.TestCase):
             )
         self.assertFalse(out_partial.exists())
         self.assertFalse(Path(f"{out_partial}.sha256").exists())
+
+    def _rewrite_sessions(self, cand_csv: Path, label: Optional[str]) -> None:
+        """Set every session_id to label, or drop the column when label is None."""
+        with cand_csv.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        for r in rows:
+            r["session_id"] = label or ""
+            if label is None:
+                del r["session_id"]
+        with cand_csv.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]), lineterminator="\n")
+            w.writeheader()
+            w.writerows(rows)
+
+    def test_session_id_is_derived_per_speaker_and_deterministic(self) -> None:
+        ses = PACKER.derive_speaker_session_id("spk_003f388bdb")
+        self.assertEqual(ses, "s_" + hashlib.sha256(b"spk_003f388bdb").hexdigest()[:8])
+        self.assertNotEqual(ses, PACKER.derive_speaker_session_id("spk_005cc5b96d"))
+        for bad in ("", "a b", "../x"):
+            with self.assertRaises(PACKER.PackerError):
+                PACKER.derive_speaker_session_id(bad)
+        for label in (None, ""):
+            root = self._make_non_tmp_dir()
+            cand_csv, _ = _build_fixture(root, n_speakers_per_gender=6)
+            self._rewrite_sessions(cand_csv, label)
+            clips = PACKER.load_candidates_csv(cand_csv)
+            self.assertTrue(all(c.session_id == PACKER.derive_speaker_session_id(c.speaker_id) for c in clips))
+            self.assertEqual(len({c.session_id for c in clips}), 12)
+            rep = PACKER.pack_c2_manifest(
+                cand_csv, root / "out" / "m.csv", min_heldout_speakers=4, min_heldout_utts=1, min_words=1, allow_missing_emmc_dev=True,
+            )
+            self.assertEqual((rep["n_sessions_total"], rep["n_clips_with_derived_session_id"]), (12, 36))
+
+    def test_shared_session_label_fails_closed_until_it_is_replaced(self) -> None:
+        root = self._make_non_tmp_dir()
+        cand_csv, _ = _build_fixture(root, n_speakers_per_gender=6)
+        self._rewrite_sessions(cand_csv, "s01")
+        base = [str(cand_csv), "--out-manifest", str(root / "out" / "m.csv"), "--min-heldout-speakers", "4",
+                "--min-heldout-utts", "1", "--min-words", "1", "--allow-missing-emmc-dev"]
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            self.assertEqual(PACKER.main(base), 2)
+        self.assertIn("session_id collision: session 's01' shared by multiple speakers", err.getvalue())
+        self.assertFalse((root / "out" / "m.csv").exists())
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            self.assertEqual(PACKER.main(base + ["--derive-session-ids"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())["n_sessions_total"], 12)
+        # Replacing the labels does not lift an exclusion that names one of them.
+        ex_json = root / "ex.json"
+        ex_json.write_text(json.dumps({"sessions": ["s01"]}), encoding="utf-8")
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(PACKER.main(base + ["--derive-session-ids", "--exclusions-json", str(ex_json)]), 2)
+
+    def test_hash_collision_of_two_speakers_is_fatal(self) -> None:
+        pairs = [("spk_a", "s_1"), ("spk_a", "s_2"), ("spk_b", "s_3")]
+        self.assertEqual(PACKER.check_session_speaker_map(pairs), {"s_1": "spk_a", "s_2": "spk_a", "s_3": "spk_b"})
+        root = self._make_non_tmp_dir()
+        cand_csv, _ = _build_fixture(root, n_speakers_per_gender=2)
+        self._rewrite_sessions(cand_csv, None)
+        with mock.patch.object(PACKER, "SESSION_ID_HASH_HEX", 0), self.assertRaisesRegex(PACKER.PackerError, "session_id collision"):
+            PACKER.load_candidates_csv(cand_csv)
+
+    def test_scanner_reads_layouts_without_a_session_level(self) -> None:
+        root = self._make_non_tmp_dir()
+        spk_map = root / "map.json"
+        spk_map.write_text(json.dumps({"spk_a": "female", "spk_b": "male"}), encoding="utf-8")
+        for n, prefix in enumerate(("", "heldout/")):
+            wav_dir = root / f"wavs_{n}"
+            for i, spk in enumerate(("spk_a", "spk_b")):
+                _write_clean_wav(wav_dir / f"{prefix}{spk}" / "w_dom" / f"u{i}.wav", duration_sec=0.4, freq_hz=200.0 + 50.0 * i)
+            out = root / f"cand_{n}.csv"
+            PACKER.scan_wav_dir_to_candidates(
+                wav_dir, out, default_license_spdx="CC-BY-4.0", speaker_map_json=spk_map, allow_missing_emmc_dev=True,
+            )
+            clips = PACKER.load_candidates_csv(out, wav_root=wav_dir)
+            self.assertEqual({(c.speaker_id, c.session_id) for c in clips},
+                             {(s, PACKER.derive_speaker_session_id(s)) for s in ("spk_a", "spk_b")})
+        shared = root / "wavs_shared"
+        for i, (g, spk) in enumerate((("female", "spk_a"), ("male", "spk_b"))):
+            _write_clean_wav(shared / g / spk / "s01" / "w_dom" / f"u{i}.wav", duration_sec=0.4, freq_hz=200.0 + 50.0 * i)
+        with self.assertRaisesRegex(PACKER.PackerError, "session_id collision"):
+            PACKER.scan_wav_dir_to_candidates(
+                shared, root / "shared.csv", default_license_spdx="CC-BY-4.0", allow_missing_emmc_dev=True,
+            )
+        self.assertFalse((root / "shared.csv").exists())
 
 
 if __name__ == "__main__":

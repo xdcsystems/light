@@ -788,6 +788,73 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                 )
 
 
+class TestXfade4Diagnostic(unittest.TestCase):
+    """xfade_4 is an informational number: it is no mode, no gate, and no reason to stop a run."""
+
+    T_LEN = 31
+
+    def _run(self, seam: int, donor_start: int, vocoder_fn=None) -> dict:
+        n = 30 * BENCH.HOP_LENGTH
+        dur = n / float(BENCH.SAMPLE_RATE_HZ)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for take, name in enumerate(("a.wav", "b.wav")):
+                BENCH.write_pcm16_wav_24k(tmp / name, _synth_harmonic_24k(200.0, dur, take=take))
+            (tmp / "m.json").write_text(json.dumps({"words": [{
+                "word_id": "w0", "word_ru": "\u0411\u0430\u0437\u0430", "ref_wav": "a.wav",
+                "units": [
+                    {"source_wav": "a.wav", "start_frame": 0, "end_frame": seam},
+                    {"source_wav": "b.wav", "start_frame": donor_start, "end_frame": donor_start + self.T_LEN - seam},
+                ],
+            }]}), encoding="utf-8")
+            return BENCH.run_benchmark(
+                tmp / "m.json", vocoder_fn=vocoder_fn or self._vocoder, pesq_fn=lambda a, b: 3.4, min_words=1,
+                intelligibility_scores=_asr_ok(["w0"]),
+            )
+
+    @staticmethod
+    def _vocoder(mel: np.ndarray) -> np.ndarray:
+        return _synth_harmonic_24k(200.0, mel.shape[0] * BENCH.HOP_LENGTH / float(BENCH.SAMPLE_RATE_HZ))
+
+    def test_modes_and_gates_do_not_know_xfade_4(self) -> None:
+        self.assertEqual(BENCH.CONCAT_MODES, ("whole_ref", "hard_concat", "xfade_2"))
+        self.assertNotIn("xfade_4", BENCH.ASR_RESPONSE_MODES)
+        rep = self._run(seam=15, donor_start=15)
+        self.assertEqual(set(rep["modes"]), set(BENCH.CONCAT_MODES))
+        diag = rep["diagnostics"]["xfade_4"]
+        self.assertIs(diag["informational_only"], True)
+        self.assertEqual((diag["status"], diag["evaluated_words"]), ("OK", 1))
+        self.assertTrue(math.isfinite(diag["lsd_db"]))
+        self.assertNotIn("verdict", diag)
+        self.assertNotIn("xfade_4", json.dumps({k: v for k, v in rep.items() if k not in ("diagnostics", "criteria")}))
+
+    def test_halo_of_one_frame_skips_xfade_4_and_keeps_xfade_2(self) -> None:
+        for seam, donor_start in ((15, 1), (30, 15), (1, 1)):
+            with self.subTest(seam=seam, donor_start=donor_start):
+                rep = self._run(seam, donor_start)
+                diag = rep["diagnostics"]["xfade_4"]
+                self.assertEqual(diag["status"], "SKIPPED_INSUFFICIENT_HALO")
+                self.assertIsNone(diag["lsd_db"])
+                self.assertIs(diag["informational_only"], True)
+                self.assertEqual(diag["skipped_insufficient_halo_words"], ["w0"])
+                self.assertEqual(rep["modes"]["xfade_2"]["n_words"], 1)
+
+    def test_diagnostic_failure_changes_no_verdict(self) -> None:
+        calls = []
+
+        def _fails_after_the_modes(mel: np.ndarray) -> np.ndarray:
+            calls.append(mel.shape[0])
+            if len(calls) > len(BENCH.CONCAT_MODES):
+                raise RuntimeError("vocoder failed")
+            return self._vocoder(mel)
+
+        good, bad = self._run(15, 15), self._run(15, 15, _fails_after_the_modes)
+        self.assertEqual(len(calls), len(BENCH.CONCAT_MODES) + 1)
+        self.assertEqual(bad["diagnostics"]["xfade_4"]["status"], "FAILED")
+        self.assertEqual(bad["modes"], good["modes"])
+        self.assertEqual(bad["whole_ref_valid"], good["whole_ref_valid"])
+
+
 def _asr_ok(wids: list[str], text: str = "\u0411\u0430\u0437\u0430") -> dict[str, object]:
     return {"asr_measurer_model": "asr_ru", "asr_measurer_sha256": "a" * 64,
             "asr_responses": {m: {w: text for w in wids} for m in BENCH.ASR_RESPONSE_MODES}}
