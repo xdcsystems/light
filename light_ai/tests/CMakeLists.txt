@@ -190,6 +190,7 @@ add_executable(light_ai_tests
     test_training_av_sdr_bridge.cpp
     test_training_readout_fc.cpp
     test_training_cross_route_eval.cpp
+    test_training_cross_route_runner.cpp
     test_teacher_exam.cpp
     test_training_trial.cpp
     test_training_p0_p1.cpp

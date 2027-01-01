@@ -24,6 +24,7 @@
 #include "sys/guard_shm_reader.hpp"
 #include "training/lesson_format.hpp"
 #include "training/weight_norm.hpp"
+#include "training_cross_route_runner.hpp"
 #include "training_guard_telem.hpp"
 #include "training_harness_cli.hpp"
 #include "training_harness_io.hpp"
@@ -60,6 +61,7 @@ namespace
                   << "  training_harness --measure-rss-a1 | --measure-rss-b1d | --rss-profile a1|b1d"
                   << " [--trace-format none|int16|fp32] [--trainable-synapses N]\n"
                   << "  training_harness --check-lesson <lesson_file>\n"
+                  << "  training_harness --eval-cross-route <manifest> --readout-fc-config <ini>\n"
                   << "  training_harness --promote <candidate.bion> --expected-sha256 <64hex> --slot-dir <dir> "
                   << "[--quarantine-slots <dir>] [--session-card <card>] [--emmc-backup-dir <dir>] "
                   << "[--allow-fresh-slots] [--audit-log <path>]\n"
@@ -67,6 +69,11 @@ namespace
                   << "[--candidate-dir <dir>] [--lesson <file>] [--mode lesson|shuffled|zero|gate0|eval] "
                   << "[--base-crc32c <8hex>] [--base-sha256 <64hex>] [--audit-log <path>] "
                   << "[--guard-shm <name>] [--telemetry-shm <name|none>] [--target-ticks <N>]\n";
+    }
+
+    int run_eval_cross_route_cli( const CliArgs& cli )
+    {
+        return training::run_eval_cross_route( cli, std::cout, std::cerr );
     }
 
     int run_promote_cli( const CliArgs& cli )
@@ -599,6 +606,10 @@ int main( const int argc, char* const* const argv )
     if ( !cli.check_lesson_path.empty() )
     {
         return run_check_lesson_cli( cli.check_lesson_path );
+    }
+    if ( !cli.eval_cross_route_path.empty() )
+    {
+        return run_eval_cross_route_cli( cli );
     }
     if ( !cli.promote_candidate_path.empty() )
     {

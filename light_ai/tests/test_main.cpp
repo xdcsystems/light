@@ -146,6 +146,7 @@ namespace
         { "training_av_sdr_bridge", &test_training_av_sdr_bridge },
         { "training_readout_fc", &test_training_readout_fc },
         { "training_cross_route_eval", &test_training_cross_route_eval },
+        { "training_cross_route_runner", &test_training_cross_route_runner },
         { "teacher_exam", &test_teacher_exam },
         { "training_trial", &test_training_trial },
         { "training_p0_p1", &test_training_p0_p1 },

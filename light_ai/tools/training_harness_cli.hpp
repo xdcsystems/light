@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
 
 namespace training
@@ -39,6 +40,8 @@ namespace training
         std::string rss_profile_str;
         std::string trace_format_str;
         uint64_t trainable_synapses = 0uLL;
+        std::string eval_cross_route_path;
+        std::string readout_fc_config_path;
     };
 
     namespace cli_detail
@@ -222,6 +225,23 @@ namespace training
             return false;
         }
 
+        inline bool consume_cross_route_path_option( const std::string_view arg,
+                                                     const char* const val,
+                                                     TrainingCliArgs& out )
+        {
+            if ( arg == "--eval-cross-route" )
+            {
+                out.eval_cross_route_path = val;
+                return true;
+            }
+            if ( arg == "--readout-fc-config" )
+            {
+                out.readout_fc_config_path = val;
+                return true;
+            }
+            return false;
+        }
+
         inline bool consume_cli_option( const int argc,
                                         const char* const* const argv,
                                         int& idx,
@@ -238,14 +258,20 @@ namespace training
             }
             const char* const val = argv[++idx];
             return consume_promote_path_option( arg, val, out ) || consume_session_path_option( arg, val, out ) ||
-                   consume_misc_value_option( arg, val, out ) || consume_rss_value_option( arg, val, out );
+                   consume_misc_value_option( arg, val, out ) || consume_rss_value_option( arg, val, out ) ||
+                   consume_cross_route_path_option( arg, val, out );
+        }
+
+        inline bool has_no_cross_route_flags( const TrainingCliArgs& out ) noexcept
+        {
+            return out.eval_cross_route_path.empty() && out.readout_fc_config_path.empty();
         }
 
         inline bool has_no_promote_flags( const TrainingCliArgs& out ) noexcept
         {
             return out.promote_candidate_path.empty() && out.expected_sha256.empty() && out.slot_dir.empty() &&
                    out.quarantine_slots_dir.empty() && out.session_card_path.empty() && out.emmc_backup_dir.empty() &&
-                   !out.allow_fresh_slots;
+                   !out.allow_fresh_slots && has_no_cross_route_flags( out );
         }
 
         inline bool has_no_session_flags( const TrainingCliArgs& out ) noexcept
@@ -253,7 +279,8 @@ namespace training
             return out.config_path.empty() && out.input_bion.empty() && out.base_card_path.empty() &&
                    out.candidate_dir.empty() && out.lesson_path.empty() && out.mode_str.empty() &&
                    out.base_sha256.empty() && out.audit_path.empty() && out.guard_shm.empty() &&
-                   out.telemetry_shm.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u );
+                   out.telemetry_shm.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u ) &&
+                   has_no_cross_route_flags( out );
         }
 
         inline bool has_only_promote_flags( const TrainingCliArgs& out ) noexcept
@@ -264,7 +291,17 @@ namespace training
                    out.telemetry_shm.empty() && !out.has_base_crc32c && ( out.target_ticks_override == 0u ) &&
                    !out.measure_rss_a1 && !out.measure_rss_b1d && out.rss_profile_str.empty() &&
                    out.trace_format_str.empty() && ( out.trainable_synapses == 0uLL ) &&
-                   !out.expected_sha256.empty() && !out.slot_dir.empty();
+                   has_no_cross_route_flags( out ) && !out.expected_sha256.empty() && !out.slot_dir.empty();
+        }
+
+        // Both paths and not one flag of another mode; the RSS flags are ruled out before this check.
+        inline bool has_only_cross_route_flags( const TrainingCliArgs& out )
+        {
+            TrainingCliArgs rest = out;
+            rest.eval_cross_route_path.clear();
+            rest.readout_fc_config_path.clear();
+            return !out.eval_cross_route_path.empty() && !out.readout_fc_config_path.empty() && rest.check_lesson_path.empty() &&
+                   has_no_promote_flags( rest ) && has_no_session_flags( rest );
         }
 
         inline bool validate_rss_cli_mode( TrainingCliArgs& out ) noexcept
@@ -309,6 +346,10 @@ namespace training
         if ( !out.trace_format_str.empty() || ( out.trainable_synapses != 0uLL ) )
         {
             return false;
+        }
+        if ( !out.eval_cross_route_path.empty() )
+        {
+            return cli_detail::has_only_cross_route_flags( out );
         }
         if ( !out.check_lesson_path.empty() )
         {
