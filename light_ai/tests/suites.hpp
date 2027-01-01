@@ -110,6 +110,7 @@ void test_adex_tier1_event_qos( TestRun& t );
 void test_modular_cortex_scale( TestRun& t );
 void test_area_registry( TestRun& t );
 void test_ec_split_and_frozen_gate( TestRun& t );
+void test_sts_atl_vlpfc_wire( TestRun& t );
 void test_ec_flags_online_elig( TestRun& t );
 void test_ec_gini_allocator( TestRun& t );
 void test_voice_sdr_encoder( TestRun& t );

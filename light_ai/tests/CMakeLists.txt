@@ -150,6 +150,7 @@ add_executable(light_ai_tests
     test_modular_cortex_scale.cpp
     test_area_registry.cpp
     test_ec_split_and_frozen_gate.cpp
+    test_sts_atl_vlpfc_wire.cpp
     test_ec_flags_online_elig.cpp
     test_ec_gini_allocator.cpp
     test_ewc_sleep_guard.cpp
@@ -373,6 +374,7 @@ add_executable(light_ai_tests_tsan EXCLUDE_FROM_ALL
     test_bion_checkpoint_worker.cpp
     test_ewc_sleep_guard.cpp
     test_schema_consolidation_gate.cpp
+    test_sts_atl_vlpfc_wire.cpp
     test_bio_freeze_guards.cpp
     ${LIGHT_AI_ROOT}/src/core/crc32c.cpp
     ${LIGHT_AI_ROOT}/src/core/bion_format.cpp
@@ -439,7 +441,7 @@ foreach(_bio_src aosoa16_layout hines_cn_sg curator_voice cpu_neon_fp64_backend 
         bion_sidecar_store bio_backend da_stdp_math basal_ganglia grn68 bio_engine sleep_replay_planner
         retina_y8 retina_temporal_diff adex_tier1_backend adex_tier1_soa adex_tier1_event_qos
         hybrid_bridge gen0_seed modular_cortex_scale area_registry sparse_elig_table ec_gini_allocator
-        ec_split_and_frozen_gate ewc_sleep_guard schema_consolidation_gate)
+        ec_split_and_frozen_gate ewc_sleep_guard schema_consolidation_gate sts_atl_vlpfc_wire)
     target_sources(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/src/${_bio_src}.cpp)
 endforeach()
 target_include_directories(light_ai_tests_tsan PRIVATE ${LIGHT_AI_ROOT}/externals/biocore/include)

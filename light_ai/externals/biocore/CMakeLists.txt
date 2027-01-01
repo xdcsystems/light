@@ -68,6 +68,7 @@ set(BIOCORE_MIT_SOURCES
     src/ec_gini_allocator.cpp
     src/ewc_sleep_guard.cpp
     src/schema_consolidation_gate.cpp
+    src/sts_atl_vlpfc_wire.cpp
 )
 
 # PosixMutex (include/platform/posix_mutex.hpp) in BioEngine uses pthread directly.
