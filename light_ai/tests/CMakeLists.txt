@@ -187,6 +187,7 @@ add_executable(light_ai_tests
     test_fast_predictor_w8_02.cpp
     test_training_lesson.cpp
     test_training_lesson_v2_map.cpp
+    test_training_av_sdr_bridge.cpp
     test_teacher_exam.cpp
     test_training_trial.cpp
     test_training_p0_p1.cpp
