@@ -7,17 +7,19 @@ following `sight_plan_neona_v2.md` (Z22), Entry 102 (V1-V3), and Entry 104 (Sect
 
 ## 1. Video Dataset Requirements (Entry 104 G.2 + V2)
 
-- **Multi-frame videos only:** Every non-COCO sample MUST come from a multi-frame
-  video clip (`num_frames >= 2`, `fps > 0`) so `VisionFoaLoop` (`RetinaTemporalDiff` +
-  damped FOA controller) produces a real motion-driven bounding box. Single-frame
-  photos (`num_frames < 2`) force `INVALID`.
+- **Source clips (Owner Directive 2027-01-01):** Multi-frame short internet video clips
+  (`num_frames >= 2`, `fps > 0`) processed through CoolPi C++ `VisionFoaLoop` + INT8
+  detector (superseding physical 2-room tabletop Latin-square filming and `600 s` camera
+  cooldowns; hardware `/dev/video20` is validated separately by `camera-preflight`).
+  Single-frame photos (`num_frames < 2`) force `INVALID`.
 - **20 Objects minimum:**
   - `>= 12` COCO objects, including legacy `cls % 64` collision pairs (`person`/`mouse`,
     `cat`/`toothbrush`, `car`/`keyboard`).
   - `>= 4` intra-class pairs (e.g., 2 people, 2 cups, 2 mugs, 2 more people), each with
-    `>= 40` independent held-out evaluation probes from distinct clips and recording
-    sessions, and `>= 15` distinct eval sessions per member object. A pair is exactly
-    2 objects, and every pair is judged on its own.
+    `>= 40` independent held-out evaluation probes from distinct clips and source video
+    sessions (`session_id` = distinct source video/channel/upload), and `>= 15` distinct
+    eval sessions per member object. A pair is exactly 2 objects, and every pair is judged
+    on its own.
   - `>= 4` non-COCO objects (e.g., keys, Rubik's cube, soldering iron, notebook).
 - **Zero leakage:** `clip_id` and `(object_id, session_id)` sets MUST be strictly
   disjoint between `train` (60%) and `eval` (40%) splits; any overlap forces `INVALID`.

@@ -86,10 +86,11 @@ Canonical engineering roadmap for `feat/bio-ai` strictly targeting **CoolPi RK35
      `K-58` BG guard).
    - `T6` (**PASS 4/4**, dep `T1`): 4 operator fire-drills (`K-59`, `is_test_snapshot=True`, non-RT: D1/D2 `2/2`, D3 `3/3` sessions,
      D4 `3/3` phases, `gen0_operator_ready=true`).
-   - `T7` (**PENDING**, dep `T3`, scheduled post-`T5`): Live captures **C2** (`DistilHuBERT L2` `5x256/24`, `>= 24` held-out spks /
-     `>= 26` total per `pack_speech_00c2_manifest.py` + `HuBERT-base L6` control), **B** (`24 kHz` Vocos, `LSD <= 2.00 dB`,
-     `session_tract_lag_samples`, `self_voice == 100%`), **D** (`20 objects x 8 clips x 15 sessions`, `exposure <= 30 ms`, 7
-     anti-shortcut blocks; Exp D unbanned `2026-12-30`; quiet window + validator + SHA-256 + 2-line guest rule: raw AV local NVMe only).
+   - `T7` (**PREFLIGHT 3/3 PASS**, dep `T3`, Owner Directive `2027-01-01`): Hardware preflight 3/3 PASS (`camera-preflight`,
+     `tract-lag`, `room-preflight`); corpus/clip gates **C2** (public `MSWC-RU`/`Common Voice`, 0 live people, `>= 24` held-out /
+     `>= 26` total spks, `>= 768` held-out utts, `DistilHuBERT L2` `5x256/24` + `HuBERT-base L6`), **B** (public/studio 1-speaker
+     `24 kHz` Vocos + passed HW loop preflight, `LSD <= 2.00 dB`, `self_voice == 100%`), **D** (short multi-frame internet video
+     clips via CoolPi `VisionFoaLoop` + INT8; no tabletop Latin square / `600 s` cooldown; all statistical & anti-shortcut gates).
    - `T8` (**PENDING**, dep `T1..T7`): Day-0 LRR (`K-56`) -- 5 unconditional Gen-0 red lines (`HW/RAM`, `Biophysics/Mali`,
      `Sensorics/AEC`, `Consolidation/Autonomy`, `4/4` operator fire-drills).
 2. **Single 72h Soak Policy (Owner Directive 2026-12-30):** Day-0 uses the 6h rehearsal `T4` (`394/405`) for stability and hardware

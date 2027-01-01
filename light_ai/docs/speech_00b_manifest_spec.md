@@ -3,9 +3,11 @@
 
 ## 1. Audio Source Requirements
 - **Format:** Uncompressed 24 kHz, mono, 16-bit signed little-endian PCM WAV (`SAMPLE_RATE_HZ =
-  24000`, `HOP_LENGTH = 256`, `MEL_BINS = 100`).
-- **Corpus:** Russian spoken word recordings (single speaker, clean studio or clean TTS/recorded
-  speech, no clipping, finite samples).
+  24000`, `HOP_LENGTH = 256`, `MEL_BINS = 100`; native 24 kHz or 48 kHz non-`boxcar` resampler
+  only -- `16 -> 24 kHz` upsampling is a recorded dead end).
+- **Corpus:** Public/studio single-speaker Russian speech corpus (single speaker, clean studio or
+  public single-speaker recordings, no clipping, finite samples; live owner voice recording is
+  optional; hardware acoustic loop preflight is documented in `docs/capture_protocols_b_c2_d.md`).
 - **Minimum size:** At least `10` distinct target words (`MIN_WORDS = 10`), plus donor word
   recordings from the same speaker so every target word contains at least one **cross-file donor
   seam**.

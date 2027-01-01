@@ -131,10 +131,11 @@ every PR.
   (`SNR 12 dB`) and whisper (`-15 dB`), and **`100.0%` (`24/24`) fail-closed** on 0-silence clips (`0.0%` false rejects).
 - **Exp B Alignment (`Stages 23/24b/25`):** File-level gates use strictly `zero-shift` ground truth (`raw = 1.8375 dB <= 2.00 dB`).
   Live Exp B uses calibration-impulse `session_tract_lag_samples` + piecewise-linear `lag(mono_ns)` + `alsa_drift_guard`.
-- **Live Capture Rules (`T7` C2/B/D):** `room_preflight.json` (`<= 10 min`, `SNR >= 30 dB`, AGC/denoise `OFF`), counterbalanced pair
-  order, 3-4 anchor words, zero post-filtering; `pack_speech_00c2_manifest.py` requires `>= 24` held-out speakers (`>= 26` total,
-  `SNR >= 10.0 dB`, `clip_ratio <= 0.01`; MSWC-ru 30-word pilot active in `W2-1`); Exp D `/dev/video20`, `exposure <= 30 ms`, 7
-  anti-shortcut blocks (unbanned `2026-12-30`); 2-line guest rule: raw private AV stays strictly on CoolPi NVMe (never uploaded).
+- **T7 Data-Source Rules (Owner Directive `2027-01-01`):** Hardware preflight 3/3 PASS (`camera-preflight`, `tract-lag`,
+  `room-preflight`, `SNR >= 30 dB`, AGC/denoise `OFF`). **C2:** offline public `MSWC-RU`/`Common Voice` (0 live people, `>= 24`
+  held-out / `>= 26` total spks, `>= 768` held-out utts, `SNR >= 10.0 dB`, `clip_ratio <= 0.01`). **B:** public/studio 1-speaker
+  `24 kHz` corpus + passed HW acoustic loop preflight. **D:** short multi-frame internet video clips via CoolPi `VisionFoaLoop` +
+  INT8 (superseding tabletop Latin square & `600 s` cooldown; all statistical/anti-shortcut gates intact; raw files local NVMe).
 - **Operator `"One-Touch"` Audit Log (`telemetry_registry v1`):** Append-only 7-field JSONL/WAL with periodic SHA-256.
 
 ## Verified Hardware & SDK Traps (RK3588)
