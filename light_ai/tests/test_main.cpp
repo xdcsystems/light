@@ -7,10 +7,9 @@
 #include "suite_runner.hpp"
 #include "suites.hpp"
 
-// NOLINTNEXTLINE(misc-const-correctness): the standard fixes the type of main's argv as char**
-int main( int argc, char** argv )
+namespace
 {
-    const Suite suites[] = {
+    constexpr Suite kSuites[] = {
         { "check_harness", &test_check_harness },
         { "pod_containers", &test_pod_containers },
         { "box_math", &test_box_math },
@@ -115,6 +114,7 @@ int main( int argc, char** argv )
         { "area_registry", &test_area_registry },
         { "ec_split_and_frozen_gate", &test_ec_split_and_frozen_gate },
         { "ec_flags_online_elig", &test_ec_flags_online_elig },
+        { "hybrid_plasticity_compact", &test_hybrid_plasticity_compact },
         { "ec_gini_allocator", &test_ec_gini_allocator },
         { "voice_sdr_encoder", &test_voice_sdr_encoder },
         { "ec_calib_sprt", &test_ec_index_calib_sprt },
@@ -178,5 +178,10 @@ int main( int argc, char** argv )
         { "teacher_attention_gate", &test_teacher_attention_gate },
         { "bg_autonomy_guard", &test_bg_autonomy_guard },
     };
-    return run_suites( "light_ai_tests", suites, argc, argv, std::cout, std::cerr );
+}  // namespace
+
+// NOLINTNEXTLINE(misc-const-correctness): the standard fixes the type of main's argv as char**
+int main( int argc, char** argv )
+{
+    return run_suites( "light_ai_tests", kSuites, argc, argv, std::cout, std::cerr );
 }

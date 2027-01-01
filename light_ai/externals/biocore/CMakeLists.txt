@@ -65,6 +65,7 @@ set(BIOCORE_MIT_SOURCES
     src/area_registry.cpp
     src/ec_split_and_frozen_gate.cpp
     src/sparse_elig_table.cpp
+    src/hybrid_plasticity.cpp
     src/ec_gini_allocator.cpp
     src/ewc_sleep_guard.cpp
     src/schema_consolidation_gate.cpp

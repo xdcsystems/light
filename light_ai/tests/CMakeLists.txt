@@ -151,6 +151,7 @@ add_executable(light_ai_tests
     test_area_registry.cpp
     test_ec_split_and_frozen_gate.cpp
     test_ec_flags_online_elig.cpp
+    test_hybrid_plasticity_compact.cpp
     test_ec_gini_allocator.cpp
     test_ewc_sleep_guard.cpp
     test_schema_consolidation_gate.cpp

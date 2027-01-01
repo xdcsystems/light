@@ -58,7 +58,8 @@ namespace
     {
         std::cerr << "Usage:\n"
                   << "  training_harness --measure-rss-a1 | --measure-rss-b1d | --rss-profile a1|b1d"
-                  << " [--trace-format none|int16|fp32] [--trainable-synapses N]\n"
+                  << " [--trace-format none|int16|fp32] [--trainable-synapses N]"
+                  << " [--plasticity-profile disabled|compact|full]\n"
                   << "  training_harness --check-lesson <lesson_file>\n"
                   << "  training_harness --promote <candidate.bion> --expected-sha256 <64hex> --slot-dir <dir> "
                   << "[--quarantine-slots <dir>] [--session-card <card>] [--emmc-backup-dir <dir>] "
@@ -524,6 +525,7 @@ namespace
         {
             opts.trainable_synapses = cli.trainable_synapses;
         }
+        opts.plasticity_profile = cli.plasticity_profile;
         training::A1RssProbeReport rep {};
         const Status pst = training::run_profile_a1_rss_probe( opts, rep );
         if ( !pst.ok() )

@@ -111,6 +111,7 @@ void test_modular_cortex_scale( TestRun& t );
 void test_area_registry( TestRun& t );
 void test_ec_split_and_frozen_gate( TestRun& t );
 void test_ec_flags_online_elig( TestRun& t );
+void test_hybrid_plasticity_compact( TestRun& t );
 void test_ec_gini_allocator( TestRun& t );
 void test_voice_sdr_encoder( TestRun& t );
 void test_ec_index_calib_sprt( TestRun& t );

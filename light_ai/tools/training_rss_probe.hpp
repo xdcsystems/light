@@ -21,6 +21,7 @@
 
 #include "biocore/area_registry.hpp"
 #include "biocore/cpu_neon_fp64_backend.hpp"
+#include "biocore/hybrid_plasticity.hpp"
 #include "biocore/modular_cortex_scale.hpp"
 #include "core/status.hpp"
 #include "training_harness_lib.hpp"
@@ -117,6 +118,8 @@ namespace training
         uint64_t trainable_synapses = 0uLL;
         bool include_t0 = true;
         bool include_ec = true;
+        // Not kDisabled: needs trace_format None and include_ec.
+        biocore::HybridPlasticityProfile plasticity_profile = biocore::HybridPlasticityProfile::kDisabled;
     };
 
     struct A1RssProbeReport
@@ -141,12 +144,15 @@ namespace training
         uint64_t trainable_synapses = 0uLL;
         uint64_t delta_int16_allocated_bytes = 0uLL;
         uint64_t traces_allocated_bytes = 0uLL;
+        biocore::HybridPlasticityProfile plasticity_profile = biocore::HybridPlasticityProfile::kDisabled;
+        biocore::HybridPlasticityBytes plasticity_allocated {};
         uint64_t touch_checksum = 0uLL;
         RssProbeSample baseline {};
         RssProbeSample after_t0 {};
         RssProbeSample after_a1_alloc {};
         RssProbeSample after_a1_touch {};
         RssProbeSample after_deltas_traces_touch {};
+        RssProbeSample after_plasticity_touch {};  // All zero for the disabled plasticity profile.
         bool within_1000mib_limit = false;
         bool fits_1000_mib_limit = false;
         int64_t headroom_bytes = 0LL;
@@ -624,6 +630,55 @@ namespace training
             return {};
         }
 
+        // Before the heavy init: refuses a plasticity profile that cannot fit, or that the other options contradict.
+        inline Status check_probe_plasticity( const A1RssProbeOptions& opts, const A1RssProbeReport& rep ) noexcept
+        {
+            if ( opts.plasticity_profile == biocore::HybridPlasticityProfile::kDisabled )
+            {
+                return {};
+            }
+            if ( ( opts.trace_format != RssProbeTraceFormat::None ) || !opts.include_ec )
+            {
+                return Status( Errc::Invalid, "plasticity_profile needs trace_format none and the EC tables" );
+            }
+            const Status cortex_st = biocore::check_cortex_ram_budget(
+                rep.cortex_memory_bytes, opts.plasticity_profile, biocore::kCoolPiConservativeCortexCapBytes );
+            if ( !cortex_st.ok() )
+            {
+                return cortex_st;
+            }
+            return biocore::check_process_rss_budget(
+                rep.cortex_memory_bytes, opts.plasticity_profile, 0uLL, rep.rss_limit_bytes );
+        }
+
+        // Strictly after init_probe_streaming_cortex: its temporary buffers are already freed.
+        inline Status allocate_and_touch_plasticity( const A1RssProbeOptions& opts,
+                                                     const biocore::ModularCortexEngine& engine,
+                                                     A1RssProbeReport& rep,
+                                                     biocore::HybridPlasticityBuffers& bufs ) noexcept
+        {
+            if ( opts.plasticity_profile == biocore::HybridPlasticityProfile::kDisabled )
+            {
+                return {};
+            }
+            const Status st = bufs.init( engine, opts.plasticity_profile, opts.scale_divisor,
+                                         biocore::kCoolPiConservativeCortexCapBytes );
+            if ( !st.ok() )
+            {
+                return st;
+            }
+            rep.plasticity_profile = bufs.profile();
+            rep.plasticity_allocated = bufs.allocated_bytes();
+            rep.touch_checksum ^= touch_typed_pages( bufs.deltas().data(), bufs.deltas().size() );
+            rep.touch_checksum ^= touch_typed_pages( bufs.extra_ec_entries().data(), bufs.extra_ec_entries().size() );
+            rep.touch_checksum ^= touch_typed_pages( bufs.elig_extension().slots_data(), bufs.elig_extension().capacity() );
+            if ( !sample_process_memory( rep.after_plasticity_touch ) )
+            {
+                return Status( Errc::Failed, "failed to read post-plasticity RSS" );
+            }
+            return {};
+        }
+
         inline void populate_budget_fields( const biocore::DerivedAreaBudgets& budgets,
                                             const uint32_t fanout,
                                             const bool include_ec,
@@ -688,12 +743,13 @@ namespace training
         inline void finalize_rss_headroom( A1RssProbeReport& rep ) noexcept
         {
             uint64_t peak_rss = 0uLL;
-            const std::array<const RssProbeSample*, 5> samples = {
+            const std::array<const RssProbeSample*, 6> samples = {
                 &rep.baseline,
                 &rep.after_t0,
                 &rep.after_a1_alloc,
                 &rep.after_a1_touch,
                 &rep.after_deltas_traces_touch,
+                &rep.after_plasticity_touch,
             };
             for ( const RssProbeSample* const s : samples )
             {
@@ -747,6 +803,11 @@ namespace training
             return reg_st;
         }
         rss_probe_detail::populate_budget_fields( reg.budgets(), dims.fanout, opts.include_ec, rep );
+        const Status plast_check_st = rss_probe_detail::check_probe_plasticity( opts, rep );
+        if ( !plast_check_st.ok() )
+        {
+            return plast_check_st;
+        }
 
         biocore::CpuNeonFp64Backend t0_backend;
         const Status t0_st = rss_probe_detail::init_t0_and_sample( opts.include_t0, t0_backend, rep );
@@ -768,6 +829,13 @@ namespace training
         {
             return dt_st;
         }
+        biocore::HybridPlasticityBuffers plasticity_bufs {};
+        const Status plast_st =
+            rss_probe_detail::allocate_and_touch_plasticity( opts, engine, rep, plasticity_bufs );
+        if ( !plast_st.ok() )
+        {
+            return plast_st;
+        }
         rss_probe_detail::finalize_rss_headroom( rep );
         out = rep;
         return {};
@@ -778,6 +846,8 @@ namespace training
         const char* const prof_name = rss_probe_profile_name( rep.profile );
         const char* const probe_name =
             ( rep.profile == RssProbeProfile::ProfileB1d ) ? "profile_b1d_300k_rss" : "profile_a1_300k_rss";
+        const bool has_plasticity = rep.plasticity_profile != biocore::HybridPlasticityProfile::kDisabled;
+        const RssProbeSample& last = has_plasticity ? rep.after_plasticity_touch : rep.after_deltas_traces_touch;
         std::ostringstream oss;
         oss.imbue( std::locale::classic() );
         oss.setf( std::ios::fixed );
@@ -788,9 +858,9 @@ namespace training
             << ",\"trainable_synapses\":" << rep.trainable_synapses
             << ",\"delta_int16_allocated_bytes\":" << rep.delta_int16_allocated_bytes
             << ",\"traces_allocated_bytes\":" << rep.traces_allocated_bytes
-            << ",\"VmPeak\":" << rep.after_deltas_traces_touch.vm_peak_bytes
-            << ",\"VmHWM\":" << rep.after_deltas_traces_touch.vm_hwm_bytes
-            << ",\"VmRSS\":" << rep.after_deltas_traces_touch.vm_rss_bytes
+            << ",\"VmPeak\":" << last.vm_peak_bytes
+            << ",\"VmHWM\":" << last.vm_hwm_bytes
+            << ",\"VmRSS\":" << last.vm_rss_bytes
             << ",\"cortex_memory_bytes\":" << rep.cortex_memory_bytes
             << ",\"within_1000mib_limit\":" << ( rep.within_1000mib_limit ? "true" : "false" )
             << ",\"scale_divisor\":" << rep.scale_divisor
@@ -824,6 +894,16 @@ namespace training
         rss_probe_detail::format_sample_json( oss, rep.after_a1_touch );
         oss << ",\"after_deltas_traces_touch\":";
         rss_probe_detail::format_sample_json( oss, rep.after_deltas_traces_touch );
+        if ( has_plasticity )
+        {
+            oss << R"(,"plasticity_profile":")" << biocore::hybrid_plasticity_profile_name( rep.plasticity_profile ) << '"'
+                << ",\"plasticity_allocated_bytes\":" << rep.plasticity_allocated.total_bytes
+                << ",\"plasticity_delta_bytes\":" << rep.plasticity_allocated.delta_bytes
+                << ",\"plasticity_extra_ec_bytes\":" << rep.plasticity_allocated.extra_ec_bytes
+                << ",\"plasticity_elig_extension_bytes\":" << rep.plasticity_allocated.elig_extension_bytes
+                << ",\"after_plasticity_touch\":";
+            rss_probe_detail::format_sample_json( oss, rep.after_plasticity_touch );
+        }
         oss << "}";
         return oss.str();
     }

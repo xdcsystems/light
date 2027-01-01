@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 
+#include "biocore/hybrid_plasticity.hpp"
+#include "training_harness_io.hpp"
 #include "training_harness_lib.hpp"
 
 namespace training
@@ -39,6 +41,7 @@ namespace training
         std::string rss_profile_str;
         std::string trace_format_str;
         uint64_t trainable_synapses = 0uLL;
+        biocore::HybridPlasticityProfile plasticity_profile = biocore::HybridPlasticityProfile::kDisabled;
     };
 
     namespace cli_detail
@@ -219,6 +222,10 @@ namespace training
                 out.trainable_synapses = parsed;
                 return true;
             }
+            if ( arg == "--plasticity-profile" )
+            {
+                return biocore::parse_hybrid_plasticity_profile( val, out.plasticity_profile );
+            }
             return false;
         }
 
@@ -289,6 +296,13 @@ namespace training
             {
                 out.measure_rss_a1 = true;
             }
+            // The traces are another plasticity layout: the probe measures one layout at a time.
+            const bool has_traces = ( !out.trace_format_str.empty() && ( out.trace_format_str != "none" ) ) ||
+                                    ( out.trainable_synapses != 0uLL );
+            if ( has_traces && ( out.plasticity_profile != biocore::HybridPlasticityProfile::kDisabled ) )
+            {
+                return false;
+            }
             return has_no_promote_flags( out ) && out.check_lesson_path.empty() && has_no_session_flags( out );
         }
     }  // namespace cli_detail
@@ -306,7 +320,8 @@ namespace training
         {
             return cli_detail::validate_rss_cli_mode( out );
         }
-        if ( !out.trace_format_str.empty() || ( out.trainable_synapses != 0uLL ) )
+        if ( !out.trace_format_str.empty() || ( out.trainable_synapses != 0uLL ) ||
+             ( out.plasticity_profile != biocore::HybridPlasticityProfile::kDisabled ) )
         {
             return false;
         }
