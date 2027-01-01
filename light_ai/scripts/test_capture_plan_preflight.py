@@ -66,7 +66,7 @@ class TestCapturePlanPreflight(unittest.TestCase):
         rejects = [
             ({"new_speaker_count": 23}, "exp_c2_new_speaker_count"),
             ({"duration_strata_quotas": {"<0.35s": 10, "0.35..0.55s": 0, ">0.55s": 10}}, "exp_c2_stratum_0.35..0.55s"),
-            ({"controls": ["silence", "noise"]}, "exp_c2_control_pure_tone"),
+            ({"controls": ["silence", "white_noise"]}, "exp_c2_control_pure_tone"),
             ({"encoders": [{"name": "whisper-small", "license": "MIT"}]}, "exp_c2_forbidden_encoder"),
             ({"encoders": [{"name": "WavLM-base", "license": "Apache-2.0"}]}, "exp_c2_forbidden_encoder"),
             # mHuBERT-147 (CC-BY-NC-SA 4.0) requires explicit reference_only=True for R&D.
@@ -239,6 +239,34 @@ class TestCapturePlanPreflight(unittest.TestCase):
             preflight.EXIT_USAGE_ERROR,
         )
 
+
+    def test_exp_d_internet_clips_mode_and_fail_closed(self) -> None:
+        m = preflight.make_dry_run_fixture("exp_d")
+        m.pop("auto_exposure_disabled", None)
+        m.pop("exposure_ms", None)
+        m["capture_source"] = "internet_clips"
+        m["camera_preflight_passed"] = True
+        m["manifest_sha256"] = preflight.compute_canonical_manifest_sha256(m)
+        errs, _ = preflight.validate_exp_d(m, check_final_accept=False)
+        self.assertEqual(errs, [], errs)
+
+        m_fail = dict(m, camera_preflight_passed=False)
+        errs_fail, _ = preflight.validate_exp_d(m_fail, check_final_accept=False)
+        self.assertTrue(any(e["code"] == "exp_d_camera_preflight" for e in errs_fail), errs_fail)
+
+        m_fab = dict(m, exposure_ms=25.0)
+        errs_fab, _ = preflight.validate_exp_d(m_fab, check_final_accept=False)
+        self.assertTrue(any(e["code"] == "exp_d_fabricated_exposure" for e in errs_fab), errs_fab)
+
+        m_bad_src = dict(m, capture_source="webcam")
+        errs_bad, _ = preflight.validate_exp_d(m_bad_src, check_final_accept=False)
+        self.assertTrue(any(e["code"] == "exp_d_capture_source" for e in errs_bad), errs_bad)
+
+    def test_exp_c2_rejects_bare_noise_alias(self) -> None:
+        m = preflight.make_dry_run_fixture("exp_c2")
+        m["controls"] = ["silence", "noise", "pure_tone"]
+        errs, _ = preflight.validate_exp_c2(m)
+        self.assertTrue(any(e["code"] == "exp_c2_control_white_noise" for e in errs), errs)
 
 if __name__ == "__main__":
     unittest.main()

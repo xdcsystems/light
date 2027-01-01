@@ -9,7 +9,7 @@ Implements K-11 / Entry 122 section 2.3 and Entry 123-5 B requirements:
      replaces a phoneme span in ref_wav with a donor span carrying the EXACT same
      phoneme_label from a different WAV file (zero cross-phoneme fallback), writes
      explicit phoneme_label in manifest JSON, and prefers voiced stationary seams
-     with minimal Mel-100 + F0 distance and halo >= 2 (for xfade_4).
+     with minimal Mel-100 + F0 distance and halo >= 1 (for xfade_2; xfade_4 banned).
   3. speaker_id metadata for all words (--speaker-id / --speakers-csv / inferred).
   4. --whole-ref-precheck mode verifying all candidate ref WAVs before packing.
   5. Mandatory --direct-splice-precheck mode (Entry 123-5 B): directly splices raw

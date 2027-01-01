@@ -11,8 +11,8 @@ Key invariants (Entry 096 + Entry 104 B1-B4):
     resolved `source_wav` path (never trusting the `is_donor` boolean). Donor and self
     seams are tracked separately; concatenation verdicts use donor seams strictly.
   - B2 (Duration-preserving cross-fade + ref alignment): Cross-fade modes (`xfade_2`,
-    `xfade_4`) blend across halo frames beyond unit boundaries so total Mel-100 frame
-    count is identical across `hard_concat`, `xfade_2`, and `xfade_4`. Reference PCM is
+    `xfade_2`) blend across halo frames beyond unit boundaries so total Mel-100 frame
+    count is identical across `hard_concat` and `xfade_2` (`xfade_4` banned). Reference PCM is
     aligned to Vocos output length only within 1 hop (STFT framing tolerance), and only
     when the mel frame counts are equal; other mismatches fail closed under `equal_only`.
   - B3 (`whole_ref` validity control): `whole_ref` is evaluated first. If Vocos fails
@@ -70,7 +70,7 @@ PASS_INTELLIGIBILITY_MAX_DROP_PP = 10.0
 KILL_DIRECT_SPLICE_INTELLIGIBILITY_MIN = 0.80
 MIN_ASR_MEASURER_WHOLE_REF_INTELLIGIBILITY = 0.90
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-ASR_RESPONSE_MODES = ("whole_ref", "direct_splice", "hard_concat", "xfade_2", "xfade_4")
+ASR_RESPONSE_MODES = ("whole_ref", "direct_splice", "hard_concat", "xfade_2")
 CTC_SCORE_MODES = ("raw", "length_norm")
 CTC_DEFAULT_MODELS = (
     "bond005/wav2vec2-large-ru-golos",
@@ -82,7 +82,7 @@ F0_MAX_HZ = 450.0
 F0_VOICED_CORR_MIN = 0.35
 F0_MIN_RMS = 1e-3
 
-CONCAT_MODES = ("whole_ref", "hard_concat", "xfade_2", "xfade_4")
+CONCAT_MODES = ("whole_ref", "hard_concat", "xfade_2")
 PESQ_ALIGN_MODES = ("equal_only", "linear_time_warp")
 WORD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -873,7 +873,7 @@ def _normalize_ru_word(text: str) -> str:
 def _validate_intelligibility_payload(
     payload: dict[str, Any] | None, words: Sequence[WordSpec] | None = None,
 ) -> tuple[str | None, str | None, float | None, float | None, dict[str, float | None]]:
-    empty: dict[str, float | None] = {m: None for m in ("hard_concat", "xfade_2", "xfade_4")}
+    empty: dict[str, float | None] = {m: None for m in ("hard_concat", "xfade_2")}
     if payload is None:
         return None, None, None, None, empty
     if not isinstance(payload, dict):
@@ -1283,7 +1283,7 @@ def run_benchmark(
     ctc_forced_choice: dict[str, Any] | None = None,
     ctc_evaluator_fn: Callable[[dict[str, Any], Sequence[WordSpec]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run all 4 modes (whole_ref, hard_concat, xfade_2, xfade_4) across manifest words."""
+    """Run all 3 modes (whole_ref, hard_concat, xfade_2) across manifest words."""
     words = parse_manifest(manifest_path, min_words=min_words)
     _require_distinct_measurements(words)
     (asr_measurer_model, asr_measurer_sha256, intel_whole_ref, intel_direct_splice, intel_vocos_modes,
@@ -1300,7 +1300,7 @@ def run_benchmark(
             wav_cache[path] = (pcm, compute_mel100(pcm))
         return wav_cache[path]
 
-    mode_overlap = {"whole_ref": -1, "hard_concat": 0, "xfade_2": 2, "xfade_4": 4}
+    mode_overlap = {"whole_ref": -1, "hard_concat": 0, "xfade_2": 2}
     per_mode_rows: dict[str, list[dict[str, Any]]] = {m: [] for m in CONCAT_MODES}
 
     for w in words:
@@ -1520,7 +1520,7 @@ def run_benchmark(
             reason = "asr_measurer_whole_ref_below_90pct"
         else:
             reason = f"whole_ref_failed:{whole_ref_verdict}"
-        for mode in (CONCAT_MODES if measurer_invalid else ("hard_concat", "xfade_2", "xfade_4")):
+        for mode in (CONCAT_MODES if measurer_invalid else ("hard_concat", "xfade_2")):
             summary_modes[mode]["verdict"] = "INVALID"
             summary_modes[mode]["invalid_reason"] = reason
             if measurer_invalid:
@@ -1662,7 +1662,7 @@ def run_self_check() -> dict[str, Any]:
             "asr_responses": {m: sc_ok for m in ASR_RESPONSE_MODES}}
         sc_intel_splice_kill = {"asr_measurer_model": "self_check_synthetic_measurer", "asr_measurer_sha256": "0" * 64,
             "asr_responses": {"whole_ref": sc_ok, "direct_splice": sc_bad,
-                "hard_concat": sc_bad, "xfade_2": sc_bad, "xfade_4": sc_bad}}
+                "hard_concat": sc_bad, "xfade_2": sc_bad}}
         pos_rep = run_benchmark(pos_mp, vocoder_fn=_good_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_pass)
         neg_rep = run_benchmark(neg_mp, vocoder_fn=_neg_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_pass)
         inv_rep = run_benchmark(pos_mp, vocoder_fn=_bad_vocoder, pesq_fn=_proxy_pesq, min_words=2, intelligibility_scores=sc_intel_pass)
@@ -1673,8 +1673,8 @@ def run_self_check() -> dict[str, Any]:
     pos_ok = (
         pos_rep["whole_ref_valid"]
         and pos_rep["modes"]["whole_ref"]["verdict"] == "PASS"
-        and pos_rep["modes"]["xfade_4"]["verdict"] == "PASS"
-        and pos_rep["modes"]["xfade_4"]["pesq_skipped_duration_mismatch"] == 0
+        and pos_rep["modes"]["xfade_2"]["verdict"] == "PASS"
+        and pos_rep["modes"]["xfade_2"]["pesq_skipped_duration_mismatch"] == 0
     )
     neg_ok = (
         neg_rep["whole_ref_valid"]
@@ -1684,21 +1684,21 @@ def run_self_check() -> dict[str, Any]:
         (not inv_rep["whole_ref_valid"])
         and inv_rep["modes"]["hard_concat"]["verdict"] == "INVALID"
         and inv_rep["modes"]["xfade_2"]["verdict"] == "INVALID"
-        and inv_rep["modes"]["xfade_4"]["verdict"] == "INVALID"
+        and inv_rep["modes"]["xfade_2"]["verdict"] == "INVALID"
     )
-    splice_kill_ok = (splice_kill_rep["whole_ref_valid"] and splice_kill_rep["modes"]["xfade_4"]["verdict"] == "KILL"
-        and splice_kill_rep["modes"]["xfade_4"]["kill_attribution"] == "splice_method")
+    splice_kill_ok = (splice_kill_rep["whole_ref_valid"] and splice_kill_rep["modes"]["xfade_2"]["verdict"] == "KILL"
+        and splice_kill_rep["modes"]["xfade_2"]["kill_attribution"] == "splice_method")
     return {
         "experiment": "PR-SPEECH-00b-self-check",
         "passed": bool(pos_ok and neg_ok and inv_ok and splice_kill_ok),
         "splice_method_kill": {"whole_ref_verdict": splice_kill_rep["modes"]["whole_ref"]["verdict"],
-            "xfade_4_verdict": splice_kill_rep["modes"]["xfade_4"]["verdict"],
-            "kill_attribution": splice_kill_rep["modes"]["xfade_4"]["kill_attribution"], "ok": splice_kill_ok,},
+            "xfade_2_verdict": splice_kill_rep["modes"]["xfade_2"]["verdict"],
+            "kill_attribution": splice_kill_rep["modes"]["xfade_2"]["kill_attribution"], "ok": splice_kill_ok,},
         "positive": {
             "whole_ref_verdict": pos_rep["modes"]["whole_ref"]["verdict"],
-            "xfade_4_verdict": pos_rep["modes"]["xfade_4"]["verdict"],
-            "xfade_4_r_mel": pos_rep["modes"]["xfade_4"]["r_mel_donor_median"],
-            "xfade_4_skipped_dur": pos_rep["modes"]["xfade_4"]["pesq_skipped_duration_mismatch"],
+            "xfade_2_verdict": pos_rep["modes"]["xfade_2"]["verdict"],
+            "xfade_2_r_mel": pos_rep["modes"]["xfade_2"]["r_mel_donor_median"],
+            "xfade_2_skipped_dur": pos_rep["modes"]["xfade_2"]["pesq_skipped_duration_mismatch"],
             "ok": pos_ok,
         },
         "negative": {
@@ -1711,8 +1711,8 @@ def run_self_check() -> dict[str, Any]:
         "invalid": {
             "whole_ref_verdict": inv_rep["modes"]["whole_ref"]["verdict"],
             "hard_concat_verdict": inv_rep["modes"]["hard_concat"]["verdict"],
-            "xfade_4_verdict": inv_rep["modes"]["xfade_4"]["verdict"],
-            "invalid_reason": inv_rep["modes"]["xfade_4"]["invalid_reason"],
+            "xfade_2_verdict": inv_rep["modes"]["xfade_2"]["verdict"],
+            "invalid_reason": inv_rep["modes"]["xfade_2"]["invalid_reason"],
             "ok": inv_ok,
         },
     }

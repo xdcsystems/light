@@ -23,7 +23,7 @@ EXIT_USAGE_ERROR = 2
 EXIT_GATE_FAIL = 3
 
 REQUIRED_C2_STRATA = ("<0.35s", "0.35..0.55s", ">0.55s")
-REQUIRED_C2_CONTROLS = ("silence", "noise", "pure_tone")
+REQUIRED_C2_CONTROLS = ("silence", "white_noise", "pure_tone")
 ALLOWED_LICENSES = frozenset({"apache-2.0", "mit"})
 RND_PERMITTED_ENCODERS = {"mhubert-147": "cc-by-nc-sa-4.0"}
 FORBIDDEN_ENCODER_RE = re.compile(r"(whisper|wavlm)", re.IGNORECASE)
@@ -253,11 +253,20 @@ def validate_exp_d(m: Dict[str, Any], check_final_accept: bool) -> Tuple[List[Di
         _err(errs, "exp_d_similar_sessions", "sessions_per_similar_object must be >= 15")
     if not (_is_int(m.get("background_change_count")) and m["background_change_count"] >= 2):
         _err(errs, "exp_d_background_changes", "background_change_count must be >= 2")
-    if not (_is_bool(m.get("auto_exposure_disabled")) and m["auto_exposure_disabled"] is True):
-        _err(errs, "exp_d_auto_exposure", "auto_exposure_disabled must be true")
-    exp_ms = m.get("exposure_ms")
-    if not (_is_num(exp_ms) and 0.0 < float(exp_ms) <= 30.0):
-        _err(errs, "exp_d_exposure_ms", "exposure_ms must be in (0, 30.0]")
+    source = m.get("capture_source", "hardware_camera")
+    if not isinstance(source, str) or source not in ("hardware_camera", "internet_clips"):
+        _err(errs, "exp_d_capture_source", "capture_source must be hardware_camera or internet_clips")
+    elif source == "internet_clips":
+        if not (_is_bool(m.get("camera_preflight_passed")) and m["camera_preflight_passed"] is True):
+            _err(errs, "exp_d_camera_preflight", "internet_clips requires camera_preflight_passed == true")
+        if "exposure_ms" in m and m["exposure_ms"] is not None:
+            _err(errs, "exp_d_fabricated_exposure", "exposure_ms must not be fabricated for internet_clips")
+    else:
+        if not (_is_bool(m.get("auto_exposure_disabled")) and m["auto_exposure_disabled"] is True):
+            _err(errs, "exp_d_auto_exposure", "auto_exposure_disabled must be true")
+        exp_ms = m.get("exposure_ms")
+        if not (_is_num(exp_ms) and 0.0 < float(exp_ms) <= 30.0):
+            _err(errs, "exp_d_exposure_ms", "exposure_ms must be in (0, 30.0]")
 
     pinned = m.get("manifest_sha256")
     computed = compute_canonical_manifest_sha256(m)
@@ -295,7 +304,7 @@ def make_dry_run_fixture(experiment: str) -> Dict[str, Any]:
         return {
             "new_speaker_count": 24,
             "duration_strata_quotas": {"<0.35s": 80, "0.35..0.55s": 80, ">0.55s": 80},
-            "controls": ["silence", "noise", "pure_tone"],
+            "controls": ["silence", "white_noise", "pure_tone"],
             "encoders": [
                 {"name": "DistilHuBERT-L2", "license": "Apache-2.0"},
                 {"name": "HuBERT-base-L6", "license": "Apache-2.0"},

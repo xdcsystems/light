@@ -67,7 +67,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         mel_xf2, seams_xf2 = BENCH.concatenate_mel_units([u1, u2], overlap_frames=2, halos=halos)
         mel_xf4, seams_xf4 = BENCH.concatenate_mel_units([u1, u2], overlap_frames=4, halos=halos)
 
-        # B2: exact total frame count preserved across hard_concat, xfade_2, and xfade_4.
+        # B2: exact total frame count preserved across hard_concat and xfade_2 (xfade_4 banned).
         self.assertEqual(mel_hard.shape, (24, BENCH.MEL_BINS))
         self.assertEqual(mel_xf2.shape, (24, BENCH.MEL_BINS))
         self.assertEqual(mel_xf4.shape, (24, BENCH.MEL_BINS))
@@ -348,7 +348,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
                 mp, vocoder_fn=voc, pesq_align_mode="equal_only", pesq_fn=lambda a, b: 3.4, min_words=1,
                 intelligibility_scores=_asr_ok(["w_align"]),
             )
-            for mode in ("whole_ref", "hard_concat", "xfade_2", "xfade_4"):
+            for mode in ("whole_ref", "hard_concat", "xfade_2"):
                 self.assertEqual(rep["modes"][mode]["pesq_skipped_duration_mismatch"], 0, msg=mode)
                 self.assertEqual(rep["modes"][mode]["pesq_evaluated_words"], 1, msg=mode)
                 self.assertEqual(rep["modes"][mode]["verdict"], "PASS", msg=mode)
@@ -395,7 +395,7 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
             )
             self.assertFalse(rep["whole_ref_valid"])
             self.assertEqual(rep["modes"]["whole_ref"]["verdict"], "KILL")
-            for mode in ("hard_concat", "xfade_2", "xfade_4"):
+            for mode in ("hard_concat", "xfade_2"):
                 self.assertEqual(rep["modes"][mode]["verdict"], "INVALID", msg=mode)
                 self.assertEqual(rep["modes"][mode]["invalid_reason"], "whole_ref_failed:KILL", msg=mode)
 
@@ -640,9 +640,9 @@ class TestSpeech00bVocosConcatBench(unittest.TestCase):
         self.assertTrue(sc["positive"]["ok"])
         self.assertTrue(sc["negative"]["ok"])
         self.assertTrue(sc["invalid"]["ok"])
-        self.assertEqual(sc["positive"]["xfade_4_verdict"], "PASS")
+        self.assertEqual(sc["positive"]["xfade_2_verdict"], "PASS")
         self.assertEqual(sc["negative"]["hard_concat_verdict"], "KILL")
-        self.assertEqual(sc["invalid"]["xfade_4_verdict"], "INVALID")
+        self.assertEqual(sc["invalid"]["xfade_2_verdict"], "INVALID")
 
         with tempfile.TemporaryDirectory() as td:
             out_path = Path(td) / "sc.json"
@@ -843,15 +843,15 @@ class TestExperimentBCriterionV2(unittest.TestCase):
                     intelligibility_scores={"asr_measurer_model": "asr_ru", "asr_measurer_sha256": "b" * 64, "whole_ref": 0.95})
             rep = BENCH.run_benchmark(mp, vocoder_fn=voc, pesq_fn=lambda a, b: 3.5, min_words=1,
                 intelligibility_scores=_asr_ok(["baza_000"], "\u0431\u0430\u0437\u0430!"),
-                dnsmos_nisqa_scores={"xfade_4": {"nisqa_mos_mean": 1.0}})
+                dnsmos_nisqa_scores={"xfade_2": {"nisqa_mos_mean": 1.0}})
             self.assertTrue(rep["whole_ref_valid"])
-            self.assertEqual((rep["modes"]["xfade_4"]["intelligibility"]["whole_ref"],
-                              rep["modes"]["xfade_4"]["dnsmos_nisqa"]["nisqa_mos_mean"]), (1.0, 1.0))
+            self.assertEqual((rep["modes"]["xfade_2"]["intelligibility"]["whole_ref"],
+                              rep["modes"]["xfade_2"]["dnsmos_nisqa"]["nisqa_mos_mean"]), (1.0, 1.0))
             inv = BENCH.run_benchmark(mp, vocoder_fn=voc, pesq_fn=lambda a, b: 3.5, min_words=1,
                 intelligibility_scores=_asr_ok(["baza_000"], "baza_000"))
             self.assertFalse(inv["whole_ref_valid"])
-            self.assertEqual((inv["modes"]["whole_ref"]["verdict"], inv["modes"]["xfade_4"]["verdict"],
-                              inv["modes"]["xfade_4"]["kill_attribution"]), ("INVALID", "INVALID", None))
+            self.assertEqual((inv["modes"]["whole_ref"]["verdict"], inv["modes"]["xfade_2"]["verdict"],
+                              inv["modes"]["xfade_2"]["kill_attribution"]), ("INVALID", "INVALID", None))
 
     def test_rec126_centered_active_mask_512_and_active_lsd_gate(self) -> None:
         hop = BENCH.HOP_LENGTH
